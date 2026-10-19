@@ -10,7 +10,7 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 - 预设 UDP socket 邻接，以签名挑战验证双向可达；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
 - 运行时限制输入/输出字节率、签名验证率、握手、路径、Session、重传、响应缓存及应用接收队列。
 
-正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。
+正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。已运行的测试、实验原始输出和未覆盖场景见 [`docs/e4-results.md`](docs/e4-results.md)。
 
 ## 构建与运行
 

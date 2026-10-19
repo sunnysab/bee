@@ -17,6 +17,7 @@ pub const INSTALL_TIMEOUT: u64 = 10;
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
+/// shortcut: tombstones last until restart; add replay-aware generation GC before sustained path churn.
 pub const MAX_PATHS: usize = 1024;
 /// Bound on outstanding source requests awaiting a correlated READY.
 pub const MAX_PENDING: usize = 32;

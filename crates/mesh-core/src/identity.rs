@@ -154,6 +154,16 @@ mod tests {
         trust.add(a.public(), false, true);
         let cert = a.certificate(trust.network, 10, 100);
         assert_eq!(cert.len(), 176);
+        assert!(
+            trust
+                .verify_certificate(&cert, a.id(), &a.public_dh, 9)
+                .is_err()
+        );
+        assert!(
+            trust
+                .verify_certificate(&cert, [9; 32], &a.public_dh, 10)
+                .is_err()
+        );
         trust
             .verify_certificate(&cert, a.id(), &a.public_dh, 10)
             .unwrap();

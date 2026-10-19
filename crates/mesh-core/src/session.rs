@@ -483,5 +483,8 @@ pub(crate) mod tests {
         let mut r = Handshake::new(&b, &other, a.id(), false, 1000).unwrap();
         r.read(&i.write().unwrap(), &other, 1000).unwrap();
         assert!(i.read(&r.write().unwrap(), &trust, 1000).is_err());
+        let mut i = Handshake::new(&a, &trust, b.id(), true, 1000).unwrap();
+        let mut wrong_role = Handshake::new(&b, &trust, a.id(), true, 1000).unwrap();
+        assert!(wrong_role.read(&i.write().unwrap(), &trust, 1000).is_err());
     }
 }

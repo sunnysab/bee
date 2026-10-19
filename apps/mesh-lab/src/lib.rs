@@ -583,6 +583,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        // shortcut: preset UDP endpoints identify ingress only in trusted labs; add per-hop authentication before public use.
         let peer = *self
             .neighbors
             .iter()

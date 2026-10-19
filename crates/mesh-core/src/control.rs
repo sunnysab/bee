@@ -447,6 +447,7 @@ pub struct Envelope {
     pub payload: Payload,
 }
 pub struct ControlSender {
+    // shortcut: sequence is in-memory for ephemeral lab identities; persist it before reusing durable identities.
     next: u64,
 }
 impl Default for ControlSender {
