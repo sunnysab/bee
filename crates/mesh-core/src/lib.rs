@@ -1,0 +1,30 @@
+//! Controlled, allowlisted E4 protocol core; not a public relay or a full VPN.
+pub mod label;
+pub type NodeId = [u8; 32];
+pub type NetworkId = [u8; 32];
+pub type PathId = [u8; 16];
+pub type EpochId = [u8; 16];
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("wire: {0:?}")]
+    Wire(mesh_wire::WireError),
+    #[error("Noise: {0}")]
+    Noise(#[from] snow::Error),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+impl From<mesh_wire::WireError> for Error {
+    fn from(e: mesh_wire::WireError) -> Self {
+        Self::Wire(e)
+    }
+}
+
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS_RANDOM_FAILED"))?;
+    Ok(bytes)
+}
