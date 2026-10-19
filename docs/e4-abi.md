@@ -20,7 +20,7 @@
 
 - 控制有效期为签发后60秒；未来签发时间最多容忍300秒，但过期时间不延长。
 - sequence 从1单调递增，重传保持签名字节完全不变。实验身份不持久化；未来持久身份必须同时持久化序号或设计经认证的 boot 实例域。
-- MessageID 去重缓存最多4096个未过期条目，满时拒绝而非驱逐 live 条目；同 origin+ID 不同签名字节拒绝。序号允许4096范围乱序，过旧拒绝；幂等最终由 PathID/generation 和握手ID保证。
+- MessageID 去重缓存最多4096个未过期条目，满时拒绝而非驱逐 live 条目；同 origin+ID 不同签名字节拒绝。RPC 不使用 Origin 的全局 Sequence 高水位拒绝乱序；通告的记录版本另行管理，不复用 RPC 去重缓存。业务幂等最终由 PathID/generation 和握手ID保证。
 - ACK 为逐跳传输确认，recipient 是实际上一跳（不一定是原始签名者），被确认的ID是原信封ID；不等于业务状态成功。ACK 和 PROBE_ACK 不再 ACK。READY 证明状态提交。
 - 默认 hop_limit=8；转发仅减 hop_limit，不改签名体。预设 NodeID→下一跳控制路由不依赖 DATA Label。
 

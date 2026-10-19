@@ -578,7 +578,6 @@ impl Envelope {
 #[derive(Default)]
 pub struct ControlReplay {
     cache: BTreeMap<(NodeId, PathId), ([u8; 32], u64)>,
-    highest: BTreeMap<NodeId, u64>,
 }
 impl ControlReplay {
     /// A rejected semantic action must not poison a later correctly routed retry.
@@ -601,19 +600,10 @@ impl ControlReplay {
                 Err(Error::Invalid("MESSAGE_ID_COLLISION"))
             };
         }
-        if let Some(high) = self.highest.get(&e.origin)
-            && e.sequence.saturating_add(4096) <= *high
-        {
-            return Err(Error::Invalid("STALE_SEQUENCE"));
-        }
         if self.cache.len() >= MAX_CACHE {
             return Err(Error::Invalid("RESOURCE_LIMITED"));
         }
         self.cache.insert(key, (digest, e.expires));
-        self.highest
-            .entry(e.origin)
-            .and_modify(|n| *n = (*n).max(e.sequence))
-            .or_insert(e.sequence);
         Ok(true)
     }
 }
@@ -653,6 +643,35 @@ mod tests {
             assert!(Envelope::decode(&frame[..n], &t, 100).is_err());
         }
     }
+    #[test]
+    fn rpc_reordering_is_not_limited_by_global_sequence() {
+        let a = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), true, true);
+        let payload = Payload::Commit {
+            path: [3; 16],
+            generation: 1,
+        };
+        let newest = encode(&a, trust.network, [2; 32], &payload, 100, [5; 16], 10000).unwrap();
+        let older = encode(&a, trust.network, [2; 32], &payload, 100, [6; 16], 1).unwrap();
+        let mut replay = ControlReplay::default();
+        for frame in [&newest, &older] {
+            let envelope = Envelope::decode(frame, &trust, 100).unwrap();
+            assert!(replay.check(&envelope, frame, 100).unwrap());
+            assert!(!replay.check(&envelope, frame, 100).unwrap());
+        }
+        let collision = encode(&a, trust.network, [2; 32], &payload, 100, [6; 16], 2).unwrap();
+        let envelope = Envelope::decode(&collision, &trust, 100).unwrap();
+        assert!(matches!(
+            replay.check(&envelope, &collision, 100),
+            Err(Error::Invalid("MESSAGE_ID_COLLISION"))
+        ));
+        // The same ID becomes available only after its signed lifetime has ended.
+        let fresh = encode(&a, trust.network, [2; 32], &payload, 161, [6; 16], 3).unwrap();
+        let envelope = Envelope::decode(&fresh, &trust, 161).unwrap();
+        assert!(replay.check(&envelope, &fresh, 161).unwrap());
+    }
+
     #[test]
     fn every_payload_has_exact_encoding() {
         let r = Request {
