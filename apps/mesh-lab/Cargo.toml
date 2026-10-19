@@ -9,3 +9,4 @@ mesh-core = { path = "../../crates/mesh-core" }
 mesh-wire = { path = "../../crates/mesh-wire" }
 mesh-path = { path = "../../crates/mesh-path" }
 mimalloc = "0.1.52"
+serde_json = "1"

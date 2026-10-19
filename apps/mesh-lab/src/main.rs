@@ -1,19 +1,34 @@
 use mesh_lab::experiment::{SCENARIOS, run};
+use serde_json::json;
+use std::{
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn main() -> std::process::ExitCode {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let name = if args.is_empty() {
-        "all"
-    } else if args.len() == 1 {
-        args[0].as_str()
-    } else {
-        "help"
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let structured = args.first().is_some_and(|arg| arg == "--json");
+    if structured {
+        args.remove(0);
+    }
+    let name = match args.as_slice() {
+        [] => "all",
+        [name] => name.as_str(),
+        _ => "help",
     };
     if name != "all" && !SCENARIOS.contains(&name) {
-        eprintln!("usage: mesh-lab [all|{}]", SCENARIOS.join("|"));
+        eprintln!("usage: mesh-lab [--json] [all|{}]", SCENARIOS.join("|"));
         return std::process::ExitCode::from(2);
     }
     let scenarios: Vec<_> = if name == "all" {
@@ -21,21 +36,45 @@ fn main() -> std::process::ExitCode {
     } else {
         vec![name]
     };
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before Unix epoch");
+    let run_id = format!("{}-{}", timestamp.as_nanos(), std::process::id());
+    let context = json!({
+        "run_id": run_id,
+        "timestamp_utc": timestamp.as_secs(),
+        "timestamp_format": "unix_seconds_utc",
+        "commit": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"]),
+        "source_dirty": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "status", "--porcelain", "--untracked-files=no"]).map(|status| !status.is_empty()),
+        "rustc_version": env!("MESH_RUSTC_VERSION"),
+        "os_kernel": command_output("uname", &["-sr"]),
+    });
+    let mut passed = true;
     for scenario in scenarios {
-        match run(scenario) {
-            Ok(lines) => {
-                for line in lines {
-                    println!("{line}");
-                }
+        let report = run(scenario);
+        passed &= report.passed;
+        if structured {
+            let mut evidence = report.evidence;
+            evidence
+                .as_object_mut()
+                .expect("report object")
+                .extend(context.as_object().expect("context object").clone());
+            println!("{evidence}");
+            for line in report.lines {
+                eprintln!("{line}");
             }
-            Err(e) => {
-                eprintln!("FAIL {scenario}: {e}");
-                return std::process::ExitCode::FAILURE;
+        } else {
+            for line in report.lines {
+                println!("{line}");
             }
         }
     }
-    println!(
+    eprintln!(
         "No TUN, NAT traversal or public relay security claims. Per-packet UDP ingress authentication is NOT implemented."
     );
-    std::process::ExitCode::SUCCESS
+    if passed {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }

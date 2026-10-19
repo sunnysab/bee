@@ -102,6 +102,7 @@ pub struct Stats {
     pub retries: u64,
     pub control_errors: u64,
     pub last_drop: Option<&'static str>,
+    pub drop_reasons: BTreeMap<&'static str, u64>,
 }
 pub struct Received {
     pub peer: NodeId,
@@ -564,12 +565,14 @@ impl Node {
                 };
                 if let Err(error) = self.datagram(address, &mut buffer[..n], wall, now) {
                     self.stats.dropped += 1;
-                    self.stats.last_drop = Some(match error {
+                    let reason = match error {
                         Error::Invalid(reason) => reason,
                         Error::Wire(_) => "BAD_DATA",
                         Error::Noise(_) => "NOISE_INVALID",
                         Error::Io(_) => "IO_ERROR",
-                    });
+                    };
+                    self.stats.last_drop = Some(reason);
+                    *self.stats.drop_reasons.entry(reason).or_default() += 1;
                 }
             }
         }
