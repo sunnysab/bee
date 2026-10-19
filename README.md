@@ -24,7 +24,7 @@ cargo run -p mesh-lab -- all
 cargo run -p mesh-lab -- relay
 ```
 
-构建沿用本机 `~/.cargo/config.toml` 的 linker 配置，不要求 GCC/bfd，也不覆盖你选择的 mold。
+构建沿用本机 `~/.cargo/config.toml` 的 linker 配置，不要求 GCC/bfd，也不覆盖你选择的 mold。实验 CLI 使用 `mimalloc 0.1.52` 作为全局分配器；协议库不强制替宿主选择 allocator。
 
 CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身份和本地 allowlist，在真实 loopback UDP sockets 上交互；退出即失效，不持久化密钥、序号或标签。实验传入固定 wall clock 和可推进的模拟 monotonic clock，以无 sleep 地验证超时；这不是实时故障耗时测量。`dualstack` 需要本机启用 IPv6 loopback。诊断输出明确包含 `per_packet_ingress_auth=false`。
 
