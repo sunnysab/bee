@@ -134,6 +134,7 @@ proptest! {
         prop_assume!(len % 4 == 0);
         let mut frame = vec![0u8; 20 + len as usize];
         frame[2..4].copy_from_slice(&len.to_be_bytes());
+        frame[1] = 1;
         frame[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
         prop_assert_eq!(classify(&frame), FrameKind::Stun);
     }
@@ -144,6 +145,7 @@ proptest! {
         prop_assume!(len % 4 == 0);
         let mut frame = vec![0u8; 20 + len as usize];
         frame[2..4].copy_from_slice(&(len + 4).to_be_bytes());
+        frame[1] = 1;
         frame[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
         prop_assert_eq!(classify(&frame), FrameKind::Unknown);
     }
@@ -155,6 +157,7 @@ proptest! {
         prop_assume!(cookie != [0x21, 0x12, 0xa4, 0x42]);
         let mut frame = vec![0u8; 20 + len as usize];
         frame[2..4].copy_from_slice(&len.to_be_bytes());
+        frame[1] = 1;
         frame[4..8].copy_from_slice(&cookie);
         prop_assert_eq!(classify(&frame), FrameKind::Unknown);
     }

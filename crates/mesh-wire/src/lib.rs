@@ -65,22 +65,40 @@ impl DataHeader {
 pub enum FrameKind {
     Data,
     Control,
+    Cookie,
     Stun,
     Unknown,
 }
 
+/// Classifies a datagram without accepting unsolicited STUN responses.
 pub fn classify(frame: &[u8]) -> FrameKind {
-    if frame.first() == Some(&DATA_PREFIX) {
-        FrameKind::Data
-    } else if frame.starts_with(b"MCTL") {
-        FrameKind::Control
-    } else if frame.len() >= 20
+    classify_with_stun(frame, None)
+}
+
+/// Only an outstanding transaction may take precedence over a colliding DATA prefix.
+/// The caller must also check the response source against its STUN server.
+pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>) -> FrameKind {
+    if frame.starts_with(b"MCTL") {
+        return FrameKind::Control;
+    }
+    if frame.starts_with(b"MCK1") {
+        return FrameKind::Cookie;
+    }
+    if frame.len() >= 20
         && frame[0] & 0xc0 == 0
         && frame[4..8] == [0x21, 0x12, 0xa4, 0x42]
         && u16::from_be_bytes([frame[2], frame[3]]) as usize + 20 == frame.len()
         && (frame.len() - 20).is_multiple_of(4)
     {
-        FrameKind::Stun
+        let message_type = u16::from_be_bytes([frame[0], frame[1]]);
+        let response = matches!(message_type & 0x0110, 0x0100 | 0x0110);
+        let expected = expected_transaction.is_some_and(|id| frame[8..20] == *id);
+        if matches!(message_type, 0x0001 | 0x0011) || (response && expected) {
+            return FrameKind::Stun;
+        }
+    }
+    if frame.first() == Some(&DATA_PREFIX) {
+        FrameKind::Data
     } else {
         FrameKind::Unknown
     }
@@ -131,5 +149,39 @@ mod tests {
             let _ = DataHeader::decode(&bytes);
             let _ = classify(&bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod demux_tests {
+    use super::*;
+
+    fn stun(message_type: u16) -> Vec<u8> {
+        let mut frame = vec![0; 28];
+        frame[..2].copy_from_slice(&message_type.to_be_bytes());
+        frame[2..4].copy_from_slice(&8u16.to_be_bytes());
+        frame[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        frame[8..20].fill(7);
+        frame
+    }
+
+    #[test]
+    fn only_matching_stun_response_can_override_data_prefix() {
+        let mut frame = stun(0x1101);
+        assert_eq!(classify(&frame), FrameKind::Data);
+        assert_eq!(classify_with_stun(&frame, Some(&[8; 12])), FrameKind::Data);
+        assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Stun);
+        frame[4] ^= 1;
+        assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Data);
+    }
+
+    #[test]
+    fn unsolicited_responses_and_unsupported_requests_are_not_stun() {
+        assert_eq!(classify(&stun(0x0101)), FrameKind::Unknown);
+        assert_eq!(classify(&stun(0x0002)), FrameKind::Unknown);
+        assert_eq!(classify(&stun(0x0001)), FrameKind::Stun);
+        assert_eq!(classify(&stun(0x0011)), FrameKind::Stun);
+        assert_eq!(classify(b"MCK1"), FrameKind::Cookie);
+        assert_eq!(classify(b"MCK"), FrameKind::Unknown);
     }
 }

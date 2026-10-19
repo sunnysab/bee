@@ -60,3 +60,7 @@ REQUEST 明确补上草案缺少的 generation；READY 增加 request_message_id
 预设对等 socket，只有验证签名的直接 PROBE/ACK 挑战完成后标记邻接可用。DATA remote socket→NodeID 只用于受控实验的 ingress 约束，**不提供逐包抗伪造证明**。输入/输出令牌桶、签名验证频率、握手/路径/重传/诊断队列设硬上限；不开放公网 Relay。候选不因控制面签名自动变为已验证邻接，探测仅允许本地配置的目标地址，避免签名反射。
 
 loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、双向 AEAD、重传和故障状态；不能证明 R 无公网入口的 NAT 拓扑、运营商打洞成功率或公网安全。
+
+## v0.2 迁移：分流边界
+
+`MCK1` 具有独立分类，但分类不代表合法 Cookie。STUN Binding Request/Indication 经过完整标准头和长度检查后可识别；响应必须匹配调用方未完成事务，且调用方另验实际服务器地址。无事务时 `0x11` 仍按 DATA 处理，不能让伪造 STUN 魔数抢占数据流。此阶段运行时尚无 STUN 客户端。
