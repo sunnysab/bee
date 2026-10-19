@@ -70,3 +70,9 @@ loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、�
 `mesh_core::hop` 按补充规范实现 HKDF-SHA256 方向密钥、HopKeyEpochID 和覆盖完整 DATA 的 16B HMAC-SHA256 HopTag，匹配 §9.3/§10.3 固定向量。验证使用库提供的恒定时间截断比较；密钥和派生临时输入使用清零容器，HMAC/SHA256 开启 zeroize。
 
 这些是独立原语，不代表 Neighbor 已认证，也不代表数据面已接入 HopAuth。调用者必须先验证 Noise 身份/贡献和网络授权，且在 Label/Path 上绑定固定 Epoch。当前 UDP 运行时仍为受控实验模式，不允许公网 Relay。
+
+## v0.2 迁移：无状态 Cookie 原语
+
+`mesh_wire::cookie::Retry` 精确编码42B MCK1，拒绝尾随/截断/错误版本；`mesh_core::cookie::CookieKeys` 将 Cookie 绑定 NetworkID、真实源地址/端口、HandshakeID 与10秒时间片，接受当前/上一时间片及当前/上一代key，并提供显式轮换。完整 Cookie/MCK1 与 §7.3 向量一致。
+
+Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未接公网监听器、预算账本或签名/Noise门禁，不构成 G-S0 通过证据；当前运行时仍直接拒绝未知地址。

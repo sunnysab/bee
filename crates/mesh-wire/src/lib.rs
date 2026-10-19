@@ -1,4 +1,6 @@
 //! DATA v1 wire format. Header bytes 1–3 are mutable hop-by-hop.
+pub mod cookie;
+
 pub const HEADER_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
 pub const MIN_LEN: usize = HEADER_LEN + TAG_LEN;
