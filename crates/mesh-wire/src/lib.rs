@@ -19,26 +19,33 @@ pub struct DataHeader {
     pub counter: u64,
 }
 
+/// Relay validation reads only bytes 0..4, never the Counter or ciphertext.
+pub fn hop_fields(frame: &[u8]) -> Result<(u8, u16), WireError> {
+    if frame.len() < MIN_LEN {
+        return Err(WireError::Short);
+    }
+    if frame.len() > u16::MAX as usize {
+        return Err(WireError::TooLong);
+    }
+    if frame[0] != DATA_PREFIX {
+        return Err(WireError::Type);
+    }
+    let ttl = frame[1];
+    let label = u16::from_be_bytes([frame[2], frame[3]]);
+    if ttl == 0 || label == 0 {
+        return Err(WireError::Invalid);
+    }
+    Ok((ttl, label))
+}
+
 impl DataHeader {
     pub fn decode(frame: &[u8]) -> Result<Self, WireError> {
-        if frame.len() < MIN_LEN {
-            return Err(WireError::Short);
-        }
-        if frame.len() > u16::MAX as usize {
-            return Err(WireError::TooLong);
-        }
-        if frame[0] != DATA_PREFIX {
-            return Err(WireError::Type);
-        }
-        let header = Self {
-            ttl: frame[1],
-            label: u16::from_be_bytes([frame[2], frame[3]]),
+        let (ttl, label) = hop_fields(frame)?;
+        Ok(Self {
+            ttl,
+            label,
             counter: u64::from_be_bytes(frame[4..12].try_into().expect("length checked")),
-        };
-        if header.ttl == 0 || header.label == 0 {
-            return Err(WireError::Invalid);
-        }
-        Ok(header)
+        })
     }
 
     pub fn encode_prefix(&self) -> Result<[u8; HEADER_LEN], WireError> {

@@ -1,6 +1,6 @@
 //! A node-wide label space, shared across all networks and neighbors.
 use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result};
-use mesh_wire::DataHeader;
+use mesh_wire::hop_fields;
 use std::collections::BTreeSet;
 
 pub const DRAIN_SECS: u64 = 120;
@@ -70,6 +70,13 @@ impl Default for Labels {
 }
 
 impl Labels {
+    /// Production callers seed the rotation with OS randomness; Default is deterministic for tests.
+    pub fn with_start(seed: u16) -> Self {
+        Self {
+            cursor: seed.max(1),
+            ..Self::default()
+        }
+    }
     /// Rotation prevents immediate reuse; even quarantined slots stay occupied.
     pub fn allocate(&mut self, binding: Binding) -> Result<u16> {
         for _ in 1..=u16::MAX {
@@ -165,8 +172,8 @@ impl Labels {
         now: u64,
         policy: &RelayPolicy,
     ) -> Result<Action> {
-        let h = DataHeader::decode(frame)?;
-        let b = self.get(h.label)?;
+        let (ttl, label) = hop_fields(frame)?;
+        let b = self.get(label)?;
         if b.network != ingress.network || b.ingress != ingress.peer {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
@@ -183,7 +190,7 @@ impl Labels {
             if !policy.live_neighbors.contains(&next) {
                 return Err(Error::Invalid("NEXT_HOP_DOWN"));
             }
-            if h.ttl <= 1 {
+            if ttl <= 1 {
                 return Err(Error::Invalid("TTL_EXPIRED"));
             }
             frame[1] -= 1;
@@ -206,6 +213,7 @@ pub struct RelayPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_wire::DataHeader;
     fn binding() -> Binding {
         Binding::pending(
             [1; 32],
