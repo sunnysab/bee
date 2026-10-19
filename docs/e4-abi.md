@@ -64,3 +64,9 @@ loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、�
 ## v0.2 迁移：分流边界
 
 `MCK1` 具有独立分类，但分类不代表合法 Cookie。STUN Binding Request/Indication 经过完整标准头和长度检查后可识别；响应必须匹配调用方未完成事务，且调用方另验实际服务器地址。无事务时 `0x11` 仍按 DATA 处理，不能让伪造 STUN 魔数抢占数据流。此阶段运行时尚无 STUN 客户端。
+
+## v0.2 迁移：HopAuth 密码学原语
+
+`mesh_core::hop` 按补充规范实现 HKDF-SHA256 方向密钥、HopKeyEpochID 和覆盖完整 DATA 的 16B HMAC-SHA256 HopTag，匹配 §9.3/§10.3 固定向量。验证使用库提供的恒定时间截断比较；密钥和派生临时输入使用清零容器，HMAC/SHA256 开启 zeroize。
+
+这些是独立原语，不代表 Neighbor 已认证，也不代表数据面已接入 HopAuth。调用者必须先验证 Noise 身份/贡献和网络授权，且在 Label/Path 上绑定固定 Epoch。当前 UDP 运行时仍为受控实验模式，不允许公网 Relay。
