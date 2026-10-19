@@ -39,6 +39,14 @@ impl Identity {
                 .map_err(|_| Error::Invalid("DH_KEY_SIZE"))?,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn fixture(seed: [u8; 32], private: [u8; 32], public_dh: [u8; 32]) -> Self {
+        Self {
+            signing: SigningKey::from_bytes(&seed),
+            private: Zeroizing::new(private.to_vec()),
+            public_dh,
+        }
+    }
     pub fn public(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }

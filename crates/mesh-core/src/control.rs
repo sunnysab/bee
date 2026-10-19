@@ -580,7 +580,14 @@ pub struct ControlReplay {
     highest: BTreeMap<NodeId, u64>,
 }
 impl ControlReplay {
+    /// A rejected semantic action must not poison a later correctly routed retry.
+    pub fn forget(&mut self, e: &Envelope) {
+        self.cache.remove(&(e.origin, e.id));
+    }
     pub fn check(&mut self, e: &Envelope, frame: &[u8], now: u64) -> Result<bool> {
+        if frame.len() < HEADER {
+            return Err(Error::Invalid("BAD_LENGTH"));
+        }
         self.cache.retain(|_, (_, expires)| *expires > now);
         let mut canonical = frame.to_vec();
         canonical[6] = 0;

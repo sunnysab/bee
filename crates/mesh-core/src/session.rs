@@ -343,6 +343,27 @@ pub(crate) mod tests {
         assert!(b.encrypt(&p, 1, 1, 3600).is_err());
     }
     #[test]
+    fn concurrent_paths_share_counter() {
+        let (a, _) = pair();
+        let packets = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=32)
+                .map(|label| {
+                    let session = &a;
+                    scope.spawn(move || session.encrypt(&ip(), label, 8, 0).unwrap())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let counters: std::collections::BTreeSet<_> = packets
+            .iter()
+            .map(|p| DataHeader::decode(p).unwrap().counter)
+            .collect();
+        assert_eq!(counters, (0..32).collect());
+    }
+    #[test]
     fn replay_boundary_and_new_epoch() {
         let mut w = Replay::default();
         w.commit(0);
@@ -363,6 +384,79 @@ pub(crate) mod tests {
         let old = a.encrypt(&ip(), 1, 1, 0).unwrap();
         assert!(new_b.decrypt(&old).is_err());
         assert!(b.decrypt(&old).is_ok());
+    }
+    #[test]
+    fn fixed_crypto_vector() {
+        fn bytes(s: &str) -> [u8; 32] {
+            let mut out = [0; 32];
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+            }
+            out
+        }
+        fn hex(s: &[u8]) -> String {
+            s.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        // RFC 7748 static keys; deterministic ephemeral keys are test-only.
+        let a = Identity::fixture(
+            [11; 32],
+            bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+            bytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+        );
+        let b = Identity::fixture(
+            [22; 32],
+            bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"),
+            bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+        );
+        let mut t = Trust::new([1; 32]);
+        t.add(a.public(), true, true);
+        t.add(b.public(), true, true);
+        let context = prologue(t.network, a.id(), b.id());
+        let mut i = Handshake::new(&a, &t, b.id(), true, 1000).unwrap();
+        i.noise = snow::Builder::new(NOISE.parse().unwrap())
+            .local_private_key(a.private())
+            .unwrap()
+            .prologue(&context)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&[3; 32])
+            .build_initiator()
+            .unwrap();
+        let mut r = Handshake::new(&b, &t, a.id(), false, 1000).unwrap();
+        r.noise = snow::Builder::new(NOISE.parse().unwrap())
+            .local_private_key(b.private())
+            .unwrap()
+            .prologue(&context)
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(&[4; 32])
+            .build_responder()
+            .unwrap();
+        let one = i.write().unwrap();
+        r.read(&one, &t, 1000).unwrap();
+        i.read(&r.write().unwrap(), &t, 1000).unwrap();
+        r.read(&i.write().unwrap(), &t, 1000).unwrap();
+        assert_eq!(i.noise.get_handshake_hash(), r.noise.get_handshake_hash());
+        assert_eq!(
+            hex(i.noise.get_handshake_hash()),
+            "0dd467eecd283f8f96f479fc21ac495159dbb5f77dfbc992fa7b23d61c145875"
+        );
+        let i = i.finish(0).unwrap();
+        let mut r = r.finish(0).unwrap();
+        assert_eq!(hex(&i.epoch), "23284c65155ecd62ba4cd86522626433");
+        assert_eq!(
+            hex(&one),
+            "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
+        );
+        assert_eq!(
+            hex(&i.send_aad),
+            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b0023284c65155ecd62ba4cd86522626433"
+        );
+        let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
+        assert_eq!(
+            hex(&encrypted),
+            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f7778d38bd372ca3e2cd83054abcf9141510f"
+        );
+        assert_ne!(&i.epoch[..], &i.send[..16]);
+        assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
     }
     #[test]
     fn malformed_ip() {
