@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mesh-wire", "crates/mesh-core"]
+members = ["crates/mesh-wire", "crates/mesh-core", "crates/mesh-path"]
 resolver = "3"
 
 [workspace.package]
