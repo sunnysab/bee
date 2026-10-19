@@ -584,6 +584,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-lab"
+version = "0.1.0"
+dependencies = [
+ "mesh-core",
+ "mesh-path",
+ "mesh-wire",
+]
+
+[[package]]
 name = "mesh-path"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,9 @@
+[package]
+name = "mesh-lab"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+mesh-core = { path = "../../crates/mesh-core" }
+mesh-wire = { path = "../../crates/mesh-wire" }
+mesh-path = { path = "../../crates/mesh-path" }

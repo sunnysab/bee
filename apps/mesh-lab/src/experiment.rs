@@ -1,0 +1,414 @@
+//! Reproducible loopback experiments; these do not prove a real NAT topology.
+use crate::Node;
+use mesh_core::{
+    Error, PathId, Result,
+    identity::{Identity, Trust, network_id},
+};
+use std::{collections::VecDeque, net::SocketAddr};
+
+const WALL: u64 = 1_800_000_000;
+fn ensure(condition: bool, reason: &'static str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Invalid(reason))
+    }
+}
+fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
+    for _ in 0..16 {
+        for n in nodes.iter_mut() {
+            n.poll(WALL + now / 1000, now)?;
+        }
+    }
+    Ok(())
+}
+fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
+    let mut identities = Vec::new();
+    for _ in 0..count {
+        identities.push(Identity::generate()?);
+    }
+    let mut trust = Trust::new(network_id(&identities[0].public()));
+    for id in &identities {
+        trust.add(id.public(), true, true);
+    }
+    let mut nodes = Vec::new();
+    for id in identities {
+        let mut binds = vec![SocketAddr::from(([127, 0, 0, 1], 0))];
+        if dual {
+            binds.push(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 0)));
+        }
+        nodes.push(Node::bind(id, trust.clone(), &binds)?);
+    }
+    let addresses: Vec<_> = nodes.iter().map(Node::addresses).collect::<Result<_>>()?;
+    let ids: Vec<_> = nodes.iter().map(Node::id).collect();
+    let mut adjacency = vec![Vec::new(); count];
+    for &(a, b) in edges {
+        nodes[a].add_peer(ids[b], addresses[b].clone())?;
+        nodes[b].add_peer(ids[a], addresses[a].clone())?;
+        adjacency[a].push(b);
+        adjacency[b].push(a);
+    }
+    for source in 0..count {
+        for target in 0..count {
+            if source == target {
+                continue;
+            }
+            let mut queue = VecDeque::from([(source, source)]);
+            let mut seen = vec![false; count];
+            seen[source] = true;
+            while let Some((at, first)) = queue.pop_front() {
+                if at == target {
+                    nodes[source].set_route(ids[target], ids[first])?;
+                    break;
+                }
+                for &next in &adjacency[at] {
+                    if !seen[next] {
+                        seen[next] = true;
+                        queue.push_back((next, if at == source { next } else { first }));
+                    }
+                }
+            }
+        }
+    }
+    for node in &mut nodes {
+        node.probe_all(WALL, 0)?;
+    }
+    pump(&mut nodes, 0)?;
+    Ok(nodes)
+}
+fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
+    let peer = nodes[b].id();
+    nodes[a].begin_session(peer, WALL + now / 1000, now)?;
+    pump(nodes, now)?;
+    ensure(
+        nodes[a].session_epoch(peer).is_some()
+            && nodes[a].session_epoch(peer) == nodes[b].session_epoch(nodes[a].id()),
+        "SESSION_EXPERIMENT_FAILED",
+    )
+}
+fn path(nodes: &mut [Node], chain: &[usize], now: u64) -> Result<PathId> {
+    let hops = chain.iter().map(|i| nodes[*i].id()).collect();
+    let source = chain[0];
+    let id = nodes[source].install(hops, 60, WALL + now / 1000, now)?;
+    ensure(
+        !nodes[source].is_active(id, now),
+        "PATH_ACTIVE_BEFORE_READY",
+    )?;
+    pump(nodes, now)?;
+    ensure(nodes[source].is_active(id, now), "PATH_INSTALL_FAILED")?;
+    Ok(id)
+}
+pub fn ipv4(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; 20 + payload.len()];
+    out[0] = 0x45;
+    let len = out.len() as u16;
+    out[2..4].copy_from_slice(&len.to_be_bytes());
+    out[8] = 64;
+    out[9] = 253;
+    out[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    out[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    out[20..].copy_from_slice(payload);
+    let mut sum: u32 = out[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|w| u16::from_be_bytes([w[0], w[1]]) as u32)
+        .sum();
+    while sum > 65535 {
+        sum = (sum & 65535) + (sum >> 16);
+    }
+    out[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    out
+}
+pub fn ipv6(payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; 40 + payload.len()];
+    out[0] = 0x60;
+    out[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    out[6] = 253;
+    out[7] = 64;
+    out[8] = 0xfd;
+    out[23] = 1;
+    out[24] = 0xfd;
+    out[39] = 2;
+    out[40..].copy_from_slice(payload);
+    out
+}
+
+pub const SCENARIOS: &[&str] = &[
+    "direct",
+    "relay",
+    "multihop",
+    "dualstack",
+    "rekey",
+    "failover",
+    "faults",
+];
+pub fn run(name: &str) -> Result<Vec<String>> {
+    let mut nodes = match name {
+        "direct" | "rekey" | "faults" => setup(2, &[(0, 1)], false)?,
+        "relay" => setup(3, &[(0, 1), (1, 2)], false)?,
+        "multihop" => setup(4, &[(0, 1), (1, 2), (2, 3)], false)?,
+        "dualstack" => setup(2, &[(0, 1)], true)?,
+        "failover" => setup(4, &[(0, 1), (1, 3), (0, 2), (2, 3)], false)?,
+        _ => return Err(Error::Invalid("UNKNOWN_SCENARIO")),
+    };
+    let last = nodes.len() - 1;
+    session(&mut nodes, 0, last, 0)?;
+    let chain: Vec<usize> = if name == "failover" {
+        vec![0, 1, 3]
+    } else {
+        (0..nodes.len()).collect()
+    };
+    let forward = path(&mut nodes, &chain, 0)?;
+    let reverse: Vec<_> = chain.iter().rev().copied().collect();
+    let backward = path(&mut nodes, &reverse, 0)?;
+    let packet = ipv4(b"mesh E4: complete encrypted IP packet");
+    let first = nodes[0].send_ip(forward, &packet, 8, Some(false), 0)?;
+    pump(&mut nodes, 0)?;
+    ensure(
+        nodes[last].receive_ip().is_some_and(|p| p.packet == packet),
+        "FORWARD_DATA_FAILED",
+    )?;
+    let reply = ipv6(b"independent reverse labels and direction key");
+    nodes[last].send_ip(backward, &reply, 8, Some(false), 0)?;
+    pump(&mut nodes, 0)?;
+    ensure(
+        nodes[0].receive_ip().is_some_and(|p| p.packet == reply),
+        "REVERSE_DATA_FAILED",
+    )?;
+    for node in nodes.iter().take(last).skip(1) {
+        ensure(node.session_count() == 0, "RELAY_HAS_ENDPOINT_KEYS")?;
+    }
+    match name {
+        "dualstack" => {
+            let second = path(&mut nodes, &[0, 1], 0)?;
+            let a = nodes[0].send_ip(forward, &packet, 1, Some(false), 0)?;
+            let b = nodes[0].send_ip(second, &packet, 1, Some(true), 0)?;
+            ensure(
+                mesh_wire::DataHeader::decode(&a)?.counter + 1
+                    == mesh_wire::DataHeader::decode(&b)?.counter,
+                "PATH_COUNTERS_NOT_SHARED",
+            )?;
+            ensure(
+                mesh_wire::DataHeader::decode(&a)?.label
+                    != mesh_wire::DataHeader::decode(&b)?.label,
+                "LOCAL_LABEL_COLLISION",
+            )?;
+            pump(&mut nodes, 0)?;
+            ensure(
+                nodes[1].receive_ip().is_some() && nodes[1].receive_ip().is_some(),
+                "DUALSTACK_DATA_FAILED",
+            )?;
+        }
+        "multihop" => {
+            nodes[0].send_ip(forward, &packet, 2, None, 0)?;
+            pump(&mut nodes, 0)?;
+            ensure(nodes[last].receive_ip().is_none(), "TTL_LIMIT_NOT_ENFORCED")?;
+            nodes[0].send_ip(forward, &packet, 3, None, 0)?;
+            pump(&mut nodes, 0)?;
+            ensure(nodes[last].receive_ip().is_some(), "TTL_MINIMUM_FAILED")?;
+        }
+        "rekey" => {
+            let old = nodes[0].session_epoch(nodes[1].id());
+            session(&mut nodes, 0, 1, 1_000)?;
+            ensure(nodes[0].session_epoch(nodes[1].id()) != old, "EPOCH_REUSED")?;
+            let new = path(&mut nodes, &[0, 1], 1_000)?;
+            nodes[0].send_ip(new, &packet, 1, None, 1_000)?;
+            nodes[0].send_ip(forward, &packet, 1, None, 1_000)?;
+            pump(&mut nodes, 1_000)?;
+            ensure(
+                nodes[1].receive_ip().is_some() && nodes[1].receive_ip().is_some(),
+                "OLD_NEW_EPOCH_DRAIN_FAILED",
+            )?;
+            nodes[0].release(forward, WALL + 1, 1_000)?;
+            pump(&mut nodes, 1_000)?;
+            ensure(
+                !nodes[0].is_active(forward, 1_000),
+                "RELEASED_SOURCE_STILL_ACTIVE",
+            )?;
+        }
+        "failover" => {
+            let backup = path(&mut nodes, &[0, 2, 3], 0)?;
+            let dead = nodes[1].id();
+            nodes[0].mark_down(dead);
+            nodes[0].last_maintenance = None;
+            nodes[0].poll(WALL + 1, 1_000)?;
+            ensure(
+                !nodes[0].is_active(forward, 1_000),
+                "DEAD_PATH_STILL_ACTIVE",
+            )?;
+            nodes[0].send_ip(backup, &packet, 2, None, 1_000)?;
+            pump(&mut nodes, 1_000)?;
+            ensure(nodes[3].receive_ip().is_some(), "BACKUP_SWITCH_FAILED")?;
+        }
+        "faults" => {
+            let destination = nodes[1].addresses()?[0];
+            let next = nodes[1].id();
+            nodes[0].transmit_bytes(next, destination, &first, 0)?;
+            pump(&mut nodes, 0)?;
+            ensure(nodes[1].receive_ip().is_none(), "REPLAY_ACCEPTED")?;
+            let mut forged = nodes[0].send_ip(forward, &packet, 1, None, 0)?;
+            pump(&mut nodes, 0)?;
+            let _ = nodes[1].receive_ip();
+            forged[11] ^= 0x80;
+            nodes[0].transmit_bytes(next, destination, &forged, 0)?;
+            pump(&mut nodes, 0)?;
+            nodes[0].send_ip(forward, &packet, 1, None, 0)?;
+            pump(&mut nodes, 0)?;
+            ensure(
+                nodes[1].receive_ip().is_some(),
+                "FORGED_COUNTER_POISONED_REPLAY",
+            )?;
+            // Drop a real UDP PATH_REQUEST, then let the sender retry the same signed bytes.
+            let hops = vec![nodes[0].id(), nodes[1].id()];
+            let retry_path = nodes[0].install(hops, 60, WALL, 0)?;
+            let mut buffer = [0; 65536];
+            let _ = nodes[1].sockets[0].recv_from(&mut buffer)?;
+            pump(&mut nodes, 200)?;
+            ensure(nodes[0].is_active(retry_path, 200), "CONTROL_RETRY_FAILED")?;
+            ensure(nodes[0].stats.retries > 0, "NO_RETRY_RECORDED")?;
+            // A signed but unauthorized source cannot install a new path after member revocation.
+            let source = nodes[0].id();
+            nodes[1].revoke_member(source);
+            nodes[1].last_maintenance = None;
+            pump(&mut nodes, 1_000)?;
+            nodes[0].send_ip(forward, &packet, 1, None, 1_000)?;
+            pump(&mut nodes, 1_000)?;
+            ensure(nodes[1].receive_ip().is_none(), "REVOKED_SOURCE_DELIVERED")?;
+        }
+        _ => {}
+    }
+    let mut lines = vec![format!(
+        "PASS {name}: loopback_only=true real_nat_evidence=false"
+    )];
+    lines.extend(nodes.iter().map(Node::diagnose));
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn looped_control_duplicates_do_not_restore_hop_budget() {
+        let mut nodes = setup(4, &[(0, 1), (1, 2), (2, 0), (0, 3)], false).unwrap();
+        let target = nodes[3].id();
+        let nexts = [nodes[1].id(), nodes[2].id(), nodes[0].id()];
+        for (node, next) in nodes.iter_mut().take(3).zip(nexts) {
+            node.set_route(target, next).unwrap();
+        }
+        nodes[0].begin_session(target, WALL, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.stats.last_drop == Some("CONTROL_TTL"))
+        );
+        assert!(nodes[0].session_epoch(target).is_none());
+        assert!(nodes.iter().map(|n| n.stats.control_errors).sum::<u64>() < 10);
+    }
+    #[test]
+    fn failed_ack_send_does_not_poison_control_retry() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let from = nodes[0].id();
+        let to = nodes[1].id();
+        let address = nodes[1].addresses().unwrap()[0];
+        let candidate_id = [7; 16];
+        let p = mesh_core::control::Payload::Candidate {
+            id: candidate_id,
+            address: nodes[0].addresses().unwrap()[0],
+            expires: WALL + 60,
+        };
+        let network = nodes[0].trust.network;
+        let bytes = {
+            let node = &mut nodes[0];
+            node.signer
+                .encode(&node.identity, network, to, &p, WALL)
+                .unwrap()
+        };
+        nodes[1].neighbors.get_mut(&from).unwrap().output.tokens = 0;
+        nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert!(!nodes[1].candidates.contains_key(&candidate_id));
+        nodes[1].neighbors.get_mut(&from).unwrap().output.tokens = 1 << 20;
+        nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert!(nodes[1].candidates.contains_key(&candidate_id));
+    }
+    #[test]
+    fn authenticated_neighbor_cannot_use_another_ingress_label() {
+        let mut nodes = setup(4, &[(0, 1), (1, 2), (3, 1)], false).unwrap();
+        session(&mut nodes, 0, 2, 0).unwrap();
+        let p = path(&mut nodes, &[0, 1, 2], 0).unwrap();
+        let frame = nodes[0].send_ip(p, &ipv4(b"private"), 8, None, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        nodes[2].receive_ip().unwrap();
+        let relayed = nodes[1].stats.forwarded;
+        let relay_id = nodes[1].id();
+        let address = nodes[1].addresses().unwrap()[0];
+        nodes[3]
+            .transmit_bytes(relay_id, address, &frame, 0)
+            .unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[1].stats.forwarded, relayed);
+        assert_eq!(nodes[1].stats.last_drop, Some("INGRESS_FORBIDDEN"));
+        assert!(nodes[2].receive_ip().is_none());
+    }
+    #[test]
+    fn unknown_endpoint_does_not_get_a_response() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let outsider = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        outsider.set_nonblocking(true).unwrap();
+        outsider
+            .send_to(&[0x11; 28], nodes[0].addresses().unwrap()[0])
+            .unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[0].stats.last_drop, Some("UNKNOWN_ENDPOINT"));
+        assert!(outsider.recv_from(&mut [0; 1200]).is_err());
+    }
+    #[test]
+    fn handshake_limits_and_session_ready_gate() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let peer = nodes[1].id();
+        nodes[0].begin_session(peer, WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        nodes[0].poll(WALL, 0).unwrap();
+        assert_eq!(nodes[0].session_count(), 1);
+        assert!(nodes[0].session_epoch(peer).is_none());
+        let hops = vec![nodes[0].id(), peer];
+        assert!(nodes[0].install(hops, 60, WALL, 0).is_err());
+        pump(&mut nodes, 0).unwrap();
+        assert!(nodes[0].session_epoch(peer).is_some());
+        for _ in 0..crate::MAX_HANDSHAKES {
+            nodes[0].begin_session(peer, WALL, 0).unwrap();
+        }
+        assert!(nodes[0].begin_session(peer, WALL, 0).is_err());
+    }
+    #[test]
+    fn direct() {
+        run("direct").unwrap();
+    }
+    #[test]
+    fn relay() {
+        run("relay").unwrap();
+    }
+    #[test]
+    fn multihop() {
+        run("multihop").unwrap();
+    }
+    #[test]
+    fn dualstack() {
+        run("dualstack").unwrap();
+    }
+    #[test]
+    fn rekey() {
+        run("rekey").unwrap();
+    }
+    #[test]
+    fn failover() {
+        run("failover").unwrap();
+    }
+    #[test]
+    fn faults() {
+        run("faults").unwrap();
+    }
+}

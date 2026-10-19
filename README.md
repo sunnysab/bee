@@ -1,0 +1,66 @@
+# Bee Mesh — 受控 E4 协议实验
+
+Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`](mesh_protocol_design_v0.1.md)。**这是实验实现，不是可上线的 VPN 或公网 Relay。** 没有复制候选组网客户端的代码；密码学使用现有库。
+
+## 本轮范围
+
+- 固定 12B DATA header、28B header+tag 开销；接收方本地 Label、逐跳改 Label/TTL，Relay 不持有端到端密钥。
+- Ed25519 allowlist + 签名 X25519 绑定证书、Noise XX；共享 Counter、4096 replay window、独立方向密钥、新握手/新标签的 Epoch 更替。
+- 确定性签名控制编码、有限重传和去重；REQUEST/OFFER/COMMIT/READY、刷新/释放/失败清理、租约与标签隔离。
+- 预设 UDP socket 邻接，以签名挑战验证双向可达；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
+- 运行时限制输入/输出字节率、签名验证率、握手、路径、Session、重传、响应缓存及应用接收队列。
+
+正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。
+
+## 构建与运行
+
+使用当前 Rust stable（本机验证 Rust 1.99.1），提交的 `Cargo.lock` 固定已验证依赖：
+
+```bash
+rustup component add rustfmt clippy
+bash scripts/check.sh
+cargo run -p mesh-lab -- all
+# 单个场景：direct relay multihop dualstack rekey failover faults
+cargo run -p mesh-lab -- relay
+```
+
+构建沿用本机 `~/.cargo/config.toml` 的 linker 配置，不要求 GCC/bfd，也不覆盖你选择的 mold。
+
+CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身份和本地 allowlist，在真实 loopback UDP sockets 上交互；退出即失效，不持久化密钥、序号或标签。实验传入固定 wall clock 和可推进的模拟 monotonic clock，以无 sleep 地验证超时；这不是实时故障耗时测量。`dualstack` 需要本机启用 IPv6 loopback。诊断输出明确包含 `per_packet_ingress_auth=false`。
+
+| 场景 | 检查 |
+|---|---|
+| direct | Noise XX + 安装双向独立路径 + IPv4/IPv6 内层包 AEAD 往返 |
+| relay | A→R→B 控制信令与 DATA；R 的端点 Session 数为0 |
+| multihop | A→R1→R2→B，逐跳标签与 TTL 最小预算 |
+| dualstack | 同一 Session 的 IPv4/IPv6 UDP 路径同时可用、Label 不同、Counter 共享 |
+| rekey | 重握手新 Epoch/新标签，旧路径排空，不原地替换密钥 |
+| failover | 显式注入邻接失效事件后切到预装 ACTIVE 后备路径 |
+| faults | 重放/伪造 Counter 拒绝、实际丢掉一个 UDP REQUEST 后重传恢复、成员撤销 |
+
+**这些是 loopback 协议集成证据，不是 E4 全矩阵验收。** failover 的失效事件是测试注入，不能解释为真实故障检测速度。R1 的无公网 R、真实 NAT、端口分配矩阵仍需用 [`mesh-lab/`](mesh-lab/README.md) 的独立拓扑校准与证据采集；本 CLI 不冒充那个实验。
+
+## 工程边界
+
+```text
+crates/mesh-wire   DATA 编解码、严格分流
+crates/mesh-core   身份、Noise/Session、标签转发、签名 CONTROL
+crates/mesh-path   无 socket/密钥的路径事务与租约状态机
+apps/mesh-lab     有界 UDP 运行时、复现实验 CLI
+fuzz/             独立的 cargo-fuzz targets 与 seeds
+mesh-lab/         保留的 R1 研究实验工具与历史数据
+```
+
+不提前建九个空 crate；按真实依赖保留上述边界。Relay DATA 热路径不解析 Counter、不进行端到端解密；密钥仅在端点，路由状态与密码状态解耦。
+
+## 安全限制与未实现项目
+
+- **绝不开放公网 Relay**：UDP socket 地址归属 + Label/ACL 不能提供逐包密码学入口认证；必须先补经过审查的逐跳 MAC 或受保护承载。速率限制只是受控实验防护，不解决源地址伪造。
+- 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
+- 没有产品级 Ticket/撤销分发、持久身份/序号、Cookie/Retry 或独立安全审计。静态成员撤销仅作用本地信任视图。
+- 没有 NAT/STUN 客户端、自动拓扑/Gossip、TCP/TLS/WSS、TUN、PMTU/分片、流级调度、DNS/服务/联邦或单流聚合。帧分类器识别 STUN 不等于实现 NAT 发现。
+- 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
+- 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
+- 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
+
+每次提交前执行 fmt、check、clippy 和相关测试；依赖大版本升级须重跑所有加密与 wire vectors。
