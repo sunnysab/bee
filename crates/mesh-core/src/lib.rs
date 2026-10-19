@@ -1,5 +1,8 @@
 //! Controlled, allowlisted E4 protocol core; not a public relay or a full VPN.
+pub mod control;
+pub mod identity;
 pub mod label;
+pub mod session;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 32];
 pub type PathId = [u8; 16];

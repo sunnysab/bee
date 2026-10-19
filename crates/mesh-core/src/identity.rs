@@ -1,0 +1,177 @@
+//! Ed25519 identity certificates binding the Noise static key to a member.
+use crate::{Error, NetworkId, NodeId, Result, random};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+pub const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+pub const CERT_LEN: usize = 176;
+
+pub fn node_id(public: &[u8; 32]) -> NodeId {
+    hash_id(b"mesh-node-id-v1\0", public)
+}
+pub fn network_id(root: &[u8; 32]) -> NetworkId {
+    hash_id(b"mesh-network-v1\0", root)
+}
+fn hash_id(domain: &[u8], value: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(value);
+    *h.finalize().as_bytes()
+}
+
+pub struct Identity {
+    signing: SigningKey,
+    private: Zeroizing<Vec<u8>>,
+    public_dh: [u8; 32],
+}
+impl Identity {
+    pub fn generate() -> Result<Self> {
+        let seed = Zeroizing::new(random::<32>()?);
+        let signing = SigningKey::from_bytes(&seed);
+        let pair = snow::Builder::new(NOISE.parse()?).generate_keypair()?;
+        Ok(Self {
+            signing,
+            private: Zeroizing::new(pair.private),
+            public_dh: pair
+                .public
+                .try_into()
+                .map_err(|_| Error::Invalid("DH_KEY_SIZE"))?,
+        })
+    }
+    pub fn public(&self) -> [u8; 32] {
+        self.signing.verifying_key().to_bytes()
+    }
+    pub fn id(&self) -> NodeId {
+        node_id(&self.public())
+    }
+    pub(crate) fn private(&self) -> &[u8] {
+        &self.private
+    }
+    pub fn sign(&self, bytes: &[u8]) -> [u8; 64] {
+        self.signing.sign(bytes).to_bytes()
+    }
+    pub fn certificate(&self, network: NetworkId, not_before: u64, not_after: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CERT_LEN);
+        out.extend(network);
+        out.extend(self.public());
+        out.extend(self.public_dh);
+        out.extend(not_before.to_be_bytes());
+        out.extend(not_after.to_be_bytes());
+        let mut input = b"mesh-cert-v1\0".to_vec();
+        input.extend(&out);
+        out.extend(self.sign(&input));
+        out
+    }
+}
+
+#[derive(Clone)]
+pub struct Member {
+    pub public: [u8; 32],
+    pub relay: bool,
+    pub data: bool,
+}
+#[derive(Clone)]
+pub struct Trust {
+    pub network: NetworkId,
+    pub members: BTreeMap<NodeId, Member>,
+}
+impl Trust {
+    pub fn new(network: NetworkId) -> Self {
+        Self {
+            network,
+            members: BTreeMap::new(),
+        }
+    }
+    pub fn add(&mut self, public: [u8; 32], relay: bool, data: bool) {
+        self.members.insert(
+            node_id(&public),
+            Member {
+                public,
+                relay,
+                data,
+            },
+        );
+    }
+    pub fn member(&self, id: &NodeId) -> Result<&Member> {
+        self.members.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
+    }
+    pub fn verify(&self, public: [u8; 32], input: &[u8], signature: &[u8]) -> Result<NodeId> {
+        let id = node_id(&public);
+        if self.member(&id)?.public != public {
+            return Err(Error::Invalid("IDENTITY_MISMATCH"));
+        }
+        let key =
+            VerifyingKey::from_bytes(&public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+        let sig = Signature::from_slice(signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+        key.verify_strict(input, &sig)
+            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+        Ok(id)
+    }
+    pub fn verify_certificate(
+        &self,
+        cert: &[u8],
+        expected: NodeId,
+        remote_static: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        if cert.len() != CERT_LEN || cert[..32] != self.network {
+            return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
+        }
+        let public: [u8; 32] = cert[32..64].try_into().expect("length checked");
+        let begin = u64::from_be_bytes(cert[96..104].try_into().expect("length checked"));
+        let end = u64::from_be_bytes(cert[104..112].try_into().expect("length checked"));
+        if begin > now || end <= now || remote_static != &cert[64..96] {
+            return Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"));
+        }
+        let mut input = b"mesh-cert-v1\0".to_vec();
+        input.extend(&cert[..112]);
+        if self.verify(public, &input, &cert[112..])? != expected {
+            return Err(Error::Invalid("IDENTITY_MISMATCH"));
+        }
+        if !self.member(&expected)?.data {
+            return Err(Error::Invalid("DATA_DENIED"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn certificate_tamper_expiry_and_trust() {
+        let a = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(a.public(), false, true);
+        let cert = a.certificate(trust.network, 10, 100);
+        assert_eq!(cert.len(), 176);
+        trust
+            .verify_certificate(&cert, a.id(), &a.public_dh, 10)
+            .unwrap();
+        assert!(
+            trust
+                .verify_certificate(&cert, a.id(), &a.public_dh, 100)
+                .is_err()
+        );
+        assert!(
+            trust
+                .verify_certificate(&cert, a.id(), &[0; 32], 10)
+                .is_err()
+        );
+        let mut bad = cert.clone();
+        bad[80] ^= 1;
+        assert!(
+            trust
+                .verify_certificate(&bad, a.id(), &bad[64..96], 10)
+                .is_err()
+        );
+        trust.members.clear();
+        assert!(
+            trust
+                .verify_certificate(&cert, a.id(), &a.public_dh, 10)
+                .is_err()
+        );
+        assert_ne!(node_id(&a.public()), network_id(&a.public()));
+    }
+}

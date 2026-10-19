@@ -71,7 +71,7 @@ pub fn classify(frame: &[u8]) -> FrameKind {
         && frame[0] & 0xc0 == 0
         && frame[4..8] == [0x21, 0x12, 0xa4, 0x42]
         && u16::from_be_bytes([frame[2], frame[3]]) as usize + 20 == frame.len()
-        && (frame.len() - 20) % 4 == 0
+        && (frame.len() - 20).is_multiple_of(4)
     {
         FrameKind::Stun
     } else {

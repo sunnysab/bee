@@ -1,0 +1,62 @@
+# E4 实现 ABI：wire draft 1
+
+本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05；只适用于 M0–M2 受控实验。不覆盖公网逐包入口认证、TUN、PMTU、NAT 发现或持久身份管理。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
+
+## DATA、身份和密码学
+
+- DATA header 与草案 §4 完全相同。统一整帧上限 65535B，UDP 实验应用上限 1200B；内部 IP 必须完整。0x11 之外的 DATA 类型拒绝。
+- NodeID/NetworkID 使用草案域串 BLAKE3。
+- 证书：`network[32], ed25519_public[32], noise_static[32], not_before:u64, not_after:u64, signature[64]`（176B）。签名输入 `"mesh-cert-v1\0" || 前112B`；信任来自本地 Ed25519 allowlist，不能自签即获成员资格。严格 `not_before <= now < not_after`，过期或静态 DH 不匹配拒绝。
+- Noise 套件仅 `Noise_XX_25519_ChaChaPoly_BLAKE2s`。双方由发起方明确指定角色，不强制 NodeID 排序。
+- prologue：`"mesh-noise-xx-v1\0" || handshake_version:u8=1 || data_version:u8=1 || control_version:u8=1 || network[32] || initiator[32] || responder[32]`。角色由字段顺序绑定。第一条 Noise 消息 payload 为空，第二/三条 payload 为上述证书。
+- `EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]`；`h_final` 是 msg3 完成后的完整 Noise handshake hash。
+- 使用 snow 的标准 Split 导出 i→r、r→i 密钥，不新增 KDF；其 raw-split feature 只为支持草案自定义 AAD（snow transport 不提供该 AAD）。密钥以 zeroize 包装保管；RustCrypto 的密码对象开启 zeroize。
+- AAD 完全按草案 §5.3，direction 0=i→r、1=r→i。nonce `00000000 || counter:u64_le`。每个发送 Session 共享 AtomicU64；接收 Session 的可变借用串行化认证/窗口提交。伪造包不更新窗口；认证成功但内部 IP 非法的 Counter 会被消耗。
+- 发送到 2^32 包或会话 3600 秒必须重新 Noise 握手、新 Epoch、新 Path/Label；没有原地换密钥。旧 Epoch 通过旧 Label 排空；释放最后引用后才删除/清零 Session。实验节点进程重启生成新身份/新 DH/新密钥，不恢复旧 Counter。
+
+## CONTROL
+
+信封、签名范围按草案 §7.1：25B header，186B 最小 signed body，UDP 最大1200B。精确校验 body_len、payload_len、版本、类型、时间、签名、成员；不得保留尾随字节。
+
+- 控制有效期为签发后60秒；未来签发时间最多容忍300秒，但过期时间不延长。
+- sequence 从1单调递增，重传保持签名字节完全不变。实验身份不持久化；未来持久身份必须同时持久化序号或设计经认证的 boot 实例域。
+- MessageID 去重缓存最多4096个未过期条目，满时拒绝而非驱逐 live 条目；同 origin+ID 不同签名字节拒绝。序号允许4096范围乱序，过旧拒绝；幂等最终由 PathID/generation 和握手ID保证。
+- ACK 为逐跳传输确认，recipient 是实际上一跳（不一定是原始签名者），被确认的ID是原信封ID；不等于业务状态成功。ACK 和 PROBE_ACK 不再 ACK。READY 证明状态提交。
+- 默认 hop_limit=8；转发仅减 hop_limit，不改签名体。预设 NodeID→下一跳控制路由不依赖 DATA Label。
+
+Payload 字段按下列顺序编码，无额外 padding；固定数组无长度前缀：
+
+| code | 字段 |
+|---|---|
+|01 SIGNAL|handshake_id[16], step:u8(1..3), noise_len:u16, noise[noise_len<=512]|
+|02 SESSION_READY|handshake_id[16], epoch[16]|
+|03 CANDIDATE|candidate_id[16], transport:u8, address, expires:u64；transport1=IPv4[4]+port:u16，2=IPv6[16]+port:u16+scope:u32|
+|04/05 PROBE/ACK|candidate_id[16], epoch[16], challenge[16]|
+|06 REQUEST|path[16], generation:u32, epoch[16], source[32], target[32], count:u8, hops[count][32], lease:u16, policy_hint:u16=0|
+|07 OFFER|path[16], hop_index:u8, input_label:u16, downstream_node[32], downstream_label:u16, generation:u32|
+|08 COMMIT|path[16], generation:u32|
+|09 READY|path[16], generation:u32, granted_lease:u16, request_message_id[16]|
+|0A ABORT|path[16], generation:u32, reason:u16|
+|0B RELEASE|path[16], generation:u32|
+|0C REFRESH|path[16], generation:u32, requested_lease:u16|
+|0F ACK|message_id[16]|
+|11 ERROR|message_id[16], reason:u16|
+
+REQUEST 明确补上草案缺少的 generation；READY 增加 request_message_id，关联 COMMIT/REFRESH，防止旧 READY 延长新刷新租约。generation 非0，PathID 非0且每次重建随机新值；同 PathID 内容和 generation 不可变，旧世代不得替换已有事务。
+
+## 路径事务
+
+- hops 含源、目标，2..8，无重复；lease 1..600秒，不协商，READY 必须回显请求值。全链成员/Relay ACL 检查；每节点验证相邻链段，端点验证对应 Session/Epoch。
+- REQUEST/COMMIT/REFRESH/RELEASE 为 source 端到端签名，recipient=target；中间跳按有序 hops 处理并转发原信封。RELEASE 仅 source 有权发起。
+- OFFER 每个接收方签署自己的标签决定，recipient=上一个hop。只接受来自下一个hop且 hop_index 正确的 OFFER；终点 OFFER 下游 NodeID/label 均为0，其他 OFFER 下游必须是 hops 中紧接的节点且 label 非0。不要求 source 验证完整 OFFER 签名链，终点签署 READY。恶意中继仍可拒绝服务，此设计不承诺可信转发。
+- 每跳本地 ACTIVE 后才向下游转发 COMMIT；终点本地 ACTIVE 后返回自己的 READY，recipient=source。READY 回程逐跳验证同一 PathID/generation，不得伪造为中继的 READY。source 必须匹配等待中的 COMMIT/REFRESH message_id 后才启用/续租出站 Path。
+- 所有租约/安装超时使用本地单调秒。源端 deadline=发出 COMMIT/REFRESH 的单调时刻+lease，不以收到 READY 的时刻延后，确保不会晚于下游授权期限。
+- 安装/等待 READY 超时10秒则 ABORT；source 每20秒刷新（短租约用 lease/3，至少1秒）。任一 ACL/邻接/租约失效立即停止使用；不得靠重复包重新激活已释放事务。
+- Draining 可转发/接收在途旧包，但仍受原租约约束；120秒后 Quarantine，再120秒后 Free。过期/撤权调用 revoke，立即停止 DATA，仍保留隔离槽位。Pending 不接收 DATA。
+- 允许路径上的任意节点报告 ABORT，仅沿该路径传播；只清理该 Path，不删除共享 Session。缺邻接/无标签/状态错误均可失败；不能先 ACK 就声称业务成功。
+
+## 受控 UDP 与证据范围
+
+预设对等 socket，只有验证签名的直接 PROBE/ACK 挑战完成后标记邻接可用。DATA remote socket→NodeID 只用于受控实验的 ingress 约束，**不提供逐包抗伪造证明**。输入/输出令牌桶、签名验证频率、握手/路径/重传/诊断队列设硬上限；不开放公网 Relay。候选不因控制面签名自动变为已验证邻接，探测仅允许本地配置的目标地址，避免签名反射。
+
+loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、双向 AEAD、重传和故障状态；不能证明 R 无公网入口的 NAT 拓扑、运营商打洞成功率或公网安全。
