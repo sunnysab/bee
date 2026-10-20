@@ -3,9 +3,7 @@ use crate::identity::{Identity, Trust};
 use crate::{EpochId, Error, NodeId, PathId, Result, random};
 use std::collections::BTreeMap;
 
-pub const UDP_MAX: usize = 1200;
-pub const HEADER: usize = 25;
-pub const BODY_MIN: usize = 186;
+pub use mesh_wire::envelope::{BODY_MIN, HEADER_LEN as HEADER, UDP_MAX};
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CACHE: usize = 4096;
 
@@ -482,6 +480,10 @@ fn encode(
     id: PathId,
     sequence: u64,
 ) -> Result<Vec<u8>> {
+    let announce = matches!(payload.code(), 13 | 14 | 16);
+    if announce != (recipient == [0; 32]) {
+        return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
+    }
     let p = payload.encode()?;
     let body_len = BODY_MIN + p.len();
     if HEADER + body_len > UDP_MAX {
@@ -515,57 +517,37 @@ fn signature_input(frame: &[u8]) -> Result<Vec<u8>> {
 }
 impl Envelope {
     pub fn decode(frame: &[u8], trust: &Trust, now: u64) -> Result<Self> {
-        if frame.len() < HEADER + BODY_MIN
-            || frame.len() > UDP_MAX
-            || !frame.starts_with(b"MCTL")
-            || frame[4] != 1
-            || frame[6] == 0
-        {
-            return Err(Error::Invalid("BAD_CONTROL_HEADER"));
-        }
-        let len = u16::from_be_bytes([frame[7], frame[8]]) as usize;
-        if len + HEADER != frame.len() {
-            return Err(Error::Invalid("BAD_LENGTH"));
-        }
-        let mut c = Cursor(&frame[9..]);
-        let id = c.array()?;
-        if c.array::<32>()? != trust.network {
+        let parsed = mesh_wire::envelope::SignedFrame::decode(frame, UDP_MAX)?;
+        if *parsed.network != trust.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
         }
-        let public = c.array()?;
-        let recipient = c.array()?;
-        let sequence = c.u64()?;
-        let issued = c.u64()?;
-        let expires = c.u64()?;
-        let n = c.u16()? as usize;
-        if sequence == 0
-            || expires <= now
-            || issued > now.saturating_add(300)
-            || expires <= issued
-            || expires.saturating_sub(issued) > 60
+        if parsed.sequence == 0
+            || parsed.expires <= now
+            || parsed.issued > now.saturating_add(300)
+            || parsed.expires <= parsed.issued
+            || parsed.expires - parsed.issued > 300
         {
             return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
         }
-        let payload_bytes = c.take(n)?;
-        let signature = c.take(64)?;
-        if !c.0.is_empty() {
-            return Err(Error::Invalid("BAD_LENGTH"));
-        }
-        let input = signature_input(&frame[..frame.len() - 64])?;
-        let origin = trust.verify(public, &input, signature)?;
-        let payload = Payload::decode(frame[5], payload_bytes)?;
+        let origin = trust.verify(
+            *parsed.origin_public,
+            &parsed.signature_input(),
+            parsed.signature,
+        )?;
+        let payload = Payload::decode(parsed.header.message_type, parsed.payload)?;
         Ok(Self {
-            id,
+            id: parsed.header.message_id,
             origin,
-            recipient,
-            sequence,
-            expires,
-            hop_limit: frame[6],
+            recipient: *parsed.recipient,
+            sequence: parsed.sequence,
+            expires: parsed.expires,
+            hop_limit: parsed.header.hop_limit,
             payload,
         })
     }
     pub fn forward(frame: &[u8]) -> Result<Vec<u8>> {
-        if frame.len() < HEADER || frame[6] <= 1 {
+        mesh_wire::envelope::SignedFrame::decode(frame, mesh_wire::envelope::STREAM_MAX)?;
+        if frame[6] <= 1 {
             return Err(Error::Invalid("CONTROL_TTL"));
         }
         let mut out = frame.to_vec();
@@ -761,6 +743,50 @@ mod tests {
             let mut long = b;
             long.push(0);
             assert!(Payload::decode(p.code(), &long).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod envelope_vectors {
+    use super::*;
+
+    #[test]
+    fn published_ack_signature_uses_exact_received_bytes() {
+        let hex = "4d43544c010f0800cd000102030405060708090a0b0c0d0e0f111111111111111111111111111111111111111111111111111111111111111103a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b822222222222222222222222222222222222222222222222222222222222222220000000000000001000000006553f100000000006553f22c0013aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000daabe166e67c3835ff67d648ed6692c03b5289a06fc7cbd678615b8742c746dc8b4321339f4fdfe6e64c18b6d22f7bb71dd4ec2b9a08fd186930f84a5c8c0109";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|n| u8::from_str_radix(&hex[n..n + 2], 16).unwrap())
+            .collect();
+        let frame = mesh_wire::envelope::SignedFrame::decode(&bytes, UDP_MAX).unwrap();
+        assert_eq!(bytes.len(), 230);
+        assert_eq!(frame.payload, [[0xaa; 16].as_slice(), &[0, 0, 0]].concat());
+        let signer = Identity::fixture(std::array::from_fn(|i| i as u8), [0; 32], [0; 32]);
+        assert_eq!(signer.public(), *frame.origin_public);
+        assert_eq!(signer.sign(&frame.signature_input()), *frame.signature);
+        let mut trust = Trust::new([0x11; 32]);
+        trust.add(signer.public(), true, true);
+        trust
+            .verify(
+                *frame.origin_public,
+                &frame.signature_input(),
+                frame.signature,
+            )
+            .unwrap();
+        let mut forwarded = bytes.clone();
+        forwarded[6] -= 1;
+        let forwarded = mesh_wire::envelope::SignedFrame::decode(&forwarded, UDP_MAX).unwrap();
+        assert_eq!(frame.signature_input(), forwarded.signature_input());
+        for index in [5, 9, 25, 57, 89, 121, 129, 137, 147, 166] {
+            let mut bad = bytes.clone();
+            bad[index] ^= 1;
+            if let Ok(bad) = mesh_wire::envelope::SignedFrame::decode(&bad, UDP_MAX) {
+                assert!(
+                    trust
+                        .verify(*bad.origin_public, &bad.signature_input(), bad.signature)
+                        .is_err()
+                );
+            }
         }
     }
 }

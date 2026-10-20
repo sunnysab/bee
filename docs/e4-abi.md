@@ -83,3 +83,9 @@ Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未�
 `Handshake::new` 建立 EndToEnd，`new_neighbor` 建立 NeighborAuth；二者使用不同的认证 prologue。Neighbor msg2/msg3 的32B随机贡献只存在于Noise加密Payload，握手成功且身份绑定验证后才派生Hop keys。`finish`和`finish_neighbor`拒绝互换模式，Neighbor不生成可用于AB业务DATA的Session。成员身份认证与业务DATA权限分开检查；不因建立邻接便授予业务/Relay权限。
 
 当前只在离线握手测试接入Neighbor模式，UDP节点仍只启动EndToEnd。公开控制SIGNAL尚需明确传递/选择Neighbor模式，路径标签也尚未绑定Hop keys；不能据此标记G-S1 key stage全部通过。原固定Noise回归向量因证书域、prologue和Payload变化更新，仍是本实现回归证据，不是独立互操作验证。
+
+## v0.2 迁移：借用式 Envelope 边界
+
+`mesh_wire::envelope` 先检查25B头、两层长度、总帧上限、已注册类型、HopLimit 1..8及广播/定向Recipient规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。UDP上限1200，流承载上限65535。core对原始字节验签、核验成员和时间，再解析Payload；控制有效期接收上限300秒，当前发送默认仍60秒。
+
+补充规范230B ACK向量已独立验证完整签名输入/签名和只减HopLimit不改签名的性质。Payload全量迁移尚在进行，不能把Envelope向量通过等同G-C0通过。
