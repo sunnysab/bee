@@ -11,6 +11,10 @@ bytes 0..3) and the trailing 16-byte HopTag are excluded from the digest, so the
 hash pins the relay-visible Counter plus the end-to-end ciphertext/AEAD tag without
 decrypting anything.
 
+The witness observes R's two interfaces, not forwarding implementation ownership.
+It does not resist malicious processes in the same namespace; the controlled harness
+cross-checks kernel forwarding=0, actual Node forwarding and endpoint deliveries.
+
 What it does not do, and cannot claim: it sends no packet, changes no interface,
 holds no key, and never stores or prints a payload or ciphertext byte. Frames are
 only collected inside one bounded window (13s inside a 14s alarm): collecting all

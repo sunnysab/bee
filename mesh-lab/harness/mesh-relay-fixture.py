@@ -542,6 +542,7 @@ class Fixture:
     def __init__(self):
         self.inner = FIXTURE.Fixture()
         self.seen = {'peak': 0}
+        self.peak_limit = ENV_PEAK
 
     @property
     def processes(self):
@@ -550,7 +551,7 @@ class Fixture:
     def spawn(self, argv, **kwargs):
         if len(self.processes) >= RELAY_CELL_REGISTRATIONS:
             raise FIXTURE.Failure('the dual-NAT relay cell registration budget is exhausted')
-        if sum(item.poll() is None for item in self.processes) >= RELAY_CELL_PEAK:
+        if sum(item.poll() is None for item in self.processes) >= min(self.peak_limit, RELAY_CELL_PEAK):
             raise FIXTURE.Failure('the dual-NAT relay cell concurrent process budget is '
                                   'exhausted')
         process = self.inner.spawn(argv, **kwargs)
@@ -1133,6 +1134,7 @@ def env_verdict(clients, snapshot, traces):
         if not traced['ok']:
             side_problems.extend(f'NAT {side} trace: {item}' for item in traced['problems'])
         detail[side] = {'served': served, 'sent': sent, 'received': received,
+                        'sent_scope': 'observer_global_totals_for_both_sides',
                         'filtering': filter_verdict, 'trace': traced}
         problems.extend(f'{side}: {item}' for item in side_problems)
     return {'ok': not problems, 'problems': problems, 'sides': detail}
@@ -1166,12 +1168,19 @@ def business_trace_verdict(before, after):
         problems.append('the NAT trace did not settle after the business stage')
     counts_before = before.get('counts') or {}
     counts_after = after.get('counts') or {}
+    for phase, counts in (('before', counts_before), ('after', counts_after)):
+        if not isinstance(counts, dict) or any(
+                type(counts.get(key)) is not int or counts[key] < 0
+                for key in MATRIX.TRACE_COUNTERS):
+            problems.append(f'the {phase} trace lacks complete nonnegative integer counts')
+    if problems:
+        return {'ok': False, 'problems': problems, 'delta': None, 'total': counts_after}
     shrank = [key for key in MATRIX.TRACE_COUNTERS
-              if counts_after.get(key, 0) < counts_before.get(key, 0)]
+              if counts_after[key] < counts_before[key]]
     if shrank:
         problems.append(f'the NAT trace counters went backwards: {shrank!r}')
     return {'ok': not problems, 'problems': problems,
-            'delta': {key: counts_after.get(key, 0) - counts_before.get(key, 0)
+            'delta': {key: counts_after[key] - counts_before[key]
                       for key in MATRIX.TRACE_COUNTERS},
             'total': dict(counts_after)}
 
@@ -1378,6 +1387,7 @@ def run_relay_stage(fixture, holders, parent_inode, artifact, witness, actors, p
     an Actor refused its own context, 'protocol' when a proven lab produced a relay
     failure, and None when the whole barrier sequence held.
     """
+    fixture.peak_limit = RELAY_CELL_PEAK
     stages = {'witness_started': False, 'witness_ready': None, 'cross': None,
               'problems': [], 'witness_process': None}
     witness_process = fixture.spawn(ns_argv(holders['relay'], [
@@ -1626,12 +1636,16 @@ def validate_report(report):
         if report.get('cleanup_complete') is not False:
             errors.append('a finalised failing report still says NOT_RUN')
     elif status == 'FAIL' and classification not in ('INVALID_LAB', 'MESH_RELAY_FAILED',
-                                                    'WITNESS_FAILED'):
+                                                    'WITNESS_FAILED', 'CLEANUP_FAILED'):
         errors.append(f'a failing report has the classification {classification!r}')
     elif status == 'BLOCKED' and classification != 'INSUFFICIENT_PRIVILEGE':
         errors.append('a blocked report must be classified INSUFFICIENT_PRIVILEGE')
     elif status == 'NOT_TESTED' and classification != 'INTERRUPTED':
         errors.append('an unrun report must be classified INTERRUPTED')
+    if status in ('PASS', 'BLOCKED', 'NOT_TESTED') and not report.get('cleanup_complete'):
+        errors.append('a finalized non-failing report requires complete cleanup')
+    if classification == 'CLEANUP_FAILED' and report.get('cleanup_complete') is not False:
+        errors.append('CLEANUP_FAILED requires actual incomplete cleanup')
     tested = report.get('mesh_protocol_tested')
     if not isinstance(tested, bool):
         errors.append('mesh_protocol_tested must be a boolean')
@@ -2218,6 +2232,14 @@ def trace_checks(checks):
     backwards = dict(after, counts=dict.fromkeys(MATRIX.TRACE_COUNTERS, 1))
     if business_trace_verdict(before, backwards)['ok']:
         checks.append('a NAT trace that went backwards was accepted')
+    for phase in ('before', 'after'):
+        for value in ({}, dict.fromkeys(MATRIX.TRACE_COUNTERS, False)):
+            broken = dict(before if phase == 'before' else after, counts=value)
+            verdict = business_trace_verdict(broken, after) if phase == 'before' else \
+                business_trace_verdict(before, broken)
+            if verdict['ok'] or verdict['delta'] is not None:
+                checks.append(f'{phase} trace missing real counts was invented as zero')
+
 
 
 def io_checks(checks):
@@ -2319,8 +2341,9 @@ def recovery_checks(checks):
         checks.append('a mere process launch was counted as a protocol attempt')
     if mesh_protocol_attempted(dict(report, env={'ok': False})):
         checks.append('an invalid lab was counted as a protocol attempt')
-    for registered, live in ((14, 0), (11, 11)):
+    for registered, live, peak_limit in ((14, 0, 11), (9, 9, 9), (11, 11, 11)):
         gate = Fixture()
+        gate.peak_limit = peak_limit
         entries = [SimpleNamespace(poll=lambda: None) for _ in range(live)]
         entries += [SimpleNamespace(poll=lambda: 0) for _ in range(registered - live)]
         gate.inner = SimpleNamespace(processes=entries, spawn=Mock())
@@ -2332,6 +2355,34 @@ def recovery_checks(checks):
             checks.append('the actual pre-spawn registration/live gate accepted overflow')
         if gate.inner.spawn.called:
             checks.append('a rejected spawn reached the process factory')
+
+
+    gate = Fixture()
+    gate.peak_limit = RELAY_CELL_PEAK
+    entries = [SimpleNamespace(poll=lambda: None) for _ in range(10)]
+    def stub_spawn(*_args, **_kwargs):
+        process = SimpleNamespace(poll=lambda: None)
+        entries.append(process)
+        return process
+    gate.inner = SimpleNamespace(processes=entries, spawn=stub_spawn)
+    gate.spawn(['never-executed'])
+    if gate.seen['peak'] != 11:
+        checks.append('the business phase rejected or miscounted its valid eleventh process')
+    # No actual process exists in these fault tests: verify finalization, not OS cleanup.
+    for interrupted in (False, True):
+        preflight = (Mock(side_effect=KeyboardInterrupt) if interrupted else
+                     Mock(return_value=({'interfaces': ['lo']}, ['INJECTED_CONTEXT'])))
+        with patch.object(FIXTURE, 'preflight', preflight), \
+                patch.object(FIXTURE, 'netns_interfaces', return_value=['lo']), \
+                patch.object(FIXTURE, 'cleanup', return_value={
+                    'reaped': False, 'error': 'INJECTED_CLEANUP'}):
+            failed = smoke()
+        if failed['status'] != 'FAIL' or failed['classification'] != 'CLEANUP_FAILED':
+            checks.append('incomplete cleanup hid under BLOCKED or NOT_TESTED')
+        if interrupted and 'interrupted by operator' not in failed['reason']:
+            checks.append('cleanup failure lost the interruption cause')
+        if validate_report(failed):
+            checks.append('a cleanup failure produced invalid report schema')
 
 
 def self_test():
@@ -2514,10 +2565,8 @@ def smoke():
         report['cleanup_complete'] = complete
         if not report['budget']['ok'] and status in ('PASS', 'NOT_TESTED'):
             status, reason = 'FAIL', '; '.join(report['budget']['problems'])
-        if not complete and status in ('PASS', 'NOT_TESTED'):
-            status, reason = 'FAIL', 'cleanup incomplete'
-        elif not complete and reason:
-            reason = f'{reason}; cleanup incomplete'
+        if not complete:
+            status, reason = 'FAIL', ((reason + '; ') if reason else '') + 'cleanup incomplete'
 
     if status == 'PASS':
         verdict = relay_pass_verdict(report)
@@ -2539,7 +2588,9 @@ def smoke():
     if status == 'PASS':
         report['classification'] = None
     elif status == 'FAIL':
-        if not env_ok:
+        if not report['cleanup_complete']:
+            report['classification'] = 'CLEANUP_FAILED'
+        elif not env_ok:
             report['classification'] = 'INVALID_LAB'
         elif ((report.get('witness_verdict') or {}).get('ok') is not True
               or (report.get('witness_cross') or {}).get('ok') is not True) and all(
