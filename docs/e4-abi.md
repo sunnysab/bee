@@ -1,6 +1,6 @@
 # E4 实现 ABI：wire draft 1
 
-本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05，记录受控E4 ABI、已确认的关键TLV及HopAuth接线。不代表完整公网入口验收，不包含公开Cookie准入、完整资源预算、TUN、PMTU、NAT发现或持久身份管理。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
+本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05，记录受控E4 ABI、已确认的关键TLV及HopAuth接线。包含初步G-S0 Cookie准入及有界资源预算，不代表完整公网部署验收；仍不包含TUN、PMTU、NAT发现或持久身份管理。本文件保留分阶段约束，早期缺项以末尾最新G-S0状态覆盖。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
 
 ## DATA、身份和密码学
 
@@ -79,7 +79,7 @@ loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、�
 
 `mesh_wire::cookie::Retry` 精确编码42B MCK1，拒绝尾随/截断/错误版本；`mesh_core::cookie::CookieKeys` 将 Cookie 绑定 NetworkID、真实源地址/端口、HandshakeID 与10秒时间片，接受当前/上一时间片及当前/上一代key，并提供显式轮换。完整 Cookie/MCK1 与 §7.3 向量一致。
 
-Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未接公网监听器、预算账本或签名/Noise门禁，不构成 G-S0 通过证据；当前运行时仍直接拒绝未知地址。
+Cookie 仅证明该来源曾可收到挑战，不证明成员身份。原语现由下方G-S0监听器接入；逐包响应上界取代地址字节账本，验收证据单独归档。Cookie仍不授予成员资格。
 
 
 ## v0.2 迁移：Neighbor Noise 与 E2E 分离
@@ -155,7 +155,7 @@ Codec和全部调用方使用同一契约；可信实验显式选择EndToEnd/Tru
 
 受控UDP节点支持独立的 `begin_neighbor`，仅对预设且已验证的直接端点启动，不经过Relay。SIGNAL的签名模式决定唯一Noise构造器，并在后续每步匹配HalfOpen模式；SESSION_READY从HandshakeID恢复模式，校验对应E2E Epoch或HopKeyEpoch及完整hash。Neighbor临时key只存在HalfOpen，双方READY确认后才发布到独立Hop registry；不计入业务Session、不授予DATA/Relay权限。
 
-同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch在有界registry中按Label/源路径引用生命周期回收，未绑定认证器的Label不能ACTIVE或收发Hop数据。预设源门禁未改成公网Cookie准入，未知UDP来源仍拒绝。
+同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch在有界registry中按Label/源路径引用生命周期回收，未绑定认证器的Label不能ACTIVE或收发Hop数据。未知UDP来源现按下方G-S0 Cookie门禁处理；未完成Noise/READY不发布动态路由或Hop keys。
 
 ### Label / UDP HopAuth 接线
 
@@ -167,3 +167,17 @@ Codec和全部调用方使用同一契约；可信实验显式选择EndToEnd/Tru
 - 成员撤销/邻接失效事件即时撤销所有包含该节点的本地Path，再处理下一批已排队DATA；不等定时tick才停转发。ABORT发送失败会计数，其他可达方向仍尝试通知，远端失败最终靠租约收敛。
 
 新增真实loopback场景 `hopauth` / `hop_rekey`：双向带HopTag中继、伪造/重放入口不转发、TTL、同AB Counter空间、Neighbor换代新Label并存和隔离后旧key引用释放。仍未完成公网Cookie准入/每IP前缀与每Label预算、自动NAT候选重绑定或外部审计，不标记公网G-S0/G-S1全部通过。
+
+
+## G-S0：公网 UDP 准入（最新）
+
+[完整实施报告](gs0-implementation.md)与[机器证据](evidence/v02-gs0.json)绑定行为提交`c99f397`。154项测试及九CLI场景通过；这是规范定义的初步抗放大/资源Gate，不是公网部署许可。
+
+- 默认监听器先限长度/字节率/全局、IP和前缀包率。未验证来源仅允许直接SIGNAL1：零Cookie单包回复42B MCK1，之前不验签、不创建Noise、Neighbor、Session、路由或Label；非零Cookie先验证再成员验签/Noise。仅限速桶可有界保存。
+- 每请求最多同步一个Retry，强制response<=3*request且不缓存/重传，逐包相加证明每源累计上界。错误Network/非法DATA/未知Label无逐包回应；资源满DROP，绝不切TrustedLab。
+- key独立CSPRNG、单调60秒轮换；漏两个周期则重建，只接受当前/上一10秒桶。客户端保持Noise1/HID重签，匹配目的tuple/未完成事务且最多两次；MCK1不恢复旧链路，后续签名/Noise/双方READY不可省。
+- 动态Neighbor只作有界临时预留，10秒未完成回收；双方READY后才发布动态控制路由与Hop keys。不覆盖预设路由，不因一个transport到期重置E2E Counter；新tuple仍须后续重绑定协议。
+- Limits本地配置Neighbor/握手及每Peer并发/Session/Path/Label/队列/缓存/IP前缀/内存。默认IP1024、前缀256，前缀IPv4 /24和IPv6 /64；IPv4-mapped IPv6合并速率键。只在空闲且能够补满信用后GC，不驱逐live状态重置突发。内存为保守协议预留，不是进程/内核RSS配额。
+- 公网启动使用begin_neighbor，probe_all不对未经证明的tuple先验签。IPv4/IPv6各需证明；Node可变paths入口收窄为内部字段，避免绕过预算。12B DATA、Cookie字节、Hop KDF/Tag及PATH迁移保持不变。
+
+前述“未接公网Cookie/预算”的段落描述较早迁移阶段；最新事实以本节为准。仍无真实公网/raw-IP压力或独立审查，完整G-S1/自动重绑定未验收，**禁止部署公网Relay**。

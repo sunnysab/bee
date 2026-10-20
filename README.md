@@ -7,7 +7,7 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 - 固定 12B DATA header、28B header+tag 开销；接收方本地 Label、逐跳改 Label/TTL，Relay 不持有端到端密钥。
 - Ed25519 allowlist + 签名 X25519 绑定证书、Noise XX；共享 Counter、4096 replay window、独立方向密钥、新握手/新标签的 Epoch 更替。
 - v0.2确定性签名控制编码、严格TLV、有限重传和MessageID去重；REQUEST/OFFER/COMMIT/READY、刷新/释放/失败清理、租约与标签隔离。
-- 预设 UDP socket 邻接，以签名挑战验证双向可达；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
+- UDP邻接默认Cookie先于签名/Noise，双方READY后发布Hop keys；显式loopback可信实验保留签名挑战；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
 - 运行时限制输入/输出字节率、签名验证率、握手、路径、Session、重传、响应缓存及应用接收队列。
 
 正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。已运行的测试、实验原始输出和未覆盖场景见 [`docs/e4-results.md`](docs/e4-results.md)。
@@ -59,9 +59,9 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 
 ## 安全限制与未实现项目
 
-- **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；但公开Cookie准入、完整每IP/前缀/Label预算、自动重绑定和独立安全审查仍未完成。不能把已认证邻接等同于无条件中继授权。
+- **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，但真实公网压力、自动重绑定、完整G-S1和独立安全审查仍未完成。不能把已认证邻接等同于无条件中继授权。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
-- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已有独立原语，尚未接公开来源准入；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
+- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
 - 没有 NAT/STUN 客户端、自动拓扑/Gossip、TCP/TLS/WSS、TUN、PMTU/分片、流级调度、DNS/服务/联邦或单流聚合。帧分类器识别 STUN 不等于实现 NAT 发现。
 - 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
