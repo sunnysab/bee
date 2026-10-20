@@ -1117,3 +1117,27 @@ mod hop_transport_tests {
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     }
 }
+
+#[cfg(test)]
+mod trusted_scope_tests {
+    use super::*;
+    #[test]
+    fn trusted_lab_cannot_bind_or_target_public_and_wildcard_addresses() {
+        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+            let identity = Identity::generate().unwrap();
+            let mut trust = Trust::new([1; 32]);
+            trust.add(identity.public(), true, true);
+            assert!(matches!(
+                Node::bind_trusted_lab(identity, trust, &[address.parse().unwrap()]),
+                Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"))
+            ));
+        }
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let peer = nodes[1].id();
+        assert!(
+            nodes[0]
+                .add_peer(peer, vec!["192.0.2.1:40000".parse().unwrap()])
+                .is_err()
+        );
+    }
+}

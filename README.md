@@ -80,3 +80,5 @@ cargo run -p mesh-lab -- --json all > results.jsonl 2> readable.log
 这是工件采集起点，尚不是新 Gate 的完整验收：真实耗时、性能使用 `null`，逐Path记录包含实际标签、generation和端点Epoch，NAT 字段明确未测；模拟时钟不得解释为真实性能。`serde_json` 用于可靠编码，不手写字符串转义。
 
 计数口径：`sent_packets` 仅统计本地产生并发出的业务DATA，`wire_sent_packets` 包含转发和测试注入，`injected_data_packets` 单列原始注入；`drop_reason_counts` 覆盖所有入站数据报。不得将不同口径的数值直接相减来宣称网络丢包率。
+
+`bind_trusted_lab` 只允许loopback监听及目标，避免把可信模式误挂到公网或wildcard。跨主机实验使用默认HopAuth；未来若要放宽到等效认证承载，需单独定义并审查。

@@ -163,6 +163,9 @@ impl Node {
         if addresses.is_empty() || addresses.len() > 2 {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
+        if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
+            return Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"));
+        }
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut sockets = Vec::new();
         for address in addresses {
@@ -229,7 +232,8 @@ impl Node {
             return Err(Error::Invalid("BAD_NEIGHBOR"));
         }
         for address in &addresses {
-            if address.port() == 0
+            if (!self.require_hop_auth && !address.ip().is_loopback())
+                || address.port() == 0
                 || address.ip().is_unspecified()
                 || address.ip().is_multicast()
                 || self
