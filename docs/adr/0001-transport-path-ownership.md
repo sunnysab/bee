@@ -67,3 +67,10 @@ Node默认LoopbackLab，监听/Peer/入站来源均限制loopback。隔离NAT fi
 - 先独立模块后Node集成增加一次验收边界，但避免并行改核心入口。raw-IP可在user/net namespace中取得权限，不等于已通过安全场景；任何隔离准备失败标BLOCKED。
 
 受控公网许可与生产许可分别保持false；新建公共DTO或一个单测通过不能关闭G-S1。小包等待挑战信用、表满拒绝和调度缓存到限行为必须如实报告，不以失败降级改善连通率。
+
+
+## 实际socket契约补充
+
+运行时Endpoint是(remote address, local socket index)，Datagram在签名/缓存时固定它。poll、Cookie、Neighbor HalfOpen、Probe challenge及READY都使用真实index；本进程socket最多2个，Peer初始remote最多2个，验证对最多4个。Received.socket是实际收包index，供外层地址族与路径证据核对。便捷测试适配器调用同一生产校验核心，不以cfg(test)隐藏安全检查。
+
+默认begin_neighbor_at保留显式remote选择；同族多网卡可用begin_neighbor_on选定本地socket。重绑定必须继续核验local地址/index与当前Epoch、源tuple，不以“同family第一个socket”代替。transport key仍属Neighbor/Epoch，不改KDF。

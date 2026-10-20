@@ -64,15 +64,23 @@ impl Bucket {
 }
 struct Neighbor {
     endpoints: BTreeMap<SocketAddr, u64>,
+    validated: BTreeMap<(usize, SocketAddr), u64>,
     dynamic: bool,
     input: Bucket,
     output: Bucket,
     signatures: Bucket,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Endpoint {
+    address: SocketAddr,
+    socket: usize,
+}
+
 #[derive(Clone)]
 struct Datagram {
     next: NodeId,
     address: SocketAddr,
+    socket: usize,
     bytes: Vec<u8>,
 }
 struct Pending {
@@ -88,12 +96,14 @@ struct HalfOpen {
     state: Option<Handshake>,
     expected_epoch: Option<EpochId>,
     initiator: bool,
+    socket: usize,
     cookie_retries: u8,
     expires: u64,
 }
 struct Challenge {
     peer: NodeId,
     address: SocketAddr,
+    socket: usize,
     value: [u8; 16],
     path: PathId,
     candidate: u32,
@@ -125,6 +135,8 @@ pub struct Stats {
     pub drop_reasons: BTreeMap<&'static str, u64>,
 }
 pub struct Received {
+    /// Index of the actual receiving UDP socket, not inferred from the inner packet.
+    pub socket: usize,
     pub peer: NodeId,
     pub epoch: EpochId,
     pub packet: Vec<u8>,
@@ -335,6 +347,7 @@ impl Node {
             id,
             Neighbor {
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
+                validated: BTreeMap::new(),
                 dynamic: false,
                 input: Bucket::new(1 << 20, 1 << 20),
                 output: Bucket::new(1 << 20, 1 << 20),
@@ -407,8 +420,55 @@ impl Node {
             .copied()
             .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))
     }
+    fn udp_endpoint(&self, next: NodeId, address: SocketAddr) -> Result<Endpoint> {
+        let known = self.neighbors.get(&next).and_then(|n| {
+            n.validated
+                .iter()
+                .filter(|((_, remote), _)| *remote == address)
+                .max_by_key(|(_, until)| *until)
+                .map(|((socket, _), _)| *socket)
+        });
+        let socket = known
+            .or_else(|| {
+                self.sockets.iter().position(|s| {
+                    s.local_addr()
+                        .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
+                })
+            })
+            .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+        Ok(Endpoint { address, socket })
+    }
+    fn validate_transport(&mut self, peer: NodeId, endpoint: Endpoint, until: u64) -> Result<()> {
+        let n = self
+            .neighbors
+            .get_mut(&peer)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        let deadline = n
+            .endpoints
+            .get_mut(&endpoint.address)
+            .ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+        if n.validated.len() >= 4
+            && !n
+                .validated
+                .contains_key(&(endpoint.socket, endpoint.address))
+        {
+            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
+        }
+        *deadline = (*deadline).max(until);
+        n.validated
+            .insert((endpoint.socket, endpoint.address), until);
+        Ok(())
+    }
     fn transmit(&mut self, packet: &Datagram, now: u64) -> Result<()> {
-        self.transmit_bytes(packet.next, packet.address, &packet.bytes, now)
+        self.transmit_on(
+            packet.next,
+            Endpoint {
+                address: packet.address,
+                socket: packet.socket,
+            },
+            &packet.bytes,
+            now,
+        )
     }
     fn transmit_bytes(
         &mut self,
@@ -417,6 +477,17 @@ impl Node {
         bytes: &[u8],
         now: u64,
     ) -> Result<()> {
+        let endpoint = self.udp_endpoint(next, address)?;
+        self.transmit_on(next, endpoint, bytes, now)
+    }
+    fn transmit_on(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let address = endpoint.address;
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
         if classify(bytes) == FrameKind::Control {
@@ -439,12 +510,11 @@ impl Node {
         }
         let socket = self
             .sockets
-            .iter()
-            .find(|s| {
-                s.local_addr()
-                    .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
-            })
-            .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+            .get(endpoint.socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        if socket.local_addr()?.is_ipv6() != address.is_ipv6() {
+            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+        }
         if socket.send_to(bytes, address)? != bytes.len() {
             return Err(Error::Invalid("PARTIAL_DATAGRAM"));
         }
@@ -460,15 +530,15 @@ impl Node {
         payload: &Payload,
         wall: u64,
         now: u64,
-        address: Option<SocketAddr>,
+        target: Option<Endpoint>,
     ) -> Result<Datagram> {
         self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
-        let address = match address {
-            Some(a) => a,
-            None => self.endpoint(next, now, None)?,
+        let target = match target {
+            Some(target) => target,
+            None => self.udp_endpoint(next, self.endpoint(next, now, None)?)?,
         };
         let bytes =
             self.signer
@@ -479,7 +549,8 @@ impl Node {
         }
         let packet = Datagram {
             next,
-            address,
+            address: target.address,
+            socket: target.socket,
             bytes,
         };
         if payload.needs_ack() {
@@ -548,9 +619,11 @@ impl Node {
                     {
                         return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
                     }
+                    let target = self.udp_endpoint(next, self.endpoint(next, now, None)?)?;
                     let packet = Datagram {
                         next,
-                        address: self.endpoint(next, now, None)?,
+                        address: target.address,
+                        socket: target.socket,
                         bytes,
                     };
                     self.pending.insert(
@@ -599,13 +672,21 @@ impl Node {
                 challenge,
                 candidate: 0,
             };
-            let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(address))?;
+            let packet = self.sign_packet(
+                peer,
+                peer,
+                &payload,
+                wall,
+                now,
+                Some(self.udp_endpoint(peer, address)?),
+            )?;
             let message_id = packet.bytes[9..25].try_into().expect("encoded header");
             self.challenges.insert(
                 id,
                 Challenge {
                     peer,
                     address,
+                    socket: packet.socket,
                     value: challenge,
                     path: [0; 16],
                     candidate: 0,
@@ -632,10 +713,28 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
-        self.begin_handshake_at(peer, Mode::NeighborAuth, wall, now, Some(address))
+        self.begin_handshake_at(peer, Mode::NeighborAuth, wall, now, Some(address), None)
+    }
+    /// Select the actual local socket for an explicitly configured direct Neighbor.
+    pub fn begin_neighbor_on(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> Result<PathId> {
+        self.begin_handshake_at(
+            peer,
+            Mode::NeighborAuth,
+            wall,
+            now,
+            Some(address),
+            Some(socket),
+        )
     }
     fn begin_handshake(&mut self, peer: NodeId, mode: Mode, wall: u64, now: u64) -> Result<PathId> {
-        self.begin_handshake_at(peer, mode, wall, now, None)
+        self.begin_handshake_at(peer, mode, wall, now, None, None)
     }
     fn begin_handshake_at(
         &mut self,
@@ -644,6 +743,7 @@ impl Node {
         wall: u64,
         now: u64,
         address: Option<SocketAddr>,
+        socket: Option<usize>,
     ) -> Result<PathId> {
         if self.handshakes.len() >= self.limits.handshakes
             || (mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
@@ -697,6 +797,20 @@ impl Node {
         };
         let mut state = constructor(&self.identity, &self.trust, peer, true, id, wall)?;
         let noise = state.write()?;
+        let mut target = self.udp_endpoint(next, address)?;
+        if let Some(socket) = socket {
+            if self
+                .sockets
+                .get(socket)
+                .ok_or(Error::Invalid("NO_SOCKET"))?
+                .local_addr()?
+                .is_ipv6()
+                != address.is_ipv6()
+            {
+                return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+            }
+            target.socket = socket;
+        }
         let packet = self.sign_packet(
             next,
             peer,
@@ -709,7 +823,7 @@ impl Node {
             },
             wall,
             now,
-            Some(address),
+            Some(target),
         )?;
         self.transmit(&packet, now)?;
         self.handshakes.insert(
@@ -721,6 +835,7 @@ impl Node {
                 state: Some(state),
                 expected_epoch: None,
                 initiator: true,
+                socket: target.socket,
                 cookie_retries: 0,
                 expires: now + 10000,
             },
@@ -833,6 +948,7 @@ impl Node {
         self.hop_preferred.remove(&peer);
         self.last_maintenance = None;
         if let Some(n) = self.neighbors.get_mut(&peer) {
+            n.validated.clear();
             for until in n.endpoints.values_mut() {
                 *until = 0;
             }
@@ -899,7 +1015,8 @@ impl Node {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 };
-                if let Err(error) = self.datagram(
+                if let Err(error) = self.datagram_at(
+                    socket_index,
                     address,
                     &mut buffer[..n],
                     wall,
@@ -922,6 +1039,7 @@ impl Node {
         self.maintain(wall, now)?;
         Ok(())
     }
+    #[cfg(test)]
     fn datagram(
         &mut self,
         address: SocketAddr,
@@ -930,12 +1048,50 @@ impl Node {
         now: u64,
         require_hop_auth: bool,
     ) -> Result<()> {
+        let socket = self
+            .sockets
+            .iter()
+            .position(|s| {
+                s.local_addr()
+                    .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
+            })
+            .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+        self.datagram_at(socket, address, bytes, wall, now, require_hop_auth)
+    }
+    fn datagram_at(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        require_hop_auth: bool,
+    ) -> Result<()> {
+        let arrival = Endpoint {
+            address,
+            socket: socket_index,
+        };
+        if self
+            .sockets
+            .get(socket_index)
+            .ok_or(Error::Invalid("NO_SOCKET"))?
+            .local_addr()?
+            .is_ipv6()
+            != address.is_ipv6()
+        {
+            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+        }
         let known = self
             .neighbors
             .iter()
             .find(|(_, n)| n.endpoints.contains_key(&address))
             .map(|(id, _)| *id);
-        let validated = known.is_some_and(|peer| self.neighbors[&peer].endpoints[&address] > now);
+        let validated = known.is_some_and(|peer| {
+            self.neighbors[&peer]
+                .validated
+                .get(&(socket_index, address))
+                .is_some_and(|until| *until > now)
+        });
         if require_hop_auth && !validated {
             self.stats.unverified_input_bytes = self
                 .stats
@@ -953,7 +1109,7 @@ impl Node {
         }
         self.admission.packet(address.ip(), now, &self.limits)?;
         if classify(bytes) == FrameKind::Cookie {
-            return self.cookie_retry(address, bytes, wall, now);
+            return self.cookie_retry(arrival, bytes, wall, now);
         }
         let mut initial = false;
         let mut solicited = false;
@@ -982,7 +1138,7 @@ impl Node {
                             && known == Some(h.peer)
                     });
                     waiting && self.pending.values().any(|p| {
-                        if p.packet.address != address { return false; }
+                        if p.packet.address != address || p.packet.socket != socket_index { return false; }
                         let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return false; };
                         matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
                     })
@@ -1019,14 +1175,7 @@ impl Node {
                     {
                         return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
                     }
-                    let socket = self
-                        .sockets
-                        .iter()
-                        .find(|s| {
-                            s.local_addr()
-                                .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
-                        })
-                        .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+                    let socket = &self.sockets[socket_index];
                     if socket.send_to(&retry, address)? != retry.len() {
                         return Err(Error::Invalid("PARTIAL_DATAGRAM"));
                     }
@@ -1153,6 +1302,7 @@ impl Node {
                             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
                             .decrypt(&bytes[..data_len])?;
                         self.inbox.push_back(Received {
+                            socket: socket_index,
                             peer: source,
                             epoch,
                             packet,
@@ -1259,7 +1409,7 @@ impl Node {
                         },
                         wall,
                         now,
-                        Some(address),
+                        Some(arrival),
                     );
                     let result = ack.and_then(|ack| {
                         self.transmit(&ack, now)?;
@@ -1273,7 +1423,7 @@ impl Node {
                         }
                     }
                 }
-                let result = self.control(&envelope, peer, address, bytes, wall, now);
+                let result = self.control_at(&envelope, peer, arrival, bytes, wall, now);
                 match result {
                     Ok(packets) => outputs.extend(packets),
                     Err(error) => {
@@ -1298,13 +1448,7 @@ impl Node {
                 let mut initial_ack = None;
                 let mut response_error = None;
                 if initial || solicited {
-                    *self
-                        .neighbors
-                        .get_mut(&peer)
-                        .expect("authenticated")
-                        .endpoints
-                        .get_mut(&address)
-                        .expect("verified tuple") = now.saturating_add(60_000);
+                    self.validate_transport(peer, arrival, now.saturating_add(60_000))?;
                     self.policy.live_neighbors.insert(peer);
                     if initial {
                         match self.sign_packet(
@@ -1316,7 +1460,7 @@ impl Node {
                             },
                             wall,
                             now,
-                            Some(address),
+                            Some(arrival),
                         ) {
                             Ok(ack) => {
                                 outputs.push(ack.clone());
@@ -1349,6 +1493,7 @@ impl Node {
             _ => Err(Error::Invalid("UNSUPPORTED_DATAGRAM")),
         }
     }
+    #[cfg(test)]
     fn control(
         &mut self,
         e: &Envelope,
@@ -1358,6 +1503,19 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Vec<Datagram>> {
+        let endpoint = self.udp_endpoint(ingress, address)?;
+        self.control_at(e, ingress, endpoint, raw, wall, now)
+    }
+    fn control_at(
+        &mut self,
+        e: &Envelope,
+        ingress: NodeId,
+        endpoint: Endpoint,
+        raw: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<Datagram>> {
+        let address = endpoint.address;
         match &e.payload {
             Payload::Ack { id, .. } => {
                 if e.recipient != self.id() || e.origin != ingress {
@@ -1396,7 +1554,7 @@ impl Node {
                     port,
                     ip,
                 };
-                let packet = self.sign_packet(ingress, ingress, &ack, wall, now, Some(address))?;
+                let packet = self.sign_packet(ingress, ingress, &ack, wall, now, Some(endpoint))?;
                 self.transmit(&packet, now)?;
                 Ok(vec![packet])
             }
@@ -1415,6 +1573,7 @@ impl Node {
                     || e.origin != ingress
                     || c.peer != ingress
                     || c.address != address
+                    || c.socket != endpoint.socket
                     || c.value != *challenge
                     || c.path != *path
                     || c.candidate != *candidate
@@ -1425,13 +1584,7 @@ impl Node {
                 let message_id = c.message_id;
                 self.pending.remove(&message_id);
                 self.challenges.remove(id);
-                *self
-                    .neighbors
-                    .get_mut(&ingress)
-                    .expect("known peer")
-                    .endpoints
-                    .get_mut(&address)
-                    .expect("known address") = now + 60_000;
+                self.validate_transport(ingress, endpoint, now.saturating_add(60_000))?;
                 self.policy.live_neighbors.insert(ingress);
                 Ok(Vec::new())
             }
@@ -1480,7 +1633,7 @@ impl Node {
                     }
                     return self.effects(vec![Effect::Forward { next }], Some(raw), wall, now);
                 }
-                self.signal_at(e, wall, now, Some(address))
+                self.signal_at(e, wall, now, Some(endpoint))
             }
             p if p.path().is_some() => {
                 let neighbors = self.links(now);
@@ -1506,7 +1659,7 @@ impl Node {
         e: &Envelope,
         wall: u64,
         now: u64,
-        address: Option<SocketAddr>,
+        address: Option<Endpoint>,
     ) -> Result<Vec<Datagram>> {
         match &e.payload {
             Payload::Signal {
@@ -1567,6 +1720,7 @@ impl Node {
                                 state: Some(state),
                                 expected_epoch: None,
                                 initiator: false,
+                                socket: address.map_or(0, |target| target.socket),
                                 cookie_retries: 0,
                                 expires: now + 10000,
                             },
@@ -1587,6 +1741,8 @@ impl Node {
                         if h.peer != e.origin
                             || h.initiator != (*step == 2)
                             || h.mode != *mode
+                            || (h.mode == Mode::NeighborAuth
+                                && address.is_some_and(|a| a.socket != h.socket))
                             || h.expires <= now
                         {
                             return Err(Error::Invalid("BAD_HANDSHAKE_ROLE_OR_MODE"));
@@ -1648,7 +1804,7 @@ impl Node {
                                 .filter(|address| {
                                     self.neighbors
                                         .get(&e.origin)
-                                        .is_some_and(|n| n.endpoints.contains_key(address))
+                                        .is_some_and(|n| n.endpoints.contains_key(&address.address))
                                 })
                                 .map(|_| e.origin)
                         })
@@ -1657,7 +1813,7 @@ impl Node {
                 let reply_address = address.filter(|a| {
                     self.neighbors
                         .get(&next)
-                        .is_some_and(|n| n.endpoints.contains_key(a))
+                        .is_some_and(|n| n.endpoints.contains_key(&a.address))
                 });
                 let packet = if *step == 1 || *mode == Mode::NeighborAuth {
                     self.sign_packet(next, e.origin, &response, wall, now, reply_address)?
@@ -1688,6 +1844,8 @@ impl Node {
                 if h.peer != e.origin
                     || h.expected_epoch != Some(*epoch)
                     || h.expires <= now
+                    || (h.mode == Mode::NeighborAuth
+                        && address.is_some_and(|a| a.socket != h.socket))
                     || *data_version != 1
                     || *control_version != 1
                     || expected_hash != Some(*hash)
@@ -1712,7 +1870,15 @@ impl Node {
                     } else {
                         self.route_next(e.origin)?
                     };
-                    vec![self.send_new(next, e.origin, &e.payload, wall, now)?]
+                    let packet = if mode == Mode::NeighborAuth {
+                        let packet =
+                            self.sign_packet(next, e.origin, &e.payload, wall, now, address)?;
+                        self.transmit(&packet, now)?;
+                        packet
+                    } else {
+                        self.send_new(next, e.origin, &e.payload, wall, now)?
+                    };
+                    vec![packet]
                 } else {
                     Vec::new()
                 };
@@ -1753,7 +1919,7 @@ impl Node {
                 || self
                     .neighbors
                     .get(&p.packet.next)
-                    .and_then(|n| n.endpoints.get(&p.packet.address))
+                    .and_then(|n| n.validated.get(&(p.packet.socket, p.packet.address)))
                     .is_some_and(|t| *t > now);
             if valid {
                 let _ = self.transmit(&p.packet, now);
@@ -1906,11 +2072,12 @@ impl Node {
 
     fn cookie_retry(
         &mut self,
-        address: SocketAddr,
+        endpoint: Endpoint,
         bytes: &[u8],
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        let address = endpoint.address;
         let retry = mesh_wire::cookie::Retry::decode(bytes)?;
         let bucket = wall / 10;
         if retry.cookie == [0; 16]
@@ -1923,16 +2090,22 @@ impl Node {
             .handshakes
             .get(&retry.handshake)
             .ok_or(Error::Invalid("UNSOLICITED_COOKIE_RETRY"))?;
-        if !h.initiator || h.expected_epoch.is_some() || h.expires <= now || h.cookie_retries >= 2 {
+        if !h.initiator
+            || h.socket != endpoint.socket
+            || h.expected_epoch.is_some()
+            || h.expires <= now
+            || h.cookie_retries >= 2
+        {
             return Err(Error::Invalid("COOKIE_RETRY_RESOURCE_LIMITED"));
         }
         let (old_id, pending) = self.pending.iter().find(|(_, p)| {
-            if p.packet.address != address { return false; }
+            if p.packet.address != address || p.packet.socket != endpoint.socket { return false; }
             mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX).is_ok_and(|e|
                 matches!(Payload::decode(e.header.message_type, e.payload), Ok(Payload::Signal {id,step:1,..}) if id == retry.handshake))
         }).ok_or(Error::Invalid("COOKIE_RETRY_WRONG_SOURCE"))?;
         let old_id = *old_id;
         let next = pending.packet.next;
+        let socket = pending.packet.socket;
         if next != h.peer {
             return Err(Error::Invalid("COOKIE_RETRY_NOT_DIRECT"));
         }
@@ -1951,6 +2124,7 @@ impl Node {
         let packet = Datagram {
             next,
             address,
+            socket,
             bytes: encoded,
         };
         self.transmit(&packet, now)?;

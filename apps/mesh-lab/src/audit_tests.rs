@@ -208,3 +208,108 @@ fn member_revocation_purges_signed_transit_control_and_cached_replies() {
             .all(|(origin, _)| *origin != source)
     );
 }
+
+fn multi_socket_pair(server_multi: bool) -> (Node, Node) {
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let mut trust = Trust::new([3; 32]);
+    trust.add(a.public(), true, true);
+    trust.add(b.public(), true, true);
+    let one = ["127.0.0.1:0".parse().unwrap()];
+    let two = [
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.2:0".parse().unwrap(),
+    ];
+    let mut server = Node::bind(a, trust.clone(), if server_multi { &two } else { &one }).unwrap();
+    let mut client = Node::bind(b, trust, if server_multi { &one } else { &two }).unwrap();
+    server
+        .add_peer(client.id(), client.addresses().unwrap())
+        .unwrap();
+    client
+        .add_peer(server.id(), server.addresses().unwrap())
+        .unwrap();
+    (server, client)
+}
+
+#[test]
+fn retry_noise_and_ready_reply_from_the_second_same_family_listener() {
+    let (mut server, mut client) = multi_socket_pair(true);
+    let address = server.addresses().unwrap()[1];
+    client
+        .begin_neighbor_at(server.id(), address, WALL, 0)
+        .unwrap();
+    server.poll(WALL, 0).unwrap();
+    let (len, source) = client.sockets[0].peek_from(&mut [0; 1200]).unwrap();
+    assert_eq!((len, source), (42, address));
+    for _ in 0..32 {
+        client.poll(WALL, 0).unwrap();
+        server.poll(WALL, 0).unwrap();
+    }
+    assert!(server.neighbor_epoch(client.id()).is_some());
+    assert_eq!(
+        server.neighbor_epoch(client.id()),
+        client.neighbor_epoch(server.id())
+    );
+    let client_address = client.addresses().unwrap()[0];
+    assert!(
+        server.neighbors[&client.id()]
+            .validated
+            .contains_key(&(1, client_address))
+    );
+    assert!(
+        !server.neighbors[&client.id()]
+            .validated
+            .contains_key(&(0, client_address))
+    );
+}
+
+#[test]
+fn initiating_on_a_second_local_socket_preserves_the_transaction_binding() {
+    let (mut server, mut client) = multi_socket_pair(false);
+    let address = server.addresses().unwrap()[0];
+    client
+        .begin_neighbor_on(server.id(), 1, address, WALL, 0)
+        .unwrap();
+    for _ in 0..32 {
+        server.poll(WALL, 0).unwrap();
+        client.poll(WALL, 0).unwrap();
+    }
+    assert!(client.neighbor_epoch(server.id()).is_some());
+    assert_eq!(
+        server.neighbor_epoch(client.id()),
+        client.neighbor_epoch(server.id())
+    );
+    assert!(
+        client.neighbors[&server.id()]
+            .validated
+            .contains_key(&(1, address))
+    );
+    assert!(
+        !client.neighbors[&server.id()]
+            .validated
+            .contains_key(&(0, address))
+    );
+}
+
+#[test]
+fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
+    let (server, mut client) = multi_socket_pair(false);
+    let address = server.addresses().unwrap()[0];
+    let hid = client
+        .begin_neighbor_on(server.id(), 1, address, WALL, 0)
+        .unwrap();
+    let mut retry = mesh_wire::cookie::Retry {
+        handshake: hid,
+        bucket: (WALL / 10) as u32,
+        cookie: [1; 16],
+    }
+    .encode()
+    .unwrap();
+    assert!(
+        client
+            .datagram_at(0, address, &mut retry, WALL, 0, true)
+            .is_err()
+    );
+    assert_eq!(client.handshakes[&hid].cookie_retries, 0);
+    assert!(client.neighbors[&server.id()].validated.is_empty());
+}

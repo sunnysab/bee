@@ -117,9 +117,14 @@ fn send(lab: &mut Lab, selected: &Selected, packet: &[u8], now: u64) -> Vec<u8> 
 }
 
 /// Pump until B decrypts exactly one packet with the unchanged A-B Session epoch.
-fn deliver(lab: &mut Lab, packet: &[u8], now: u64) {
+fn deliver(lab: &mut Lab, packet: &[u8], now: u64, selected_kind: TransportKind) {
     pump(&mut lab.nodes, now).unwrap();
     let received = lab.nodes[1].receive_ip().expect("packet was not delivered");
+    assert_eq!(
+        lab.nodes[1].addresses().unwrap()[received.socket].is_ipv6(),
+        selected_kind == TransportKind::Udp6,
+        "outer receive socket must match the selected transport, not the inner IP version"
+    );
     assert_eq!(received.packet.as_slice(), packet);
     assert_eq!(received.peer, lab.nodes[0].id());
     assert_eq!(received.epoch, lab.epoch);
@@ -182,7 +187,7 @@ fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
             let label = *labels.entry(selected.path).or_insert(header.label);
             assert_eq!(label, header.label, "label changed for one path");
             *sent.entry(selected.path).or_insert(0) += 1;
-            deliver(&mut lab, packet, now);
+            deliver(&mut lab, packet, now, selected.kind);
         }
     }
     // One Session, one Counter space, one label per path, no epoch churn.
@@ -240,7 +245,7 @@ fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
     assert_eq!(first.path, lab.v4);
     let frame = send(&mut lab, &first, &packet, now);
     assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
-    deliver(&mut lab, &packet, now);
+    deliver(&mut lab, &packet, now, first.kind);
     // Every transport proof is gone: the selector says so instead of guessing.
     assert!(manager.invalidate(lab.v4, now));
     assert!(manager.invalidate(lab.v6, now));
@@ -272,6 +277,6 @@ fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
         .unwrap();
     let frame = send(&mut lab, &resumed, &packet, resumed_at);
     assert_eq!(DataHeader::decode(&frame).unwrap().counter, 1);
-    deliver(&mut lab, &packet, resumed_at);
+    deliver(&mut lab, &packet, resumed_at, resumed.kind);
     assert_eq!(lab.nodes[0].session_count(), 1);
 }
