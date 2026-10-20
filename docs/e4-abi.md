@@ -1,6 +1,6 @@
 # E4 实现 ABI：wire draft 1
 
-本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05；只适用于 M0–M2 受控实验。不覆盖公网逐包入口认证、TUN、PMTU、NAT 发现或持久身份管理。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
+本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05，记录受控E4 ABI、已确认的关键TLV及HopAuth接线。不代表完整公网入口验收，不包含公开Cookie准入、完整资源预算、TUN、PMTU、NAT发现或持久身份管理。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
 
 ## DATA、身份和密码学
 
@@ -18,7 +18,7 @@
 
 信封、签名范围按草案 §7.1：25B header，186B 最小 signed body，UDP 最大1200B。精确校验 body_len、payload_len、版本、类型、时间、签名、成员；不得保留尾随字节。
 
-- 控制有效期为签发后60秒；未来签发时间最多容忍300秒，但过期时间不延长。
+- 发送默认有效期60秒，接收允许签发到过期最多300秒；未来签发时间最多容忍300秒，但过期时间不延长。
 - sequence 从1单调递增，重传保持签名字节完全不变。实验身份不持久化；未来持久身份必须同时持久化序号或设计经认证的 boot 实例域。
 - MessageID 去重缓存最多4096个未过期条目，满时拒绝而非驱逐 live 条目；同 origin+ID 不同签名字节拒绝。RPC 不使用 Origin 的全局 Sequence 高水位拒绝乱序；通告的记录版本另行管理，不复用 RPC 去重缓存。业务幂等最终由 PathID/generation 和握手ID保证。
 - ACK 为逐跳传输确认，recipient 是实际上一跳（不一定是原始签名者），被确认的ID是原信封ID；不等于业务状态成功。ACK 和 PROBE_ACK 不再 ACK。READY 证明状态提交。
@@ -73,7 +73,7 @@ loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、�
 
 `mesh_core::hop` 按补充规范实现 HKDF-SHA256 方向密钥、HopKeyEpochID 和覆盖完整 DATA 的 16B HMAC-SHA256 HopTag，匹配 §9.3/§10.3 固定向量。验证使用库提供的恒定时间截断比较；密钥和派生临时输入使用清零容器，HMAC/SHA256 开启 zeroize。
 
-这些是独立原语，不代表 Neighbor 已认证，也不代表数据面已接入 HopAuth。调用者必须先验证 Noise 身份/贡献和网络授权，且在 Label/Path 上绑定固定 Epoch。当前 UDP 运行时仍为受控实验模式，不允许公网 Relay。
+单独调用这些原语不代表Neighbor已认证。UDP运行时在验证Noise身份/贡献和双方READY后发布key，再在Label/Path绑定固定Epoch；受控实验通过不等于公网Relay安全认证。
 
 ## v0.2 迁移：无状态 Cookie 原语
 
@@ -86,7 +86,7 @@ Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未�
 
 `Handshake::new` 建立 EndToEnd，`new_neighbor` 建立 NeighborAuth；二者使用不同的认证 prologue。Neighbor msg2/msg3 的32B随机贡献只存在于Noise加密Payload，握手成功且身份绑定验证后才派生Hop keys。`finish`和`finish_neighbor`拒绝互换模式，Neighbor不生成可用于AB业务DATA的Session。成员身份认证与业务DATA权限分开检查；不因建立邻接便授予业务/Relay权限。
 
-当前只在离线握手测试接入Neighbor模式，UDP节点仍只启动EndToEnd。公开控制SIGNAL尚需明确传递/选择Neighbor模式，路径标签也尚未绑定Hop keys；不能据此标记G-S1 key stage全部通过。原固定Noise回归向量因证书域、prologue和Payload变化更新，仍是本实现回归证据，不是独立互操作验证。
+UDP节点通过SIGNAL关键TLV选择Neighbor模式，路径标签通过OFFER绑定Hop keys；仍需公网准入/预算/自动重绑定与外部审查后才能关闭完整G-S1。固定Noise回归向量对应当前证书域、prologue和Payload，是本实现回归证据，不是独立互操作验证。
 
 ## v0.2 迁移：借用式 Envelope 边界
 
@@ -117,14 +117,14 @@ Codec、core签名入口、PathInstaller和受控UDP调用方已迁移为同一P
 - 双方SESSION_READY核对完整握手hash、epoch和版本；发起方收到对端READY后确认一次，响应方收到确认后才公开preferred Session。不把控制ACK当作会话或路径成功。
 - Candidate按Origin+CandidateID作用域保存，先校验整批地址和容量再写入；只允许本地配置的UDP目标，通告不会自动授予邻接可达性。有效期受签名Envelope约束。
 - 中继转发包含未知非关键TLV的原始SignedBody与Signature，不能通过decode/encode丢弃扩展。
-- Neighbor认证还未接入公开SIGNAL模式选择和Label固定HopKeyEpoch绑定；Cookie也未接入公开UDP门禁。G-S0/G-S1仍未通过。
+- Neighbor认证已接SIGNAL模式选择、Label固定HopKeyEpoch及受控UDP转发；公开Cookie门禁、完整预算和自动重绑定尚缺，G-S0/G-S1完整公网验收仍未通过。
 
 
 ## Codec 复审处置
 
 只读复审无阻塞发现。主模型进一步修正了policy_hint：按草案保留完整u16，编码/解码和转发不再强制0。Hint仅作不透明建议，不能授权中继、改变ACL或跳过邻接；同PathID的hint也不可变。普通安装默认发0。
 
-needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；当前运行时先检查预设源、限速、签名，再按消息响应，PATH_PROBE仅回PROBE_ACK。UDP Payload 989B由签名Envelope组装方在写长度前检查，纯Payload Codec支持stream 65324B；增加952/953B噪声对应1200/1201B整帧的边界测试。额外测试覆盖READY混合可选/关键TLV和恰好1024B扩展。
+needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；当前运行时先检查预设源、限速、签名，再按消息响应，PATH_PROBE仅回PROBE_ACK。UDP Payload 989B由签名Envelope组装方在写长度前检查，纯Payload Codec支持stream 65324B；增加947/948B噪声（含新模式TLV）对应1200/1201B整帧的边界测试。额外测试覆盖READY混合可选/关键TLV和恰好1024B扩展。
 
 ## HopAuth 接入准备：共享防重放位图
 
@@ -149,13 +149,13 @@ needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；�
 
 SESSION_READY通过已保存HandshakeID上下文确定模式，不猜测或试用其他模式。SIGNAL增加5B TLV后，UDP最大Noise为947B（Payload989B），stream最大Noise为65282B（Payload65324B）。控制Encoder在写长度前继续执行整帧上限。
 
-本提交先切换Codec和全部调用方：可信实验显式发送EndToEnd/TrustedLab；尚未接入的Neighbor/Hop安装请求直接拒绝。后续提交接入邻接和Label状态，不会在接线前接受无法验证的key epoch。
+Codec和全部调用方使用同一契约；可信实验显式选择EndToEnd/TrustedLab，Hop实验通过认证Neighbor和OFFER绑定key。无法验证的模式/epoch直接拒绝，不回退。
 
 ### Neighbor SIGNAL 运行时接线
 
 受控UDP节点支持独立的 `begin_neighbor`，仅对预设且已验证的直接端点启动，不经过Relay。SIGNAL的签名模式决定唯一Noise构造器，并在后续每步匹配HalfOpen模式；SESSION_READY从HandshakeID恢复模式，校验对应E2E Epoch或HopKeyEpoch及完整hash。Neighbor临时key只存在HalfOpen，双方READY确认后才发布到独立Hop registry；不计入业务Session、不授予DATA/Relay权限。
 
-同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch暂保留在有界registry，后续由Label引用生命周期回收；尚未绑定Label前不允许Hop数据。预设源门禁未改成公网Cookie准入，未知UDP来源仍拒绝。
+同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch在有界registry中按Label/源路径引用生命周期回收，未绑定认证器的Label不能ACTIVE或收发Hop数据。预设源门禁未改成公网Cookie准入，未知UDP来源仍拒绝。
 
 ### Label / UDP HopAuth 接线
 

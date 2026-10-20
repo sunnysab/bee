@@ -70,7 +70,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     eprintln!(
-        "No TUN, NAT traversal or public relay security claims. Per-packet UDP ingress authentication is NOT implemented."
+        "Controlled loopback evidence only; inspect each scenario mode. Public Cookie admission, NAT traversal, TUN and independent security certification remain unavailable."
     );
     if passed {
         std::process::ExitCode::SUCCESS

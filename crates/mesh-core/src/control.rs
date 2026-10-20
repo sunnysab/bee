@@ -377,4 +377,28 @@ mod binding_signature_tests {
         frame[mode] = SessionMode::NeighborAuth as u8;
         assert!(Envelope::decode(&frame, &trust, 100).is_err());
     }
+    #[test]
+    fn changing_signed_offer_epoch_invalidates_signature() {
+        let signer = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(signer.public(), true, true);
+        let payload = Payload::Offer {
+            ingress: IngressMode::HopAuth { epoch: [9; 16] },
+            path: [3; 16],
+            index: 1,
+            label: 42,
+            downstream: [0; 32],
+            downstream_label: 0,
+            generation: 1,
+            action: 1,
+            lease: 60,
+        };
+        let mut frame = ControlSender::default()
+            .encode(&signer, trust.network, [2; 32], &payload, 100)
+            .unwrap();
+        assert!(Envelope::decode(&frame, &trust, 100).is_ok());
+        let epoch = frame.len() - 64 - 16;
+        frame[epoch] ^= 1;
+        assert!(Envelope::decode(&frame, &trust, 100).is_err());
+    }
 }
