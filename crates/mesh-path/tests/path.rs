@@ -3,12 +3,12 @@
 //! The harness plays the runtime: it signs nothing, but it sets `origin` as if the
 //! signature had been checked, forwards `Forward` frames unchanged and rebuilds a
 //! fresh envelope (new message id) for every `New` effect.
-use mesh_core::control::{Envelope, Payload, Request};
+use mesh_core::control::{Envelope, IngressMode, Payload, Request};
 use mesh_core::identity::{Identity, Trust};
 use mesh_core::label::{Ingress, RelayPolicy, State};
 use mesh_core::{EpochId, NodeId, PathId, Result};
 use mesh_path::{Access, Effect, Installer};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EPOCH: EpochId = [9; 16];
 
@@ -21,7 +21,7 @@ struct Sim {
     ids: Vec<NodeId>,
     publics: Vec<[u8; 32]>,
     inst: Vec<Installer>,
-    neighbors: Vec<BTreeSet<NodeId>>,
+    neighbors: Vec<BTreeMap<NodeId, IngressMode>>,
     epochs: Vec<BTreeSet<(NodeId, EpochId)>>,
     frames: Vec<(usize, NodeId, Envelope)>,
     seq: u64,
@@ -47,7 +47,7 @@ impl Sim {
             ids,
             publics,
             inst,
-            neighbors: vec![BTreeSet::new(); count],
+            neighbors: vec![BTreeMap::new(); count],
             epochs: vec![BTreeSet::new(); count],
             frames: Vec::new(),
             seq: 0,
@@ -68,8 +68,8 @@ impl Sim {
 
     fn chain_neighbors(&mut self, chain: &[usize]) {
         for w in chain.windows(2) {
-            self.neighbors[w[0]].insert(self.ids[w[1]]);
-            self.neighbors[w[1]].insert(self.ids[w[0]]);
+            self.neighbors[w[0]].insert(self.ids[w[1]], IngressMode::TrustedLab);
+            self.neighbors[w[1]].insert(self.ids[w[0]], IngressMode::TrustedLab);
         }
     }
 
@@ -266,7 +266,7 @@ fn three_hop_install_reaches_every_hop() {
     let first = sim.inst[1].labels.get(out.label).unwrap();
     assert_eq!(first.ingress, sim.ids[0]);
     match first.action {
-        mesh_core::label::Action::Forward { next, label } => {
+        mesh_core::label::Action::Forward { next, label, .. } => {
             assert_eq!(next, sim.ids[2]);
             assert!(sim.inst[2].labels.get(label).is_ok());
         }
@@ -416,11 +416,10 @@ fn foreign_network_access_is_rejected() {
     local.add(a.public(), true, true);
     let mut inst = Installer::new(a.id(), [1; 32]);
     let other = Trust::new([2; 32]);
-    let empty: BTreeSet<NodeId> = BTreeSet::new();
     let epochs: BTreeSet<(NodeId, EpochId)> = BTreeSet::new();
     let access = Access {
         trust: &other,
-        neighbors: &empty,
+        neighbors: &BTreeMap::new(),
         epochs: &epochs,
     };
     let r = Request {
@@ -465,7 +464,11 @@ fn pending_labels_do_not_accept_data() {
         allow_relay: true,
         live_neighbors: [peer].into(),
     };
-    let ingress = Ingress { network, peer };
+    let ingress = Ingress {
+        network,
+        peer,
+        require_hop_auth: false,
+    };
     assert!(
         sim.inst[2]
             .labels
@@ -1002,4 +1005,76 @@ fn policy_hint_is_opaque_and_immutable_not_a_relay_permission() {
         denied.try_start(0, request, 0),
         Err(mesh_core::Error::Invalid("RELAY_DENIED"))
     ));
+}
+
+#[test]
+fn offered_epoch_and_pending_commit_mode_cannot_drift() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    let peer = sim.ids[1];
+    let expected = IngressMode::HopAuth { epoch: [7; 16] };
+    sim.neighbors[0].insert(peer, expected);
+    let request = sim.request(&[0, 1], pid(40), 1, 60);
+    sim.try_start(0, request, 0).unwrap();
+    let mut offer = Envelope {
+        id: pid(0xc0),
+        origin: peer,
+        recipient: sim.ids[0],
+        sequence: 1,
+        expires: 100,
+        hop_limit: 8,
+        payload: Payload::Offer {
+            ingress: IngressMode::HopAuth { epoch: [8; 16] },
+            path: pid(40),
+            index: 1,
+            label: 42,
+            downstream: [0; 32],
+            downstream_label: 0,
+            generation: 1,
+            action: 1,
+            lease: 60,
+        },
+    };
+    assert!(matches!(
+        sim.try_handle(0, &offer, peer, 0),
+        Err(mesh_core::Error::Invalid("STALE_HOP_EPOCH"))
+    ));
+    assert_eq!(sim.inst[0].active_count(), 0);
+    let Payload::Offer { ingress, .. } = &mut offer.payload else {
+        panic!("offer");
+    };
+    *ingress = expected;
+    let effects = sim.try_handle(0, &offer, peer, 0).unwrap();
+    let Effect::New { payload, .. } = &effects[0] else {
+        panic!("commit");
+    };
+    sim.inst[0].sent(payload, pid(0xc1), 0).unwrap();
+    let Payload::Offer { ingress, .. } = &mut offer.payload else {
+        panic!("offer");
+    };
+    *ingress = IngressMode::TrustedLab;
+    assert!(matches!(
+        sim.try_handle(0, &offer, peer, 0),
+        Err(mesh_core::Error::Invalid("OFFER_MODE_CHANGED"))
+    ));
+    sim.neighbors[0].insert(peer, IngressMode::HopAuth { epoch: [8; 16] });
+    let ready = Envelope {
+        id: pid(0xc2),
+        origin: peer,
+        recipient: sim.ids[0],
+        sequence: 2,
+        expires: 100,
+        hop_limit: 8,
+        payload: Payload::Ready {
+            path: pid(40),
+            generation: 1,
+            lease: 60,
+            request_id: pid(0xc1),
+        },
+    };
+    assert!(matches!(
+        sim.try_handle(0, &ready, peer, 0),
+        Err(mesh_core::Error::Invalid("STALE_HOP_EPOCH"))
+    ));
+    assert_eq!(sim.inst[0].active_count(), 0);
 }

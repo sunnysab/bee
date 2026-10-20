@@ -6,7 +6,7 @@
 //! [`Labels`] stays the only gate between a path transaction and the DATA plane.
 //! `start`/`handle`/`tick`/`release` are idempotent per `path + generation` and
 //! never reallocate a live label.
-use mesh_core::control::{Envelope, Payload, Request};
+use mesh_core::control::{Envelope, IngressMode, Payload, Request};
 use mesh_core::identity::Trust;
 use mesh_core::label::{Action, Binding, Labels};
 use mesh_core::{EpochId, Error, NetworkId, NodeId, PathId, Result};
@@ -42,7 +42,7 @@ pub enum Effect {
 /// Local view the runtime must supply on every state transition.
 pub struct Access<'a> {
     pub trust: &'a Trust,
-    pub neighbors: &'a BTreeSet<NodeId>,
+    pub neighbors: &'a BTreeMap<NodeId, IngressMode>,
     pub epochs: &'a BTreeSet<(NodeId, EpochId)>,
 }
 
@@ -53,6 +53,8 @@ pub struct Outbound {
     pub label: u16,
     pub peer: NodeId,
     pub epoch: EpochId,
+    pub mode: IngressMode,
+    pub generation: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +76,8 @@ struct Path {
     label: Option<u16>,
     /// Intermediate: label the next hop asked for.
     next_label: u16,
+    input_mode: Option<IngressMode>,
+    next_mode: Option<IngressMode>,
     phase: Phase,
     install_at: u64,
     /// Source only: monotonic instant the active outbound lease ends.
@@ -136,6 +140,8 @@ impl Installer {
                 policy_hint: r.policy_hint,
                 label: None,
                 next_label: 0,
+                input_mode: None,
+                next_mode: None,
                 phase: Phase::Pending,
                 install_at: now,
                 deadline: 0,
@@ -217,6 +223,8 @@ impl Installer {
             label,
             peer: p.hops[p.hops.len() - 1],
             epoch: p.epoch,
+            mode: p.next_mode.ok_or(Error::Invalid("NO_EGRESS_MODE"))?,
+            generation: p.generation,
         })
     }
 
@@ -329,6 +337,21 @@ impl Installer {
         effects
     }
 
+    /// Event-driven invalidation must precede the next queued DATA batch.
+    pub fn invalidate(&mut self, peer: NodeId, now: u64) -> Vec<Effect> {
+        let affected: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| p.hops.contains(&peer) && p.phase != Phase::Dead)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut effects = Vec::new();
+        for path in affected {
+            effects.extend(self.abort_path(path, now, REASON_REVOKED));
+        }
+        effects
+    }
+
     /// Paths in the ACTIVE phase; pending and draining paths do not count.
     pub fn active_count(&self) -> usize {
         self.paths
@@ -369,18 +392,7 @@ impl Installer {
             }
             return match p.phase {
                 Phase::Dead | Phase::Draining => Err(Error::Invalid("PATH_DEAD")),
-                _ if index + 1 == r.hops.len() => {
-                    let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
-                    Ok(vec![offer(
-                        &r.hops,
-                        index,
-                        r.path,
-                        label,
-                        0,
-                        r.generation,
-                        r.lease,
-                    )])
-                }
+                _ if index + 1 == r.hops.len() => Ok(vec![self.offer(r.path)?]),
                 _ => Ok(vec![Effect::Forward {
                     next: r.hops[index + 1],
                 }]),
@@ -392,7 +404,14 @@ impl Installer {
                 peer: r.source,
                 epoch: r.epoch,
             };
-            Some(self.allocate(r.path, r.generation, ingress, action, r.lease, now)?)
+            Some(self.allocate(
+                r.path,
+                r.generation,
+                (ingress, access.neighbors[&ingress]),
+                action,
+                r.lease,
+                now,
+            )?)
         } else {
             None
         };
@@ -407,6 +426,8 @@ impl Installer {
                 policy_hint: r.policy_hint,
                 label,
                 next_label: 0,
+                input_mode: Some(access.neighbors[&ingress]),
+                next_mode: None,
                 phase: Phase::Pending,
                 install_at: now,
                 deadline: 0,
@@ -415,15 +436,7 @@ impl Installer {
             },
         );
         match label {
-            Some(label) => Ok(vec![offer(
-                &r.hops,
-                index,
-                r.path,
-                label,
-                0,
-                r.generation,
-                r.lease,
-            )]),
+            Some(_) => Ok(vec![self.offer(r.path)?]),
             None => Ok(vec![Effect::Forward {
                 next: r.hops[index + 1],
             }]),
@@ -465,9 +478,6 @@ impl Installer {
                 p.generation,
             )
         };
-        if *offered_ingress != mesh_core::control::IngressMode::TrustedLab {
-            return Err(Error::Invalid("HOP_BINDING_NOT_READY"));
-        }
         if *generation != stored_gen {
             return Err(Error::Invalid("STALE_GENERATION"));
         }
@@ -503,6 +513,19 @@ impl Installer {
         } else if *downstream != hops[pindex + 2] || *downstream_label == 0 {
             return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
         }
+        let p = &self.paths[path];
+        if let Some(mode) = p.next_mode
+            && mode != *offered_ingress
+        {
+            return Err(Error::Invalid("OFFER_MODE_CHANGED"));
+        }
+        if phase == Phase::Pending
+            && (access.neighbors.get(&up) != Some(offered_ingress)
+                || p.input_mode
+                    .is_some_and(|mode| access.neighbors.get(&hops[pindex - 1]) != Some(&mode)))
+        {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        }
         if let Some(existing) = stored {
             if pindex == 0 {
                 if existing != *label {
@@ -526,19 +549,12 @@ impl Installer {
             if stored_down != *label {
                 return Err(Error::Invalid("OFFER_CHANGED"));
             }
-            return Ok(vec![offer(
-                &hops,
-                pindex,
-                *path,
-                existing,
-                stored_down,
-                *generation,
-                lease,
-            )]);
+            return Ok(vec![self.offer(*path)?]);
         }
         if pindex == 0 {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(*label);
+            p.next_mode = Some(*offered_ingress);
             p.install_at = now;
             let target = hops[n - 1];
             Ok(vec![Effect::New {
@@ -555,10 +571,14 @@ impl Installer {
             let own = self.allocate(
                 *path,
                 *generation,
-                hops[pindex - 1],
+                (
+                    hops[pindex - 1],
+                    self.paths[path].input_mode.expect("inbound path mode"),
+                ),
                 Action::Forward {
                     next,
                     label: *label,
+                    mode: *offered_ingress,
                 },
                 lease,
                 now,
@@ -566,15 +586,8 @@ impl Installer {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(own);
             p.next_label = *label;
-            Ok(vec![offer(
-                &hops,
-                pindex,
-                *path,
-                own,
-                *label,
-                *generation,
-                lease,
-            )])
+            p.next_mode = Some(*offered_ingress);
+            Ok(vec![self.offer(*path)?])
         }
     }
 
@@ -629,6 +642,9 @@ impl Installer {
             return Err(Error::Invalid("EXPIRED"));
         }
         if phase == Phase::Pending {
+            if !self.current_modes(*path, access) {
+                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            }
             self.labels.activate(label, *path, stored_gen, now)?;
             self.labels.refresh(label, now + u64::from(lease), now)?;
             self.paths.get_mut(path).expect("checked").phase = Phase::Active;
@@ -708,6 +724,9 @@ impl Installer {
             return Ok(vec![Effect::Forward {
                 next: hops[pindex - 1],
             }]);
+        }
+        if phase == Phase::Pending && !self.current_modes(*path, access) {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
         }
         let Some((sent_at, _)) = self.paths[path].pending.get(request_id).copied() else {
             // Stale or duplicate READY: it must never extend a newer refresh.
@@ -927,7 +946,7 @@ impl Installer {
         &mut self,
         path: PathId,
         generation: u32,
-        ingress: NodeId,
+        ingress: (NodeId, IngressMode),
         action: Action,
         lease: u16,
         now: u64,
@@ -936,10 +955,81 @@ impl Installer {
             self.network,
             path,
             generation,
-            ingress,
+            ingress.0,
             action,
+            ingress.1,
             now.saturating_add(u64::from(lease)),
         ))
+    }
+
+    fn offer(&self, path: PathId) -> Result<Effect> {
+        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let binding = self.labels.get(label)?;
+        let prev = p.hops[p.index - 1];
+        let terminal = p.index + 1 == p.hops.len();
+        Ok(Effect::New {
+            next: prev,
+            recipient: prev,
+            payload: Payload::Offer {
+                ingress: binding.mode,
+                path,
+                index: p.index as u8,
+                label,
+                downstream: if terminal {
+                    [0; 32]
+                } else {
+                    p.hops[p.index + 1]
+                },
+                downstream_label: p.next_label,
+                generation: p.generation,
+                action: if terminal { 1 } else { 2 },
+                lease: p.lease,
+            },
+        })
+    }
+
+    fn current_modes(&self, path: PathId, access: &Access) -> bool {
+        let p = &self.paths[&path];
+        if p.input_mode
+            .is_some_and(|mode| access.neighbors.get(&p.hops[p.index - 1]) != Some(&mode))
+        {
+            return false;
+        }
+        if p.index + 1 < p.hops.len()
+            && p.next_mode
+                .is_some_and(|mode| access.neighbors.get(&p.hops[p.index + 1]) != Some(&mode))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Includes draining/quarantined labels so retired keys cannot be freed too early.
+    pub fn hop_references(&self) -> BTreeSet<(NodeId, EpochId)> {
+        let mut needed = BTreeSet::new();
+        for p in self.paths.values() {
+            if p.index == 0
+                && matches!(p.phase, Phase::Pending | Phase::Active)
+                && let Some(IngressMode::HopAuth { epoch }) = p.next_mode
+            {
+                needed.insert((p.hops[1], epoch));
+            }
+        }
+        for (_, b) in self.labels.bindings() {
+            if let IngressMode::HopAuth { epoch } = b.mode {
+                needed.insert((b.ingress, epoch));
+            }
+            if let Action::Forward {
+                next,
+                mode: IngressMode::HopAuth { epoch },
+                ..
+            } = b.action
+            {
+                needed.insert((next, epoch));
+            }
+        }
+        needed
     }
 
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
@@ -979,10 +1069,10 @@ impl Installer {
                 return Err(Error::Invalid("RELAY_DENIED"));
             }
         }
-        if index > 0 && !access.neighbors.contains(&r.hops[index - 1]) {
+        if index > 0 && !access.neighbors.contains_key(&r.hops[index - 1]) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
         }
-        if index + 1 < n && !access.neighbors.contains(&r.hops[index + 1]) {
+        if index + 1 < n && !access.neighbors.contains_key(&r.hops[index + 1]) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
         }
         if index == 0 && !access.epochs.contains(&(r.target, r.epoch)) {
@@ -1014,10 +1104,10 @@ impl Installer {
                 Err(_) => return false,
             }
         }
-        if index > 0 && !access.neighbors.contains(&hops[index - 1]) {
+        if index > 0 && !access.neighbors.contains_key(&hops[index - 1]) {
             return false;
         }
-        if index + 1 < n && !access.neighbors.contains(&hops[index + 1]) {
+        if index + 1 < n && !access.neighbors.contains_key(&hops[index + 1]) {
             return false;
         }
         if index == 0 && !access.epochs.contains(&(hops[n - 1], epoch)) {
@@ -1027,38 +1117,6 @@ impl Installer {
             return false;
         }
         true
-    }
-}
-
-fn offer(
-    hops: &[NodeId],
-    index: usize,
-    path: PathId,
-    label: u16,
-    downstream_label: u16,
-    generation: u32,
-    lease: u16,
-) -> Effect {
-    let prev = hops[index - 1];
-    let downstream = if index + 1 == hops.len() {
-        [0; 32]
-    } else {
-        hops[index + 1]
-    };
-    Effect::New {
-        next: prev,
-        recipient: prev,
-        payload: Payload::Offer {
-            ingress: mesh_core::control::IngressMode::TrustedLab,
-            path,
-            index: index as u8,
-            label,
-            downstream,
-            downstream_label,
-            generation,
-            action: if index + 1 == hops.len() { 1 } else { 2 },
-            lease,
-        },
     }
 }
 

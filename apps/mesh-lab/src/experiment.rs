@@ -23,6 +23,17 @@ fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
     Ok(())
 }
 fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
+    setup_mode(count, edges, dual, false)
+}
+fn setup_hop(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
+    setup_mode(count, edges, dual, true)
+}
+fn setup_mode(
+    count: usize,
+    edges: &[(usize, usize)],
+    dual: bool,
+    hop_auth: bool,
+) -> Result<Vec<Node>> {
     let mut identities = Vec::new();
     for _ in 0..count {
         identities.push(Identity::generate()?);
@@ -37,7 +48,12 @@ fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>
         if dual {
             binds.push(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 0)));
         }
-        nodes.push(Node::bind(id, trust.clone(), &binds)?);
+        let constructor = if hop_auth {
+            Node::bind
+        } else {
+            Node::bind_trusted_lab
+        };
+        nodes.push(constructor(id, trust.clone(), &binds)?);
     }
     let addresses: Vec<_> = nodes.iter().map(Node::addresses).collect::<Result<_>>()?;
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
@@ -74,6 +90,21 @@ fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>
         node.probe_all(WALL, 0)?;
     }
     pump(&mut nodes, 0)?;
+    if hop_auth {
+        for &(a, b) in edges {
+            let peer = nodes[b].id();
+            nodes[a].begin_neighbor(peer, WALL, 0)?;
+        }
+        pump(&mut nodes, 0)?;
+        for &(a, b) in edges {
+            ensure(
+                nodes[a].neighbor_epoch(nodes[b].id()).is_some()
+                    && nodes[a].neighbor_epoch(nodes[b].id())
+                        == nodes[b].neighbor_epoch(nodes[a].id()),
+                "NEIGHBOR_SETUP_FAILED",
+            )?;
+        }
+    }
     Ok(nodes)
 }
 fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
@@ -142,6 +173,8 @@ pub const SCENARIOS: &[&str] = &[
     "rekey",
     "failover",
     "faults",
+    "hopauth",
+    "hop_rekey",
 ];
 pub struct Report {
     pub passed: bool,
@@ -155,6 +188,8 @@ pub fn run(name: &str) -> Report {
     let outcome = (|| -> Result<()> {
         nodes = match name {
             "direct" | "rekey" | "faults" => setup(2, &[(0, 1)], false)?,
+            "hopauth" => setup_hop(3, &[(0, 1), (1, 2)], false)?,
+            "hop_rekey" => setup_hop(2, &[(0, 1)], false)?,
             "relay" => setup(3, &[(0, 1), (1, 2)], false)?,
             "multihop" => setup(4, &[(0, 1), (1, 2), (2, 3)], false)?,
             "dualstack" => setup(2, &[(0, 1)], true)?,
@@ -217,6 +252,104 @@ pub fn run(name: &str) -> Report {
                 pump(&mut nodes, 0)?;
                 ensure(nodes[last].receive_ip().is_some(), "TTL_MINIMUM_FAILED")?;
             }
+            "hopauth" => {
+                let relay = nodes[1].id();
+                let target = nodes[1].addresses()?[0];
+                let baseline = nodes[1].stats.forwarded;
+                let mut forged = first.clone();
+                forged[4..12].copy_from_slice(&u64::MAX.to_be_bytes());
+                nodes[0].transmit_bytes(relay, target, &forged, 0)?;
+                nodes[0].transmit_bytes(relay, target, &first, 0)?;
+                pump(&mut nodes, 0)?;
+                ensure(
+                    nodes[1].stats.forwarded == baseline,
+                    "INVALID_HOP_DATA_FORWARDED",
+                )?;
+                ensure(
+                    nodes[1]
+                        .stats
+                        .drop_reasons
+                        .get("BAD_HOP_MAC")
+                        .copied()
+                        .unwrap_or(0)
+                        > 0,
+                    "NO_BAD_MAC_EVIDENCE",
+                )?;
+                ensure(
+                    nodes[1]
+                        .stats
+                        .drop_reasons
+                        .get("REPLAY_OR_TOO_OLD")
+                        .copied()
+                        .unwrap_or(0)
+                        > 0,
+                    "NO_HOP_REPLAY_EVIDENCE",
+                )?;
+                nodes[0].send_ip(forward, &packet, 2, None, 0)?;
+                pump(&mut nodes, 0)?;
+                ensure(
+                    nodes[last].receive_ip().is_some(),
+                    "FORGED_HOP_COUNTER_POISONED_WINDOW",
+                )?;
+                nodes[0].send_ip(forward, &packet, 1, None, 0)?;
+                pump(&mut nodes, 0)?;
+                ensure(nodes[last].receive_ip().is_none(), "HOP_TTL_NOT_ENFORCED")?;
+            }
+            "hop_rekey" => {
+                let peer = nodes[1].id();
+                let own = nodes[0].id();
+                let old = nodes[0]
+                    .neighbor_epoch(peer)
+                    .ok_or(Error::Invalid("NO_HOP_EPOCH"))?;
+                let retired_send = std::sync::Arc::downgrade(&nodes[0].hop_keys[&(peer, old)].send);
+                let retired_receive =
+                    std::sync::Arc::downgrade(&nodes[1].hop_keys[&(own, old)].receive);
+                let e2e = nodes[0].session_epoch(peer);
+                nodes[0].begin_neighbor(peer, WALL + 1, 1000)?;
+                pump(&mut nodes, 1000)?;
+                ensure(
+                    nodes[0].neighbor_epoch(peer) != Some(old),
+                    "HOP_EPOCH_REUSED",
+                )?;
+                ensure(
+                    nodes[0].session_epoch(peer) == e2e,
+                    "HOP_REKEY_REPLACED_E2E",
+                )?;
+                let new = path(&mut nodes, &[0, 1], 1000)?;
+                let before = nodes[0].send_ip(forward, &packet, 1, None, 1000)?;
+                let after = nodes[0].send_ip(new, &packet, 1, None, 1000)?;
+                ensure(
+                    mesh_wire::DataHeader::decode(&before)?.counter + 1
+                        == mesh_wire::DataHeader::decode(&after)?.counter,
+                    "HOP_REKEY_RESET_COUNTER",
+                )?;
+                ensure(
+                    mesh_wire::DataHeader::decode(&before)?.label
+                        != mesh_wire::DataHeader::decode(&after)?.label,
+                    "HOP_REKEY_REUSED_LABEL",
+                )?;
+                pump(&mut nodes, 1000)?;
+                ensure(
+                    nodes[1].receive_ip().is_some() && nodes[1].receive_ip().is_some(),
+                    "HOP_OLD_NEW_PATH_FAILED",
+                )?;
+                nodes[0].release(forward, WALL + 1, 1000)?;
+                nodes[1].release(backward, WALL + 1, 1000)?;
+                pump(&mut nodes, 1000)?;
+                for node in &mut nodes {
+                    node.last_maintenance = None;
+                }
+                pump(&mut nodes, 242000)?;
+                ensure(
+                    !nodes[0].hop_keys.contains_key(&(peer, old))
+                        && !nodes[1].hop_keys.contains_key(&(own, old)),
+                    "OLD_HOP_KEYS_NOT_RELEASED",
+                )?;
+                ensure(
+                    retired_send.upgrade().is_none() && retired_receive.upgrade().is_none(),
+                    "OLD_HOP_HANDLES_STILL_REFERENCED",
+                )?;
+            }
             "rekey" => {
                 let old = nodes[0].session_epoch(nodes[1].id());
                 session(&mut nodes, 0, 1, 1_000)?;
@@ -239,7 +372,7 @@ pub fn run(name: &str) -> Report {
             "failover" => {
                 let backup = path(&mut nodes, &[0, 2, 3], 0)?;
                 let dead = nodes[1].id();
-                nodes[0].mark_down(dead);
+                nodes[0].mark_down(dead, WALL + 1, 1000);
                 nodes[0].last_maintenance = None;
                 nodes[0].poll(WALL + 1, 1_000)?;
                 ensure(
@@ -278,7 +411,7 @@ pub fn run(name: &str) -> Report {
                 ensure(nodes[0].stats.retries > 0, "NO_RETRY_RECORDED")?;
                 // A signed but unauthorized source cannot install a new path after member revocation.
                 let source = nodes[0].id();
-                nodes[1].revoke_member(source);
+                nodes[1].revoke_member(source, WALL + 1, 1000);
                 nodes[1].last_maintenance = None;
                 pump(&mut nodes, 1_000)?;
                 nodes[0].send_ip(forward, &packet, 1, None, 1_000)?;
@@ -332,6 +465,8 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
                 "action": action,
                 "state": format!("{:?}",binding.state),
                 "lease_deadline_monotonic_secs": binding.lease_until,
+                "ingress_mode": if matches!(binding.mode,mesh_core::control::IngressMode::HopAuth {..}) {"HOP_AUTH"} else {"TRUSTED_LAB"},
+                "hop_key_epoch": match binding.mode {mesh_core::control::IngressMode::HopAuth {epoch}=>Some(hex(&epoch)),_=>None},
             }));
         }
     }
@@ -339,11 +474,11 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "scenario_id": name,
         "status": if passed { "passed" } else { "failed" },
         "error_code": error,
-        "mode": "TRUSTED_LAB",
+        "mode": if nodes.first().is_some_and(|node|node.require_hop_auth) {"HOP_AUTH"} else {"TRUSTED_LAB"},
         "loopback_only": true,
         "real_nat_evidence": false,
         "simulated_clock": true,
-        "connection_kind": if matches!(name, "relay" | "multihop" | "failover") { "relayed" } else { "direct" },
+        "connection_kind": if matches!(name, "relay" | "multihop" | "failover" | "hopauth") { "relayed" } else { "direct" },
         "network_id_fingerprint": nodes.first().map(|n| hex(&n.trust.network[..8])),
         "transport": if name == "dualstack" { vec!["udp4", "udp6"] } else { vec!["udp4"] },
         "topology": nodes.iter().enumerate().map(|(index, _)| {
@@ -835,5 +970,96 @@ mod neighbor_tests {
         assert!(nodes[0].neighbor_epoch(b).is_some());
         assert!(nodes[0].begin_session(b, WALL, 0).is_err());
         assert_eq!(nodes[0].session_count() + nodes[1].session_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod hop_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_relay_and_neighbor_rekey_scenarios() {
+        for scenario in ["hopauth", "hop_rekey"] {
+            let report = run(scenario);
+            assert!(report.passed, "{:?}", report.lines);
+            assert_eq!(report.evidence["mode"], "HOP_AUTH");
+        }
+    }
+
+    #[test]
+    fn default_secure_listener_cannot_install_before_neighbor_ready() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        nodes[0].require_hop_auth = true;
+        nodes[0].trusted_sockets.clear();
+        let peers = vec![nodes[0].id(), nodes[1].id()];
+        assert!(nodes[0].install(peers, 60, WALL, 0).is_err());
+        assert_eq!(nodes[0].paths.active_count(), 0);
+    }
+
+    #[test]
+    fn public_socket_rejects_trusted_label_and_changed_source_tuple_is_not_adopted() {
+        let mut nodes = setup(2, &[(0, 1)], true).unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let trusted_path = path(&mut nodes, &[0, 1], 0).unwrap();
+        nodes[1].trusted_sockets.remove(&0);
+        nodes[0]
+            .send_ip(trusted_path, &ipv4(b"trusted"), 1, Some(false), 0)
+            .unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert!(nodes[1].receive_ip().is_none());
+        assert_eq!(
+            nodes[1].stats.drop_reasons.get("TRUSTED_INGRESS_FORBIDDEN"),
+            Some(&1)
+        );
+        nodes[0]
+            .send_ip(trusted_path, &ipv4(b"trusted"), 1, Some(true), 0)
+            .unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert!(nodes[1].receive_ip().is_some());
+        let mut secure = setup_hop(2, &[(0, 1)], false).unwrap();
+        session(&mut secure, 0, 1, 0).unwrap();
+        let route = path(&mut secure, &[0, 1], 0).unwrap();
+        let wire = secure[0]
+            .send_ip(route, &ipv4(b"bound tuple"), 1, None, 0)
+            .unwrap();
+        // Remove the real datagram so the changed-tuple attempt is the first copy seen.
+        secure[1].sockets[0].recv_from(&mut [0; 1200]).unwrap();
+        let outsider = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        outsider.set_nonblocking(true).unwrap();
+        outsider
+            .send_to(&wire, secure[1].addresses().unwrap()[0])
+            .unwrap();
+        pump(&mut secure, 0).unwrap();
+        assert!(secure[1].receive_ip().is_none());
+        assert_eq!(secure[1].stats.last_drop, Some("UNKNOWN_ENDPOINT"));
+        assert!(outsider.recv_from(&mut [0; 1200]).is_err());
+        let peer = secure[1].id();
+        let address = secure[1].addresses().unwrap()[0];
+        secure[0].transmit_bytes(peer, address, &wire, 0).unwrap();
+        pump(&mut secure, 0).unwrap();
+        assert!(secure[1].receive_ip().is_some());
+    }
+}
+
+#[cfg(test)]
+mod relay_revocation_tests {
+    use super::*;
+    #[test]
+    fn remote_source_revocation_blocks_data_queued_at_a_nonadjacent_relay() {
+        let mut nodes = setup_hop(4, &[(0, 1), (1, 2), (2, 3)], false).unwrap();
+        session(&mut nodes, 0, 3, 0).unwrap();
+        let route = path(&mut nodes, &[0, 1, 2, 3], 0).unwrap();
+        nodes[0]
+            .send_ip(route, &ipv4(b"queued before revocation"), 8, None, 0)
+            .unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        assert_eq!(nodes[1].stats.forwarded, 1);
+        let source = nodes[0].id();
+        nodes[2].revoke_member(source, WALL, 0);
+        nodes[2].poll(WALL, 0).unwrap();
+        nodes[3].poll(WALL, 0).unwrap();
+        assert_eq!(nodes[2].stats.forwarded, 0);
+        assert!(nodes[3].receive_ip().is_none());
     }
 }

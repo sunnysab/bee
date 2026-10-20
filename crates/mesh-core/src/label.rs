@@ -1,7 +1,12 @@
 //! A node-wide label space, shared across all networks and neighbors.
-use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result};
+use crate::{
+    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    hop::{HopKey, IngressAuth},
+};
+use mesh_wire::control::IngressMode;
 use mesh_wire::hop_fields;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub const DRAIN_SECS: u64 = 120;
 pub const QUARANTINE_SECS: u64 = 120;
@@ -16,8 +21,15 @@ pub enum State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Forward { next: NodeId, label: u16 },
-    Deliver { peer: NodeId, epoch: EpochId },
+    Forward {
+        next: NodeId,
+        label: u16,
+        mode: IngressMode,
+    },
+    Deliver {
+        peer: NodeId,
+        epoch: EpochId,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +38,7 @@ pub struct Binding {
     pub path: PathId,
     pub generation: u32,
     pub ingress: NodeId,
+    pub mode: IngressMode,
     pub action: Action,
     pub state: State,
     /// Monotonic seconds supplied by the node, never remote wall clock.
@@ -40,6 +53,7 @@ impl Binding {
         generation: u32,
         ingress: NodeId,
         action: Action,
+        mode: IngressMode,
         lease_until: u64,
     ) -> Self {
         Self {
@@ -47,6 +61,7 @@ impl Binding {
             path,
             generation,
             ingress,
+            mode,
             action,
             state: State::Pending,
             lease_until,
@@ -55,8 +70,13 @@ impl Binding {
     }
 }
 
+struct Slot {
+    binding: Binding,
+    auth: Option<IngressAuth>,
+}
+
 pub struct Labels {
-    slots: Vec<Option<Binding>>,
+    slots: Vec<Option<Slot>>,
     cursor: u16,
 }
 
@@ -83,7 +103,10 @@ impl Labels {
             let label = self.cursor;
             self.cursor = self.cursor.checked_add(1).unwrap_or(1);
             if self.slots[label as usize].is_none() {
-                self.slots[label as usize] = Some(binding);
+                self.slots[label as usize] = Some(Slot {
+                    binding,
+                    auth: None,
+                });
                 return Ok(label);
             }
         }
@@ -93,6 +116,7 @@ impl Labels {
         self.slots
             .get(label as usize)
             .and_then(Option::as_ref)
+            .map(|slot| &slot.binding)
             .ok_or(Error::Invalid("INVALID_LABEL"))
     }
     pub fn activate(&mut self, label: u16, path: PathId, generation: u32, now: u64) -> Result<()> {
@@ -101,6 +125,10 @@ impl Labels {
             .get_mut(label as usize)
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
+        if matches!(b.binding.mode, IngressMode::HopAuth { .. }) && b.auth.is_none() {
+            return Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"));
+        }
+        let b = &mut b.binding;
         if b.path != path || b.generation != generation || b.lease_until <= now {
             return Err(Error::Invalid("STALE_OR_EXPIRED"));
         }
@@ -115,6 +143,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
+            .map(|slot| &mut slot.binding)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         if b.state != State::Active || b.lease_until <= now || until <= now {
             return Err(Error::Invalid("EXPIRED"));
@@ -127,6 +156,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
+            .map(|slot| &mut slot.binding)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         if matches!(b.state, State::Pending | State::Active) {
             b.state = State::Draining;
@@ -140,12 +170,14 @@ impl Labels {
         self.slots[label as usize]
             .as_mut()
             .expect("checked")
+            .binding
             .lease_until = now;
         Ok(())
     }
     pub fn reap(&mut self, now: u64) {
         for slot in &mut self.slots[1..] {
-            if let Some(b) = slot {
+            if let Some(entry) = slot {
+                let b = &mut entry.binding;
                 if matches!(b.state, State::Pending | State::Active) && now >= b.lease_until {
                     b.state = State::Draining;
                     b.transition_at = b.lease_until.saturating_add(DRAIN_SECS);
@@ -166,23 +198,52 @@ impl Labels {
             .iter()
             .enumerate()
             .skip(1)
-            .filter_map(|(label, slot)| slot.as_ref().map(|binding| (label as u16, binding)))
+            .filter_map(|(label, slot)| slot.as_ref().map(|entry| (label as u16, &entry.binding)))
     }
 
     pub fn occupied(&self) -> usize {
         self.slots.iter().filter(|b| b.is_some()).count()
     }
 
+    /// Installs exactly one replay owner while the label is still PENDING.
+    pub fn authenticate(&mut self, label: u16, key: Arc<HopKey>) -> Result<()> {
+        let slot = self
+            .slots
+            .get_mut(label as usize)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+        let b = &slot.binding;
+        if b.mode != (IngressMode::HopAuth { epoch: key.epoch() }) || b.network != key.network() {
+            return Err(Error::Invalid("HOP_KEY_MISMATCH"));
+        }
+        if slot.auth.is_some() {
+            return Ok(());
+        }
+        if b.state != State::Pending {
+            return Err(Error::Invalid("BAD_STATE"));
+        }
+        slot.auth = Some(IngressAuth::new(label, b.path, b.generation, key, 2048)?);
+        Ok(())
+    }
+
     /// No Session or AEAD state is accessible to this function. A failed check never edits bytes.
     pub fn receive(
-        &self,
+        &mut self,
         ingress: Ingress,
         frame: &mut [u8],
         now: u64,
         policy: &RelayPolicy,
     ) -> Result<Action> {
         let (ttl, label) = hop_fields(frame)?;
-        let b = self.get(label)?;
+        let slot = self
+            .slots
+            .get_mut(label as usize)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+        let b = &slot.binding;
+        if ingress.require_hop_auth && b.mode == IngressMode::TrustedLab {
+            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
+        }
         if b.network != ingress.network || b.ingress != ingress.peer {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));
         }
@@ -192,7 +253,7 @@ impl Labels {
         if b.lease_until <= now {
             return Err(Error::Invalid("LEASE_EXPIRED"));
         }
-        if let Action::Forward { next, label } = b.action {
+        if let Action::Forward { next, .. } = b.action {
             if !policy.allow_relay {
                 return Err(Error::Invalid("NETWORK_DENIED"));
             }
@@ -202,6 +263,14 @@ impl Labels {
             if ttl <= 1 {
                 return Err(Error::Invalid("TTL_EXPIRED"));
             }
+        }
+        if matches!(b.mode, IngressMode::HopAuth { .. }) {
+            slot.auth
+                .as_mut()
+                .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+                .verify(frame)?;
+        }
+        if let Action::Forward { label, .. } = b.action {
             frame[1] -= 1;
             frame[2..4].copy_from_slice(&label.to_be_bytes());
         }
@@ -213,6 +282,7 @@ impl Labels {
 pub struct Ingress {
     pub network: NetworkId,
     pub peer: NodeId,
+    pub require_hop_auth: bool,
 }
 pub struct RelayPolicy {
     pub allow_relay: bool,
@@ -232,7 +302,9 @@ mod tests {
             Action::Forward {
                 next: [4; 32],
                 label: 42,
+                mode: IngressMode::TrustedLab,
             },
+            IngressMode::TrustedLab,
             60,
         )
     }
@@ -273,6 +345,7 @@ mod tests {
         let ingress = Ingress {
             network: [1; 32],
             peer: [2; 32],
+            require_hop_auth: false,
         };
         let mut policy = RelayPolicy {
             allow_relay: true,
@@ -314,6 +387,105 @@ mod tests {
         t.reap(250);
         assert!(t.get(label).is_err());
     }
+    fn hop_label() -> (Labels, Arc<HopKey>, Vec<u8>) {
+        let (key, _) =
+            crate::hop::derive([1; 32], [2; 32], [3; 32], &[9; 32], &[10; 32], &[11; 32]).unwrap();
+        let key = Arc::new(key);
+        let mut labels = Labels::with_start(100);
+        let mut b = binding();
+        b.mode = IngressMode::HopAuth { epoch: key.epoch() };
+        let label = labels.allocate(b).unwrap();
+        assert!(matches!(
+            labels.activate(label, [3; 16], 1, 0),
+            Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))
+        ));
+        labels.authenticate(label, Arc::clone(&key)).unwrap();
+        labels.activate(label, [3; 16], 1, 0).unwrap();
+        let mut frame = DataHeader {
+            ttl: 8,
+            label,
+            counter: 1,
+        }
+        .encode_prefix()
+        .unwrap()
+        .to_vec();
+        frame.extend([0x55; 16]);
+        frame.extend(key.tag([3; 16], 1, &frame).unwrap());
+        (labels, key, frame)
+    }
+
+    #[test]
+    fn hop_label_authentication_is_immutable_and_does_not_reset_replay() {
+        let (mut labels, key, frame) = hop_label();
+        let ingress = Ingress {
+            network: [1; 32],
+            peer: [2; 32],
+            require_hop_auth: true,
+        };
+        let policy = RelayPolicy {
+            allow_relay: true,
+            live_neighbors: [[4; 32]].into(),
+        };
+        let mut packet = frame.clone();
+        labels.receive(ingress, &mut packet, 0, &policy).unwrap();
+        assert_eq!(&packet[..4], &[0x11, 7, 0, 42]);
+        assert_eq!(&packet[4..28], &frame[4..28]);
+        labels.authenticate(100, Arc::clone(&key)).unwrap();
+        assert!(matches!(
+            labels.receive(ingress, &mut frame.clone(), 0, &policy),
+            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+        ));
+        let (wrong, _) =
+            crate::hop::derive([1; 32], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
+        assert!(matches!(
+            labels.authenticate(100, Arc::new(wrong)),
+            Err(Error::Invalid("HOP_KEY_MISMATCH"))
+        ));
+        assert_eq!(
+            labels.get(100).unwrap().mode,
+            IngressMode::HopAuth { epoch: key.epoch() }
+        );
+    }
+
+    #[test]
+    fn label_table_workers_share_one_replay_owner() {
+        let (labels, _, frame) = hop_label();
+        let labels = Arc::new(std::sync::Mutex::new(labels));
+        let accepted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..32)
+                .map(|_| {
+                    let labels = Arc::clone(&labels);
+                    let mut frame = frame.clone();
+                    scope.spawn(move || {
+                        labels
+                            .lock()
+                            .unwrap()
+                            .receive(
+                                Ingress {
+                                    network: [1; 32],
+                                    peer: [2; 32],
+                                    require_hop_auth: true,
+                                },
+                                &mut frame,
+                                0,
+                                &RelayPolicy {
+                                    allow_relay: true,
+                                    live_neighbors: [[4; 32]].into(),
+                                },
+                            )
+                            .is_ok()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count()
+        });
+        assert_eq!(accepted, 1);
+    }
+
     #[test]
     fn full_space_and_local_scope() {
         let mut a = Labels::default();

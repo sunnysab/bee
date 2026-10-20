@@ -1,7 +1,7 @@
 //! Bounded single-threaded UDP experiment node. Never expose this trusted-UDP mode publicly.
 use mesh_core::{
     EpochId, Error, NodeId, PathId, Result,
-    control::{ControlReplay, ControlSender, Envelope, Payload, Request, UDP_MAX},
+    control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
     identity::{Identity, Trust},
     label::{Action, Ingress, RelayPolicy},
     random,
@@ -117,6 +117,8 @@ pub struct Node {
     identity: Identity,
     trust: Trust,
     sockets: Vec<UdpSocket>,
+    require_hop_auth: bool,
+    trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
     routes: BTreeMap<NodeId, NodeId>,
     pub paths: Installer,
@@ -142,6 +144,21 @@ pub struct Node {
 }
 impl Node {
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
+        Self::bind_policy(identity, trust, addresses, true)
+    }
+    pub fn bind_trusted_lab(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+    ) -> Result<Self> {
+        Self::bind_policy(identity, trust, addresses, false)
+    }
+    fn bind_policy(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        require_hop_auth: bool,
+    ) -> Result<Self> {
         if addresses.is_empty() || addresses.len() > 2 {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
@@ -157,7 +174,13 @@ impl Node {
         Ok(Self {
             identity,
             trust,
+            trusted_sockets: if require_hop_auth {
+                BTreeSet::new()
+            } else {
+                (0..sockets.len()).collect()
+            },
             sockets,
+            require_hop_auth,
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
             paths,
@@ -241,6 +264,19 @@ impl Node {
             .iter()
             .filter(|(_, p)| p.endpoints.values().any(|until| *until > now))
             .map(|(id, _)| *id)
+            .collect()
+    }
+    fn links(&self, now: u64) -> BTreeMap<NodeId, IngressMode> {
+        self.live(now)
+            .into_iter()
+            .filter_map(|peer| {
+                if self.require_hop_auth {
+                    self.neighbor_epoch(peer)
+                        .map(|epoch| (peer, IngressMode::HopAuth { epoch }))
+                } else {
+                    Some((peer, IngressMode::TrustedLab))
+                }
+            })
             .collect()
     }
     fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
@@ -363,7 +399,24 @@ impl Node {
                     next,
                     recipient,
                     payload,
-                } => self.sign_packet(next, recipient, &payload, wall, now, None)?,
+                } => {
+                    if let Payload::Offer {
+                        label,
+                        ingress: IngressMode::HopAuth { epoch },
+                        ..
+                    } = &payload
+                    {
+                        let peer = self.paths.labels.get(*label)?.ingress;
+                        let key = self
+                            .hop_keys
+                            .get(&(peer, *epoch))
+                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                        self.paths
+                            .labels
+                            .authenticate(*label, std::sync::Arc::clone(&key.receive))?;
+                    }
+                    self.sign_packet(next, recipient, &payload, wall, now, None)?
+                }
                 Effect::Forward { next } => {
                     let bytes = Envelope::forward(
                         original.ok_or(Error::Invalid("MISSING_FORWARD_FRAME"))?,
@@ -533,7 +586,7 @@ impl Node {
             lease,
             policy_hint: 0,
         };
-        let live = self.live(now);
+        let live = self.links(now);
         let epochs = self.epochs();
         let access = Access {
             trust: &self.trust,
@@ -556,10 +609,18 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<u8>> {
-        if packet.len() + 28 > UDP_MAX {
+        let route = self.paths.route(path, now / 1000)?;
+        let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
+            44
+        } else {
+            28
+        };
+        if packet.len() + overhead > UDP_MAX {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
-        let route = self.paths.route(path, now / 1000)?;
+        if self.require_hop_auth && route.mode == IngressMode::TrustedLab {
+            return Err(Error::Invalid("MODE_DOWNGRADE"));
+        }
         if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
@@ -568,7 +629,14 @@ impl Node {
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
-        let frame = session.encrypt(packet, route.label, ttl, now / 1000)?;
+        let mut frame = session.encrypt(packet, route.label, ttl, now / 1000)?;
+        if let IngressMode::HopAuth { epoch } = route.mode {
+            let key = self
+                .hop_keys
+                .get(&(route.next, epoch))
+                .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+            frame.extend(key.send.tag(path, route.generation, &frame)?);
+        }
         self.transmit_bytes(route.next, address, &frame, now)?;
         self.stats.sent_data += 1;
         Ok(frame)
@@ -582,7 +650,7 @@ impl Node {
     pub fn receive_ip(&mut self) -> Option<Received> {
         self.inbox.pop_front()
     }
-    pub fn mark_down(&mut self, peer: NodeId) {
+    pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.policy.live_neighbors.remove(&peer);
         self.hop_preferred.remove(&peer);
         self.last_maintenance = None;
@@ -591,10 +659,15 @@ impl Node {
                 *until = 0;
             }
         }
+        for effect in self.paths.invalidate(peer, now / 1000) {
+            if self.effects(vec![effect], None, wall, now).is_err() {
+                self.stats.control_errors += 1;
+            }
+        }
     }
-    pub fn revoke_member(&mut self, peer: NodeId) {
+    pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.trust.members.remove(&peer);
-        self.mark_down(peer);
+        self.mark_down(peer, wall, now);
         self.preferred.remove(&peer);
     }
 
@@ -610,7 +683,13 @@ impl Node {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 };
-                if let Err(error) = self.datagram(address, &mut buffer[..n], wall, now) {
+                if let Err(error) = self.datagram(
+                    address,
+                    &mut buffer[..n],
+                    wall,
+                    now,
+                    !self.trusted_sockets.contains(&socket_index),
+                ) {
                     self.stats.dropped += 1;
                     let reason = match error {
                         Error::Invalid(reason) => reason,
@@ -633,7 +712,11 @@ impl Node {
         bytes: &mut [u8],
         wall: u64,
         now: u64,
+        require_hop_auth: bool,
     ) -> Result<()> {
+        if bytes.len() > UDP_MAX {
+            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+        }
         // shortcut: preset UDP endpoints identify ingress only in trusted labs; add per-hop authentication before public use.
         let peer = *self
             .neighbors
@@ -651,18 +734,56 @@ impl Node {
                 if self.neighbors[&peer].endpoints[&address] <= now {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
+                let (_, label) = mesh_wire::hop_fields(bytes)?;
+                let binding = self.paths.labels.get(label)?;
+                let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
+                let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
+                    bytes
+                        .len()
+                        .checked_sub(16)
+                        .ok_or(Error::Invalid("BAD_HOP_FRAME_LENGTH"))?
+                } else {
+                    bytes.len()
+                };
                 let ingress = Ingress {
                     network: self.trust.network,
                     peer,
+                    require_hop_auth,
                 };
                 match self
                     .paths
                     .labels
                     .receive(ingress, bytes, now / 1000, &self.policy)?
                 {
-                    Action::Forward { next, .. } => {
+                    Action::Forward {
+                        next,
+                        mode: outbound,
+                        ..
+                    } => {
                         let target = self.endpoint(next, now, None)?;
-                        self.transmit_bytes(next, target, bytes, now)?;
+                        match outbound {
+                            IngressMode::TrustedLab => {
+                                self.transmit_bytes(next, target, &bytes[..data_len], now)?
+                            }
+                            IngressMode::HopAuth { epoch } => {
+                                if data_len + 16 > UDP_MAX {
+                                    return Err(Error::Invalid("MTU_TOO_SMALL"));
+                                }
+                                let key = self
+                                    .hop_keys
+                                    .get(&(next, epoch))
+                                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                                let tag = key.send.tag(path, generation, &bytes[..data_len])?;
+                                if bytes.len() == data_len + 16 {
+                                    bytes[data_len..].copy_from_slice(&tag);
+                                    self.transmit_bytes(next, target, bytes, now)?;
+                                } else {
+                                    let mut output = bytes[..data_len].to_vec();
+                                    output.extend(tag);
+                                    self.transmit_bytes(next, target, &output, now)?;
+                                }
+                            }
+                        }
                         self.stats.forwarded += 1;
                     }
                     Action::Deliver {
@@ -680,7 +801,7 @@ impl Node {
                             .sessions
                             .get_mut(&(source, epoch))
                             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
-                            .decrypt(bytes)?;
+                            .decrypt(&bytes[..data_len])?;
                         self.inbox.push_back(Received {
                             peer: source,
                             epoch,
@@ -912,7 +1033,7 @@ impl Node {
                 self.signal(e, wall, now)
             }
             p if p.path().is_some() => {
-                let neighbors = self.live(now);
+                let neighbors = self.links(now);
                 let epochs = self.epochs();
                 let access = Access {
                     trust: &self.trust,
@@ -1076,6 +1197,9 @@ impl Node {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
                 let mode = h.mode;
+                if mode == Mode::NeighborAuth && self.hop_keys.contains_key(&(e.origin, *epoch)) {
+                    return Err(Error::Invalid("HOP_EPOCH_REUSE"));
+                }
                 if mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS {
                     return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
                 }
@@ -1137,7 +1261,7 @@ impl Node {
             return Ok(());
         }
         self.last_maintenance = Some(now / 1000);
-        let neighbors = self.live(now);
+        let neighbors = self.links(now);
         let epochs = self.epochs();
         let access = Access {
             trust: &self.trust,
@@ -1191,6 +1315,13 @@ impl Node {
             }
         }
         self.sessions.retain(|key, _| needed.contains(key));
+        let mut hop_needed = self.paths.hop_references();
+        hop_needed.extend(
+            self.hop_preferred
+                .iter()
+                .map(|(peer, epoch)| (*peer, *epoch)),
+        );
+        self.hop_keys.retain(|key, _| hop_needed.contains(key));
         if now.saturating_sub(self.last_probe) >= 20_000 {
             let _ = self.probe_all(wall, now);
         }
@@ -1199,7 +1330,7 @@ impl Node {
     /// Diagnostic output deliberately includes the security limitation.
     pub fn diagnose(&self) -> String {
         format!(
-            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth=false trusted_udp_only=true",
+            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={}",
             &self.id()[..4],
             self.neighbors.len(),
             self.sessions.len(),
@@ -1211,7 +1342,9 @@ impl Node {
             self.stats.dropped,
             self.stats.retries,
             self.stats.control_errors,
-            self.stats.last_drop
+            self.stats.last_drop,
+            self.require_hop_auth,
+            !self.require_hop_auth,
         )
     }
 }

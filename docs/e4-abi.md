@@ -156,3 +156,14 @@ SESSION_READY通过已保存HandshakeID上下文确定模式，不猜测或试�
 受控UDP节点支持独立的 `begin_neighbor`，仅对预设且已验证的直接端点启动，不经过Relay。SIGNAL的签名模式决定唯一Noise构造器，并在后续每步匹配HalfOpen模式；SESSION_READY从HandshakeID恢复模式，校验对应E2E Epoch或HopKeyEpoch及完整hash。Neighbor临时key只存在HalfOpen，双方READY确认后才发布到独立Hop registry；不计入业务Session、不授予DATA/Relay权限。
 
 同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch暂保留在有界registry，后续由Label引用生命周期回收；尚未绑定Label前不允许Hop数据。预设源门禁未改成公网Cookie准入，未知UDP来源仍拒绝。
+
+### Label / UDP HopAuth 接线
+
+- Access邻接视图同时携带已确认的输入模式/epoch。OFFER必须匹配当前已认证邻接，重复OFFER不得改变已存模式；PENDING路径在COMMIT/READY前再次检查模式，换代期间不一致直接拒绝。ACTIVE旧路径保留原epoch，不原地替换key。
+- Label槽位独占不可克隆的IngressAuth。Hop标签PENDING时绑定方向key，未安装认证器不能ACTIVE；重复绑定不重置窗口，不允许改变Network/epoch。Draining/Quarantine保留旧上下文，释放slot才释放最后的入站key引用。
+- 默认 `Node::bind` 要求HOP_AUTH；旧可信实验必须显式 `bind_trusted_lab`。收包按实际socket策略拒绝TrustedLab标签，先核对已验证source tuple，再查Label/ACL/租约、验MAC及replay，最后改TTL/Label并重算出口HopTag。不会从短帧猜另一模式，也不会因MAC有效自动接纳新端口。
+- 源端按出站绑定追加16B HopTag；中继通常直接覆盖原缓冲区末尾Tag；跨显式承载模式需要增长时才分配。B剥离HopTag后使用原AB Session验证业务AEAD。Hop模式UDP额外开销44B，当前小包上限1200B，不冒充IPv6最小MTU方案。
+- Hop registry按当前邻接、PENDING/ACTIVE源路径及包括Draining/Quarantine在内的Label引用回收；旧epoch引用清空后key的最后Arc释放并清零。容量仍有硬上限。
+- 成员撤销/邻接失效事件即时撤销所有包含该节点的本地Path，再处理下一批已排队DATA；不等定时tick才停转发。ABORT发送失败会计数，其他可达方向仍尝试通知，远端失败最终靠租约收敛。
+
+新增真实loopback场景 `hopauth` / `hop_rekey`：双向带HopTag中继、伪造/重放入口不转发、TTL、同AB Counter空间、Neighbor换代新Label并存和隔离后旧key引用释放。仍未完成公网Cookie准入/每IP前缀与每Label预算、自动NAT候选重绑定或外部审计，不标记公网G-S0/G-S1全部通过。

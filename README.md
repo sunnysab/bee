@@ -20,13 +20,13 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 rustup component add rustfmt clippy
 bash scripts/check.sh
 cargo run -p mesh-lab -- all
-# 单个场景：direct relay multihop dualstack rekey failover faults
+# 单个场景：direct relay multihop dualstack rekey failover faults hopauth hop_rekey
 cargo run -p mesh-lab -- relay
 ```
 
 构建沿用本机 `~/.cargo/config.toml` 的 linker 配置，不要求 GCC/bfd，也不覆盖你选择的 mold。实验 CLI 使用 `mimalloc 0.1.52` 作为全局分配器；协议库不强制替宿主选择 allocator。
 
-CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身份和本地 allowlist，在真实 loopback UDP sockets 上交互；退出即失效，不持久化密钥、序号或标签。实验传入固定 wall clock 和可推进的模拟 monotonic clock，以无 sleep 地验证超时；这不是实时故障耗时测量。`dualstack` 需要本机启用 IPv6 loopback。诊断输出明确包含 `per_packet_ingress_auth=false`。
+CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身份和本地 allowlist，在真实 loopback UDP sockets 上交互；退出即失效，不持久化密钥、序号或标签。实验传入固定 wall clock 和可推进的模拟 monotonic clock，以无 sleep 地验证超时；这不是实时故障耗时测量。`dualstack` 需要本机启用 IPv6 loopback。诊断输出区分HOP_AUTH与显式TRUSTED_LAB，报告实际 `per_packet_ingress_auth` 状态。
 
 | 场景 | 检查 |
 |---|---|
@@ -37,13 +37,15 @@ CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身
 | rekey | 重握手新 Epoch/新标签，旧路径排空，不原地替换密钥 |
 | failover | 显式注入邻接失效事件后切到预装 ACTIVE 后备路径 |
 | faults | 重放/伪造 Counter 拒绝、实际丢掉一个 UDP REQUEST 后重传恢复、成员撤销 |
+| hopauth | 认证邻接+逐跳HopTag，入口伪造/重放不转发，AB密文不解密 |
+| hop_rekey | Neighbor换代新Epoch/Label，AB Counter不重置，旧key隔离后释放 |
 
 **这些是 loopback 协议集成证据，不是 E4 全矩阵验收。** failover 的失效事件是测试注入，不能解释为真实故障检测速度。R1 的无公网 R、真实 NAT、端口分配矩阵仍需用 [`mesh-lab/`](mesh-lab/README.md) 的独立拓扑校准与证据采集；本 CLI 不冒充那个实验。
 
 ## 工程边界
 
 ```text
-crates/mesh-wire   DATA 编解码、严格分流
+crates/mesh-wire   DATA/CONTROL/TLV/Cookie编解码、严格分流
 crates/mesh-core   身份、Noise/Session、标签转发、签名 CONTROL
 crates/mesh-path   无 socket/密钥的路径事务与租约状态机
 apps/mesh-lab     有界 UDP 运行时、复现实验 CLI
@@ -51,15 +53,15 @@ fuzz/             独立的 cargo-fuzz targets 与 seeds
 mesh-lab/         保留的 R1 研究实验工具与历史数据
 ```
 
-不提前建九个空 crate；按真实依赖保留上述边界。当前可信实验Relay DATA热路径不解析Counter、不进行端到端解密；未来HopAuth入口需要读取Counter用于逐Label防重放，仍不接触业务明文。密钥仅在端点，路由状态与密码状态解耦。
+不提前建九个空 crate；按真实依赖保留上述边界。可信实验Relay不解析Counter；HopAuth入口读取Counter用于逐Label防重放，两种模式都不做端到端解密、不接触AB业务明文。默认监听器拒绝TrustedLab，旧实验显式选择可信模式。密钥仅在端点，路由状态与密码状态解耦。
 
 本轮 v0.2 的实现状态、ABI差异和可复查工件见 [迁移验证记录](docs/v02-progress.md)。
 
 ## 安全限制与未实现项目
 
-- **绝不开放公网 Relay**：UDP socket 地址归属 + Label/ACL 不能提供逐包密码学入口认证；必须先补经过审查的逐跳 MAC 或受保护承载。速率限制只是受控实验防护，不解决源地址伪造。
+- **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；但公开Cookie准入、完整每IP/前缀/Label预算、自动重绑定和独立安全审查仍未完成。不能把已认证邻接等同于无条件中继授权。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
-- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry、HopAuth已有固定向量与独立原语，但尚未接入公开监听器和Label数据面，不能作为公网安全结论。静态成员撤销仅作用本地信任视图。
+- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已有独立原语，尚未接公开来源准入；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
 - 没有 NAT/STUN 客户端、自动拓扑/Gossip、TCP/TLS/WSS、TUN、PMTU/分片、流级调度、DNS/服务/联邦或单流聚合。帧分类器识别 STUN 不等于实现 NAT 发现。
 - 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
