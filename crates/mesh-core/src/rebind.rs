@@ -162,10 +162,14 @@ impl Rebindings {
         self.candidates.len()
     }
 
-    /// Hard bound on the ancillary selection table: one IPv4 plus one IPv6 local socket per peer.
+    /// Hard bound on the ancillary selection table: two local sockets per peer.
     fn max_seats(&self) -> usize {
         self.config.max_peers.saturating_mul(2)
     }
+
+    /// A single peer may hold two local socket selections, both of the same family: dual-stack is
+    /// what a two-socket interface usually is, not a requirement.
+    const MAX_SEATS_PER_PEER: usize = 2;
 
     pub fn seat_count(&self) -> usize {
         self.seats.len()
@@ -220,6 +224,14 @@ impl Rebindings {
             || challenge.remote_addr.is_ipv4() != matches!(obs.kind, TransportKind::Udp4)
         {
             return Err(Error::Invalid("BAD_REBIND_TUPLE"));
+        }
+        // The scope is an address policy over the addresses we would actually use. An
+        // `observed_external_addr` is only untrusted observation metadata and is never a send
+        // target, so it is deliberately not checked against the scope.
+        if !obs.scope.permits_address(challenge.local_addr.ip())
+            || !obs.scope.permits_address(challenge.remote_addr.ip())
+        {
+            return Err(Error::Invalid("REBIND_SCOPE_ADDRESS"));
         }
         // Reaping first keeps capacity checks on live records and bounds the ancillary table.
         self.expire(now);
@@ -451,8 +463,20 @@ impl Rebindings {
             .challenge
             .hop_epoch;
         let key = seat_key_of(ack);
-        if !self.seats.contains_key(&key) && self.seats.len() >= self.max_seats() {
-            return Err(Error::Invalid("REBIND_SEAT_CAPACITY"));
+        if !self.seats.contains_key(&key) {
+            // The per-peer bound is checked first so one peer can never reserve the global table,
+            // and so the reported reason is precise when both bounds coincide.
+            let peer_seats = self
+                .seats
+                .keys()
+                .filter(|(network, peer, _)| (*network, *peer) == (ack.network, ack.peer))
+                .count();
+            if peer_seats >= Self::MAX_SEATS_PER_PEER {
+                return Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"));
+            }
+            if self.seats.len() >= self.max_seats() {
+                return Err(Error::Invalid("REBIND_SEAT_CAPACITY"));
+            }
         }
         let seat = self.seats.entry(key).or_insert(Seat {
             transport: ack.transport,
@@ -526,6 +550,36 @@ impl Rebindings {
             }
         }
         before - self.candidates.len()
+    }
+
+    /// Explicitly reclaims one peer's generation and cooldown metadata so the bounded tables can
+    /// admit a new peer again. This is the only way to forget a watermark: `invalidate_peer`
+    /// deliberately keeps it. It refuses while any pending candidate or Active seat still exists,
+    /// so a live selection can never lose its replay protection; the caller must revoke the old
+    /// authenticated context first. Afterwards the old ACK cannot validate (its candidate and
+    /// token are gone) and new admission must allocate fresh random ids/tokens.
+    pub fn forget_peer(&mut self, network: NetworkId, peer: NeighborId) -> Result<usize> {
+        let key = (network, peer);
+        let seats: Vec<SeatKey> = self
+            .seats
+            .keys()
+            .filter(|(seat_network, seat_peer, _)| (*seat_network, *seat_peer) == key)
+            .copied()
+            .collect();
+        if self
+            .candidates
+            .values()
+            .any(|entry| peer_key(&entry.candidate) == key)
+            || seats
+                .iter()
+                .any(|seat| self.seats.get(seat).is_some_and(|seat| seat.active))
+        {
+            return Err(Error::Invalid("REBIND_PEER_STILL_LIVE"));
+        }
+        for seat in &seats {
+            self.seats.remove(seat);
+        }
+        Ok(seats.len())
     }
 
     fn check(&self, ack: &PathChallenge, now: u64) -> Result<()> {
@@ -1224,14 +1278,149 @@ mod tests {
         }
         r.commit(&first, 0).unwrap();
         r.commit(&second, 0).unwrap();
-        // max_peers = 1 allows exactly one IPv4 plus one IPv6 socket record.
+        // max_peers = 1 allows exactly two local socket records for the single peer.
         assert_eq!(r.seat_count(), 2);
         assert!(matches!(
             r.commit(&third, 0),
-            Err(Error::Invalid("REBIND_SEAT_CAPACITY"))
+            Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
         ));
         assert_eq!(r.seat_count(), 2);
         assert!(r.current([0x11; 32], [0x22; 32], 4).is_none());
+    }
+
+    #[test]
+    fn one_peer_cannot_consume_every_socket_record_of_the_table() {
+        let mut r = Rebindings::new(Config {
+            max_peers: 2,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut challenges = Vec::new();
+        for (seed, socket) in [(1u8, 2u32), (2, 3), (3, 4), (4, 5)] {
+            let c = challenge_on(seed, 0x22, socket);
+            r.observe(obs(c, 1_000), 0).unwrap();
+            r.reserve_probe(c.transport, 10, 0).unwrap();
+            challenges.push(c);
+        }
+        r.commit(&challenges[0], 0).unwrap();
+        r.commit(&challenges[1], 0).unwrap();
+        // Two peers would fit four seats globally, but one peer is capped at two sockets.
+        assert_eq!(r.max_seats(), 4);
+        assert!(matches!(
+            r.commit(&challenges[2], 0),
+            Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
+        ));
+        assert_eq!(r.seat_count(), 2);
+        // Another peer still gets its own seat, so the global bound is not reserved by one peer.
+        let other = challenge_on(5, 0x23, 6);
+        r.observe(obs(other, 1_000), 0).unwrap();
+        r.reserve_probe(other.transport, 10, 0).unwrap();
+        r.commit(&other, 0).unwrap();
+        assert_eq!(r.seat_count(), 3);
+        assert_eq!(r.peer_count(), 2);
+    }
+
+    #[test]
+    fn forgotten_peer_frees_the_bounded_tables_only_when_it_is_idle() {
+        let mut r = Rebindings::new(Config {
+            max_peers: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        let a = challenge(1, 0x22);
+        r.observe(obs(a, 1_000), 0).unwrap();
+        // Pending candidate: never forgettable.
+        assert!(matches!(
+            r.forget_peer([0x11; 32], [0x22; 32]),
+            Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
+        ));
+        r.reserve_probe(a.transport, 10, 0).unwrap();
+        r.commit(&a, 0).unwrap();
+        // Active selection: never forgettable.
+        assert!(matches!(
+            r.forget_peer([0x11; 32], [0x22; 32]),
+            Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
+        ));
+        assert_eq!(r.invalidate_peer([0x11; 32], [0x22; 32]), 1);
+        // The caller revoked the old authenticated context, so only metadata is left.
+        assert_eq!(r.forget_peer([0x11; 32], [0x22; 32]).unwrap(), 1);
+        assert_eq!((r.seat_count(), r.peer_count()), (0, 0));
+        // The old ACK can no longer validate: its candidate and token are gone.
+        assert!(matches!(
+            r.commit(&a, 1_000),
+            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+        ));
+        assert!(matches!(
+            r.validate(&a, 1_000),
+            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+        ));
+        // New admission fits again, and the forgotten peer may reuse its old generation because
+        // the watermark is gone; only a fresh id/token pair is required.
+        let mut fresh = challenge(3, 0x22);
+        fresh.generation = a.generation;
+        let admitted = r.observe(obs(fresh, 1_000), 2_000).unwrap();
+        assert!(!admitted.existing);
+        assert_eq!(admitted.transport, fresh.transport);
+        // With max_peers = 1 the slot is now taken again, so a second peer is refused.
+        let b = challenge(2, 0x23);
+        assert!(matches!(
+            r.observe(obs(b, 1_000), 2_000),
+            Err(Error::Invalid("REBIND_PEER_CAPACITY"))
+        ));
+        assert_eq!(r.peer_count(), 1);
+    }
+
+    #[test]
+    fn scope_rejects_addresses_it_does_not_own() {
+        let c = challenge(1, 0x22);
+        let mut r = Rebindings::new(Config::default()).unwrap();
+        // LoopbackLab only accepts loopback tuples.
+        let mut global4 = c;
+        global4.remote_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            9_000,
+        );
+        assert!(matches!(
+            r.observe(obs(global4, 100), 0),
+            Err(Error::Invalid("REBIND_SCOPE_ADDRESS"))
+        ));
+        // An untrusted observed_external_addr is never a send target and is not scope-checked.
+        let mut mapped = obs(c, 100);
+        mapped.observed_external_addr = Some(SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+            9_000,
+        ));
+        r.observe(mapped, 0).unwrap();
+        assert_eq!(r.candidate_count(), 1);
+        // IsolatedLab accepts private/ULA but still rejects a global address.
+        let mut isolated = Rebindings::new(Config::default()).unwrap();
+        let mut private4 = obs(c, 100);
+        private4.scope = NetScope::IsolatedLab;
+        private4.challenge.remote_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            9_001,
+        );
+        isolated.observe(private4, 0).unwrap();
+        let mut ula6 = challenge_v6(2, 0x22, 3);
+        ula6.1.scope = NetScope::IsolatedLab;
+        ula6.0.remote_addr = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            9_002,
+        );
+        ula6.1.challenge = ula6.0;
+        isolated.observe(ula6.1, 0).unwrap();
+        assert_eq!(isolated.candidate_count(), 2);
+        let mut global6 = challenge_v6(3, 0x22, 4);
+        global6.1.scope = NetScope::IsolatedLab;
+        global6.0.remote_addr = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            9_003,
+        );
+        global6.1.challenge = global6.0;
+        assert!(matches!(
+            isolated.observe(global6.1, 0),
+            Err(Error::Invalid("REBIND_SCOPE_ADDRESS"))
+        ));
     }
 
     #[test]
