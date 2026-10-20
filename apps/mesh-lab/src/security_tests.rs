@@ -5,6 +5,9 @@
 //! invariant than the runtime does. The single raw-IP case is `#[ignore]`d and
 //! refuses to run without an explicit `MESH_LAB_RAW_INJECTION=1` opt-in inside an
 //! isolated user/net namespace.
+#[path = "abuse_tests.rs"]
+mod abuse_tests;
+
 use crate::{
     Node,
     experiment::{self, WALL},
