@@ -37,3 +37,5 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     getrandom::fill(&mut bytes).map_err(|_| Error::Invalid("OS_RANDOM_FAILED"))?;
     Ok(bytes)
 }
+
+pub mod rebind;
