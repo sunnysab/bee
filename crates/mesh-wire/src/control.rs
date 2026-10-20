@@ -3,7 +3,8 @@
 //! Only the message-specific Payload of the v0.2 addendum (§3–§5) is handled
 //! here: no `MCTL` envelope, no signature, no cookie and no runtime state. Every
 //! payload ends with `ExtensionsLen:u16_be` followed by its TLV bytes, even when
-//! there are none. This is not a frozen wire version.
+//! there are none. UDP's 989-byte payload budget is enforced by the Envelope
+//! assembler before it writes length fields; this codec supports stream payloads. This is not a frozen wire version.
 
 pub const TCP_PAYLOAD_MAX: usize = 65_324;
 pub const MAX_HOPS: usize = 8;
@@ -64,7 +65,7 @@ pub struct Candidate {
 }
 
 /// `PATH_REQUEST` on the wire: `path, epoch, source, target, hop_count, hops,
-/// lease, policy_hint(=0), generation`; `policy_hint` is not stored here.
+/// lease, policy_hint, generation`; the hint is opaque, never an authorization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub path: PathId,
@@ -74,6 +75,7 @@ pub struct Request {
     pub target: NodeId,
     pub hops: Vec<NodeId>,
     pub lease: u16,
+    pub policy_hint: u16,
 }
 
 impl Request {
@@ -226,6 +228,8 @@ impl Payload {
         }
     }
 
+    /// Requests delivery tracking, not permission to answer an unverified source.
+    /// Apply ingress/Cookie/signature admission first; PROBE uses PROBE_ACK, not ACK.
     pub fn needs_ack(&self) -> bool {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
@@ -342,7 +346,7 @@ impl Payload {
                     b.extend(hop);
                 }
                 b.extend(request.lease.to_be_bytes());
-                b.extend(0u16.to_be_bytes());
+                b.extend(request.policy_hint.to_be_bytes());
                 b.extend(request.generation.to_be_bytes());
             }
             Self::Offer {
@@ -546,9 +550,7 @@ impl Payload {
                     hops.push(c.array()?);
                 }
                 let lease = c.u16()?;
-                if c.u16()? != 0 {
-                    return Err(invalid("unsupported policy hint"));
-                }
+                let policy_hint = c.u16()?;
                 let generation = c.u32()?;
                 Self::Request(Request {
                     path,
@@ -558,6 +560,7 @@ impl Payload {
                     target,
                     hops,
                     lease,
+                    policy_hint,
                 })
             }
             0x07 => {
@@ -731,7 +734,7 @@ impl Payload {
                 path_nonzero(*path)?;
                 generation_nonzero(*generation)?;
                 lease_check(*lease)?;
-                if !(1..=7).contains(index) {
+                if !(1..MAX_HOPS).contains(&usize::from(*index)) {
                     return Err(invalid("hop index"));
                 }
                 if *label == 0 {

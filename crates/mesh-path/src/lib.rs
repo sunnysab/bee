@@ -69,6 +69,7 @@ struct Path {
     index: usize,
     epoch: EpochId,
     lease: u16,
+    policy_hint: u16,
     /// Source: label the first hop asked for. Otherwise: this node's inbound label.
     label: Option<u16>,
     /// Intermediate: label the next hop asked for.
@@ -117,6 +118,7 @@ impl Installer {
                 && p.hops == r.hops
                 && p.epoch == r.epoch
                 && p.lease == r.lease
+                && p.policy_hint == r.policy_hint
             {
                 return Ok(Vec::new());
             }
@@ -131,6 +133,7 @@ impl Installer {
                 index: 0,
                 epoch: r.epoch,
                 lease: r.lease,
+                policy_hint: r.policy_hint,
                 label: None,
                 next_label: 0,
                 phase: Phase::Pending,
@@ -360,6 +363,7 @@ impl Installer {
                 || p.hops != r.hops
                 || p.epoch != r.epoch
                 || p.lease != r.lease
+                || p.policy_hint != r.policy_hint
             {
                 return Err(Error::Invalid("IMMUTABLE_PATH"));
             }
@@ -400,6 +404,7 @@ impl Installer {
                 index,
                 epoch: r.epoch,
                 lease: r.lease,
+                policy_hint: r.policy_hint,
                 label,
                 next_label: 0,
                 phase: Phase::Pending,

@@ -493,6 +493,7 @@ impl Node {
             target,
             hops,
             lease,
+            policy_hint: 0,
         };
         let live = self.live(now);
         let epochs = self.epochs();

@@ -10,6 +10,7 @@ fn request() -> Request {
         target: [4; 32],
         hops: vec![[3; 32], [5; 32], [4; 32]],
         lease: 60,
+        policy_hint: 0,
     }
 }
 
@@ -425,10 +426,11 @@ fn request_generation_is_last_fixed_field() {
     assert_eq!(&b[97..129], &[3u8; 32]);
     let mut bad = b.clone();
     bad[b.len() - 8] = 1;
-    assert_eq!(
-        Payload::decode(0x06, &bad),
-        Err(ControlError::Invalid("unsupported policy hint"))
-    );
+    let Payload::Request(nonzero) = Payload::decode(0x06, &bad).unwrap() else {
+        panic!("request");
+    };
+    assert_eq!(nonzero.policy_hint, 256);
+    assert_eq!(Payload::Request(nonzero).encode().unwrap(), bad);
 }
 
 #[test]
@@ -441,6 +443,12 @@ fn ready_requires_nonzero_request_id_tlv() {
     };
     let b = ready.encode().unwrap();
     assert_eq!(b.len(), 44);
+    // An unknown optional extension can precede the required critical one.
+    let mut mixed = b[..22].to_vec();
+    mixed.extend(24u16.to_be_bytes());
+    mixed.extend([0, 1, 0, 0]);
+    mixed.extend(&b[24..]);
+    assert_eq!(Payload::decode(0x09, &mixed).unwrap(), ready);
     // Missing: TLV dropped, ExtensionsLen=0.
     let mut missing = b[..22].to_vec();
     missing.extend([0, 0]);
@@ -534,6 +542,10 @@ fn extension_bounds() {
     );
     // 32 are fine.
     assert!(Payload::decode(0x0f, &with(&many[..128])).is_ok());
+    let mut exact = vec![0, 9, 3, 0xfc];
+    exact.extend([0; 1020]);
+    assert_eq!(exact.len(), 1024);
+    assert_eq!(Payload::decode(0x0f, &with(&exact)).unwrap(), ack);
     // A single 1021-byte value blows the 1024-byte block budget.
     let mut huge = vec![0x00, 0x09, 0x03, 0xfd];
     huge.extend(vec![0; 1021]);

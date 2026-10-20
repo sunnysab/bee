@@ -33,7 +33,7 @@ Payload 按 v0.2 迁移后的唯一定义编码，每条末尾均有 `Extensions
 |03 CANDIDATE|batch:u64, count:u8, records[count]；每记录27B：id:u32,family:u8,transport:u8,kind:u8,priority:u16,port:u16,ip[16]|
 |04 PROBE|probe_id[16], path[16], challenge[16], candidate:u32|
 |05 PROBE_ACK|probe_id[16], path[16], response[16], candidate:u32, observed_family:u8, observed_port:u16, observed_ip[16]|
-|06 REQUEST|path[16], epoch[16], source[32], target[32], count:u8, hops[count][32], lease:u16, policy_hint:u16=0, generation:u32|
+|06 REQUEST|path[16], epoch[16], source[32], target[32], count:u8, hops[count][32], lease:u16, policy_hint:u16, generation:u32|
 |07 OFFER|path[16], hop_index:u8, input_label:u16, downstream_node[32], downstream_label:u16, generation:u32, action:u8, granted_lease:u16|
 |08 COMMIT|path[16], generation:u32|
 |09 READY|path[16], generation:u32, granted_lease:u16；必需关键TLV0x8001携带请求ID|
@@ -118,3 +118,10 @@ Codec、core签名入口、PathInstaller和受控UDP调用方已迁移为同一P
 - Candidate按Origin+CandidateID作用域保存，先校验整批地址和容量再写入；只允许本地配置的UDP目标，通告不会自动授予邻接可达性。有效期受签名Envelope约束。
 - 中继转发包含未知非关键TLV的原始SignedBody与Signature，不能通过decode/encode丢弃扩展。
 - Neighbor认证还未接入公开SIGNAL模式选择和Label固定HopKeyEpoch绑定；Cookie也未接入公开UDP门禁。G-S0/G-S1仍未通过。
+
+
+## Codec 复审处置
+
+只读复审无阻塞发现。主模型进一步修正了policy_hint：按草案保留完整u16，编码/解码和转发不再强制0。Hint仅作不透明建议，不能授权中继、改变ACL或跳过邻接；同PathID的hint也不可变。普通安装默认发0。
+
+needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；当前运行时先检查预设源、限速、签名，再按消息响应，PATH_PROBE仅回PROBE_ACK。UDP Payload 989B由签名Envelope组装方在写长度前检查，纯Payload Codec支持stream 65324B；增加952/953B噪声对应1200/1201B整帧的边界测试。额外测试覆盖READY混合可选/关键TLV和恰好1024B扩展。

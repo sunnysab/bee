@@ -256,6 +256,34 @@ mod tests {
             payload
         );
     }
+    #[test]
+    fn udp_limit_is_checked_by_signed_envelope_before_length_encoding() {
+        let identity = Identity::generate().unwrap();
+        let exact = Payload::Signal {
+            id: [1; 16],
+            step: 1,
+            cookie: [0; 16],
+            noise: vec![0; 952],
+        };
+        assert_eq!(exact.encode().unwrap().len(), 989);
+        assert_eq!(
+            ControlSender::default()
+                .encode(&identity, [1; 32], [2; 32], &exact, 100)
+                .unwrap()
+                .len(),
+            UDP_MAX
+        );
+        let oversized = Payload::Signal {
+            id: [1; 16],
+            step: 1,
+            cookie: [0; 16],
+            noise: vec![0; 953],
+        };
+        assert!(matches!(
+            ControlSender::default().encode(&identity, [1; 32], [2; 32], &oversized, 100),
+            Err(Error::Invalid("CONTROL_TOO_LARGE"))
+        ));
+    }
 }
 
 #[cfg(test)]

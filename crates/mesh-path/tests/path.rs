@@ -88,6 +88,7 @@ impl Sim {
             source: self.ids[chain[0]],
             target: self.ids[chain[chain.len() - 1]],
             hops: chain.iter().map(|i| self.ids[*i]).collect(),
+            policy_hint: 0,
             lease,
         }
     }
@@ -430,6 +431,7 @@ fn foreign_network_access_is_rejected() {
         target: [7; 32],
         hops: vec![a.id(), [7; 32]],
         lease: 60,
+        policy_hint: 0,
     };
     let err = inst.start(r, 0, &access).unwrap_err();
     assert!(matches!(err, mesh_core::Error::Invalid("NETWORK_DENIED")));
@@ -973,4 +975,29 @@ fn offer_action_and_granted_lease_cannot_change_an_installed_path() {
         );
         assert_eq!(sim.inst[1].labels.occupied(), 1);
     }
+}
+
+#[test]
+fn policy_hint_is_opaque_and_immutable_not_a_relay_permission() {
+    let mut sim = Sim::new(3);
+    sim.chain(&[0, 1, 2]);
+    let mut request = sim.request(&[0, 1, 2], pid(30), 1, 60);
+    request.policy_hint = u16::MAX;
+    sim.start(0, request.clone(), 0);
+    assert_install(&sim, pid(30));
+    let mut changed = request.clone();
+    changed.policy_hint = 0;
+    assert!(matches!(
+        sim.try_start(0, changed, 0),
+        Err(mesh_core::Error::Invalid("IMMUTABLE_PATH"))
+    ));
+    let mut denied = Sim::new(3);
+    denied.chain(&[0, 1, 2]);
+    denied.set_member(1, false, true);
+    let mut request = denied.request(&[0, 1, 2], pid(31), 1, 60);
+    request.policy_hint = u16::MAX;
+    assert!(matches!(
+        denied.try_start(0, request, 0),
+        Err(mesh_core::Error::Invalid("RELAY_DENIED"))
+    ));
 }
