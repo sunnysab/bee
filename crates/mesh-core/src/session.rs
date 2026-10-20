@@ -477,6 +477,28 @@ pub(crate) mod tests {
         assert_eq!(counters, (0..32).collect());
     }
     #[test]
+    fn concurrent_receive_accepts_exactly_one_copy() {
+        let (a, b) = pair();
+        let frame = a.encrypt(&ip(), 100, 8, 0).unwrap();
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(b));
+        let accepted = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..32)
+                .map(|_| {
+                    let receiver = std::sync::Arc::clone(&receiver);
+                    let frame = &frame;
+                    scope.spawn(move || receiver.lock().unwrap().decrypt(frame).is_ok())
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count()
+        });
+        assert_eq!(accepted, 1);
+    }
+
+    #[test]
     fn replay_boundary_and_new_epoch() {
         let mut w = Replay::default();
         w.commit(0);

@@ -129,3 +129,11 @@ needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；�
 ## HopAuth 接入准备：共享防重放位图
 
 端点4096-bit窗口和后续Hop入口共用内部有界位图实现，窗口可由本地配置选择64的倍数，范围64..65536 bit；端点仍固定默认4096，Hop初始使用2048。任意大Counter跳号不导致按跳号距离分配/循环；超过窗口宽度的跳变直接清位图。窗口检查/认证/提交必须在同一可变借用或锁内完成，认证失败不得commit。提取共享实现不改变端点nonce/AEAD/Counter约定。
+
+## HopAuth 纯内存入口事务
+
+`mesh_core::hop::IngressAuth` 固定绑定输入Label、PathID、Generation及一个不可变方向HopKey。仅处理已被上层选为HOP_AUTH的完整帧：先检查44..65535B、版本/TTL/Label，再校验覆盖整帧的HopTag，成功后才提交本Label的Replay窗口；失败不改窗口或输入。返回不含HopTag的DataFrame长度，端点应只将该前缀交给E2E AEAD。
+
+每个已安装Label只允许注册一个认证实例，禁止为每个Worker各建独立窗口。实例无Clone；多个Worker共享时须用同一把锁覆盖整个verify。32线程同包的Hop入口和终点Session测试分别最多接受一次；不能把独立实例的各自互斥当作节点级原子性。
+
+纯内存 A→R→B 测试统一Network/Path/Generation，R验证入口、100→42/TTL8→7后换方向key重算HopTag，Counter/Ciphertext/E2E Tag逐字节不变，B可解密。此接口不验证ACL、lease、socket模式或真实source tuple，不创建邻接、不处理NAT重绑定、不发送回应；这些门禁仍必须由Label表和运行时在启用公网前接入。
