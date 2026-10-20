@@ -1000,14 +1000,15 @@ impl Node {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
                 let confirm = h.initiator;
+                let packets = if confirm {
+                    let next = self.route_next(e.origin)?;
+                    vec![self.send_new(next, e.origin, &e.payload, wall, now)?]
+                } else {
+                    Vec::new()
+                };
                 self.preferred.insert(e.origin, *epoch);
                 self.handshakes.remove(id);
-                if confirm {
-                    let next = self.route_next(e.origin)?;
-                    Ok(vec![self.send_new(next, e.origin, &e.payload, wall, now)?])
-                } else {
-                    Ok(Vec::new())
-                }
+                Ok(packets)
             }
             _ => Err(Error::Invalid("BAD_SIGNAL")),
         }

@@ -606,6 +606,53 @@ mod control_v02_tests {
     }
 
     #[test]
+    fn failed_ready_confirmation_does_not_consume_half_open_state() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let peer = nodes[1].id();
+        let id = nodes[0].begin_session(peer, WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        nodes[0].poll(WALL, 0).unwrap();
+        let epoch = nodes[0].handshakes[&id].expected_epoch.unwrap();
+        let hash = nodes[0].sessions[&(peer, epoch)].hash;
+        let packet = nodes[0].pending.values().next().unwrap().packet.clone();
+        for n in 0..crate::MAX_PENDING {
+            let mut key = [0xff; 16];
+            key[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            nodes[0].pending.insert(
+                key,
+                crate::Pending {
+                    packet: packet.clone(),
+                    next_at: 200,
+                    attempt: 0,
+                    probe: false,
+                },
+            );
+        }
+        let ready = Envelope {
+            id: [8; 16],
+            origin: peer,
+            recipient: nodes[0].id(),
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::SessionReady {
+                id,
+                epoch,
+                hash,
+                data_version: 1,
+                control_version: 1,
+            },
+        };
+        assert!(nodes[0].signal(&ready, WALL, 0).is_err());
+        assert!(nodes[0].session_epoch(peer).is_none());
+        assert!(nodes[0].handshakes.contains_key(&id));
+        nodes[0].pending.clear();
+        assert_eq!(nodes[0].signal(&ready, WALL, 0).unwrap().len(), 1);
+        assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
+        assert!(!nodes[0].handshakes.contains_key(&id));
+    }
+
+    #[test]
     fn candidate_batch_is_validated_before_any_insert() {
         let mut nodes = setup(2, &[(0, 1)], false).unwrap();
         let source = nodes[0].id();
