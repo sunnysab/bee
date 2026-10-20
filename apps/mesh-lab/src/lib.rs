@@ -1,7 +1,8 @@
-//! Bounded preset-peer UDP experiments; public admission and automatic rebinding are not implemented.
+//! Bounded UDP runtime with Cookie admission; automatic NAT rebinding is not implemented.
 use mesh_core::{
     EpochId, Error, NodeId, PathId, Result,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
+    cookie::CookieKeys,
     identity::{Identity, Trust},
     label::{Action, Ingress, RelayPolicy},
     random,
@@ -14,12 +15,13 @@ use std::{
     io::ErrorKind,
     net::{SocketAddr, UdpSocket},
 };
+mod admission;
+#[cfg(test)]
+mod admission_tests;
 pub mod experiment;
+use admission::{Admission, MAX_OUTPUTS};
+pub use admission::{Limits, Rate};
 
-const MAX_PENDING: usize = 256;
-const MAX_HANDSHAKES: usize = 32;
-const MAX_SESSIONS: usize = 128;
-const MAX_INBOX: usize = 256;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 
 struct Bucket {
@@ -57,6 +59,7 @@ impl Bucket {
 }
 struct Neighbor {
     endpoints: BTreeMap<SocketAddr, u64>,
+    dynamic: bool,
     input: Bucket,
     output: Bucket,
     signatures: Bucket,
@@ -80,6 +83,7 @@ struct HalfOpen {
     state: Option<Handshake>,
     expected_epoch: Option<EpochId>,
     initiator: bool,
+    cookie_retries: u8,
     expires: u64,
 }
 struct Challenge {
@@ -105,6 +109,13 @@ pub struct Stats {
     pub dropped: u64,
     pub retries: u64,
     pub control_errors: u64,
+    pub unverified_input_bytes: u64,
+    pub unverified_response_bytes: u64,
+    pub cookie_retries_sent: u64,
+    pub cookies_validated: u64,
+    pub signature_checks: u64,
+    pub noise_started: u64,
+    pub cookie_key_rotations: u64,
     pub last_drop: Option<&'static str>,
     pub drop_reasons: BTreeMap<&'static str, u64>,
 }
@@ -114,15 +125,42 @@ pub struct Received {
     pub packet: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub struct Resources {
+    pub neighbors: usize,
+    pub handshakes: usize,
+    pub sessions: usize,
+    pub hop_epochs: usize,
+    pub paths: usize,
+    pub labels: usize,
+    pub pending: usize,
+    pub responses: usize,
+    pub inbox: usize,
+    pub source_ips: usize,
+    pub prefixes: usize,
+    pub routes: usize,
+    pub candidates: usize,
+    pub challenges: usize,
+    pub label_limiters: usize,
+    pub retained_packet_bytes: usize,
+    pub memory_bound: usize,
+}
+
 pub struct Node {
     identity: Identity,
     trust: Trust,
+    limits: Limits,
+    memory_bound: usize,
+    admission: Admission,
+    cookies: CookieKeys,
+    cookie_rotated: u64,
+    label_rates: BTreeMap<u16, Bucket>,
     sockets: Vec<UdpSocket>,
     require_hop_auth: bool,
     trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
     routes: BTreeMap<NodeId, NodeId>,
-    pub paths: Installer,
+    paths: Installer,
     signer: ControlSender,
     replay: ControlReplay,
     pending: BTreeMap<PathId, Pending>,
@@ -145,20 +183,29 @@ pub struct Node {
 }
 impl Node {
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
-        Self::bind_policy(identity, trust, addresses, true)
+        Self::bind_with_limits(identity, trust, addresses, Limits::default())
     }
     pub fn bind_trusted_lab(
         identity: Identity,
         trust: Trust,
         addresses: &[SocketAddr],
     ) -> Result<Self> {
-        Self::bind_policy(identity, trust, addresses, false)
+        Self::bind_policy(identity, trust, addresses, false, Limits::default())
+    }
+    pub fn bind_with_limits(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::bind_policy(identity, trust, addresses, true, limits)
     }
     fn bind_policy(
         identity: Identity,
         trust: Trust,
         addresses: &[SocketAddr],
         require_hop_auth: bool,
+        limits: Limits,
     ) -> Result<Self> {
         if addresses.is_empty() || addresses.len() > 2 {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
@@ -167,17 +214,24 @@ impl Node {
             return Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"));
         }
         let allow_relay = trust.member(&identity.id())?.relay;
+        let mut paths = Installer::new(identity.id(), trust.network);
+        paths.labels = mesh_core::label::Labels::with_start(u16::from_be_bytes(random()?));
+        let memory_bound = limits.validate(paths.labels.storage_bytes(), trust.members.len())?;
         let mut sockets = Vec::new();
         for address in addresses {
             let socket = UdpSocket::bind(address)?;
             socket.set_nonblocking(true)?;
             sockets.push(socket);
         }
-        let mut paths = Installer::new(identity.id(), trust.network);
-        paths.labels = mesh_core::label::Labels::with_start(u16::from_be_bytes(random()?));
         Ok(Self {
             identity,
             trust,
+            admission: Admission::new(&limits),
+            limits,
+            memory_bound,
+            cookies: CookieKeys::new()?,
+            cookie_rotated: 0,
+            label_rates: BTreeMap::new(),
             trusted_sockets: if require_hop_auth {
                 BTreeSet::new()
             } else {
@@ -225,7 +279,7 @@ impl Node {
     pub fn add_peer(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.trust.member(&id)?;
         if id == self.id()
-            || self.neighbors.len() >= 64
+            || self.neighbors.len() >= self.limits.neighbors
             || addresses.is_empty()
             || addresses.len() > 2
         {
@@ -248,9 +302,13 @@ impl Node {
             id,
             Neighbor {
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
+                dynamic: false,
                 input: Bucket::new(1 << 20, 1 << 20),
                 output: Bucket::new(1 << 20, 1 << 20),
-                signatures: Bucket::new(128, 128),
+                signatures: Bucket::new(
+                    self.limits.neighbor.burst,
+                    self.limits.neighbor.per_second,
+                ),
             },
         );
         self.routes.insert(id, id);
@@ -260,6 +318,9 @@ impl Node {
         self.trust.member(&destination)?;
         if !self.neighbors.contains_key(&next) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
+        }
+        if !self.routes.contains_key(&destination) && self.routes.len() >= 4096 {
+            return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
         }
         self.routes.insert(destination, next);
         Ok(())
@@ -349,7 +410,7 @@ impl Node {
         now: u64,
         address: Option<SocketAddr>,
     ) -> Result<Datagram> {
-        if payload.needs_ack() && self.pending.len() >= MAX_PENDING {
+        if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
         let address = match address {
@@ -430,7 +491,8 @@ impl Node {
                         original.ok_or(Error::Invalid("MISSING_FORWARD_FRAME"))?,
                     )?;
                     let id = bytes[9..25].try_into().expect("validated header");
-                    if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&id) {
+                    if self.pending.len() >= self.limits.pending && !self.pending.contains_key(&id)
+                    {
                         return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
                     }
                     let packet = Datagram {
@@ -462,6 +524,10 @@ impl Node {
             .flat_map(|(peer, n)| n.endpoints.keys().map(|a| (*peer, *a)))
             .collect();
         for (peer, address) in targets {
+            // Public bootstrap uses begin_neighbor + Cookie; PROBE never precedes reachability proof.
+            if self.require_hop_auth && self.neighbors[&peer].endpoints[&address] <= now {
+                continue;
+            }
             if self
                 .challenges
                 .values()
@@ -505,10 +571,30 @@ impl Node {
     pub fn begin_neighbor(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<PathId> {
         self.begin_handshake(peer, Mode::NeighborAuth, wall, now)
     }
+    /// Explicitly validate another locally configured transport tuple; this creates a new Hop epoch.
+    pub fn begin_neighbor_at(
+        &mut self,
+        peer: NodeId,
+        address: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> Result<PathId> {
+        self.begin_handshake_at(peer, Mode::NeighborAuth, wall, now, Some(address))
+    }
     fn begin_handshake(&mut self, peer: NodeId, mode: Mode, wall: u64, now: u64) -> Result<PathId> {
-        if self.handshakes.len() >= MAX_HANDSHAKES
-            || (mode == Mode::EndToEnd && self.sessions.len() >= MAX_SESSIONS)
-            || (mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS)
+        self.begin_handshake_at(peer, mode, wall, now, None)
+    }
+    fn begin_handshake_at(
+        &mut self,
+        peer: NodeId,
+        mode: Mode,
+        wall: u64,
+        now: u64,
+        address: Option<SocketAddr>,
+    ) -> Result<PathId> {
+        if self.handshakes.len() >= self.limits.handshakes
+            || (mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
+            || (mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions)
         {
             return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
         }
@@ -525,7 +611,32 @@ impl Node {
         } else {
             self.route_next(peer)?
         };
-        self.endpoint(next, now, None)?;
+        let address = match address {
+            Some(address)
+                if mode == Mode::NeighborAuth
+                    && self
+                        .neighbors
+                        .get(&peer)
+                        .is_some_and(|n| n.endpoints.contains_key(&address)) =>
+            {
+                address
+            }
+            Some(_) => return Err(Error::Invalid("UNCONFIGURED_ENDPOINT")),
+            None => match self.endpoint(next, now, None) {
+                Ok(address) => address,
+                Err(_) if mode == Mode::NeighborAuth && self.require_hop_auth => *self
+                    .neighbors
+                    .get(&peer)
+                    .and_then(|n| n.endpoints.keys().next())
+                    .ok_or(Error::Invalid("NO_NEIGHBOR"))?,
+                Err(error) => return Err(error),
+            },
+        };
+        if self.handshakes.values().filter(|h| h.peer == peer).count()
+            >= self.limits.handshakes_per_peer
+        {
+            return Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"));
+        }
         let id = random()?;
         let constructor = match mode {
             Mode::EndToEnd => Handshake::new,
@@ -533,7 +644,7 @@ impl Node {
         };
         let mut state = constructor(&self.identity, &self.trust, peer, true, id, wall)?;
         let noise = state.write()?;
-        self.send_new(
+        let packet = self.sign_packet(
             next,
             peer,
             &Payload::Signal {
@@ -545,7 +656,9 @@ impl Node {
             },
             wall,
             now,
+            Some(address),
         )?;
+        self.transmit(&packet, now)?;
         self.handshakes.insert(
             id,
             HalfOpen {
@@ -555,6 +668,7 @@ impl Node {
                 state: Some(state),
                 expected_epoch: None,
                 initiator: true,
+                cookie_retries: 0,
                 expires: now + 10000,
             },
         );
@@ -583,6 +697,9 @@ impl Node {
         let epoch = self
             .session_epoch(target)
             .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
+        if self.paths.path_count() >= self.limits.paths {
+            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+        }
         let path = random()?;
         let request = Request {
             path,
@@ -681,6 +798,8 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.rotate_cookies(now)?;
+        self.admission.prune(now);
         self.policy.live_neighbors = self.live(now);
         self.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay);
         let mut buffer = [0u8; 65536];
@@ -722,21 +841,135 @@ impl Node {
         now: u64,
         require_hop_auth: bool,
     ) -> Result<()> {
-        if bytes.len() > UDP_MAX {
-            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
-        }
-        // shortcut: only preset validated tuples are admitted; add Cookie admission and authenticated rebinding before public discovery.
-        let peer = *self
+        let known = self
             .neighbors
             .iter()
             .find(|(_, n)| n.endpoints.contains_key(&address))
-            .map(|(id, _)| id)
-            .ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
-        let neighbor = self.neighbors.get_mut(&peer).expect("found");
-        if !neighbor.input.take(bytes.len(), now) || !self.input.take(bytes.len(), now) {
+            .map(|(id, _)| *id);
+        let validated = known.is_some_and(|peer| self.neighbors[&peer].endpoints[&address] > now);
+        if require_hop_auth && !validated {
+            self.stats.unverified_input_bytes = self
+                .stats
+                .unverified_input_bytes
+                .saturating_add(bytes.len() as u64);
+        }
+        if bytes.len() > UDP_MAX {
+            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+        }
+        if !self.input.take(bytes.len(), now) {
             return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
         }
-        self.trust.member(&peer)?;
+        self.admission.packet(address.ip(), now, &self.limits)?;
+        if classify(bytes) == FrameKind::Cookie {
+            return self.cookie_retry(address, bytes, wall, now);
+        }
+        let mut initial = false;
+        let mut solicited = false;
+        if require_hop_auth && !validated {
+            if classify(bytes) != FrameKind::Control {
+                return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            }
+            let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+            if parsed.network != &self.trust.network
+                || parsed.recipient != &self.id()
+                || parsed.header.message_type != 1
+            {
+                return Err(Error::Invalid("UNVERIFIED_CONTROL_DENIED"));
+            }
+            let payload = Payload::decode(1, parsed.payload)?;
+            let expected_response = match &payload {
+                Payload::Signal {
+                    id, mode, step: 2, ..
+                } => {
+                    let waiting = self.handshakes.get(id).is_some_and(|h| {
+                        h.initiator
+                            && h.mode == *mode
+                            && h.cookie_retries > 0
+                            && h.expected_epoch.is_none()
+                            && h.expires > now
+                            && known == Some(h.peer)
+                    });
+                    waiting && self.pending.values().any(|p| {
+                        if p.packet.address != address { return false; }
+                        let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return false; };
+                        matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
+                    })
+                }
+                _ => false,
+            };
+            if expected_response {
+                solicited = true;
+            } else {
+                let Payload::Signal {
+                    id,
+                    step: 1,
+                    cookie,
+                    ref noise,
+                    ..
+                } = payload
+                else {
+                    return Err(Error::Invalid("COOKIE_REQUIRED"));
+                };
+                if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
+                    return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+                }
+                self.rotate_cookies(now)?;
+                if cookie == [0; 16] {
+                    self.admission.retry(address.ip(), now)?;
+                    let retry = self
+                        .cookies
+                        .retry(self.trust.network, address, id, wall)?
+                        .encode()?;
+                    // One reply per received datagram, never queued/retransmitted. Summing this
+                    // inequality preserves the per-source <=3x bound without spoofable credits.
+                    if retry.len() > bytes.len().saturating_mul(3)
+                        || !self.output.take(retry.len(), now)
+                    {
+                        return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                    }
+                    let socket = self
+                        .sockets
+                        .iter()
+                        .find(|s| {
+                            s.local_addr()
+                                .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
+                        })
+                        .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
+                    if socket.send_to(&retry, address)? != retry.len() {
+                        return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+                    }
+                    self.stats.unverified_response_bytes = self
+                        .stats
+                        .unverified_response_bytes
+                        .saturating_add(retry.len() as u64);
+                    self.stats.cookie_retries_sent += 1;
+                    return Ok(());
+                }
+                if !self
+                    .cookies
+                    .verify(self.trust.network, address, id, &cookie, wall)
+                {
+                    return Err(Error::Invalid("COOKIE_INVALID"));
+                }
+                self.stats.cookies_validated += 1;
+                initial = true;
+            }
+        } else {
+            // Rate buckets are bounded; unknown frames never allocate protocol state or elicit replies.
+            if known.is_none() {
+                return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            }
+        }
+        // Dynamic peers are committed only after signed membership/Noise processing below.
+        let peer = known.unwrap_or_default();
+        if let Some(neighbor) = self.neighbors.get_mut(&peer)
+            && !neighbor.input.take(bytes.len(), now)
+        {
+            return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
+        }
+        if !initial {
+            self.trust.member(&peer)?;
+        }
         match classify(bytes) {
             FrameKind::Data => {
                 if self.neighbors[&peer].endpoints[&address] <= now {
@@ -745,6 +978,23 @@ impl Node {
                 let (_, label) = mesh_wire::hop_fields(bytes)?;
                 let binding = self.paths.labels.get(label)?;
                 let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
+                if binding.ingress != peer {
+                    return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+                }
+                if !self.label_rates.contains_key(&label)
+                    && self.label_rates.len() >= self.limits.labels
+                {
+                    return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
+                }
+                let rate = self.limits.label;
+                if !self
+                    .label_rates
+                    .entry(label)
+                    .or_insert_with(|| Bucket::new(rate.burst, rate.per_second))
+                    .take(1, now)
+                {
+                    return Err(Error::Invalid("LABEL_RATE_LIMITED"));
+                }
                 let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
                     bytes
                         .len()
@@ -802,7 +1052,7 @@ impl Node {
                         {
                             return Err(Error::Invalid("DATA_DENIED"));
                         }
-                        if self.inbox.len() >= MAX_INBOX {
+                        if self.inbox.len() >= self.limits.inbox {
                             return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
                         }
                         let packet = self
@@ -821,21 +1071,38 @@ impl Node {
                 Ok(())
             }
             FrameKind::Control => {
-                if !self
-                    .neighbors
-                    .get_mut(&peer)
-                    .expect("found")
-                    .signatures
-                    .take(1, now)
+                let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+                if parsed.network != &self.trust.network {
+                    return Err(Error::Invalid("NETWORK_DENIED"));
+                }
+                self.admission.signature(now)?;
+                if let Some(neighbor) = self.neighbors.get_mut(&peer)
+                    && !neighbor.signatures.take(1, now)
                 {
                     return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
                 }
+                self.stats.signature_checks += 1;
                 let envelope = Envelope::decode(bytes, &self.trust, wall)?;
+                let peer = if initial {
+                    if known.is_some_and(|peer| peer != envelope.origin) {
+                        return Err(Error::Invalid("WRONG_DIRECT_ORIGIN"));
+                    }
+                    envelope.origin
+                } else {
+                    peer
+                };
+                if require_hop_auth && !initial && !solicited && !validated {
+                    return Err(Error::Invalid("COOKIE_REQUIRED"));
+                }
                 let bootstrap = matches!(
                     envelope.payload,
                     Payload::Probe { .. } | Payload::ProbeAck { .. } | Payload::Ack { .. }
                 );
-                if !bootstrap && self.neighbors[&peer].endpoints[&address] <= now {
+                if !initial
+                    && !solicited
+                    && !bootstrap
+                    && self.neighbors[&peer].endpoints[&address] <= now
+                {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
@@ -853,14 +1120,39 @@ impl Node {
                     }
                     return Ok(());
                 }
+                if let Err(error) = self.control_budget(&envelope) {
+                    self.replay.forget(&envelope);
+                    return Err(error);
+                }
                 self.responses.retain(|_, c| c.expires > wall);
-                if self.responses.len() >= 4096 {
+                if self.responses.len() >= self.limits.responses {
                     self.replay.forget(&envelope);
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
+                let dynamic = initial && !self.neighbors.contains_key(&peer);
+                let previous_route = self.routes.get(&peer).copied();
+                if initial && !dynamic && !self.neighbors[&peer].endpoints.contains_key(&address) {
+                    self.replay.forget(&envelope);
+                    return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
+                }
+                if dynamic {
+                    if self.neighbors.len() >= self.limits.neighbors || self.routes.len() >= 4096 {
+                        self.replay.forget(&envelope);
+                        return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
+                    }
+                    self.add_peer(peer, vec![address])?;
+                    if let Some(next) = previous_route {
+                        self.routes.insert(peer, next);
+                    } else {
+                        // A Cookie-authenticated transport reservation is not a ready Neighbor.
+                        self.routes.remove(&peer);
+                    }
+                    self.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
+                }
                 let mut outputs = Vec::new();
                 // ACK transport receipt, not business success. Probe completion uses its challenge ACK.
-                if envelope.payload.needs_ack()
+                if !initial
+                    && envelope.payload.needs_ack()
                     && !matches!(envelope.payload, Payload::Probe { .. })
                 {
                     let ack = self.sign_packet(
@@ -892,8 +1184,49 @@ impl Node {
                     Err(error) => {
                         self.stats.control_errors += 1;
                         self.replay.forget(&envelope);
+                        if initial && let Payload::Signal { id, .. } = envelope.payload {
+                            self.handshakes.remove(&id);
+                            self.pending.retain(|_, p| {
+                                let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return true; };
+                                !matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,..}) if pending_id == id)
+                            });
+                        }
+                        if dynamic {
+                            self.neighbors.remove(&peer);
+                            if previous_route.is_none() {
+                                self.routes.remove(&peer);
+                            }
+                        }
                         return Err(error);
                     }
+                }
+                if initial || solicited {
+                    *self
+                        .neighbors
+                        .get_mut(&peer)
+                        .expect("authenticated")
+                        .endpoints
+                        .get_mut(&address)
+                        .expect("verified tuple") = now.saturating_add(60_000);
+                    self.policy.live_neighbors.insert(peer);
+                    if initial {
+                        let ack = self.sign_packet(
+                            peer,
+                            peer,
+                            &Payload::Ack {
+                                id: envelope.id,
+                                stage: 0,
+                            },
+                            wall,
+                            now,
+                            Some(address),
+                        )?;
+                        self.transmit(&ack, now)?;
+                        outputs.push(ack);
+                    }
+                }
+                if outputs.len() > MAX_OUTPUTS {
+                    return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
                 self.responses.insert(
                     (envelope.origin, envelope.id),
@@ -1038,7 +1371,7 @@ impl Node {
                     }
                     return self.effects(vec![Effect::Forward { next }], Some(raw), wall, now);
                 }
-                self.signal(e, wall, now)
+                self.signal_at(e, wall, now, Some(address))
             }
             p if p.path().is_some() => {
                 let neighbors = self.links(now);
@@ -1055,7 +1388,17 @@ impl Node {
             _ => Err(Error::Invalid("UNSUPPORTED_CONTROL")),
         }
     }
+    #[cfg(test)]
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
+        self.signal_at(e, wall, now, None)
+    }
+    fn signal_at(
+        &mut self,
+        e: &Envelope,
+        wall: u64,
+        now: u64,
+        address: Option<SocketAddr>,
+    ) -> Result<Vec<Datagram>> {
         match &e.payload {
             Payload::Signal {
                 mode,
@@ -1064,13 +1407,16 @@ impl Node {
                 noise,
                 ..
             } => {
-                if (*mode == Mode::EndToEnd && self.sessions.len() >= MAX_SESSIONS)
-                    || (*mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS)
+                if (*mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
+                    || (*mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions)
                 {
                     return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
                 }
                 let response = match step {
                     1 => {
+                        if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
+                            return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+                        }
                         if *mode == Mode::NeighborAuth
                             && self
                                 .handshakes
@@ -1079,7 +1425,16 @@ impl Node {
                         {
                             return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
                         }
-                        if self.handshakes.len() >= MAX_HANDSHAKES
+                        if self
+                            .handshakes
+                            .values()
+                            .filter(|h| h.peer == e.origin)
+                            .count()
+                            >= self.limits.handshakes_per_peer
+                        {
+                            return Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"));
+                        }
+                        if self.handshakes.len() >= self.limits.handshakes
                             || self.handshakes.contains_key(id)
                         {
                             return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
@@ -1088,6 +1443,8 @@ impl Node {
                             Mode::EndToEnd => Handshake::new,
                             Mode::NeighborAuth => Handshake::new_neighbor,
                         };
+                        self.admission.handshake(now)?;
+                        self.stats.noise_started += 1;
                         let mut state =
                             constructor(&self.identity, &self.trust, e.origin, false, *id, wall)?;
                         state.read(noise, &self.trust, wall)?;
@@ -1101,6 +1458,7 @@ impl Node {
                                 state: Some(state),
                                 expected_epoch: None,
                                 initiator: false,
+                                cookie_retries: 0,
                                 expires: now + 10000,
                             },
                         );
@@ -1173,9 +1531,32 @@ impl Node {
                 let next = if *mode == Mode::NeighborAuth {
                     e.origin
                 } else {
-                    self.route_next(e.origin)?
+                    self.routes
+                        .get(&e.origin)
+                        .copied()
+                        .or_else(|| {
+                            address
+                                .filter(|address| {
+                                    self.neighbors
+                                        .get(&e.origin)
+                                        .is_some_and(|n| n.endpoints.contains_key(address))
+                                })
+                                .map(|_| e.origin)
+                        })
+                        .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?
                 };
-                Ok(vec![self.send_new(next, e.origin, &response, wall, now)?])
+                let reply_address = address.filter(|a| {
+                    self.neighbors
+                        .get(&next)
+                        .is_some_and(|n| n.endpoints.contains_key(a))
+                });
+                let packet = if *step == 1 || *mode == Mode::NeighborAuth {
+                    self.sign_packet(next, e.origin, &response, wall, now, reply_address)?
+                } else {
+                    self.sign_packet(next, e.origin, &response, wall, now, None)?
+                };
+                self.transmit(&packet, now)?;
+                Ok(vec![packet])
             }
             Payload::SessionReady {
                 id,
@@ -1205,10 +1586,15 @@ impl Node {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
                 let mode = h.mode;
+                let publish_route = self.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
+                    && !self.routes.contains_key(&e.origin);
+                if publish_route && self.routes.len() >= 4096 {
+                    return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
+                }
                 if mode == Mode::NeighborAuth && self.hop_keys.contains_key(&(e.origin, *epoch)) {
                     return Err(Error::Invalid("HOP_EPOCH_REUSE"));
                 }
-                if mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS {
+                if mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions {
                     return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
                 }
                 let packets = if h.initiator {
@@ -1222,6 +1608,9 @@ impl Node {
                     Vec::new()
                 };
                 let h = self.handshakes.remove(id).expect("checked handshake");
+                if publish_route {
+                    self.routes.insert(e.origin, e.origin);
+                }
                 match mode {
                     Mode::EndToEnd => {
                         self.preferred.insert(e.origin, *epoch);
@@ -1294,6 +1683,25 @@ impl Node {
         }
         self.challenges.retain(|_, c| c.expires > now);
         self.candidates.retain(|_, (_, expires)| *expires > wall);
+        self.label_rates
+            .retain(|label, _| self.paths.labels.get(*label).is_ok());
+        let idle: Vec<_> = self
+            .neighbors
+            .iter()
+            .filter(|(peer, neighbor)| {
+                neighbor.dynamic
+                    && (neighbor.endpoints.values().all(|until| *until <= now)
+                        || (!self.hop_preferred.contains_key(*peer)
+                            && !self.preferred.contains_key(*peer)
+                            && !self.handshakes.values().any(|h| h.peer == **peer)))
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in idle {
+            self.mark_down(peer, wall, now);
+            self.neighbors.remove(&peer);
+            self.routes.retain(|_, next| *next != peer);
+        }
         self.responses.retain(|_, c| c.expires > wall);
         // Keep old keys while labels or source paths still reference their Epoch.
         let mut needed = BTreeSet::new();
@@ -1335,6 +1743,158 @@ impl Node {
         }
         Ok(())
     }
+    pub fn resources(&self) -> Resources {
+        let (source_ips, prefixes) = self.admission.entries();
+        Resources {
+            neighbors: self.neighbors.len(),
+            handshakes: self.handshakes.len(),
+            sessions: self.sessions.len(),
+            hop_epochs: self.hop_keys.len(),
+            paths: self.paths.path_count(),
+            labels: self.paths.labels.occupied(),
+            pending: self.pending.len(),
+            responses: self.responses.len(),
+            inbox: self.inbox.len(),
+            source_ips,
+            prefixes,
+            routes: self.routes.len(),
+            candidates: self.candidates.len(),
+            challenges: self.challenges.len(),
+            label_limiters: self.label_rates.len(),
+            retained_packet_bytes: self
+                .pending
+                .values()
+                .map(|p| p.packet.bytes.capacity())
+                .sum::<usize>()
+                + self
+                    .responses
+                    .values()
+                    .flat_map(|c| &c.output)
+                    .map(|p| p.bytes.capacity())
+                    .sum::<usize>()
+                + self
+                    .inbox
+                    .iter()
+                    .map(|p| p.packet.capacity())
+                    .sum::<usize>(),
+            memory_bound: self.memory_bound,
+        }
+    }
+
+    fn rotate_cookies(&mut self, now: u64) -> Result<()> {
+        let elapsed = now.saturating_sub(self.cookie_rotated);
+        if elapsed >= 120_000 {
+            self.cookies = CookieKeys::new()?;
+            self.cookie_rotated = now;
+            self.stats.cookie_key_rotations += 1;
+        } else if elapsed >= 60_000 {
+            self.cookies.rotate()?;
+            self.cookie_rotated = now;
+            self.stats.cookie_key_rotations += 1;
+        }
+        Ok(())
+    }
+
+    fn cookie_retry(
+        &mut self,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let retry = mesh_wire::cookie::Retry::decode(bytes)?;
+        let bucket = wall / 10;
+        if retry.cookie == [0; 16]
+            || (u64::from(retry.bucket) != bucket
+                && u64::from(retry.bucket).checked_add(1) != Some(bucket))
+        {
+            return Err(Error::Invalid("STALE_COOKIE_RETRY"));
+        }
+        let h = self
+            .handshakes
+            .get(&retry.handshake)
+            .ok_or(Error::Invalid("UNSOLICITED_COOKIE_RETRY"))?;
+        if !h.initiator || h.expected_epoch.is_some() || h.expires <= now || h.cookie_retries >= 2 {
+            return Err(Error::Invalid("COOKIE_RETRY_RESOURCE_LIMITED"));
+        }
+        let (old_id, pending) = self.pending.iter().find(|(_, p)| {
+            if p.packet.address != address { return false; }
+            mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX).is_ok_and(|e|
+                matches!(Payload::decode(e.header.message_type, e.payload), Ok(Payload::Signal {id,step:1,..}) if id == retry.handshake))
+        }).ok_or(Error::Invalid("COOKIE_RETRY_WRONG_SOURCE"))?;
+        let old_id = *old_id;
+        let next = pending.packet.next;
+        if next != h.peer {
+            return Err(Error::Invalid("COOKIE_RETRY_NOT_DIRECT"));
+        }
+        // Locally generated bytes need framing, not another Ed25519 verification.
+        let parsed = mesh_wire::envelope::SignedFrame::decode(&pending.packet.bytes, UDP_MAX)?;
+        let mut payload = Payload::decode(1, parsed.payload)?;
+        let Payload::Signal { cookie, .. } = &mut payload else {
+            return Err(Error::Invalid("BAD_COOKIE_RETRY"));
+        };
+        *cookie = retry.cookie;
+        // Reserve before removing the old retransmission. It is replaced, never appended.
+        let encoded =
+            self.signer
+                .encode(&self.identity, self.trust.network, next, &payload, wall)?;
+        let id = encoded[9..25].try_into().expect("encoded header");
+        let packet = Datagram {
+            next,
+            address,
+            bytes: encoded,
+        };
+        self.transmit(&packet, now)?;
+        self.pending.remove(&old_id);
+        self.pending.insert(
+            id,
+            Pending {
+                packet,
+                next_at: now.saturating_add(RETRIES[0]),
+                attempt: 0,
+                probe: false,
+            },
+        );
+        self.handshakes
+            .get_mut(&retry.handshake)
+            .expect("checked")
+            .cookie_retries += 1;
+        // Retry is not authentication: it only enables the expected signed Noise msg2.
+        // Do not revive an old live link or Hop epoch on an unauthenticated MCK1.
+        Ok(())
+    }
+
+    fn control_budget(&self, envelope: &Envelope) -> Result<()> {
+        let payload = &envelope.payload;
+        if let Some((path, _)) = payload.path() {
+            if !self.paths.contains_path(path) && self.paths.path_count() >= self.limits.paths {
+                return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+            }
+            if matches!(payload, Payload::Request(_) | Payload::Offer { .. })
+                && self.paths.labels.occupied() >= self.limits.labels
+                && !self
+                    .paths
+                    .labels
+                    .bindings()
+                    .any(|(_, binding)| binding.path == path)
+            {
+                return Err(Error::Invalid("LABEL_RESOURCE_LIMITED"));
+            }
+        }
+        if let Payload::Signal { id, step: 1, .. } = payload {
+            if envelope.recipient != self.id() {
+                return Ok(());
+            }
+            if self.handshakes.len() >= self.limits.handshakes || self.handshakes.contains_key(id) {
+                return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
+            }
+            if self.pending.len() >= self.limits.pending {
+                return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+            }
+        }
+        Ok(())
+    }
+
     /// Diagnostic output deliberately includes the security limitation.
     pub fn diagnose(&self) -> String {
         format!(

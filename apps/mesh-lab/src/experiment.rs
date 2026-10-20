@@ -96,6 +96,18 @@ fn setup_mode(
             nodes[a].begin_neighbor(peer, WALL, 0)?;
         }
         pump(&mut nodes, 0)?;
+        // Each public tuple needs its own return-path proof; an IPv4 Cookie cannot validate IPv6.
+        if dual {
+            for &(a, b) in edges {
+                let address = addresses[b]
+                    .iter()
+                    .copied()
+                    .find(SocketAddr::is_ipv6)
+                    .expect("dual bind");
+                nodes[a].begin_neighbor_at(ids[b], address, WALL, 0)?;
+            }
+            pump(&mut nodes, 0)?;
+        }
         for &(a, b) in edges {
             ensure(
                 nodes[a].neighbor_epoch(nodes[b].id()).is_some()
@@ -631,7 +643,7 @@ mod tests {
         assert!(nodes[0].install(hops, 60, WALL, 0).is_err());
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[0].session_epoch(peer).is_some());
-        for _ in 0..crate::MAX_HANDSHAKES {
+        for _ in 0..nodes[0].limits.handshakes_per_peer {
             nodes[0].begin_session(peer, WALL, 0).unwrap();
         }
         assert!(nodes[0].begin_session(peer, WALL, 0).is_err());
@@ -759,7 +771,7 @@ mod control_v02_tests {
         let epoch = nodes[0].handshakes[&id].expected_epoch.unwrap();
         let hash = nodes[0].sessions[&(peer, epoch)].hash;
         let packet = nodes[0].pending.values().next().unwrap().packet.clone();
-        for n in 0..crate::MAX_PENDING {
+        for n in 0..nodes[0].limits.pending {
             let mut key = [0xff; 16];
             key[..8].copy_from_slice(&(n as u64).to_be_bytes());
             nodes[0].pending.insert(

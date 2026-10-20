@@ -97,6 +97,11 @@ impl Labels {
             ..Self::default()
         }
     }
+    /// Fixed backing storage; admission budgets separately reserve per-label replay allocations.
+    pub fn storage_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<Option<Slot>>()
+    }
+
     /// Rotation prevents immediate reuse; even quarantined slots stay occupied.
     pub fn allocate(&mut self, binding: Binding) -> Result<u16> {
         for _ in 1..=u16::MAX {

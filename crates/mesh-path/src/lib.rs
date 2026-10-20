@@ -1035,6 +1035,15 @@ impl Installer {
         needed
     }
 
+    /// Includes tombstones; runtime admission must not recycle protocol state to evade a budget.
+    pub fn path_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn contains_path(&self, path: PathId) -> bool {
+        self.paths.contains_key(&path)
+    }
+
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
     fn reserve_slot(&mut self) -> Result<()> {
         if self.paths.len() >= MAX_PATHS {
