@@ -1051,6 +1051,14 @@ impl Installer {
             .is_some_and(|p| p.hops.contains(&peer))
     }
 
+    /// True only for a prepared outgoing leg of a locally usable directed overlay path.
+    pub fn sends_to(&self, path: PathId, peer: NodeId) -> bool {
+        self.paths.get(&path).is_some_and(|p| {
+            matches!(p.phase, Phase::Active | Phase::Draining)
+                && p.hops.get(p.index + 1) == Some(&peer)
+        })
+    }
+
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
     fn reserve_slot(&mut self) -> Result<()> {
         if self.paths.len() >= MAX_PATHS {

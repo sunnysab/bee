@@ -30,6 +30,8 @@ pub struct Limits {
     pub inbox: usize,
     pub paths: usize,
     pub labels: usize,
+    pub rebind_candidates: usize,
+    pub rebind_per_peer: usize,
     pub ip_entries: usize,
     pub prefix_entries: usize,
     /// Conservative bound on retained protocol state plus bounded temporary work;
@@ -58,6 +60,8 @@ impl Default for Limits {
             inbox: 256,
             paths: 1024,
             labels: 1024,
+            rebind_candidates: 128,
+            rebind_per_peer: 4,
             ip_entries: 1024,
             prefix_entries: 256,
             memory_bytes: 128 << 20,
@@ -116,6 +120,8 @@ impl Limits {
             (self.inbox, 256),
             (self.paths, mesh_path::MAX_PATHS),
             (self.labels, u16::MAX as usize),
+            (self.rebind_candidates, 4096),
+            (self.rebind_per_peer, self.rebind_candidates),
             (self.ip_entries, 65536),
             (self.prefix_entries, 65536),
         ] {
@@ -154,6 +160,8 @@ impl Limits {
             + mesh_core::control::MAX_CACHE * 512
             + self.paths * 8192
             + self.labels * 4096
+            + self.rebind_candidates * 4096
+            + self.neighbors * 2 * 512
             + self.handshakes * 65536
             + self.sessions * 8192
             + self.pending * 4096

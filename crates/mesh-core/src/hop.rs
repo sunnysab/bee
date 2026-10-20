@@ -158,6 +158,15 @@ impl IngressAuth {
     /// that verify concurrently must hold a single lock across the whole call.
     /// Returns the DataFrame length, i.e. the wire length without its HopTag.
     pub fn verify(&mut self, wire: &[u8]) -> Result<usize> {
+        let len = self.preview(wire)?;
+        let counter = mesh_wire::DataHeader::decode(&wire[..len])?.counter;
+        self.replay.commit(counter);
+        Ok(len)
+    }
+
+    /// Authenticate an unvalidated transport candidate without consuming this Label's replay.
+    /// The caller must separately prove source reachability before normal DATA acceptance.
+    pub fn preview(&self, wire: &[u8]) -> Result<usize> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !(44..=u16::MAX as usize).contains(&wire.len()) {
             return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
@@ -174,7 +183,6 @@ impl IngressAuth {
         if !self.replay.allows(header.counter) {
             return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
         }
-        self.replay.commit(header.counter);
         Ok(frame.len())
     }
 }
@@ -243,6 +251,25 @@ mod tests {
 
     fn ingress_auth(label: u16, path: PathId, generation: u32, key: &Arc<HopKey>) -> IngressAuth {
         IngressAuth::new(label, path, generation, Arc::clone(key), 2048).unwrap()
+    }
+
+    #[test]
+    fn candidate_preview_never_consumes_replay_or_changes_input() {
+        let key = key_with_epoch([0x44; 16]);
+        let wire = data_wire(&key, 100, [0x33; 16], 1, 7);
+        let mut auth = ingress_auth(100, [0x33; 16], 1, &key);
+        let original = wire.clone();
+        assert_eq!(auth.preview(&wire).unwrap(), wire.len() - 16);
+        assert_eq!(auth.preview(&wire).unwrap(), wire.len() - 16);
+        let mut forged = wire.clone();
+        forged[4..12].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(auth.preview(&forged).is_err());
+        assert!(auth.verify(&wire).is_ok());
+        assert!(matches!(
+            auth.preview(&wire),
+            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+        ));
+        assert_eq!(wire, original);
     }
 
     #[test]

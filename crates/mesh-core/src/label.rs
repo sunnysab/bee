@@ -231,6 +231,51 @@ impl Labels {
         Ok(())
     }
 
+    /// Checks one fixed Hop key and local binding, without replay commit or frame mutation.
+    /// Runtime still checks current membership/Epoch and budgets before creating a candidate.
+    pub fn preview_candidate(
+        &self,
+        network: NetworkId,
+        frame: &[u8],
+        now: u64,
+        policy: &RelayPolicy,
+    ) -> Result<CandidateIngress> {
+        let (ttl, label) = hop_fields(frame)?;
+        let slot = self
+            .slots
+            .get(label as usize)
+            .and_then(Option::as_ref)
+            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+        let b = &slot.binding;
+        let IngressMode::HopAuth { epoch } = b.mode else {
+            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
+        };
+        b.check(
+            Ingress {
+                network,
+                peer: b.ingress,
+                require_hop_auth: true,
+            },
+            ttl,
+            now,
+            policy,
+        )?;
+        let len = slot
+            .auth
+            .as_ref()
+            .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+            .preview(frame)?;
+        let header = mesh_wire::DataHeader::decode(&frame[..len])?;
+        Ok(CandidateIngress {
+            label,
+            peer: b.ingress,
+            path: b.path,
+            generation: b.generation,
+            hop_epoch: epoch,
+            counter: header.counter,
+        })
+    }
+
     /// No Session or AEAD state is accessible to this function. A failed check never edits bytes.
     pub fn receive(
         &mut self,
@@ -246,29 +291,7 @@ impl Labels {
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
-        if ingress.require_hop_auth && b.mode == IngressMode::TrustedLab {
-            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
-        }
-        if b.network != ingress.network || b.ingress != ingress.peer {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
-        }
-        if !matches!(b.state, State::Active | State::Draining) {
-            return Err(Error::Invalid("LABEL_NOT_ACTIVE"));
-        }
-        if b.lease_until <= now {
-            return Err(Error::Invalid("LEASE_EXPIRED"));
-        }
-        if let Action::Forward { next, .. } = b.action {
-            if !policy.allow_relay {
-                return Err(Error::Invalid("NETWORK_DENIED"));
-            }
-            if !policy.live_neighbors.contains(&next) {
-                return Err(Error::Invalid("NEXT_HOP_DOWN"));
-            }
-            if ttl <= 1 {
-                return Err(Error::Invalid("TTL_EXPIRED"));
-            }
-        }
+        b.check(ingress, ttl, now, policy)?;
         if matches!(b.mode, IngressMode::HopAuth { .. }) {
             slot.auth
                 .as_mut()
@@ -281,6 +304,45 @@ impl Labels {
         }
         Ok(b.action)
     }
+}
+
+impl Binding {
+    fn check(&self, ingress: Ingress, ttl: u8, now: u64, policy: &RelayPolicy) -> Result<()> {
+        if ingress.require_hop_auth && self.mode == IngressMode::TrustedLab {
+            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
+        }
+        if self.network != ingress.network || self.ingress != ingress.peer {
+            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+        }
+        if !matches!(self.state, State::Active | State::Draining) {
+            return Err(Error::Invalid("LABEL_NOT_ACTIVE"));
+        }
+        if self.lease_until <= now {
+            return Err(Error::Invalid("LEASE_EXPIRED"));
+        }
+        if let Action::Forward { next, .. } = self.action {
+            if !policy.allow_relay {
+                return Err(Error::Invalid("NETWORK_DENIED"));
+            }
+            if !policy.live_neighbors.contains(&next) {
+                return Err(Error::Invalid("NEXT_HOP_DOWN"));
+            }
+            if ttl <= 1 {
+                return Err(Error::Invalid("TTL_EXPIRED"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateIngress {
+    pub label: u16,
+    pub peer: NodeId,
+    pub path: PathId,
+    pub generation: u32,
+    pub hop_epoch: EpochId,
+    pub counter: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -417,6 +479,94 @@ mod tests {
         frame.extend([0x55; 16]);
         frame.extend(key.tag([3; 16], 1, &frame).unwrap());
         (labels, key, frame)
+    }
+
+    #[test]
+    fn candidate_preview_never_tries_trusted_lab_as_hop_auth() {
+        let mut labels = Labels::with_start(100);
+        let label = labels.allocate(binding()).unwrap();
+        labels.activate(label, [3; 16], 1, 0).unwrap();
+        let mut frame = DataHeader {
+            ttl: 8,
+            label,
+            counter: 0,
+        }
+        .encode_prefix()
+        .unwrap()
+        .to_vec();
+        frame.extend([0; 32]);
+        let policy = RelayPolicy {
+            allow_relay: true,
+            live_neighbors: [[4; 32]].into(),
+        };
+        assert!(matches!(
+            labels.preview_candidate([1; 32], &frame, 0, &policy),
+            Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"))
+        ));
+    }
+
+    #[test]
+    fn candidate_preview_checks_policy_and_cannot_consume_a_label_window() {
+        let (mut labels, key, wire) = hop_label();
+        let mut policy = RelayPolicy {
+            allow_relay: true,
+            live_neighbors: [[4; 32]].into(),
+        };
+        let context = labels
+            .preview_candidate([1; 32], &wire, 0, &policy)
+            .unwrap();
+        assert_eq!(
+            (
+                context.label,
+                context.peer,
+                context.path,
+                context.generation,
+                context.hop_epoch,
+                context.counter
+            ),
+            (100, [2; 32], [3; 16], 1, key.epoch(), 1)
+        );
+        assert_eq!(
+            labels
+                .preview_candidate([1; 32], &wire, 0, &policy)
+                .unwrap(),
+            context
+        );
+        policy.allow_relay = false;
+        assert!(
+            labels
+                .preview_candidate([1; 32], &wire, 0, &policy)
+                .is_err()
+        );
+        policy.allow_relay = true;
+        assert!(
+            labels
+                .preview_candidate([9; 32], &wire, 0, &policy)
+                .is_err()
+        );
+        let mut incoming = wire.clone();
+        labels
+            .receive(
+                Ingress {
+                    network: [1; 32],
+                    peer: [2; 32],
+                    require_hop_auth: true,
+                },
+                &mut incoming,
+                0,
+                &policy,
+            )
+            .unwrap();
+        assert!(matches!(
+            labels.preview_candidate([1; 32], &wire, 0, &policy),
+            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+        ));
+        assert!(
+            labels
+                .preview_candidate([1; 32], &wire, 60, &policy)
+                .is_err()
+        );
+        assert_eq!(&wire[..4], &[0x11, 8, 0, 100]);
     }
 
     #[test]
