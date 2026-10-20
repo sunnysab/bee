@@ -1148,3 +1148,5 @@ fn abort_effect(hops: &[NodeId], at: usize, path: PathId, generation: u32, reaso
 fn interval(lease: u16) -> u64 {
     u64::from(lease / 3).clamp(1, u64::from(REFRESH_CAP))
 }
+
+pub mod manager;

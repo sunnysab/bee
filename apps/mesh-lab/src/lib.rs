@@ -2005,4 +2005,6 @@ mod quota_tests {
 }
 
 #[cfg(test)]
+mod manager_tests;
+#[cfg(test)]
 mod security_tests;
