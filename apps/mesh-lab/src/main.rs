@@ -5,10 +5,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// `nat_stun` and `nat_peer` are binary-only real-network entries: neither is a `SCENARIOS`
-// loopback scenario, and `nat_peer` is one process of an externally held pair.
+// `nat_stun`, `nat_peer` and `nat_relay` are binary-only real-network entries: none is a
+// `SCENARIOS` loopback scenario, and the latter two are one role of an externally held group.
 mod peer;
 mod probe;
+mod relay;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -46,9 +47,15 @@ fn main() -> std::process::ExitCode {
         println!("{}", pair.line());
         return std::process::ExitCode::from(pair.exit_code());
     }
+    // One role of the controlled dual-NAT cell; three of these make the one routed Relay path.
+    if name == "nat_relay" {
+        let cell = relay::run();
+        println!("{}", cell.line());
+        return std::process::ExitCode::from(cell.exit_code());
+    }
     if name != "all" && !SCENARIOS.contains(&name) {
         eprintln!(
-            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|{}]",
+            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|nat_relay|{}]",
             SCENARIOS.join("|")
         );
         return std::process::ExitCode::from(2);

@@ -862,8 +862,16 @@ def worker_client(cfg):
 
 
 def worker_observer(cfg):
-    """Four real STUN listeners, each bound to its own address explicitly."""
+    """Four real STUN listeners, each bound to its own address explicitly.
+
+    `filter_sources_by_side`/`side_by_host` are optional: one observer may serve two
+    NAT cells whose clients must each be answered only from their own side's
+    addresses. Without them every OPEN is answered from `filter_sources`, exactly as
+    the single-NAT cell always did.
+    """
     stun = load_module(cfg['stun'], 'mesh_nat_stun')
+    per_side = cfg.get('filter_sources_by_side') or None
+    side_of = cfg.get('side_by_host') or {}
     sockets, by_addr = {}, {}
     for host, port in cfg['binds']:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -917,7 +925,11 @@ def worker_observer(cfg):
                 if not token:
                     continue
                 opens += 1
-                for label, address in cfg['filter_sources']:
+                sources = cfg['filter_sources']
+                if per_side is not None:
+                    # Only the side whose address received the OPEN may answer it.
+                    sources = per_side.get(side_of.get(host, ''), [])
+                for label, address in sources:
                     target = by_addr.get(tuple(address))
                     if target is None:
                         continue
@@ -1596,8 +1608,12 @@ def read_marker(process, label, timeout, limit):
         _READ_BUFFER[key] = buffered + chunk
 
 
-def observer_snapshot(process):
-    """Ask the live observer for its counters, then keep it serving."""
+def observer_snapshot(process, expected=None):
+    """Ask the live observer for its counters, then keep it serving.
+
+    `expected` overrides the four listener addresses of the single-NAT cell, so one
+    observer bound for two cells can be judged against all eight of its listeners.
+    """
     verdict = {'event': None, 'complete': False, 'stun': {}, 'filtering': {},
                'problems': []}
     try:
@@ -1620,7 +1636,7 @@ def observer_snapshot(process):
     if not all(type(value) is int and value >= 0 for value in stun.values()):
         verdict['problems'].append('the observer snapshot has a non-count STUN value')
     # The snapshot must describe this cell's four listeners and nothing else.
-    if set(stun) != {f'{host}:{port:d}' for host, port in DESTS}:
+    if set(stun) != {f'{host}:{port:d}' for host, port in (expected or DESTS)}:
         verdict['problems'].append(f'the observer snapshot lists {sorted(stun)!r}')
     verdict.update(event='snapshot', complete=not verdict['problems'],
                    stun=stun, filtering=filtering)
@@ -3170,15 +3186,15 @@ def topology_checks(failures):
         failures.append('the mesh pair must add exactly one registration over the Node')
     if PAIR_CELL_PEAK != PROCESSES_PER_CELL + 1:
         failures.append('the mesh-pair peak must stay one over the default peak')
-    if FIXTURE.MAX_PROCESSES != PAIR_CELL_REGISTRATIONS:
-        failures.append(f'the fixture budget {FIXTURE.MAX_PROCESSES:d} is not the '
+    if FIXTURE.MAX_PROCESSES < PAIR_CELL_REGISTRATIONS:
+        failures.append(f'the shared fixture budget {FIXTURE.MAX_PROCESSES:d} is below the '
                         f'{PAIR_CELL_REGISTRATIONS:d} a mesh-pair cell registers')
-    if FIXTURE.MAX_PROCESSES - 1 != PAIR_CELL_PEAK:
-        failures.append(f'the concurrent peak {FIXTURE.MAX_PROCESSES - 1:d} is not '
-                        f'{PAIR_CELL_PEAK:d}')
-    if FIXTURE.MAX_PROCESSES - 2 != PROCESSES_PER_CELL:
-        failures.append(f'the two Rust stages must leave the default peak at '
-                        f'{PROCESSES_PER_CELL:d}')
+    if FIXTURE.MAX_PROCESSES < PAIR_CELL_PEAK:
+        failures.append(f'the shared fixture budget {FIXTURE.MAX_PROCESSES:d} is below the '
+                        f'{PAIR_CELL_PEAK:d} concurrent processes a mesh-pair cell needs')
+    if FIXTURE.MAX_PROCESSES < PROCESSES_PER_CELL:
+        failures.append(f'the shared fixture budget {FIXTURE.MAX_PROCESSES:d} is below the '
+                        f'{PROCESSES_PER_CELL:d} a default cell needs')
     if len(CELLS) != 18 or len(set(CELLS)) != 18:
         failures.append('the cell matrix must be 18 unique cells')
     for profile in CELLS:

@@ -43,7 +43,7 @@ CMD_TIMEOUT = 10
 CLEANUP_WAIT = 3
 GRACEFUL_WAIT = 1  # holders exit on stdin EOF long before this
 HOLDER_LIFETIME = EXCHANGE_LIFETIME * 4  # holders also self-exit after this
-MAX_PROCESSES = 8  # hard registration bound: a mesh-pair cell adds two Actors after the client is reaped
+MAX_PROCESSES = 14  # shared outer bound: 5 holders + 2 NATs + observer + 2 clients + 3 Actors + witness
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 INITIAL_UID_MAP = [(0, 0, 4294967295)]
 CAP_NET_ADMIN = 12
@@ -573,16 +573,15 @@ def self_test():
         failures.append('scope does not describe the two-child, no-default-route fixture')
     if MAX_PROCESSES < 6 or CHALLENGES < 1 or ATTEMPTS < 1:
         failures.append('bounded quantities are not positive')
-    # A NAT cell registers 3 holders, the NAT, the observer and the Python client.
-    # The Node stage adds one sequential process (7/peak 6); the mesh-pair stage adds
-    # both Actors after the client is reaped (8/peak 7). This is only the hard upper
-    # bound; the driver asserts the per-mode registration and peak at runtime so the
-    # smaller default budget does not depend on nobody adding a process later.
-    if MAX_PROCESSES != 8:
-        failures.append(f'the process budget is {MAX_PROCESSES:d} registrations, expected 8 '
-                        'for 3 holders + 3 workers + 2 sequential Actors')
-    if MAX_PROCESSES - 1 != 7:
-        failures.append('the mesh-pair stage must still leave a peak of 7')
+    # This is only the shared outer bound. The largest single mode is the M3 dual-NAT
+    # relay cell: 5 holders + 2 NATs + observer + 2 sequential clients + 3 Actors +
+    # witness = 14 registrations (peak 11). Older modes keep their own smaller caps
+    # (ENV 6/6, node-stun 7/6, mesh-pair 8/7) asserted at runtime, so this number can
+    # never widen their budget.
+    if MAX_PROCESSES != 14:
+        failures.append(f'the shared process budget is {MAX_PROCESSES:d} registrations, '
+                        'expected 14 for 5 holders + 2 NATs + observer + 2 clients + '
+                        '3 Actors + witness')
     return failures
 
 
