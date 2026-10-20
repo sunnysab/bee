@@ -1185,7 +1185,10 @@ impl Node {
                         self.replay.forget(&envelope);
                         return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
                     }
-                    self.add_peer(peer, vec![address])?;
+                    if let Err(error) = self.add_peer(peer, vec![address]) {
+                        self.replay.forget(&envelope);
+                        return Err(error);
+                    }
                     if let Some(next) = previous_route {
                         self.routes.insert(peer, next);
                     } else {
@@ -1245,6 +1248,8 @@ impl Node {
                         return Err(error);
                     }
                 }
+                let mut initial_ack = None;
+                let mut response_error = None;
                 if initial || solicited {
                     *self
                         .neighbors
@@ -1255,7 +1260,7 @@ impl Node {
                         .expect("verified tuple") = now.saturating_add(60_000);
                     self.policy.live_neighbors.insert(peer);
                     if initial {
-                        let ack = self.sign_packet(
+                        match self.sign_packet(
                             peer,
                             peer,
                             &Payload::Ack {
@@ -1265,12 +1270,17 @@ impl Node {
                             wall,
                             now,
                             Some(address),
-                        )?;
-                        self.transmit(&ack, now)?;
-                        outputs.push(ack);
+                        ) {
+                            Ok(ack) => {
+                                outputs.push(ack.clone());
+                                initial_ack = Some(ack);
+                            }
+                            Err(error) => response_error = Some(error),
+                        }
                     }
                 }
                 if outputs.len() > MAX_OUTPUTS {
+                    self.replay.forget(&envelope);
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
                 self.responses.insert(
@@ -1280,6 +1290,13 @@ impl Node {
                         output: outputs,
                     },
                 );
+                // Noise2 already succeeded: cache its exact bytes before a fallible ACK send.
+                if let Some(error) = response_error {
+                    return Err(error);
+                }
+                if let Some(ack) = initial_ack {
+                    self.transmit(&ack, now)?;
+                }
                 Ok(())
             }
             _ => Err(Error::Invalid("UNSUPPORTED_DATAGRAM")),

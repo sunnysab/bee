@@ -110,3 +110,52 @@ fn default_hop_listener_cannot_add_a_non_lab_destination() {
         );
     }
 }
+
+#[test]
+fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
+    let server = Identity::generate().unwrap();
+    let client = Identity::generate().unwrap();
+    let mut trust = Trust::new([1; 32]);
+    trust.add(server.public(), true, true);
+    trust.add(client.public(), false, true);
+    let mut node = Node::bind(server, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
+    let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+    source.set_nonblocking(true).unwrap();
+    let address = source.local_addr().unwrap();
+    node.add_peer(client.id(), vec![address]).unwrap();
+    // Noise2 fits, but the subsequent 230B ACK cannot fit in the remaining output credit.
+    node.neighbors.get_mut(&client.id()).unwrap().output.tokens = 600;
+    let hid = [91; 16];
+    let mut h = Handshake::new_neighbor(&client, &node.trust, node.id(), true, hid, WALL).unwrap();
+    let cookie = node
+        .cookies
+        .retry(node.trust.network, address, hid, WALL)
+        .unwrap()
+        .cookie;
+    let payload = Payload::Signal {
+        mode: Mode::NeighborAuth,
+        id: hid,
+        step: 1,
+        cookie,
+        noise: h.write().unwrap(),
+    };
+    let mut request = ControlSender::default()
+        .encode(&client, node.trust.network, node.id(), &payload, WALL)
+        .unwrap();
+    let id = request[9..25].try_into().unwrap();
+    assert!(matches!(
+        node.datagram(address, &mut request, WALL, 0, true),
+        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+    ));
+    let cached = node
+        .responses
+        .get(&(client.id(), id))
+        .expect("accepted Noise2 must not become a replay blackhole");
+    assert!(cached.output.iter().any(|p| p.bytes[5] == 1));
+    let first = source.recv_from(&mut [0; 1200]).unwrap().0;
+    assert!(first > 230);
+    node.neighbors.get_mut(&client.id()).unwrap().output.tokens = 1 << 20;
+    node.datagram(address, &mut request, WALL, 0, true).unwrap();
+    assert!(source.recv_from(&mut [0; 1200]).unwrap().0 > 0);
+    assert_eq!(node.handshakes.len(), 1);
+}
