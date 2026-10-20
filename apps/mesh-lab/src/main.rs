@@ -5,6 +5,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+// `nat_stun` is a binary-only measurement entry: it is never a `SCENARIOS` loopback scenario.
+mod probe;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -27,8 +30,18 @@ fn main() -> std::process::ExitCode {
         [name] => name.as_str(),
         _ => "help",
     };
+    // Independent mode, branched before the loopback scenario table: it measures four same-socket
+    // STUN observations in one real Node socket and stays out of `all`.
+    if name == "nat_stun" {
+        let probe = probe::run();
+        println!("{}", probe.line());
+        return probe.exit_code();
+    }
     if name != "all" && !SCENARIOS.contains(&name) {
-        eprintln!("usage: mesh-lab [--json] [all|{}]", SCENARIOS.join("|"));
+        eprintln!(
+            "usage: mesh-lab [--json] [all|nat_stun|{}]",
+            SCENARIOS.join("|")
+        );
         return std::process::ExitCode::from(2);
     }
     let scenarios: Vec<_> = if name == "all" {
@@ -73,7 +86,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     eprintln!(
-        "Controlled loopback evidence only; G-S0 initial protection, G-S1 pending. controlled_public_relay_test_allowed=false public_deployment_allowed=false. NAT traversal, TUN and independent security certification remain unavailable."
+        "Controlled loopback evidence only; the safety scope this run may claim is the one recorded in the source-bound gate artifacts, not in this banner. controlled_public_relay_test_allowed=false public_deployment_allowed=false. NAT traversal, TUN and independent security certification remain unavailable."
     );
     if passed {
         std::process::ExitCode::SUCCESS

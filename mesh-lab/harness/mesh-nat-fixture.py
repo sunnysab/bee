@@ -27,16 +27,25 @@ Run it only from a fresh user+mount+net namespace:
     unshare --user --map-root-user --mount --net \
       python3 mesh-lab/harness/mesh-nat-fixture.py --matrix [--cell EIM-EIF-sequential]
 
+`--node-stun` additionally runs the built `mesh-lab --json nat_stun` artifact once
+per cell, inside the client holder's namespace and only after that cell's Python
+client exited: one real Node socket asks all four observer listeners, and the four
+mapped addresses are judged against the mapping the cell already proved. It is
+still not mesh traversal (`mesh_protocol_tested` stays false). The artifact path is
+`$CARGO_TARGET_DIR/debug/mesh-lab` or `target/debug/mesh-lab`; when it is missing
+the run is BLOCKED before any child exists.
+
 `--self-test` checks the pure gates, the report schema, the strict STUN/judging
-helpers and the allocator against fake sockets. It opens no namespace and no
-network. The full matrix is bounded per cell but takes a while; give the outer
-call a generous `timeout` (600s is plenty).
+helpers, the Node artifact gate and the allocator against fake sockets. It opens
+no namespace, no network and no process. The full matrix is bounded per cell but
+takes a while; give the outer call a generous `timeout` (600s is plenty).
 """
 import argparse
 import contextlib
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import itertools
 import json
 import os
@@ -44,6 +53,7 @@ import runpy
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -51,6 +61,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER_PATH = os.path.abspath(__file__)
+REPO_ROOT = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir))
 FIXTURE_PATH = os.path.join(HERE, 'mesh-fixture.py')
 USERNAT_PATH = os.path.join(HERE, 'usernat.py')
 AXIS_PATH = os.path.join(HERE, 'axis-selfcheck.py')
@@ -100,8 +111,23 @@ FILTER_SOURCES = (('same_tuple', (OBSERVER_A, STUN_PORT)),
                   ('same_ip_other_port', (OBSERVER_A, STUN_PORT + 1)),
                   ('other_ip', (OBSERVER_B, STUN_PORT)))
 ALLOCATION_SAMPLES = 8
-PROCESSES_PER_CELL = 6  # three namespace holders plus the NAT, observer and client workers
+# Three namespace holders plus the NAT, observer and client workers. `--node-stun`
+# adds exactly one more registered process, spawned only after the Python client
+# has been reaped, so the peak stays at six concurrent processes.
+PROCESSES_PER_CELL = 6
+NODE_PROCESSES_PER_CELL = 7
 WORKER_ALARM = 19  # hard lifetime of every worker, so nothing outlives a dead parent
+NODE_STUN_ALARM = 6  # the Node bounds itself to a 3s STUN deadline inside this alarm
+NODE_RESULT_TIMEOUT = 7  # outlives the Node's own alarm so a partial run is still read
+NODE_OUTPUT_MAX = 64 << 10  # one JSON line plus stderr chatter fits easily
+NODE_BINARY_NAME = 'mesh-lab'
+NODE_BINARY_MAX = 64 << 20  # generous ceiling; the debug binary is far smaller
+NODE_SOCKET = 0  # the one Node socket every observation must come from
+NODE_CHECKS = ('four_servers_observed', 'same_socket', 'same_local_addr',
+               'zero_authorization_state', 'zero_business_output')
+NODE_ENV_CHILD = 'MESH_LAB_NODE_NETNS_INODE'
+NODE_ENV_PARENT = 'MESH_LAB_PARENT_NETNS_INODE'
+NODE_DEADLINE_MS = 3000
 CLIENT_BUDGET = 16.0  # soft budget the client worker plans inside its alarm
 STUN_TIMEOUT = 0.6
 FILTER_WINDOW = 1.2
@@ -119,14 +145,24 @@ REPORT_KEYS = (
     'status', 'mode', 'scope', 'preflight', 'cells', 'source_sha256',
     'mesh_protocol_tested', 'latency_ms', 'throughput_bytes_per_second',
     'controlled_public_relay_test_allowed', 'public_deployment_allowed',
-    'cleanup_complete', 'host_network_mutated', 'reason',
+    'cleanup_complete', 'host_network_mutated', 'node_stun_requested', 'node_stun',
+    'reason',
 )
 CELL_KEYS = (
     'profile', 'mapping', 'filtering', 'allocator', 'status', 'classification',
     'preflight', 'mapping_observation', 'filtering_observation',
     'allocation_observation', 'axis_selfcheck', 'namespaces', 'setup',
-    'nat_trace', 'cleanup', 'reason',
+    'nat_trace', 'cleanup', 'node_stun_requested', 'node_stun', 'reason',
 )
+# Counters and state fields a STUN-only run must leave at zero; a single nonzero
+# value means the probe touched authorization or business state.
+NODE_BUSINESS_COUNTERS = ('sent_data', 'wire_sent_data', 'forwarded', 'delivered',
+                          'noise_started', 'signature_checks', 'cookie_retries_sent',
+                          'cookies_validated')
+NODE_AUTH_STATE = ('neighbors', 'handshakes', 'sessions', 'hop_epochs', 'paths', 'labels',
+                   'routes', 'inbox', 'pending', 'responses', 'candidates', 'challenges',
+                   'rebind_candidates', 'rebind_probes', 'rebind_seats', 'rebind_selected',
+                   'rebind_tuples', 'rebind_endpoints', 'label_limiters')
 SOURCE_FILES = (
     'mesh-fixture.py', 'usernat.py', 'usernat-lab.sh', 'axis-selfcheck.py',
     'nat-selfcheck.py', 'stun-server.py', 'mesh-nat-fixture.py',
@@ -154,6 +190,20 @@ WORKER_SOURCE = (
     'mod = importlib.util.module_from_spec(spec)\n'
     'spec.loader.exec_module(mod)\n'
     'getattr(mod, cfg["role"])(cfg)\n'
+)
+
+# The Rust Node is started by a wrapper that only sets the two inode facts and
+# then `execve`s the fixed artifact, so there is no extra fork and no shell. The
+# alarm is a last-resort kill: the Node itself stops at its own 3s deadline.
+NODE_SOURCE = (
+    'import os, signal, sys\n'
+    'binary, alarm, child, parent = sys.argv[1:5]\n'
+    'signal.signal(signal.SIGALRM, signal.SIG_DFL)\n'
+    'signal.alarm(int(alarm))\n'
+    'env = dict(os.environ)\n'
+    f'env["{NODE_ENV_CHILD}"] = child\n'
+    f'env["{NODE_ENV_PARENT}"] = parent\n'
+    'os.execve(binary, [binary, "--json", "nat_stun"], env)\n'
 )
 
 # Kernel settings for the NAT child only. Fixed /proc/sys paths, no CLI tool,
@@ -374,6 +424,170 @@ def allocation_summary(observations, allocator):
             'external_equals_local': sum(1 for entry in observations
                                          if entry.get('external_port') == entry.get('local_port')),
             'note': 'eight samples describe range and uniqueness only, not randomness quality'}
+
+
+def node_binary_path(env=None):
+    """The one fixed artifact path: $CARGO_TARGET_DIR/debug/mesh-lab or repo/target.
+
+    Only an explicitly supplied CARGO_TARGET_DIR is honoured; no command, IP or
+    other file is accepted from the environment, and nothing is searched for.
+    """
+    env = os.environ if env is None else env
+    target = env.get('CARGO_TARGET_DIR') or os.path.join(REPO_ROOT, 'target')
+    return os.path.join(target, 'debug', NODE_BINARY_NAME)
+
+
+def artifact_stat_check(mode, size):
+    """Pure gate for the artifact's mode and size, before it is ever opened."""
+    if not stat.S_ISREG(mode):
+        return 'node artifact is not a regular file'
+    if not mode & 0o111:
+        return 'node artifact is not executable'
+    if size <= 0 or size > NODE_BINARY_MAX:
+        return f'node artifact size {size:d} is outside 1..{NODE_BINARY_MAX:d}'
+    return None
+
+
+def artifact_header_check(header):
+    """Pure gate for the artifact's first bytes."""
+    return None if header == b'\x7fELF' else 'node artifact is not an ELF binary'
+
+
+def node_binary_check(path):
+    """Statically accept only an existing, regular, executable, bounded ELF."""
+    result = {'path': path, 'sha256': None, 'size': None, 'ok': False, 'reason': None}
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        result['reason'] = f'node artifact is missing: {exc.strerror or exc}'
+        return result
+    result['size'] = info.st_size
+    reason = artifact_stat_check(info.st_mode, info.st_size)
+    if reason is None:
+        try:
+            with open(path, 'rb') as handle:
+                reason = artifact_header_check(handle.read(4))
+                handle.seek(0)
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: handle.read(1 << 20), b''):
+                    digest.update(chunk)
+        except OSError as exc:
+            reason = f'node artifact is unreadable: {exc.strerror or exc}'
+    if reason is not None:
+        result['reason'] = reason
+        return result
+    result['sha256'] = digest.hexdigest()
+    result['ok'] = True
+    return result
+
+
+def node_observation_ports(node):
+    """External ports in DESTS order, or None entries when a server was not observed."""
+    by_server = {}
+    for entry in node.get('observations') or []:
+        if isinstance(entry, dict):
+            by_server[entry.get('server')] = entry
+    ports = []
+    for host, port in DESTS:
+        entry = by_server.get(f'{host}:{port:d}') or {}
+        external = entry.get('external_addr')
+        ports.append(external.rsplit(':', 1)[1] if isinstance(external, str)
+                     and external.count(':') == 1 else None)
+    return [int(port) if isinstance(port, str) and port.isdigit() else None for port in ports]
+
+
+def node_verdict(record, expected_mapping, expected_ip):
+    """Judge one `mesh-lab --json nat_stun` stdout record against the real lab.
+
+    Everything is re-derived here instead of trusting the child's own `status`:
+    exit code, the four real server tuples, the actual socket and local address,
+    zero authorization/business counters, and the NAT mapping pattern the cell
+    already proved with the Python client.
+    """
+    problems = []
+    if not isinstance(record, dict):
+        return {'ok': False, 'problems': ['node record is not a JSON object'],
+                'mapping_verdict': None, 'external_ports': []}
+    if record.get('scenario_id') != 'nat_stun':
+        problems.append(f'scenario_id is {record.get("scenario_id")!r}, not nat_stun')
+    if record.get('status') != 'PASS':
+        problems.append(f'node reported status {record.get("status")!r}')
+    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed',
+                'mesh_protocol_tested'):
+        if record.get(key) is not False:
+            problems.append(f'{key} must stay false')
+    checks = record.get('checks') if isinstance(record.get('checks'), dict) else {}
+    for key in NODE_CHECKS:
+        if checks.get(key) is not True:
+            problems.append(f'node check {key} is {checks.get(key)!r}')
+    stats = record.get('stats') if isinstance(record.get('stats'), dict) else {}
+    for key in NODE_BUSINESS_COUNTERS:
+        if stats.get(key) != 0:
+            problems.append(f'node counter {key} is {stats.get(key)!r}, not zero')
+    state = record.get('state') if isinstance(record.get('state'), dict) else {}
+    for key in NODE_AUTH_STATE:
+        if state.get(key) != 0:
+            problems.append(f'node authorization state {key} is {state.get(key)!r}, not zero')
+    if record.get('socket') != NODE_SOCKET:
+        problems.append(f'node reported socket {record.get("socket")!r}, not {NODE_SOCKET:d}')
+    if stats.get('stun_replies') != len(DESTS) or stats.get('stun_rejected') != 0:
+        problems.append(f'node counted {stats.get("stun_replies")!r} replies and '
+                        f'{stats.get("stun_rejected")!r} rejections, expected {len(DESTS):d} and 0')
+    for key, expected in [('requests', 4), ('replies', 4), ('rejected', 0),
+                          ('pending', 0), ('observation_count', 4)]:
+        if record.get(key) != expected:
+            problems.append(f'node {key} is not {expected}')
+    for key, expected in [('stun_requests', 4), ('stun_pending', 0),
+                          ('stun_observation_count', 4), ('inbox', 0)]:
+        if stats.get(key) != expected:
+            problems.append(f'node statistic {key} is not {expected}')
+    elapsed = record.get('elapsed_ms')
+    if type(elapsed) is not int or not 0 <= elapsed <= NODE_DEADLINE_MS:
+        problems.append('node elapsed time exceeds measurement deadline')
+    local = record.get('local_addr') or ''
+    if not isinstance(local, str) or local.rsplit(':', 1)[0] != expected_ip or not local.rsplit(':', 1)[-1].isdigit() or not 1 <= int(local.rsplit(':', 1)[-1]) <= 65535:
+        problems.append(f'node local address {local!r} is not a socket on {expected_ip}')
+    observations = record.get('observations') or []
+    if len(observations) != len(DESTS):
+        problems.append(f'node listed {len(observations):d} observations, expected {len(DESTS):d}')
+    seen_servers = set()
+    for entry in observations:
+        if not isinstance(entry, dict):
+            problems.append('node observation is not an object')
+            continue
+        server = entry.get('server')
+        if server not in {f'{host}:{port:d}' for host, port in DESTS}:
+            problems.append(f'node observed an unknown server tuple {server!r}')
+        if isinstance(server, str):
+            seen_servers.add(server)
+        if entry.get('socket') != NODE_SOCKET:
+            problems.append(f'node observation from socket {entry.get("socket")!r}')
+        if (entry.get('local_addr') or '') != local:
+            problems.append(f'node observation local address {entry.get("local_addr")!r} '
+                            f'is not the reported {local!r}')
+        external = entry.get('external_addr')
+        try:
+            host, port = external.rsplit(':', 1)
+            valid = ipaddress.ip_address(host) == ipaddress.ip_address(NAT_PUBLIC) and 1 <= int(port) <= 65535
+        except (AttributeError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            problems.append(f'node observation for {server!r} does not report the real NAT endpoint')
+        if entry.get('request_sent') is not True or entry.get('error') is not None:
+            problems.append('node observation has no successful request')
+        at, expiry = entry.get('observed_at_ms'), entry.get('expires_at_ms')
+        if type(at) is not int or type(expiry) is not int or type(elapsed) is not int or not 0 <= at <= elapsed < expiry:
+            problems.append('node observation timestamps are not live at measurement completion')
+    if seen_servers != {f'{host}:{port:d}' for host, port in DESTS}:
+        problems.append(f'node did not observe exactly the four real servers: '
+                        f'{sorted(seen_servers)!r}')
+    ports = node_observation_ports(record)
+    verdict = mapping_verdict(ports, expected_mapping)
+    if not verdict['ok']:
+        problems.append(f'node external ports {ports!r} do not show {expected_mapping} '
+                        f'({verdict["pattern"]})')
+    return {'ok': not problems, 'problems': problems,
+            'mapping_verdict': verdict, 'external_ports': ports}
 
 
 def build_setup(client_pid, nat_pid, observer_pid):
@@ -652,6 +866,8 @@ def base_report(mode):
             'allocators': list(ALLOCS),
             'child_netns_per_cell': 3,
             'processes_per_cell': PROCESSES_PER_CELL,
+            'max_processes_per_cell': NODE_PROCESSES_PER_CELL,
+            'peak_concurrent_per_cell': PROCESSES_PER_CELL,
             'client_subnet': CLIENT_CIDR,
             'nat_lan': NAT_LAN_CIDR,
             'nat_public': NAT_PUBLIC + '/24',
@@ -681,6 +897,9 @@ def base_report(mode):
         'public_deployment_allowed': False,
         'cleanup_complete': False,
         'host_network_mutated': False,
+        'node_stun_requested': False,
+        'node_stun': {'requested': False, 'binary': None, 'status': 'NOT_TESTED',
+                      'reason': None},
         'reason': None,
     }
 
@@ -695,6 +914,8 @@ def empty_cell(profile, status, classification, reason):
     cell.update({'profile': profile, 'mapping': mapping, 'filtering': filtering,
                  'allocator': allocator, 'status': status,
                  'classification': classification, 'reason': reason,
+                 'node_stun_requested': False,
+                 'node_stun': node_state(False, 'NOT_REQUESTED'),
                  'preflight': {'executed': False}})
     return cell
 
@@ -720,6 +941,12 @@ def validate_report(report):
         errors.append('scope must be an object')
     if not isinstance(report.get('source_sha256'), dict):
         errors.append('source_sha256 must be an object')
+    if not isinstance(report.get('node_stun_requested'), bool):
+        errors.append('node_stun_requested must be a boolean')
+    if not isinstance(report.get('node_stun'), dict):
+        errors.append('node_stun must be an object')
+    elif report['node_stun'].get('requested') != report['node_stun_requested']:
+        errors.append('node_stun.requested disagrees with node_stun_requested')
     cells = report.get('cells')
     if not isinstance(cells, list):
         errors.append('cells must be a list')
@@ -731,12 +958,70 @@ def validate_report(report):
         for key in CELL_KEYS:
             if key not in cell:
                 errors.append(f'cell {cell.get("profile")!r} misses {key}')
+        profile = cell.get('profile')
         if cell.get('status') not in ('PASS', 'FAIL', 'BLOCKED', 'NOT_TESTED'):
-            errors.append(f'cell {cell.get("profile")!r} has an unknown status')
+            errors.append(f'cell {profile!r} has an unknown status')
         if cell.get('status') == 'PASS' and cell.get('classification') is not None:
-            errors.append(f'cell {cell.get("profile")!r} passed with a classification')
-        if cell.get('status') == 'FAIL' and cell.get('classification') != 'INVALID_LAB':
-            errors.append(f'cell {cell.get("profile")!r} failed without INVALID_LAB')
+            errors.append(f'cell {profile!r} passed with a classification')
+        # A FAIL is INVALID_LAB unless the lab was proven and only the Rust Node failed.
+        if cell.get('status') == 'FAIL' and cell.get('classification') not in (
+                'INVALID_LAB', 'NODE_STUN_FAILED'):
+            errors.append(f'cell {profile!r} failed without INVALID_LAB or NODE_STUN_FAILED')
+        errors.extend(validate_node_stun(cell))
+    return errors
+
+
+def validate_node_stun(cell):
+    """Only an evidenced Node failure may be classified as one; nothing else is assumed."""
+    errors = []
+    profile = cell.get('profile')
+    requested = cell.get('node_stun_requested')
+    node = cell.get('node_stun')
+    if not isinstance(requested, bool):
+        return [f'cell {profile!r} node_stun_requested is not a boolean']
+    if not isinstance(node, dict):
+        return [f'cell {profile!r} node_stun is not an object']
+    if node.get('requested') != requested:
+        errors.append(f'cell {profile!r} node_stun.requested disagrees with the cell flag')
+    if not requested:
+        if node.get('ran'):
+            errors.append(f'cell {profile!r} ran a Node it never requested')
+        if cell.get('status') == 'PASS' and node.get('status') == 'PASS':
+            errors.append(f'cell {profile!r} counted an unrequested Node result')
+        return errors
+    if node.get('status') not in EXIT:
+        errors.append(f'cell {profile!r} node_stun has an unknown status')
+    if cell.get('status') == 'PASS' and (node.get('status') != 'PASS' or not node.get('ran') or not node.get('counted')):
+        errors.append(f'cell {profile!r} passed without a measured and counted Node PASS')
+    if node.get('counted') and node.get('status') != 'PASS':
+        errors.append(f'cell {profile!r} counted a Node result that did not pass')
+    if node.get('counted') and cell.get('status') != 'PASS':
+        errors.append(f'cell {profile!r} counted a Node result in a cell that did not pass')
+    if node.get('status') == 'PASS':
+        record = node.get('record') or {}
+        verdict = node.get('verdict') or {}
+        if node.get('exit') != 0 or record.get('status') != 'PASS':
+            errors.append(f'cell {profile!r} counted a Node that did not exit 0 with PASS')
+        if len(record.get('observations') or []) != 4:
+            errors.append(f'cell {profile!r} counted a Node without four observations')
+        if verdict.get('ok') is not True:
+            errors.append(f'cell {profile!r} counted a Node the driver did not corroborate')
+        if record.get('controlled_public_relay_test_allowed') is not False \
+                or record.get('public_deployment_allowed') is not False \
+                or record.get('mesh_protocol_tested') is not False:
+            errors.append(f'cell {profile!r} accepted a Node record with a true public flag')
+        for key in NODE_BUSINESS_COUNTERS:
+            if (record.get('stats') or {}).get(key) != 0:
+                errors.append(f'cell {profile!r} accepted a Node with {key} nonzero')
+        for key in NODE_AUTH_STATE:
+            if (record.get('state') or {}).get(key) != 0:
+                errors.append(f'cell {profile!r} accepted a Node with {key} nonzero')
+    if cell.get('status') == 'FAIL' and cell.get('classification') == 'NODE_STUN_FAILED':
+        # The evidence for a Node defect, never a blanket relabel of an invalid lab.
+        if node.get('status') != 'FAIL' or not node.get('ran'):
+            errors.append(f'cell {profile!r} claims NODE_STUN_FAILED without a failing Node run')
+        if not lab_proven(cell):
+            errors.append(f'cell {profile!r} claims NODE_STUN_FAILED without a fully proven lab')
     return errors
 
 
@@ -967,14 +1252,156 @@ def assess_cell(report, client, observer, mapping, filtering, allocator):
     return problems
 
 
-def run_cell(profile, parent_inode):
+def environment_problems(client, mapping, filtering, allocator):
+    """Pre-Node gate over facts the finished Python client already settled.
+
+    This is a subset of `assess_cell`, so a lab that is already invalid here can
+    never become valid later: the Rust Node is then not spawned at all.
+    """
+    problems = []
+    observations = (client.get('mapping') or {}).get('observations') or []
+    verdict = mapping_verdict([entry.get('external_port') for entry in observations], mapping)
+    if not verdict['ok']:
+        problems.append(f'mapping {mapping} was not observed ({verdict["pattern"]})')
+    received = (client.get('filtering') or {}).get('received') or {}
+    wanted = filtering_expected(filtering)
+    if received.get('same_tuple', 0) < 1 or any(
+            (received.get(label, 0) >= 1) != (label in wanted)
+            for label in ('same_tuple', 'same_ip_other_port', 'other_ip')):
+        problems.append(f'filtering {filtering} was not observed before the Node ran '
+                        f'({received!r})')
+    summary = (client.get('allocation') or {}).get('summary') or {}
+    if summary.get('ok') is not True:
+        problems.append(f'allocator {allocator} does not match its observation')
+    if (client.get('axis_selfcheck') or {}).get('ok') is not True:
+        problems.append(f'axis-selfcheck did not confirm {mapping}')
+    if client.get('error'):
+        problems.append(f'client worker error: {client["error"]}')
+    return problems
+
+
+def observer_stage_ok(elapsed, alarm=WORKER_ALARM, node_need=NODE_STUN_ALARM):
+    """The observer must still outlive the Node stage, or the lab is not usable.
+
+    Without this the observer's own 19s alarm could fire mid-Node, and a lab
+    timeout would be misreported as a Node defect.
+    """
+    return alarm - elapsed >= node_need + 1
+
+
+def node_state(requested, status, reason=None, kind=None):
+    """The one per-cell Node record; `ran` is true only for a process that really started."""
+    status = status if status in EXIT else 'NOT_TESTED'
+    return {'requested': requested, 'ran': False, 'status': status, 'kind': kind,
+            'reason': reason, 'binary': None, 'alarm_s': NODE_STUN_ALARM,
+            'deadline_ms': NODE_DEADLINE_MS, 'exit': None, 'verdict': None,
+            'record': None, 'counted': False}
+
+
+def node_output(process):
+    """Exit status, the single bounded JSON line the Node printed, and a hang flag.
+
+    A Node that never exits is killed here, so the cell still reports its lab
+    result instead of losing every observation to a hang.
+    """
+    timed_out = False
+    try:
+        process.wait(timeout=NODE_RESULT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=1)
+    try:
+        text = process.stdout.read(NODE_OUTPUT_MAX) or ''
+    except (OSError, ValueError):
+        text = ''
+    for line in reversed(text.splitlines()):
+        if line.lstrip().startswith('{'):
+            try:
+                record = json.loads(line)
+                return process.returncode, record if isinstance(record, dict) else None, timed_out
+            except ValueError:
+                return process.returncode, None, timed_out
+    return process.returncode, None, timed_out
+
+
+def run_node_stun(holders, parent_inode, artifact, state, mapping, spawn):
+    """Start the verified artifact in the client holder's namespace, once.
+
+    The Python client has already exited and been reaped, so this is the only
+    extra registered process of the cell. The wrapper sets just the two inode
+    facts and `execve`s the fixed binary; the Node bounds itself to a 3s STUN
+    deadline and the wrapper alarm is only a last-resort kill.
+    """
+    holder = holders['client']
+    state['binary'] = artifact
+    process = spawn(ns_argv(holder['pid'], [
+        sys.executable, '-c', NODE_SOURCE, artifact['path'], str(NODE_STUN_ALARM),
+        str(holder['inode']), str(parent_inode)]))
+    state['ran'] = True
+    exit_code, record, timed_out = node_output(process)
+    state['exit'] = exit_code
+    state['record'] = record
+    if timed_out:
+        state.update(status='FAIL', kind='failed',
+                     reason=f'the Node produced no result within {NODE_RESULT_TIMEOUT:d}s')
+        return state
+    verdict = node_verdict(record, mapping, CLIENT_IP)
+    state['verdict'] = verdict
+    if exit_code == 2 or (record or {}).get('status') == 'BLOCKED':
+        state.update(status='BLOCKED', kind='blocked',
+                     reason=(record or {}).get('reason') or 'the Node refused its context')
+        return state
+    problems = list(verdict['problems'])
+    if exit_code != 0:
+        problems.insert(0, f'the Node exited {exit_code:d}')
+    if problems:
+        state.update(status='FAIL', kind='failed', reason='; '.join(problems))
+    else:
+        state.update(status='PASS', kind='ok', counted=True)
+    return state
+
+
+def lab_proven(report):
+    """Every independent environment axis, the NAT trace and the cleanup really passed.
+
+    A predicate over recorded evidence, so a Node defect can never be labelled
+    while any environment fact is still in doubt.
+    """
+    cleanup = report.get('cleanup') or {}
+    filtering = report.get('filtering_observation') or {}
+    return bool(
+        ((report.get('mapping_observation') or {}).get('verdict') or {}).get('ok') is True
+        and (filtering.get('verdict') or {}).get('ok') is True
+        and (filtering.get('nat_trace_verdict') or {}).get('ok') is True
+        and ((report.get('allocation_observation') or {}).get('summary') or {}).get('ok') is True
+        and (report.get('axis_selfcheck') or {}).get('ok') is True
+        and cleanup.get('complete') is True)
+
+
+def run_cell(profile, parent_inode, node_artifact):
     mapping, filtering, allocator = profile.split('-')
     report = empty_cell(profile, 'FAIL', 'INVALID_LAB', None)
+    report['node_stun_requested'] = node_artifact is not None
+    report['node_stun'] = node_state(node_artifact is not None, 'NOT_STARTED')
     fixture = FIXTURE.Fixture()
     workers = {}
     holders = {}
     status, reason = 'PASS', None
     interrupted = False
+    seen = {'peak': 0}
+
+    def spawn(argv, **kwargs):
+        # Every spawn is sampled, so the concurrent peak covers the whole cell.
+        process = fixture.spawn(argv, **kwargs)
+        seen['peak'] = max(seen['peak'],
+                           sum(1 for item in fixture.processes if item.poll() is None))
+        return process
+
     try:
         checks, problems = FIXTURE.preflight()
         extra = preflight_extra()
@@ -992,25 +1419,53 @@ def run_cell(profile, parent_inode):
         configure(holders, report)
 
         configs = cell_configs(mapping, filtering, allocator)
-        workers['nat'] = fixture.spawn(ns_argv(holders['nat']['pid'],
-                                               [sys.executable, '-c', WORKER_SOURCE,
-                                                json.dumps(configs['nat'])]))
+        workers['nat'] = spawn(ns_argv(holders['nat']['pid'],
+                                      [sys.executable, '-c', WORKER_SOURCE,
+                                       json.dumps(configs['nat'])]))
         wait_ready(workers['nat'], 'NAT')
         activate_tun(holders, report)
-        workers['observer'] = fixture.spawn(ns_argv(holders['observer']['pid'],
-                                                    [sys.executable, '-c', WORKER_SOURCE,
-                                                     json.dumps(configs['observer'])]),
-                                           stdin=subprocess.PIPE)
+        workers['observer'] = spawn(ns_argv(holders['observer']['pid'],
+                                           [sys.executable, '-c', WORKER_SOURCE,
+                                            json.dumps(configs['observer'])]),
+                                    stdin=subprocess.PIPE)
         wait_ready(workers['observer'], 'observer')
-        workers['client'] = fixture.spawn(ns_argv(holders['client']['pid'],
-                                                 [sys.executable, '-c', WORKER_SOURCE,
-                                                  json.dumps(configs['client'])]))
+        observer_started = time.monotonic()
+        workers['client'] = spawn(ns_argv(holders['client']['pid'],
+                                         [sys.executable, '-c', WORKER_SOURCE,
+                                          json.dumps(configs['client'])]))
         client = read_result(workers['client'], 'client', RESULT_TIMEOUT)
+        # The client is reaped above, so the Node below is the only extra process and the
+        # concurrent peak stays at six while seven processes are registered in total.
+        if node_artifact is not None:
+            before = environment_problems(client, mapping, filtering, allocator)
+            remaining = time.monotonic() - observer_started
+            if before:
+                # An invalid lab can never make a later Node result a success, so it is not run.
+                report['node_stun'] = node_state(True, 'NOT_APPLICABLE',
+                                                '; '.join(before), 'environment')
+            elif holders['client']['process'].poll() is not None:
+                report['node_stun'] = node_state(
+                    True, 'NOT_APPLICABLE',
+                    'the client namespace holder exited before the Node could join it',
+                    'environment')
+            elif not observer_stage_ok(remaining):
+                report['node_stun'] = node_state(
+                    True, 'NOT_APPLICABLE',
+                    f'the observer had {WORKER_ALARM - remaining:.1f}s left, so it could not outlive the Node'
+                    , 'environment')
+            else:
+                report['node_stun'] = run_node_stun(
+                    holders, parent_inode, node_artifact, report['node_stun'], mapping, spawn)
+                if report['node_stun']['status'] == 'BLOCKED':
+                    raise FIXTURE.Blocked('node stun blocked: '
+                                          + str(report['node_stun']['reason']))
         try:
             workers['observer'].stdin.close()
         except OSError:
             pass
         observer = read_result(workers['observer'], 'observer', OBSERVER_RESULT_TIMEOUT)
+        # The observer only stops after the Node finished, so its STUN total already
+        # includes the Node's four requests and the full NAT trace stays cross-checked.
         # The observer's own count of what it really sent is what makes the
         # negative controls meaningful, so it is asserted before filtering.
         problems = assess_cell(report, client, observer, mapping, filtering, allocator)
@@ -1044,6 +1499,8 @@ def run_cell(profile, parent_inode):
                         and not leaked and FIXTURE.interfaces_isolated(final_links))
         report['cleanup'] = {
             'processes_spawned': len(fixture.processes),
+            'registered': len(fixture.processes),
+            'peak_concurrent': seen['peak'],
             'still_running': sum(1 for process in fixture.processes
                                  if process.poll() is None),
             'reaped': cleaned['reaped'], 'error': cleaned['error'],
@@ -1065,10 +1522,35 @@ def run_cell(profile, parent_inode):
         report['filtering_observation']['nat_trace_verdict'] = proof
         if not proof['ok']:
             status, reason = 'FAIL', 'NAT trace does not corroborate filtering delivery/drop counts'
+    if status == 'PASS' and report['node_stun_requested']:
+        # Only an already proven lab may make a Node result count, and only a Node
+        # that really ran and passed may leave the cell a PASS.
+        node = report['node_stun']
+        if node['status'] != 'PASS':
+            status = 'FAIL'
+            reason = 'node stun did not pass: ' + str(node['reason'] or node['status'])
+        elif not node['counted'] or not (node['verdict'] or {}).get('ok'):
+            status = 'FAIL'
+            reason = 'node stun record was not corroborated by the driver'
     report['status'] = status
-    report['classification'] = {'PASS': None, 'FAIL': 'INVALID_LAB',
-                                'BLOCKED': 'INSUFFICIENT_PRIVILEGE',
-                                'NOT_TESTED': 'INTERRUPTED'}[status]
+    if report['node_stun_requested']:
+        # A Node record only counts when the lab was proven AND the cell passed; an
+        # environment failure keeps its default branch and never erases that evidence.
+        report['node_stun']['counted'] = bool(
+            status == 'PASS' and report['node_stun']['status'] == 'PASS'
+            and report['node_stun']['ran'] and lab_proven(report))
+    if status == 'PASS':
+        report['classification'] = None
+    elif status == 'FAIL':
+        # A proven lab whose Rust Node failed is a Node defect, never an invalid lab.
+        node_failed = (report['node_stun']['status'] == 'FAIL'
+                       and report['node_stun']['ran'])
+        report['classification'] = ('NODE_STUN_FAILED'
+                                    if node_failed and lab_proven(report)
+                                    else 'INVALID_LAB')
+    else:
+        report['classification'] = {'BLOCKED': 'INSUFFICIENT_PRIVILEGE',
+                                    'NOT_TESTED': 'INTERRUPTED'}[status]
     report['reason'] = reason
     if interrupted:
         _PROGRESS['interrupted_cell'] = report
@@ -1091,32 +1573,57 @@ def aggregate(cells):
     return 'PASS', None
 
 
-def run_matrix(selected):
+def run_matrix(selected, node_stun=False):
     report = base_report('matrix')
     report['scope']['selected_cells'] = list(selected)
     report['scope']['partial_run'] = len(selected) != len(CELLS)
+    report['node_stun_requested'] = node_stun
+    report['node_stun'] = {'requested': node_stun, 'binary': None,
+                           'status': 'NOT_TESTED', 'reason': None}
     _PROGRESS['report'] = report
     checks, problems = FIXTURE.preflight()
     extra = preflight_extra()
     report['preflight'] = {'fixture': checks, 'lab': extra['checks']}
     problems = list(problems) + list(extra['problems'])
+    node_artifact = None
+    if node_stun:
+        # A missing or unusable artifact is BLOCKED before any child is created.
+        path = node_binary_path()
+        artifact = node_binary_check(path)
+        report['node_stun'].update(binary=artifact, reason=artifact['reason'])
+        if artifact['ok']:
+            node_artifact = artifact
+            report['node_stun']['status'] = 'NOT_TESTED'
+        else:
+            problems.append(artifact['reason'])
     if problems:
         report['status'] = 'BLOCKED'
         report['reason'] = '; '.join(problems)
         report['cleanup_complete'] = True
-        report['cells'] = [empty_cell(cell, 'NOT_TESTED', 'NOT_RUN',
-                                     'not attempted: preflight blocked')
-                           for cell in CELLS]
+        if node_stun:
+            # Nothing ran, so a planned Node is still blocked, never pending.
+            report['node_stun']['status'] = 'BLOCKED'
+        blocked_cells = []
+        for cell in CELLS:
+            skipped = empty_cell(cell, 'NOT_TESTED', 'NOT_RUN',
+                                 'not attempted: preflight blocked')
+            skipped['node_stun_requested'] = node_stun
+            skipped['node_stun'] = node_state(node_stun, 'NOT_RUN')
+            blocked_cells.append(skipped)
+        report['cells'] = blocked_cells
         return report
     parent_inode = FIXTURE.netns_inode('self')
     report['preflight']['parent_inode'] = parent_inode
     results = []
     for cell in CELLS:
         if cell not in selected:
-            results.append(empty_cell(cell, 'NOT_TESTED', 'NOT_RUN',
-                                      'not requested in this run'))
+            skipped = empty_cell(cell, 'NOT_TESTED', 'NOT_RUN',
+                                 'not requested in this run')
+            skipped['node_stun_requested'] = node_stun
+            skipped['node_stun'] = node_state(node_stun, 'NOT_RUN')
+            results.append(skipped)
             continue
-        results.append(run_cell(cell, parent_inode))
+        results.append(run_cell(cell, parent_inode, node_artifact))
         # Published after every cell, so an interruption still reports what ran.
         report['cells'] = list(results)
     report['cells'] = results
@@ -1124,6 +1631,17 @@ def run_matrix(selected):
     executed = [cell for cell in results if cell['status'] != 'NOT_TESTED']
     report['cleanup_complete'] = bool(executed) and all(
         cell['cleanup'] and cell['cleanup']['complete'] for cell in executed)
+    if node_stun:
+        ran = [cell for cell in executed if (cell['node_stun'] or {}).get('ran')]
+        passed = [cell for cell in executed if (cell['node_stun'] or {}).get('counted')]
+        report['node_stun'].update(
+            status=report['status'] if report['status'] != 'PASS' else ('PASS' if executed and len(passed) == len(executed) else 'FAIL'),
+            cells_ran=len(ran), cells_passed=len(passed),
+            processes_registered=sum((cell['cleanup'] or {}).get('registered') or 0
+                                     for cell in executed),
+            peak_concurrent=max([(cell['cleanup'] or {}).get('peak_concurrent') or 0
+                                 for cell in executed] or [0]),
+            mesh_protocol_tested=False)
     return report
 
 
@@ -1366,12 +1884,110 @@ def report_checks(failures):
         failures.append('exit code map is incomplete')
     if EXIT['PASS'] != 0 or EXIT['FAIL'] == 0 or EXIT['BLOCKED'] == 0 or EXIT['NOT_TESTED'] == 0:
         failures.append('only PASS may exit 0')
+    node_report_checks(report, failures)
+
+
+def node_report_checks(report, failures):
+    """A Node result may only be counted where the lab was already proven."""
+    requested = dict(report, node_stun_requested=True,
+                     node_stun={'requested': True, 'binary': None, 'status': 'NOT_TESTED',
+                                'reason': None})
+    if validate_report(requested):
+        failures.append(f'a requested-Node report is invalid: {validate_report(requested)!r}')
+    mismatched = dict(requested, node_stun={'requested': False})
+    if not validate_report(mismatched):
+        failures.append('a report whose node_stun.requested disagrees was accepted')
+
+    def cell(status, classification, node, lab_ok=True):
+        built = empty_cell(CELLS[0], status, classification, None)
+        built['node_stun_requested'] = True
+        built['node_stun'] = node
+        mapping = {'ok': lab_ok, 'pattern': 'one-port-for-every-destination'}
+        built['mapping_observation'] = {'verdict': mapping}
+        built['filtering_observation'] = {'verdict': dict(mapping),
+                                          'nat_trace_verdict': dict(mapping)}
+        built['allocation_observation'] = {'summary': {'ok': lab_ok}}
+        built['cleanup'] = {'complete': lab_ok}
+        built['axis_selfcheck'] = {'ok': lab_ok}
+        return built
+
+    def node(status, ran=False, counted=False, verdict_ok=False, record=None, exit_code=None):
+        return {'requested': True, 'ran': ran, 'status': status, 'kind': None,
+                'reason': None, 'binary': None, 'alarm_s': NODE_STUN_ALARM,
+                'deadline_ms': NODE_DEADLINE_MS, 'exit': exit_code,
+                'verdict': {'ok': verdict_ok}, 'record': record, 'counted': counted}
+
+    record = node_record('EIM')
+    good = cell('PASS', None, node('PASS', True, True, True, record, 0))
+    if validate_report(dict(report, node_stun_requested=True,
+                            node_stun=requested['node_stun'], cells=[good])):
+        failures.append('a corroborated Node PASS cell was rejected')
+    cases = {
+        'a passing cell without a passed Node': cell('PASS', None, node('FAIL', True)),
+        'a counted Node that did not exit 0': cell(
+            'PASS', None, node('PASS', True, True, True, record, 1)),
+        'a counted Node with three observations': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, observations=record['observations'][:3]), 0)),
+        'a counted Node the driver did not corroborate': cell(
+            'PASS', None, node('PASS', True, True, False, record, 0)),
+        'a counted Node with a true public flag': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, public_deployment_allowed=True), 0)),
+        'a counted Node with delivered business packets': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, stats=dict(record['stats'], delivered=1)), 0)),
+        'a counted Node with an authorized neighbor': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, state=dict(record['state'], neighbors=1)), 0)),
+        'a Node PASS in a cell whose lab failed': cell(
+            'FAIL', 'INVALID_LAB', node('PASS', True, True, True, record, 0), lab_ok=False),
+        'a Node it never requested': dict(good, node_stun_requested=False),
+        'an unknown Node status': cell('FAIL', 'NODE_STUN_FAILED', node('DONE', True)),
+    }
+    for what, built in cases.items():
+        if not validate_report(dict(report, node_stun_requested=True,
+                                    node_stun=requested['node_stun'], cells=[built])):
+            failures.append(f'the schema accepted {what}')
+    node_failed = cell('FAIL', 'NODE_STUN_FAILED', node('FAIL', True, False, False, None, 1))
+    if validate_report(dict(report, node_stun_requested=True,
+                            node_stun=requested['node_stun'], cells=[node_failed])):
+        failures.append('an evidenced Node failure in a valid lab was rejected')
+    for what, built in (
+            ('a Node failure claim without a Node run',
+             cell('FAIL', 'NODE_STUN_FAILED', node('FAIL', False))),
+            ('a Node failure claim over an invalid lab',
+             cell('FAIL', 'NODE_STUN_FAILED', node('FAIL', True, False, False, None, 1),
+                  lab_ok=False))):
+        if not validate_report(dict(report, node_stun_requested=True,
+                                    node_stun=requested['node_stun'], cells=[built])):
+            failures.append(f'the schema accepted {what}')
+    failed_axis = cell('FAIL', 'NODE_STUN_FAILED', node('FAIL', True))
+    failed_axis['axis_selfcheck'] = {'ok': False}
+    if lab_proven(failed_axis) or not validate_report(dict(requested, cells=[failed_axis])):
+        failures.append('failed legacy axis was misclassified as a Node failure')
+    default_env_failure = cell('FAIL', 'INVALID_LAB',
+                               node('NOT_TESTED', False, False, False, None, None),
+                               lab_ok=False)
+    if validate_report(dict(report, node_stun_requested=True,
+                            node_stun=requested['node_stun'], cells=[default_env_failure])):
+        failures.append('the default invalid-lab failure branch was rejected')
 
 
 def topology_checks(failures):
     if FIXTURE.MAX_PROCESSES < PROCESSES_PER_CELL:
         failures.append(f'the fixture process budget {FIXTURE.MAX_PROCESSES:d} '
                         f'is below the {PROCESSES_PER_CELL:d} a cell needs')
+    # The Rust Node is appended only after the Python client was reaped, so the
+    # budget grows by one registration while the peak stays at six.
+    if NODE_PROCESSES_PER_CELL != PROCESSES_PER_CELL + 1:
+        failures.append('the Node must add exactly one registered process')
+    if FIXTURE.MAX_PROCESSES != NODE_PROCESSES_PER_CELL:
+        failures.append(f'the fixture budget {FIXTURE.MAX_PROCESSES:d} is not the '
+                        f'{NODE_PROCESSES_PER_CELL:d} a Node cell registers')
+    if FIXTURE.MAX_PROCESSES - 1 != PROCESSES_PER_CELL:
+        failures.append(f'the concurrent peak {FIXTURE.MAX_PROCESSES - 1:d} is not '
+                        f'{PROCESSES_PER_CELL:d}')
     if len(CELLS) != 18 or len(set(CELLS)) != 18:
         failures.append('the cell matrix must be 18 unique cells')
     for profile in CELLS:
@@ -1413,9 +2029,31 @@ def topology_checks(failures):
             failures.append(f'{role} entry point is missing')
     if WORKER_ALARM < CLIENT_BUDGET + 2:
         failures.append('a worker alarm could fire while its own budget is still valid')
+    # The observer outlives the Node stage only while it has enough alarm left; a slow
+    # client must therefore block the Node stage instead of losing the observer.
+    if not observer_stage_ok(0) or not observer_stage_ok(WORKER_ALARM - NODE_STUN_ALARM - 1):
+        failures.append('the observer budget guard rejected a fresh observer')
+    for exhausted in (WORKER_ALARM, CLIENT_BUDGET + NODE_STUN_ALARM):
+        if observer_stage_ok(exhausted):
+            failures.append(f'the observer budget guard accepted {exhausted:.0f}s elapsed')
+    if NODE_STUN_ALARM >= WORKER_ALARM or NODE_DEADLINE_MS // 1000 >= NODE_STUN_ALARM:
+        failures.append('the Node alarm must outlive its own 3s deadline inside the worker alarm')
+    if NODE_RESULT_TIMEOUT <= NODE_STUN_ALARM:
+        failures.append('the Node result wait must outlive the wrapper alarm')
+    for name, source in (('node', NODE_SOURCE),):
+        for token in FIXTURE.BANNED_TOKENS + ('shell=True', '/bin/sh', 'bash', '-c '):
+            if token in source:
+                failures.append(f'{name} source uses banned token {token!r}')
+    if 'fork' in NODE_SOURCE or 'import subprocess' in NODE_SOURCE:
+        failures.append('the Node wrapper must execve directly, never fork')
+    if NODE_ENV_CHILD not in NODE_SOURCE or NODE_ENV_PARENT not in NODE_SOURCE:
+        failures.append('the Node wrapper must pass both netns inode facts')
+    if '--json' not in NODE_SOURCE or 'nat_stun' not in NODE_SOURCE:
+        failures.append('the Node wrapper must run the fixed nat_stun mode')
     # A cell must finish inside the namespace holders' own lifetime, otherwise the
-    # holders would exit under the workers and the cell would only look broken.
-    worst_case = WORKER_ALARM + OBSERVER_RESULT_TIMEOUT + 4
+    # holders would exit under the workers and the cell would only look broken. The
+    # Node stage is sequential after the client and before the observer is read.
+    worst_case = WORKER_ALARM + NODE_RESULT_TIMEOUT + OBSERVER_RESULT_TIMEOUT
     if worst_case > FIXTURE.HOLDER_LIFETIME:
         failures.append(f'a slow cell needs up to {worst_case:d}s but a namespace holder '
                         f'only lives {FIXTURE.HOLDER_LIFETIME:d}s')
@@ -1432,6 +2070,9 @@ def build_parser():
                       help='measure every requested cell in three owned anonymous netns')
     parser.add_argument('--cell', action='append', choices=list(CELLS), default=None,
                         help='measure only this cell (repeatable); the rest stay NOT_TESTED')
+    parser.add_argument('--node-stun', action='store_true',
+                        help='after each cell\'s Python client exits, run the built '
+                             'mesh-lab artifact for four same-socket STUN observations')
     return parser
 
 
@@ -1456,12 +2097,150 @@ def input_checks(failures):
     if rejected != len(bad_invocations):
         failures.append(f'the CLI accepted {len(bad_invocations) - rejected:d} malformed invocations')
     accepted = parser.parse_args(['--matrix', '--cell', CELLS[0]])
-    if accepted.cell != [CELLS[0]] or accepted.self_test:
+    if accepted.cell != [CELLS[0]] or accepted.self_test or accepted.node_stun:
         failures.append('the CLI did not accept one valid --cell selection')
     if parser.parse_args(['--matrix']).cell is not None:
         failures.append('the CLI invented a cell selection that was not given')
     if parser.parse_args(['--self-test']).matrix:
         failures.append('--self-test also enabled the matrix')
+    if not parser.parse_args(['--matrix', '--node-stun']).node_stun:
+        failures.append('the CLI ignored --node-stun on --matrix')
+    if parser.parse_args(['--matrix']).node_stun:
+        failures.append('the CLI enabled --node-stun without being asked')
+    if parser.parse_args(['--self-test']).node_stun:
+        failures.append('--self-test may not enable --node-stun')
+
+
+def node_checks(failures):
+    """Pure Node gate: artifact path/validation and the re-derived pass judgement."""
+    fixed_default = node_binary_path({})
+    if fixed_default != os.path.join(REPO_ROOT, 'target', 'debug', NODE_BINARY_NAME):
+        failures.append(f'the default Node artifact path is {fixed_default!r}')
+    explicit = node_binary_path({'CARGO_TARGET_DIR': '/tmp/one-target'})
+    if explicit != '/tmp/one-target/debug/' + NODE_BINARY_NAME:
+        failures.append(f'an explicit CARGO_TARGET_DIR was not honoured: {explicit!r}')
+    for ignored in ({'MESH_LAB_NODE': '/bin/sh'}, {'MESH_LAB_NODE_STUN': '--matrix'}):
+        if node_binary_path(ignored) != fixed_default:
+            failures.append(f'the Node artifact path honoured {ignored!r}')
+    missing = node_binary_check(os.path.join(REPO_ROOT, 'target', 'debug',
+                                            'absent-mesh-lab'))
+    if missing['ok'] or 'missing' not in (missing['reason'] or ''):
+        failures.append('a missing Node artifact was not rejected as missing')
+    cases = (
+        (0o100644, 4096, 'not executable', False),
+        (0o100755, 0, 'size', False),
+        (0o100755, NODE_BINARY_MAX + 1, 'size', False),
+        (0o040755, 4096, 'not a regular file', False),
+        (0o100755, 4096, None, True),
+    )
+    for mode, size, what, accepted in cases:
+        got = artifact_stat_check(mode, size)
+        if (got is None) != accepted:
+            failures.append(f'artifact_stat_check({mode:o}, {size:d}) returned {got!r}')
+        elif what and got is not None and what not in got:
+            failures.append(f'artifact_stat_check rejected with {got!r}, not {what!r}')
+    if artifact_header_check(b'\x7fELF') is not None:
+        failures.append('artifact_header_check rejected a valid ELF header')
+    if artifact_header_check(b'MZ\x90\x00') is None:
+        failures.append('artifact_header_check accepted a non-ELF header')
+    good = node_record('EIM')
+    if not node_verdict(good, 'EIM', CLIENT_IP)['ok']:
+        failures.append('a valid Node record was rejected: '
+                        f'{node_verdict(good, "EIM", CLIENT_IP)["problems"]!r}')
+    if node_verdict(good, 'EDM', CLIENT_IP)['ok']:
+        failures.append('a Node record whose ports show EIM was accepted as EDM')
+    forged = [('observations', node_record('EIM')['observations'][:3], 'three observations'),
+              ('observations', node_record('EIM')['observations'][:3]
+               + [node_record('EIM')['observations'][0]], 'a duplicated server'),
+              ('status', 'BLOCKED', 'a blocked status')]
+    for key, value, what in forged:
+        broken = dict(node_record('EIM'), **{key: value})
+        if node_verdict(broken, 'EIM', CLIENT_IP)['ok']:
+            failures.append(f'a Node record with {what} was accepted')
+    for key, value, what in (
+            ('socket', 1, 'another socket'),
+            ('local_addr', '10.77.0.9:40000', 'a foreign local address'),
+            ('public_deployment_allowed', True, 'a true public flag'),
+            ('mesh_protocol_tested', True, 'a claimed protocol test')):
+        broken = dict(node_record('EIM'), **{key: value})
+        if node_verdict(broken, 'EIM', CLIENT_IP)['ok']:
+            failures.append(f'a Node record with {what} was accepted')
+    for key, value in [('requests', 0), ('pending', 1), ('observation_count', 3),
+                       ('elapsed_ms', NODE_DEADLINE_MS + 1)]:
+        bad = dict(node_record('EIM'), **{key: value})
+        if node_verdict(bad, 'EIM', CLIENT_IP)['ok']:
+            failures.append(f'node accepted incorrect accounting {key}')
+    for endpoint in ['10.99.0.1:40001', f'{NAT_PUBLIC}:0', f'{NAT_PUBLIC}:65536']:
+        bad = json.loads(json.dumps(node_record('EIM')))
+        bad['observations'][0]['external_addr'] = endpoint
+        if node_verdict(bad, 'EIM', CLIENT_IP)['ok']:
+            failures.append('node accepted an endpoint not owned by the actual NAT')
+    for field, value in [('observed_at_ms', 100), ('expires_at_ms', 1), ('request_sent', False)]:
+        bad = json.loads(json.dumps(node_record('EIM')))
+        bad['observations'][0][field] = value
+        if node_verdict(bad, 'EIM', CLIENT_IP)['ok']:
+            failures.append('node accepted an incomplete or stale observation')
+    other_server = json.loads(json.dumps(node_record('EIM')))
+    other_server['observations'][0]['server'] = '192.168.170.12:3478'
+    if node_verdict(other_server, 'EIM', CLIENT_IP)['ok']:
+        failures.append('a Node record from a server the lab never bound was accepted')
+    other_socket = json.loads(json.dumps(node_record('EIM')))
+    other_socket['observations'][2]['socket'] = 1
+    if node_verdict(other_socket, 'EIM', CLIENT_IP)['ok']:
+        failures.append('a Node record mixing sockets was accepted')
+    for key, value in (('delivered', 1), ('signature_checks', 1), ('noise_started', 1)):
+        broken = json.loads(json.dumps(node_record('EIM')))
+        broken['stats'][key] = value
+        if node_verdict(broken, 'EIM', CLIENT_IP)['ok']:
+            failures.append(f'a Node record with {key} nonzero was accepted')
+    for key in ('neighbors', 'sessions', 'labels', 'rebind_seats'):
+        broken = json.loads(json.dumps(node_record('EIM')))
+        broken['state'][key] = 1
+        if node_verdict(broken, 'EIM', CLIENT_IP)['ok']:
+            failures.append(f'a Node record with authorization {key} nonzero was accepted')
+    ports = node_observation_ports(node_record('ADM'))
+    if ports != [40001, 40001, 40002, 40002]:
+        failures.append(f'node observation ports parsed as {ports!r}')
+    if node_observation_ports({'observations': []}) != [None] * len(DESTS):
+        failures.append('missing Node observations were not parsed as four absent ports')
+    # Node ports are judged by the same `mapping_verdict` the Python client used, so a
+    # Node cannot pass by observing a pattern the cell already disproved.
+    for mapping in MAPPINGS:
+        if not node_verdict(node_record(mapping), mapping, CLIENT_IP)['ok']:
+            failures.append(f'the shared judge rejected a valid {mapping} Node record')
+        others = [other for other in MAPPINGS if other != mapping]
+        if any(node_verdict(node_record(mapping), other, CLIENT_IP)['ok'] for other in others):
+            failures.append(f'a {mapping} Node record was also accepted as another mapping')
+
+
+def node_record(mapping):
+    """A minimal synthetic Node stdout record in the shape the binary really prints."""
+    ports = {'EIM': [40001] * 4, 'ADM': [40001, 40001, 40002, 40002],
+             'EDM': [40001, 40002, 40003, 40004]}[mapping]
+    local = f'{CLIENT_IP}:40100'
+    observations = [{'server': f'{host}:{port:d}', 'socket': NODE_SOCKET,
+                     'local_addr': local,
+                     'external_addr': f'{NAT_PUBLIC}:{external:d}',
+                     'observed_at_ms': 1, 'expires_at_ms': 30001,
+                     'request_sent': True, 'error': None}
+                    for (host, port), external in zip(DESTS, ports)]
+    stats = dict.fromkeys(NODE_BUSINESS_COUNTERS, 0)
+    stats.update(stun_requests=4, stun_replies=4, stun_rejected=0,
+                 stun_pending=0, stun_observation_count=4, inbox=0, unverified_input_bytes=0)
+    state = dict.fromkeys(NODE_AUTH_STATE, 0)
+    state.update(admission_source_ips=1, admission_prefixes=1)
+    return {'status': 'PASS', 'scenario_id': 'nat_stun', 'local_addr': local,
+            'socket': NODE_SOCKET, 'observations': observations,
+            'requests': 4, 'replies': 4, 'rejected': 0, 'pending': 0,
+            'observation_count': 4, 'elapsed_ms': 12, 'deadline_ms': NODE_DEADLINE_MS,
+            'slice_ms': 600,
+            'checks': {'four_servers_observed': True, 'same_socket': True,
+                       'same_local_addr': True, 'zero_authorization_state': True,
+                       'zero_business_output': True},
+            'state': state, 'stats': stats, 'isolation': None,
+            'controlled_public_relay_test_allowed': False,
+            'public_deployment_allowed': False, 'mesh_protocol_tested': False,
+            'reason': None}
 
 
 def interrupt_checks(failures):
@@ -1471,7 +2250,7 @@ def interrupt_checks(failures):
     cell['cleanup'] = {'complete': True}
     progress = {'report': base_report('matrix'), 'interrupted_cell': cell}
 
-    def interrupted(_selected):
+    def interrupted(_selected, node_stun=False):
         raise KeyboardInterrupt
 
     output = io.StringIO()
@@ -1489,8 +2268,8 @@ def self_test():
     failures = []
     for name, check in (('stun', stun_checks), ('judging', judging_checks),
                         ('report', report_checks), ('topology', topology_checks),
-                        ('input', input_checks), ('allocator', allocator_checks),
-                        ('interrupt', interrupt_checks)):
+                        ('input', input_checks), ('node', node_checks),
+                        ('allocator', allocator_checks), ('interrupt', interrupt_checks)):
         try:
             check(failures)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
@@ -1504,8 +2283,8 @@ def main(argv):
     interrupted = False
 
     if args.self_test:
-        if args.cell:
-            parser.error('--cell only applies to --matrix')
+        if args.cell or args.node_stun:
+            parser.error('--cell and --node-stun only apply to --matrix')
         failures = self_test()
         report = base_report('self-test')
         report['status'] = 'PASS' if not failures else 'FAIL'
@@ -1514,7 +2293,7 @@ def main(argv):
     else:
         selected = tuple(args.cell) if args.cell else CELLS
         try:
-            report = run_matrix(selected)
+            report = run_matrix(selected, args.node_stun)
         except KeyboardInterrupt:
             # SIGTERM is turned into KeyboardInterrupt, so the per-cell finally
             # already reaped its own children before we get here.
@@ -1525,9 +2304,18 @@ def main(argv):
             active = _PROGRESS.get('interrupted_cell')
             if active is not None:
                 done[active['profile']] = active
-            report['cells'] = [done.get(profile) or empty_cell(
-                profile, 'NOT_TESTED', 'NOT_RUN', 'not run: the matrix was interrupted')
-                for profile in CELLS]
+            requested = bool(report.get('node_stun_requested'))
+            cells = []
+            for profile in CELLS:
+                if profile in done:
+                    cells.append(done[profile])
+                    continue
+                skipped = empty_cell(profile, 'NOT_TESTED', 'NOT_RUN',
+                                     'not run: the matrix was interrupted')
+                skipped['node_stun_requested'] = requested
+                skipped['node_stun'] = node_state(requested, 'NOT_RUN')
+                cells.append(skipped)
+            report['cells'] = cells
             status, reason = aggregate(report['cells'])
             report['status'] = 'FAIL' if status == 'FAIL' else 'NOT_TESTED'
             report['reason'] = 'interrupted before the run finished' + (
