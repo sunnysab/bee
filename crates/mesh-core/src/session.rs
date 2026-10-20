@@ -1,5 +1,6 @@
 //! Noise authentication and per-Epoch end-to-end DATA state.
 use crate::identity::{Identity, NOISE, Trust};
+use crate::replay::Replay;
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     hop::{self, HopKey},
@@ -379,48 +380,6 @@ impl Session {
         self.replay.commit(header.counter);
         validate_ip(&packet)?;
         Ok(packet)
-    }
-}
-
-struct Replay {
-    highest: Option<u64>,
-    bits: [u64; 64],
-}
-impl Default for Replay {
-    fn default() -> Self {
-        Self {
-            highest: None,
-            bits: [0; 64],
-        }
-    }
-}
-impl Replay {
-    fn allows(&self, n: u64) -> bool {
-        if let Some(high) = self.highest
-            && n <= high
-        {
-            let delta = high - n;
-            if delta >= WINDOW {
-                return false;
-            }
-            return self.bits[(n % WINDOW / 64) as usize] & (1 << (n % 64)) == 0;
-        }
-        true
-    }
-    fn commit(&mut self, n: u64) {
-        if let Some(high) = self.highest
-            && n > high
-        {
-            if n - high >= WINDOW {
-                self.bits.fill(0);
-            } else {
-                for value in high + 1..=n {
-                    self.bits[(value % WINDOW / 64) as usize] &= !(1 << (value % 64));
-                }
-            }
-        }
-        self.highest = Some(self.highest.map_or(n, |h| h.max(n)));
-        self.bits[(n % WINDOW / 64) as usize] |= 1 << (n % 64);
     }
 }
 

@@ -4,6 +4,7 @@ pub mod cookie;
 pub mod hop;
 pub mod identity;
 pub mod label;
+mod replay;
 pub mod session;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 32];
