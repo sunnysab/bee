@@ -18,6 +18,8 @@ use std::{
 mod admission;
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod audit_tests;
 pub mod experiment;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
@@ -347,7 +349,16 @@ impl Node {
             .collect()
     }
     fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
-        self.sessions.keys().copied().collect()
+        self.sessions
+            .keys()
+            .copied()
+            .filter(|(peer, epoch)| {
+                // Split keys are staged before mutual READY; keep confirmed retired epochs.
+                !self.handshakes.values().any(|h| {
+                    h.mode == Mode::EndToEnd && h.peer == *peer && h.expected_epoch == Some(*epoch)
+                })
+            })
+            .collect()
     }
     fn endpoint(&self, next: NodeId, now: u64, ipv6: Option<bool>) -> Result<SocketAddr> {
         self.neighbors
