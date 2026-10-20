@@ -47,6 +47,9 @@ fn main() -> std::process::ExitCode {
         "commit": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"]),
         "source_dirty": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "status", "--porcelain", "--untracked-files=no"]).map(|status| !status.is_empty()),
         "rustc_version": env!("MESH_RUSTC_VERSION"),
+        "safety_level": "G_S0_INITIAL",
+        "controlled_public_relay_test_allowed": mesh_lab::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
+        "public_deployment_allowed": mesh_lab::PUBLIC_DEPLOYMENT_ALLOWED,
         "os_kernel": command_output("uname", &["-sr"]),
     });
     let mut passed = true;
@@ -70,7 +73,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     eprintln!(
-        "Controlled loopback evidence only; inspect each scenario mode. Public Cookie admission, NAT traversal, TUN and independent security certification remain unavailable."
+        "Controlled loopback evidence only; G-S0 initial protection, G-S1 pending. controlled_public_relay_test_allowed=false public_deployment_allowed=false. NAT traversal, TUN and independent security certification remain unavailable."
     );
     if passed {
         std::process::ExitCode::SUCCESS

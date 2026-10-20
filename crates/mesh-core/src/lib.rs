@@ -6,6 +6,7 @@ pub mod identity;
 pub mod label;
 mod replay;
 pub mod session;
+pub mod transport;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 32];
 pub type PathId = [u8; 16];

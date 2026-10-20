@@ -6,7 +6,7 @@ use mesh_core::{
 };
 use std::{collections::VecDeque, net::SocketAddr};
 
-const WALL: u64 = 1_800_000_000;
+pub(crate) const WALL: u64 = 1_800_000_000;
 fn ensure(condition: bool, reason: &'static str) -> Result<()> {
     if condition {
         Ok(())
@@ -14,7 +14,7 @@ fn ensure(condition: bool, reason: &'static str) -> Result<()> {
         Err(Error::Invalid(reason))
     }
 }
-fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
+pub(crate) fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
     for _ in 0..16 {
         for n in nodes.iter_mut() {
             n.poll(WALL + now / 1000, now)?;
@@ -25,7 +25,7 @@ fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
 fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
     setup_mode(count, edges, dual, false)
 }
-fn setup_hop(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
+pub(crate) fn setup_hop(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
     setup_mode(count, edges, dual, true)
 }
 fn setup_mode(
@@ -119,7 +119,7 @@ fn setup_mode(
     }
     Ok(nodes)
 }
-fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
+pub(crate) fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
     let peer = nodes[b].id();
     nodes[a].begin_session(peer, WALL + now / 1000, now)?;
     pump(nodes, now)?;
@@ -129,7 +129,7 @@ fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
         "SESSION_EXPERIMENT_FAILED",
     )
 }
-fn path(nodes: &mut [Node], chain: &[usize], now: u64) -> Result<PathId> {
+pub(crate) fn path(nodes: &mut [Node], chain: &[usize], now: u64) -> Result<PathId> {
     let hops = chain.iter().map(|i| nodes[*i].id()).collect();
     let source = chain[0];
     let id = nodes[source].install(hops, 60, WALL + now / 1000, now)?;

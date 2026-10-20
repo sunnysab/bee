@@ -21,6 +21,7 @@ mod admission_tests;
 pub mod experiment;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
+pub use mesh_core::transport::{CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, PUBLIC_DEPLOYMENT_ALLOWED};
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 
@@ -1898,7 +1899,7 @@ impl Node {
     /// Diagnostic output deliberately includes the security limitation.
     pub fn diagnose(&self) -> String {
         format!(
-            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={}",
+            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} safety_level=G_S0_INITIAL controlled_public_relay_test_allowed={} public_deployment_allowed={}",
             &self.id()[..4],
             self.neighbors.len(),
             self.sessions.len(),
@@ -1913,6 +1914,8 @@ impl Node {
             self.stats.last_drop,
             self.require_hop_auth,
             !self.require_hop_auth,
+            CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
+            PUBLIC_DEPLOYMENT_ALLOWED,
         )
     }
 }
