@@ -162,7 +162,7 @@ PAIR_TRACE_LINE = 512  # bounded NAT trace line length, in characters
 PAIR_TRACE_SETTLE = 1.0  # how long the trace may take to catch up before the ENV gate
 PAIR_TRACE_POLL = 0.05  # settle poll interval inside that bound
 PAIR_READY_TIMEOUT = 6  # per Actor, for its one bootstrap ready line
-PAIR_MIN_REMAINING = 15  # of the observer's 19s alarm, before any Actor may start
+PAIR_MIN_REMAINING = 17  # 14s Actor insurance + 2s snapshot + 1s trace settling
 PAIR_CELL_REGISTRATIONS = 8  # 3 holders + NAT + observer + client + A + B
 PAIR_CELL_PEAK = 7  # the client is reaped before both Actors exist
 PAIR_SCOPE = 'single_nat_routed_peer_only'
@@ -179,7 +179,7 @@ PAIR_RESULT_KEYS = (
 PAIR_READY_KEYS = frozenset(('event', 'scenario_id', 'role', 'public_key_hex'))
 PAIR_BOUND_KEYS = frozenset(('event', 'scenario_id', 'role', 'socket', 'local_addr',
                             'isolation'))
-PAIR_ZERO_STATS = ('errors', 'error_count', 'failures')
+PAIR_ZERO_STATS = ('control_errors', 'dropped', 'forwarded')
 # A's four bootstrap STUN observations are the only environment traffic the mesh
 # stage may add; neither Actor retries STUN, so more than one is unexplained.
 PAIR_STUN_DELTA_PER_SERVER = 1
@@ -1571,7 +1571,7 @@ def read_marker(process, label, timeout, limit):
     Read from the raw fd rather than through the buffered `stdout`, so a line that
     `select` reports cannot already be sitting in an unselectable user buffer.
     """
-    key = id(process)
+    key = process
     deadline = time.monotonic() + timeout
     while True:
         buffered = _READ_BUFFER.get(key, b'')
@@ -1952,8 +1952,11 @@ def pair_result_verdict(record, role, counts_expected):
         problems.append(f'result elapsed_ms {elapsed!r} is outside the Actor deadline')
     stats = record.get('stats') if isinstance(record.get('stats'), dict) else {}
     for key in PAIR_ZERO_STATS:
-        if stats.get(key) not in (0, None):
+        if stats.get(key) != 0:
             problems.append(f'result stat {key} is {stats.get(key)!r}, not zero')
+    for key in ('sent_data', 'wire_sent_data', 'delivered'):
+        if stats.get(key) != counts_expected:
+            problems.append(f'Actor stat {key} does not corroborate {counts_expected} packets')
     return {'ok': not problems, 'problems': problems}
 
 
@@ -2093,11 +2096,22 @@ def pair_stage_failure(pair, stage, problems):
     return pair
 
 
+def mode_process_limits(node_requested, mesh_requested):
+    """Keep each mode's registration cap independent of the shared outer ceiling."""
+    if node_requested and mesh_requested:
+        raise ValueError('node-stun and mesh-pair are mutually exclusive')
+    if mesh_requested:
+        return PAIR_CELL_REGISTRATIONS, PAIR_CELL_PEAK
+    if node_requested:
+        return NODE_PROCESSES_PER_CELL, PROCESSES_PER_CELL
+    return PROCESSES_PER_CELL, PROCESSES_PER_CELL
+
+
 def mode_budget_verdict(registered, peak, limit, expected_peak):
     """Runtime assertion for the per-mode budget, instead of trusting future code.
 
-    The default and `--node-stun` modes register at most seven processes with a
-    peak of six; the mesh-pair mode registers eight because both Actors exist
+    Default ENV registers six, node-stun seven (both peak at six); the
+    mesh-pair mode registers eight because both Actors exist
     only after the Python client was reaped, so its peak is seven.
     """
     problems = []
@@ -2111,7 +2125,7 @@ def mode_budget_verdict(registered, peak, limit, expected_peak):
 
 def take_buffer(process):
     """Bytes `read_marker` already pulled off this raw fd, replayed once, in order."""
-    return _READ_BUFFER.pop(id(process), b'')
+    return _READ_BUFFER.pop(process, b'')
 
 
 def pair_actor_output(process):
@@ -2129,9 +2143,11 @@ def pair_actor_output(process):
             process.wait(timeout=2)
     head = take_buffer(process)
     try:
-        tail = process.stdout.read() or ''
+        tail = process.stdout.read(PAIR_OUTPUT_MAX + 1) or ''
     except (OSError, ValueError):
         tail = ''
+    if len(head) + len(tail.encode('utf-8', 'replace')) > PAIR_OUTPUT_MAX:
+        return process.returncode, None, False
     text = (head + tail.encode('utf-8', 'replace'))[:PAIR_OUTPUT_MAX].decode(
         'utf-8', 'replace')
     if timed_out:
@@ -2157,10 +2173,24 @@ def pair_actor_start(role, holder, parent_inode, artifact, spawn):
         str(holder['inode']), str(parent_inode)]), stdin=subprocess.PIPE)
     actor['started'] = True
     try:
-        line = read_marker(process, f'Actor {role} ready', PAIR_READY_TIMEOUT, PAIR_READY_MAX)
+        line = read_marker(process, f'Actor {role} ready or result', PAIR_READY_TIMEOUT, PAIR_OUTPUT_MAX)
     except FIXTURE.Failure as exc:
         actor['problems'].append(str(exc))
         actor['exit'] = process.poll()
+        return actor, process
+    try:
+        early = json.loads(line)
+    except ValueError:
+        early = None
+    if isinstance(early, dict) and early.get('event') == 'result' \
+            and early.get('scenario_id') == 'nat_peer' and early.get('role') == role:
+        actor['result'] = early
+        try:
+            actor['exit'] = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            actor['exit'] = process.poll()
+        if early.get('status') != 'BLOCKED':
+            actor['problems'].append('Actor failed before public bootstrap')
         return actor, process
     ready = pair_ready_verdict(line, role)
     # Only the verdict and the key are kept; the raw ready document is discarded.
@@ -2186,7 +2216,7 @@ def pair_env_ready(holders, observer_started):
     """The pre-Actor holder and remaining-lifetime gate; returns a problem list.
 
     Both holders must still be the same live namespaces and the observer must still
-    have 15 of its 19 seconds left. An expired environment is never an Actor
+    retain the configured Actor plus post-evidence reserve. An expired environment is never an Actor
     failure, so this is judged before a single Actor exists.
     """
     problems = []
@@ -2298,9 +2328,6 @@ def pair_bound_verdict(record, role, child_inode, parent_inode):
             problems.append(f'B bound at {local!r}, not the fixed routed endpoint')
     elif not valid or host != CLIENT_IP:
         problems.append(f'A bound at {local!r}, not a socket on {CLIENT_IP}')
-    if record.get('holder_inode', child_inode) != child_inode:
-        problems.append(f'Actor {role} reported holder inode '
-                        f'{record.get("holder_inode")!r}, not {child_inode:d}')
     isolation = pair_isolation_verdict(record, child_inode, parent_inode)
     if not isolation['ok']:
         problems.extend(isolation.get('problems') or [])
@@ -2452,13 +2479,14 @@ def run_cell(profile, parent_inode, node_artifact, mesh_artifact=None):
     status, reason = 'PASS', None
     interrupted = False
     seen = {'peak': 0}
-    limit = (PAIR_CELL_REGISTRATIONS if mesh_artifact is not None
-             else NODE_PROCESSES_PER_CELL)
-    expected_peak = (PAIR_CELL_PEAK if mesh_artifact is not None
-                     else PROCESSES_PER_CELL)
+    limit, expected_peak = mode_process_limits(node_artifact is not None, mesh_artifact is not None)
 
     def spawn(argv, **kwargs):
         # Every spawn is sampled, so the concurrent peak covers the whole cell.
+        if len(fixture.processes) >= limit:
+            raise FIXTURE.Failure('per-mode registration budget exceeded before spawn')
+        if sum(item.poll() is None for item in fixture.processes) >= expected_peak:
+            raise FIXTURE.Failure('per-mode live process budget exceeded before spawn')
         process = fixture.spawn(argv, **kwargs)
         seen['peak'] = max(seen['peak'],
                            sum(1 for item in fixture.processes if item.poll() is None))
@@ -2566,6 +2594,8 @@ def run_cell(profile, parent_inode, node_artifact, mesh_artifact=None):
                 except OSError:
                     pass
         cleaned = FIXTURE.cleanup(fixture, None)
+        for process in fixture.processes:
+            _READ_BUFFER.pop(process, None)
         if trace_reader is not None:
             # The reader owns the NAT's stdout, so it is the one source of the trace
             # counts for every mode; the same shape the old post-exit read produced.
@@ -3219,7 +3249,7 @@ def topology_checks(failures):
         failures.append('the pair wrapper alarm must outlive the Actor deadline')
     if PAIR_RESULT_TIMEOUT <= PAIR_ALARM:
         failures.append('the pair result wait must outlive the wrapper alarm')
-    if PAIR_MIN_REMAINING < PAIR_ALARM + 1 or PAIR_MIN_REMAINING > WORKER_ALARM:
+    if PAIR_MIN_REMAINING < PAIR_ALARM + OBSERVER_SNAPSHOT_TIMEOUT + PAIR_TRACE_SETTLE or PAIR_MIN_REMAINING > WORKER_ALARM:
         failures.append(f'{PAIR_MIN_REMAINING:d}s of observer alarm left cannot cover a '
                         f'{PAIR_ALARM:d}s Actor')
     # A cell must finish inside the namespace holders' own lifetime, otherwise the
@@ -3492,7 +3522,8 @@ def pair_record(role, mapping='EIM', **overrides):
               'socket': NODE_SOCKET, 'local_addr': local,
               'observations': observations,
               'stats': dict(dict.fromkeys(PAIR_ZERO_STATS, 0), stun_requests=4 if role == 'A' else 0,
-                            stun_replies=4 if role == 'A' else 0, stun_rejected=0),
+                            stun_replies=4 if role == 'A' else 0, stun_rejected=0,
+                            sent_data=8, wire_sent_data=8, delivered=8),
               'isolation': {'uid_map_initial': False, 'child_netns_inode': 100,
                             'parent_netns_inode': 7, 'own_netns_inode': 100},
               'controlled_public_relay_test_allowed': False,
@@ -3657,6 +3688,12 @@ def pair_stun_checks(failures):
         failures.append('B was allowed to report STUN observations')
     if pair_stun_verdict(dict(b, local_addr=f'{OBSERVER_A}:47778'), 'B', 'EIM')['ok']:
         failures.append('B was accepted on a non-fixed bootstrap port')
+    for field in ('control_errors', 'dropped', 'forwarded'):
+        broken = dict(a, stats=dict(a['stats'], **{field: 1}))
+        if pair_result_verdict(broken, 'A', 8)['ok']:
+            failures.append('nonzero real Actor error statistic was accepted')
+    if pair_result_verdict(dict(a, stats={}), 'A', 8)['ok']:
+        failures.append('missing real Actor statistics were accepted')
     # The contract also fixes A's own STUN request/reply accounting at four each.
     four = dict(a['stats'], stun_requests=4, stun_replies=4)
     for what, change in (('a missing request', {'stun_requests': 3}),
@@ -3861,6 +3898,26 @@ def trace_checks(failures):
                               time.monotonic() - PAIR_MIN_REMAINING):
             failures.append('an exhausted observer budget was accepted')
 
+    for node_mode, pair_mode, expected in [(False, False, (6, 6)),
+                                           (True, False, (7, 6)),
+                                           (False, True, (8, 7))]:
+        if mode_process_limits(node_mode, pair_mode) != expected:
+            failures.append('per-mode hard registration cap is incorrect')
+    if mode_budget_verdict(7, 6, *mode_process_limits(False, False))['ok']:
+        failures.append('default mode accepted a seventh sequential process')
+    # Object keys cannot confuse two distinct process instances or their buffered lines.
+    first, second = FakeProcess(), FakeProcess()
+    _READ_BUFFER[first] = b'first-instance\n'
+    _READ_BUFFER[second] = b'second-instance\n'
+    if take_buffer(first) != b'first-instance\n' or take_buffer(second) != b'second-instance\n':
+        failures.append('process buffers crossed instance ownership')
+    early = {'event': 'result', 'scenario_id': 'nat_peer', 'role': 'A', 'status': 'BLOCKED',
+             'reason': 'guard refusal ' * 100}
+    with mock.patch.dict(globals(), {'read_marker': lambda *_: json.dumps(early) + '\n'}):
+        blocked, _process = pair_actor_start('A', held, 7, {'path': '/fixed/mesh-lab'},
+                                            lambda *_args, **_kw: FakeProcess(returncode=None))
+    if not pair_guard_blocked(blocked) or blocked['result'] != early:
+        failures.append('pre-ready guard refusal was misclassified as protocol failure')
     if not mode_budget_verdict(7, 6, NODE_PROCESSES_PER_CELL, PROCESSES_PER_CELL)['ok']:
         failures.append('the default mode budget was rejected')
     if not mode_budget_verdict(8, 7, PAIR_CELL_REGISTRATIONS, PAIR_CELL_PEAK)['ok']:

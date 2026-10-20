@@ -851,7 +851,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         return None;
     }
     let mut out = [0u8; 32];
@@ -1076,6 +1080,7 @@ mod tests {
         }
         assert_eq!(unhex(&hex(&peer)), Some(peer));
         assert_eq!(unhex("00"), None);
+        assert_eq!(unhex(&"AB".repeat(32)), None);
         assert_eq!(unhex(&"z".repeat(64)), None);
     }
 
