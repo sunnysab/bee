@@ -78,3 +78,5 @@ cargo run -p mesh-lab -- --json all > results.jsonl 2> readable.log
 每行是一个场景的独立 JSON，包含运行 ID、UTC Unix 时间、运行时工作树 commit/dirty 标志、构建编译器版本、内核、拓扑、模式、收发/转发及分类丢弃计数。即使场景失败也保留现场并继续其他场景，最终退出码非零。commit 是运行时检出的源码版本，不是二进制来源证明；归档前必须对当前提交重新构建。
 
 这是工件采集起点，尚不是新 Gate 的完整验收：真实耗时、性能使用 `null`，逐Path记录包含实际标签、generation和端点Epoch，NAT 字段明确未测；模拟时钟不得解释为真实性能。`serde_json` 用于可靠编码，不手写字符串转义。
+
+计数口径：`sent_packets` 仅统计本地产生并发出的业务DATA，`wire_sent_packets` 包含转发和测试注入，`injected_data_packets` 单列原始注入；`drop_reason_counts` 覆盖所有入站数据报。不得将不同口径的数值直接相减来宣称网络丢包率。

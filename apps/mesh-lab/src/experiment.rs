@@ -256,6 +256,7 @@ pub fn run(name: &str) -> Report {
                 let relay = nodes[1].id();
                 let target = nodes[1].addresses()?[0];
                 let baseline = nodes[1].stats.forwarded;
+                let wire_baseline = nodes[1].stats.wire_sent_data;
                 let mut forged = first.clone();
                 forged[4..12].copy_from_slice(&u64::MAX.to_be_bytes());
                 nodes[0].transmit_bytes(relay, target, &forged, 0)?;
@@ -264,6 +265,10 @@ pub fn run(name: &str) -> Report {
                 ensure(
                     nodes[1].stats.forwarded == baseline,
                     "INVALID_HOP_DATA_FORWARDED",
+                )?;
+                ensure(
+                    nodes[1].stats.wire_sent_data == wire_baseline,
+                    "INVALID_HOP_DATA_TRANSMITTED",
                 )?;
                 ensure(
                     nodes[1]
@@ -491,6 +496,10 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "port_allocation": null,
         "preflight_status": "not_applicable_loopback",
         "sent_packets": nodes.iter().map(|n| n.stats.sent_data).sum::<u64>(),
+        "sent_packets_scope": "originated_business_data",
+        "wire_sent_packets": nodes.iter().map(|n|n.stats.wire_sent_data).sum::<u64>(),
+        "injected_data_packets": nodes.iter().map(|n|n.stats.wire_sent_data.saturating_sub(n.stats.sent_data+n.stats.forwarded)).sum::<u64>(),
+        "drop_reason_scope": "all_received_datagrams",
         "delivered_packets": nodes.iter().map(|n| n.stats.delivered).sum::<u64>(),
         "forwarded_packets": nodes.iter().map(|n| n.stats.forwarded).sum::<u64>(),
         "drop_reason_counts": drops,

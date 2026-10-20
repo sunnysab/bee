@@ -99,6 +99,7 @@ struct Cached {
 #[derive(Default, Debug)]
 pub struct Stats {
     pub sent_data: u64,
+    pub wire_sent_data: u64,
     pub forwarded: u64,
     pub delivered: u64,
     pub dropped: u64,
@@ -329,6 +330,9 @@ impl Node {
             .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
         if socket.send_to(bytes, address)? != bytes.len() {
             return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+        }
+        if classify(bytes) == FrameKind::Data {
+            self.stats.wire_sent_data += 1;
         }
         Ok(())
     }
