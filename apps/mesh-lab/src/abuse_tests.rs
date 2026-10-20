@@ -5,9 +5,12 @@
 //! user/net namespace, and neither relaxes a runtime check: the listener's own
 //! counters, resources and sockets are the evidence. A plain `UdpSocket::send_to`
 //! is never accepted as raw injection.
-use super::{RAW_SCRIPT, drop_count, endpoint, raw_inject, synthetic_frame, to_hex, total_drops};
+use super::{
+    RAW_SCRIPT, drop_count, endpoint, lab, raw_inject, synthetic_frame, to_hex, total_drops,
+};
 use crate::{
-    CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, Node, PUBLIC_DEPLOYMENT_ALLOWED, experiment::WALL,
+    CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, Node, PUBLIC_DEPLOYMENT_ALLOWED,
+    experiment::{self, WALL},
 };
 use mesh_core::{
     NetworkId, NodeId, PathId,
@@ -17,7 +20,7 @@ use mesh_core::{
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::UdpSocket,
+    net::{SocketAddr, UdpSocket},
     process::{Command, Stdio},
 };
 
@@ -35,6 +38,17 @@ const STREAM_PACKETS: u64 = STREAM_BATCHES as u64 * STREAM_REPEAT;
 const STREAM_MAX_BATCHES: usize = 8192;
 const STREAM_MAX_PACKETS: u64 = 1 << 20;
 const STREAM_MAX_REPEAT: u64 = 128;
+/// Bounded yield rounds for one confirmed batch; a real receive needs a handful.
+const RECEIVE_ROUNDS: u64 = 100_000;
+/// Low-rate churn: 1600 confirmed raw batches of 64 copies, 600ms of simulated
+/// monotonic time per batch. This is a staged injection, not 100k packets/second.
+const CHURN_BATCHES: u64 = 1600;
+const CHURN_REPEAT: u64 = 64;
+const CHURN_PACKETS: u64 = CHURN_BATCHES * CHURN_REPEAT;
+const CHURN_STEP_MS: u64 = 600;
+const CHURN_SPAN_MS: u64 = CHURN_BATCHES * CHURN_STEP_MS;
+const CHURN_FRAME_BYTES: u64 = 44;
+const CHURN_PAYLOAD: &[u8] = b"mesh B2 abuse churn business frame";
 
 fn require_raw_opt_in() {
     assert_eq!(
@@ -657,4 +671,516 @@ fn raw_stream_batches_are_received_and_dropped() {
         "report leaked the injected frame bytes"
     );
     println!("{ABUSE_PREFIX}{line}");
+}
+
+/// Residency in bytes, read from procfs only for observation; a missing file is
+/// reported as null instead of failing a security assertion.
+fn rss_bytes() -> Option<usize> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let value = line.strip_prefix("VmRSS:")?.split_whitespace().next()?;
+            value.parse::<usize>().ok().map(|kb| kb * 1024)
+        })
+}
+
+fn churn_source(batch: u64) -> SocketAddr {
+    // One new loopback tuple per batch: 250 addresses x 256 ports. Nothing here
+    // can reach a non-loopback address, and no port is reused inside the run.
+    let address = [127, 1 + ((batch / 256) % 250) as u8, (batch % 250) as u8, 1];
+    SocketAddr::from((address, 40_000 + (batch % 256) as u16))
+}
+
+/// Bounded receive wait for the attack segment. It only polls the relay: no lab
+/// timer runs here, so no legitimate control work is counted as attack work. The
+/// wait is a yield loop with a counted round budget, never a sleep, so the report
+/// can state truthfully that no real time was waited on.
+fn receive_until(
+    relay: &mut Node,
+    now: u64,
+    expected: u64,
+    rounds: &mut u64,
+) -> mesh_core::Result<()> {
+    let wall = WALL + now / 1000;
+    for _ in 0..RECEIVE_ROUNDS {
+        *rounds += 1;
+        relay.poll(wall, now)?;
+        if relay.stats.unverified_input_bytes >= expected {
+            return Ok(());
+        }
+        std::thread::yield_now();
+    }
+    panic!(
+        "the confirmed raw batch was never received: unverified_input_bytes={} expected={expected} wall={wall}",
+        relay.stats.unverified_input_bytes
+    );
+}
+
+#[test]
+#[ignore = "requires isolated user/net namespace"]
+fn raw_source_churn_and_key_rotation_are_bounded() {
+    require_raw_opt_in();
+    const {
+        assert!(
+            CHURN_REPEAT <= STREAM_MAX_REPEAT
+                && CHURN_BATCHES <= STREAM_MAX_BATCHES as u64
+                && CHURN_PACKETS <= STREAM_MAX_PACKETS,
+            "the churn case must stay inside the injector bounds"
+        );
+        assert!(
+            CHURN_SPAN_MS >= 16 * 60_000,
+            "the simulated span must cover at least 16 Cookie rotations"
+        );
+    }
+    let mut lab = lab(0).expect("A-R-B HOP_AUTH lab");
+    let forward = lab.forward;
+    let target = lab.address;
+    assert!(target.ip().is_loopback(), "the injector is loopback-only");
+    // A real, currently valid ingress label of R: structurally accepted, but the
+    // synthetic HopTag has no key behind it.
+    let label = lab.label;
+    assert_eq!(
+        lab.nodes[1]
+            .paths
+            .labels
+            .get(label)
+            .expect("ingress label")
+            .path,
+        forward,
+        "the injected label must be R's live ingress label for this path"
+    );
+    let frame = synthetic_frame(label, u64::MAX);
+    assert_eq!(frame.len() as u64, CHURN_FRAME_BYTES, "one copy is 44B");
+    let frame_hex = to_hex(&frame);
+    let permissions = permission_flags();
+    assert!(
+        !permissions.to_string().contains("true"),
+        "public permission flags must stay false: {permissions}"
+    );
+    // Bind the first churn tuple before any traffic: it is the sampled witness for
+    // "an unverified source receives nothing". One source of 1600 is witnessed.
+    let witness = UdpSocket::bind(churn_source(1)).expect("bind the sampled churn source");
+    witness
+        .set_nonblocking(true)
+        .expect("nonblocking witness socket");
+
+    let mut child = Command::new("python3")
+        .arg(RAW_SCRIPT)
+        .arg("--stream")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 for the ignored raw-IP churn test");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+
+    let relay_baseline = (
+        lab.nodes[1].stats.unverified_input_bytes,
+        lab.nodes[1].stats.forwarded,
+        lab.nodes[1].stats.wire_sent_data,
+        lab.nodes[1].stats.delivered,
+        lab.nodes[1].stats.cookie_retries_sent,
+        lab.nodes[1].stats.unverified_response_bytes,
+        lab.nodes[1].stats.signature_checks,
+        lab.nodes[1].stats.noise_started,
+        lab.nodes[1].resources(),
+    );
+    let drops_baseline = total_drops(&lab.nodes[1]);
+    // A relay never delivers business DATA: delivery is observed on B, and B owns
+    // the replay window that a Counter reset would break.
+    let b_delivered_baseline = lab.nodes[2].stats.delivered;
+    let b_replay_baseline = drop_count(&lab.nodes[2], "REPLAY_OR_TOO_OLD");
+    let mut midpoint_rss: Option<Option<usize>> = None;
+    let mut legit_sent = 0u64;
+    let mut legit_delivered = 0u64;
+    let mut churn_received = 0u64;
+    let mut receive_rounds = 0u64;
+    let mut attack_signature_delta = 0u64;
+    let mut max_sources = relay_baseline.8.source_ips;
+    let mut max_prefixes = relay_baseline.8.prefixes;
+    let mut max_pending = relay_baseline.8.pending;
+    let mut max_responses = relay_baseline.8.responses;
+    let mut max_inbox = relay_baseline.8.inbox;
+    let mut max_retained = relay_baseline.8.retained_packet_bytes;
+    let mut max_neighbors = relay_baseline.8.neighbors;
+    let mut max_handshakes = relay_baseline.8.handshakes;
+    let mut max_paths = relay_baseline.8.paths;
+    let mut max_labels = relay_baseline.8.labels;
+    let mut max_hop_epochs = relay_baseline.8.hop_epochs;
+    let mut failures = 0u64;
+
+    let outcome = (|| -> mesh_core::Result<()> {
+        for batch in 1..=CHURN_BATCHES {
+            let now = batch * CHURN_STEP_MS;
+            // Drain probe/refesh/lease maintenance first, so its signature work is
+            // attributed to maintenance rather than to the attack segment.
+            experiment::pump(&mut lab.nodes, now)?;
+            let source = churn_source(batch);
+            assert!(source.ip().is_loopback() && source != target);
+            let request = serde_json::json!({
+                "src": endpoint(source),
+                "dst": endpoint(target),
+                "frame_hex": &frame_hex,
+                "repeat": CHURN_REPEAT,
+            });
+            writeln!(stdin, "{request}").expect("write one churn batch");
+            stdin.flush().expect("flush one churn batch");
+            let line = match lines.next() {
+                Some(Ok(line)) => line,
+                _ => break,
+            };
+            assert!(
+                !line.contains("BLOCKED"),
+                "BLOCKED: the platform refused the raw socket: {line}"
+            );
+            assert!(
+                line.starts_with("RAW_INJECTION_STREAM"),
+                "unexpected harness output: {line}"
+            );
+            assert!(
+                line.contains(&format!("sent={CHURN_REPEAT}"))
+                    && line.contains(&format!("packets_total={}", batch * CHURN_REPEAT)),
+                "harness packet accounting drifted: {line}"
+            );
+            churn_received += CHURN_REPEAT;
+            // Only after the harness confirms does receiving become a drop claim:
+            // a datagram the kernel lost is never counted as an application drop.
+            // This segment polls only the relay and runs no lab timer, so any
+            // verified control here would be attack-induced work.
+            let expected = relay_baseline.0 + churn_received * CHURN_FRAME_BYTES;
+            let before_attack = lab.nodes[1].stats.signature_checks;
+            receive_until(&mut lab.nodes[1], now, expected, &mut receive_rounds)?;
+            attack_signature_delta += lab.nodes[1].stats.signature_checks - before_attack;
+            // Legitimate baseline traffic keeps proving that the churn did not
+            // move a replay window or a hop counter out of the accepted range.
+            let packet = experiment::ipv4(CHURN_PAYLOAD);
+            match lab.nodes[0].send_ip(forward, &packet, 8, None, now) {
+                Ok(_) => legit_sent += 1,
+                Err(_) => failures += 1,
+            }
+            experiment::pump(&mut lab.nodes, now)?;
+            if lab.nodes[2]
+                .receive_ip()
+                .is_some_and(|received| received.packet == packet)
+            {
+                legit_delivered += 1;
+            } else {
+                failures += 1;
+            }
+            let resources = lab.nodes[1].resources();
+            max_sources = max_sources.max(resources.source_ips);
+            max_prefixes = max_prefixes.max(resources.prefixes);
+            max_pending = max_pending.max(resources.pending);
+            max_responses = max_responses.max(resources.responses);
+            max_inbox = max_inbox.max(resources.inbox);
+            max_retained = max_retained.max(resources.retained_packet_bytes);
+            max_neighbors = max_neighbors.max(resources.neighbors);
+            max_handshakes = max_handshakes.max(resources.handshakes);
+            max_paths = max_paths.max(resources.paths);
+            max_labels = max_labels.max(resources.labels);
+            max_hop_epochs = max_hop_epochs.max(resources.hop_epochs);
+            if batch == CHURN_BATCHES / 2 && midpoint_rss.is_none() {
+                midpoint_rss = Some(rss_bytes());
+            }
+        }
+        Ok(())
+    })();
+    drop(stdin);
+    let mut trailing = Vec::new();
+    for line in lines {
+        trailing.push(line.expect("read trailing harness output"));
+    }
+    let status = child.wait().expect("wait for the harness");
+    let mut stderr_text = String::new();
+    let _ = stderr.read_to_string(&mut stderr_text);
+    let final_now = CHURN_BATCHES * CHURN_STEP_MS;
+    experiment::pump(&mut lab.nodes, final_now).expect("final maintenance pump");
+    let expected_total = relay_baseline.0 + CHURN_PACKETS * CHURN_FRAME_BYTES;
+    let before_final_attack = lab.nodes[1].stats.signature_checks;
+    receive_until(
+        &mut lab.nodes[1],
+        final_now,
+        expected_total,
+        &mut receive_rounds,
+    )
+    .expect("final churn drain");
+    attack_signature_delta += lab.nodes[1].stats.signature_checks - before_final_attack;
+    experiment::pump(&mut lab.nodes, final_now).expect("final maintenance pump");
+    let after = &lab.nodes[1];
+    let resources = after.resources();
+    let unverified_input = after.stats.unverified_input_bytes - relay_baseline.0;
+    let forwarded = after.stats.forwarded - relay_baseline.1;
+    let wire_sent_data = after.stats.wire_sent_data - relay_baseline.2;
+    let delivered = lab.nodes[2].stats.delivered - b_delivered_baseline;
+    let cookie_retries = after.stats.cookie_retries_sent - relay_baseline.4;
+    let unverified_response = after.stats.unverified_response_bytes - relay_baseline.5;
+    let signature_checks = after.stats.signature_checks - relay_baseline.6;
+    let noise_started = after.stats.noise_started - relay_baseline.7;
+    let limits = &after.limits;
+    // One sampled churn tuple, bound before any injection: a reply to unverified
+    // DATA would be queued here.
+    let witnessed_replies = drain_datagrams(&witness);
+    let mut value = serde_json::json!({
+    "scenario_id": "raw_source_churn_and_key_rotation_are_bounded",
+    "status": if outcome.is_ok() { "passed" } else { "failed" },
+    "error_code": outcome.as_ref().err().map(ToString::to_string),
+    "mode": "HOP_AUTH",
+    "topology": ["A", "R", "B"],
+    "loopback_only": true,
+    "transport": ["raw_udp4_loopback"],
+    "raw_ip_evidence":
+            "real SOCK_RAW+IP_HDRINCL loopback DATA, one new spoofed 127.1.x.y tuple per confirmed batch",
+    "raw_ip_scope":
+            "low-rate staged injection with a simulated clock; not 100k packets/second and not carrier NAT",
+    "real_nat_evidence": serde_json::Value::Null,
+    "permissions": &permissions,
+    "injected_label": "R's live ingress label for the A-B path",
+    "injected_hop_tag": "synthetic, no Neighbor key",
+    "injected_hop_tag_verified": false,
+    "drop_reason_authority": "measured distribution below",
+    "simulated_clock": {
+            "kind": "simulated_monotonic_ms",
+            "wall_base": WALL,
+            "step_ms": CHURN_STEP_MS,
+            "batches": CHURN_BATCHES,
+            "span_ms": CHURN_SPAN_MS,
+            "real_sleep_used": false,
+            "receive_rounds": receive_rounds,
+            "receive_wait": "bounded thread::yield_now rounds, no sleep",
+        }
+    });
+    value.as_object_mut().expect("evidence object").extend(
+        serde_json::json!({
+        "batches": CHURN_BATCHES,
+        "repeat_per_batch": CHURN_REPEAT,
+        "packets_requested": CHURN_PACKETS,
+        "packets_received": churn_received,
+        "frame_bytes": CHURN_FRAME_BYTES,
+        "unverified_input_bytes": unverified_input,
+        "expected_unverified_input_bytes": CHURN_PACKETS * CHURN_FRAME_BYTES,
+        "distinct_source_tuples": CHURN_BATCHES,
+        "source_pattern": "127.(1+(batch/256)%250).(batch%250).1:40000+(batch%256)",
+        "reply_witness_source": endpoint(witness.local_addr().expect("witness address")),
+        "reply_witness_datagrams": witnessed_replies.len(),
+        "reply_witness_scope": "one sampled source of 1600, not every tuple",
+        "sent_legit": legit_sent,
+        "delivered_legit": legit_delivered,
+        "legit_false_reject": legit_sent.saturating_sub(legit_delivered),
+        "legit_success_rate": (legit_sent > 0)
+                .then(|| legit_delivered as f64 / legit_sent as f64)
+        })
+        .as_object()
+        .expect("evidence group")
+        .clone(),
+    );
+    value.as_object_mut().expect("evidence object").extend(
+        serde_json::json!({
+        "zero_false_reject_claimed": false,
+        "failures": failures,
+        "forwarded": forwarded,
+        "wire_sent_data": wire_sent_data,
+        "delivered": delivered,
+        "cookie_replies_sent": cookie_retries,
+        "unverified_response_bytes": unverified_response,
+        "signature_checks_total": signature_checks,
+        "maintenance_signature_checks": signature_checks - attack_signature_delta,
+        "attack_signature_checks": attack_signature_delta,
+        "noise_started": noise_started,
+        "cookie_key_rotations": after.stats.cookie_key_rotations,
+        "drop_reason_counts": &after.stats.drop_reasons,
+        "resources_peak": {
+                "source_ips": max_sources,
+                "prefixes": max_prefixes,
+                "pending": max_pending,
+                "responses": max_responses,
+                "inbox": max_inbox,
+                "retained_packet_bytes": max_retained,
+                "neighbors": max_neighbors,
+                "handshakes": max_handshakes,
+                "paths": max_paths,
+                "labels": max_labels,
+                "hop_epochs": max_hop_epochs,
+            },
+        "resources_final": {
+                "source_ips": resources.source_ips,
+                "prefixes": resources.prefixes,
+                "pending": resources.pending,
+                "responses": resources.responses,
+                "inbox": resources.inbox,
+                "retained_packet_bytes": resources.retained_packet_bytes,
+                "neighbors": resources.neighbors,
+                "handshakes": resources.handshakes,
+                "paths": resources.paths,
+                "labels": resources.labels,
+                "hop_epochs": resources.hop_epochs,
+                "memory_bound": resources.memory_bound,
+            },
+        "limits": {
+                "ip_entries": limits.ip_entries,
+                "prefix_entries": limits.prefix_entries,
+                "pending": limits.pending,
+                "responses": limits.responses,
+                "inbox": limits.inbox,
+                "neighbors": limits.neighbors,
+                "handshakes": limits.handshakes,
+                "paths": limits.paths,
+                "labels": limits.labels,
+                "sessions": limits.sessions,
+                "memory_bytes": limits.memory_bytes,
+            }
+        })
+        .as_object()
+        .expect("evidence group")
+        .clone(),
+    );
+    value.as_object_mut().expect("evidence object").extend(
+        serde_json::json!({
+        "midpoint_rss_bytes": midpoint_rss.flatten(),
+        "final_rss_bytes": rss_bytes(),
+        "rss_is_process_observation_only": true,
+        "handshake_latency_ms": serde_json::Value::Null,
+        "path_install_latency_ms": serde_json::Value::Null,
+        "throughput_mbps": serde_json::Value::Null,
+        "packets_per_second": serde_json::Value::Null,
+        "cpu_percent": serde_json::Value::Null,
+        "unmeasured": [
+                "real_nat_topology",
+                "real_100kpps_load",
+                "performance",
+                "real_time_long_run",
+            ]
+        })
+        .as_object()
+        .expect("evidence group")
+        .clone(),
+    );
+    let line = serde_json::to_string(&value).expect("serializable evidence");
+    assert!(
+        !line.contains(&frame_hex) && !line.contains(&to_hex(CHURN_PAYLOAD)),
+        "report leaked frame bytes or the business payload"
+    );
+    assert!(!line.contains("BLOCKED"), "{line}");
+    println!("{ABUSE_PREFIX}{line}");
+
+    if let Err(error) = outcome {
+        panic!("churn scenario failed: {error}");
+    }
+    assert!(
+        status.success(),
+        "the stream harness failed: status={status:?} stderr={stderr_text:?}"
+    );
+    assert_eq!(trailing.len(), 1, "one final summary line: {trailing:?}");
+    assert!(
+        trailing[0].contains(&format!("packets={CHURN_PACKETS}")),
+        "the harness did not report its own totals: {trailing:?}"
+    );
+    // The bytes the harness sent are the bytes R received, all 44B each.
+    assert_eq!(
+        unverified_input,
+        CHURN_PACKETS * CHURN_FRAME_BYTES,
+        "R did not actually receive every injected datagram"
+    );
+    // Unverified DATA is not business traffic: the only forwarded/wire DATA at R
+    // is the one legitimate frame per batch. DATA has no ACK and no automatic
+    // retransmission here; only CONTROL messages are queued for retry.
+    assert_eq!(
+        legit_sent, CHURN_BATCHES,
+        "every batch needs one legit frame"
+    );
+    assert_eq!(
+        legit_delivered, legit_sent,
+        "loopback legit baseline lost frames: {legit_delivered}/{legit_sent}"
+    );
+    assert_eq!(forwarded, legit_sent, "unverified DATA was forwarded");
+    assert_eq!(
+        delivered, legit_sent,
+        "unverified DATA reached business delivery at B: {delivered}/{legit_sent}"
+    );
+    assert_eq!(
+        wire_sent_data, legit_sent,
+        "R sent DATA that was not the legitimate traffic: wire={wire_sent_data} legit={legit_sent}"
+    );
+    assert_eq!(legit_sent - legit_delivered, 0, "false rejects observed");
+    assert_eq!(
+        cookie_retries, 0,
+        "unverified DATA earned a Cookie: drop reasons {:?}",
+        after.stats.drop_reasons
+    );
+    assert_eq!(
+        unverified_response, 0,
+        "unverified DATA earned response bytes"
+    );
+    assert_eq!(
+        attack_signature_delta, 0,
+        "unverified DATA paid for signature verification inside the isolated attack segment"
+    );
+    assert_eq!(
+        noise_started, 0,
+        "unverified DATA started a Noise handshake"
+    );
+    assert_eq!(
+        witnessed_replies.len(),
+        0,
+        "an unverified sampled source was answered"
+    );
+    assert_eq!(
+        max_handshakes, relay_baseline.8.handshakes,
+        "new handshakes"
+    );
+    assert_eq!(max_neighbors, relay_baseline.8.neighbors, "new Neighbors");
+    assert_eq!(max_paths, relay_baseline.8.paths, "new Paths");
+    assert_eq!(max_labels, relay_baseline.8.labels, "new Labels");
+    assert_eq!(
+        max_hop_epochs, relay_baseline.8.hop_epochs,
+        "new Hop epochs"
+    );
+    // Every injected copy is accounted for: an application drop, a rate-limit drop
+    // or a scope/parse rejection, but never a silent success.
+    assert!(
+        total_drops(after) - drops_baseline >= CHURN_PACKETS,
+        "churn datagrams are not accounted for: {:?}",
+        after.stats.drop_reasons
+    );
+    assert!(
+        max_sources <= limits.ip_entries,
+        "source table over its limit"
+    );
+    assert!(
+        max_prefixes <= limits.prefix_entries,
+        "prefix table over its limit"
+    );
+    assert!(
+        max_pending <= limits.pending,
+        "pending queue over its limit"
+    );
+    assert!(
+        max_responses <= limits.responses,
+        "response cache over its limit"
+    );
+    assert!(max_inbox <= limits.inbox, "inbox over its limit");
+    assert!(
+        max_retained <= resources.memory_bound,
+        "retained bytes over the bound"
+    );
+    assert!(resources.retained_packet_bytes <= resources.memory_bound);
+    assert!(
+        after.stats.cookie_key_rotations >= 16,
+        "the simulated span must actually rotate Cookie keys: {}",
+        after.stats.cookie_key_rotations
+    );
+    // Route counters must keep increasing across the whole run: a Counter reset
+    // would surface as replay rejection at B, which received every legit frame.
+    assert_eq!(
+        drop_count(&lab.nodes[2], "REPLAY_OR_TOO_OLD"),
+        b_replay_baseline,
+        "the A-B Counter reset or repeated: {:?}",
+        lab.nodes[2].stats.drop_reasons
+    );
+    assert!(
+        resources.labels >= 1 && resources.paths >= 1,
+        "the A-B path was lost"
+    );
 }
