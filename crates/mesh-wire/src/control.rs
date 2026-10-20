@@ -11,8 +11,34 @@ pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
 pub const MAX_EXTENSIONS: usize = 32;
 pub const MAX_EXTENSION_BYTES: usize = 1024;
-/// The only critical TLV v1 knows: `PATH_READY.request_id`, 16 bytes, non-zero.
+/// Required PATH_READY request correlation, 16 bytes, non-zero.
 pub const REQUEST_ID_TLV: u16 = 0x8001;
+pub const SESSION_MODE_TLV: u16 = 0x8002;
+pub const INGRESS_BINDING_TLV: u16 = 0x8003;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SessionMode {
+    EndToEnd = 1,
+    NeighborAuth = 2,
+}
+
+impl TryFrom<u8> for SessionMode {
+    type Error = ControlError;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::EndToEnd),
+            2 => Ok(Self::NeighborAuth),
+            _ => Err(ControlError::Invalid("session mode")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngressMode {
+    TrustedLab,
+    HopAuth { epoch: [u8; 16] },
+}
 
 const CRITICAL: u16 = 0x8000;
 const NIL_PATH: PathId = [0; 16];
@@ -104,6 +130,7 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
     Signal {
+        mode: SessionMode,
         id: [u8; 16],
         step: u8,
         cookie: [u8; 16],
@@ -137,6 +164,7 @@ pub enum Payload {
     },
     Request(Request),
     Offer {
+        ingress: IngressMode,
         path: PathId,
         index: u8,
         label: u16,
@@ -264,13 +292,14 @@ impl Payload {
     }
 
     /// Canonical encoding: fixed fields in wire order, then the mandatory
-    /// `ExtensionsLen` and the only extension v1 generates (`PATH_READY` id).
+    /// `ExtensionsLen` and the message's required critical extension.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
         self.check()?;
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
             Self::Signal {
+                mode,
                 id,
                 step,
                 cookie,
@@ -281,6 +310,9 @@ impl Payload {
                 b.extend(cookie);
                 b.extend(u16_len(noise.len())?.to_be_bytes());
                 b.extend(noise);
+                tlv.extend(SESSION_MODE_TLV.to_be_bytes());
+                tlv.extend(1u16.to_be_bytes());
+                tlv.push(*mode as u8);
             }
             Self::SessionReady {
                 id,
@@ -350,6 +382,7 @@ impl Payload {
                 b.extend(request.generation.to_be_bytes());
             }
             Self::Offer {
+                ingress,
                 path,
                 index,
                 label,
@@ -367,6 +400,18 @@ impl Payload {
                 b.extend(generation.to_be_bytes());
                 b.push(*action);
                 b.extend(lease.to_be_bytes());
+                tlv.extend(INGRESS_BINDING_TLV.to_be_bytes());
+                tlv.extend(17u16.to_be_bytes());
+                match ingress {
+                    IngressMode::TrustedLab => {
+                        tlv.push(1);
+                        tlv.extend([0; 16]);
+                    }
+                    IngressMode::HopAuth { epoch } => {
+                        tlv.push(2);
+                        tlv.extend(epoch);
+                    }
+                }
             }
             Self::Commit { path, generation } | Self::Release { path, generation } => {
                 b.extend(path);
@@ -479,6 +524,7 @@ impl Payload {
                 let len = c.u16()? as usize;
                 let noise = c.take(len)?.to_vec();
                 Self::Signal {
+                    mode: SessionMode::EndToEnd,
                     id,
                     step,
                     cookie,
@@ -573,6 +619,7 @@ impl Payload {
                 let action = c.u8()?;
                 let lease = c.u16()?;
                 Self::Offer {
+                    ingress: IngressMode::TrustedLab,
                     path,
                     index,
                     label,
@@ -657,16 +704,9 @@ impl Payload {
             _ => return Err(ControlError::UnknownCode(code)),
         };
         let ext_len = c.u16()? as usize;
-        let request_id = extensions(code, c.take(ext_len)?)?;
+        extensions(&mut payload, c.take(ext_len)?)?;
         if !c.0.is_empty() {
             return Err(ControlError::TrailingBytes);
-        }
-        if let Self::Ready {
-            request_id: slot, ..
-        } = &mut payload
-        {
-            // `extensions` already rejected a missing `PATH_READY` request id.
-            *slot = request_id.ok_or(ControlError::Extensions("missing request id tlv"))?;
         }
         payload.check()?;
         Ok(payload)
@@ -690,8 +730,8 @@ impl Payload {
                 if noise.is_empty() {
                     return Err(invalid("empty noise message"));
                 }
-                // 16 id + 1 step + 16 cookie + 2 noise_len + 2 ExtensionsLen.
-                if noise.len() > TCP_PAYLOAD_MAX - 37 {
+                // Fixed fields 35B + ExtensionsLen 2B + required mode TLV 5B.
+                if noise.len() > TCP_PAYLOAD_MAX - 42 {
                     return Err(ControlError::TooLong);
                 }
             }
@@ -730,6 +770,7 @@ impl Payload {
                 generation,
                 action,
                 lease,
+                ..
             } => {
                 path_nonzero(*path)?;
                 generation_nonzero(*generation)?;
@@ -888,15 +929,14 @@ fn invalid(what: &'static str) -> ControlError {
     ControlError::Invalid(what)
 }
 
-/// Walks the extension block: bounded count and size, strictly ascending full
-/// `Type`, no duplicate, no overrun, and `0x8001` only on `PATH_READY`.
-fn extensions(code: u8, mut rest: &[u8]) -> Result<Option<[u8; 16]>, ControlError> {
+/// Walks a bounded strictly ordered TLV block without re-encoding signed bytes.
+fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError> {
     if rest.len() > MAX_EXTENSION_BYTES {
         return Err(ControlError::Extensions("extension block too large"));
     }
-    let mut request_id = None;
-    let mut last: Option<u16> = None;
-    let mut count = 0usize;
+    let mut present = false;
+    let mut last = None;
+    let mut count = 0;
     while !rest.is_empty() {
         if rest.len() < 4 {
             return Err(ControlError::Extensions("truncated tlv header"));
@@ -914,30 +954,60 @@ fn extensions(code: u8, mut rest: &[u8]) -> Result<Option<[u8; 16]>, ControlErro
             return Err(ControlError::Extensions("tlv type not ascending"));
         }
         last = Some(ty);
-        let (head, tail) = rest.split_at(4 + len);
-        rest = tail;
-        let value = &head[4..];
-        if ty == REQUEST_ID_TLV {
-            if code != 0x09 {
+        let value = &rest[4..4 + len];
+        rest = &rest[4 + len..];
+        match (ty, &mut *payload) {
+            (REQUEST_ID_TLV, Payload::Ready { request_id, .. }) => {
+                *request_id = value
+                    .try_into()
+                    .map_err(|_| ControlError::Extensions("request id length"))?;
+                if *request_id == NIL_PATH {
+                    return Err(ControlError::Extensions("nil request id"));
+                }
+                present = true;
+            }
+            (REQUEST_ID_TLV, _) => {
                 return Err(ControlError::Extensions(
                     "request id tlv only allowed on path ready",
                 ));
             }
-            let id: [u8; 16] = value
-                .try_into()
-                .map_err(|_| ControlError::Extensions("request id length"))?;
-            if id == NIL_PATH {
-                return Err(ControlError::Extensions("nil request id"));
+            (SESSION_MODE_TLV, Payload::Signal { mode, .. }) => {
+                let [value] = value else {
+                    return Err(ControlError::Extensions("session mode length"));
+                };
+                *mode = SessionMode::try_from(*value)?;
+                present = true;
             }
-            request_id = Some(id);
-        } else if ty & CRITICAL != 0 {
-            return Err(ControlError::Extensions("unknown critical tlv"));
+            (INGRESS_BINDING_TLV, Payload::Offer { ingress, .. }) => {
+                if value.len() != 17 {
+                    return Err(ControlError::Extensions("ingress binding length"));
+                }
+                let epoch = value[1..].try_into().expect("checked epoch length");
+                *ingress = match value[0] {
+                    1 if epoch == [0; 16] => IngressMode::TrustedLab,
+                    2 => IngressMode::HopAuth { epoch },
+                    _ => return Err(invalid("ingress mode or trusted epoch")),
+                };
+                present = true;
+            }
+            (ty, _) if ty & CRITICAL != 0 => {
+                return Err(ControlError::Extensions("unknown critical tlv"));
+            }
+            _ => {}
         }
     }
-    if code == 0x09 && request_id.is_none() {
-        return Err(ControlError::Extensions("missing request id tlv"));
+    match payload {
+        Payload::Ready { .. } if !present => {
+            Err(ControlError::Extensions("missing request id tlv"))
+        }
+        Payload::Signal { .. } if !present => {
+            Err(ControlError::Extensions("missing session mode tlv"))
+        }
+        Payload::Offer { .. } if !present => {
+            Err(ControlError::Extensions("missing ingress binding tlv"))
+        }
+        _ => Ok(()),
     }
-    Ok(request_id)
 }
 
 struct Cursor<'a>(&'a [u8]);

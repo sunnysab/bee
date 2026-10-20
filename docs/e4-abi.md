@@ -137,3 +137,16 @@ needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；�
 每个已安装Label只允许注册一个认证实例，禁止为每个Worker各建独立窗口。实例无Clone；多个Worker共享时须用同一把锁覆盖整个verify。32线程同包的Hop入口和终点Session测试分别最多接受一次；不能把独立实例的各自互斥当作节点级原子性。
 
 纯内存 A→R→B 测试统一Network/Path/Generation，R验证入口、100→42/TTL8→7后换方向key重算HopTag，Counter/Ciphertext/E2E Tag逐字节不变，B可解密。此接口不验证ACL、lease、socket模式或真实source tuple，不创建邻接、不处理NAT重绑定、不发送回应；这些门禁仍必须由Label表和运行时在启用公网前接入。
+
+## 已确认的邻接/标签关键扩展（2026-10-20）
+
+用户确认以下两项必需控制扩展；沿用原Envelope签名范围及TLV排序，不改任何固定字段或12B DATA头。缺失、未知值、长度错误、重复或错误消息类型携带均拒绝，不接受旧格式猜测兼容。
+
+| Type | 消息 | Value |
+|---|---|---|
+| `0x8002` | SIGNAL，所有Noise步骤 | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与Noise prologue及已保存HandshakeID模式一致 |
+| `0x8003` | PATH_OFFER | `IngressMode:u8 || HopKeyEpochID[16]`，1=TrustedLab且epoch全0；2=HopAuth且epoch必须匹配已认证邻接 |
+
+SESSION_READY通过已保存HandshakeID上下文确定模式，不猜测或试用其他模式。SIGNAL增加5B TLV后，UDP最大Noise为947B（Payload989B），stream最大Noise为65282B（Payload65324B）。控制Encoder在写长度前继续执行整帧上限。
+
+本提交先切换Codec和全部调用方：可信实验显式发送EndToEnd/TrustedLab；尚未接入的Neighbor/Hop安装请求直接拒绝。后续提交接入邻接和Label状态，不会在接线前接受无法验证的key epoch。

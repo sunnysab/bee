@@ -726,6 +726,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
         expires: 100,
         hop_limit: 8,
         payload: Payload::Offer {
+            ingress: mesh_core::control::IngressMode::TrustedLab,
             path: pid(24),
             index: 2,
             label: 1,
@@ -898,6 +899,7 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
         expires: 100,
         hop_limit: 8,
         payload: Payload::Offer {
+            ingress: mesh_core::control::IngressMode::TrustedLab,
             path: pid(28),
             index: 1,
             label: r_label,

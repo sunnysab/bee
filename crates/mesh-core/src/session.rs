@@ -18,12 +18,7 @@ pub const REKEY_PACKETS: u64 = 1 << 32;
 pub const REKEY_SECS: u64 = 3600;
 pub const WINDOW: u64 = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Mode {
-    EndToEnd = 1,
-    NeighborAuth = 2,
-}
+pub use mesh_wire::control::SessionMode as Mode;
 
 pub fn prologue(
     network: NetworkId,

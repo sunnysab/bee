@@ -3,7 +3,7 @@ use crate::identity::{Identity, Trust};
 use crate::{Error, NodeId, PathId, Result, random};
 use std::collections::BTreeMap;
 
-pub use mesh_wire::control::{Candidate, MAX_HOPS, Payload, Request};
+pub use mesh_wire::control::{Candidate, IngressMode, MAX_HOPS, Payload, Request, SessionMode};
 pub use mesh_wire::envelope::{BODY_MIN, HEADER_LEN as HEADER, UDP_MAX};
 pub const MAX_CACHE: usize = 4096;
 
@@ -260,10 +260,11 @@ mod tests {
     fn udp_limit_is_checked_by_signed_envelope_before_length_encoding() {
         let identity = Identity::generate().unwrap();
         let exact = Payload::Signal {
+            mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
             cookie: [0; 16],
-            noise: vec![0; 952],
+            noise: vec![0; 947],
         };
         assert_eq!(exact.encode().unwrap().len(), 989);
         assert_eq!(
@@ -274,10 +275,11 @@ mod tests {
             UDP_MAX
         );
         let oversized = Payload::Signal {
+            mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
             cookie: [0; 16],
-            noise: vec![0; 953],
+            noise: vec![0; 948],
         };
         assert!(matches!(
             ControlSender::default().encode(&identity, [1; 32], [2; 32], &oversized, 100),
@@ -348,5 +350,31 @@ mod envelope_vectors {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod binding_signature_tests {
+    use super::*;
+
+    #[test]
+    fn changing_signed_session_mode_invalidates_signature() {
+        let signer = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(signer.public(), true, true);
+        let payload = Payload::Signal {
+            mode: SessionMode::EndToEnd,
+            id: [3; 16],
+            step: 1,
+            cookie: [0; 16],
+            noise: vec![1; 32],
+        };
+        let mut frame = ControlSender::default()
+            .encode(&signer, trust.network, [2; 32], &payload, 100)
+            .unwrap();
+        assert!(Envelope::decode(&frame, &trust, 100).is_ok());
+        let mode = frame.len() - 65;
+        frame[mode] = SessionMode::NeighborAuth as u8;
+        assert!(Envelope::decode(&frame, &trust, 100).is_err());
     }
 }

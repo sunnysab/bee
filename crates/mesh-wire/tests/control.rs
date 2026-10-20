@@ -29,6 +29,7 @@ fn candidate(id: u32) -> Candidate {
 fn samples() -> Vec<Payload> {
     vec![
         Payload::Signal {
+            mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
             cookie: [9; 16],
@@ -62,6 +63,7 @@ fn samples() -> Vec<Payload> {
         },
         Payload::Request(request()),
         Payload::Offer {
+            ingress: mesh_wire::control::IngressMode::TrustedLab,
             path: [1; 16],
             index: 4,
             label: 42,
@@ -165,6 +167,12 @@ fn roundtrip_and_extensions_len() {
                 assert_eq!(&b[b.len() - 18..b.len() - 16], &[0x00u8, 0x10]);
                 assert_eq!(&b[b.len() - 16..], &request_id[..]);
             }
+            Payload::Signal { mode, .. } => {
+                assert_eq!(&b[b.len() - 7..], &[0, 5, 0x80, 2, 0, 1, *mode as u8])
+            }
+            Payload::Offer { .. } => {
+                assert_eq!(&b[b.len() - 23..b.len() - 17], &[0, 21, 0x80, 3, 0, 17])
+            }
             _ => assert_eq!(&b[b.len() - 2..], &[0u8, 0], "{p:?}"),
         }
         for n in 0..b.len() {
@@ -202,6 +210,7 @@ fn exact_layouts() {
     assert_eq!(ready.encode().unwrap(), expected);
 
     let offer = Payload::Offer {
+        ingress: mesh_wire::control::IngressMode::TrustedLab,
         path: [1; 16],
         index: 4,
         label: 100,
@@ -214,7 +223,8 @@ fn exact_layouts() {
     let mut expected = vec![1u8; 16];
     expected.extend([4, 0, 100]);
     expected.extend([0u8; 34]);
-    expected.extend([0, 0, 0, 7, 1, 0, 0x3c, 0, 0]);
+    expected.extend([0, 0, 0, 7, 1, 0, 0x3c, 0, 21, 0x80, 3, 0, 17, 1]);
+    expected.extend([0; 16]);
     assert_eq!(offer.encode().unwrap(), expected);
     let mut bytes = offer.encode().unwrap();
     // Deliver must not name a next hop, Forward must.
@@ -310,6 +320,7 @@ fn exact_layouts() {
     );
     assert_eq!(
         Payload::Signal {
+            mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [0; 16],
             step: 1,
             cookie: [0; 16],
@@ -318,7 +329,7 @@ fn exact_layouts() {
         .encode()
         .unwrap()
         .len(),
-        69
+        74
     );
     assert_eq!(
         Payload::Probe {
@@ -733,6 +744,7 @@ fn request_semantics() {
 #[test]
 fn field_semantics() {
     let signal = |step: u8, cookie: [u8; 16], noise: Vec<u8>| Payload::Signal {
+        mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step,
         cookie,
@@ -854,6 +866,7 @@ fn field_semantics() {
     for index in [0, 8] {
         assert!(
             Payload::Offer {
+                ingress: mesh_wire::control::IngressMode::TrustedLab,
                 path: [1; 16],
                 index,
                 label: 1,
@@ -869,6 +882,7 @@ fn field_semantics() {
     }
     for label in [0, 1] {
         let p = Payload::Offer {
+            ingress: mesh_wire::control::IngressMode::TrustedLab,
             path: [1; 16],
             index: 1,
             label,
@@ -883,6 +897,7 @@ fn field_semantics() {
     for action in [0, 3] {
         assert!(
             Payload::Offer {
+                ingress: mesh_wire::control::IngressMode::TrustedLab,
                 path: [1; 16],
                 index: 1,
                 label: 1,
@@ -1005,6 +1020,7 @@ fn helpers() {
     );
     assert_eq!(
         Payload::Signal {
+            mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
             cookie: [0; 16],
@@ -1026,21 +1042,23 @@ fn helpers() {
 
 #[test]
 fn oversized_payload_rejected() {
-    // SIGNAL fixed part is 37 bytes, so 65287 noise bytes is the exact max.
+    // SIGNAL fixed part plus mode extension is 42 bytes, so 65282 noise bytes is the exact max.
     let max = Payload::Signal {
+        mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step: 1,
         cookie: [0; 16],
-        noise: vec![0; TCP_PAYLOAD_MAX - 37],
+        noise: vec![0; TCP_PAYLOAD_MAX - 42],
     };
     let bytes = max.encode().unwrap();
     assert_eq!(bytes.len(), TCP_PAYLOAD_MAX);
     assert_eq!(Payload::decode(0x01, &bytes), Ok(max));
     let too_much = Payload::Signal {
+        mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step: 1,
         cookie: [0; 16],
-        noise: vec![0; TCP_PAYLOAD_MAX - 36],
+        noise: vec![0; TCP_PAYLOAD_MAX - 41],
     };
     assert_eq!(too_much.encode(), Err(ControlError::TooLong));
     assert_eq!(
@@ -1067,6 +1085,64 @@ proptest! {
         if let Ok(payload) = Payload::decode(code, &bytes) {
             let encoded = payload.encode().expect("decoded payload must re-encode");
             prop_assert_eq!(Payload::decode(code, &encoded).unwrap(), payload);
+        }
+    }
+}
+
+#[test]
+fn authenticated_context_extensions_are_required_and_strict() {
+    for mode in [SessionMode::EndToEnd, SessionMode::NeighborAuth] {
+        let payload = Payload::Signal {
+            mode,
+            id: [1; 16],
+            step: 1,
+            cookie: [0; 16],
+            noise: vec![2; 32],
+        };
+        let bytes = payload.encode().unwrap();
+        let offset = bytes.len() - 7;
+        let mut missing = bytes[..offset].to_vec();
+        missing.extend([0, 0]);
+        assert!(Payload::decode(1, &missing).is_err());
+        for value in [0, 3, 255] {
+            let mut bad = bytes.clone();
+            *bad.last_mut().unwrap() = value;
+            assert!(Payload::decode(1, &bad).is_err());
+        }
+        assert_eq!(Payload::decode(1, &bytes).unwrap(), payload);
+    }
+    for ingress in [
+        IngressMode::TrustedLab,
+        IngressMode::HopAuth { epoch: [9; 16] },
+    ] {
+        let payload = Payload::Offer {
+            ingress,
+            path: [1; 16],
+            index: 1,
+            label: 42,
+            downstream: [0; 32],
+            downstream_label: 0,
+            generation: 1,
+            action: 1,
+            lease: 60,
+        };
+        let bytes = payload.encode().unwrap();
+        let offset = bytes.len() - 23;
+        let mut missing = bytes[..offset].to_vec();
+        missing.extend([0, 0]);
+        assert!(Payload::decode(7, &missing).is_err());
+        assert_eq!(Payload::decode(7, &bytes).unwrap(), payload);
+        let mut unknown = bytes.clone();
+        unknown[offset + 6] = 3;
+        assert!(Payload::decode(7, &unknown).is_err());
+        let mut duplicate = bytes.clone();
+        duplicate[offset..offset + 2].copy_from_slice(&42u16.to_be_bytes());
+        duplicate.extend(&bytes[offset + 2..]);
+        assert!(Payload::decode(7, &duplicate).is_err());
+        if ingress == IngressMode::TrustedLab {
+            let mut bad = bytes.clone();
+            *bad.last_mut().unwrap() = 1;
+            assert!(Payload::decode(7, &bad).is_err());
         }
     }
 }

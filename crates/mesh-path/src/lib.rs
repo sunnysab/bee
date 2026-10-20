@@ -446,6 +446,7 @@ impl Installer {
             generation,
             action,
             lease: granted,
+            ingress: offered_ingress,
         } = &e.payload
         else {
             return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
@@ -464,6 +465,9 @@ impl Installer {
                 p.generation,
             )
         };
+        if *offered_ingress != mesh_core::control::IngressMode::TrustedLab {
+            return Err(Error::Invalid("HOP_BINDING_NOT_READY"));
+        }
         if *generation != stored_gen {
             return Err(Error::Invalid("STALE_GENERATION"));
         }
@@ -1045,6 +1049,7 @@ fn offer(
         next: prev,
         recipient: prev,
         payload: Payload::Offer {
+            ingress: mesh_core::control::IngressMode::TrustedLab,
             path,
             index: index as u8,
             label,

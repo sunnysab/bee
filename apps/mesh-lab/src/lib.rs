@@ -444,6 +444,7 @@ impl Node {
             next,
             peer,
             &Payload::Signal {
+                mode: mesh_wire::control::SessionMode::EndToEnd,
                 id,
                 step: 1,
                 cookie: [0; 16],
@@ -880,8 +881,15 @@ impl Node {
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
         match &e.payload {
             Payload::Signal {
-                id, step, noise, ..
+                mode,
+                id,
+                step,
+                noise,
+                ..
             } => {
+                if *mode != mesh_wire::control::SessionMode::EndToEnd {
+                    return Err(Error::Invalid("NEIGHBOR_AUTH_NOT_READY"));
+                }
                 if self.sessions.len() >= MAX_SESSIONS {
                     return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
                 }
@@ -913,6 +921,7 @@ impl Node {
                             },
                         );
                         Payload::Signal {
+                            mode: mesh_wire::control::SessionMode::EndToEnd,
                             id: *id,
                             step: 2,
                             cookie: [0; 16],
@@ -939,6 +948,7 @@ impl Node {
                         h.expected_epoch = Some(epoch);
                         self.handshakes.insert(*id, h);
                         Payload::Signal {
+                            mode: mesh_wire::control::SessionMode::EndToEnd,
                             id: *id,
                             step: 3,
                             cookie: [0; 16],
