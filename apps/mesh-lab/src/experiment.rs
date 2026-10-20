@@ -730,3 +730,110 @@ mod control_v02_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod neighbor_tests {
+    use super::*;
+    use mesh_core::{
+        control::{Envelope, Payload},
+        session::Mode,
+    };
+
+    #[test]
+    fn neighbor_keys_require_ready_and_do_not_create_e2e_sessions() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let a = nodes[0].id();
+        let b = nodes[1].id();
+        let id = nodes[0].begin_neighbor(b, WALL, 0).unwrap();
+        assert!(nodes[0].begin_neighbor(b, WALL, 0).is_err());
+        nodes[1].poll(WALL, 0).unwrap();
+        nodes[0].poll(WALL, 0).unwrap();
+        assert!(nodes[0].neighbor_epoch(b).is_none() && nodes[1].neighbor_epoch(a).is_none());
+        assert_eq!(nodes[0].session_count() + nodes[1].session_count(), 0);
+        let wrong_mode = Envelope {
+            id: [8; 16],
+            origin: b,
+            recipient: a,
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::Signal {
+                mode: Mode::EndToEnd,
+                id,
+                step: 2,
+                cookie: [0; 16],
+                noise: vec![1; 32],
+            },
+        };
+        assert!(nodes[0].signal(&wrong_mode, WALL, 0).is_err());
+        assert!(nodes[0].handshakes.contains_key(&id));
+        pump(&mut nodes, 0).unwrap();
+        let epoch = nodes[0].neighbor_epoch(b).unwrap();
+        assert_eq!(nodes[1].neighbor_epoch(a), Some(epoch));
+        let key_a = &nodes[0].hop_keys[&(b, epoch)];
+        let key_b = &nodes[1].hop_keys[&(a, epoch)];
+        let mut frame = mesh_wire::DataHeader {
+            ttl: 8,
+            label: 100,
+            counter: 0,
+        }
+        .encode_prefix()
+        .unwrap()
+        .to_vec();
+        frame.extend([0; 16]);
+        let tag = key_a.send.tag([9; 16], 1, &frame).unwrap();
+        key_b.receive.verify([9; 16], 1, &frame, &tag).unwrap();
+        assert!(key_a.receive.verify([9; 16], 1, &frame, &tag).is_err());
+        assert_eq!(nodes[0].session_count() + nodes[1].session_count(), 0);
+        session(&mut nodes, 0, 1, 0).unwrap();
+        assert_eq!(nodes[0].neighbor_epoch(b), Some(epoch));
+        assert_eq!(nodes[0].session_count(), 1);
+    }
+
+    #[test]
+    fn neighbor_mode_cannot_be_routed_through_a_relay() {
+        let mut nodes = setup(3, &[(0, 1), (1, 2)], false).unwrap();
+        let a = nodes[0].id();
+        let b = nodes[2].id();
+        assert!(nodes[0].begin_neighbor(b, WALL, 0).is_err());
+        let envelope = Envelope {
+            id: [8; 16],
+            origin: a,
+            recipient: b,
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::Signal {
+                mode: Mode::NeighborAuth,
+                id: [7; 16],
+                step: 1,
+                cookie: [0; 16],
+                noise: vec![1; 32],
+            },
+        };
+        let address = nodes[0].addresses().unwrap()[0];
+        assert!(matches!(
+            nodes[1].control(&envelope, a, address, &[], WALL, 0),
+            Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"))
+        ));
+        assert!(nodes[1].handshakes.is_empty() && nodes[1].hop_keys.is_empty());
+    }
+
+    #[test]
+    fn neighbor_auth_does_not_grant_application_data_permission() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let a = nodes[0].id();
+        let b = nodes[1].id();
+        for node in &mut nodes {
+            for member in node.trust.members.values_mut() {
+                member.data = false;
+            }
+        }
+        nodes[0].begin_neighbor(b, WALL, 0).unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[0].neighbor_epoch(b), nodes[1].neighbor_epoch(a));
+        assert!(nodes[0].neighbor_epoch(b).is_some());
+        assert!(nodes[0].begin_session(b, WALL, 0).is_err());
+        assert_eq!(nodes[0].session_count() + nodes[1].session_count(), 0);
+    }
+}

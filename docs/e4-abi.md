@@ -150,3 +150,9 @@ needs_ack只说明需要投递跟踪，不能据此回应未经验证来源；�
 SESSION_READY通过已保存HandshakeID上下文确定模式，不猜测或试用其他模式。SIGNAL增加5B TLV后，UDP最大Noise为947B（Payload989B），stream最大Noise为65282B（Payload65324B）。控制Encoder在写长度前继续执行整帧上限。
 
 本提交先切换Codec和全部调用方：可信实验显式发送EndToEnd/TrustedLab；尚未接入的Neighbor/Hop安装请求直接拒绝。后续提交接入邻接和Label状态，不会在接线前接受无法验证的key epoch。
+
+### Neighbor SIGNAL 运行时接线
+
+受控UDP节点支持独立的 `begin_neighbor`，仅对预设且已验证的直接端点启动，不经过Relay。SIGNAL的签名模式决定唯一Noise构造器，并在后续每步匹配HalfOpen模式；SESSION_READY从HandshakeID恢复模式，校验对应E2E Epoch或HopKeyEpoch及完整hash。Neighbor临时key只存在HalfOpen，双方READY确认后才发布到独立Hop registry；不计入业务Session、不授予DATA/Relay权限。
+
+同Peer只允许一个进行中的Neighbor握手；并发碰撞明确返回BUSY并按超时收敛，不允许晚到READY悄悄替换另一握手模式。旧Hop epoch暂保留在有界registry，后续由Label引用生命周期回收；尚未绑定Label前不允许Hop数据。预设源门禁未改成公网Cookie准入，未知UDP来源仍拒绝。

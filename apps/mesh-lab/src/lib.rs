@@ -5,7 +5,7 @@ use mesh_core::{
     identity::{Identity, Trust},
     label::{Action, Ingress, RelayPolicy},
     random,
-    session::{Handshake, Session},
+    session::{Handshake, Mode, NeighborSession, Session},
 };
 use mesh_path::{Access, Effect, Installer};
 use mesh_wire::{FrameKind, classify};
@@ -74,6 +74,8 @@ struct Pending {
     probe: bool,
 }
 struct HalfOpen {
+    mode: Mode,
+    neighbor: Option<NeighborSession>,
     peer: NodeId,
     state: Option<Handshake>,
     expected_epoch: Option<EpochId>,
@@ -125,6 +127,8 @@ pub struct Node {
     handshakes: BTreeMap<PathId, HalfOpen>,
     sessions: BTreeMap<(NodeId, EpochId), Session>,
     preferred: BTreeMap<NodeId, EpochId>,
+    hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
+    hop_preferred: BTreeMap<NodeId, EpochId>,
     challenges: BTreeMap<PathId, Challenge>,
     candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
     source_paths: BTreeSet<PathId>,
@@ -164,6 +168,8 @@ impl Node {
             handshakes: BTreeMap::new(),
             sessions: BTreeMap::new(),
             preferred: BTreeMap::new(),
+            hop_keys: BTreeMap::new(),
+            hop_preferred: BTreeMap::new(),
             challenges: BTreeMap::new(),
             candidates: BTreeMap::new(),
             source_paths: BTreeSet::new(),
@@ -433,18 +439,44 @@ impl Node {
         Ok(())
     }
     pub fn begin_session(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<PathId> {
-        if self.handshakes.len() >= MAX_HANDSHAKES || self.sessions.len() >= MAX_SESSIONS {
+        self.begin_handshake(peer, Mode::EndToEnd, wall, now)
+    }
+    pub fn begin_neighbor(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<PathId> {
+        self.begin_handshake(peer, Mode::NeighborAuth, wall, now)
+    }
+    fn begin_handshake(&mut self, peer: NodeId, mode: Mode, wall: u64, now: u64) -> Result<PathId> {
+        if self.handshakes.len() >= MAX_HANDSHAKES
+            || (mode == Mode::EndToEnd && self.sessions.len() >= MAX_SESSIONS)
+            || (mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS)
+        {
             return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
         }
-        let next = self.route_next(peer)?;
+        if mode == Mode::NeighborAuth
+            && self
+                .handshakes
+                .values()
+                .any(|h| h.mode == mode && h.peer == peer)
+        {
+            return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
+        }
+        let next = if mode == Mode::NeighborAuth {
+            peer
+        } else {
+            self.route_next(peer)?
+        };
+        self.endpoint(next, now, None)?;
         let id = random()?;
-        let mut state = Handshake::new(&self.identity, &self.trust, peer, true, id, wall)?;
+        let constructor = match mode {
+            Mode::EndToEnd => Handshake::new,
+            Mode::NeighborAuth => Handshake::new_neighbor,
+        };
+        let mut state = constructor(&self.identity, &self.trust, peer, true, id, wall)?;
         let noise = state.write()?;
         self.send_new(
             next,
             peer,
             &Payload::Signal {
-                mode: mesh_wire::control::SessionMode::EndToEnd,
+                mode,
                 id,
                 step: 1,
                 cookie: [0; 16],
@@ -456,14 +488,19 @@ impl Node {
         self.handshakes.insert(
             id,
             HalfOpen {
+                mode,
+                neighbor: None,
                 peer,
                 state: Some(state),
                 expected_epoch: None,
                 initiator: true,
-                expires: now + 10_000,
+                expires: now + 10000,
             },
         );
         Ok(id)
+    }
+    pub fn neighbor_epoch(&self, peer: NodeId) -> Option<EpochId> {
+        self.hop_preferred.get(&peer).copied()
     }
     pub fn session_epoch(&self, peer: NodeId) -> Option<EpochId> {
         self.preferred.get(&peer).copied()
@@ -547,6 +584,7 @@ impl Node {
     }
     pub fn mark_down(&mut self, peer: NodeId) {
         self.policy.live_neighbors.remove(&peer);
+        self.hop_preferred.remove(&peer);
         self.last_maintenance = None;
         if let Some(n) = self.neighbors.get_mut(&peer) {
             for until in n.endpoints.values_mut() {
@@ -851,6 +889,16 @@ impl Node {
                 Ok(Vec::new())
             }
             Payload::Signal { .. } | Payload::SessionReady { .. } => {
+                let neighbor_mode = matches!(
+                    &e.payload,
+                    Payload::Signal {
+                        mode: Mode::NeighborAuth,
+                        ..
+                    }
+                ) || matches!(&e.payload,Payload::SessionReady {id,..} if self.handshakes.get(id).is_some_and(|h| h.mode == Mode::NeighborAuth));
+                if neighbor_mode && (e.origin != ingress || e.recipient != self.id()) {
+                    return Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"));
+                }
                 if e.recipient != self.id() {
                     if !self.trust.member(&self.id())?.relay {
                         return Err(Error::Invalid("RELAY_DENIED"));
@@ -887,104 +935,117 @@ impl Node {
                 noise,
                 ..
             } => {
-                if *mode != mesh_wire::control::SessionMode::EndToEnd {
-                    return Err(Error::Invalid("NEIGHBOR_AUTH_NOT_READY"));
-                }
-                if self.sessions.len() >= MAX_SESSIONS {
+                if (*mode == Mode::EndToEnd && self.sessions.len() >= MAX_SESSIONS)
+                    || (*mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS)
+                {
                     return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
                 }
                 let response = match step {
                     1 => {
+                        if *mode == Mode::NeighborAuth
+                            && self
+                                .handshakes
+                                .values()
+                                .any(|h| h.mode == *mode && h.peer == e.origin)
+                        {
+                            return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
+                        }
                         if self.handshakes.len() >= MAX_HANDSHAKES
                             || self.handshakes.contains_key(id)
                         {
                             return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
                         }
-                        let mut state = Handshake::new(
-                            &self.identity,
-                            &self.trust,
-                            e.origin,
-                            false,
-                            *id,
-                            wall,
-                        )?;
+                        let constructor = match mode {
+                            Mode::EndToEnd => Handshake::new,
+                            Mode::NeighborAuth => Handshake::new_neighbor,
+                        };
+                        let mut state =
+                            constructor(&self.identity, &self.trust, e.origin, false, *id, wall)?;
                         state.read(noise, &self.trust, wall)?;
                         let noise = state.write()?;
                         self.handshakes.insert(
                             *id,
                             HalfOpen {
+                                mode: *mode,
+                                neighbor: None,
                                 peer: e.origin,
                                 state: Some(state),
                                 expected_epoch: None,
                                 initiator: false,
-                                expires: now + 10_000,
+                                expires: now + 10000,
                             },
                         );
                         Payload::Signal {
-                            mode: mesh_wire::control::SessionMode::EndToEnd,
+                            mode: *mode,
                             id: *id,
                             step: 2,
                             cookie: [0; 16],
                             noise,
                         }
                     }
-                    2 => {
-                        let mut h = self
+                    2 | 3 => {
+                        let h = self
                             .handshakes
-                            .remove(id)
+                            .get(id)
                             .ok_or(Error::Invalid("UNKNOWN_HANDSHAKE"))?;
-                        if h.peer != e.origin || !h.initiator || h.expires <= now {
-                            return Err(Error::Invalid("BAD_HANDSHAKE_ROLE"));
+                        if h.peer != e.origin
+                            || h.initiator != (*step == 2)
+                            || h.mode != *mode
+                            || h.expires <= now
+                        {
+                            return Err(Error::Invalid("BAD_HANDSHAKE_ROLE_OR_MODE"));
                         }
+                        let mut h = self.handshakes.remove(id).expect("checked handshake");
                         let mut state = h
                             .state
                             .take()
                             .ok_or(Error::Invalid("HANDSHAKE_ALREADY_FINISHED"))?;
                         state.read(noise, &self.trust, wall)?;
-                        let noise = state.write()?;
-                        let session = state.finish(now / 1000)?;
-                        let epoch = session.epoch;
-                        self.sessions.insert((e.origin, epoch), session);
+                        let outgoing = if *step == 2 {
+                            Some(state.write()?)
+                        } else {
+                            None
+                        };
+                        let (epoch, hash) = match mode {
+                            Mode::EndToEnd => {
+                                let session = state.finish(now / 1000)?;
+                                let context = (session.epoch, session.hash);
+                                self.sessions.insert((e.origin, session.epoch), session);
+                                context
+                            }
+                            Mode::NeighborAuth => {
+                                let session = state.finish_neighbor()?;
+                                let context = (session.send.epoch(), session.hash);
+                                h.neighbor = Some(session);
+                                context
+                            }
+                        };
                         h.expected_epoch = Some(epoch);
                         self.handshakes.insert(*id, h);
-                        Payload::Signal {
-                            mode: mesh_wire::control::SessionMode::EndToEnd,
-                            id: *id,
-                            step: 3,
-                            cookie: [0; 16],
-                            noise,
-                        }
-                    }
-                    3 => {
-                        let mut h = self
-                            .handshakes
-                            .remove(id)
-                            .ok_or(Error::Invalid("UNKNOWN_HANDSHAKE"))?;
-                        if h.peer != e.origin || h.initiator || h.expires <= now {
-                            return Err(Error::Invalid("BAD_HANDSHAKE_ROLE"));
-                        }
-                        let mut state = h
-                            .state
-                            .take()
-                            .ok_or(Error::Invalid("BAD_HANDSHAKE_STATE"))?;
-                        state.read(noise, &self.trust, wall)?;
-                        let session = state.finish(now / 1000)?;
-                        let epoch = session.epoch;
-                        let hash = session.hash;
-                        self.sessions.insert((e.origin, epoch), session);
-                        h.expected_epoch = Some(epoch);
-                        self.handshakes.insert(*id, h);
-                        Payload::SessionReady {
-                            id: *id,
-                            epoch,
-                            hash,
-                            data_version: 1,
-                            control_version: 1,
+                        match outgoing {
+                            Some(noise) => Payload::Signal {
+                                mode: *mode,
+                                id: *id,
+                                step: 3,
+                                cookie: [0; 16],
+                                noise,
+                            },
+                            None => Payload::SessionReady {
+                                id: *id,
+                                epoch,
+                                hash,
+                                data_version: 1,
+                                control_version: 1,
+                            },
                         }
                     }
                     _ => return Err(Error::Invalid("BAD_SIGNAL_STEP")),
                 };
-                let next = self.route_next(e.origin)?;
+                let next = if *mode == Mode::NeighborAuth {
+                    e.origin
+                } else {
+                    self.route_next(e.origin)?
+                };
                 Ok(vec![self.send_new(next, e.origin, &response, wall, now)?])
             }
             Payload::SessionReady {
@@ -998,27 +1059,49 @@ impl Node {
                     .handshakes
                     .get(id)
                     .ok_or(Error::Invalid("UNSOLICITED_SESSION_READY"))?;
+                let expected_hash = match h.mode {
+                    Mode::EndToEnd => self
+                        .sessions
+                        .get(&(e.origin, *epoch))
+                        .map(|session| session.hash),
+                    Mode::NeighborAuth => h.neighbor.as_ref().map(|session| session.hash),
+                };
                 if h.peer != e.origin
                     || h.expected_epoch != Some(*epoch)
                     || h.expires <= now
                     || *data_version != 1
                     || *control_version != 1
-                    || !self
-                        .sessions
-                        .get(&(e.origin, *epoch))
-                        .is_some_and(|session| session.hash == *hash)
+                    || expected_hash != Some(*hash)
                 {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
-                let confirm = h.initiator;
-                let packets = if confirm {
-                    let next = self.route_next(e.origin)?;
+                let mode = h.mode;
+                if mode == Mode::NeighborAuth && self.hop_keys.len() >= MAX_SESSIONS {
+                    return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
+                }
+                let packets = if h.initiator {
+                    let next = if mode == Mode::NeighborAuth {
+                        e.origin
+                    } else {
+                        self.route_next(e.origin)?
+                    };
                     vec![self.send_new(next, e.origin, &e.payload, wall, now)?]
                 } else {
                     Vec::new()
                 };
-                self.preferred.insert(e.origin, *epoch);
-                self.handshakes.remove(id);
+                let h = self.handshakes.remove(id).expect("checked handshake");
+                match mode {
+                    Mode::EndToEnd => {
+                        self.preferred.insert(e.origin, *epoch);
+                    }
+                    Mode::NeighborAuth => {
+                        self.hop_keys.insert(
+                            (e.origin, *epoch),
+                            h.neighbor.expect("verified neighbor payload"),
+                        );
+                        self.hop_preferred.insert(e.origin, *epoch);
+                    }
+                }
                 Ok(packets)
             }
             _ => Err(Error::Invalid("BAD_SIGNAL")),
@@ -1071,6 +1154,7 @@ impl Node {
             .collect();
         for id in dead {
             if let Some(h) = self.handshakes.remove(&id)
+                && h.mode == Mode::EndToEnd
                 && let Some(epoch) = h.expected_epoch
             {
                 self.sessions.remove(&(h.peer, epoch));
@@ -1095,7 +1179,9 @@ impl Node {
             }
         }
         for h in self.handshakes.values() {
-            if let Some(epoch) = h.expected_epoch {
+            if h.mode == Mode::EndToEnd
+                && let Some(epoch) = h.expected_epoch
+            {
                 needed.insert((h.peer, epoch));
             }
         }

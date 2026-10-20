@@ -11,7 +11,10 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use mesh_wire::{DataHeader, HEADER_LEN};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use zeroize::Zeroizing;
 
 pub const REKEY_PACKETS: u64 = 1 << 32;
@@ -256,8 +259,8 @@ impl Handshake {
         };
         Ok(NeighborSession {
             hash,
-            send,
-            receive,
+            send: Arc::new(send),
+            receive: Arc::new(receive),
         })
     }
 
@@ -303,8 +306,8 @@ impl Handshake {
 /// Neighbor keys are deliberately not an end-to-end DATA Session.
 pub struct NeighborSession {
     pub hash: [u8; 32],
-    pub send: HopKey,
-    pub receive: HopKey,
+    pub send: Arc<HopKey>,
+    pub receive: Arc<HopKey>,
 }
 
 pub struct Session {
