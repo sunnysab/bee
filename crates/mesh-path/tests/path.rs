@@ -730,6 +730,8 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
             downstream: [0; 32],
             downstream_label: 0,
             generation: 1,
+            action: 1,
+            lease: 60,
         },
     };
     let err = sim.try_handle(1, &offer, sim.ids[2], 0).unwrap_err();
@@ -900,6 +902,8 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
             downstream: sim.ids[2],
             downstream_label: b_label,
             generation: 1,
+            action: 2,
+            lease: 60,
         },
     };
     let ingress = sim.ids[1];
@@ -934,4 +938,39 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
     // A graceful release must reject any later signed request (no resurrection).
     sim.inst[0].release(pid(28), 6).unwrap();
     assert!(sim.inst[0].sent(&payload, pid(0xd3), 6).is_err());
+}
+
+#[test]
+fn offer_action_and_granted_lease_cannot_change_an_installed_path() {
+    let mut sim = Sim::new(3);
+    sim.chain(&[0, 1, 2]);
+    sim.run(&[0, 1, 2], pid(29), 60, 0);
+    let (at, ingress, original) = sim
+        .frames
+        .iter()
+        .find(|(at, _, env)| *at == 0 && matches!(env.payload, Payload::Offer { .. }))
+        .unwrap()
+        .clone();
+    let original_route = sim.inst[0].route(pid(29), 0).unwrap();
+    for change_lease in [false, true] {
+        let mut bad = original.clone();
+        let Payload::Offer { action, lease, .. } = &mut bad.payload else {
+            panic!("offer");
+        };
+        if change_lease {
+            *lease = 61;
+        } else {
+            *action = 1;
+        }
+        let error = sim.try_handle(at, &bad, ingress, 0).unwrap_err();
+        assert!(matches!(
+            error,
+            mesh_core::Error::Invalid("LEASE_MISMATCH" | "BAD_OFFER_ACTION")
+        ));
+        assert_eq!(
+            sim.inst[0].route(pid(29), 0).unwrap().label,
+            original_route.label
+        );
+        assert_eq!(sim.inst[1].labels.occupied(), 1);
+    }
 }

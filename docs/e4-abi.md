@@ -24,29 +24,33 @@
 - ACK 为逐跳传输确认，recipient 是实际上一跳（不一定是原始签名者），被确认的ID是原信封ID；不等于业务状态成功。ACK 和 PROBE_ACK 不再 ACK。READY 证明状态提交。
 - 默认 hop_limit=8；转发仅减 hop_limit，不改签名体。预设 NodeID→下一跳控制路由不依赖 DATA Label。
 
-Payload 字段按下列顺序编码，无额外 padding；固定数组无长度前缀：
+Payload 按 v0.2 迁移后的唯一定义编码，每条末尾均有 `ExtensionsLen:u16` 与有界TLV，无额外padding；固定数组无长度前缀。Candidate不超过16项、Hop不超过8个。三类ANNOUNCE仅接入Codec，不启用Gossip或服务授权。
 
-| code | 字段 |
+| code | 字段（末尾统一追加扩展长度和TLV） |
 |---|---|
-|01 SIGNAL|handshake_id[16], step:u8(1..3), noise_len:u16, noise[noise_len<=512]|
-|02 SESSION_READY|handshake_id[16], epoch[16]|
-|03 CANDIDATE|candidate_id[16], transport:u8, address, expires:u64；transport1=IPv4[4]+port:u16，2=IPv6[16]+port:u16+scope:u32|
-|04/05 PROBE/ACK|candidate_id[16], epoch[16], challenge[16]|
-|06 REQUEST|path[16], generation:u32, epoch[16], source[32], target[32], count:u8, hops[count][32], lease:u16, policy_hint:u16=0|
-|07 OFFER|path[16], hop_index:u8, input_label:u16, downstream_node[32], downstream_label:u16, generation:u32|
+|01 SIGNAL|handshake_id[16], step:u8, cookie[16], noise_len:u16, noise[noise_len]；step2/3 Cookie必须0|
+|02 SESSION_READY|handshake_id[16], epoch[16], handshake_hash[32], data_version:u8, control_version:u8|
+|03 CANDIDATE|batch:u64, count:u8, records[count]；每记录27B：id:u32,family:u8,transport:u8,kind:u8,priority:u16,port:u16,ip[16]|
+|04 PROBE|probe_id[16], path[16], challenge[16], candidate:u32|
+|05 PROBE_ACK|probe_id[16], path[16], response[16], candidate:u32, observed_family:u8, observed_port:u16, observed_ip[16]|
+|06 REQUEST|path[16], epoch[16], source[32], target[32], count:u8, hops[count][32], lease:u16, policy_hint:u16=0, generation:u32|
+|07 OFFER|path[16], hop_index:u8, input_label:u16, downstream_node[32], downstream_label:u16, generation:u32, action:u8, granted_lease:u16|
 |08 COMMIT|path[16], generation:u32|
-|09 READY|path[16], generation:u32, granted_lease:u16, request_message_id[16]|
-|0A ABORT|path[16], generation:u32, reason:u16|
+|09 READY|path[16], generation:u32, granted_lease:u16；必需关键TLV0x8001携带请求ID|
+|0A ABORT|path[16], generation:u32, reason:u16（1..5）|
 |0B RELEASE|path[16], generation:u32|
 |0C REFRESH|path[16], generation:u32, requested_lease:u16|
-|0F ACK|message_id[16]|
-|11 ERROR|message_id[16], reason:u16|
+|0D NODE_ANNOUNCE|noise_static[32], features:u64, relay:u8, ttl:u32|
+|0E LINK_ANNOUNCE|neighbor[32], link[16], status:u8, transport:u8, rtt:u32, loss:u32, cost:u32, ttl:u16|
+|0F ACK|message_id[16], stage:u8（Received=0,Accepted=1,AlreadyProcessed=2）|
+|10 SERVICE_ANNOUNCE|service[16], instance[16], protocol:u8, port:u16, flags:u16, ttl:u32|
+|11 ERROR|message_id[16], path[16], reason:u16（1..10）|
 
-REQUEST 明确补上草案缺少的 generation；READY 增加 request_message_id，关联 COMMIT/REFRESH，防止旧 READY 延长新刷新租约。generation 非0，PathID 非0且每次重建随机新值；同 PathID 内容和 generation 不可变，旧世代不得替换已有事务。
+REQUEST的generation在固定字段末尾；generation非0，PathID非0且每次重建随机新值。同PathID内容和generation不可变，旧世代不得替换已有事务。READY请求关联不再作为私有固定字段，见下方关键扩展注册。v0.1实验Payload不再接受，不尝试双格式解析。
 
 ## 路径事务
 
-- hops 含源、目标，2..8，无重复；lease 1..600秒，不协商，READY 必须回显请求值。全链成员/Relay ACL 检查；每节点验证相邻链段，端点验证对应 Session/Epoch。
+- hops 含源、目标，2..8，无重复；lease 5..600秒，不协商，READY 必须回显请求值。全链成员/Relay ACL 检查；每节点验证相邻链段，端点验证对应 Session/Epoch。
 - REQUEST/COMMIT/REFRESH/RELEASE 为 source 端到端签名，recipient=target；中间跳按有序 hops 处理并转发原信封。RELEASE 仅 source 有权发起。
 - OFFER 每个接收方签署自己的标签决定，recipient=上一个hop。只接受来自下一个hop且 hop_index 正确的 OFFER；终点 OFFER 下游 NodeID/label 均为0，其他 OFFER 下游必须是 hops 中紧接的节点且 label 非0。不要求 source 验证完整 OFFER 签名链，终点签署 READY。恶意中继仍可拒绝服务，此设计不承诺可信转发。
 - 每跳本地 ACTIVE 后才向下游转发 COMMIT；终点本地 ACTIVE 后返回自己的 READY，recipient=source。READY 回程逐跳验证同一 PathID/generation，不得伪造为中继的 READY。source 必须匹配等待中的 COMMIT/REFRESH message_id 后才启用/续租出站 Path。
@@ -57,7 +61,7 @@ REQUEST 明确补上草案缺少的 generation；READY 增加 request_message_id
 
 ## 受控 UDP 与证据范围
 
-预设对等 socket，只有验证签名的直接 PROBE/ACK 挑战完成后标记邻接可用。DATA remote socket→NodeID 只用于受控实验的 ingress 约束，**不提供逐包抗伪造证明**。输入/输出令牌桶、签名验证频率、握手/路径/重传/诊断队列设硬上限；不开放公网 Relay。候选不因控制面签名自动变为已验证邻接，探测仅允许本地配置的目标地址，避免签名反射。
+预设对等 socket，只有验证签名的直接 PROBE/ACK 挑战完成后标记邻接可用。当前运行时仅支持NilPath/未编号候选0的预设端点探测；ACK的observed地址从实际收到的源tuple生成，不直接当作对端候选激活。DATA remote socket→NodeID 只用于受控实验的 ingress 约束，**不提供逐包抗伪造证明**。输入/输出令牌桶、签名验证频率、握手/路径/重传/诊断队列设硬上限；不开放公网 Relay。候选不因控制面签名自动变为已验证邻接，探测仅允许本地配置的目标地址，避免签名反射。
 
 loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、双向 AEAD、重传和故障状态；不能证明 R 无公网入口的 NAT 拓扑、运营商打洞成功率或公网安全。
 
@@ -104,4 +108,13 @@ Type=0x8001, Length=16, Value=原COMMIT/REFRESH的MessageID
 
 该项仅可出现在PATH_READY，必须存在且非零。它是对原v0.2草案的**明确实现补充**，尚未实现此扩展的对端必须拒绝，不宣称与裸草案自动互通。拒绝把字段继续藏在固定部分，也不接受仅按PathID匹配READY。所有后续路径事务测试都必须保留旧READY不能续租的保护。
 
-此提交先提供独立Codec，既有core/UDP调用方随后原子迁移；当前不冻结整套control-wire，也不宣称G-C0已通过。
+Codec、core签名入口、PathInstaller和受控UDP调用方已迁移为同一Payload类型；当前不冻结整套control-wire，也不宣称G-C0已通过。
+
+
+## v0.2 迁移：运行时安全语义
+
+- core重导出wire的Payload/Request，不维护第二份字节Codec。OFFER额外验证action和granted lease与原请求匹配，之后才分配/更新标签。超时/租约过期ABORT统一使用注册的Expired=4；撤权为ACLDenied=3。
+- 双方SESSION_READY核对完整握手hash、epoch和版本；发起方收到对端READY后确认一次，响应方收到确认后才公开preferred Session。不把控制ACK当作会话或路径成功。
+- Candidate按Origin+CandidateID作用域保存，先校验整批地址和容量再写入；只允许本地配置的UDP目标，通告不会自动授予邻接可达性。有效期受签名Envelope约束。
+- 中继转发包含未知非关键TLV的原始SignedBody与Signature，不能通过decode/encode丢弃扩展。
+- Neighbor认证还未接入公开SIGNAL模式选择和Label固定HopKeyEpoch绑定；Cookie也未接入公开UDP门禁。G-S0/G-S1仍未通过。

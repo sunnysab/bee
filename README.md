@@ -6,7 +6,7 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 
 - 固定 12B DATA header、28B header+tag 开销；接收方本地 Label、逐跳改 Label/TTL，Relay 不持有端到端密钥。
 - Ed25519 allowlist + 签名 X25519 绑定证书、Noise XX；共享 Counter、4096 replay window、独立方向密钥、新握手/新标签的 Epoch 更替。
-- 确定性签名控制编码、有限重传和去重；REQUEST/OFFER/COMMIT/READY、刷新/释放/失败清理、租约与标签隔离。
+- v0.2确定性签名控制编码、严格TLV、有限重传和MessageID去重；REQUEST/OFFER/COMMIT/READY、刷新/释放/失败清理、租约与标签隔离。
 - 预设 UDP socket 邻接，以签名挑战验证双向可达；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
 - 运行时限制输入/输出字节率、签名验证率、握手、路径、Session、重传、响应缓存及应用接收队列。
 
@@ -51,13 +51,13 @@ fuzz/             独立的 cargo-fuzz targets 与 seeds
 mesh-lab/         保留的 R1 研究实验工具与历史数据
 ```
 
-不提前建九个空 crate；按真实依赖保留上述边界。Relay DATA 热路径不解析 Counter、不进行端到端解密；密钥仅在端点，路由状态与密码状态解耦。
+不提前建九个空 crate；按真实依赖保留上述边界。当前可信实验Relay DATA热路径不解析Counter、不进行端到端解密；未来HopAuth入口需要读取Counter用于逐Label防重放，仍不接触业务明文。密钥仅在端点，路由状态与密码状态解耦。
 
 ## 安全限制与未实现项目
 
 - **绝不开放公网 Relay**：UDP socket 地址归属 + Label/ACL 不能提供逐包密码学入口认证；必须先补经过审查的逐跳 MAC 或受保护承载。速率限制只是受控实验防护，不解决源地址伪造。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
-- 没有产品级 Ticket/撤销分发、持久身份/序号、Cookie/Retry 或独立安全审计。静态成员撤销仅作用本地信任视图。
+- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry、HopAuth已有固定向量与独立原语，但尚未接入公开监听器和Label数据面，不能作为公网安全结论。静态成员撤销仅作用本地信任视图。
 - 没有 NAT/STUN 客户端、自动拓扑/Gossip、TCP/TLS/WSS、TUN、PMTU/分片、流级调度、DNS/服务/联邦或单流聚合。帧分类器识别 STUN 不等于实现 NAT 发现。
 - 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。

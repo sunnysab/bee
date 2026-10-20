@@ -22,8 +22,8 @@ pub const MAX_PATHS: usize = 1024;
 /// Bound on outstanding source requests awaiting a correlated READY.
 pub const MAX_PENDING: usize = 32;
 
-pub const REASON_TIMEOUT: u16 = 1;
-pub const REASON_EXPIRED: u16 = 2;
+pub const REASON_TIMEOUT: u16 = 4;
+pub const REASON_EXPIRED: u16 = 4;
 pub const REASON_REVOKED: u16 = 3;
 
 /// What the runtime must do with one control action.
@@ -367,7 +367,15 @@ impl Installer {
                 Phase::Dead | Phase::Draining => Err(Error::Invalid("PATH_DEAD")),
                 _ if index + 1 == r.hops.len() => {
                     let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
-                    Ok(vec![offer(&r.hops, index, r.path, label, 0, r.generation)])
+                    Ok(vec![offer(
+                        &r.hops,
+                        index,
+                        r.path,
+                        label,
+                        0,
+                        r.generation,
+                        r.lease,
+                    )])
                 }
                 _ => Ok(vec![Effect::Forward {
                     next: r.hops[index + 1],
@@ -402,7 +410,15 @@ impl Installer {
             },
         );
         match label {
-            Some(label) => Ok(vec![offer(&r.hops, index, r.path, label, 0, r.generation)]),
+            Some(label) => Ok(vec![offer(
+                &r.hops,
+                index,
+                r.path,
+                label,
+                0,
+                r.generation,
+                r.lease,
+            )]),
             None => Ok(vec![Effect::Forward {
                 next: r.hops[index + 1],
             }]),
@@ -423,6 +439,8 @@ impl Installer {
             downstream,
             downstream_label,
             generation,
+            action,
+            lease: granted,
         } = &e.payload
         else {
             return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
@@ -462,6 +480,13 @@ impl Installer {
         if *label == 0 {
             return Err(Error::Invalid("INVALID_LABEL"));
         }
+        if *granted != lease {
+            return Err(Error::Invalid("LEASE_MISMATCH"));
+        }
+        let expected_action = if pindex + 1 == n - 1 { 1 } else { 2 };
+        if *action != expected_action {
+            return Err(Error::Invalid("BAD_OFFER_ACTION"));
+        }
         if pindex + 1 == n - 1 {
             if *downstream != [0; 32] || *downstream_label != 0 {
                 return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
@@ -499,6 +524,7 @@ impl Installer {
                 existing,
                 stored_down,
                 *generation,
+                lease,
             )]);
         }
         if pindex == 0 {
@@ -531,7 +557,15 @@ impl Installer {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(own);
             p.next_label = *label;
-            Ok(vec![offer(&hops, pindex, *path, own, *label, *generation)])
+            Ok(vec![offer(
+                &hops,
+                pindex,
+                *path,
+                own,
+                *label,
+                *generation,
+                lease,
+            )])
         }
     }
 
@@ -994,6 +1028,7 @@ fn offer(
     label: u16,
     downstream_label: u16,
     generation: u32,
+    lease: u16,
 ) -> Effect {
     let prev = hops[index - 1];
     let downstream = if index + 1 == hops.len() {
@@ -1011,6 +1046,8 @@ fn offer(
             downstream,
             downstream_label,
             generation,
+            action: if index + 1 == hops.len() { 1 } else { 2 },
+            lease,
         },
     }
 }

@@ -384,11 +384,19 @@ mod tests {
         let from = nodes[0].id();
         let to = nodes[1].id();
         let address = nodes[1].addresses().unwrap()[0];
-        let candidate_id = [7; 16];
+        let candidate_id = (from, 7);
+        let (family, port, ip) = crate::address_fields(nodes[0].addresses().unwrap()[0]);
         let p = mesh_core::control::Payload::Candidate {
-            id: candidate_id,
-            address: nodes[0].addresses().unwrap()[0],
-            expires: WALL + 60,
+            batch: 1,
+            entries: vec![mesh_core::control::Candidate {
+                id: 7,
+                family,
+                port,
+                ip,
+                transport: 1,
+                kind: 1,
+                priority: 1,
+            }],
         };
         let network = nodes[0].trust.network;
         let bytes = {
@@ -521,5 +529,123 @@ mod evidence_tests {
         assert_eq!(report.evidence["error_code"], "UNKNOWN_SCENARIO");
         assert_eq!(report.evidence["sent_packets"], 0);
         assert!(report.evidence["network_id_fingerprint"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod control_v02_tests {
+    use super::*;
+    use mesh_core::control::{Candidate, Envelope, Payload};
+
+    #[test]
+    fn bad_session_ready_hash_cannot_activate_a_session() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let peer = nodes[1].id();
+        let id = nodes[0].begin_session(peer, WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        nodes[0].poll(WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        let epoch = nodes[0].handshakes[&id].expected_epoch.unwrap();
+        assert!(nodes[0].session_epoch(peer).is_none());
+        assert!(nodes[1].session_epoch(nodes[0].id()).is_none());
+        let bad = Envelope {
+            id: [8; 16],
+            origin: peer,
+            recipient: nodes[0].id(),
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::SessionReady {
+                id,
+                epoch,
+                hash: [0; 32],
+                data_version: 1,
+                control_version: 1,
+            },
+        };
+        assert!(nodes[0].signal(&bad, WALL, 0).is_err());
+        assert!(nodes[0].session_epoch(peer).is_none());
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
+        assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
+        assert!(nodes[0].handshakes.is_empty() && nodes[1].handshakes.is_empty());
+    }
+
+    #[test]
+    fn candidate_batch_is_validated_before_any_insert() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let source = nodes[0].id();
+        let target = nodes[1].id();
+        let address = nodes[0].addresses().unwrap()[0];
+        let (family, port, ip) = crate::address_fields(address);
+        let first = Candidate {
+            id: 1,
+            family,
+            port,
+            ip,
+            transport: 1,
+            kind: 1,
+            priority: 1,
+        };
+        let mut second = first.clone();
+        second.id = 2;
+        second.transport = 2;
+        let envelope = Envelope {
+            id: [8; 16],
+            origin: source,
+            recipient: target,
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::Candidate {
+                batch: 1,
+                entries: vec![first, second],
+            },
+        };
+        assert!(
+            nodes[1]
+                .control(&envelope, source, address, &[], WALL, 0)
+                .is_err()
+        );
+        assert!(nodes[1].candidates.is_empty());
+    }
+
+    #[test]
+    fn probe_ack_reports_actual_received_source_tuple() {
+        let mut nodes = setup(2, &[(0, 1)], false).unwrap();
+        let source = nodes[0].id();
+        let target = nodes[1].id();
+        let address = nodes[0].addresses().unwrap()[0];
+        let request = Envelope {
+            id: [8; 16],
+            origin: source,
+            recipient: target,
+            sequence: 1,
+            expires: WALL + 60,
+            hop_limit: 8,
+            payload: Payload::Probe {
+                id: [9; 16],
+                path: [0; 16],
+                challenge: [7; 16],
+                candidate: 0,
+            },
+        };
+        let responses = nodes[1]
+            .control(&request, source, address, &[], WALL, 0)
+            .unwrap();
+        let response = Envelope::decode(&responses[0].bytes, &nodes[0].trust, WALL).unwrap();
+        let (family, port, ip) = crate::address_fields(address);
+        assert_eq!(
+            response.payload,
+            Payload::ProbeAck {
+                id: [9; 16],
+                path: [0; 16],
+                challenge: [7; 16],
+                candidate: 0,
+                family,
+                port,
+                ip
+            }
+        );
     }
 }

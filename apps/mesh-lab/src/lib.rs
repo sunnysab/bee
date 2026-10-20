@@ -84,7 +84,8 @@ struct Challenge {
     peer: NodeId,
     address: SocketAddr,
     value: [u8; 16],
-    epoch: EpochId,
+    path: PathId,
+    candidate: u32,
     message_id: PathId,
     expires: u64,
 }
@@ -125,7 +126,7 @@ pub struct Node {
     sessions: BTreeMap<(NodeId, EpochId), Session>,
     preferred: BTreeMap<NodeId, EpochId>,
     challenges: BTreeMap<PathId, Challenge>,
-    candidates: BTreeMap<PathId, (NodeId, SocketAddr, u64)>,
+    candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
     source_paths: BTreeSet<PathId>,
     inbox: VecDeque<Received>,
     last_probe: u64,
@@ -406,11 +407,11 @@ impl Node {
             }
             let id = random()?;
             let challenge = random()?;
-            let epoch = self.preferred.get(&peer).copied().unwrap_or([0; 16]);
             let payload = Payload::Probe {
                 id,
-                epoch,
+                path: [0; 16],
                 challenge,
+                candidate: 0,
             };
             let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(address))?;
             let message_id = packet.bytes[9..25].try_into().expect("encoded header");
@@ -420,7 +421,8 @@ impl Node {
                     peer,
                     address,
                     value: challenge,
-                    epoch,
+                    path: [0; 16],
+                    candidate: 0,
                     message_id,
                     expires: now + 10_000,
                 },
@@ -441,7 +443,12 @@ impl Node {
         self.send_new(
             next,
             peer,
-            &Payload::Signal { id, step: 1, noise },
+            &Payload::Signal {
+                id,
+                step: 1,
+                cookie: [0; 16],
+                noise,
+            },
             wall,
             now,
         )?;
@@ -568,6 +575,7 @@ impl Node {
                     let reason = match error {
                         Error::Invalid(reason) => reason,
                         Error::Wire(_) => "BAD_DATA",
+                        Error::Control(_) => "BAD_CONTROL_PAYLOAD",
                         Error::Noise(_) => "NOISE_INVALID",
                         Error::Io(_) => "IO_ERROR",
                     };
@@ -689,7 +697,10 @@ impl Node {
                     let ack = self.sign_packet(
                         peer,
                         peer,
-                        &Payload::Ack { id: envelope.id },
+                        &Payload::Ack {
+                            id: envelope.id,
+                            stage: 0,
+                        },
                         wall,
                         now,
                         Some(address),
@@ -737,7 +748,7 @@ impl Node {
         now: u64,
     ) -> Result<Vec<Datagram>> {
         match &e.payload {
-            Payload::Ack { id } => {
+            Payload::Ack { id, .. } => {
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_ACK"));
                 }
@@ -752,19 +763,27 @@ impl Node {
             }
             Payload::Probe {
                 id,
-                epoch,
+                path,
                 challenge,
+                candidate,
             } => {
+                // shortcut: this lab validates only preset endpoints; install candidate/path probing with the NAT manager.
                 if e.recipient != self.id()
                     || e.origin != ingress
-                    || (*epoch != [0; 16] && !self.sessions.contains_key(&(ingress, *epoch)))
+                    || *path != [0; 16]
+                    || *candidate != 0
                 {
                     return Err(Error::Invalid("BAD_PROBE"));
                 }
+                let (family, port, ip) = address_fields(address);
                 let ack = Payload::ProbeAck {
                     id: *id,
-                    epoch: *epoch,
+                    path: *path,
                     challenge: *challenge,
+                    candidate: *candidate,
+                    family,
+                    port,
+                    ip,
                 };
                 let packet = self.sign_packet(ingress, ingress, &ack, wall, now, Some(address))?;
                 self.transmit(&packet, now)?;
@@ -772,8 +791,10 @@ impl Node {
             }
             Payload::ProbeAck {
                 id,
-                epoch,
+                path,
                 challenge,
+                candidate,
+                ..
             } => {
                 let c = self
                     .challenges
@@ -784,7 +805,8 @@ impl Node {
                     || c.peer != ingress
                     || c.address != address
                     || c.value != *challenge
-                    || c.epoch != *epoch
+                    || c.path != *path
+                    || c.candidate != *candidate
                     || c.expires <= now
                 {
                     return Err(Error::Invalid("BAD_PROBE_ACK"));
@@ -802,21 +824,28 @@ impl Node {
                 self.policy.live_neighbors.insert(ingress);
                 Ok(Vec::new())
             }
-            Payload::Candidate {
-                id,
-                address: candidate,
-                expires,
-            } => {
-                if e.recipient != self.id()
-                    || e.origin != ingress
-                    || *expires <= wall
-                    || *expires > wall + 300
-                    || !self.neighbors[&ingress].endpoints.contains_key(candidate)
-                    || self.candidates.len() >= 128
-                {
+            Payload::Candidate { entries, .. } => {
+                if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_CANDIDATE"));
                 }
-                self.candidates.insert(*id, (ingress, *candidate, *expires));
+                let mut staged = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let candidate = socket_address(entry.family, entry.port, entry.ip)?;
+                    if entry.transport != 1
+                        || !self.neighbors[&ingress].endpoints.contains_key(&candidate)
+                    {
+                        return Err(Error::Invalid("BAD_CANDIDATE"));
+                    }
+                    staged.push(((ingress, entry.id), (candidate, e.expires)));
+                }
+                let added = staged
+                    .iter()
+                    .filter(|(key, _)| !self.candidates.contains_key(key))
+                    .count();
+                if self.candidates.len() + added > 128 {
+                    return Err(Error::Invalid("CANDIDATE_RESOURCE_LIMITED"));
+                }
+                self.candidates.extend(staged);
                 Ok(Vec::new())
             }
             Payload::Signal { .. } | Payload::SessionReady { .. } => {
@@ -849,7 +878,9 @@ impl Node {
     }
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
         match &e.payload {
-            Payload::Signal { id, step, noise } => {
+            Payload::Signal {
+                id, step, noise, ..
+            } => {
                 if self.sessions.len() >= MAX_SESSIONS {
                     return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
                 }
@@ -883,6 +914,7 @@ impl Node {
                         Payload::Signal {
                             id: *id,
                             step: 2,
+                            cookie: [0; 16],
                             noise,
                         }
                     }
@@ -908,6 +940,7 @@ impl Node {
                         Payload::Signal {
                             id: *id,
                             step: 3,
+                            cookie: [0; 16],
                             noise,
                         }
                     }
@@ -926,30 +959,55 @@ impl Node {
                         state.read(noise, &self.trust, wall)?;
                         let session = state.finish(now / 1000)?;
                         let epoch = session.epoch;
+                        let hash = session.hash;
                         self.sessions.insert((e.origin, epoch), session);
-                        self.preferred.insert(e.origin, epoch);
-                        Payload::SessionReady { id: *id, epoch }
+                        h.expected_epoch = Some(epoch);
+                        self.handshakes.insert(*id, h);
+                        Payload::SessionReady {
+                            id: *id,
+                            epoch,
+                            hash,
+                            data_version: 1,
+                            control_version: 1,
+                        }
                     }
                     _ => return Err(Error::Invalid("BAD_SIGNAL_STEP")),
                 };
                 let next = self.route_next(e.origin)?;
                 Ok(vec![self.send_new(next, e.origin, &response, wall, now)?])
             }
-            Payload::SessionReady { id, epoch } => {
+            Payload::SessionReady {
+                id,
+                epoch,
+                hash,
+                data_version,
+                control_version,
+            } => {
                 let h = self
                     .handshakes
                     .get(id)
                     .ok_or(Error::Invalid("UNSOLICITED_SESSION_READY"))?;
                 if h.peer != e.origin
-                    || !h.initiator
                     || h.expected_epoch != Some(*epoch)
                     || h.expires <= now
+                    || *data_version != 1
+                    || *control_version != 1
+                    || !self
+                        .sessions
+                        .get(&(e.origin, *epoch))
+                        .is_some_and(|session| session.hash == *hash)
                 {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
                 }
+                let confirm = h.initiator;
                 self.preferred.insert(e.origin, *epoch);
                 self.handshakes.remove(id);
-                Ok(Vec::new())
+                if confirm {
+                    let next = self.route_next(e.origin)?;
+                    Ok(vec![self.send_new(next, e.origin, &e.payload, wall, now)?])
+                } else {
+                    Ok(Vec::new())
+                }
             }
             _ => Err(Error::Invalid("BAD_SIGNAL")),
         }
@@ -1007,7 +1065,7 @@ impl Node {
             }
         }
         self.challenges.retain(|_, c| c.expires > now);
-        self.candidates.retain(|_, (_, _, e)| *e > wall);
+        self.candidates.retain(|_, (_, expires)| *expires > wall);
         self.responses.retain(|_, c| c.expires > wall);
         // Keep old keys while labels or source paths still reference their Epoch.
         let mut needed = BTreeSet::new();
@@ -1058,6 +1116,31 @@ impl Node {
             self.stats.last_drop
         )
     }
+}
+
+fn address_fields(address: SocketAddr) -> (u8, u16, [u8; 16]) {
+    match address.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let mut bytes = [0; 16];
+            bytes[12..].copy_from_slice(&ip.octets());
+            (4, address.port(), bytes)
+        }
+        std::net::IpAddr::V6(ip) => (6, address.port(), ip.octets()),
+    }
+}
+
+fn socket_address(family: u8, port: u16, ip: [u8; 16]) -> Result<SocketAddr> {
+    let ip = match family {
+        4 if ip[..12] == [0; 12] => std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+            <[u8; 4]>::try_from(&ip[12..]).expect("fixed size"),
+        )),
+        6 => std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)),
+        _ => return Err(Error::Invalid("BAD_CANDIDATE_ADDRESS")),
+    };
+    if port == 0 {
+        return Err(Error::Invalid("BAD_CANDIDATE_PORT"));
+    }
+    Ok(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]

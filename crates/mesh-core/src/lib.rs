@@ -17,6 +17,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("wire: {0:?}")]
     Wire(mesh_wire::WireError),
+    #[error("control: {0}")]
+    Control(#[from] mesh_wire::control::ControlError),
     #[error("Noise: {0}")]
     Noise(#[from] snow::Error),
     #[error("I/O: {0}")]
