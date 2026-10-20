@@ -635,6 +635,12 @@ fn isolation_verdict(
     })
 }
 
+/// Minimal wrapper for the isolated-pair mode: the same guard verdict plus its actual JSON form,
+/// so the pair reports the values this module really read instead of trusting the environment.
+pub(super) fn guard_isolation() -> Result<Value, &'static str> {
+    read_isolation().map(|isolation| isolation.json())
+}
+
 fn read_isolation() -> Result<Isolation, &'static str> {
     let uid_map =
         std::fs::read_to_string("/proc/self/uid_map").map_err(|_| "UID_MAP_UNREADABLE")?;

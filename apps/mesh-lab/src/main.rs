@@ -5,7 +5,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// `nat_stun` is a binary-only measurement entry: it is never a `SCENARIOS` loopback scenario.
+// `nat_stun` and `nat_peer` are binary-only real-network entries: neither is a `SCENARIOS`
+// loopback scenario, and `nat_peer` is one process of an externally held pair.
+mod peer;
 mod probe;
 
 #[global_allocator]
@@ -37,9 +39,16 @@ fn main() -> std::process::ExitCode {
         println!("{}", probe.line());
         return probe.exit_code();
     }
+    // One half of the controlled single-NAT pair; the harness owns the other half, the stdin
+    // config and the deadline wrapper.
+    if name == "nat_peer" {
+        let pair = peer::run();
+        println!("{}", pair.line());
+        return std::process::ExitCode::from(pair.exit_code());
+    }
     if name != "all" && !SCENARIOS.contains(&name) {
         eprintln!(
-            "usage: mesh-lab [--json] [all|nat_stun|{}]",
+            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|{}]",
             SCENARIOS.join("|")
         );
         return std::process::ExitCode::from(2);

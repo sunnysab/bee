@@ -35,10 +35,22 @@ still not mesh traversal (`mesh_protocol_tested` stays false). The artifact path
 `$CARGO_TARGET_DIR/debug/mesh-lab` or `target/debug/mesh-lab`; when it is missing
 the run is BLOCKED before any child exists.
 
+`--matrix --mesh-pair` swaps the Node stage for the frozen single-NAT
+routed-peer experiment: after the same Python four-axis client exits, the lab must
+prove itself again from a live observer snapshot plus the NAT trace, and only then
+do two `mesh-lab --json nat_peer` Actors join the client and observer namespaces,
+exchange their bootstrap public keys in memory and carry 8+8 HopAuth DATA packets.
+It is mutually exclusive with `--node-stun`. `mesh_protocol_tested` on a cell is
+true only when both Actors really started, the scope is fixed to
+`single_nat_routed_peer_only`, full M3 stays NOT_TESTED and both public
+permissions stay false. The artifact is the same fixed
+`$CARGO_TARGET_DIR/debug/mesh-lab`; a missing one is BLOCKED before any child.
+
 `--self-test` checks the pure gates, the report schema, the strict STUN/judging
-helpers, the Node artifact gate and the allocator against fake sockets. It opens
-no namespace, no network and no process. The full matrix is bounded per cell but
-takes a while; give the outer call a generous `timeout` (600s is plenty).
+helpers, the Node artifact gate, the mesh-pair judges and the allocator against
+fake sockets. It opens no namespace, no network and no process. The full matrix
+is bounded per cell but takes a while; give the outer call a generous `timeout`
+(600s is plenty).
 """
 import argparse
 import contextlib
@@ -57,6 +69,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,6 +141,53 @@ NODE_CHECKS = ('four_servers_observed', 'same_socket', 'same_local_addr',
 NODE_ENV_CHILD = 'MESH_LAB_NODE_NETNS_INODE'
 NODE_ENV_PARENT = 'MESH_LAB_PARENT_NETNS_INODE'
 NODE_DEADLINE_MS = 3000
+# Mesh pair (`nat_peer`): one Actor per role, both real Nodes, both inside this cell.
+PAIR_ROLE_ENV = 'MESH_LAB_PAIR_ROLE'
+PAIR_ROLES = ('A', 'B')
+PAIR_CLIENT_HOLDER = 'client'
+PAIR_OBSERVER_HOLDER = 'observer'
+PAIR_B_ENDPOINT = (OBSERVER_A, 47777)
+PAIR_NETWORK_ID_BYTES = 32
+PAIR_NETWORK_ID_HEX = PAIR_NETWORK_ID_BYTES * 2
+PAIR_KEY_HEX = 64
+PAIR_CFG_MAX = 4096
+PAIR_READY_MAX = 512
+PAIR_BUSINESS_PACKETS = 8
+PAIR_DEADLINE_MS = 12_000  # the Actor's own total deadline
+PAIR_ALARM = 14  # exec wrapper: a last-resort kill, never a second fork
+PAIR_RESULT_TIMEOUT = PAIR_ALARM + 1  # outlives the wrapper so a partial result is read
+PAIR_OUTPUT_MAX = 64 << 10
+PAIR_TRACE_LINES = 4096  # bounded NAT trace accounting
+PAIR_TRACE_LINE = 512  # bounded NAT trace line length, in characters
+PAIR_TRACE_SETTLE = 1.0  # how long the trace may take to catch up before the ENV gate
+PAIR_TRACE_POLL = 0.05  # settle poll interval inside that bound
+PAIR_READY_TIMEOUT = 6  # per Actor, for its one bootstrap ready line
+PAIR_MIN_REMAINING = 15  # of the observer's 19s alarm, before any Actor may start
+PAIR_CELL_REGISTRATIONS = 8  # 3 holders + NAT + observer + client + A + B
+PAIR_CELL_PEAK = 7  # the client is reaped before both Actors exist
+PAIR_SCOPE = 'single_nat_routed_peer_only'
+PAIR_MODE = 'HOP_AUTH'
+PAIR_COUNTS = ('sent', 'received', 'unique_sent_counters',
+               'unique_received_sequences', 'payload_verified')
+PAIR_RESULT_KEYS = (
+    'event', 'scenario_id', 'role', 'status', 'error_code', 'node_id', 'peer_node_id',
+    'session_epoch', 'neighbor_epoch', 'session_count', 'neighbor_ready', 'path_active',
+    'mode', 'sent', 'received', 'unique_sent_counters', 'counter_contiguous',
+    'unique_received_sequences', 'payload_verified', 'epoch_stable', 'elapsed_ms',
+    'socket', 'local_addr', 'observations', 'stats', 'isolation',
+)
+PAIR_READY_KEYS = frozenset(('event', 'scenario_id', 'role', 'public_key_hex'))
+PAIR_BOUND_KEYS = frozenset(('event', 'scenario_id', 'role', 'socket', 'local_addr',
+                            'isolation'))
+PAIR_ZERO_STATS = ('errors', 'error_count', 'failures')
+# A's four bootstrap STUN observations are the only environment traffic the mesh
+# stage may add; neither Actor retries STUN, so more than one is unexplained.
+PAIR_STUN_DELTA_PER_SERVER = 1
+HEX_DIGITS = frozenset('0123456789abcdef')
+TRACE_COUNTERS = ('mapped', 'inbound_passed', 'inbound_dropped', 'outbound_dropped')
+OBSERVER_SNAPSHOT_KEY = b'S'  # the one fixed stdin byte that asks for a live snapshot
+OBSERVER_SNAPSHOT_TIMEOUT = 2
+OBSERVER_LINE_MAX = 4096
 CLIENT_BUDGET = 16.0  # soft budget the client worker plans inside its alarm
 STUN_TIMEOUT = 0.6
 FILTER_WINDOW = 1.2
@@ -146,13 +206,14 @@ REPORT_KEYS = (
     'mesh_protocol_tested', 'latency_ms', 'throughput_bytes_per_second',
     'controlled_public_relay_test_allowed', 'public_deployment_allowed',
     'cleanup_complete', 'host_network_mutated', 'node_stun_requested', 'node_stun',
-    'reason',
+    'mesh_pair_requested', 'mesh_pair', 'reason',
 )
 CELL_KEYS = (
     'profile', 'mapping', 'filtering', 'allocator', 'status', 'classification',
     'preflight', 'mapping_observation', 'filtering_observation',
     'allocation_observation', 'axis_selfcheck', 'namespaces', 'setup',
-    'nat_trace', 'cleanup', 'node_stun_requested', 'node_stun', 'reason',
+    'nat_trace', 'cleanup', 'node_stun_requested', 'node_stun',
+    'mesh_pair_requested', 'mesh_pair', 'mesh_protocol_tested', 'reason',
 )
 # Counters and state fields a STUN-only run must leave at zero; a single nonzero
 # value means the probe touched authorization or business state.
@@ -206,6 +267,22 @@ NODE_SOURCE = (
     'os.execve(binary, [binary, "--json", "nat_stun"], env)\n'
 )
 
+# One mesh-pair Actor: the same shape as the Node wrapper, but it also sets the role
+# fact and runs the fixed `nat_peer` mode. The two owned netns inodes come from the
+# holder this Actor joins, so no Actor can be talked into another namespace. The
+# Actor itself prints `ready`, then `bound` and `result` on its own stdout.
+PAIR_SOURCE = (
+    'import os, signal, sys\n'
+    'binary, alarm, role, child, parent = sys.argv[1:6]\n'
+    'signal.signal(signal.SIGALRM, signal.SIG_DFL)\n'
+    'signal.alarm(int(alarm))\n'
+    'env = dict(os.environ)\n'
+    f'env["{PAIR_ROLE_ENV}"] = role\n'
+    f'env["{NODE_ENV_CHILD}"] = child\n'
+    f'env["{NODE_ENV_PARENT}"] = parent\n'
+    'os.execve(binary, [binary, "--json", "nat_peer"], env)\n'
+)
+
 # Kernel settings for the NAT child only. Fixed /proc/sys paths, no CLI tool,
 # no write outside the child whose inode was verified as owned a moment ago.
 # The TUN device only exists once the NAT process opened it, so its reverse-path
@@ -241,6 +318,9 @@ TUN_SYSCTL_SOURCE = (
 _HELD = []
 _ALARM = {}
 _PROGRESS = {}
+# Bytes already read from a raw worker fd, keyed by process identity. Both the
+# snapshot reader and the result reader replay from here, in order.
+_READ_BUFFER = {}
 
 
 def rearm_worker_alarm():
@@ -396,11 +476,12 @@ def filtering_trace(received, sent, served, trace, expected):
     allowed = filtering_expected(expected)
     drops = sum(count for label, count in sent.items() if label not in allowed)
     passes = sum(served.values()) + sum(received.values())
-    return {'ok': trace is not None and trace['inbound_dropped'] == drops
-            and trace['inbound_passed'] == passes,
+    ok = (isinstance(trace, dict) and trace.get('inbound_dropped') == drops
+          and trace.get('inbound_passed') == passes)
+    return {'ok': ok,
             'expected_forbidden_sends': drops, 'expected_delivered': passes,
-            'actual_dropped': trace['inbound_dropped'] if trace else None,
-            'actual_passed': trace['inbound_passed'] if trace else None}
+            'actual_dropped': trace.get('inbound_dropped') if isinstance(trace, dict) else None,
+            'actual_passed': trace.get('inbound_passed') if isinstance(trace, dict) else None}
 
 
 def allocation_summary(observations, allocator):
@@ -803,8 +884,16 @@ def worker_observer(cfg):
                 continue
             for item in ready:
                 if item is stdin:
-                    if not stdin.read(1):
+                    key = stdin.read(1)
+                    if not key:
                         raise SystemExit(0)
+                    # The one fixed local snapshot request: the live counters, then keep
+                    # serving. Anything else on stdin is ignored; EOF still ends the worker.
+                    if key == OBSERVER_SNAPSHOT_KEY:
+                        print(json.dumps({'event': 'snapshot', 'stun': served,
+                                          'filtering': {'opens': opens, 'sent': sent,
+                                                        'sent_total': sum(sent.values())}}),
+                              flush=True)
                     continue
                 host, port = item.getsockname()[:2]
                 try:
@@ -840,7 +929,7 @@ def worker_observer(cfg):
     finally:
         for sock in sockets.values():
             sock.close()
-        print(json.dumps({'role': 'observer', 'stun': served,
+        print(json.dumps({'event': 'final', 'role': 'observer', 'stun': served,
                           'filtering': {'opens': opens, 'sent': sent,
                                         'sent_total': sum(sent.values())}}), flush=True)
 
@@ -868,6 +957,9 @@ def base_report(mode):
             'processes_per_cell': PROCESSES_PER_CELL,
             'max_processes_per_cell': NODE_PROCESSES_PER_CELL,
             'peak_concurrent_per_cell': PROCESSES_PER_CELL,
+            'mesh_pair_processes_per_cell': PAIR_CELL_REGISTRATIONS,
+            'mesh_pair_peak_concurrent_per_cell': PAIR_CELL_PEAK,
+            'mesh_pair_scope_when_measured': PAIR_SCOPE,
             'client_subnet': CLIENT_CIDR,
             'nat_lan': NAT_LAN_CIDR,
             'nat_public': NAT_PUBLIC + '/24',
@@ -900,6 +992,9 @@ def base_report(mode):
         'node_stun_requested': False,
         'node_stun': {'requested': False, 'binary': None, 'status': 'NOT_TESTED',
                       'reason': None},
+        'mesh_pair_requested': False,
+        'mesh_pair': {'requested': False, 'binary': None, 'status': 'NOT_TESTED',
+                      'reason': None, 'scope': None, 'cells_ran': 0, 'cells_passed': 0},
         'reason': None,
     }
 
@@ -916,6 +1011,9 @@ def empty_cell(profile, status, classification, reason):
                  'classification': classification, 'reason': reason,
                  'node_stun_requested': False,
                  'node_stun': node_state(False, 'NOT_REQUESTED'),
+                 'mesh_pair_requested': False,
+                 'mesh_pair': pair_state(False, 'NOT_REQUESTED'),
+                 'mesh_protocol_tested': False,
                  'preflight': {'executed': False}})
     return cell
 
@@ -927,10 +1025,16 @@ def validate_report(report):
             errors.append(f'missing key {key}')
     if report.get('status') not in EXIT:
         errors.append('status is not one of PASS/FAIL/BLOCKED/NOT_TESTED')
-    for key in ('host_network_mutated', 'mesh_protocol_tested',
+    for key in ('host_network_mutated',
                 'controlled_public_relay_test_allowed', 'public_deployment_allowed'):
         if report.get(key) is not False:
             errors.append(f'{key} must stay false')
+    # `mesh_protocol_tested` is the one flag a mesh-pair run may raise, and only to
+    # true: the default and `--node-stun` modes must report false.
+    if report.get('mesh_protocol_tested') not in (True, False):
+        errors.append('mesh_protocol_tested must be a boolean')
+    elif report['mesh_protocol_tested'] is True and not report.get('mesh_pair_requested'):
+        errors.append('mesh_protocol_tested is true without a requested mesh-pair run')
     if report.get('latency_ms') is not None:
         errors.append('latency_ms must stay null (never measured here)')
     if report.get('throughput_bytes_per_second') is not None:
@@ -947,6 +1051,12 @@ def validate_report(report):
         errors.append('node_stun must be an object')
     elif report['node_stun'].get('requested') != report['node_stun_requested']:
         errors.append('node_stun.requested disagrees with node_stun_requested')
+    if not isinstance(report.get('mesh_pair_requested'), bool):
+        errors.append('mesh_pair_requested must be a boolean')
+    if not isinstance(report.get('mesh_pair'), dict):
+        errors.append('mesh_pair must be an object')
+    elif report['mesh_pair'].get('requested') != report['mesh_pair_requested']:
+        errors.append('mesh_pair.requested disagrees with mesh_pair_requested')
     cells = report.get('cells')
     if not isinstance(cells, list):
         errors.append('cells must be a list')
@@ -963,11 +1073,76 @@ def validate_report(report):
             errors.append(f'cell {profile!r} has an unknown status')
         if cell.get('status') == 'PASS' and cell.get('classification') is not None:
             errors.append(f'cell {profile!r} passed with a classification')
-        # A FAIL is INVALID_LAB unless the lab was proven and only the Rust Node failed.
+    # A FAIL is INVALID_LAB unless the lab was proven and only the Rust Node or the
+    # mesh pair failed.
         if cell.get('status') == 'FAIL' and cell.get('classification') not in (
-                'INVALID_LAB', 'NODE_STUN_FAILED'):
-            errors.append(f'cell {profile!r} failed without INVALID_LAB or NODE_STUN_FAILED')
+                'INVALID_LAB', 'NODE_STUN_FAILED', 'MESH_PAIR_FAILED'):
+            errors.append(f'cell {profile!r} failed without a known classification')
         errors.extend(validate_node_stun(cell))
+        errors.extend(validate_mesh_pair(cell))
+    return errors
+
+
+def validate_mesh_pair(cell):
+    """`mesh_protocol_tested` records a real attempt, never a success claim.
+
+    It may be true while the cell FAILs: a proven lab whose Actors really started the
+    protocol and then failed is still an attempt, and the status/classification carry
+    the failure. It must stay false when the lab itself was invalid, when a guard or
+    setup step refused the context, and in every mode that runs no Actor at all.
+    """
+    errors = []
+    profile = cell.get('profile')
+    pair = cell.get('mesh_pair')
+    requested = cell.get('mesh_pair_requested')
+    if not isinstance(requested, bool):
+        return [f'cell {profile!r} mesh_pair_requested is not a boolean']
+    if not isinstance(pair, dict):
+        return [f'cell {profile!r} mesh_pair is not an object']
+    if pair.get('requested') != requested:
+        errors.append(f'cell {profile!r} mesh_pair.requested disagrees with the cell flag')
+    tested = cell.get('mesh_protocol_tested')
+    if not isinstance(tested, bool):
+        return errors + [f'cell {profile!r} mesh_protocol_tested is not a boolean']
+    status = cell.get('status')
+    classification = cell.get('classification')
+    proven = (pair.get('env') or {}).get('pre', {}).get('ok') is True
+    actual = any(isinstance(actor, dict) and actor.get('mesh_protocol_tested') is True
+                 for actor in (pair.get('actors') or {}).values())
+    attempted = bool(requested and pair.get('ran') and actual)
+    # The flag can only be raised by a real attempt in a lab the driver already proved.
+    if tested and not attempted:
+        errors.append(f'cell {profile!r} claims a mesh protocol test it never started')
+    if tested and not proven:
+        errors.append(f'cell {profile!r} claims a mesh protocol test over an unproven lab')
+    if tested and pair.get('stage') == 'guard':
+        errors.append(f'cell {profile!r} claims a mesh protocol test it never reached')
+    if tested and status == 'PASS' and pair.get('status') != 'PASS':
+        errors.append(f'cell {profile!r} claims a tested PASS the mesh stage did not reach')
+    if tested and status == 'FAIL' and not (classification == 'MESH_PAIR_FAILED'
+            or (classification == 'INVALID_LAB' and pair.get('stage') == 'environment')):
+        errors.append(f'cell {profile!r} tested the protocol but filed the failure as '
+                      f'{classification!r}')
+    # The converse: a real protocol failure in a proven lab must not hide the attempt.
+    if attempted and proven and pair.get('stage') == 'protocol' and not tested:
+        errors.append(f'cell {profile!r} ran the protocol in a proven lab but did not record it')
+    if pair.get('ran') and not requested:
+        errors.append(f'cell {profile!r} ran Actors it never requested')
+    if pair.get('ran') != bool(pair.get('actors')):
+        errors.append(f'cell {profile!r} disagrees about whether the Actors started')
+    if requested and status == 'PASS' and (pair.get('status') != 'PASS' or not tested):
+        errors.append(f'cell {profile!r} passed without a passing mesh stage')
+    if not requested and pair.get('scope') is not None:
+        errors.append(f'cell {profile!r} claims a mesh scope it never measured')
+    if pair.get('scope') not in (None, PAIR_SCOPE):
+        errors.append(f'cell {profile!r} reports the mesh scope {pair.get("scope")!r}')
+    # A mesh failure must carry the stage that failed, so the classification echoes it.
+    if pair.get('status') == 'FAIL' and pair.get('stage') not in ('environment', 'protocol',
+                                                                 'guard'):
+        errors.append(f'cell {profile!r} failed the mesh stage without saying where')
+    if status == 'PASS' and pair.get('status') not in ('PASS', 'NOT_TESTED',
+                                                       'NOT_REQUESTED'):
+        errors.append(f'cell {profile!r} passed with a failed mesh stage')
     return errors
 
 
@@ -1064,10 +1239,12 @@ def read_result(process, label, timeout):
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         raise FIXTURE.Failure(f'{label} worker produced no result within {timeout:.0f}s')
+    # Bytes an earlier raw-fd read already took are replayed first, in order.
+    text = take_buffer(process).decode('utf-8', 'replace')
     try:
-        text = process.stdout.read() or ''
+        text += process.stdout.read() or ''
     except (OSError, ValueError):
-        text = ''
+        pass
     for line in reversed(text.splitlines()):
         if line.lstrip().startswith('{'):
             try:
@@ -1176,12 +1353,7 @@ def cell_configs(mapping, filtering, allocator):
 
 
 def nat_trace(process):
-    """Summarize the NAT's own lines after it exited.
-
-    shortcut: the trace is read only after the worker is reaped, so a very chatty
-    NAT could fill its pipe; a cell emits well under a hundred lines, upgrade to a
-    bounded reader thread if that ever changes.
-    """
+    """Summarize the NAT's own lines after it exited (used only by the ENV-free smoke test)."""
     if process is None or process.poll() is None:
         return None
     try:
@@ -1289,6 +1461,303 @@ def observer_stage_ok(elapsed, alarm=WORKER_ALARM, node_need=NODE_STUN_ALARM):
     return alarm - elapsed >= node_need + 1
 
 
+class TraceReader:
+    """Bounded accounting of the NAT's own stdout while the cell still runs.
+
+    The NAT is the only writer, so one reader thread drains it and keeps four
+    counters plus a short error list; no line body, payload or address is stored.
+    `shortcut`: a line over the length bound or past the line bound is counted as
+    an error instead of being stored, upgrade if the trace ever needs bodies.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._counts = dict.fromkeys(TRACE_COUNTERS, 0)
+        self._errors = []
+        self._lines = 0
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+        return self
+
+    def _note(self, message):
+        if len(self._errors) < 8 and message not in self._errors:
+            self._errors.append(message)
+
+    def _pump(self):
+        try:
+            while True:
+                line = self._stream.readline(PAIR_TRACE_LINE + 1)
+                if not line:
+                    return
+                self.account(line)
+                if not self.snapshot()['complete']:
+                    return
+        except (OSError, ValueError) as exc:
+            self._note(f'trace stream unreadable: {type(exc).__name__}')
+
+    def account(self, line):
+        """Pure per-line accounting, so the bounds are testable without a process."""
+        with self._lock:
+            self._lines += 1
+            if len(line) > PAIR_TRACE_LINE:
+                self._note(f'trace line exceeded {PAIR_TRACE_LINE:d} chars')
+                return
+            if self._lines > PAIR_TRACE_LINES:
+                self._note(f'trace exceeded {PAIR_TRACE_LINES:d} lines')
+                return
+            if ' map ' in line:
+                self._counts['mapped'] += 1
+            if ' PASS inbound' in line:
+                self._counts['inbound_passed'] += 1
+            if ' DROP inbound' in line:
+                self._counts['inbound_dropped'] += 1
+            if ' DROP outbound' in line:
+                self._counts['outbound_dropped'] += 1
+
+    def snapshot(self):
+        with self._lock:
+            return {'counts': dict(self._counts), 'lines': self._lines,
+                    'errors': list(self._errors), 'complete': not self._errors}
+
+    def stop(self):
+        """Bounded join: a reader that will not finish is reported, never waited on."""
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=1.0)
+        return not self._thread.is_alive()
+
+
+def trace_settle(reader, budget=PAIR_TRACE_SETTLE):
+    """Wait at most `budget` for the trace counters to stop moving.
+
+    Two equal consecutive samples mean every line the NAT already wrote has been
+    accounted, so the ENV judgement compares settled numbers.
+    """
+    deadline = time.monotonic() + budget
+    previous = reader.snapshot()
+    while time.monotonic() < deadline:
+        time.sleep(PAIR_TRACE_POLL)
+        current = reader.snapshot()
+        if current['counts'] == previous['counts'] and current['lines'] == previous['lines']:
+            return dict(current, settled=True)
+        previous = current
+    return dict(reader.snapshot(), settled=False)
+
+
+def pair_trace_verdict(trace):
+    """A settled, error-free trace of this cell is the only usable one."""
+    if not isinstance(trace, dict):
+        return {'ok': False, 'problems': ['no NAT trace snapshot'], 'inbound_passed': None,
+                'inbound_dropped': None, 'mapped': None}
+    problems = list(trace.get('errors') or [])
+    if trace.get('settled') is not True:
+        problems.append('the NAT trace did not settle inside its 1s budget')
+    counts = trace.get('counts') or {}
+    return {'ok': not problems, 'problems': problems,
+            'inbound_passed': counts.get('inbound_passed'),
+            'inbound_dropped': counts.get('inbound_dropped'),
+            'mapped': counts.get('mapped'),
+            'outbound_dropped': counts.get('outbound_dropped'),
+            'lines': trace.get('lines')}
+
+
+def read_marker(process, label, timeout, limit):
+    """One bounded line from a still-running worker (the observer snapshot).
+
+    Read from the raw fd rather than through the buffered `stdout`, so a line that
+    `select` reports cannot already be sitting in an unselectable user buffer.
+    """
+    key = id(process)
+    deadline = time.monotonic() + timeout
+    while True:
+        buffered = _READ_BUFFER.get(key, b'')
+        if b'\n' in buffered:
+            line, _sep, rest = buffered.partition(b'\n')
+            _READ_BUFFER[key] = rest
+            if len(line) + 1 > limit:
+                raise FIXTURE.Failure(f'{label} answer exceeds {limit:d} characters')
+            return line.decode('utf-8', 'replace') + '\n'
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FIXTURE.Failure(f'{label} produced no answer within {timeout:.0f}s')
+        ready, _, _ = select.select([process.stdout.fileno()], [], [], remaining)
+        if not ready:
+            continue
+        chunk = os.read(process.stdout.fileno(), 4096)
+        if not chunk:
+            raise FIXTURE.Failure(f'{label} exited before answering: '
+                                  f'{FIXTURE.stderr_tail(process)}')
+        if len(buffered) + len(chunk) > limit + 1:
+            raise FIXTURE.Failure(f'{label} answer exceeds {limit:d} characters')
+        _READ_BUFFER[key] = buffered + chunk
+
+
+def observer_snapshot(process):
+    """Ask the live observer for its counters, then keep it serving."""
+    verdict = {'event': None, 'complete': False, 'stun': {}, 'filtering': {},
+               'problems': []}
+    try:
+        process.stdin.write(OBSERVER_SNAPSHOT_KEY.decode())
+        process.stdin.flush()
+        line = read_marker(process, 'observer snapshot', OBSERVER_SNAPSHOT_TIMEOUT,
+                           OBSERVER_LINE_MAX)
+        record = json.loads(line)
+    except (OSError, ValueError) as exc:
+        verdict['problems'].append(f'no readable observer snapshot: {type(exc).__name__}')
+        return verdict
+    if not isinstance(record, dict) or record.get('event') != 'snapshot':
+        verdict['problems'].append('the observer did not answer with a snapshot event')
+        return verdict
+    stun = record.get('stun') if isinstance(record.get('stun'), dict) else None
+    filtering = record.get('filtering') if isinstance(record.get('filtering'), dict) else None
+    if stun is None or filtering is None:
+        verdict['problems'].append('the observer snapshot misses its counters')
+        return verdict
+    if not all(type(value) is int and value >= 0 for value in stun.values()):
+        verdict['problems'].append('the observer snapshot has a non-count STUN value')
+    # The snapshot must describe this cell's four listeners and nothing else.
+    if set(stun) != {f'{host}:{port:d}' for host, port in DESTS}:
+        verdict['problems'].append(f'the observer snapshot lists {sorted(stun)!r}')
+    verdict.update(event='snapshot', complete=not verdict['problems'],
+                   stun=stun, filtering=filtering)
+    return verdict
+
+
+def holder_alive(holder):
+    """The owned holder is still the same live namespace before an Actor joins it."""
+    return (holder is not None and holder['process'].poll() is None
+            and FIXTURE.netns_inode(holder['pid']) == holder['inode'])
+
+
+def pair_stun_verdict(record, role, mapping):
+    """The four same-socket STUN facts A must have produced, re-derived here.
+
+    B is not a STUN prober: its observation list must stay empty and its actual
+    local address must be the fixed routed bootstrap endpoint instead.
+    """
+    problems = []
+    if record.get('socket') != NODE_SOCKET:
+        problems.append(f'{role} reported socket {record.get("socket")!r}, not {NODE_SOCKET:d}')
+    local = record.get('local_addr')
+    try:
+        host, port = local.rsplit(':', 1)
+        port = int(port)
+        valid_local = 1 <= port <= 65535
+    except (AttributeError, TypeError, ValueError):
+        host, port, valid_local = None, None, False
+    observations = record.get('observations')
+    if not isinstance(observations, list):
+        problems.append(f'{role} reported no observation list')
+        observations = []
+    if role == 'B':
+        if any((record.get('stats') or {}).get(key) != 0 for key in ('stun_requests', 'stun_replies')):
+            problems.append('B must not issue STUN requests')
+        if not valid_local or host != OBSERVER_A or port != PAIR_B_ENDPOINT[1]:
+            problems.append(f'B local_addr {local!r} is not the fixed routed endpoint')
+        if observations:
+            problems.append('B is not a STUN prober but listed observations')
+        return {'ok': not problems, 'problems': problems, 'external_ports': []}
+    if not valid_local or host != CLIENT_IP:
+        problems.append(f'A local_addr {local!r} is not a socket on {CLIENT_IP}')
+    if len(observations) != len(DESTS):
+        problems.append(f'A listed {len(observations):d} observations, expected {len(DESTS):d}')
+    elapsed = record.get('elapsed_ms')
+    seen = set()
+    ports = []
+    for entry in observations:
+        if not isinstance(entry, dict):
+            problems.append('A observation is not an object')
+            continue
+        server = entry.get('server')
+        seen.add(server)
+        if entry.get('socket') != NODE_SOCKET:
+            problems.append(f'A observation from socket {entry.get("socket")!r}')
+        if entry.get('local_addr') != local:
+            problems.append(f'A observation local_addr {entry.get("local_addr")!r} '
+                            f'is not the reported {local!r}')
+        if entry.get('request_sent') is not True or entry.get('error') is not None:
+            problems.append(f'A observation for {server!r} has no successful request')
+        external = entry.get('external_addr')
+        try:
+            ext_host, ext_port = external.rsplit(':', 1)
+            valid = (ipaddress.ip_address(ext_host) == ipaddress.ip_address(NAT_PUBLIC)
+                     and 1 <= int(ext_port) <= 65535)
+        except (AttributeError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            problems.append(f'A observation for {server!r} reports {external!r}, '
+                            'not the NAT public endpoint')
+        else:
+            ports.append(int(ext_port))
+        at, expiry = entry.get('observed_at_ms'), entry.get('expires_at_ms')
+        if type(at) is not int or type(expiry) is not int or type(elapsed) is not int \
+                or not 0 <= at <= elapsed < expiry:
+            problems.append('A observation timestamps are not live at completion')
+    if seen != {f'{host}:{port:d}' for host, port in DESTS}:
+        problems.append(f'A did not observe exactly the four real servers: {sorted(seen)!r}')
+    # The contract fixes A's own transaction accounting: four requests, four replies.
+    stats = record.get('stats') if isinstance(record.get('stats'), dict) else {}
+    if stats.get('stun_requests') != len(DESTS) or stats.get('stun_replies') != len(DESTS):
+        problems.append(f'A counted {stats.get("stun_requests")!r} requests and '
+                        f'{stats.get("stun_replies")!r} replies, expected {len(DESTS):d} and '
+                        f'{len(DESTS):d}')
+    verdict = mapping_verdict(ports, mapping) if len(ports) == len(DESTS) else {
+        'ok': False, 'pattern': 'incomplete'}
+    if not verdict['ok']:
+        problems.append(f'A external ports {ports!r} do not show the cell mapping {mapping} '
+                        f'({verdict["pattern"]})')
+    return {'ok': not problems, 'problems': problems, 'external_ports': ports,
+            'mapping': verdict}
+
+
+def pair_isolation_verdict(record, child_inode, parent_inode):
+    """The Actor's actual guard facts; a missing record is never a soft pass.
+
+    `nat_peer` shares the frozen guard, so a report without its actual isolation
+    numbers cannot show which namespace it really bound in. The contract therefore
+    treats a missing record as a failure, not as "it must have relied on its guard".
+    """
+    isolation = record.get('isolation')
+    if isolation is None:
+        return {'ok': False, 'reported': False,
+                'problems': ['the Actor reported no actual isolation record']}
+    if not isinstance(isolation, dict):
+        return {'ok': False, 'reported': False,
+                'problems': ['the Actor isolation record is not an object']}
+    problems = []
+    if isolation.get('child_netns_inode') != child_inode:
+        problems.append(f'Actor child inode {isolation.get("child_netns_inode")!r} is not '
+                        f'this holder {child_inode:d}')
+    if isolation.get('own_netns_inode') != child_inode:
+        problems.append(f'Actor own inode {isolation.get("own_netns_inode")!r} is not its own '
+                        f'child {child_inode:d}')
+    if isolation.get('parent_netns_inode') != parent_inode:
+        problems.append(f'Actor parent inode {isolation.get("parent_netns_inode")!r} is not the '
+                        f'recorded parent {parent_inode:d}')
+    if isolation.get('uid_map_initial') is not False:
+        problems.append('the Actor did not prove a nested user namespace')
+    return {'ok': not problems, 'problems': problems, 'reported': True,
+            'child_netns_inode': isolation.get('child_netns_inode'),
+            'parent_netns_inode': isolation.get('parent_netns_inode')}
+
+
+def pair_cross_verdict(a, b):
+    """Both sides must agree on the E2E epoch and on each other's Node identity."""
+    problems = []
+    if not a.get('session_epoch') or a.get('session_epoch') != b.get('session_epoch'):
+        problems.append('the two Actors disagree on the E2E session epoch')
+    if a.get('node_id') != b.get('peer_node_id'):
+        problems.append('A node_id is not the peer_node_id B reported')
+    if b.get('node_id') != a.get('peer_node_id'):
+        problems.append('B node_id is not the peer_node_id A reported')
+    return {'ok': not problems, 'problems': problems,
+            'session_epoch': a.get('session_epoch') if not problems else None}
+
+
 def node_state(requested, status, reason=None, kind=None):
     """The one per-cell Node record; `ran` is true only for a process that really started."""
     status = status if status in EXIT else 'NOT_TESTED'
@@ -1369,8 +1838,8 @@ def run_node_stun(holders, parent_inode, artifact, state, mapping, spawn):
 def lab_proven(report):
     """Every independent environment axis, the NAT trace and the cleanup really passed.
 
-    A predicate over recorded evidence, so a Node defect can never be labelled
-    while any environment fact is still in doubt.
+    A predicate over recorded evidence, so a Node or Actor defect can never be
+    labelled while any environment fact is still in doubt.
     """
     cleanup = report.get('cleanup') or {}
     filtering = report.get('filtering_observation') or {}
@@ -1383,17 +1852,610 @@ def lab_proven(report):
         and cleanup.get('complete') is True)
 
 
-def run_cell(profile, parent_inode, node_artifact):
+def pair_hex(value, length):
+    """Only lowercase hex of exactly `length` characters is a key, id or network id."""
+    return (isinstance(value, str) and len(value) == length
+            and set(value) <= HEX_DIGITS)
+
+
+def pair_ready_verdict(line, role):
+    """Strictly judge the one bootstrap ready line; no raw line is ever archived."""
+    if not isinstance(line, str) or len(line) > PAIR_READY_MAX or not line.endswith('\n'):
+        return {'ok': False, 'problems': ['ready line is missing or over the length bound'],
+                'public_key_hex': None}
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return {'ok': False, 'problems': ['ready line is not JSON'], 'public_key_hex': None}
+    if not isinstance(record, dict):
+        return {'ok': False, 'problems': ['ready line is not an object'], 'public_key_hex': None}
+    problems = []
+    # The exact key set is the contract: an extra key is a reason to refuse, not to ignore.
+    if set(record) != PAIR_READY_KEYS:
+        problems.append(f'ready keys are {sorted(record)!r}')
+    if record.get('event') != 'ready':
+        problems.append(f'ready event is {record.get("event")!r}')
+    if record.get('scenario_id') != 'nat_peer':
+        problems.append(f'ready scenario_id is {record.get("scenario_id")!r}')
+    if record.get('role') != role:
+        problems.append(f'ready role is {record.get("role")!r}, not {role!r}')
+    key = record.get('public_key_hex')
+    if not pair_hex(key, PAIR_KEY_HEX):
+        problems.append('public_key_hex is not 64 lowercase hex characters')
+    return {'ok': not problems, 'problems': problems,
+            'public_key_hex': key if not problems else None}
+
+
+def pair_cfg(peer_key_hex, network_id_hex):
+    """The one <=4096B stdin document: exact keys, nothing command- or address-like."""
+    text = json.dumps({'peer_public_key_hex': peer_key_hex,
+                       'network_id_hex': network_id_hex})
+    if len(text.encode()) > PAIR_CFG_MAX:
+        raise FIXTURE.Failure('mesh-pair configuration exceeds its stdin bound')
+    return text
+
+
+def pair_network_id():
+    """A fresh random shared 32-byte lab identifier per cell; it is not a secret."""
+    return os.urandom(PAIR_NETWORK_ID_BYTES).hex()
+
+
+def pair_epoch(value):
+    """A public epoch identifier, or None. Never a key and never a raw payload."""
+    return value if isinstance(value, str) and value and set(value) <= HEX_DIGITS else None
+
+
+def pair_result_verdict(record, role, counts_expected):
+    """Judged from the record alone; the cross-role comparisons happen in the caller."""
+    if not isinstance(record, dict):
+        return {'ok': False, 'problems': ['result is not a JSON object']}
+    problems = []
+    missing = [key for key in PAIR_RESULT_KEYS if key not in record]
+    if missing:
+        problems.append(f'result misses {missing!r}')
+    if record.get('event') != 'result':
+        problems.append(f'result event is {record.get("event")!r}')
+    if record.get('scenario_id') != 'nat_peer':
+        problems.append(f'result scenario_id is {record.get("scenario_id")!r}')
+    if record.get('role') != role:
+        problems.append(f'result role is {record.get("role")!r}, not {role!r}')
+    if record.get('status') != 'PASS':
+        problems.append(f'result status is {record.get("status")!r}')
+    if record.get('error_code') is not None:
+        problems.append(f'result error_code is {record.get("error_code")!r}')
+    if record.get('mesh_protocol_tested') is not True:
+        problems.append('Actor PASS contains no actual protocol attempt')
+    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed'):
+        if record.get(key) is not False:
+            problems.append(f'Actor changed closed permission {key}')
+    if record.get('mode') != PAIR_MODE:
+        problems.append(f'result mode is {record.get("mode")!r}, not {PAIR_MODE!r}')
+    for key in PAIR_COUNTS:
+        if record.get(key) != counts_expected:
+            problems.append(f'result {key} is {record.get(key)!r}, not {counts_expected:d}')
+    for key in ('counter_contiguous', 'epoch_stable', 'neighbor_ready', 'path_active'):
+        if record.get(key) is not True:
+            problems.append(f'result {key} is {record.get(key)!r}')
+    for key, size in [('node_id', 64), ('peer_node_id', 64), ('session_epoch', 32), ('neighbor_epoch', 32)]:
+        if not pair_hex(record.get(key), size):
+            problems.append(f'result {key} is not a public hex identifier')
+    # The E2E epoch is the business epoch; a Neighbor epoch may never stand in for it.
+    if record.get('session_epoch') is not None \
+            and record.get('session_epoch') == record.get('neighbor_epoch'):
+        problems.append('result session_epoch equals neighbor_epoch')
+    if record.get('node_id') is not None and record.get('node_id') == record.get('peer_node_id'):
+        problems.append('result node_id equals peer_node_id')
+    if record.get('session_count') != 1:
+        problems.append(f'result session_count is {record.get("session_count")!r}, not 1')
+    elapsed = record.get('elapsed_ms')
+    if type(elapsed) is not int or not 0 <= elapsed <= PAIR_DEADLINE_MS:
+        problems.append(f'result elapsed_ms {elapsed!r} is outside the Actor deadline')
+    stats = record.get('stats') if isinstance(record.get('stats'), dict) else {}
+    for key in PAIR_ZERO_STATS:
+        if stats.get(key) not in (0, None):
+            problems.append(f'result stat {key} is {stats.get(key)!r}, not zero')
+    return {'ok': not problems, 'problems': problems}
+
+
+def pair_axes_verdict(client, mapping, allocator):
+    """The axis verdicts the finished Python client already settled."""
+    problems = []
+    observations = (client.get('mapping') or {}).get('observations') or []
+    verdict = mapping_verdict([entry.get('external_port') for entry in observations], mapping)
+    if not verdict['ok']:
+        problems.append(f'mapping {mapping} was not observed ({verdict["pattern"]})')
+    summary = (client.get('allocation') or {}).get('summary') or {}
+    if summary.get('ok') is not True:
+        problems.append(f'allocator {allocator} does not match its observation')
+    if (client.get('axis_selfcheck') or {}).get('ok') is not True:
+        problems.append(f'axis-selfcheck did not confirm {mapping}')
+    if client.get('error'):
+        problems.append(f'client worker error: {client["error"]}')
+    return {'ok': not problems, 'problems': problems}
+
+
+def pair_snapshot_verdict(snapshot, filtering):
+    """The observer's live snapshot must carry the same three-source evidence."""
+    if not isinstance(snapshot, dict):
+        return {'ok': False, 'problems': ['no live observer snapshot'], 'complete': False,
+                'sent': {}, 'stun': {}}
+    problems = list(snapshot.get('problems') or [])
+    if snapshot.get('complete') is not True:
+        problems.append('the observer snapshot did not arrive completely')
+    stun = snapshot.get('stun') or {}
+    if set(stun) != {f'{host}:{port:d}' for host, port in DESTS} or any(type(n) is not int or n < 1 for n in stun.values()):
+        problems.append('snapshot must include all four active listeners')
+    sent = ((snapshot.get('filtering') or {}).get('sent')) or {}
+    filtering_expected(filtering)  # Validate the profile; senders are identical for all filters.
+    for label in ('same_tuple', 'same_ip_other_port', 'other_ip'):
+        if sent.get(label, 0) < 1:
+            problems.append(f'the observer never sent the allowed source {label!r}')
+    return {'ok': not problems, 'problems': problems,
+            'complete': snapshot.get('complete') is True, 'sent': sent,
+            'stun': snapshot.get('stun') or {}}
+
+
+def pair_env_verdict(client, snapshot, trace, mapping, filtering, allocator):
+    """The pre-mesh gate: everything the original cell proved, re-derived live.
+
+    The observer snapshot and the NAT trace are crossed here against the finished
+    client result. Nothing about the later business packets can widen this:
+    `filtering_trace` only accepts exactly the counts the three sources explain.
+    """
+    axes = pair_axes_verdict(client, mapping, allocator)
+    live = pair_snapshot_verdict(snapshot, filtering)
+    received = (client.get('filtering') or {}).get('received') or {}
+    sent = live['sent']
+    filter_verdict = filtering_verdict(received, sent, filtering)
+    traced = filtering_trace(received, sent, live['stun'], trace, filtering)
+    problems = list(axes['problems']) + list(live['problems'])
+    if not filter_verdict['ok']:
+        problems.append(f'filtering {filtering} was not observed before the mesh stage '
+                        f'(received {received!r}, snapshot sent {sent!r})')
+    if not traced['ok']:
+        problems.append(f'the NAT trace does not corroborate the filtering counts ({traced!r})')
+    return {'ok': not problems, 'problems': problems, 'filtering': filter_verdict,
+            'trace': traced, 'received': received, 'sent': sent,
+            'stun': live['stun']}
+
+
+def environment_evidence(pair, observer, trace):
+    """Mesh traffic never enters the pre-mesh environment accounting equation."""
+    if pair.get('requested'):
+        env = pair.get('env') or {}
+        return env.get('snapshot') or {}, env.get('nat_trace')
+    return observer, trace
+
+
+def pair_post_verdict(before, after, trace_before=None, trace_after=None):
+    """Post-mesh totals, recorded separately and never folded into the ENV equation.
+
+    The ENV proof is the pre-mesh snapshot; this only checks that the business stage
+    did not quietly reuse the environment. The observer's filter-send counters must
+    not move at all, and the STUN delta is bounded by what A's four bootstrap
+    observations can explain, so an unexplained STUN caller is still caught. The
+    trace must stay readable and its counters may only grow.
+    """
+    problems = []
+    after = after if isinstance(after, dict) else {}
+    before = before if isinstance(before, dict) else {}
+    if after.get('complete') is not True:
+        problems.append('no complete post-mesh observer snapshot')
+    served_before = before.get('stun') or {}
+    served_after = after.get('stun') or {}
+    stun_delta = {key: served_after.get(key, 0) - served_before.get(key, 0)
+                  for key in served_before}
+    # Each server is queried at most once; failed Actors may leave a partial set.
+    plausible = (set(served_after) == set(served_before)
+                 and all(0 <= value <= PAIR_STUN_DELTA_PER_SERVER
+                         for value in stun_delta.values())
+                 and sum(stun_delta.values()) <= PAIR_STUN_DELTA_PER_SERVER * len(DESTS))
+    if not plausible:
+        problems.append(f'the business stage served {stun_delta!r} unexpected STUN requests')
+    filtering_stable = ((after.get('filtering') or {}).get('sent') or {}) == (
+        (before.get('filtering') or {}).get('sent') or {})
+    if not filtering_stable:
+        problems.append('the business stage changed the observer filter-send counters')
+    trace_before = trace_before if isinstance(trace_before, dict) else {}
+    trace_after = trace_after if isinstance(trace_after, dict) else {}
+    if not trace_after.get('complete'):
+        problems.append('the NAT trace did not stay readable across the mesh stage')
+    shrank = [key for key in TRACE_COUNTERS
+              if trace_after.get('counts', {}).get(key, 0)
+              < trace_before.get('counts', {}).get(key, 0)]
+    if shrank:
+        problems.append(f'the NAT trace counters went backwards: {shrank!r}')
+    return {'ok': not problems, 'problems': problems, 'stun_delta': stun_delta,
+            'stun_delta_plausible': plausible, 'filtering_stable': filtering_stable,
+            'nat_trace_business_delta': {
+                key: trace_after.get('counts', {}).get(key, 0)
+                - trace_before.get('counts', {}).get(key, 0)
+                for key in TRACE_COUNTERS}}
+
+
+def pair_lab_proven(env):
+    """Pre-mesh environment proof plus a clean post-mesh total."""
+    return bool((env.get('pre') or {}).get('ok') is True
+                and (env.get('post') or {}).get('ok') is True)
+
+
+def pair_state(requested, status, reason=None, stage=None):
+    """The one per-cell mesh-pair record; `ran` is true only for started Actors."""
+    return {'requested': requested, 'ran': False,
+            'status': status if status in EXIT else 'NOT_TESTED', 'stage': stage,
+            'reason': reason, 'scope': None, 'actors': {}, 'env': None, 'cross': None}
+
+
+def pair_stage_failure(pair, stage, problems):
+    """Environment is valid but the mesh stage really failed."""
+    pair.update(status='FAIL', stage=stage,
+                reason='; '.join(problems) if isinstance(problems, list) else str(problems))
+    return pair
+
+
+def mode_budget_verdict(registered, peak, limit, expected_peak):
+    """Runtime assertion for the per-mode budget, instead of trusting future code.
+
+    The default and `--node-stun` modes register at most seven processes with a
+    peak of six; the mesh-pair mode registers eight because both Actors exist
+    only after the Python client was reaped, so its peak is seven.
+    """
+    problems = []
+    if registered > limit:
+        problems.append(f'{registered:d} processes registered, over the {limit:d} limit')
+    if peak > expected_peak:
+        problems.append(f'{peak:d} processes alive at once, over the {expected_peak:d} peak')
+    return {'ok': not problems, 'problems': problems, 'registered': registered,
+            'peak': peak, 'limit': limit, 'expected_peak': expected_peak}
+
+
+def take_buffer(process):
+    """Bytes `read_marker` already pulled off this raw fd, replayed once, in order."""
+    return _READ_BUFFER.pop(id(process), b'')
+
+
+def pair_actor_output(process):
+    """Exit status and the one bounded JSON result line a finished Actor printed."""
+    timed_out = False
+    try:
+        process.wait(timeout=PAIR_RESULT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+    head = take_buffer(process)
+    try:
+        tail = process.stdout.read() or ''
+    except (OSError, ValueError):
+        tail = ''
+    text = (head + tail.encode('utf-8', 'replace'))[:PAIR_OUTPUT_MAX].decode(
+        'utf-8', 'replace')
+    if timed_out:
+        return None, None, True
+    for line in reversed(text.splitlines()):
+        if not line.lstrip().startswith('{'):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return process.returncode, None, False
+        return process.returncode, record if isinstance(record, dict) else None, False
+    return process.returncode, None, False
+
+
+def pair_actor_start(role, holder, parent_inode, artifact, spawn):
+    """Start one Actor in its own owned namespace and read only its ready key."""
+    actor = {'role': role, 'holder_inode': holder['inode'], 'started': False,
+             'public_key_hex': None, 'ready': None, 'bound': None, 'configured': False,
+             'exit': None, 'result': None, 'problems': []}
+    process = spawn(ns_argv(holder['pid'], [
+        sys.executable, '-c', PAIR_SOURCE, artifact['path'], str(PAIR_ALARM), role,
+        str(holder['inode']), str(parent_inode)]), stdin=subprocess.PIPE)
+    actor['started'] = True
+    try:
+        line = read_marker(process, f'Actor {role} ready', PAIR_READY_TIMEOUT, PAIR_READY_MAX)
+    except FIXTURE.Failure as exc:
+        actor['problems'].append(str(exc))
+        actor['exit'] = process.poll()
+        return actor, process
+    ready = pair_ready_verdict(line, role)
+    # Only the verdict and the key are kept; the raw ready document is discarded.
+    actor['ready'] = {'ok': ready['ok'], 'problems': list(ready['problems'])}
+    actor['problems'].extend(ready['problems'])
+    actor['public_key_hex'] = ready['public_key_hex']
+    return actor, process
+
+
+def pair_actor_configure(actor, process, peer_key, network_id):
+    """Hand the Actor the peer key and the cell's shared lab network id."""
+    try:
+        process.stdin.write(pair_cfg(peer_key, network_id) + '\n')
+        process.stdin.flush()
+        actor['configured'] = True
+    except (OSError, ValueError) as exc:
+        actor['problems'].append(
+            f'Actor {actor["role"]} could not be configured: {type(exc).__name__}')
+    return actor
+
+
+def pair_env_ready(holders, observer_started):
+    """The pre-Actor holder and remaining-lifetime gate; returns a problem list.
+
+    Both holders must still be the same live namespaces and the observer must still
+    have 15 of its 19 seconds left. An expired environment is never an Actor
+    failure, so this is judged before a single Actor exists.
+    """
+    problems = []
+    for role in (PAIR_CLIENT_HOLDER, PAIR_OBSERVER_HOLDER):
+        if not holder_alive(holders.get(role)):
+            problems.append(f'the {role} namespace holder is gone or changed identity')
+    remaining = WORKER_ALARM - (time.monotonic() - observer_started)
+    if remaining < PAIR_MIN_REMAINING:
+        problems.append(f'the observer has {remaining:.1f}s of its {WORKER_ALARM:d}s alarm '
+                        f'left, under the {PAIR_MIN_REMAINING:d}s a mesh stage needs')
+    return problems
+
+
+def judge_pair(a, b, mapping, holder_inodes, parent_inode):
+    """Every per-Actor judgement plus the cross-role one; returns a problem list."""
+    problems = list(a['problems']) + list(b['problems'])
+    if not a.get('configured') or not b.get('configured'):
+        problems.append('both Actors must be configured before a result can count')
+    for actor, role in ((a, 'A'), (b, 'B')):
+        if (actor.get('bound') or {}).get('ok') is not True:
+            problems.append(f'Actor {role} never proved it bound where this cell expects')
+        actor['verdict'] = pair_result_verdict(actor.get('result'), role,
+                                               PAIR_BUSINESS_PACKETS)
+        if not actor['verdict']['ok']:
+            problems.extend(f'Actor {role}: {item}' for item in actor['verdict']['problems'])
+        result = actor.get('result')
+        if result is None:
+            continue
+        actor['stun'] = pair_stun_verdict(result, role, mapping)
+        actor['isolation'] = pair_isolation_verdict(result, holder_inodes[role], parent_inode)
+        if not actor['stun']['ok']:
+            problems.extend(f'Actor {role}: {item}' for item in actor['stun']['problems'])
+        if not actor['isolation']['ok']:
+            problems.extend(f'Actor {role}: {item}' for item in actor['isolation']['problems'])
+        if actor.get('exit') != 0:
+            problems.append(f'Actor {role} exited {actor.get("exit")!r}')
+    return problems
+
+
+def pair_guard_blocked(actor):
+    """An Actor that refused its own context is a missing capability, not a defect."""
+    record = actor.get('result')
+    return actor.get('exit') == 2 or (isinstance(record, dict)
+                                      and record.get('status') == 'BLOCKED')
+
+
+def pair_actor_record(actor):
+    """The archived per-Actor facts: public identifiers and counts, never keys."""
+    result = actor.get('result') or {}
+    return {key: actor.get(key) for key in ('role', 'holder_inode', 'started', 'configured',
+                                            'exit', 'problems')} | {
+        'mesh_protocol_tested': result.get('mesh_protocol_tested') is True,
+        'result': result,
+        'public_key_exchanged': actor.get('public_key_hex') is not None,
+        'ready_ok': (actor.get('ready') or {}).get('ok'),
+        'bound_ok': (actor.get('bound') or {}).get('ok'),
+        'bound_local_addr': (actor.get('bound') or {}).get('local_addr'),
+        'result_ok': (actor.get('verdict') or {}).get('ok'),
+        'status': result.get('status'), 'error_code': result.get('error_code'),
+        'node_id': result.get('node_id'), 'peer_node_id': result.get('peer_node_id'),
+        'session_epoch': result.get('session_epoch'),
+        'neighbor_epoch': result.get('neighbor_epoch'),
+        'session_count': result.get('session_count'),
+        'sent': result.get('sent'), 'received': result.get('received'),
+        'payload_verified': result.get('payload_verified'),
+        'stun_external_ports': (actor.get('stun') or {}).get('external_ports'),
+        'socket': result.get('socket'), 'mode': result.get('mode'),
+    }
+
+
+def pair_archive(pair, a, b):
+    """Replace the live Actor state with the archived facts, keeping no key material."""
+    pair['actors'] = {role: pair_actor_record(actor)
+                      for role, actor in (('A', a), ('B', b))}
+    return pair
+
+
+def pair_bound_verdict(record, role, child_inode, parent_inode):
+    """The `event=bound` barrier: the Actor really bound where this cell expects.
+
+    Read before any STUN or Noise traffic, so a mis-bound Actor is caught while it is
+    still inert. The isolation numbers must be the actual guard result, and the own
+    inode must be the very holder this cell started the Actor into.
+    """
+    if not isinstance(record, dict):
+        return {'ok': False, 'problems': [f'Actor {role} reported no bound event']}
+    problems = []
+    # The local bound document is a closed shape too: an extra key means the Actor
+    # printed something other than the frozen event.
+    if set(record) != PAIR_BOUND_KEYS:
+        problems.append(f'Actor {role} bound keys are {sorted(record)!r}')
+    if record.get('event') != 'bound':
+        problems.append(f'Actor {role} bound event is {record.get("event")!r}')
+    if record.get('scenario_id') != 'nat_peer':
+        problems.append(f'Actor {role} bound scenario_id is {record.get("scenario_id")!r}')
+    if record.get('role') != role:
+        problems.append(f'Actor {role} bound role is {record.get("role")!r}')
+    if record.get('socket') != NODE_SOCKET:
+        problems.append(f'Actor {role} bound on socket {record.get("socket")!r}')
+    local = record.get('local_addr')
+    try:
+        host, port = local.rsplit(':', 1)
+        port = int(port)
+        valid = 1 <= port <= 65535
+    except (AttributeError, TypeError, ValueError):
+        host, port, valid = None, None, False
+    if role == 'B':
+        if not valid or host != OBSERVER_A or port != PAIR_B_ENDPOINT[1]:
+            problems.append(f'B bound at {local!r}, not the fixed routed endpoint')
+    elif not valid or host != CLIENT_IP:
+        problems.append(f'A bound at {local!r}, not a socket on {CLIENT_IP}')
+    if record.get('holder_inode', child_inode) != child_inode:
+        problems.append(f'Actor {role} reported holder inode '
+                        f'{record.get("holder_inode")!r}, not {child_inode:d}')
+    isolation = pair_isolation_verdict(record, child_inode, parent_inode)
+    if not isolation['ok']:
+        problems.extend(isolation.get('problems') or [])
+    # The actual own inode must be the very holder this cell started the Actor into.
+    if isolation.get('child_netns_inode') != child_inode:
+        problems.append(f'Actor {role} bound inside inode '
+                        f'{isolation.get("child_netns_inode")!r}, not the holder '
+                        f'{child_inode:d}')
+    return {'ok': not problems, 'problems': problems, 'local_addr': local,
+            'isolation': isolation}
+
+
+def pair_exchange(holders, parent_inode, actors, processes, network_id):
+    """Configure B first, prove it bound, then configure A the same way.
+
+    The fixed bootstrap endpoint means B must be listening before A starts a
+    Neighbor handshake, so B's `bound` event is the barrier. No sleep is used to
+    guess that B is ready: the Actor states it on stdout, or the stage fails.
+    """
+    order = ('B', 'A')
+    for role in order:
+        actor = actors[role]
+        process = processes[role]
+        peer_key = actors['A' if role == 'B' else 'B']['public_key_hex']
+        pair_actor_configure(actor, process, peer_key, network_id)
+        if actor['problems']:
+            return 'protocol'
+        try:
+            line = read_marker(process, f'Actor {role} bound', PAIR_READY_TIMEOUT,
+                               PAIR_READY_MAX)
+        except FIXTURE.Failure as exc:
+            actor['problems'].append(str(exc))
+            return 'protocol'
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+        holder = holders[PAIR_CLIENT_HOLDER if role == 'A' else PAIR_OBSERVER_HOLDER]
+        actor['bound'] = pair_bound_verdict(record, role, holder['inode'], parent_inode)
+        if not actor['bound']['ok']:
+            actor['problems'].extend(actor['bound']['problems'])
+            return 'protocol'
+    return None
+
+
+def run_pair_stage(holders, parent_inode, artifact, client, trace_reader, filtering,
+                   mapping, allocator, spawn, observer_started, observer, pair):
+    """Prove the environment live, then run both Actors exactly once.
+
+    Returns `(pair, stage)`. `stage` is 'environment' when the lab itself is at fault,
+    'guard' when an Actor refused its own context, 'protocol' when a proven lab
+    produced a mesh failure, and None when everything the pair stage can prove held.
+    """
+    snapshot = observer_snapshot(observer)
+    trace = trace_settle(trace_reader)
+    trace_verdict = pair_trace_verdict(trace)
+    pre = pair_env_verdict(client, snapshot, trace_verdict, mapping, filtering, allocator)
+    pair['env'] = {'snapshot': snapshot, 'nat_trace': trace_verdict, 'pre': pre,
+                   'post': None, 'trace_lines': trace.get('lines') if trace else None}
+    if not pre['ok']:
+        pair_stage_failure(pair, 'environment', pre['problems'])
+        return pair, 'environment'
+    gate = pair_env_ready(holders, observer_started)
+    if gate:
+        pair_stage_failure(pair, 'environment', gate)
+        return pair, 'environment'
+
+    a, a_process = pair_actor_start('A', holders['client'], parent_inode, artifact, spawn)
+    b, b_process = pair_actor_start('B', holders['observer'], parent_inode, artifact, spawn)
+    pair['ran'] = True
+    pair['scope'] = PAIR_SCOPE
+    pair['actors'] = {'A': pair_actor_record(a), 'B': pair_actor_record(b)}
+    processes = {'A': a_process, 'B': b_process}
+    if pair_guard_blocked(a) or pair_guard_blocked(b):
+        pair_archive(pair, a, b)
+        pair_stage_failure(pair, 'guard', a['problems'] + b['problems']
+                           or ['an Actor refused its own context'])
+        return pair, 'guard'
+    same_key = a.get('public_key_hex') is not None \
+        and a.get('public_key_hex') == b.get('public_key_hex')
+    if same_key:
+        a['problems'].append('both Actors published the same bootstrap public key')
+    if a['problems'] or b['problems']:
+        pair_archive(pair, a, b)
+        pair_stage_failure(pair, 'protocol', a['problems'] + b['problems'])
+        return pair, 'protocol'
+
+    network_id = pair_network_id()
+    actors = {'A': a, 'B': b}
+    stage = pair_exchange(holders, parent_inode, actors, processes, network_id)
+    if stage is not None:
+        pair_archive(pair, actors['A'], actors['B'])
+        pair_stage_failure(pair, stage,
+                           actors['A']['problems'] + actors['B']['problems'])
+        return pair, stage
+
+    for role, actor in (('A', a), ('B', b)):
+        exit_code, record, timed_out = pair_actor_output(processes[role])
+        actor['exit'] = exit_code
+        actor['result'] = record
+        pair['actors'][actor['role']] = pair_actor_record(actor)
+        if timed_out:
+            actor['problems'].append(
+                f'Actor {role} produced no result within {PAIR_RESULT_TIMEOUT:d}s')
+        elif record is None:
+            actor['problems'].append(f'Actor {role} exited without a result')
+
+    # Post-mesh totals are taken after both Actors are gone, so the environment
+    # counters describe the whole cell rather than one stage of it.
+    post_snapshot = observer_snapshot(observer)
+    post_trace = trace_settle(trace_reader)
+    post = pair_post_verdict(snapshot, post_snapshot, trace, post_trace)
+    post['nat_trace'] = pair_trace_verdict(post_trace)
+    pair['env']['post'] = post
+    pair['env']['post_snapshot'] = post_snapshot
+    problems = judge_pair(a, b, mapping, {'A': holders['client']['inode'],
+                                          'B': holders['observer']['inode']}, parent_inode)
+    pair_archive(pair, a, b)
+    if problems:
+        pair_stage_failure(pair, 'protocol', problems)
+        return pair, 'protocol'
+
+    cross = pair_cross_verdict(a['result'], b['result'])
+    if not cross['ok']:
+        pair['cross'] = cross
+        pair_stage_failure(pair, 'protocol', cross['problems'])
+        return pair, 'protocol'
+    pair['cross'] = {'ok': True, 'session_epoch': cross['session_epoch']}
+    if not pair['env']['post']['ok']:
+        pair_stage_failure(pair, 'environment', post['problems'])
+        return pair, 'environment'
+    pair.update(status='PASS', stage=None, scope=PAIR_SCOPE, reason=None)
+    return pair, None
+
+
+
+def run_cell(profile, parent_inode, node_artifact, mesh_artifact=None):
     mapping, filtering, allocator = profile.split('-')
     report = empty_cell(profile, 'FAIL', 'INVALID_LAB', None)
     report['node_stun_requested'] = node_artifact is not None
     report['node_stun'] = node_state(node_artifact is not None, 'NOT_STARTED')
+    report['mesh_pair_requested'] = mesh_artifact is not None
+    report['mesh_pair'] = pair_state(mesh_artifact is not None,
+                                     'NOT_STARTED' if mesh_artifact else 'NOT_REQUESTED')
     fixture = FIXTURE.Fixture()
     workers = {}
     holders = {}
+    trace_reader = None
     status, reason = 'PASS', None
     interrupted = False
     seen = {'peak': 0}
+    limit = (PAIR_CELL_REGISTRATIONS if mesh_artifact is not None
+             else NODE_PROCESSES_PER_CELL)
+    expected_peak = (PAIR_CELL_PEAK if mesh_artifact is not None
+                     else PROCESSES_PER_CELL)
 
     def spawn(argv, **kwargs):
         # Every spawn is sampled, so the concurrent peak covers the whole cell.
@@ -1429,6 +2491,7 @@ def run_cell(profile, parent_inode, node_artifact):
                                             json.dumps(configs['observer'])]),
                                     stdin=subprocess.PIPE)
         wait_ready(workers['observer'], 'observer')
+        trace_reader = TraceReader(workers['nat'].stdout).start()
         observer_started = time.monotonic()
         workers['client'] = spawn(ns_argv(holders['client']['pid'],
                                          [sys.executable, '-c', WORKER_SOURCE,
@@ -1436,6 +2499,17 @@ def run_cell(profile, parent_inode, node_artifact):
         client = read_result(workers['client'], 'client', RESULT_TIMEOUT)
         # The client is reaped above, so the Node below is the only extra process and the
         # concurrent peak stays at six while seven processes are registered in total.
+        if mesh_artifact is not None:
+            pair, stage = run_pair_stage(
+                holders, parent_inode, mesh_artifact, client, trace_reader, filtering,
+                mapping, allocator, spawn, observer_started, workers['observer'],
+                report['mesh_pair'])
+            report['mesh_pair'] = pair
+            if stage is not None:
+                # Only the environment can invalidate this cell; a real mesh failure keeps
+                # its own classification so it is never hidden as a broken lab.
+                status = 'BLOCKED' if stage == 'guard' else 'FAIL'
+                reason = f'mesh pair {stage}: ' + str(pair['reason'])
         if node_artifact is not None:
             before = environment_problems(client, mapping, filtering, allocator)
             remaining = time.monotonic() - observer_started
@@ -1468,7 +2542,8 @@ def run_cell(profile, parent_inode, node_artifact):
         # includes the Node's four requests and the full NAT trace stays cross-checked.
         # The observer's own count of what it really sent is what makes the
         # negative controls meaningful, so it is asserted before filtering.
-        problems = assess_cell(report, client, observer, mapping, filtering, allocator)
+        env_observer, _ = environment_evidence(report['mesh_pair'], observer, None)
+        problems = assess_cell(report, client, env_observer, mapping, filtering, allocator)
         if problems:
             status, reason = 'FAIL', '; '.join(problems)
     except KeyboardInterrupt:
@@ -1491,11 +2566,21 @@ def run_cell(profile, parent_inode, node_artifact):
                 except OSError:
                     pass
         cleaned = FIXTURE.cleanup(fixture, None)
-        report['nat_trace'] = nat_trace(workers.get('nat'))
+        if trace_reader is not None:
+            # The reader owns the NAT's stdout, so it is the one source of the trace
+            # counts for every mode; the same shape the old post-exit read produced.
+            if not trace_reader.stop():
+                report['nat_trace_reader'] = 'did not stop inside its 1s join'
+            trace_snapshot = trace_reader.snapshot()
+            report['nat_trace'] = trace_snapshot['counts']
+            report['nat_trace_complete'] = trace_snapshot['complete'] and 'nat_trace_reader' not in report
+        else:
+            report['nat_trace'] = nat_trace(workers.get('nat'))
         final_links = FIXTURE.netns_interfaces()
         leaked = [name for name in (IF_CLIENT, IF_NAT_LAN, IF_NAT_PUB, IF_OBSERVER, TUN)
                   if name in (final_links or [])]
-        complete = bool(cleaned['reaped'] and cleaned['error'] is None
+        complete = bool(report.get('nat_trace_complete', True)
+                        and cleaned['reaped'] and cleaned['error'] is None
                         and not leaked and FIXTURE.interfaces_isolated(final_links))
         report['cleanup'] = {
             'processes_spawned': len(fixture.processes),
@@ -1507,6 +2592,10 @@ def run_cell(profile, parent_inode, node_artifact):
             'parent_links': final_links, 'leaked_names': leaked,
             'parent_isolated': FIXTURE.interfaces_isolated(final_links),
             'complete': complete}
+        report['budget'] = mode_budget_verdict(len(fixture.processes), seen['peak'],
+                                                limit, expected_peak)
+        if not report['budget']['ok'] and status in ('PASS', 'NOT_TESTED'):
+            status, reason = 'FAIL', '; '.join(report['budget']['problems'])
         if not complete and status in ('PASS', 'NOT_TESTED'):
             status, reason = 'FAIL', 'cleanup incomplete'
         elif not complete and reason:
@@ -1518,7 +2607,7 @@ def run_cell(profile, parent_inode, node_artifact):
         proof = filtering_trace(report['filtering_observation']['received'],
                                 report['filtering_observation']['sent_by_observer'],
                                 report['filtering_observation']['stun_served'],
-                                report['nat_trace'], filtering)
+                                environment_evidence(report['mesh_pair'], {}, report['nat_trace'])[1], filtering)
         report['filtering_observation']['nat_trace_verdict'] = proof
         if not proof['ok']:
             status, reason = 'FAIL', 'NAT trace does not corroborate filtering delivery/drop counts'
@@ -1532,7 +2621,20 @@ def run_cell(profile, parent_inode, node_artifact):
         elif not node['counted'] or not (node['verdict'] or {}).get('ok'):
             status = 'FAIL'
             reason = 'node stun record was not corroborated by the driver'
+    if status == 'PASS' and report['mesh_pair_requested']:
+        pair = report['mesh_pair']
+        if pair['status'] != 'PASS' or not pair_lab_proven(pair.get('env') or {}):
+            status = 'FAIL'
+            reason = 'mesh pair did not pass: ' + str(pair['reason'] or pair['status'])
     report['status'] = status
+    # The flag records a real protocol attempt, not a pass: a proven lab whose Actors
+    # started and then failed keeps it true, while an invalid lab or a guard refusal
+    # (the Actor never bound) keeps it false.
+    pair = report['mesh_pair']
+    report['mesh_protocol_tested'] = bool(
+        report['mesh_pair_requested'] and pair['ran']
+        and (pair.get('env') or {}).get('pre', {}).get('ok') is True
+        and any(actor.get('mesh_protocol_tested') is True for actor in pair.get('actors', {}).values()))
     if report['node_stun_requested']:
         # A Node record only counts when the lab was proven AND the cell passed; an
         # environment failure keeps its default branch and never erases that evidence.
@@ -1542,12 +2644,17 @@ def run_cell(profile, parent_inode, node_artifact):
     if status == 'PASS':
         report['classification'] = None
     elif status == 'FAIL':
-        # A proven lab whose Rust Node failed is a Node defect, never an invalid lab.
+        # A proven lab whose Rust work failed is a Node or mesh defect, never an invalid lab.
         node_failed = (report['node_stun']['status'] == 'FAIL'
                        and report['node_stun']['ran'])
-        report['classification'] = ('NODE_STUN_FAILED'
-                                    if node_failed and lab_proven(report)
-                                    else 'INVALID_LAB')
+        pair_failed = (report['mesh_pair']['status'] == 'FAIL'
+                       and report['mesh_pair']['stage'] == 'protocol')
+        if node_failed and lab_proven(report):
+            report['classification'] = 'NODE_STUN_FAILED'
+        elif pair_failed and (report['mesh_pair'].get('env') or {}).get('pre', {}).get('ok'):
+            report['classification'] = 'MESH_PAIR_FAILED'
+        else:
+            report['classification'] = 'INVALID_LAB'
     else:
         report['classification'] = {'BLOCKED': 'INSUFFICIENT_PRIVILEGE',
                                     'NOT_TESTED': 'INTERRUPTED'}[status]
@@ -1573,19 +2680,24 @@ def aggregate(cells):
     return 'PASS', None
 
 
-def run_matrix(selected, node_stun=False):
+def run_matrix(selected, node_stun=False, mesh_pair=False):
     report = base_report('matrix')
     report['scope']['selected_cells'] = list(selected)
     report['scope']['partial_run'] = len(selected) != len(CELLS)
     report['node_stun_requested'] = node_stun
     report['node_stun'] = {'requested': node_stun, 'binary': None,
                            'status': 'NOT_TESTED', 'reason': None}
+    report['mesh_pair_requested'] = mesh_pair
+    report['mesh_pair'] = {'requested': mesh_pair, 'binary': None,
+                           'status': 'NOT_TESTED', 'reason': None, 'scope': None,
+                           'cells_ran': 0, 'cells_passed': 0}
     _PROGRESS['report'] = report
     checks, problems = FIXTURE.preflight()
     extra = preflight_extra()
     report['preflight'] = {'fixture': checks, 'lab': extra['checks']}
     problems = list(problems) + list(extra['problems'])
     node_artifact = None
+    mesh_artifact = None
     if node_stun:
         # A missing or unusable artifact is BLOCKED before any child is created.
         path = node_binary_path()
@@ -1596,6 +2708,16 @@ def run_matrix(selected, node_stun=False):
             report['node_stun']['status'] = 'NOT_TESTED'
         else:
             problems.append(artifact['reason'])
+    if mesh_pair:
+        # The same fixed artifact path, same ELF/size/SHA gate, nothing from the caller.
+        path = node_binary_path()
+        artifact = node_binary_check(path)
+        report['mesh_pair'].update(binary=artifact, reason=artifact['reason'],
+                                  scope=PAIR_SCOPE)
+        if artifact['ok']:
+            mesh_artifact = artifact
+        else:
+            problems.append(artifact['reason'])
     if problems:
         report['status'] = 'BLOCKED'
         report['reason'] = '; '.join(problems)
@@ -1603,12 +2725,17 @@ def run_matrix(selected, node_stun=False):
         if node_stun:
             # Nothing ran, so a planned Node is still blocked, never pending.
             report['node_stun']['status'] = 'BLOCKED'
+        if mesh_pair:
+            report['mesh_pair']['status'] = 'BLOCKED'
         blocked_cells = []
         for cell in CELLS:
             skipped = empty_cell(cell, 'NOT_TESTED', 'NOT_RUN',
                                  'not attempted: preflight blocked')
             skipped['node_stun_requested'] = node_stun
             skipped['node_stun'] = node_state(node_stun, 'NOT_RUN')
+            skipped['mesh_pair_requested'] = mesh_pair
+            skipped['mesh_pair'] = pair_state(mesh_pair, 'NOT_STARTED',
+                                               'not attempted: preflight blocked')
             blocked_cells.append(skipped)
         report['cells'] = blocked_cells
         return report
@@ -1621,9 +2748,12 @@ def run_matrix(selected, node_stun=False):
                                  'not requested in this run')
             skipped['node_stun_requested'] = node_stun
             skipped['node_stun'] = node_state(node_stun, 'NOT_RUN')
+            skipped['mesh_pair_requested'] = mesh_pair
+            skipped['mesh_pair'] = pair_state(mesh_pair, 'NOT_STARTED',
+                                               'not requested in this run')
             results.append(skipped)
             continue
-        results.append(run_cell(cell, parent_inode, node_artifact))
+        results.append(run_cell(cell, parent_inode, node_artifact, mesh_artifact))
         # Published after every cell, so an interruption still reports what ran.
         report['cells'] = list(results)
     report['cells'] = results
@@ -1642,6 +2772,28 @@ def run_matrix(selected, node_stun=False):
             peak_concurrent=max([(cell['cleanup'] or {}).get('peak_concurrent') or 0
                                  for cell in executed] or [0]),
             mesh_protocol_tested=False)
+    if mesh_pair:
+        ran = [cell for cell in executed if (cell['mesh_pair'] or {}).get('ran')]
+        tested = [cell for cell in executed if cell.get('mesh_protocol_tested') is True]
+        passed = [cell for cell in executed if (cell['mesh_pair'] or {}).get('status') == 'PASS']
+        report['mesh_pair'].update(
+            status=report['status'] if report['status'] != 'PASS' else 'PASS',
+            cells_ran=len(ran), cells_passed=len(passed), cells_tested=len(tested),
+            processes_registered=sum((cell['cleanup'] or {}).get('registered') or 0
+                                     for cell in executed),
+            peak_concurrent=max([(cell['cleanup'] or {}).get('peak_concurrent') or 0
+                                 for cell in executed] or [0]),
+            scope=PAIR_SCOPE,
+            limits={'single_nat': True, 'dual_nat': False, 'relay': False,
+                    'ipv6': False, 'latency': None, 'throughput': None,
+                    'full_m3': 'NOT_TESTED',
+                    'public_deployment_allowed': False,
+                    'controlled_public_relay_test_allowed': False})
+    # `mesh_protocol_tested` answers "was the protocol really attempted in every
+    # executed cell?", never "did it pass"; the Gate verdict stays in `status`.
+    report['mesh_protocol_tested'] = bool(
+        mesh_pair and executed and all(cell.get('mesh_protocol_tested') is True
+                                       for cell in executed))
     return report
 
 
@@ -1978,15 +3130,24 @@ def topology_checks(failures):
     if FIXTURE.MAX_PROCESSES < PROCESSES_PER_CELL:
         failures.append(f'the fixture process budget {FIXTURE.MAX_PROCESSES:d} '
                         f'is below the {PROCESSES_PER_CELL:d} a cell needs')
-    # The Rust Node is appended only after the Python client was reaped, so the
-    # budget grows by one registration while the peak stays at six.
+    # The Rust stages are appended only after the Python client was reaped: the Node
+    # adds one registration (peak six) and the mesh pair adds two (peak seven). The
+    # fixture holds the larger hard bound; each mode asserts its own numbers at run
+    # time in `mode_budget_verdict`.
     if NODE_PROCESSES_PER_CELL != PROCESSES_PER_CELL + 1:
         failures.append('the Node must add exactly one registered process')
-    if FIXTURE.MAX_PROCESSES != NODE_PROCESSES_PER_CELL:
+    if PAIR_CELL_REGISTRATIONS != NODE_PROCESSES_PER_CELL + 1:
+        failures.append('the mesh pair must add exactly one registration over the Node')
+    if PAIR_CELL_PEAK != PROCESSES_PER_CELL + 1:
+        failures.append('the mesh-pair peak must stay one over the default peak')
+    if FIXTURE.MAX_PROCESSES != PAIR_CELL_REGISTRATIONS:
         failures.append(f'the fixture budget {FIXTURE.MAX_PROCESSES:d} is not the '
-                        f'{NODE_PROCESSES_PER_CELL:d} a Node cell registers')
-    if FIXTURE.MAX_PROCESSES - 1 != PROCESSES_PER_CELL:
+                        f'{PAIR_CELL_REGISTRATIONS:d} a mesh-pair cell registers')
+    if FIXTURE.MAX_PROCESSES - 1 != PAIR_CELL_PEAK:
         failures.append(f'the concurrent peak {FIXTURE.MAX_PROCESSES - 1:d} is not '
+                        f'{PAIR_CELL_PEAK:d}')
+    if FIXTURE.MAX_PROCESSES - 2 != PROCESSES_PER_CELL:
+        failures.append(f'the two Rust stages must leave the default peak at '
                         f'{PROCESSES_PER_CELL:d}')
     if len(CELLS) != 18 or len(set(CELLS)) != 18:
         failures.append('the cell matrix must be 18 unique cells')
@@ -2040,16 +3201,27 @@ def topology_checks(failures):
         failures.append('the Node alarm must outlive its own 3s deadline inside the worker alarm')
     if NODE_RESULT_TIMEOUT <= NODE_STUN_ALARM:
         failures.append('the Node result wait must outlive the wrapper alarm')
-    for name, source in (('node', NODE_SOURCE),):
+    for name, source in (('node', NODE_SOURCE), ('pair', PAIR_SOURCE)):
         for token in FIXTURE.BANNED_TOKENS + ('shell=True', '/bin/sh', 'bash', '-c '):
             if token in source:
                 failures.append(f'{name} source uses banned token {token!r}')
-    if 'fork' in NODE_SOURCE or 'import subprocess' in NODE_SOURCE:
-        failures.append('the Node wrapper must execve directly, never fork')
-    if NODE_ENV_CHILD not in NODE_SOURCE or NODE_ENV_PARENT not in NODE_SOURCE:
-        failures.append('the Node wrapper must pass both netns inode facts')
+        if 'fork' in source or 'import subprocess' in source:
+            failures.append(f'the {name} wrapper must execve directly, never fork')
+        if NODE_ENV_CHILD not in source or NODE_ENV_PARENT not in source:
+            failures.append(f'the {name} wrapper must pass both netns inode facts')
     if '--json' not in NODE_SOURCE or 'nat_stun' not in NODE_SOURCE:
         failures.append('the Node wrapper must run the fixed nat_stun mode')
+    if '--json' not in PAIR_SOURCE or 'nat_peer' not in PAIR_SOURCE:
+        failures.append('the pair wrapper must run the fixed nat_peer mode')
+    if PAIR_ROLE_ENV not in PAIR_SOURCE:
+        failures.append('the pair wrapper must set the role environment fact')
+    if PAIR_ALARM <= PAIR_DEADLINE_MS // 1000:
+        failures.append('the pair wrapper alarm must outlive the Actor deadline')
+    if PAIR_RESULT_TIMEOUT <= PAIR_ALARM:
+        failures.append('the pair result wait must outlive the wrapper alarm')
+    if PAIR_MIN_REMAINING < PAIR_ALARM + 1 or PAIR_MIN_REMAINING > WORKER_ALARM:
+        failures.append(f'{PAIR_MIN_REMAINING:d}s of observer alarm left cannot cover a '
+                        f'{PAIR_ALARM:d}s Actor')
     # A cell must finish inside the namespace holders' own lifetime, otherwise the
     # holders would exit under the workers and the cell would only look broken. The
     # Node stage is sequential after the client and before the observer is read.
@@ -2070,9 +3242,14 @@ def build_parser():
                       help='measure every requested cell in three owned anonymous netns')
     parser.add_argument('--cell', action='append', choices=list(CELLS), default=None,
                         help='measure only this cell (repeatable); the rest stay NOT_TESTED')
-    parser.add_argument('--node-stun', action='store_true',
-                        help='after each cell\'s Python client exits, run the built '
-                             'mesh-lab artifact for four same-socket STUN observations')
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument('--node-stun', action='store_true',
+                       help='after each cell\'s Python client exits, run the built '
+                            'mesh-lab artifact for four same-socket STUN observations')
+    stage.add_argument('--mesh-pair', action='store_true',
+                       help='after each cell\'s Python client exits, prove the lab again '
+                            'and run two nat_peer Actors (A behind the NAT, B routed) '
+                            'for 8+8 HopAuth DATA; mutually exclusive with --node-stun')
     return parser
 
 
@@ -2086,7 +3263,8 @@ def input_checks(failures):
         failures.append(f'cell factory accepted the malformed profile {bad!r}')
     parser = build_parser()
     bad_invocations = ([], ['--matrix', '--cell', 'EIM-EIF'], ['--matrix', '--self-test'],
-                       ['--run'], ['--matrix', '--public', '1.2.3.4'])
+                       ['--run'], ['--matrix', '--public', '1.2.3.4'],
+                       ['--matrix', '--node-stun', '--mesh-pair'])
     rejected = 0
     for bad_argv in bad_invocations:
         try:
@@ -2096,19 +3274,42 @@ def input_checks(failures):
             rejected += 1
     if rejected != len(bad_invocations):
         failures.append(f'the CLI accepted {len(bad_invocations) - rejected:d} malformed invocations')
+    # The stage flags with --self-test are rejected in `main`, not by argparse, so the
+    # assertion goes through `main` itself; a parse_args test here would only pass by
+    # accident and hide a real regression.
+    for bad_argv in (['--self-test', '--mesh-pair'], ['--self-test', '--node-stun'],
+                     ['--self-test', '--cell', CELLS[0]]):
+        try:
+            with contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                main(bad_argv)
+        except SystemExit as exc:
+            if exc.code in (0, None):
+                failures.append(f'main accepted {bad_argv!r} as a clean run')
+            continue
+        failures.append(f'main did not refuse {bad_argv!r}')
     accepted = parser.parse_args(['--matrix', '--cell', CELLS[0]])
     if accepted.cell != [CELLS[0]] or accepted.self_test or accepted.node_stun:
         failures.append('the CLI did not accept one valid --cell selection')
+    if accepted.mesh_pair:
+        failures.append('the CLI enabled --mesh-pair without being asked')
     if parser.parse_args(['--matrix']).cell is not None:
         failures.append('the CLI invented a cell selection that was not given')
     if parser.parse_args(['--self-test']).matrix:
         failures.append('--self-test also enabled the matrix')
     if not parser.parse_args(['--matrix', '--node-stun']).node_stun:
         failures.append('the CLI ignored --node-stun on --matrix')
+    if not parser.parse_args(['--matrix', '--mesh-pair']).mesh_pair:
+        failures.append('the CLI ignored --mesh-pair on --matrix')
     if parser.parse_args(['--matrix']).node_stun:
         failures.append('the CLI enabled --node-stun without being asked')
+    if parser.parse_args(['--matrix']).mesh_pair:
+        failures.append('the CLI enabled --mesh-pair without being asked')
     if parser.parse_args(['--self-test']).node_stun:
         failures.append('--self-test may not enable --node-stun')
+    # The two Rust stages are alternatives: --matrix must never run both in one cell.
+    if parser.parse_args(['--matrix', '--cell', CELLS[0]]).mesh_pair:
+        failures.append('a plain --cell selection enabled --mesh-pair')
 
 
 def node_checks(failures):
@@ -2250,7 +3451,7 @@ def interrupt_checks(failures):
     cell['cleanup'] = {'complete': True}
     progress = {'report': base_report('matrix'), 'interrupted_cell': cell}
 
-    def interrupted(_selected, node_stun=False):
+    def interrupted(_selected, node_stun=False, mesh_pair=False):
         raise KeyboardInterrupt
 
     output = io.StringIO()
@@ -2264,16 +3465,530 @@ def interrupt_checks(failures):
         failures.append('interruption discarded current cell')
 
 
+def pair_record(role, mapping='EIM', **overrides):
+    """A minimal synthetic `nat_peer` result in the shape the Actor really prints."""
+    ports = {'EIM': [40001] * 4, 'ADM': [40001, 40001, 40002, 40002],
+             'EDM': [40001, 40002, 40003, 40004]}[mapping]
+    node_id, peer_id = ('a' * 64, 'b' * 64) if role == 'A' else ('b' * 64, 'a' * 64)
+    if role == 'A':
+        local = f'{CLIENT_IP}:41000'
+        observations = [{'server': f'{host}:{port:d}', 'socket': NODE_SOCKET,
+                         'local_addr': local,
+                         'external_addr': f'{NAT_PUBLIC}:{external:d}',
+                         'observed_at_ms': 10, 'expires_at_ms': 30000,
+                         'request_sent': True, 'error': None}
+                        for (host, port), external in zip(DESTS, ports)]
+    else:
+        local = f'{OBSERVER_A}:{PAIR_B_ENDPOINT[1]:d}'
+        observations = []
+    record = {'event': 'result', 'scenario_id': 'nat_peer', 'role': role,
+              'status': 'PASS', 'error_code': None, 'node_id': node_id,
+              'peer_node_id': peer_id, 'session_epoch': 'c' * 32,
+              'neighbor_epoch': 'd' * 32, 'session_count': 1,
+              'neighbor_ready': True, 'path_active': True, 'mode': PAIR_MODE,
+              'sent': 8, 'received': 8, 'unique_sent_counters': 8,
+              'counter_contiguous': True, 'unique_received_sequences': 8,
+              'payload_verified': 8, 'epoch_stable': True, 'elapsed_ms': 900,
+              'socket': NODE_SOCKET, 'local_addr': local,
+              'observations': observations,
+              'stats': dict(dict.fromkeys(PAIR_ZERO_STATS, 0), stun_requests=4 if role == 'A' else 0,
+                            stun_replies=4 if role == 'A' else 0, stun_rejected=0),
+              'isolation': {'uid_map_initial': False, 'child_netns_inode': 100,
+                            'parent_netns_inode': 7, 'own_netns_inode': 100},
+              'controlled_public_relay_test_allowed': False,
+              'public_deployment_allowed': False, 'mesh_protocol_tested': True,
+              'reason': None}
+    record.update(overrides)
+    return record
+
+
+def pair_ready_line(role, key=None):
+    return json.dumps({'event': 'ready', 'scenario_id': 'nat_peer', 'role': role,
+                       'public_key_hex': key or '1' * 64}) + '\n'
+
+
+def pair_env_fixture(ok=True):
+    """A synthetic recorded ENV decision, used to check the reporting rules."""
+    return {'pre': {'ok': ok}, 'post': {'ok': ok}, 'snapshot': {'complete': ok},
+            'nat_trace': {'ok': ok}}
+
+
+def pair_bound_checks(failures):
+    """The `bound` barrier: B's fixed endpoint first, then A's real client socket."""
+    isolation = {'uid_map_initial': False, 'child_netns_inode': 100,
+                 'parent_netns_inode': 7, 'own_netns_inode': 100}
+
+    def bound(expected_role, local, **overrides):
+        record = {'event': 'bound', 'scenario_id': 'nat_peer', 'role': expected_role,
+                  'socket': NODE_SOCKET, 'local_addr': local, 'isolation': isolation}
+        record.update(overrides)
+        return record
+
+    if not pair_bound_verdict(bound('B', f'{OBSERVER_A}:47777'), 'B', 100, 7)['ok']:
+        failures.append('a valid B bound event was rejected')
+    if not pair_bound_verdict(bound('A', f'{CLIENT_IP}:41000'), 'A', 100, 7)['ok']:
+        failures.append('a valid A bound event was rejected')
+    for what, record, role, child, parent in (
+            ('B on another port', bound('B', f'{OBSERVER_A}:47778'), 'B', 100, 7),
+            ('B on another address', bound('B', f'{OBSERVER_B}:47777'), 'B', 100, 7),
+            ('A on another address', bound('A', '10.77.0.9:41000'), 'A', 100, 7),
+            ('A on a zero port', bound('A', f'{CLIENT_IP}:0'), 'A', 100, 7),
+            ('a result event', bound('A', f'{CLIENT_IP}:41000', event='result'), 'A', 100, 7),
+            ('another role', bound('B', f'{OBSERVER_A}:47777', role='A'), 'B', 100, 7),
+            ('another scenario', bound('A', f'{CLIENT_IP}:41000', scenario_id='nat_stun'),
+             'A', 100, 7),
+            ('another socket', bound('A', f'{CLIENT_IP}:41000', socket=1), 'A', 100, 7),
+            ('a missing isolation', bound('A', f'{CLIENT_IP}:41000', isolation=None), 'A',
+             100, 7),
+            ('a foreign child inode', bound('A', f'{CLIENT_IP}:41000'), 'A', 101, 7),
+            ('no bound record', None, 'A', 100, 7)):
+        if pair_bound_verdict(record, role, child, parent)['ok']:
+            failures.append(f'a bound event with {what} was accepted')
+
+
+def pair_result_checks(failures):
+    """Ready/result shape, roles, epochs, counts and cross-role agreement."""
+    line = pair_ready_line('A')
+    if not pair_ready_verdict(line, 'A')['ok']:
+        failures.append('a valid Actor ready line was rejected')
+    if pair_ready_verdict(line, 'B')['ok']:
+        failures.append('an A ready line was accepted for role B')
+    for what, broken in (
+            ('the other role', line.replace('"A"', '"B"')),
+            ('no newline', line.rstrip()),
+            ('an empty line', ''),
+            ('an oversized line', 'x' * (PAIR_READY_MAX + 1)),
+            ('another scenario', line.replace('nat_peer', 'nat_stun')),
+            ('another event', line.replace('"ready"', '"hello"')),
+            ('an uppercase key', line.replace('1' * 64, 'A' * 64)),
+            ('a non-hex key', line.replace('1' * 64, 'g' * 64)),
+            ('an extra key',
+             line.rstrip()[:-1] + ', "secret": "x"}')):
+        if pair_ready_verdict(broken, 'A')['ok']:
+            failures.append(f'a ready line with {what} was accepted')
+
+    a, b = pair_record('A'), pair_record('B')
+    verdict = pair_result_verdict(a, 'A', PAIR_BUSINESS_PACKETS)
+    if not verdict['ok']:
+        failures.append(f'a valid A result was rejected: {verdict["problems"]!r}')
+    if not pair_result_verdict(b, 'B', PAIR_BUSINESS_PACKETS)['ok']:
+        failures.append('a valid B result was rejected')
+    if pair_result_verdict(a, 'B', PAIR_BUSINESS_PACKETS)['ok']:
+        failures.append('an A result was accepted as role B')
+    forged = {
+        'a FAIL status': {'status': 'FAIL'},
+        'a BLOCKED status': {'status': 'BLOCKED'},
+        'an error code': {'error_code': 'HANDSHAKE_FAILED'},
+        'the wrong mode': {'mode': 'NOISE'},
+        'seven sent': {'sent': 7},
+        'seven received': {'received': 7},
+        'seven unique sent counters': {'unique_sent_counters': 7},
+        'seven unique received sequences': {'unique_received_sequences': 7},
+        'seven verified payloads': {'payload_verified': 7},
+        'non-contiguous counters': {'counter_contiguous': False},
+        'an unstable epoch': {'epoch_stable': False},
+        'a missing neighbor': {'neighbor_ready': False},
+        'an inactive path': {'path_active': False},
+        'an epoch reused as the business epoch': {'neighbor_epoch': 'c' * 32},
+        'the same id on both sides': {'peer_node_id': 'a' * 64},
+        'two sessions': {'session_count': 2},
+        'an epoch past the deadline': {'elapsed_ms': PAIR_DEADLINE_MS + 1},
+        'a nonzero error counter': {'stats': {'errors': 1}},
+        'a non-hex epoch': {'session_epoch': 'not-hex'},
+        'a non-hex node id': {'node_id': 'zz'},
+    }
+    for what, change in forged.items():
+        if pair_result_verdict(dict(a, **change), 'A', PAIR_BUSINESS_PACKETS)['ok']:
+            failures.append(f'a result with {what} was accepted')
+    missing = {key: value for key, value in a.items() if key != 'payload_verified'}
+    if pair_result_verdict(missing, 'A', PAIR_BUSINESS_PACKETS)['ok']:
+        failures.append('a result missing a required key was accepted')
+
+    cross = pair_cross_verdict(a, b)
+    if not cross['ok']:
+        failures.append(f'a valid cross-role pair was rejected: {cross["problems"]!r}')
+    for what, broken_a, broken_b in (
+            ('different E2E epochs', {'session_epoch': 'e' * 32}, b),
+            ('a swapped node id', {'node_id': 'b' * 64}, b),
+            ('no peer id on B', a, {'peer_node_id': 'f' * 64})):
+        if pair_cross_verdict(dict(a, **broken_a), dict(b, **broken_b))['ok']:
+            failures.append(f'a cross-role pair with {what} was accepted')
+
+
+def pair_stun_checks(failures):
+    """A's four same-socket STUN facts and B's fixed routed endpoint."""
+    a, b = pair_record('A'), pair_record('B')
+    verdict = pair_stun_verdict(a, 'A', 'EIM')
+    if not verdict['ok']:
+        failures.append(f'a valid A STUN record was rejected: {verdict["problems"]!r}')
+    if pair_stun_verdict(a, 'A', 'EDM')['ok']:
+        failures.append('an EIM A record was accepted as EDM')
+    verdict = pair_stun_verdict(b, 'B', 'EIM')
+    if not verdict['ok']:
+        failures.append(f'a valid B STUN record was rejected: {verdict["problems"]!r}')
+    for what, change in (
+            ('three observations', {'observations': a['observations'][:3]}),
+            ('no observations', {'observations': []}),
+            ('another socket', {'socket': 1}),
+            ('a foreign local address', {'local_addr': '10.77.0.9:4000'}),
+            ('a duplicated server', {'observations': a['observations'][:3]
+                                         + [a['observations'][0]]}),
+            ('a missing observation list', {'observations': None}),
+            ('a zero local port', {'local_addr': f'{CLIENT_IP}:0'})):
+        if pair_stun_verdict(dict(a, **change), 'A', 'EIM')['ok']:
+            failures.append(f'an A result with {what} was accepted')
+    for what, change in (
+            ('a foreign external address', {'external_addr': '10.99.0.1:40001'}),
+            ('a zero external port', {'external_addr': f'{NAT_PUBLIC}:0'}),
+            ('an oversized external port', {'external_addr': f'{NAT_PUBLIC}:65536'}),
+            ('a stale observation', {'expires_at_ms': 1}),
+            ('a future observation', {'observed_at_ms': 10_000}),
+            ('no request', {'request_sent': False}),
+            ('an error', {'error': 'no reply'}),
+            ('another socket', {'socket': 1}),
+            ('another local address', {'local_addr': f'{CLIENT_IP}:41001'})):
+        observations = [dict(entry) for entry in a['observations']]
+        observations[1].update(change)
+        if pair_stun_verdict(dict(a, observations=observations), 'A', 'EIM')['ok']:
+            failures.append(f'an A result with {what} was accepted')
+    if pair_stun_verdict(dict(b, stats=dict(b['stats'], stun_requests=1)), 'B', 'EIM')['ok']:
+        failures.append('a non-prober B issued STUN without detection')
+    if pair_stun_verdict(dict(b, observations=a['observations']), 'B', 'EIM')['ok']:
+        failures.append('B was allowed to report STUN observations')
+    if pair_stun_verdict(dict(b, local_addr=f'{OBSERVER_A}:47778'), 'B', 'EIM')['ok']:
+        failures.append('B was accepted on a non-fixed bootstrap port')
+    # The contract also fixes A's own STUN request/reply accounting at four each.
+    four = dict(a['stats'], stun_requests=4, stun_replies=4)
+    for what, change in (('a missing request', {'stun_requests': 3}),
+                         ('a missing reply', {'stun_replies': 3}),
+                         ('no stats at all', None)):
+        if pair_stun_verdict(dict(a, stats=change if change is not None else None),
+                             'A', 'EIM')['ok']:
+            failures.append(f'an A result with {what} was accepted as four observations')
+    if not pair_stun_verdict(dict(a, stats=four), 'A', 'EIM')['ok']:
+        failures.append('the contract four-request/four-reply accounting was rejected')
+
+    if not pair_isolation_verdict(a, 100, 7)['ok']:
+        failures.append('a valid Actor isolation record was rejected')
+    # The isolation record is now mandatory: its absence is a failure, not a soft pass.
+    if pair_isolation_verdict(dict(a, isolation=None), 100, 7)['ok']:
+        failures.append('an Actor without its actual isolation record was accepted')
+    if pair_isolation_verdict(dict(a, isolation='x'), 100, 7)['ok']:
+        failures.append('a non-object isolation record was accepted')
+    for role, record, child, parent in (
+            ('another child inode', a, 101, 7),
+            ('another parent inode', a, 100, 8),
+            ('an initial uid map',
+             dict(a, isolation=dict(a['isolation'], uid_map_initial=True)), 100, 7),
+            ('a foreign own inode',
+             dict(a, isolation=dict(a['isolation'], own_netns_inode=99)), 100, 7)):
+        if pair_isolation_verdict(record, child, parent)['ok']:
+            failures.append(f'an Actor record with {what} was accepted')
+
+    cfg = pair_cfg('1' * 64, '2' * 64)
+    if json.loads(cfg) != {'peer_public_key_hex': '1' * 64, 'network_id_hex': '2' * 64}:
+        failures.append(f'the Actor configuration document is {cfg!r}')
+    if len(cfg) > PAIR_CFG_MAX:
+        failures.append('the Actor configuration exceeds its stdin bound')
+    network_id = pair_network_id()
+    if len(network_id) != PAIR_NETWORK_ID_HEX or not pair_hex(network_id, PAIR_NETWORK_ID_HEX):
+        failures.append(f'the issued network id {network_id!r} is not 64 lowercase hex')
+    if pair_network_id() == network_id:
+        failures.append('two cells would share one network id')
+
+
+class FakeProcess:
+    """Enough of Popen for the pure holder helpers; no socket and no child."""
+
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO('')
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def trace_checks(failures):
+    """Trace accounting, snapshot bounds and ENV-vs-business separation."""
+    reader = TraceReader(io.StringIO(''))
+    reader.account('NAT EIM/EIF map lc=40000 -> 192.168.170.2:49152 for 192.168.170.10:3478\n')
+    reader.account('NAT EIM/EIF PASS inbound (\'192.168.170.10\', 3478) -> ep 49152\n')
+    reader.account('NAT EIM/EIF DROP inbound (\'192.168.170.11\', 3478) -> ep 49152\n')
+    reader.account('NAT EIM/EIF DROP outbound 192.168.170.11:3479 (unreachable)\n')
+    snapshot = reader.snapshot()
+    if snapshot['counts'] != {'mapped': 1, 'inbound_passed': 1, 'inbound_dropped': 1,
+                              'outbound_dropped': 1}:
+        failures.append(f'the trace counters are {snapshot["counts"]!r}')
+    if not snapshot['complete']:
+        failures.append('a clean trace snapshot was marked incomplete')
+    reader.account('NAT ' + 'x' * PAIR_TRACE_LINE + '\n')
+    if reader.snapshot()['complete']:
+        failures.append('an over-long trace line was accepted')
+    bounded = TraceReader(io.StringIO(''))
+    for _ in range(PAIR_TRACE_LINES + 1):
+        bounded.account('NAT EIM/EIF DROP inbound (192.168.170.11, 3478)\n')
+    capped = bounded.snapshot()
+    if capped['complete']:
+        failures.append('a trace past its line bound was accepted')
+    if capped['counts']['inbound_dropped'] != PAIR_TRACE_LINES:
+        failures.append('a trace past its line bound kept counting')
+
+    settled = {'counts': dict.fromkeys(TRACE_COUNTERS, 0), 'lines': 3, 'errors': [],
+               'complete': True, 'settled': True}
+    if not pair_trace_verdict(settled)['ok']:
+        failures.append('a settled clean trace was rejected')
+    for what, trace in (
+            ('an unsettled trace', dict(settled, settled=False)),
+            ('a trace with an error', dict(settled, errors=['trace exceeded'])),
+            ('no trace at all', None)):
+        if pair_trace_verdict(trace)['ok']:
+            failures.append(f'{what} was accepted as NAT evidence')
+
+    sent = {'same_tuple': 1, 'same_ip_other_port': 1, 'other_ip': 1}
+    received = {'same_tuple': 1, 'same_ip_other_port': 0, 'other_ip': 0}
+    stun = {f'{host}:{port:d}': 1 for host, port in DESTS}
+    good_snapshot = {'event': 'snapshot', 'complete': True, 'stun': stun,
+                     'filtering': {'opens': 1, 'sent': sent, 'sent_total': 3}}
+    if not pair_snapshot_verdict(good_snapshot, 'EDF')['ok']:
+        failures.append('a valid observer snapshot was rejected for EDF')
+    # Observer send counts cannot identify filtering; actual client deliveries do.
+    if not pair_snapshot_verdict(good_snapshot, 'EIF')['ok']:
+        failures.append('the common three-sender snapshot was rejected for EIF')
+    for what, snapshot in (
+            ('no snapshot', None),
+            ('an incomplete snapshot', dict(good_snapshot, complete=False)),
+            ('a snapshot with problems', dict(good_snapshot, problems=['truncated'])),
+            ('a snapshot with three listeners',
+             dict(good_snapshot, stun=dict(list(stun.items())[:3])))):
+        if pair_snapshot_verdict(snapshot, 'EDF')['ok']:
+            failures.append(f'{what} was accepted as environment evidence')
+
+    axes = {'mapping': {'observations': [{'external_port': 40001}] * 4},
+            'allocation': {'summary': {'ok': True}},
+            'axis_selfcheck': {'ok': True}, 'filtering': {'received': received}}
+    contradicting = {'inbound_dropped': 2, 'inbound_passed': 6}
+    if pair_env_verdict(dict(axes, filtering={'received': received}), good_snapshot,
+                        contradicting, 'EIM', 'EDF', 'sequential')['ok']:
+        failures.append('an ENV verdict passed with a contradicted NAT trace')
+    good_trace = {'inbound_dropped': 2, 'inbound_passed': 1 + sum(sent.values())
+                  + sum(received.values())}
+    env = pair_env_verdict(dict(axes, filtering={'received': received}), good_snapshot,
+                           good_trace, 'EIM', 'EDF', 'sequential')
+    if not env['ok']:
+        failures.append(f'a valid ENV verdict was rejected: {env["problems"]!r}')
+    if pair_env_verdict(axes, good_snapshot, good_trace, 'EIM', 'EIF', 'sequential')['ok']:
+        failures.append('actual EDF deliveries were accepted as EIF')
+    for what, broken in (
+            ('a failing axis self-check', dict(axes, axis_selfcheck={'ok': False})),
+            ('a failing allocator', dict(axes, allocation={'summary': {'ok': False}})),
+            ('a client worker error', dict(axes, error='no socket')),
+            ('a filtering mismatch',
+             dict(axes, filtering={'received': dict(received, other_ip=1)}))):
+        if pair_env_verdict(broken, good_snapshot, good_trace, 'EIM', 'EDF',
+                            'sequential')['ok']:
+            failures.append(f'{what} was accepted as valid environment evidence')
+
+    # A real business exchange adds packets, but must not rewrite the ENV proof.
+    business_trace = dict(good_trace, inbound_passed=good_trace['inbound_passed'] + 31)
+    pair = {'requested': True, 'env': {'snapshot': good_snapshot, 'nat_trace': good_trace}}
+    observed, selected_trace = environment_evidence(pair, {}, business_trace)
+    if not filtering_trace(received, sent, observed['stun'], selected_trace, 'EDF')['ok']:
+        failures.append('business traffic contaminated the pre-mesh ENV equation')
+    if filtering_trace(received, sent, observed['stun'], business_trace, 'EDF')['ok']:
+        failures.append('the ENV equation silently absorbed business traffic')
+    legacy, legacy_trace = environment_evidence({'requested': False}, good_snapshot, business_trace)
+    if legacy is not good_snapshot or legacy_trace is not business_trace:
+        failures.append('non-mesh modes lost their original trace accounting')
+    # The pre-mesh trace and the post-mesh total are separate records.
+    snap_before = {'counts': dict(good_trace), 'complete': True, 'settled': True}
+    snap_after = {'counts': dict(good_trace), 'complete': True, 'settled': True}
+    if not pair_post_verdict(good_snapshot, good_snapshot, snap_before, snap_after)['ok']:
+        failures.append('a stable post-mesh total was rejected')
+    moved = dict(good_snapshot, stun={f'{host}:{port:d}': 4 for host, port in DESTS})
+    if pair_post_verdict(good_snapshot, moved, snap_before, snap_after)['ok']:
+        failures.append('an unexplained STUN delta was accepted after the mesh stage')
+    if pair_post_verdict(good_snapshot, moved,
+                         snap_before, snap_after)['stun_delta_plausible']:
+        failures.append('an unexplained STUN delta was not reported as such')
+    # A's own four bootstrap observations are expected and must stay acceptable.
+    a_stun = {f'{host}:{port:d}': 2 for host, port in DESTS}
+    if not pair_post_verdict(good_snapshot, dict(good_snapshot, stun=a_stun),
+                             snap_before, snap_after)['ok']:
+        failures.append("A's expected four bootstrap STUN observations were rejected")
+    unbounded = dict.fromkeys(a_stun, 2 + PAIR_STUN_DELTA_PER_SERVER)
+    if pair_post_verdict(good_snapshot, dict(good_snapshot, stun=unbounded),
+                         snap_before, snap_after)['ok']:
+        failures.append('unbounded STUN retries after the mesh stage were accepted')
+    if pair_post_verdict(good_snapshot,
+                         dict(good_snapshot, filtering={'sent': {'same_tuple': 9}}),
+                         snap_before, snap_after)['ok']:
+        failures.append('a business stage that sent filter traffic was accepted')
+    if pair_post_verdict(good_snapshot, good_snapshot, snap_before, None)['ok']:
+        failures.append('a missing post-mesh trace was accepted')
+    if pair_post_verdict(good_snapshot, None, snap_before, snap_after)['ok']:
+        failures.append('a missing post-mesh snapshot was accepted')
+    backwards = {'counts': dict(good_trace, inbound_passed=0), 'complete': True}
+    if pair_post_verdict(good_snapshot, good_snapshot, snap_before, backwards)['ok']:
+        failures.append('a NAT trace that went backwards was accepted')
+
+    if not pair_lab_proven(pair_env_fixture(True)):
+        failures.append('a fully proven pair environment was rejected')
+    if pair_lab_proven(pair_env_fixture(False)) or pair_lab_proven({}):
+        failures.append('an unproven pair environment was accepted')
+
+    from unittest import mock
+    held = {'process': FakeProcess(returncode=None), 'pid': 11, 'inode': 100}
+    with mock.patch.object(FIXTURE, 'netns_inode', return_value=100):
+        if not holder_alive(held):
+            failures.append('a live unchanged holder was rejected')
+    with mock.patch.object(FIXTURE, 'netns_inode', return_value=101):
+        if holder_alive(held):
+            failures.append('a holder whose inode changed was accepted')
+    gone = {'process': FakeProcess(), 'pid': 11, 'inode': 100}
+    gone['process'].returncode = 1
+    if holder_alive(gone):
+        failures.append('a dead holder was accepted')
+    with mock.patch.object(FIXTURE, 'netns_inode', return_value=100):
+        if not pair_env_ready({'client': gone, 'observer': held}, time.monotonic()):
+            failures.append('the holder gate ignored a dead client holder')
+        if pair_env_ready({'client': held, 'observer': held}, time.monotonic()):
+            failures.append('the holder gate rejected two live holders')
+        if not pair_env_ready({'client': held, 'observer': held},
+                              time.monotonic() - PAIR_MIN_REMAINING):
+            failures.append('an exhausted observer budget was accepted')
+
+    if not mode_budget_verdict(7, 6, NODE_PROCESSES_PER_CELL, PROCESSES_PER_CELL)['ok']:
+        failures.append('the default mode budget was rejected')
+    if not mode_budget_verdict(8, 7, PAIR_CELL_REGISTRATIONS, PAIR_CELL_PEAK)['ok']:
+        failures.append('the mesh-pair mode budget was rejected')
+    if mode_budget_verdict(9, 7, PAIR_CELL_REGISTRATIONS, PAIR_CELL_PEAK)['ok']:
+        failures.append('a registration past the mesh-pair budget was accepted')
+    if mode_budget_verdict(8, 8, PAIR_CELL_REGISTRATIONS, PAIR_CELL_PEAK)['ok']:
+        failures.append('a mesh-pair peak of eight was accepted')
+    if mode_budget_verdict(7, 7, NODE_PROCESSES_PER_CELL, PROCESSES_PER_CELL)['ok']:
+        failures.append('a default-mode peak of seven was accepted')
+
+
+def pair_report_checks(report, failures):
+    """Reporting rules: `tested` records an attempt, never a forged success."""
+    proven_env = {'pre': {'ok': True}, 'post': {'ok': True}}
+    passing = empty_cell(CELLS[0], 'PASS', None, None)
+    passing['mesh_pair_requested'] = True
+    passing['mesh_pair'] = dict(pair_state(True, 'PASS'), ran=True, scope=PAIR_SCOPE,
+                                actors={'A': {'mesh_protocol_tested': True}, 'B': {'mesh_protocol_tested': True}}, env=proven_env)
+    passing['mesh_protocol_tested'] = True
+    problems = validate_report(dict(report, cells=[passing]))
+    if problems:
+        failures.append(f'a corroborated mesh-pair PASS cell was rejected: {problems!r}')
+    default_cell = empty_cell(CELLS[0], 'PASS', None, None)
+    if validate_report(dict(report, cells=[default_cell])):
+        failures.append('a plain passing cell was rejected')
+    if default_cell['mesh_protocol_tested'] is not False:
+        failures.append('a cell that ran no mesh stage claims a protocol test')
+    pair = passing['mesh_pair']
+
+    # A proven lab whose Actors really attempted the protocol may record tested=true
+    # while failing; that is an attempt record, not a pass claim.
+    attempted_fail = dict(passing, status='FAIL', classification='MESH_PAIR_FAILED',
+                          mesh_pair=dict(pair, status='FAIL', stage='protocol'))
+    problems = validate_report(dict(report, cells=[attempted_fail]))
+    if problems:
+        failures.append(f'an evidenced protocol attempt was rejected: {problems!r}')
+    not_recorded = dict(attempted_fail, mesh_protocol_tested=False)
+    if not validate_report(dict(report, cells=[not_recorded])):
+        failures.append('a real protocol attempt in a proven lab went unrecorded')
+
+    forbidden = {
+        'tested without a requested run': dict(
+            passing, mesh_pair_requested=False),
+        'tested without a started Actor': dict(
+            passing, mesh_pair=dict(pair, ran=False)),
+        'tested over an unproven lab': dict(
+            passing, mesh_pair=dict(pair, env={'pre': {'ok': False}})),
+        'tested after an environment failure': dict(
+            passing, status='FAIL', classification='INVALID_LAB',
+            mesh_pair=dict(pair, status='FAIL', stage='environment',
+                           actors={'A': {'mesh_protocol_tested': False}, 'B': {'mesh_protocol_tested': False}})),
+        'tested after a guard refusal': dict(
+            passing, status='BLOCKED', classification='INSUFFICIENT_PRIVILEGE',
+            mesh_pair=dict(pair, status='FAIL', stage='guard')),
+        'tested with a failing stage but a PASS status': dict(
+            passing, mesh_pair=dict(pair, status='FAIL', stage='protocol')),
+        'tested as a non-mesh failure': dict(
+            passing, status='FAIL', classification='INVALID_LAB',
+            mesh_pair=dict(pair, status='FAIL', stage='protocol')),
+        'an Actors record that disagrees': dict(
+            passing, mesh_pair=dict(pair, actors={})),
+        'a FAIL without a stage': dict(
+            passing, status='FAIL', classification='MESH_PAIR_FAILED',
+            mesh_protocol_tested=False,
+            mesh_pair=dict(pair, status='FAIL', stage=None)),
+        'a scope the driver never measured': dict(
+            passing, mesh_pair=dict(pair, scope='dual_nat')),
+    }
+    for what, built in forbidden.items():
+        if not validate_report(dict(report, cells=[built])):
+            failures.append(f'the schema accepted {what}')
+    hidden = dict(passing, status='FAIL', classification='INVALID_LAB',
+                  mesh_protocol_tested=True)
+    hidden['mesh_pair'] = dict(pair, status='FAIL', stage='environment')
+    if validate_report(dict(report, cells=[hidden])):
+        failures.append('a post-mesh environment failure hid the actual protocol attempt')
+    no_protocol = dict(attempted_fail, mesh_protocol_tested=False,
+                       mesh_pair=dict(pair, status='FAIL', stage='protocol',
+                                      actors={'A': {}, 'B': {}}))
+    if validate_report(dict(report, cells=[no_protocol])):
+        failures.append('an executable with no protocol evidence was labelled as tested')
+    if not validate_report(dict(report, cells=[dict(no_protocol, mesh_protocol_tested=True)])):
+        failures.append('spawning a non-Actor executable fabricated a protocol test')
+    evidenced = dict(passing, status='FAIL', classification='MESH_PAIR_FAILED',
+                     mesh_protocol_tested=True)
+    evidenced['mesh_pair'] = dict(pair, status='FAIL', stage='protocol')
+    if validate_report(dict(report, cells=[evidenced])):
+        failures.append('an evidenced mesh-pair failure was rejected')
+    # A partial run must stay NOT_TESTED even when one cell really tested the protocol.
+    partial = dict(report, cells=[evidenced])
+    partial['status'], _reason = aggregate(partial['cells'])
+    if partial['status'] != 'FAIL':
+        failures.append('a failed cell was aggregated as something other than FAIL')
+    blocked = dict(passing, status='BLOCKED', classification='INSUFFICIENT_PRIVILEGE',
+                   mesh_protocol_tested=False)
+    blocked['mesh_pair'] = dict(pair, status='NOT_TESTED', ran=False, actors={})
+    if validate_report(dict(report, cells=[blocked])):
+        failures.append('a blocked mesh-pair cell was rejected')
+    if not validate_report(dict(report, mesh_protocol_tested=True)):
+        failures.append('a top-level protocol claim without a requested run was accepted')
+    if not validate_report(dict(report, mesh_pair={'requested': True})):
+        failures.append('a top-level mesh_pair that disagrees was accepted')
+    base = base_report('matrix')
+    if validate_report(base):
+        failures.append(f'the default base report is invalid: {validate_report(base)!r}')
+    if base['mesh_protocol_tested'] is not False:
+        failures.append('the base report claims a mesh protocol test')
+
+
 def self_test():
     failures = []
     for name, check in (('stun', stun_checks), ('judging', judging_checks),
                         ('report', report_checks), ('topology', topology_checks),
                         ('input', input_checks), ('node', node_checks),
+                        ('pair-ready-result', pair_result_checks),
+                        ('pair-bound', pair_bound_checks),
+                        ('pair-stun', pair_stun_checks),
+                        ('pair-trace', trace_checks),
                         ('allocator', allocator_checks), ('interrupt', interrupt_checks)):
         try:
             check(failures)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
             failures.append(f'{name} self-test raised {exc!r}')
+    try:
+        pair_report_checks(base_report('self-test'), failures)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        failures.append(f'pair-report self-test raised {exc!r}')
     return failures
 
 
@@ -2283,8 +3998,8 @@ def main(argv):
     interrupted = False
 
     if args.self_test:
-        if args.cell or args.node_stun:
-            parser.error('--cell and --node-stun only apply to --matrix')
+        if args.cell or args.node_stun or args.mesh_pair:
+            parser.error('--cell, --node-stun and --mesh-pair only apply to --matrix')
         failures = self_test()
         report = base_report('self-test')
         report['status'] = 'PASS' if not failures else 'FAIL'
@@ -2293,7 +4008,7 @@ def main(argv):
     else:
         selected = tuple(args.cell) if args.cell else CELLS
         try:
-            report = run_matrix(selected, args.node_stun)
+            report = run_matrix(selected, args.node_stun, args.mesh_pair)
         except KeyboardInterrupt:
             # SIGTERM is turned into KeyboardInterrupt, so the per-cell finally
             # already reaped its own children before we get here.
@@ -2305,6 +4020,7 @@ def main(argv):
             if active is not None:
                 done[active['profile']] = active
             requested = bool(report.get('node_stun_requested'))
+            mesh = bool(report.get('mesh_pair_requested'))
             cells = []
             for profile in CELLS:
                 if profile in done:
@@ -2314,6 +4030,9 @@ def main(argv):
                                      'not run: the matrix was interrupted')
                 skipped['node_stun_requested'] = requested
                 skipped['node_stun'] = node_state(requested, 'NOT_RUN')
+                skipped['mesh_pair_requested'] = mesh
+                skipped['mesh_pair'] = pair_state(mesh, 'NOT_STARTED',
+                                                   'not run: the matrix was interrupted')
                 cells.append(skipped)
             report['cells'] = cells
             status, reason = aggregate(report['cells'])
