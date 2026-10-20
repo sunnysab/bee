@@ -159,7 +159,7 @@ Codec和全部调用方使用同一契约；可信实验显式选择EndToEnd/Tru
 
 ### Label / UDP HopAuth 接线
 
-- Access邻接视图同时携带已确认的输入模式/epoch。OFFER必须匹配当前已认证邻接，重复OFFER不得改变已存模式；PENDING路径在COMMIT/READY前再次检查模式，换代期间不一致直接拒绝。ACTIVE旧路径保留原epoch，不原地替换key。
+- Access邻接视图同时携带已确认的输入模式/epoch。OFFER必须匹配当前已认证邻接，重复OFFER不得改变已存模式；PENDING路径在COMMIT/READY前再次检查模式，换代期间不一致直接拒绝。ACTIVE旧路径保留原epoch，不原地替换key；退休epoch不能通过REFRESH延长旧标签租约，未迁移路径通过原租约/刷新超时收敛，防止旧key无限保留。
 - Label槽位独占不可克隆的IngressAuth。Hop标签PENDING时绑定方向key，未安装认证器不能ACTIVE；重复绑定不重置窗口，不允许改变Network/epoch。Draining/Quarantine保留旧上下文，释放slot才释放最后的入站key引用。
 - 默认 `Node::bind` 要求HOP_AUTH；旧可信实验必须显式 `bind_trusted_lab`，且监听和目标地址都仅允许loopback，禁止用wildcard/公网/私网地址绕过默认安全策略。收包按实际socket策略拒绝TrustedLab标签，先核对已验证source tuple，再查Label/ACL/租约、验MAC及replay，最后改TTL/Label并重算出口HopTag。不会从短帧猜另一模式，也不会因MAC有效自动接纳新端口。
 - 源端按出站绑定追加16B HopTag；中继通常直接覆盖原缓冲区末尾Tag；跨显式承载模式需要增长时才分配。B剥离HopTag后使用原AB Session验证业务AEAD。Hop模式UDP额外开销44B，当前小包上限1200B，不冒充IPv6最小MTU方案。

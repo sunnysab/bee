@@ -1141,3 +1141,49 @@ mod trusted_scope_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retiring_epoch_tests {
+    use super::*;
+    use mesh_core::control::Payload;
+    #[test]
+    fn retired_hop_epoch_cannot_extend_its_label_lease() {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let route = path(&mut nodes, &[0, 1], 0).unwrap();
+        let label = nodes[0].paths.route(route, 0).unwrap().label;
+        let deadline = nodes[1].paths.labels.get(label).unwrap().lease_until;
+        let peer = nodes[1].id();
+        nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
+        pump(&mut nodes, 1000).unwrap();
+        nodes[0]
+            .send_new(
+                peer,
+                peer,
+                &Payload::Refresh {
+                    path: route,
+                    generation: 1,
+                    lease: 60,
+                },
+                WALL + 1,
+                1000,
+            )
+            .unwrap();
+        pump(&mut nodes, 1000).unwrap();
+        assert_eq!(
+            nodes[1].paths.labels.get(label).unwrap().lease_until,
+            deadline
+        );
+        assert!(
+            nodes[1]
+                .stats
+                .drop_reasons
+                .get("STALE_HOP_EPOCH")
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+        pump(&mut nodes, 12000).unwrap();
+        assert!(!nodes[0].is_active(route, 12000));
+    }
+}

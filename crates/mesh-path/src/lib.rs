@@ -796,6 +796,9 @@ impl Installer {
         if *lease != requested {
             return Err(Error::Invalid("LEASE_MISMATCH"));
         }
+        if !self.current_modes(*path, access) {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        }
         let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
         self.labels.refresh(label, now + u64::from(*lease), now)?;
         if pindex + 1 == n {
