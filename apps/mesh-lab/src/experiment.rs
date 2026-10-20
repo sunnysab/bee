@@ -1063,3 +1063,48 @@ mod relay_revocation_tests {
         assert!(nodes[3].receive_ip().is_none());
     }
 }
+
+#[cfg(test)]
+mod hop_transport_tests {
+    use super::*;
+    #[test]
+    fn hop_overhead_respects_udp_limit_without_consuming_rejected_counter() {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let route = path(&mut nodes, &[0, 1], 0).unwrap();
+        assert!(matches!(
+            nodes[0].send_ip(route, &ipv4(&[0; 1137]), 1, None, 0),
+            Err(Error::Invalid("MTU_TOO_SMALL"))
+        ));
+        let packet = ipv4(&[0; 1136]);
+        let frame = nodes[0].send_ip(route, &packet, 1, None, 0).unwrap();
+        assert_eq!(frame.len(), 1200);
+        assert_eq!(mesh_wire::DataHeader::decode(&frame).unwrap().counter, 0);
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
+
+    #[test]
+    fn authenticated_ipv4_and_ipv6_paths_share_one_e2e_session() {
+        let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let v4 = path(&mut nodes, &[0, 1], 0).unwrap();
+        let v6 = path(&mut nodes, &[0, 1], 0).unwrap();
+        let packet = ipv6(b"one authenticated session, two transports");
+        let a = nodes[0].send_ip(v4, &packet, 1, Some(false), 0).unwrap();
+        let b = nodes[0].send_ip(v6, &packet, 1, Some(true), 0).unwrap();
+        assert_eq!(
+            mesh_wire::DataHeader::decode(&a).unwrap().counter + 1,
+            mesh_wire::DataHeader::decode(&b).unwrap().counter
+        );
+        assert_ne!(
+            mesh_wire::DataHeader::decode(&a).unwrap().label,
+            mesh_wire::DataHeader::decode(&b).unwrap().label
+        );
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[0].session_count(), 1);
+        assert_eq!(nodes[1].session_count(), 1);
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
+}

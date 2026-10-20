@@ -1,4 +1,4 @@
-//! Bounded single-threaded UDP experiment node. Never expose this trusted-UDP mode publicly.
+//! Bounded preset-peer UDP experiments; public admission and automatic rebinding are not implemented.
 use mesh_core::{
     EpochId, Error, NodeId, PathId, Result,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
@@ -717,7 +717,7 @@ impl Node {
         if bytes.len() > UDP_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
-        // shortcut: preset UDP endpoints identify ingress only in trusted labs; add per-hop authentication before public use.
+        // shortcut: only preset validated tuples are admitted; add Cookie admission and authenticated rebinding before public discovery.
         let peer = *self
             .neighbors
             .iter()
