@@ -117,13 +117,19 @@ impl Manager {
         {
             return Err(Error::Invalid("BAD_READY_VIEW"));
         }
-        if let Some(old) = self.paths.get(&view.path)
-            && (old.peer != view.peer || old.epoch != view.epoch)
-        {
-            // A PathID may refresh its own quality, never switch Peer or Session epoch.
-            return Err(Error::Invalid("IMMUTABLE_PATH"));
-        }
+        // Reap first so an already-expired snapshot cannot block a newer authoritative way in.
         self.reap(now);
+        if let Some(old) = self.paths.get(&view.path) {
+            // A PathID may migrate its verified underlay and refresh quality, but peer,
+            // Session epoch and overlay next hop are fixed for the life of the path.
+            if old.peer != view.peer || old.epoch != view.epoch || old.next_hop != view.next_hop {
+                return Err(Error::Invalid("IMMUTABLE_PATH"));
+            }
+            // An out-of-order snapshot must not shorten a live lease or overwrite newer quality.
+            if view.validated_at < old.validated_at || view.expires_at < old.expires_at {
+                return Err(Error::Invalid("STALE_READY_VIEW"));
+            }
+        }
         let known = self.paths.contains_key(&view.path) || self.cooling.contains_key(&view.path);
         // Path and cooldown tables share one budget, so a rejected view never evicts a cooldown.
         if !known && self.occupied() >= MAX_READY_PATHS {
@@ -142,11 +148,16 @@ impl Manager {
         if !removed && !self.cooling.contains_key(&path) {
             return false;
         }
-        self.cooling.insert(path, now.saturating_add(COOLDOWN_MS));
+        // A backwards clock may not release an existing cooldown early.
+        let until = now.saturating_add(COOLDOWN_MS);
+        self.cooling
+            .entry(path)
+            .and_modify(|entry| *entry = (*entry).max(until))
+            .or_insert(until);
         removed
     }
 
-    /// RELEASE or lease end: the path leaves for good; a live cooldown entry is kept.
+    /// Drop the current view without a new cooldown; an authoritative READY may re-enter later.
     pub fn withdraw(&mut self, path: PathId) -> bool {
         self.flows.retain(|_, binding| binding.path != path);
         self.paths.remove(&path).is_some()
@@ -582,7 +593,7 @@ mod tests {
             ));
         }
         assert_eq!(m.path_count(), 0);
-        // A known PathID still cannot be re-pointed at another peer or epoch.
+        // A known PathID still cannot be re-pointed at another peer, epoch or next hop.
         m.ready(view(6, TransportKind::Udp4, 1_000), 0).unwrap();
         for moved in [
             ReadyPath {
@@ -591,6 +602,10 @@ mod tests {
             },
             ReadyPath {
                 epoch: [4; 16],
+                ..view(6, TransportKind::Udp4, 1_000)
+            },
+            ReadyPath {
+                next_hop: [5; 32],
                 ..view(6, TransportKind::Udp4, 1_000)
             },
         ] {
@@ -609,6 +624,103 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.path_count(), 1);
+    }
+
+    #[test]
+    fn stale_ready_snapshots_and_next_hop_changes_are_refused() {
+        let mut m = manager();
+        m.ready(
+            ReadyPath {
+                validated_at: 100,
+                expires_at: 5_000,
+                ..view(1, TransportKind::Udp4, 10_000)
+            },
+            200,
+        )
+        .unwrap();
+        // An older snapshot must not shorten the live lease...
+        assert!(matches!(
+            m.ready(
+                ReadyPath {
+                    validated_at: 50,
+                    ..view(1, TransportKind::Udp4, 10_000)
+                },
+                200
+            ),
+            Err(Error::Invalid("STALE_READY_VIEW"))
+        ));
+        assert!(matches!(
+            m.ready(
+                ReadyPath {
+                    validated_at: 100,
+                    expires_at: 4_000,
+                    ..view(1, TransportKind::Udp4, 10_000)
+                },
+                200
+            ),
+            Err(Error::Invalid("STALE_READY_VIEW"))
+        ));
+        // ...nor overwrite newer quality, and the overlay next hop stays fixed.
+        assert!(matches!(
+            m.ready(
+                ReadyPath {
+                    next_hop: [5; 32],
+                    ..view(1, TransportKind::Udp4, 10_000)
+                },
+                200
+            ),
+            Err(Error::Invalid("IMMUTABLE_PATH"))
+        ));
+        assert_eq!(m.path_count(), 1);
+        // A newer snapshot is accepted and may migrate the verified underlay family.
+        m.ready(
+            ReadyPath {
+                validated_at: 150,
+                expires_at: 5_000,
+                transport: 9,
+                kind: TransportKind::Udp6,
+                ..view(1, TransportKind::Udp4, 4_000)
+            },
+            200,
+        )
+        .unwrap();
+        let selected = m.select(PEER, flow(1), EPOCH, 200).unwrap();
+        assert_eq!(
+            (selected.transport, selected.kind),
+            (9, TransportKind::Udp6)
+        );
+    }
+
+    #[test]
+    fn backwards_clock_cannot_release_an_existing_cooldown() {
+        let mut m = manager();
+        m.ready(view(1, TransportKind::Udp4, 1_000), 0).unwrap();
+        assert!(m.invalidate(path_id(1), 1_000));
+        assert!(nothing_selected(&mut m, PEER, EPOCH, 1_000));
+        // A replayed failure with an earlier instant keeps the later deadline.
+        assert!(!m.invalidate(path_id(1), 0));
+        // Re-entering the view does not release the cooldown the later instant set.
+        m.ready(
+            ReadyPath {
+                validated_at: 1_000,
+                expires_at: 1_000_000,
+                ..view(1, TransportKind::Udp4, 1_000)
+            },
+            1_000,
+        )
+        .unwrap();
+        assert!(nothing_selected(
+            &mut m,
+            PEER,
+            EPOCH,
+            1_000 + COOLDOWN_MS - 1
+        ));
+        assert_eq!(
+            m.select(PEER, flow(1), EPOCH, 1_000 + COOLDOWN_MS)
+                .unwrap()
+                .path,
+            path_id(1)
+        );
     }
 
     #[test]
