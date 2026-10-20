@@ -14,7 +14,7 @@ impl Replay {
     /// Configuration is local and bounded; it never comes from an input packet.
     pub(crate) fn new(bits: usize) -> crate::Result<Self> {
         if !(64..=65536).contains(&bits) || !bits.is_multiple_of(64) {
-            return Err(crate::Error::Invalid("BAD_REPLAY_self.width()"));
+            return Err(crate::Error::Invalid("BAD_REPLAY_WINDOW"));
         }
         Ok(Self {
             highest: None,
@@ -63,7 +63,10 @@ mod tests {
     #[test]
     fn window_is_locally_bounded_and_accepts_gaps_and_reordering() {
         for bits in [0, 1, 63, 65, 65537, usize::MAX] {
-            assert!(Replay::new(bits).is_err());
+            assert!(matches!(
+                Replay::new(bits),
+                Err(crate::Error::Invalid("BAD_REPLAY_WINDOW"))
+            ));
         }
         for bits in [64, 2048, 4096, 65536] {
             let mut window = Replay::new(bits).unwrap();
