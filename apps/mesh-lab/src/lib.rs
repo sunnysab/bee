@@ -1,11 +1,16 @@
-//! Bounded UDP runtime with Cookie admission; automatic NAT rebinding is not implemented.
+//! Bounded UDP runtime with Cookie admission and authenticated NAT rebinding.
+//!
+//! Rebinding only republishes the validated `(local socket, remote)` pair of one Neighbor; the
+//! end-to-end Session, Counter, Path, Label and Hop keys stay exactly where they were.
+use mesh_core::transport::{PathChallenge, TransportKind, TransportPathId};
 use mesh_core::{
     EpochId, Error, NodeId, PathId, Result,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
     cookie::CookieKeys,
     identity::{Identity, Trust},
-    label::{Action, Ingress, RelayPolicy},
+    label::{Action, Ingress, RelayPolicy, State as LabelState},
     random,
+    rebind::{Config as RebindConfig, Observation, Rebindings},
     session::{Handshake, Mode, NeighborSession, Session},
 };
 use mesh_path::{Access, Effect, Installer};
@@ -28,6 +33,10 @@ pub use mesh_core::transport::{
 };
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
+/// Local challenge deadline; a candidate that is not confirmed inside it is dropped.
+const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
+/// Bound on destinations that are temporarily addressable for one charged probe.
+const REBIND_MAX_ENDPOINTS: usize = 8;
 
 struct Bucket {
     tokens: u64,
@@ -63,6 +72,9 @@ impl Bucket {
     }
 }
 struct Neighbor {
+    /// Endpoints handed to `add_peer`; a rebind candidate never becomes one of these.
+    configured: BTreeSet<SocketAddr>,
+    /// Configured and temporarily admitted destinations with their validation deadline.
     endpoints: BTreeMap<SocketAddr, u64>,
     validated: BTreeMap<(usize, SocketAddr), u64>,
     dynamic: bool,
@@ -88,6 +100,13 @@ struct Pending {
     next_at: u64,
     attempt: usize,
     probe: bool,
+}
+/// Signed challenge bytes kept outside `pending`: a retransmission repeats the identical
+/// MessageID and signature, yet is charged against candidate credit every single time.
+struct RebindProbe {
+    packet: Datagram,
+    next_at: u64,
+    attempt: usize,
 }
 struct HalfOpen {
     mode: Mode,
@@ -131,6 +150,11 @@ pub struct Stats {
     pub signature_checks: u64,
     pub noise_started: u64,
     pub cookie_key_rotations: u64,
+    pub rebind_candidates: u64,
+    pub rebind_probes: u64,
+    pub rebind_probe_bytes: u64,
+    pub rebind_rejected: u64,
+    pub rebind_commits: u64,
     pub last_drop: Option<&'static str>,
     pub drop_reasons: BTreeMap<&'static str, u64>,
 }
@@ -158,6 +182,16 @@ pub struct Resources {
     pub routes: usize,
     pub candidates: usize,
     pub challenges: usize,
+    pub rebind_candidates: usize,
+    pub rebind_probes: usize,
+    /// Committed selection records, one per (Peer, local socket).
+    pub rebind_seats: usize,
+    /// Published send targets that survived GC.
+    pub rebind_selected: usize,
+    /// Candidate tuple index entries, bounded by the candidate table itself.
+    pub rebind_tuples: usize,
+    /// Configured plus temporarily admitted endpoint entries across all Neighbors.
+    pub rebind_endpoints: usize,
     pub label_limiters: usize,
     pub retained_packet_bytes: usize,
     pub memory_bound: usize,
@@ -189,6 +223,14 @@ pub struct Node {
     hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
     hop_preferred: BTreeMap<NodeId, EpochId>,
     challenges: BTreeMap<PathId, Challenge>,
+    rebindings: Rebindings,
+    rebind_probes: BTreeMap<TransportPathId, RebindProbe>,
+    /// Candidate tuple index only; it carries no key, payload or peer mapping beyond the id.
+    rebind_tuples: BTreeMap<(u32, SocketAddr), TransportPathId>,
+    /// The published remote address of each committed local socket, so a replaced tuple stops
+    /// being a send target without deleting the configured fallback.
+    rebind_selected: BTreeMap<(NodeId, u32), SocketAddr>,
+    next_transport: TransportPathId,
     candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
     source_paths: BTreeSet<PathId>,
     inbox: VecDeque<Received>,
@@ -260,6 +302,17 @@ impl Node {
         let mut paths = Installer::new(identity.id(), trust.network);
         paths.labels = mesh_core::label::Labels::with_start(u16::from_be_bytes(random()?));
         let memory_bound = limits.validate(paths.labels.storage_bytes(), trust.members.len())?;
+        let rebindings = Rebindings::new(RebindConfig {
+            max_candidates: limits.rebind_candidates,
+            max_per_peer: limits.rebind_per_peer,
+            max_peers: limits.neighbors,
+            max_probes: RebindConfig::default().max_probes,
+            // Both bounds are the same local constant: a candidate must not outlive the challenge
+            // it was created for, or an expired descriptor would keep being reused.
+            candidate_ttl_ms: REBIND_CHALLENGE_TTL_MS,
+            challenge_ttl_ms: REBIND_CHALLENGE_TTL_MS,
+            cooldown_ms: RebindConfig::default().cooldown_ms,
+        })?;
         let mut sockets = Vec::new();
         for address in addresses {
             let socket = UdpSocket::bind(address)?;
@@ -296,6 +349,11 @@ impl Node {
             hop_keys: BTreeMap::new(),
             hop_preferred: BTreeMap::new(),
             challenges: BTreeMap::new(),
+            rebindings,
+            rebind_probes: BTreeMap::new(),
+            rebind_tuples: BTreeMap::new(),
+            rebind_selected: BTreeMap::new(),
+            next_transport: 1,
             candidates: BTreeMap::new(),
             source_paths: BTreeSet::new(),
             inbox: VecDeque::new(),
@@ -346,6 +404,7 @@ impl Node {
         self.neighbors.insert(
             id,
             Neighbor {
+                configured: addresses.iter().copied().collect(),
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
                 dynamic: false,
@@ -404,6 +463,20 @@ impl Node {
             .collect()
     }
     fn endpoint(&self, next: NodeId, now: u64, ipv6: Option<bool>) -> Result<SocketAddr> {
+        // A committed rebind replaces the send target for that peer, otherwise the retired
+        // source port would keep being used. Without a selection this is the original lookup.
+        if let Some((_, address)) = self.rebind_selected.iter().find(|((peer, _), address)| {
+            *peer == next
+                && ipv6.is_none_or(|v| address.is_ipv6() == v)
+                && self.neighbors.get(&next).is_some_and(|neighbor| {
+                    neighbor
+                        .validated
+                        .iter()
+                        .any(|((_, remote), until)| remote == *address && *until > now)
+                })
+        }) {
+            return Ok(*address);
+        }
         self.neighbors
             .get(&next)
             .and_then(|p| {
@@ -458,6 +531,610 @@ impl Node {
         n.validated
             .insert((endpoint.socket, endpoint.address), until);
         Ok(())
+    }
+
+    /// The single Neighbor an address belongs to, if any. Candidate addresses are admitted into
+    /// the same bounded table, so an already claimed tuple is never re-owned.
+    fn tuple_owner(&self, address: SocketAddr) -> Option<NodeId> {
+        self.neighbors
+            .iter()
+            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&address))
+            .map(|(id, _)| *id)
+    }
+
+    /// Pure capacity precheck for one probe destination, so a full table rejects before any
+    /// candidate or placeholder is created.
+    fn endpoint_capacity(&self, peer: NodeId, address: SocketAddr) -> bool {
+        self.neighbors.get(&peer).is_some_and(|neighbor| {
+            neighbor.endpoints.contains_key(&address)
+                || neighbor.endpoints.len() < REBIND_MAX_ENDPOINTS
+        })
+    }
+
+    /// Temporarily admits one probe destination. Bounded per peer and pruned by `rebind_gc`:
+    /// only configured addresses, live selections and pending candidates may stay.
+    fn rebind_endpoint(&mut self, peer: NodeId, address: SocketAddr) -> Result<()> {
+        let neighbor = self
+            .neighbors
+            .get_mut(&peer)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        if neighbor.endpoints.contains_key(&address) {
+            return Ok(());
+        }
+        if neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
+            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+        }
+        neighbor.endpoints.insert(address, 0);
+        Ok(())
+    }
+
+    /// Read-only HOP precheck for DATA from a tuple this Node has not validated. Only a genuine
+    /// MAC of the Label's fixed key can create a bounded candidate; the triggering frame is still
+    /// dropped here, never replayed, forwarded, rewritten or cached, and no failure is answered.
+    fn rebind_observe(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let local = self
+            .sockets
+            .get(socket_index)
+            .ok_or(Error::Invalid("NO_SOCKET"))?
+            .local_addr()?;
+        // Cheapest checks first, and both before any rate-limited table: an unknown Label must not
+        // occupy an active-label limiter, and a revoked or unknown ingress Peer falls out as an
+        // unknown tuple exactly like queued DATA from it always did. A Relay is
+        // `relay=true/data=false`, so endpoint DATA permission is not re-checked here; Label/Path
+        // authorization stays its only owner.
+        let (_, label) = mesh_wire::hop_fields(bytes)?;
+        let (peer, label_epoch) = match self.paths.labels.get(label) {
+            Ok(binding) => (
+                binding.ingress,
+                match binding.mode {
+                    IngressMode::HopAuth { epoch } => Some(epoch),
+                    IngressMode::TrustedLab => None,
+                },
+            ),
+            Err(_) => return Err(Error::Invalid("UNKNOWN_ENDPOINT")),
+        };
+        if self.trust.member(&peer).is_err() || !self.neighbors.contains_key(&peer) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        if let Some(epoch) = label_epoch
+            && self.hop_preferred.get(&peer).copied() != Some(epoch)
+        {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        // Only a known Label reaches the per-Label budget, then the read-only MAC precheck.
+        if !self.label_rates.contains_key(&label) && self.label_rates.len() >= self.limits.labels {
+            return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
+        }
+        let rate = self.limits.label;
+        if !self
+            .label_rates
+            .entry(label)
+            .or_insert_with(|| Bucket::new(rate.burst, rate.per_second))
+            .take(1, now)
+        {
+            return Err(Error::Invalid("LABEL_RATE_LIMITED"));
+        }
+        let ingress = self.paths.labels.preview_candidate(
+            self.trust.network,
+            bytes,
+            now / 1000,
+            &self.policy,
+        )?;
+        if ingress.peer != peer || label_epoch.is_some_and(|epoch| epoch != ingress.hop_epoch) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        // A tuple that already belongs to another Peer is never re-claimed.
+        if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
+        if let Some(neighbor) = self.neighbors.get_mut(&peer)
+            && !neighbor.input.take(bytes.len(), now)
+        {
+            return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
+        }
+        let socket = socket_index as u32;
+        // Expired descriptors must be reaped before the lookup, otherwise the first packet of a
+        // batch would still be credited to a candidate whose challenge deadline has already passed.
+        self.rebind_gc(now);
+        let existing = self
+            .rebindings
+            .by_tuple(self.trust.network, peer, socket, local, address);
+        // Capacity is a pure precheck: a full table must not grow a candidate or an endpoint
+        // placeholder, and a later insert cannot leave an orphan candidate behind.
+        if existing.is_none() && !self.endpoint_capacity(peer, address) {
+            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+        }
+        let challenge = match existing {
+            // A known tuple keeps its id, token and deadline; repeating it only adds credit.
+            Some(pending) => pending.challenge,
+            None => {
+                let transport = self.next_transport;
+                self.next_transport = transport
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("TRANSPORT_ID_EXHAUSTED"))?;
+                PathChallenge {
+                    id: random()?,
+                    candidate_id: u32::try_from(transport)
+                        .map_err(|_| Error::Invalid("TRANSPORT_ID_EXHAUSTED"))?,
+                    transport,
+                    // One generation per seat, not per candidate: rivals share the next value.
+                    generation: self
+                        .rebindings
+                        .current(self.trust.network, peer, socket)
+                        .map_or(1, |current| current.generation.saturating_add(1)),
+                    network: self.trust.network,
+                    peer,
+                    path: ingress.path,
+                    path_generation: ingress.generation,
+                    label: ingress.label,
+                    hop_epoch: ingress.hop_epoch,
+                    socket,
+                    local_addr: local,
+                    remote_addr: address,
+                    token: random()?,
+                    expires_at: now.saturating_add(REBIND_CHALLENGE_TTL_MS),
+                }
+            }
+        };
+        let observed = self.rebindings.observe(
+            Observation {
+                challenge,
+                local_interface: socket,
+                kind: if local.is_ipv6() {
+                    TransportKind::Udp6
+                } else {
+                    TransportKind::Udp4
+                },
+                scope: self.scope,
+                observed_external_addr: None,
+                received_len: bytes.len() as u16,
+            },
+            now,
+        )?;
+        // Same mutable transaction as the successful observation: a newly created candidate can no
+        // longer appear without its endpoint, and no placeholder is inserted before the candidate.
+        // Reaching this error is already excluded by the pure capacity precheck above.
+        if let Err(error) = self.rebind_endpoint(peer, address) {
+            if !observed.existing {
+                self.rebindings.invalidate_peer(self.trust.network, peer);
+                self.rebind_prune();
+            }
+            return Err(error);
+        }
+        self.rebind_tuples
+            .insert((socket, address), observed.transport);
+        if !observed.existing {
+            self.stats.rebind_candidates += 1;
+        }
+        // Credit may still be short for a signed Probe; the candidate then waits for more
+        // authenticated bytes instead of widening the 3x bound.
+        let _ = self.rebind_probe(observed.transport, wall, now);
+        // The source tuple is still not a validated transport, so the frame is dropped as such.
+        Err(Error::Invalid("UNKNOWN_ENDPOINT"))
+    }
+
+    /// Signs and caches one challenge. The cached bytes keep their MessageID and signature across
+    /// retransmissions, and every attempt is charged again against the candidate's 3x credit.
+    fn rebind_probe(&mut self, transport: TransportPathId, wall: u64, now: u64) -> Result<()> {
+        if self.rebind_probes.contains_key(&transport) {
+            return Ok(());
+        }
+        let challenge = self.rebindings.pending(transport)?.challenge;
+        let payload = Payload::Probe {
+            id: challenge.id,
+            path: challenge.path,
+            challenge: challenge.token,
+            candidate: challenge.candidate_id,
+        };
+        let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
+        // Cheapest possible gate first: a read-only credit check on the exact encoded length. Insufficient
+        // credit must not even spend an admission.retry token, because the candidate then simply waits
+        // for more authenticated bytes and no budget is refunded or invented.
+        let len = self.rebind_probe_len(&payload)?;
+        self.rebind_credit_allows(transport, len, now)?;
+        // Credit is available: charge the hierarchical retry budget, then the candidate's 3x
+        // credit, and only then pay for the signature.
+        self.admission.retry(challenge.remote_addr.ip(), now)?;
+        self.rebindings.reserve_probe(transport, len, now)?;
+        // Reserved against the exact signed length, so the 3x bound is charged real wire bytes.
+        let bytes = self.signer.encode(
+            &self.identity,
+            self.trust.network,
+            challenge.peer,
+            &payload,
+            wall,
+        )?;
+        if bytes.len() != usize::from(len) {
+            return Err(Error::Invalid("CONTROL_TOO_LARGE"));
+        }
+        let packet = Datagram {
+            next: challenge.peer,
+            address: challenge.remote_addr,
+            socket,
+            bytes,
+        };
+        self.transmit_on(
+            challenge.peer,
+            Endpoint {
+                address: packet.address,
+                socket,
+            },
+            &packet.bytes,
+            now,
+        )?;
+        self.rebind_probes.insert(
+            transport,
+            RebindProbe {
+                packet,
+                next_at: now.saturating_add(RETRIES[0]),
+                attempt: 0,
+            },
+        );
+        self.stats.rebind_probes += 1;
+        self.stats.rebind_probe_bytes =
+            self.stats.rebind_probe_bytes.saturating_add(u64::from(len));
+        Ok(())
+    }
+
+    /// Read-only precheck of the candidate's probe credit. `reserve_probe` still performs the
+    /// authoritative check under `&mut self`; this only avoids spending other budgets on a probe
+    /// that cannot be paid for yet.
+    fn rebind_credit_allows(&self, transport: TransportPathId, len: u16, now: u64) -> Result<()> {
+        let pending = self.rebindings.pending(transport)?;
+        if now >= pending.candidate.expires_at {
+            return Err(Error::Invalid("REBIND_EXPIRED"));
+        }
+        if now >= pending.challenge.expires_at {
+            return Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"));
+        }
+        if pending.sent_bytes.saturating_add(u64::from(len))
+            > pending.received_bytes.saturating_mul(3)
+        {
+            return Err(Error::Invalid("REBIND_PROBE_CREDIT"));
+        }
+        Ok(())
+    }
+
+    /// Exact wire length of a signed frame before signing it, so both the credit check and the rate
+    /// gate can run ahead of the expensive encode.
+    fn rebind_probe_len(&self, payload: &Payload) -> Result<u16> {
+        let body = mesh_core::control::BODY_MIN
+            .checked_add(payload.encode()?.len())
+            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
+        let total = mesh_core::control::HEADER
+            .checked_add(body)
+            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
+        u16::try_from(total).map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))
+    }
+
+    /// Times out candidates and retransmits cached probes with the identical signed bytes, charging
+    /// every retransmission again so a retry can never outgrow the candidate's 3x credit.
+    fn rebind_tick(&mut self, now: u64) -> Result<()> {
+        let due: Vec<TransportPathId> = self
+            .rebind_probes
+            .iter()
+            .filter(|(_, probe)| probe.next_at <= now)
+            .map(|(transport, _)| *transport)
+            .collect();
+        for transport in due {
+            let Some(probe) = self.rebind_probes.get(&transport) else {
+                continue;
+            };
+            if probe.attempt >= RETRIES.len() {
+                self.rebind_probes.remove(&transport);
+                continue;
+            }
+            let len = u16::try_from(probe.packet.bytes.len())
+                .map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))?;
+            let packet = probe.packet.clone();
+            let attempt = probe.attempt + 1;
+            let next_at = now.saturating_add(RETRIES[attempt.min(RETRIES.len() - 1)]);
+            match self.rebindings.reserve_probe(transport, len, now) {
+                Ok(_) => {
+                    self.transmit(&packet, now)?;
+                    if let Some(probe) = self.rebind_probes.get_mut(&transport) {
+                        probe.attempt = attempt;
+                        probe.next_at = next_at;
+                    }
+                    self.stats.rebind_probes += 1;
+                    self.stats.rebind_probe_bytes =
+                        self.stats.rebind_probe_bytes.saturating_add(u64::from(len));
+                }
+                // No credit for another copy: keep the cached bytes and wait for real bytes.
+                Err(_) => {
+                    if let Some(probe) = self.rebind_probes.get_mut(&transport) {
+                        probe.next_at = next_at;
+                    }
+                }
+            }
+        }
+        self.rebind_gc(now);
+        Ok(())
+    }
+
+    /// One already-pending, already-charged descriptor is the only reason to verify an
+    /// unvalidated CONTROL frame without Cookie admission. Nothing else skips Cookie admission.
+    /// A descriptor that exists for this tuple but carries a wrong id/token/path/candidate is a
+    /// cheap rejection: it is counted and dropped before any Ed25519 work, never verified.
+    fn rebind_pending_for(
+        &mut self,
+        message_type: u8,
+        payload: &[u8],
+        socket_index: usize,
+        address: SocketAddr,
+        now: u64,
+    ) -> Result<mesh_core::rebind::Pending> {
+        let Ok(Payload::ProbeAck {
+            id,
+            path,
+            challenge,
+            candidate,
+            ..
+        }) = Payload::decode(message_type, payload)
+        else {
+            return Err(Error::Invalid("COOKIE_REQUIRED"));
+        };
+        let known = self
+            .neighbors
+            .iter()
+            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&address))
+            .map(|(id, _)| *id)
+            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
+        let local = self
+            .sockets
+            .get(socket_index)
+            .and_then(|socket| socket.local_addr().ok())
+            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
+        let pending = self
+            .rebindings
+            .by_tuple(
+                self.trust.network,
+                known,
+                socket_index as u32,
+                local,
+                address,
+            )
+            .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
+        let expected = pending.challenge;
+        if pending.attempts == 0
+            || expected.expires_at <= now
+            || expected.id != id
+            || expected.path != path
+            || expected.candidate_id != candidate
+            || expected.token != challenge
+        {
+            self.stats.rebind_rejected += 1;
+            return Err(Error::Invalid("BAD_REBIND_ACK"));
+        }
+        Ok(pending)
+    }
+
+    /// The same cheap rejection, for an ACK that reached a validated tuple instead of the pending
+    /// one. A descriptor that exists but disagrees is counted before anything expensive runs.
+    fn rebind_ack_mismatch(
+        &mut self,
+        ingress: NodeId,
+        endpoint: Endpoint,
+        payload: &Payload,
+        now: u64,
+    ) {
+        let Payload::ProbeAck {
+            id,
+            path,
+            candidate,
+            challenge: token,
+            ..
+        } = payload
+        else {
+            return;
+        };
+        let Ok(local) = self
+            .sockets
+            .get(endpoint.socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))
+            .and_then(|socket| socket.local_addr().map_err(Error::from))
+        else {
+            return;
+        };
+        let Some(pending) = self.rebindings.by_tuple(
+            self.trust.network,
+            ingress,
+            endpoint.socket as u32,
+            local,
+            endpoint.address,
+        ) else {
+            return;
+        };
+        let expected = pending.challenge;
+        if expected.id != *id
+            || expected.path != *path
+            || expected.candidate_id != *candidate
+            || expected.token != *token
+            || expected.expires_at <= now
+        {
+            self.stats.rebind_rejected += 1;
+        }
+    }
+
+    /// Re-checks every fact the challenge depended on, then commits in one transaction. Session,
+    /// Counter, Path, Label and Hop keys are untouched: only the Neighbor tuple changes.
+    fn rebind_confirm(&mut self, pending: mesh_core::rebind::Pending, now: u64) -> Result<()> {
+        let challenge = pending.challenge;
+        let Ok(binding) = self.paths.labels.get(challenge.label).cloned() else {
+            self.stats.rebind_rejected += 1;
+            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
+        };
+        let usable = binding.network == self.trust.network
+            && matches!(binding.state, LabelState::Active | LabelState::Draining)
+            && binding.lease_until > now / 1000
+            && binding.ingress == challenge.peer
+            && binding.path == challenge.path
+            && binding.generation == challenge.path_generation
+            && binding.mode
+                == (IngressMode::HopAuth {
+                    epoch: challenge.hop_epoch,
+                })
+            && self.hop_preferred.get(&challenge.peer).copied() == Some(challenge.hop_epoch);
+        // Membership is existence only for the ingress Peer: a legitimate Relay is
+        // `relay=true/data=false` and must stay usable as a hop. Endpoint DATA permission is the
+        // single owner of the two real roles below, never a blanket neighbour permission.
+        let member = self.trust.member(&challenge.peer).is_ok();
+        let roles = match binding.action {
+            Action::Forward { next, .. } => {
+                self.trust.member(&self.id()).is_ok_and(|local| local.relay)
+                    && self.trust.member(&next).is_ok()
+                    && self.live(now).contains(&next)
+            }
+            // A delivery label answers for the path origin, not for its adjacent hop.
+            Action::Deliver { peer: origin, .. } => {
+                self.trust.member(&self.id()).is_ok_and(|local| local.data)
+                    && self.trust.member(&origin).is_ok_and(|origin| origin.data)
+            }
+        };
+        if !usable || !member || !roles || !self.neighbors.contains_key(&challenge.peer) {
+            self.stats.rebind_rejected += 1;
+            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
+        }
+        let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
+        // Capacity of the per-peer verified table is checked before the commit, so a refused
+        // publish cannot leave a seat advanced without a matching transport.
+        let retained = self.neighbors[&challenge.peer]
+            .validated
+            .keys()
+            .filter(|(index, _)| *index != socket)
+            .count();
+        if retained >= 4 {
+            self.stats.rebind_rejected += 1;
+            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
+        }
+        if let Err(error) = self.rebindings.commit(&challenge, now) {
+            self.stats.rebind_rejected += 1;
+            return Err(error);
+        }
+        let until = now.saturating_add(60_000);
+        let previous = self
+            .rebind_selected
+            .insert((challenge.peer, challenge.socket), challenge.remote_addr);
+        let neighbor = self
+            .neighbors
+            .get_mut(&challenge.peer)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        // Replace only this local socket's verified pair; the other family keeps its own.
+        neighbor.validated.retain(|(index, _), _| *index != socket);
+        if let Some(old) = previous
+            && old != challenge.remote_addr
+        {
+            // The replaced tuple stops being a destination unless another socket still uses it.
+            let shared = self.rebind_selected.iter().any(|((peer, other), addr)| {
+                *peer == challenge.peer && *other != challenge.socket && *addr == old
+            });
+            if !shared && let Some(deadline) = neighbor.endpoints.get_mut(&old) {
+                *deadline = 0;
+            }
+        }
+        neighbor
+            .validated
+            .insert((socket, challenge.remote_addr), until);
+        neighbor.endpoints.insert(challenge.remote_addr, until);
+        // The cached challenge is spent; the descriptor itself may age out, and any repeat of
+        // this ACK is already dead by generation comparison.
+        self.rebind_probes.remove(&challenge.transport);
+        self.rebind_prune();
+        self.policy.live_neighbors.insert(challenge.peer);
+        self.stats.rebind_commits += 1;
+        Ok(())
+    }
+
+    fn rebind_prune(&mut self) {
+        let live: Vec<((u32, SocketAddr), TransportPathId)> = self
+            .rebind_tuples
+            .iter()
+            .map(|(key, transport)| (*key, *transport))
+            .collect();
+        for (key, transport) in live {
+            if self.rebindings.pending(transport).is_err() {
+                self.rebind_tuples.remove(&key);
+            }
+        }
+        self.rebind_probes
+            .retain(|transport, _| self.rebindings.pending(*transport).is_ok());
+    }
+
+    /// Revocation, Neighbor failure or a retired Hop epoch: no candidate or cached probe may
+    /// outlive the context that authorized it. The generation watermark is reclaimed only when the
+    /// state machine confirms the peer has no pending candidate and no Active seat left.
+    fn rebind_drop_peer(&mut self, peer: NodeId) {
+        self.rebindings.invalidate_peer(self.trust.network, peer);
+        self.rebind_selected.retain(|(owner, _), _| *owner != peer);
+        self.rebind_prune();
+        let _ = self.rebindings.forget_peer(self.trust.network, peer);
+    }
+
+    fn rebind_gc(&mut self, now: u64) {
+        self.rebindings.expire(now);
+        self.rebind_prune();
+        let mut pending: BTreeMap<NodeId, BTreeSet<SocketAddr>> = BTreeMap::new();
+        for ((_, address), transport) in &self.rebind_tuples {
+            if let Ok(entry) = self.rebindings.pending(*transport) {
+                pending
+                    .entry(entry.candidate.peer)
+                    .or_default()
+                    .insert(*address);
+            }
+        }
+        // A published selection is only a send target while its verified pair is still live or a
+        // candidate for the same tuple is still pending. Expired ports are dropped here, so churn
+        // cannot leave a zero-deadline destination; the Core generation watermark is untouched.
+        let live: BTreeSet<(NodeId, u32, SocketAddr)> = self
+            .neighbors
+            .iter()
+            .flat_map(|(peer, neighbor)| {
+                neighbor
+                    .validated
+                    .iter()
+                    .filter(|(_, until)| **until > now)
+                    .map(move |((socket, address), _)| (*peer, *socket as u32, *address))
+            })
+            .collect();
+        self.rebind_selected.retain(|(peer, socket), address| {
+            live.contains(&(*peer, *socket, *address))
+                || pending
+                    .get(peer)
+                    .is_some_and(|addresses| addresses.contains(address))
+        });
+        for (target, neighbor) in &mut self.neighbors {
+            // Keep the table bounded: configured addresses, live selections and this peer's
+            // pending candidates only, so port churn cannot leave zero-deadline entries.
+            let keep: BTreeSet<SocketAddr> = neighbor
+                .configured
+                .iter()
+                .copied()
+                .chain(
+                    neighbor
+                        .validated
+                        .iter()
+                        .filter(|(_, until)| **until > now)
+                        .map(|((_, address), _)| *address),
+                )
+                .chain(
+                    self.rebind_selected
+                        .iter()
+                        .filter(|((peer, _), _)| peer == target)
+                        .map(|(_, address)| *address),
+                )
+                .chain(pending.get(target).into_iter().flatten().copied())
+                .collect();
+            neighbor
+                .endpoints
+                .retain(|address, _| keep.contains(address));
+        }
     }
     fn transmit(&mut self, packet: &Datagram, now: u64) -> Result<()> {
         self.transmit_on(
@@ -947,6 +1624,9 @@ impl Node {
         self.policy.live_neighbors.remove(&peer);
         self.hop_preferred.remove(&peer);
         self.last_maintenance = None;
+        // A lost Neighbor cannot keep a challenge or a queued probe, and its old verified tuple
+        // stops being a destination until the peer is validated again.
+        self.rebind_drop_peer(peer);
         if let Some(n) = self.neighbors.get_mut(&peer) {
             n.validated.clear();
             for until in n.endpoints.values_mut() {
@@ -1113,87 +1793,102 @@ impl Node {
         }
         let mut initial = false;
         let mut solicited = false;
+        let mut rebind = false;
         if require_hop_auth && !validated {
+            if classify(bytes) == FrameKind::Data {
+                // The only entry that may create a bounded candidate; the frame still drops.
+                return self.rebind_observe(socket_index, address, bytes, wall, now);
+            }
             if classify(bytes) != FrameKind::Control {
                 return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
             }
             let parsed = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
-            if parsed.network != &self.trust.network
-                || parsed.recipient != &self.id()
-                || parsed.header.message_type != 1
-            {
+            if parsed.network != &self.trust.network || parsed.recipient != &self.id() {
                 return Err(Error::Invalid("UNVERIFIED_CONTROL_DENIED"));
             }
-            let payload = Payload::decode(1, parsed.payload)?;
-            let expected_response = match &payload {
-                Payload::Signal {
-                    id, mode, step: 2, ..
-                } => {
-                    let waiting = self.handshakes.get(id).is_some_and(|h| {
-                        h.initiator
-                            && h.mode == *mode
-                            && h.cookie_retries > 0
-                            && h.expected_epoch.is_none()
-                            && h.expires > now
-                            && known == Some(h.peer)
-                    });
-                    waiting && self.pending.values().any(|p| {
+            if parsed.header.message_type != 1 {
+                // An existing pending descriptor of this exact tuple is the only ticket into a
+                // rate-limited signature check; nothing else skips Cookie admission.
+                self.rebind_pending_for(
+                    parsed.header.message_type,
+                    parsed.payload,
+                    socket_index,
+                    address,
+                    now,
+                )?;
+                rebind = true;
+            } else {
+                let payload = Payload::decode(1, parsed.payload)?;
+                let expected_response = match &payload {
+                    Payload::Signal {
+                        id, mode, step: 2, ..
+                    } => {
+                        let waiting = self.handshakes.get(id).is_some_and(|h| {
+                            h.initiator
+                                && h.mode == *mode
+                                && h.cookie_retries > 0
+                                && h.expected_epoch.is_none()
+                                && h.expires > now
+                                && known == Some(h.peer)
+                        });
+                        waiting && self.pending.values().any(|p| {
                         if p.packet.address != address || p.packet.socket != socket_index { return false; }
                         let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return false; };
                         matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,step:1,..}) if pending_id == *id)
                     })
-                }
-                _ => false,
-            };
-            if expected_response {
-                solicited = true;
-            } else {
-                let Payload::Signal {
-                    id,
-                    step: 1,
-                    cookie,
-                    ref noise,
-                    ..
-                } = payload
-                else {
-                    return Err(Error::Invalid("COOKIE_REQUIRED"));
+                    }
+                    _ => false,
                 };
-                if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
-                    return Err(Error::Invalid("BAD_INITIAL_NOISE"));
-                }
-                self.rotate_cookies(now)?;
-                if cookie == [0; 16] {
-                    self.admission.retry(address.ip(), now)?;
-                    let retry = self
+                if expected_response {
+                    solicited = true;
+                } else {
+                    let Payload::Signal {
+                        id,
+                        step: 1,
+                        cookie,
+                        ref noise,
+                        ..
+                    } = payload
+                    else {
+                        return Err(Error::Invalid("COOKIE_REQUIRED"));
+                    };
+                    if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
+                        return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+                    }
+                    self.rotate_cookies(now)?;
+                    if cookie == [0; 16] {
+                        self.admission.retry(address.ip(), now)?;
+                        let retry = self
+                            .cookies
+                            .retry(self.trust.network, address, id, wall)?
+                            .encode()?;
+                        // One reply per received datagram, never queued/retransmitted. Summing this
+                        // inequality preserves the per-source <=3x bound without spoofable credits.
+                        if retry.len() > bytes.len().saturating_mul(3)
+                            || !self.output.take(retry.len(), now)
+                        {
+                            return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                        }
+                        let socket = &self.sockets[socket_index];
+                        if socket.send_to(&retry, address)? != retry.len() {
+                            return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+                        }
+                        self.stats.unverified_response_bytes = self
+                            .stats
+                            .unverified_response_bytes
+                            .saturating_add(retry.len() as u64);
+                        self.stats.cookie_retries_sent += 1;
+                        return Ok(());
+                    }
+                    if !self
                         .cookies
-                        .retry(self.trust.network, address, id, wall)?
-                        .encode()?;
-                    // One reply per received datagram, never queued/retransmitted. Summing this
-                    // inequality preserves the per-source <=3x bound without spoofable credits.
-                    if retry.len() > bytes.len().saturating_mul(3)
-                        || !self.output.take(retry.len(), now)
+                        .verify(self.trust.network, address, id, &cookie, wall)
                     {
-                        return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                        return Err(Error::Invalid("COOKIE_INVALID"));
                     }
-                    let socket = &self.sockets[socket_index];
-                    if socket.send_to(&retry, address)? != retry.len() {
-                        return Err(Error::Invalid("PARTIAL_DATAGRAM"));
-                    }
-                    self.stats.unverified_response_bytes = self
-                        .stats
-                        .unverified_response_bytes
-                        .saturating_add(retry.len() as u64);
-                    self.stats.cookie_retries_sent += 1;
-                    return Ok(());
+                    self.stats.cookies_validated += 1;
+                    initial = true;
                 }
-                if !self
-                    .cookies
-                    .verify(self.trust.network, address, id, &cookie, wall)
-                {
-                    return Err(Error::Invalid("COOKIE_INVALID"));
-                }
-                self.stats.cookies_validated += 1;
-                initial = true;
             }
         } else {
             // Rate buckets are bounded; unknown frames never allocate protocol state or elicit replies.
@@ -1333,7 +2028,7 @@ impl Node {
                 } else {
                     peer
                 };
-                if require_hop_auth && !initial && !solicited && !validated {
+                if require_hop_auth && !initial && !solicited && !rebind && !validated {
                     return Err(Error::Invalid("COOKIE_REQUIRED"));
                 }
                 let bootstrap = matches!(
@@ -1373,7 +2068,10 @@ impl Node {
                 }
                 let dynamic = initial && !self.neighbors.contains_key(&peer);
                 let previous_route = self.routes.get(&peer).copied();
-                if initial && !dynamic && !self.neighbors[&peer].endpoints.contains_key(&address) {
+                // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
+                // candidate lives in `endpoints` with a zero deadline, so reading that table here
+                // would let it skip the PathChallenge and become a verified transport.
+                if initial && !dynamic && !self.neighbors[&peer].configured.contains(&address) {
                     self.replay.forget(&envelope);
                     return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
                 }
@@ -1536,13 +2234,22 @@ impl Node {
                 challenge,
                 candidate,
             } => {
-                // shortcut: this lab validates only preset endpoints; install candidate/path probing with the NAT manager.
-                if e.recipient != self.id()
-                    || e.origin != ingress
-                    || *path != [0; 16]
-                    || *candidate != 0
-                {
+                if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_PROBE"));
+                }
+                // The nil-Path/zero-candidate PROBE keeps its original lab meaning. A rebinding
+                // challenge must instead name an installed directed path this node sends on.
+                if *path != [0; 16] || *candidate != 0 {
+                    if *path == [0; 16] || *candidate == 0 {
+                        return Err(Error::Invalid("BAD_PROBE"));
+                    }
+                    // Direct authenticated Neighbor that this node sends to on that directed path;
+                    // the observed fields come from the real source, never from the payload.
+                    if !self.neighbors.contains_key(&ingress)
+                        || !self.paths.sends_to(*path, ingress)
+                    {
+                        return Err(Error::Invalid("PROBE_NOT_AUTHORIZED"));
+                    }
                 }
                 let (family, port, ip) = address_fields(address);
                 let ack = Payload::ProbeAck {
@@ -1565,6 +2272,42 @@ impl Node {
                 candidate,
                 ..
             } => {
+                if e.recipient != self.id() || e.origin != ingress {
+                    return Err(Error::Invalid("BAD_PROBE_ACK"));
+                }
+                if *candidate != 0 || *path != [0; 16] {
+                    // Only the pending descriptor of this exact received tuple may authorize it.
+                    let local = self
+                        .sockets
+                        .get(endpoint.socket)
+                        .ok_or(Error::Invalid("NO_SOCKET"))?
+                        .local_addr()?;
+                    let pending = self.rebindings.by_tuple(
+                        self.trust.network,
+                        ingress,
+                        endpoint.socket as u32,
+                        local,
+                        address,
+                    );
+                    let Some(pending) = pending else {
+                        self.stats.rebind_rejected += 1;
+                        return Err(Error::Invalid("UNSOLICITED_PROBE_ACK"));
+                    };
+                    let expected = pending.challenge;
+                    if expected.id != *id
+                        || expected.path != *path
+                        || expected.candidate_id != *candidate
+                        || expected.token != *challenge
+                    {
+                        self.stats.rebind_rejected += 1;
+                        return Err(Error::Invalid("BAD_REBIND_ACK"));
+                    }
+                    self.rebind_confirm(pending, now)?;
+                    return Ok(Vec::new());
+                }
+                // A nil-path/zero-candidate ACK on a tuple that also has a live challenge is a
+                // mismatch, not the lab PROBE: count it and keep the descriptor untouched.
+                self.rebind_ack_mismatch(ingress, endpoint, &e.payload, now);
                 let c = self
                     .challenges
                     .get(id)
@@ -1895,7 +2638,15 @@ impl Node {
                             (e.origin, *epoch),
                             h.neighbor.expect("verified neighbor payload"),
                         );
-                        self.hop_preferred.insert(e.origin, *epoch);
+                        // A retired Hop epoch cannot authorize a candidate or a cached probe, but
+                        // the new key never re-validates an endpoint: reachability stays proven by
+                        // the existing tuple until a fresh challenge succeeds.
+                        if let Some(old) = self.hop_preferred.insert(e.origin, *epoch)
+                            && old != *epoch
+                        {
+                            self.rebindings.invalidate_epoch(old);
+                            self.rebind_prune();
+                        }
                     }
                 }
                 Ok(packets)
@@ -1960,6 +2711,10 @@ impl Node {
         self.candidates.retain(|_, (_, expires)| *expires > wall);
         self.label_rates
             .retain(|label, _| self.paths.labels.get(*label).is_ok());
+        // Candidate/probe expiry, bounded probe retransmission and endpoint-table GC.
+        if self.rebind_tick(now).is_err() {
+            self.stats.control_errors += 1;
+        }
         let idle: Vec<_> = self
             .neighbors
             .iter()
@@ -2035,6 +2790,16 @@ impl Node {
             routes: self.routes.len(),
             candidates: self.candidates.len(),
             challenges: self.challenges.len(),
+            rebind_candidates: self.rebindings.candidate_count(),
+            rebind_probes: self.rebind_probes.len(),
+            rebind_seats: self.rebindings.seat_count(),
+            rebind_selected: self.rebind_selected.len(),
+            rebind_tuples: self.rebind_tuples.len(),
+            rebind_endpoints: self
+                .neighbors
+                .values()
+                .map(|neighbor| neighbor.endpoints.len())
+                .sum(),
             label_limiters: self.label_rates.len(),
             retained_packet_bytes: self
                 .pending
@@ -2051,6 +2816,11 @@ impl Node {
                     .inbox
                     .iter()
                     .map(|p| p.packet.capacity())
+                    .sum::<usize>()
+                + self
+                    .rebind_probes
+                    .values()
+                    .map(|probe| probe.packet.bytes.capacity())
                     .sum::<usize>(),
             memory_bound: self.memory_bound,
         }
@@ -2245,4 +3015,11 @@ mod quota_tests {
 #[cfg(test)]
 mod manager_tests;
 #[cfg(test)]
+mod rebind_tests;
+#[cfg(test)]
 mod security_tests;
+
+#[cfg(test)]
+mod rebind_guard_tests;
+#[cfg(test)]
+mod rebind_lifecycle_tests;
