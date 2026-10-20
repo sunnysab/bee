@@ -1,0 +1,971 @@
+//! Bounded, deterministic v0.2 draft CONTROL payload codec.
+//!
+//! Only the message-specific Payload of the v0.2 addendum (§3–§5) is handled
+//! here: no `MCTL` envelope, no signature, no cookie and no runtime state. Every
+//! payload ends with `ExtensionsLen:u16_be` followed by its TLV bytes, even when
+//! there are none. This is not a frozen wire version.
+
+pub const TCP_PAYLOAD_MAX: usize = 65_324;
+pub const MAX_HOPS: usize = 8;
+pub const MAX_CANDIDATES: usize = 16;
+pub const MAX_EXTENSIONS: usize = 32;
+pub const MAX_EXTENSION_BYTES: usize = 1024;
+/// The only critical TLV v1 knows: `PATH_READY.request_id`, 16 bytes, non-zero.
+pub const REQUEST_ID_TLV: u16 = 0x8001;
+
+const CRITICAL: u16 = 0x8000;
+const NIL_PATH: PathId = [0; 16];
+const NIL_NODE: NodeId = [0; 32];
+
+pub type PathId = [u8; 16];
+pub type NodeId = [u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// Input ended before a fixed field, `ExtensionsLen` or a TLV value.
+    Truncated,
+    /// Bytes remained after the declared payload.
+    TrailingBytes,
+    /// Message code outside the v1 registry.
+    UnknownCode(u8),
+    /// Fixed field outside its allowed range or shape.
+    Invalid(&'static str),
+    /// Extension block violated the TLV rules.
+    Extensions(&'static str),
+    /// Encoded payload exceeds the TCP control frame budget.
+    TooLong,
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("control payload truncated"),
+            Self::TrailingBytes => f.write_str("control payload has trailing bytes"),
+            Self::UnknownCode(code) => write!(f, "unknown control message code 0x{code:02x}"),
+            Self::Invalid(what) => write!(f, "invalid control field: {what}"),
+            Self::Extensions(what) => write!(f, "invalid control extensions: {what}"),
+            Self::TooLong => write!(f, "control payload exceeds {TCP_PAYLOAD_MAX} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// One 27-byte `CandidateRecord`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub id: u32,
+    pub family: u8,
+    pub transport: u8,
+    pub kind: u8,
+    pub priority: u16,
+    pub port: u16,
+    pub ip: [u8; 16],
+}
+
+/// `PATH_REQUEST` on the wire: `path, epoch, source, target, hop_count, hops,
+/// lease, policy_hint(=0), generation`; `policy_hint` is not stored here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub path: PathId,
+    pub generation: u32,
+    pub epoch: [u8; 16],
+    pub source: NodeId,
+    pub target: NodeId,
+    pub hops: Vec<NodeId>,
+    pub lease: u16,
+}
+
+impl Request {
+    pub fn validate(&self) -> Result<(), ControlError> {
+        path_nonzero(self.path)?;
+        generation_nonzero(self.generation)?;
+        if !(2..=MAX_HOPS).contains(&self.hops.len()) {
+            return Err(invalid("hop count"));
+        }
+        if self.hops.first() != Some(&self.source) || self.hops.last() != Some(&self.target) {
+            return Err(invalid("hops must start at source and end at target"));
+        }
+        lease_check(self.lease)?;
+        for (i, hop) in self.hops.iter().enumerate() {
+            if *hop == NIL_NODE {
+                return Err(invalid("nil hop"));
+            }
+            if self.hops[..i].contains(hop) {
+                return Err(invalid("duplicate hop"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Payload {
+    Signal {
+        id: [u8; 16],
+        step: u8,
+        cookie: [u8; 16],
+        noise: Vec<u8>,
+    },
+    SessionReady {
+        id: [u8; 16],
+        epoch: [u8; 16],
+        hash: [u8; 32],
+        data_version: u8,
+        control_version: u8,
+    },
+    Candidate {
+        batch: u64,
+        entries: Vec<Candidate>,
+    },
+    Probe {
+        id: [u8; 16],
+        path: PathId,
+        challenge: [u8; 16],
+        candidate: u32,
+    },
+    ProbeAck {
+        id: [u8; 16],
+        path: PathId,
+        challenge: [u8; 16],
+        candidate: u32,
+        family: u8,
+        port: u16,
+        ip: [u8; 16],
+    },
+    Request(Request),
+    Offer {
+        path: PathId,
+        index: u8,
+        label: u16,
+        downstream: NodeId,
+        downstream_label: u16,
+        generation: u32,
+        action: u8,
+        lease: u16,
+    },
+    Commit {
+        path: PathId,
+        generation: u32,
+    },
+    Ready {
+        path: PathId,
+        generation: u32,
+        lease: u16,
+        request_id: [u8; 16],
+    },
+    Abort {
+        path: PathId,
+        generation: u32,
+        reason: u16,
+    },
+    Release {
+        path: PathId,
+        generation: u32,
+    },
+    Refresh {
+        path: PathId,
+        generation: u32,
+        lease: u16,
+    },
+    Ack {
+        id: [u8; 16],
+        stage: u8,
+    },
+    Error {
+        id: [u8; 16],
+        path: PathId,
+        reason: u16,
+    },
+    NodeAnnounce {
+        noise_static: [u8; 32],
+        features: u64,
+        relay: bool,
+        ttl: u32,
+    },
+    LinkAnnounce {
+        neighbor: NodeId,
+        link: [u8; 16],
+        status: u8,
+        transport: u8,
+        rtt: u32,
+        loss: u32,
+        cost: u32,
+        ttl: u16,
+    },
+    ServiceAnnounce {
+        service: [u8; 16],
+        instance: [u8; 16],
+        protocol: u8,
+        port: u16,
+        flags: u16,
+        ttl: u32,
+    },
+}
+
+impl Payload {
+    pub fn code(&self) -> u8 {
+        match self {
+            Self::Signal { .. } => 0x01,
+            Self::SessionReady { .. } => 0x02,
+            Self::Candidate { .. } => 0x03,
+            Self::Probe { .. } => 0x04,
+            Self::ProbeAck { .. } => 0x05,
+            Self::Request(_) => 0x06,
+            Self::Offer { .. } => 0x07,
+            Self::Commit { .. } => 0x08,
+            Self::Ready { .. } => 0x09,
+            Self::Abort { .. } => 0x0a,
+            Self::Release { .. } => 0x0b,
+            Self::Refresh { .. } => 0x0c,
+            Self::Ack { .. } => 0x0f,
+            Self::Error { .. } => 0x11,
+            Self::NodeAnnounce { .. } => 0x0d,
+            Self::LinkAnnounce { .. } => 0x0e,
+            Self::ServiceAnnounce { .. } => 0x10,
+        }
+    }
+
+    pub fn needs_ack(&self) -> bool {
+        // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
+        !matches!(
+            self,
+            Self::Ack { .. }
+                | Self::ProbeAck { .. }
+                | Self::NodeAnnounce { .. }
+                | Self::LinkAnnounce { .. }
+                | Self::ServiceAnnounce { .. }
+        )
+    }
+
+    pub fn path(&self) -> Option<(PathId, u32)> {
+        match self {
+            Self::Request(request) => Some((request.path, request.generation)),
+            Self::Offer {
+                path, generation, ..
+            }
+            | Self::Commit { path, generation }
+            | Self::Ready {
+                path, generation, ..
+            }
+            | Self::Abort {
+                path, generation, ..
+            }
+            | Self::Release { path, generation }
+            | Self::Refresh {
+                path, generation, ..
+            } => Some((*path, *generation)),
+            _ => None,
+        }
+    }
+
+    /// Canonical encoding: fixed fields in wire order, then the mandatory
+    /// `ExtensionsLen` and the only extension v1 generates (`PATH_READY` id).
+    pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
+        self.check()?;
+        let mut b = Vec::with_capacity(96);
+        let mut tlv = Vec::new();
+        match self {
+            Self::Signal {
+                id,
+                step,
+                cookie,
+                noise,
+            } => {
+                b.extend(id);
+                b.push(*step);
+                b.extend(cookie);
+                b.extend(u16_len(noise.len())?.to_be_bytes());
+                b.extend(noise);
+            }
+            Self::SessionReady {
+                id,
+                epoch,
+                hash,
+                data_version,
+                control_version,
+            } => {
+                b.extend(id);
+                b.extend(epoch);
+                b.extend(hash);
+                b.push(*data_version);
+                b.push(*control_version);
+            }
+            Self::Candidate { batch, entries } => {
+                b.extend(batch.to_be_bytes());
+                b.push(entries.len() as u8);
+                for entry in entries {
+                    b.extend(entry.id.to_be_bytes());
+                    b.push(entry.family);
+                    b.push(entry.transport);
+                    b.push(entry.kind);
+                    b.extend(entry.priority.to_be_bytes());
+                    b.extend(entry.port.to_be_bytes());
+                    b.extend(entry.ip);
+                }
+            }
+            Self::Probe {
+                id,
+                path,
+                challenge,
+                candidate,
+            } => {
+                b.extend(id);
+                b.extend(path);
+                b.extend(challenge);
+                b.extend(candidate.to_be_bytes());
+            }
+            Self::ProbeAck {
+                id,
+                path,
+                challenge,
+                candidate,
+                family,
+                port,
+                ip,
+            } => {
+                b.extend(id);
+                b.extend(path);
+                b.extend(challenge);
+                b.extend(candidate.to_be_bytes());
+                b.push(*family);
+                b.extend(port.to_be_bytes());
+                b.extend(ip);
+            }
+            Self::Request(request) => {
+                b.extend(request.path);
+                b.extend(request.epoch);
+                b.extend(request.source);
+                b.extend(request.target);
+                b.push(request.hops.len() as u8);
+                for hop in &request.hops {
+                    b.extend(hop);
+                }
+                b.extend(request.lease.to_be_bytes());
+                b.extend(0u16.to_be_bytes());
+                b.extend(request.generation.to_be_bytes());
+            }
+            Self::Offer {
+                path,
+                index,
+                label,
+                downstream,
+                downstream_label,
+                generation,
+                action,
+                lease,
+            } => {
+                b.extend(path);
+                b.push(*index);
+                b.extend(label.to_be_bytes());
+                b.extend(downstream);
+                b.extend(downstream_label.to_be_bytes());
+                b.extend(generation.to_be_bytes());
+                b.push(*action);
+                b.extend(lease.to_be_bytes());
+            }
+            Self::Commit { path, generation } | Self::Release { path, generation } => {
+                b.extend(path);
+                b.extend(generation.to_be_bytes());
+            }
+            Self::Ready {
+                path,
+                generation,
+                lease,
+                request_id,
+            } => {
+                b.extend(path);
+                b.extend(generation.to_be_bytes());
+                b.extend(lease.to_be_bytes());
+                tlv.extend(REQUEST_ID_TLV.to_be_bytes());
+                tlv.extend(16u16.to_be_bytes());
+                tlv.extend(request_id);
+            }
+            Self::Abort {
+                path,
+                generation,
+                reason,
+            } => {
+                b.extend(path);
+                b.extend(generation.to_be_bytes());
+                b.extend(reason.to_be_bytes());
+            }
+            Self::Refresh {
+                path,
+                generation,
+                lease,
+            } => {
+                b.extend(path);
+                b.extend(generation.to_be_bytes());
+                b.extend(lease.to_be_bytes());
+            }
+            Self::Ack { id, stage } => {
+                b.extend(id);
+                b.push(*stage);
+            }
+            Self::Error { id, path, reason } => {
+                b.extend(id);
+                b.extend(path);
+                b.extend(reason.to_be_bytes());
+            }
+            Self::NodeAnnounce {
+                noise_static,
+                features,
+                relay,
+                ttl,
+            } => {
+                b.extend(noise_static);
+                b.extend(features.to_be_bytes());
+                b.push(u8::from(*relay));
+                b.extend(ttl.to_be_bytes());
+            }
+            Self::LinkAnnounce {
+                neighbor,
+                link,
+                status,
+                transport,
+                rtt,
+                loss,
+                cost,
+                ttl,
+            } => {
+                b.extend(neighbor);
+                b.extend(link);
+                b.push(*status);
+                b.push(*transport);
+                b.extend(rtt.to_be_bytes());
+                b.extend(loss.to_be_bytes());
+                b.extend(cost.to_be_bytes());
+                b.extend(ttl.to_be_bytes());
+            }
+            Self::ServiceAnnounce {
+                service,
+                instance,
+                protocol,
+                port,
+                flags,
+                ttl,
+            } => {
+                b.extend(service);
+                b.extend(instance);
+                b.push(*protocol);
+                b.extend(port.to_be_bytes());
+                b.extend(flags.to_be_bytes());
+                b.extend(ttl.to_be_bytes());
+            }
+        }
+        b.extend(u16_len(tlv.len())?.to_be_bytes());
+        b.extend_from_slice(&tlv);
+        if b.len() > TCP_PAYLOAD_MAX {
+            return Err(ControlError::TooLong);
+        }
+        Ok(b)
+    }
+
+    pub fn decode(code: u8, b: &[u8]) -> Result<Self, ControlError> {
+        if b.len() > TCP_PAYLOAD_MAX {
+            return Err(ControlError::TooLong);
+        }
+        let mut c = Cursor(b);
+        let mut payload = match code {
+            0x01 => {
+                let id = c.array()?;
+                let step = c.u8()?;
+                let cookie = c.array()?;
+                let len = c.u16()? as usize;
+                let noise = c.take(len)?.to_vec();
+                Self::Signal {
+                    id,
+                    step,
+                    cookie,
+                    noise,
+                }
+            }
+            0x02 => Self::SessionReady {
+                id: c.array()?,
+                epoch: c.array()?,
+                hash: c.array()?,
+                data_version: c.u8()?,
+                control_version: c.u8()?,
+            },
+            0x03 => {
+                let batch = c.u64()?;
+                let count = c.u8()? as usize;
+                if !(1..=MAX_CANDIDATES).contains(&count) {
+                    return Err(invalid("candidate count"));
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(Candidate {
+                        id: c.u32()?,
+                        family: c.u8()?,
+                        transport: c.u8()?,
+                        kind: c.u8()?,
+                        priority: c.u16()?,
+                        port: c.u16()?,
+                        ip: c.array()?,
+                    });
+                }
+                Self::Candidate { batch, entries }
+            }
+            0x04 => Self::Probe {
+                id: c.array()?,
+                path: c.array()?,
+                challenge: c.array()?,
+                candidate: c.u32()?,
+            },
+            0x05 => {
+                let id = c.array()?;
+                let path = c.array()?;
+                let challenge = c.array()?;
+                let candidate = c.u32()?;
+                let family = c.u8()?;
+                let port = c.u16()?;
+                let ip = c.array()?;
+                Self::ProbeAck {
+                    id,
+                    path,
+                    challenge,
+                    candidate,
+                    family,
+                    port,
+                    ip,
+                }
+            }
+            0x06 => {
+                let path = c.array()?;
+                let epoch = c.array()?;
+                let source = c.array()?;
+                let target = c.array()?;
+                let count = c.u8()? as usize;
+                if !(2..=MAX_HOPS).contains(&count) {
+                    return Err(invalid("hop count"));
+                }
+                let mut hops = Vec::with_capacity(count);
+                for _ in 0..count {
+                    hops.push(c.array()?);
+                }
+                let lease = c.u16()?;
+                if c.u16()? != 0 {
+                    return Err(invalid("unsupported policy hint"));
+                }
+                let generation = c.u32()?;
+                Self::Request(Request {
+                    path,
+                    generation,
+                    epoch,
+                    source,
+                    target,
+                    hops,
+                    lease,
+                })
+            }
+            0x07 => {
+                let path = c.array()?;
+                let index = c.u8()?;
+                let label = c.u16()?;
+                let downstream = c.array()?;
+                let downstream_label = c.u16()?;
+                let generation = c.u32()?;
+                let action = c.u8()?;
+                let lease = c.u16()?;
+                Self::Offer {
+                    path,
+                    index,
+                    label,
+                    downstream,
+                    downstream_label,
+                    generation,
+                    action,
+                    lease,
+                }
+            }
+            0x08 => Self::Commit {
+                path: c.array()?,
+                generation: c.u32()?,
+            },
+            0x09 => Self::Ready {
+                path: c.array()?,
+                generation: c.u32()?,
+                lease: c.u16()?,
+                request_id: NIL_PATH,
+            },
+            0x0a => Self::Abort {
+                path: c.array()?,
+                generation: c.u32()?,
+                reason: c.u16()?,
+            },
+            0x0b => Self::Release {
+                path: c.array()?,
+                generation: c.u32()?,
+            },
+            0x0c => Self::Refresh {
+                path: c.array()?,
+                generation: c.u32()?,
+                lease: c.u16()?,
+            },
+            0x0d => Self::NodeAnnounce {
+                noise_static: c.array()?,
+                features: c.u64()?,
+                relay: match c.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("relay flag")),
+                },
+                ttl: c.u32()?,
+            },
+            0x0e => {
+                let neighbor = c.array()?;
+                let link = c.array()?;
+                let status = c.u8()?;
+                let transport = c.u8()?;
+                let rtt = c.u32()?;
+                let loss = c.u32()?;
+                let cost = c.u32()?;
+                let ttl = c.u16()?;
+                Self::LinkAnnounce {
+                    neighbor,
+                    link,
+                    status,
+                    transport,
+                    rtt,
+                    loss,
+                    cost,
+                    ttl,
+                }
+            }
+            0x0f => Self::Ack {
+                id: c.array()?,
+                stage: c.u8()?,
+            },
+            0x10 => Self::ServiceAnnounce {
+                service: c.array()?,
+                instance: c.array()?,
+                protocol: c.u8()?,
+                port: c.u16()?,
+                flags: c.u16()?,
+                ttl: c.u32()?,
+            },
+            0x11 => Self::Error {
+                id: c.array()?,
+                path: c.array()?,
+                reason: c.u16()?,
+            },
+            _ => return Err(ControlError::UnknownCode(code)),
+        };
+        let ext_len = c.u16()? as usize;
+        let request_id = extensions(code, c.take(ext_len)?)?;
+        if !c.0.is_empty() {
+            return Err(ControlError::TrailingBytes);
+        }
+        if let Self::Ready {
+            request_id: slot, ..
+        } = &mut payload
+        {
+            // `extensions` already rejected a missing `PATH_READY` request id.
+            *slot = request_id.ok_or(ControlError::Extensions("missing request id tlv"))?;
+        }
+        payload.check()?;
+        Ok(payload)
+    }
+
+    /// Encode-side semantics; `decode` runs the same checks on what it parsed.
+    fn check(&self) -> Result<(), ControlError> {
+        match self {
+            Self::Signal {
+                step,
+                cookie,
+                noise,
+                ..
+            } => {
+                if !(1..=3).contains(step) {
+                    return Err(invalid("noise step"));
+                }
+                if *step > 1 && cookie.iter().any(|byte| *byte != 0) {
+                    return Err(invalid("cookie must be zero after step 1"));
+                }
+                if noise.is_empty() {
+                    return Err(invalid("empty noise message"));
+                }
+                // 16 id + 1 step + 16 cookie + 2 noise_len + 2 ExtensionsLen.
+                if noise.len() > TCP_PAYLOAD_MAX - 37 {
+                    return Err(ControlError::TooLong);
+                }
+            }
+            Self::SessionReady {
+                data_version,
+                control_version,
+                ..
+            } => {
+                if *data_version != 1 || *control_version != 1 {
+                    return Err(invalid("session version"));
+                }
+            }
+            Self::Candidate { entries, .. } => {
+                if !(1..=MAX_CANDIDATES).contains(&entries.len()) {
+                    return Err(invalid("candidate count"));
+                }
+                for (i, entry) in entries.iter().enumerate() {
+                    entry.check()?;
+                    if i > 0 && entries[i - 1].id >= entry.id {
+                        return Err(invalid("candidate ids must strictly increase"));
+                    }
+                }
+            }
+            // Probe, ProbeAck and Error legitimately carry `NilPathID`.
+            Self::Probe { .. } => {}
+            Self::ProbeAck {
+                family, port, ip, ..
+            } => endpoint(*family, *port, ip)?,
+            Self::Request(request) => request.validate()?,
+            Self::Offer {
+                path,
+                index,
+                label,
+                downstream,
+                downstream_label,
+                generation,
+                action,
+                lease,
+            } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+                lease_check(*lease)?;
+                if !(1..=7).contains(index) {
+                    return Err(invalid("hop index"));
+                }
+                if *label == 0 {
+                    return Err(invalid("nil input label"));
+                }
+                match *action {
+                    1 => {
+                        if downstream != &NIL_NODE || *downstream_label != 0 {
+                            return Err(invalid("deliver offer must not name a next hop"));
+                        }
+                    }
+                    2 => {
+                        if downstream == &NIL_NODE || *downstream_label == 0 {
+                            return Err(invalid("forward offer must name a next hop"));
+                        }
+                    }
+                    _ => return Err(invalid("path action")),
+                }
+            }
+            Self::Commit { path, generation } | Self::Release { path, generation } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+            }
+            Self::Ready {
+                path,
+                generation,
+                lease,
+                request_id,
+            } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+                lease_check(*lease)?;
+                if *request_id == NIL_PATH {
+                    return Err(invalid("nil request id"));
+                }
+            }
+            Self::Abort {
+                path,
+                generation,
+                reason,
+            } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+                if !(1..=5).contains(reason) {
+                    return Err(invalid("abort reason"));
+                }
+            }
+            Self::Refresh {
+                path,
+                generation,
+                lease,
+            } => {
+                path_nonzero(*path)?;
+                generation_nonzero(*generation)?;
+                lease_check(*lease)?;
+            }
+            Self::Ack { stage, .. } => {
+                if !(0..=2).contains(stage) {
+                    return Err(invalid("ack stage"));
+                }
+            }
+            Self::Error { reason, .. } => {
+                // §5.3 registry: 1..=10, unregistered codes are rejected.
+                if !(1..=10).contains(reason) {
+                    return Err(invalid("error code"));
+                }
+            }
+            Self::NodeAnnounce { .. } => {}
+            Self::LinkAnnounce {
+                status, transport, ..
+            } => {
+                if !(1..=2).contains(status) {
+                    return Err(invalid("link status"));
+                }
+                if !(1..=2).contains(transport) {
+                    return Err(invalid("transport"));
+                }
+            }
+            Self::ServiceAnnounce { protocol, port, .. } => {
+                if !(1..=2).contains(protocol) {
+                    return Err(invalid("service protocol"));
+                }
+                if *port == 0 {
+                    return Err(invalid("zero port"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Candidate {
+    fn check(&self) -> Result<(), ControlError> {
+        if self.id == 0 {
+            return Err(invalid("nil candidate id"));
+        }
+        if !(1..=2).contains(&self.transport) {
+            return Err(invalid("transport"));
+        }
+        if !(1..=3).contains(&self.kind) {
+            return Err(invalid("candidate kind"));
+        }
+        endpoint(self.family, self.port, &self.ip)
+    }
+}
+
+/// `family`, `port` and `ip` shape of an `EndpointAddress[16]`.
+fn endpoint(family: u8, port: u16, ip: &[u8; 16]) -> Result<(), ControlError> {
+    if port == 0 {
+        return Err(invalid("zero port"));
+    }
+    match family {
+        4 if ip[..12].iter().all(|byte| *byte == 0) => Ok(()),
+        4 => Err(invalid("ipv4 must be zero prefixed")),
+        // Link-local needs a scope id that this format cannot carry.
+        6 if !(ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) => Ok(()),
+        6 => Err(invalid("link-local ipv6")),
+        _ => Err(invalid("address family")),
+    }
+}
+
+fn path_nonzero(path: PathId) -> Result<(), ControlError> {
+    if path == NIL_PATH {
+        Err(invalid("nil path id"))
+    } else {
+        Ok(())
+    }
+}
+
+fn generation_nonzero(generation: u32) -> Result<(), ControlError> {
+    if generation == 0 {
+        Err(invalid("nil generation"))
+    } else {
+        Ok(())
+    }
+}
+
+fn lease_check(lease: u16) -> Result<(), ControlError> {
+    if (5..=600).contains(&lease) {
+        Ok(())
+    } else {
+        Err(invalid("lease seconds"))
+    }
+}
+
+fn u16_len(len: usize) -> Result<u16, ControlError> {
+    u16::try_from(len).map_err(|_| ControlError::TooLong)
+}
+
+fn invalid(what: &'static str) -> ControlError {
+    ControlError::Invalid(what)
+}
+
+/// Walks the extension block: bounded count and size, strictly ascending full
+/// `Type`, no duplicate, no overrun, and `0x8001` only on `PATH_READY`.
+fn extensions(code: u8, mut rest: &[u8]) -> Result<Option<[u8; 16]>, ControlError> {
+    if rest.len() > MAX_EXTENSION_BYTES {
+        return Err(ControlError::Extensions("extension block too large"));
+    }
+    let mut request_id = None;
+    let mut last: Option<u16> = None;
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return Err(ControlError::Extensions("truncated tlv header"));
+        }
+        let ty = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+        if rest.len() - 4 < len {
+            return Err(ControlError::Extensions("tlv value overrun"));
+        }
+        count += 1;
+        if count > MAX_EXTENSIONS {
+            return Err(ControlError::Extensions("too many tlvs"));
+        }
+        if last.is_some_and(|previous| ty <= previous) {
+            return Err(ControlError::Extensions("tlv type not ascending"));
+        }
+        last = Some(ty);
+        let (head, tail) = rest.split_at(4 + len);
+        rest = tail;
+        let value = &head[4..];
+        if ty == REQUEST_ID_TLV {
+            if code != 0x09 {
+                return Err(ControlError::Extensions(
+                    "request id tlv only allowed on path ready",
+                ));
+            }
+            let id: [u8; 16] = value
+                .try_into()
+                .map_err(|_| ControlError::Extensions("request id length"))?;
+            if id == NIL_PATH {
+                return Err(ControlError::Extensions("nil request id"));
+            }
+            request_id = Some(id);
+        } else if ty & CRITICAL != 0 {
+            return Err(ControlError::Extensions("unknown critical tlv"));
+        }
+    }
+    if code == 0x09 && request_id.is_none() {
+        return Err(ControlError::Extensions("missing request id tlv"));
+    }
+    Ok(request_id)
+}
+
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], ControlError> {
+        if self.0.len() < len {
+            return Err(ControlError::Truncated);
+        }
+        let (head, tail) = self.0.split_at(len);
+        self.0 = tail;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ControlError> {
+        Ok(self.take(N)?.try_into().expect("length checked"))
+    }
+
+    fn u8(&mut self) -> Result<u8, ControlError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, ControlError> {
+        Ok(u16::from_be_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, ControlError> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, ControlError> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+}

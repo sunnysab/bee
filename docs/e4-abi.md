@@ -89,3 +89,19 @@ Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未�
 `mesh_wire::envelope` 先检查25B头、两层长度、总帧上限、已注册类型、HopLimit 1..8及广播/定向Recipient规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。UDP上限1200，流承载上限65535。core对原始字节验签、核验成员和时间，再解析Payload；控制有效期接收上限300秒，当前发送默认仍60秒。
 
 补充规范230B ACK向量已独立验证完整签名输入/签名和只减HopLimit不改签名的性质。Payload全量迁移尚在进行，不能把Envelope向量通过等同G-C0通过。
+
+## v0.2 迁移：完整 Payload Codec 与关键扩展
+
+`mesh_wire::control` 定义所有 `0x01..0x11` 消息，纯字节 Codec 不依赖密钥、socket 或状态机。每条消息都包含末尾 `ExtensionsLen:u16`，空扩展也写0。Candidate固定27B、最多16项、ID严格递增；Path最多8节点；未知enum、非法地址、lease不在5..600、截断、尾随均拒绝。TLV最多32项/1024B，完整Type严格升序；未知非关键项可忽略，未知关键项拒绝。忽略不是重编码转发许可，中继必须转发原始签名字节。
+
+### 实现扩展注册：0x8001 READY 请求关联
+
+补充规范v0.2的READY固定字段缺少对COMMIT/REFRESH的关联，直接照删原有request_id会让迟到READY错误延长新租约。本实现保留固定字段 `path[16], generation:u32, lease:u16`，将关联ID注册为关键TLV：
+
+```text
+Type=0x8001, Length=16, Value=原COMMIT/REFRESH的MessageID
+```
+
+该项仅可出现在PATH_READY，必须存在且非零。它是对原v0.2草案的**明确实现补充**，尚未实现此扩展的对端必须拒绝，不宣称与裸草案自动互通。拒绝把字段继续藏在固定部分，也不接受仅按PathID匹配READY。所有后续路径事务测试都必须保留旧READY不能续租的保护。
+
+此提交先提供独立Codec，既有core/UDP调用方随后原子迁移；当前不冻结整套control-wire，也不宣称G-C0已通过。

@@ -1,4 +1,5 @@
 //! DATA v1 wire format. Header bytes 1–3 are mutable hop-by-hop.
+pub mod control;
 pub mod cookie;
 pub mod envelope;
 
