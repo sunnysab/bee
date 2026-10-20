@@ -26,11 +26,15 @@ mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
 pub mod experiment;
+mod stun;
+#[cfg(test)]
+mod stun_tests;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
 pub use mesh_core::transport::{
     CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, NetScope, PUBLIC_DEPLOYMENT_ALLOWED,
 };
+pub use stun::StunObservation;
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 /// Local challenge deadline; a candidate that is not confirmed inside it is dropped.
@@ -155,6 +159,9 @@ pub struct Stats {
     pub rebind_probe_bytes: u64,
     pub rebind_rejected: u64,
     pub rebind_commits: u64,
+    pub stun_requests: u64,
+    pub stun_replies: u64,
+    pub stun_rejected: u64,
     pub last_drop: Option<&'static str>,
     pub drop_reasons: BTreeMap<&'static str, u64>,
 }
@@ -192,6 +199,8 @@ pub struct Resources {
     pub rebind_tuples: usize,
     /// Configured plus temporarily admitted endpoint entries across all Neighbors.
     pub rebind_endpoints: usize,
+    pub stun_pending: usize,
+    pub stun_observations: usize,
     pub label_limiters: usize,
     pub retained_packet_bytes: usize,
     pub memory_bound: usize,
@@ -231,6 +240,8 @@ pub struct Node {
     /// being a send target without deleting the configured fallback.
     rebind_selected: BTreeMap<(NodeId, u32), SocketAddr>,
     next_transport: TransportPathId,
+    /// Bounded same-socket STUN transactions and observations; never a peer or path table.
+    stun: stun::Collector,
     candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
     source_paths: BTreeSet<PathId>,
     inbox: VecDeque<Received>,
@@ -354,6 +365,7 @@ impl Node {
             rebind_tuples: BTreeMap::new(),
             rebind_selected: BTreeMap::new(),
             next_transport: 1,
+            stun: stun::Collector::new(),
             candidates: BTreeMap::new(),
             source_paths: BTreeSet::new(),
             inbox: VecDeque::new(),
@@ -1788,6 +1800,11 @@ impl Node {
             return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
         }
         self.admission.packet(address.ip(), now, &self.limits)?;
+        // A strict pending match is the only frame STUN may take. Everything else keeps its
+        // existing Cookie, DATA and Control path, including unknown tuples.
+        if let Some(result) = self.stun_at(socket_index, address, bytes, now) {
+            return result;
+        }
         if classify(bytes) == FrameKind::Cookie {
             return self.cookie_retry(arrival, bytes, wall, now);
         }
@@ -2715,6 +2732,8 @@ impl Node {
         if self.rebind_tick(now).is_err() {
             self.stats.control_errors += 1;
         }
+        let locals = self.local_addrs();
+        self.stun.sweep(now, &locals);
         let idle: Vec<_> = self
             .neighbors
             .iter()
@@ -2800,6 +2819,8 @@ impl Node {
                 .values()
                 .map(|neighbor| neighbor.endpoints.len())
                 .sum(),
+            stun_pending: self.stun.counts().0,
+            stun_observations: self.stun.counts().1,
             label_limiters: self.label_rates.len(),
             retained_packet_bytes: self
                 .pending

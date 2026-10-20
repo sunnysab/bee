@@ -7,6 +7,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = DataHeader::decode(data);
     let _ = mesh_wire::cookie::Retry::decode(data);
     let _ = mesh_wire::envelope::SignedFrame::decode(data, mesh_wire::envelope::STREAM_MAX);
+    let _ = mesh_wire::stun::binding_response(data);
     let _ = classify(data);
     let _ = classify_with_stun(data, Some(&[7; 12]));
     // Prefix separation: the 0x11 DATA prefix always wins.

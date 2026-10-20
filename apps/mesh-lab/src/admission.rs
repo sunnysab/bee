@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, net::IpAddr};
 
 const MAX_MEMBERS: usize = 4096;
 pub(crate) const MAX_OUTPUTS: usize = 8;
+/// Fixed conservative reserve for the bounded STUN pending/observation tables.
+const STUN_BOUND: usize = 16 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
@@ -167,7 +169,8 @@ impl Limits {
             + self.pending * 4096
             + self.responses * (2048 + MAX_OUTPUTS * 4096)
             + self.inbox * 4096
-            + (self.ip_entries + self.prefix_entries) * 1024;
+            + (self.ip_entries + self.prefix_entries) * 1024
+            + STUN_BOUND;
         if bound > self.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
