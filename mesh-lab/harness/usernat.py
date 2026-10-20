@@ -12,7 +12,13 @@ Traffic flow: client -> policy route -> TUN -> here -> real UDP on the public
 IP. Replies arrive on the per-external-port socket, are checked against
 FILTERING, and are re-injected into the TUN.
 """
-import argparse, fcntl, os, random, select, socket, struct
+import argparse
+import fcntl
+import os
+import random
+import select
+import socket
+import struct
 
 TUNSETIFF = 0x400454CA
 IFF_TUN, IFF_NO_PI = 0x0001, 0x1000
@@ -21,7 +27,7 @@ IFF_TUN, IFF_NO_PI = 0x0001, 0x1000
 def csum(data):
     if len(data) % 2:
         data += b'\x00'
-    s = sum(struct.unpack('>%dH' % (len(data) // 2), data))
+    s = sum(struct.unpack(f'>{len(data) // 2}H', data))
     s = (s >> 16) + (s & 0xFFFF)
     s += s >> 16
     return (~s) & 0xFFFF
@@ -70,7 +76,9 @@ class Nat:
             if len(cands) < 4000:
                 cands += [c for c in range(32768, nxt)]
         else:
-            cands = [lc] + random.sample(range(32768, 60999), 4000)
+            # random mode is really random: the local port is not tried first.
+            # Older runs preferred lc first and are not comparable with these.
+            cands = random.sample(range(32768, 60999), 4000)
         for cand in cands:
             if cand in self.socks:
                 continue

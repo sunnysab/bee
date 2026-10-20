@@ -43,7 +43,7 @@ CMD_TIMEOUT = 10
 CLEANUP_WAIT = 3
 GRACEFUL_WAIT = 1  # holders exit on stdin EOF long before this
 HOLDER_LIFETIME = EXCHANGE_LIFETIME * 4  # holders also self-exit after this
-MAX_PROCESSES = 4  # two namespace holders plus the echo and challenge peers
+MAX_PROCESSES = 6  # NAT cells: three namespace holders and three bounded workers
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 INITIAL_UID_MAP = [(0, 0, 4294967295)]
 CAP_NET_ADMIN = 12
@@ -571,7 +571,7 @@ def self_test():
     scope = report['scope']
     if scope['child_netns_count'] != 2 or scope['default_route_installed'] is not False:
         failures.append('scope does not describe the two-child, no-default-route fixture')
-    if MAX_PROCESSES < 4 or CHALLENGES < 1 or ATTEMPTS < 1:
+    if MAX_PROCESSES < 6 or CHALLENGES < 1 or ATTEMPTS < 1:
         failures.append('bounded quantities are not positive')
     return failures
 
