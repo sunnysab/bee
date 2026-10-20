@@ -3023,3 +3023,6 @@ mod security_tests;
 mod rebind_guard_tests;
 #[cfg(test)]
 mod rebind_lifecycle_tests;
+
+#[cfg(test)]
+mod rebind_race_tests;
