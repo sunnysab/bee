@@ -306,6 +306,35 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
             *drops.entry(reason).or_default() += count;
         }
     }
+    let mut paths = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let role = if index == 0 {
+            "A".to_string()
+        } else if index + 1 == nodes.len() {
+            "B".to_string()
+        } else {
+            format!("R{index}")
+        };
+        for (label, binding) in node.paths.labels.bindings() {
+            let (action, egress, epoch) = match binding.action {
+                mesh_core::label::Action::Forward { label, .. } => ("forward", Some(label), None),
+                mesh_core::label::Action::Deliver { epoch, .. } => {
+                    ("deliver", None, Some(hex(&epoch)))
+                }
+            };
+            paths.push(serde_json::json!({
+                "node": role,
+                "path_id": hex(&binding.path),
+                "generation": binding.generation,
+                "ingress_label": label,
+                "egress_label": egress,
+                "session_epoch": epoch,
+                "action": action,
+                "state": format!("{:?}",binding.state),
+                "lease_deadline_monotonic_secs": binding.lease_until,
+            }));
+        }
+    }
     let evidence = serde_json::json!({
         "scenario_id": name,
         "status": if passed { "passed" } else { "failed" },
@@ -338,8 +367,8 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "packets_per_second": null,
         "cpu_percent": null,
         "rss_bytes": null,
-        "path_records": null,
-        "unmeasured": ["real_time_latency", "performance", "path_records"],
+        "path_records": paths,
+        "unmeasured": ["real_time_latency", "performance"],
     });
     Report {
         passed,
@@ -467,6 +496,11 @@ mod tests {
     fn direct() {
         let report = run("direct");
         assert!(report.passed, "{:?}", report.lines);
+        let paths = report.evidence["path_records"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|path| path["generation"] == 1
+            && path["ingress_label"].as_u64().unwrap() != 0
+            && path["session_epoch"].as_str().is_some()));
     }
     #[test]
     fn relay() {

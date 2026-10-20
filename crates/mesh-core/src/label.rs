@@ -160,6 +160,15 @@ impl Labels {
             }
         }
     }
+    /// Diagnostic snapshot iterator, not a DATA hot-path lookup.
+    pub fn bindings(&self) -> impl Iterator<Item = (u16, &Binding)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(label, slot)| slot.as_ref().map(|binding| (label as u16, binding)))
+    }
+
     pub fn occupied(&self) -> usize {
         self.slots.iter().filter(|b| b.is_some()).count()
     }
@@ -226,6 +235,23 @@ mod tests {
             },
             60,
         )
+    }
+    #[test]
+    fn diagnostics_preserve_label_identity_and_lifecycle() {
+        let mut labels = Labels::with_start(100);
+        let label = labels.allocate(binding()).unwrap();
+        assert_eq!(label, 100);
+        assert_eq!(labels.bindings().next().unwrap().1.state, State::Pending);
+        labels.activate(label, [3; 16], 1, 0).unwrap();
+        labels.release(label, 0).unwrap();
+        assert_eq!(labels.bindings().next().unwrap().1.state, State::Draining);
+        labels.reap(120);
+        let (stored, binding) = labels.bindings().next().unwrap();
+        assert_eq!(stored, label);
+        assert_eq!(binding.generation, 1);
+        assert_eq!(binding.state, State::Quarantine);
+        labels.reap(240);
+        assert!(labels.bindings().next().is_none());
     }
     #[test]
     fn relay_and_boundaries() {
