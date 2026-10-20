@@ -1,6 +1,6 @@
 //! Local transport contracts. These types are not wire encodings or membership credentials.
 use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub type NeighborId = NodeId;
 pub type TransportPathId = u64;
@@ -14,6 +14,17 @@ pub enum NetScope {
     ControlledPublic,
 }
 impl NetScope {
+    /// Explicit isolated fixtures may use private/ULA addresses, never a wildcard or global IP.
+    /// This is an address policy; the harness must separately prove network isolation.
+    pub fn permits_address(self, address: IpAddr) -> bool {
+        match (self, address.to_canonical()) {
+            (Self::LoopbackLab, ip) => ip.is_loopback(),
+            (Self::IsolatedLab, IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+            (Self::IsolatedLab, IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            (Self::ControlledPublic, _) => false,
+        }
+    }
+
     /// Controlled-public permission requires a separate reviewed Go decision.
     pub fn ensure_lab(self) -> Result<()> {
         match self {

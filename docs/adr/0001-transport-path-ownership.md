@@ -23,6 +23,10 @@ DATA12B、MCTL25B、MCK142B、HopTag16B及HKDF/AEAD不变。本ADR不新增消�
 
 时间统一本地单调毫秒。库结构持有普通字段并通过`&mut`串行事务；多Worker调用方必须用同一锁覆盖检查/提交，不为每Worker复制窗口或候选表。Session/Counter/密钥仍由现有模块唯一拥有，候选/调度器不得复制密码状态。
 
+## 监听范围门禁
+
+Node默认LoopbackLab，监听/Peer/入站来源均限制loopback。隔离NAT fixture使用显式bind_in_scope(IsolatedLab)，只准具体private/ULA/loopback地址，仍拒绝wildcard和global地址；ControlledPublic无条件返回PUBLIC_TEST_GATE_CLOSED。TrustedLab继续只允许loopback，不因IsolatedLab放宽。范围策略是地址约束，不是NAT/防火墙证明；隔离环境必须另由harness/ns证据确认，管理员不能把真实外部服务误标为Lab。
+
 ## B1 重绑定边界
 
 - 未知tuple的DATA先做有界速率、固定Label的HOP模式/ACL/租约/当前Neighbor Epoch及MAC检查。只能使用该Label已固定的key，不尝试多个key或TrustedLab。

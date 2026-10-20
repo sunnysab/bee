@@ -23,7 +23,9 @@ mod audit_tests;
 pub mod experiment;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
-pub use mesh_core::transport::{CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, PUBLIC_DEPLOYMENT_ALLOWED};
+pub use mesh_core::transport::{
+    CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, NetScope, PUBLIC_DEPLOYMENT_ALLOWED,
+};
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 
@@ -159,6 +161,7 @@ pub struct Node {
     cookie_rotated: u64,
     label_rates: BTreeMap<u16, Bucket>,
     sockets: Vec<UdpSocket>,
+    scope: NetScope,
     require_hop_auth: bool,
     trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
@@ -193,7 +196,14 @@ impl Node {
         trust: Trust,
         addresses: &[SocketAddr],
     ) -> Result<Self> {
-        Self::bind_policy(identity, trust, addresses, false, Limits::default())
+        Self::bind_policy(
+            identity,
+            trust,
+            addresses,
+            false,
+            Limits::default(),
+            NetScope::LoopbackLab,
+        )
     }
     pub fn bind_with_limits(
         identity: Identity,
@@ -201,7 +211,17 @@ impl Node {
         addresses: &[SocketAddr],
         limits: Limits,
     ) -> Result<Self> {
-        Self::bind_policy(identity, trust, addresses, true, limits)
+        Self::bind_in_scope(identity, trust, addresses, NetScope::LoopbackLab, limits)
+    }
+    /// Non-loopback fixtures require an explicit isolated-lab scope. This never opens public mode.
+    pub fn bind_in_scope(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        scope: NetScope,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::bind_policy(identity, trust, addresses, true, limits, scope)
     }
     fn bind_policy(
         identity: Identity,
@@ -209,12 +229,20 @@ impl Node {
         addresses: &[SocketAddr],
         require_hop_auth: bool,
         limits: Limits,
+        scope: NetScope,
     ) -> Result<Self> {
         if addresses.is_empty() || addresses.len() > 2 {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
         if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
             return Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"));
+        }
+        scope.ensure_lab()?;
+        if addresses
+            .iter()
+            .any(|address| !scope.permits_address(address.ip()))
+        {
+            return Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"));
         }
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut paths = Installer::new(identity.id(), trust.network);
@@ -241,6 +269,7 @@ impl Node {
                 (0..sockets.len()).collect()
             },
             sockets,
+            scope,
             require_hop_auth,
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -290,6 +319,7 @@ impl Node {
         }
         for address in &addresses {
             if (!self.require_hop_auth && !address.ip().is_loopback())
+                || !self.scope.permits_address(address.ip())
                 || address.port() == 0
                 || address.ip().is_unspecified()
                 || address.ip().is_multicast()
@@ -867,6 +897,9 @@ impl Node {
         }
         if bytes.len() > UDP_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+        }
+        if !self.scope.permits_address(address.ip()) {
+            return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
         }
         if !self.input.take(bytes.len(), now) {
             return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
