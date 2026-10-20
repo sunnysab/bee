@@ -159,3 +159,52 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     assert!(source.recv_from(&mut [0; 1200]).unwrap().0 > 0);
     assert_eq!(node.handshakes.len(), 1);
 }
+
+#[test]
+fn member_revocation_purges_undelivered_business_inbox() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let route = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+    nodes[0]
+        .send_ip(
+            route,
+            &crate::experiment::ipv4(b"queued before revocation"),
+            8,
+            None,
+            0,
+        )
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
+    assert_eq!(nodes[1].resources().inbox, 1);
+    let source = nodes[0].id();
+    nodes[1].revoke_member(source, WALL, 0);
+    assert_eq!(nodes[1].resources().inbox, 0);
+    assert!(nodes[1].receive_ip().is_none());
+}
+
+#[test]
+fn member_revocation_purges_signed_transit_control_and_cached_replies() {
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    session(&mut nodes, 0, 2, 0).unwrap();
+    let route = crate::experiment::path(&mut nodes, &[0, 1, 2], 0).unwrap();
+    nodes[0].release(route, WALL, 0).unwrap();
+    nodes[1].poll(WALL, 0).unwrap(); // B has not acknowledged R's queued transit RELEASE.
+    let source = nodes[0].id();
+    let public = nodes[0].identity.public();
+    assert!(nodes[1].pending.values().any(|p| {
+        mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
+            .is_ok_and(|e| *e.origin_public == public)
+    }));
+    nodes[1].revoke_member(source, WALL, 0);
+    assert!(nodes[1].pending.values().all(|p| {
+        p.packet.next != source
+            && mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
+                .is_ok_and(|e| *e.origin_public != public)
+    }));
+    assert!(
+        nodes[1]
+            .responses
+            .keys()
+            .all(|(origin, _)| *origin != source)
+    );
+}

@@ -1044,6 +1044,13 @@ impl Installer {
         self.paths.contains_key(&path)
     }
 
+    /// Used by runtime revocation to discard queued controls for affected paths.
+    pub fn contains_hop(&self, path: PathId, peer: NodeId) -> bool {
+        self.paths
+            .get(&path)
+            .is_some_and(|p| p.hops.contains(&peer))
+    }
+
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
     fn reserve_slot(&mut self) -> Result<()> {
         if self.paths.len() >= MAX_PATHS {

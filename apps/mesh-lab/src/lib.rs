@@ -417,6 +417,16 @@ impl Node {
         bytes: &[u8],
         now: u64,
     ) -> Result<()> {
+        self.trust.member(&self.id())?;
+        self.trust.member(&next)?;
+        if classify(bytes) == FrameKind::Control {
+            let frame = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+            if frame.network != &self.trust.network {
+                return Err(Error::Invalid("NETWORK_DENIED"));
+            }
+            self.trust
+                .member(&mesh_core::identity::node_id(frame.origin_public))?;
+        }
         let peer = self
             .neighbors
             .get_mut(&next)
@@ -452,6 +462,7 @@ impl Node {
         now: u64,
         address: Option<SocketAddr>,
     ) -> Result<Datagram> {
+        self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
         }
@@ -834,8 +845,44 @@ impl Node {
     }
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.trust.members.remove(&peer);
-        self.mark_down(peer, wall, now);
+        let paths = &self.paths;
+        let local_revoked = peer == self.id();
+        let allowed = |packet: &Datagram| {
+            if local_revoked || packet.next == peer {
+                return false;
+            }
+            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(&packet.bytes, UDP_MAX) else {
+                return false;
+            };
+            if mesh_core::identity::node_id(frame.origin_public) == peer || frame.recipient == &peer
+            {
+                return false;
+            }
+            let Ok(payload) = Payload::decode(frame.header.message_type, frame.payload) else {
+                return false;
+            };
+            !payload
+                .path()
+                .is_some_and(|(path, _)| paths.contains_hop(path, peer))
+        };
+        self.pending.retain(|_, pending| allowed(&pending.packet));
+        self.responses.retain(|(origin, _), cached| {
+            if local_revoked || *origin == peer {
+                return false;
+            }
+            cached.output.retain(&allowed);
+            true
+        });
+        self.handshakes.retain(|_, h| h.peer != peer);
+        self.challenges.retain(|_, c| c.peer != peer);
+        self.candidates.retain(|(origin, _), _| *origin != peer);
+        self.routes
+            .retain(|destination, next| *destination != peer && *next != peer);
+        self.inbox
+            .retain(|received| !local_revoked && received.peer != peer);
+        self.sessions.retain(|(owner, _), _| *owner != peer);
         self.preferred.remove(&peer);
+        self.mark_down(peer, wall, now);
     }
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
