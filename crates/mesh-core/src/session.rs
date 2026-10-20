@@ -1,6 +1,10 @@
 //! Noise authentication and per-Epoch end-to-end DATA state.
 use crate::identity::{Identity, NOISE, Trust};
-use crate::{EpochId, Error, NetworkId, NodeId, Result};
+use crate::{
+    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    hop::{self, HopKey},
+    random,
+};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit, Payload},
@@ -13,12 +17,26 @@ pub const REKEY_PACKETS: u64 = 1 << 32;
 pub const REKEY_SECS: u64 = 3600;
 pub const WINDOW: u64 = 4096;
 
-pub fn prologue(network: NetworkId, initiator: NodeId, responder: NodeId) -> Vec<u8> {
-    let mut out = b"mesh-noise-xx-v1\0".to_vec();
-    out.extend([1, 1, 1]); // handshake, DATA and CONTROL versions; only one suite in v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    EndToEnd = 1,
+    NeighborAuth = 2,
+}
+
+pub fn prologue(
+    network: NetworkId,
+    initiator: NodeId,
+    responder: NodeId,
+    handshake: PathId,
+    mode: Mode,
+) -> Vec<u8> {
+    let mut out = b"mesh-noise-v1\0".to_vec();
     out.extend(network);
     out.extend(initiator);
     out.extend(responder);
+    out.extend(handshake);
+    out.extend([1, 1, mode as u8]);
     out
 }
 pub fn epoch_context(hash: &[u8]) -> EpochId {
@@ -52,6 +70,9 @@ pub struct Handshake {
     initiator: NodeId,
     responder: NodeId,
     peer_verified: bool,
+    mode: Mode,
+    contribution: Option<Zeroizing<[u8; 32]>>,
+    peer_contribution: Option<Zeroizing<[u8; 32]>>,
 }
 impl Handshake {
     pub fn new(
@@ -59,9 +80,54 @@ impl Handshake {
         trust: &Trust,
         peer: NodeId,
         is_initiator: bool,
+        handshake: PathId,
         now: u64,
     ) -> Result<Self> {
-        if local.id() == peer || !trust.member(&peer)?.data || !trust.member(&local.id())?.data {
+        Self::build(
+            local,
+            trust,
+            peer,
+            is_initiator,
+            handshake,
+            Mode::EndToEnd,
+            now,
+        )
+    }
+
+    pub fn new_neighbor(
+        local: &Identity,
+        trust: &Trust,
+        peer: NodeId,
+        is_initiator: bool,
+        handshake: PathId,
+        now: u64,
+    ) -> Result<Self> {
+        Self::build(
+            local,
+            trust,
+            peer,
+            is_initiator,
+            handshake,
+            Mode::NeighborAuth,
+            now,
+        )
+    }
+
+    fn build(
+        local: &Identity,
+        trust: &Trust,
+        peer: NodeId,
+        is_initiator: bool,
+        handshake: PathId,
+        mode: Mode,
+        now: u64,
+    ) -> Result<Self> {
+        let remote = trust.member(&peer)?;
+        let own = trust.member(&local.id())?;
+        if local.id() == peer || handshake == [0; 16] {
+            return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
+        }
+        if mode == Mode::EndToEnd && (!remote.data || !own.data) {
             return Err(Error::Invalid("DATA_DENIED"));
         }
         let (i, r) = if is_initiator {
@@ -69,7 +135,7 @@ impl Handshake {
         } else {
             (peer, local.id())
         };
-        let context = prologue(trust.network, i, r);
+        let context = prologue(trust.network, i, r, handshake, mode);
         let builder = snow::Builder::new(NOISE.parse()?)
             .local_private_key(local.private())?
             .prologue(&context)?;
@@ -89,40 +155,119 @@ impl Handshake {
             initiator: i,
             responder: r,
             peer_verified: false,
+            mode,
+            contribution: if mode == Mode::NeighborAuth {
+                Some(Zeroizing::new(random()?))
+            } else {
+                None
+            },
+            peer_contribution: None,
         })
     }
     pub fn write(&mut self) -> Result<Vec<u8>> {
         let first = self.noise.is_initiator() && self.noise.get_remote_static().is_none();
-        let payload = if first { &[][..] } else { &self.certificate };
+        let mut payload = Zeroizing::new(Vec::new());
+        if !first {
+            payload.extend([1, self.mode as u8]);
+            payload.extend((self.certificate.len() as u16).to_be_bytes());
+            payload.extend(&self.certificate);
+            match &self.contribution {
+                Some(value) => {
+                    payload.push(32);
+                    payload.extend(&value[..]);
+                }
+                None => payload.push(0),
+            }
+        }
         let mut out = vec![0; 512];
-        let n = self.noise.write_message(payload, &mut out)?;
+        let n = self.noise.write_message(&payload, &mut out)?;
         out.truncate(n);
         Ok(out)
     }
+
     pub fn read(&mut self, message: &[u8], trust: &Trust, now: u64) -> Result<()> {
         if message.len() > 512 || trust.network != self.network {
             return Err(Error::Invalid("BAD_SIGNAL"));
         }
-        let mut payload = [0; 256];
-        let n = self.noise.read_message(message, &mut payload)?;
+        let mut payload = Zeroizing::new([0; 256]);
+        let n = self.noise.read_message(message, &mut payload[..])?;
         if let Some(remote) = self.noise.get_remote_static() {
             let expected = if self.noise.is_initiator() {
                 self.responder
             } else {
                 self.initiator
             };
-            trust.verify_certificate(&payload[..n], expected, remote, now)?;
+            let contribution_len = if self.mode == Mode::NeighborAuth {
+                32
+            } else {
+                0
+            };
+            let certificate_len = crate::identity::CERT_LEN;
+            if n != 5 + certificate_len + contribution_len
+                || payload[0] != 1
+                || payload[1] != self.mode as u8
+                || u16::from_be_bytes([payload[2], payload[3]]) as usize != certificate_len
+                || payload[4 + certificate_len] as usize != contribution_len
+            {
+                return Err(Error::Invalid("BAD_NOISE_PAYLOAD"));
+            }
+            trust.verify_certificate(&payload[4..4 + certificate_len], expected, remote, now)?;
+            if self.mode == Mode::EndToEnd && !trust.member(&expected)?.data {
+                return Err(Error::Invalid("DATA_DENIED"));
+            }
+            if contribution_len != 0 {
+                self.peer_contribution = Some(Zeroizing::new(
+                    payload[5 + certificate_len..n]
+                        .try_into()
+                        .expect("checked contribution length"),
+                ));
+            }
             self.peer_verified = true;
         } else if n != 0 {
             return Err(Error::Invalid("MSG1_PAYLOAD_FORBIDDEN"));
         }
         Ok(())
     }
-    pub fn finish(mut self, now_monotonic: u64) -> Result<Session> {
-        if !self.noise.is_handshake_finished() || !self.peer_verified {
+
+    fn authenticated(&self, mode: Mode) -> Result<[u8; 32]> {
+        if !self.noise.is_handshake_finished() || !self.peer_verified || self.mode != mode {
             return Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"));
         }
-        let epoch = epoch_context(self.noise.get_handshake_hash());
+        self.noise
+            .get_handshake_hash()
+            .try_into()
+            .map_err(|_| Error::Invalid("HANDSHAKE_HASH_LENGTH"))
+    }
+
+    pub fn finish_neighbor(self) -> Result<NeighborSession> {
+        let hash = self.authenticated(Mode::NeighborAuth)?;
+        let own = self
+            .contribution
+            .as_ref()
+            .ok_or(Error::Invalid("HOP_CONTRIBUTION_MISSING"))?;
+        let peer = self
+            .peer_contribution
+            .as_ref()
+            .ok_or(Error::Invalid("HOP_CONTRIBUTION_MISSING"))?;
+        let initiator = self.noise.is_initiator();
+        let (ci, cr) = if initiator { (own, peer) } else { (peer, own) };
+        let (forward, reverse) =
+            hop::derive(self.network, self.initiator, self.responder, &hash, ci, cr)?;
+        let (send, receive) = if initiator {
+            (forward, reverse)
+        } else {
+            (reverse, forward)
+        };
+        Ok(NeighborSession {
+            hash,
+            send,
+            receive,
+        })
+    }
+
+    pub fn finish(mut self, now_monotonic: u64) -> Result<Session> {
+        let hash = self.authenticated(Mode::EndToEnd)?;
+        let epoch = epoch_context(&hash);
         // Standard Noise Split is required because snow transport doesn't expose custom AAD.
         let (i_key, r_key) = self.noise.dangerously_get_raw_split();
         let i_key = Zeroizing::new(i_key);
@@ -135,6 +280,7 @@ impl Handshake {
         };
         Ok(Session {
             epoch,
+            hash,
             send,
             recv,
             send_aad: aad(
@@ -158,8 +304,16 @@ impl Handshake {
     }
 }
 
+/// Neighbor keys are deliberately not an end-to-end DATA Session.
+pub struct NeighborSession {
+    pub hash: [u8; 32],
+    pub send: HopKey,
+    pub receive: HopKey,
+}
+
 pub struct Session {
     pub epoch: EpochId,
+    pub hash: [u8; 32],
     send: Zeroizing<[u8; 32]>,
     recv: Zeroizing<[u8; 32]>,
     send_aad: Vec<u8>,
@@ -302,8 +456,8 @@ pub(crate) mod tests {
         let mut trust = Trust::new([1; 32]);
         trust.add(a.public(), true, true);
         trust.add(b.public(), true, true);
-        let mut i = Handshake::new(&a, &trust, b.id(), true, 1000).unwrap();
-        let mut r = Handshake::new(&b, &trust, a.id(), false, 1000).unwrap();
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
+        let mut r = Handshake::new(&b, &trust, a.id(), false, [7; 16], 1000).unwrap();
         r.read(&i.write().unwrap(), &trust, 1000).unwrap();
         i.read(&r.write().unwrap(), &trust, 1000).unwrap();
         r.read(&i.write().unwrap(), &trust, 1000).unwrap();
@@ -411,8 +565,8 @@ pub(crate) mod tests {
         let mut t = Trust::new([1; 32]);
         t.add(a.public(), true, true);
         t.add(b.public(), true, true);
-        let context = prologue(t.network, a.id(), b.id());
-        let mut i = Handshake::new(&a, &t, b.id(), true, 1000).unwrap();
+        let context = prologue(t.network, a.id(), b.id(), [7; 16], Mode::EndToEnd);
+        let mut i = Handshake::new(&a, &t, b.id(), true, [7; 16], 1000).unwrap();
         i.noise = snow::Builder::new(NOISE.parse().unwrap())
             .local_private_key(a.private())
             .unwrap()
@@ -421,7 +575,7 @@ pub(crate) mod tests {
             .fixed_ephemeral_key_for_testing_only(&[3; 32])
             .build_initiator()
             .unwrap();
-        let mut r = Handshake::new(&b, &t, a.id(), false, 1000).unwrap();
+        let mut r = Handshake::new(&b, &t, a.id(), false, [7; 16], 1000).unwrap();
         r.noise = snow::Builder::new(NOISE.parse().unwrap())
             .local_private_key(b.private())
             .unwrap()
@@ -437,23 +591,23 @@ pub(crate) mod tests {
         assert_eq!(i.noise.get_handshake_hash(), r.noise.get_handshake_hash());
         assert_eq!(
             hex(i.noise.get_handshake_hash()),
-            "0dd467eecd283f8f96f479fc21ac495159dbb5f77dfbc992fa7b23d61c145875"
+            "daeb9ab1c04f049ae8f308d031a248e01b73cef4ee5155640f148b6b3f3f28a8"
         );
         let i = i.finish(0).unwrap();
         let mut r = r.finish(0).unwrap();
-        assert_eq!(hex(&i.epoch), "23284c65155ecd62ba4cd86522626433");
+        assert_eq!(hex(&i.epoch), "47446c13ea0c211187e7b708513f0b04");
         assert_eq!(
             hex(&one),
             "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
         );
         assert_eq!(
             hex(&i.send_aad),
-            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b0023284c65155ecd62ba4cd86522626433"
+            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b0047446c13ea0c211187e7b708513f0b04"
         );
         let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
         assert_eq!(
             hex(&encrypted),
-            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f7778d38bd372ca3e2cd83054abcf9141510f"
+            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f777846c2afa25c5fee93c420f9c4c090090b"
         );
         assert_ne!(&i.epoch[..], &i.send[..16]);
         assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
@@ -477,14 +631,137 @@ pub(crate) mod tests {
         let mut trust = Trust::new([1; 32]);
         trust.add(a.public(), false, true);
         trust.add(b.public(), false, true);
-        let mut i = Handshake::new(&a, &trust, b.id(), true, 1000).unwrap();
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
         let mut other = trust.clone();
         other.network = [2; 32];
-        let mut r = Handshake::new(&b, &other, a.id(), false, 1000).unwrap();
+        let mut r = Handshake::new(&b, &other, a.id(), false, [7; 16], 1000).unwrap();
         r.read(&i.write().unwrap(), &other, 1000).unwrap();
         assert!(i.read(&r.write().unwrap(), &trust, 1000).is_err());
-        let mut i = Handshake::new(&a, &trust, b.id(), true, 1000).unwrap();
-        let mut wrong_role = Handshake::new(&b, &trust, a.id(), true, 1000).unwrap();
+        let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
+        let mut wrong_role = Handshake::new(&b, &trust, a.id(), true, [7; 16], 1000).unwrap();
         assert!(wrong_role.read(&i.write().unwrap(), &trust, 1000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    fn pair(mode: Mode) -> (Trust, Handshake, Handshake) {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        // Neighbor authentication must not implicitly grant application DATA permission.
+        let data = mode == Mode::EndToEnd;
+        trust.add(a.public(), true, data);
+        trust.add(b.public(), true, data);
+        let i = Handshake::build(&a, &trust, b.id(), true, [7; 16], mode, 1000).unwrap();
+        let r = Handshake::build(&b, &trust, a.id(), false, [7; 16], mode, 1000).unwrap();
+        (trust, i, r)
+    }
+
+    #[test]
+    fn neighbor_contributions_are_encrypted_and_direction_keys_match() {
+        let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        let second = r.write().unwrap();
+        assert!(
+            !second
+                .windows(32)
+                .any(|w| w == &r.contribution.as_ref().unwrap()[..])
+        );
+        i.read(&second, &trust, 1000).unwrap();
+        let third = i.write().unwrap();
+        assert!(
+            !third
+                .windows(32)
+                .any(|w| w == &i.contribution.as_ref().unwrap()[..])
+        );
+        r.read(&third, &trust, 1000).unwrap();
+        let a = i.finish_neighbor().unwrap();
+        let b = r.finish_neighbor().unwrap();
+        assert_eq!(a.hash, b.hash);
+        assert_eq!(a.send.epoch(), b.receive.epoch());
+        let mut frame = vec![0; 28];
+        frame[..12].copy_from_slice(
+            &mesh_wire::DataHeader {
+                ttl: 8,
+                label: 42,
+                counter: 0,
+            }
+            .encode_prefix()
+            .unwrap(),
+        );
+        let tag = a.send.tag([9; 16], 1, &frame).unwrap();
+        b.receive.verify([9; 16], 1, &frame, &tag).unwrap();
+        assert!(a.receive.verify([9; 16], 1, &frame, &tag).is_err());
+        let tag = b.send.tag([9; 16], 1, &frame).unwrap();
+        a.receive.verify([9; 16], 1, &frame, &tag).unwrap();
+    }
+
+    #[test]
+    fn session_modes_cannot_be_interchanged() {
+        let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        i.read(&r.write().unwrap(), &trust, 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        assert!(i.finish(0).is_err());
+        assert!(r.finish(0).is_err());
+        let (trust, mut i, mut r) = pair(Mode::EndToEnd);
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        i.read(&r.write().unwrap(), &trust, 1000).unwrap();
+        r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+        assert!(i.finish_neighbor().is_err());
+        assert!(r.finish_neighbor().is_err());
+    }
+
+    #[test]
+    fn encrypted_payload_version_lengths_and_mode_are_strict() {
+        for mode in [Mode::EndToEnd, Mode::NeighborAuth] {
+            for mutation in 0..5 {
+                let (trust, mut i, mut r) = pair(mode);
+                r.read(&i.write().unwrap(), &trust, 1000).unwrap();
+                let mut payload = vec![1, mode as u8, 0, 176];
+                payload.extend(&r.certificate);
+                match &r.contribution {
+                    Some(c) => {
+                        payload.push(32);
+                        payload.extend(&c[..]);
+                    }
+                    None => payload.push(0),
+                }
+                match mutation {
+                    0 => payload[0] = 2,
+                    1 => payload[1] = 3 - mode as u8,
+                    2 => payload[3] = 175,
+                    3 => payload[180] ^= 32,
+                    _ => payload.push(0),
+                }
+                let mut noise = vec![0; 512];
+                let len = r.noise.write_message(&payload, &mut noise).unwrap();
+                assert!(i.read(&noise[..len], &trust, 1000).is_err());
+                assert!(i.finish(0).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn prologue_binds_handshake_id_and_mode() {
+        let network = [1; 32];
+        let a = [2; 32];
+        let b = [3; 32];
+        let context = prologue(network, a, b, [4; 16], Mode::EndToEnd);
+        let mut expected = b"mesh-noise-v1\0".to_vec();
+        expected.extend(network);
+        expected.extend(a);
+        expected.extend(b);
+        expected.extend([4; 16]);
+        expected.extend([1, 1, 1]);
+        assert_eq!(context, expected);
+        assert_ne!(context, prologue(network, a, b, [5; 16], Mode::EndToEnd));
+        assert_ne!(
+            context,
+            prologue(network, a, b, [4; 16], Mode::NeighborAuth)
+        );
     }
 }

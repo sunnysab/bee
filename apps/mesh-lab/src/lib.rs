@@ -436,7 +436,7 @@ impl Node {
         }
         let next = self.route_next(peer)?;
         let id = random()?;
-        let mut state = Handshake::new(&self.identity, &self.trust, peer, true, wall)?;
+        let mut state = Handshake::new(&self.identity, &self.trust, peer, true, id, wall)?;
         let noise = state.write()?;
         self.send_new(
             next,
@@ -860,8 +860,14 @@ impl Node {
                         {
                             return Err(Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION"));
                         }
-                        let mut state =
-                            Handshake::new(&self.identity, &self.trust, e.origin, false, wall)?;
+                        let mut state = Handshake::new(
+                            &self.identity,
+                            &self.trust,
+                            e.origin,
+                            false,
+                            *id,
+                            wall,
+                        )?;
                         state.read(noise, &self.trust, wall)?;
                         let noise = state.write()?;
                         self.handshakes.insert(

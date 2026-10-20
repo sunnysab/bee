@@ -6,9 +6,9 @@
 
 - DATA header 与草案 §4 完全相同。统一整帧上限 65535B，UDP 实验应用上限 1200B；内部 IP 必须完整。0x11 之外的 DATA 类型拒绝。
 - NodeID/NetworkID 使用草案域串 BLAKE3。
-- 证书：`network[32], ed25519_public[32], noise_static[32], not_before:u64, not_after:u64, signature[64]`（176B）。签名输入 `"mesh-cert-v1\0" || 前112B`；信任来自本地 Ed25519 allowlist，不能自签即获成员资格。严格 `not_before <= now < not_after`，过期或静态 DH 不匹配拒绝。
+- 证书：`network[32], ed25519_public[32], noise_static[32], not_before:u64, not_after:u64, signature[64]`（176B）。签名输入 `"mesh-identity-bind-v1\0" || 前112B`；信任来自本地 Ed25519 allowlist，不能自签即获成员资格。严格 `not_before <= now < not_after`，过期或静态 DH 不匹配拒绝。
 - Noise 套件仅 `Noise_XX_25519_ChaChaPoly_BLAKE2s`。双方由发起方明确指定角色，不强制 NodeID 排序。
-- prologue：`"mesh-noise-xx-v1\0" || handshake_version:u8=1 || data_version:u8=1 || control_version:u8=1 || network[32] || initiator[32] || responder[32]`。角色由字段顺序绑定。第一条 Noise 消息 payload 为空，第二/三条 payload 为上述证书。
+- prologue：`"mesh-noise-v1\0" || network[32] || initiator[32] || responder[32] || handshake_id[16] || data_version:u8=1 || control_version:u8=1 || session_mode:u8`。角色由字段顺序绑定，握手ID不得为0。第一条 Noise 消息 payload 为空；第二/三条为 `payload_version:u8=1 || session_mode:u8 || cert_len:u16=176 || cert[176] || contribution_len:u8 || contribution`。EndToEnd模式贡献长度0，NeighborAuth模式32；长度/版本/模式不符立即拒绝。
 - `EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]`；`h_final` 是 msg3 完成后的完整 Noise handshake hash。
 - 使用 snow 的标准 Split 导出 i→r、r→i 密钥，不新增 KDF；其 raw-split feature 只为支持草案自定义 AAD（snow transport 不提供该 AAD）。密钥以 zeroize 包装保管；RustCrypto 的密码对象开启 zeroize。
 - AAD 完全按草案 §5.3，direction 0=i→r、1=r→i。nonce `00000000 || counter:u64_le`。每个发送 Session 共享 AtomicU64；接收 Session 的可变借用串行化认证/窗口提交。伪造包不更新窗口；认证成功但内部 IP 非法的 Counter 会被消耗。
@@ -76,3 +76,10 @@ loopback 测试可证明编解码、XX 信令转发、逐跳安装/改标签、�
 `mesh_wire::cookie::Retry` 精确编码42B MCK1，拒绝尾随/截断/错误版本；`mesh_core::cookie::CookieKeys` 将 Cookie 绑定 NetworkID、真实源地址/端口、HandshakeID 与10秒时间片，接受当前/上一时间片及当前/上一代key，并提供显式轮换。完整 Cookie/MCK1 与 §7.3 向量一致。
 
 Cookie 仅证明该来源曾可收到挑战，不证明成员身份。此处未接公网监听器、预算账本或签名/Noise门禁，不构成 G-S0 通过证据；当前运行时仍直接拒绝未知地址。
+
+
+## v0.2 迁移：Neighbor Noise 与 E2E 分离
+
+`Handshake::new` 建立 EndToEnd，`new_neighbor` 建立 NeighborAuth；二者使用不同的认证 prologue。Neighbor msg2/msg3 的32B随机贡献只存在于Noise加密Payload，握手成功且身份绑定验证后才派生Hop keys。`finish`和`finish_neighbor`拒绝互换模式，Neighbor不生成可用于AB业务DATA的Session。成员身份认证与业务DATA权限分开检查；不因建立邻接便授予业务/Relay权限。
+
+当前只在离线握手测试接入Neighbor模式，UDP节点仍只启动EndToEnd。公开控制SIGNAL尚需明确传递/选择Neighbor模式，路径标签也尚未绑定Hop keys；不能据此标记G-S1 key stage全部通过。原固定Noise回归向量因证书域、prologue和Payload变化更新，仍是本实现回归证据，不是独立互操作验证。

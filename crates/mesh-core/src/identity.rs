@@ -66,7 +66,7 @@ impl Identity {
         out.extend(self.public_dh);
         out.extend(not_before.to_be_bytes());
         out.extend(not_after.to_be_bytes());
-        let mut input = b"mesh-cert-v1\0".to_vec();
+        let mut input = b"mesh-identity-bind-v1\0".to_vec();
         input.extend(&out);
         out.extend(self.sign(&input));
         out
@@ -132,13 +132,10 @@ impl Trust {
         if begin > now || end <= now || remote_static != &cert[64..96] {
             return Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"));
         }
-        let mut input = b"mesh-cert-v1\0".to_vec();
+        let mut input = b"mesh-identity-bind-v1\0".to_vec();
         input.extend(&cert[..112]);
         if self.verify(public, &input, &cert[112..])? != expected {
             return Err(Error::Invalid("IDENTITY_MISMATCH"));
-        }
-        if !self.member(&expected)?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
         }
         Ok(())
     }
