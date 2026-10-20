@@ -2003,3 +2003,6 @@ mod quota_tests {
         assert!(b.take(1, 1008));
     }
 }
+
+#[cfg(test)]
+mod security_tests;
