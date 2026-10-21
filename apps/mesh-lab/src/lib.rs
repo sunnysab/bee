@@ -33,6 +33,8 @@ mod fragment_tests;
 pub mod l3;
 #[cfg(test)]
 mod stabilization_tests;
+#[cfg(test)]
+mod neighbor_tests;
 pub mod stream;
 #[cfg(test)]
 mod stream_tests;
@@ -1669,6 +1671,8 @@ impl Node {
         Ok(())
     }
 
+    /// Missing adjacency is a Neighbor fault, never an MTU fault: both adjacent Neighbors are
+    /// resolved before any budget is compared.
     fn check_path_budget(&self, request: &Request) -> Result<()> {
         request.validate()?;
         let index = request
@@ -1676,20 +1680,23 @@ impl Node {
             .iter()
             .position(|id| *id == self.id())
             .ok_or(Error::Invalid("NOT_ON_PATH"))?;
-        for other in [
+        let adjacent: Vec<&Neighbor> = [
             index.checked_sub(1),
             (index + 1 < request.hops.len()).then_some(index + 1),
         ]
         .into_iter()
         .flatten()
-        {
-            if self
-                .neighbors
+        .map(|other| {
+            self.neighbors
                 .get(&request.hops[other])
-                .is_none_or(|neighbor| neighbor.frame_budget < usize::from(request.frame_budget))
-            {
-                return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
-            }
+                .ok_or(Error::Invalid("NO_NEIGHBOR"))
+        })
+        .collect::<Result<_>>()?;
+        if adjacent
+            .iter()
+            .any(|neighbor| neighbor.frame_budget < usize::from(request.frame_budget))
+        {
+            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
         }
         Ok(())
     }
