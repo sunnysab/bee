@@ -1183,3 +1183,43 @@ fn m4_capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
     *invalid.last_mut().unwrap() ^= 1;
     assert!(Payload::decode(2, &invalid).is_err());
 }
+
+#[test]
+fn m4_tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
+    let ready = Payload::SessionReady {
+        id: [1; 16],
+        epoch: [2; 16],
+        hash: [3; 32],
+        data_version: 1,
+        control_version: 1,
+        fragmentation: true,
+    };
+    let mut bytes = ready.encode().unwrap();
+    let tlv = bytes[68..].to_vec();
+    bytes.extend(&tlv);
+    bytes[66..68].copy_from_slice(&18u16.to_be_bytes());
+    assert!(Payload::decode(2, &bytes).is_err());
+    let mut short = ready.encode().unwrap();
+    short.pop();
+    short[66..68].copy_from_slice(&8u16.to_be_bytes());
+    short[70..72].copy_from_slice(&4u16.to_be_bytes());
+    assert!(Payload::decode(2, &short).is_err());
+    let mut wrong = Payload::Commit {
+        path: [1; 16],
+        generation: 1,
+    }
+    .encode()
+    .unwrap();
+    let end = wrong.len();
+    wrong[end - 2..].copy_from_slice(&(tlv.len() as u16).to_be_bytes());
+    wrong.extend(tlv);
+    assert!(Payload::decode(8, &wrong).is_err());
+    let mut request = request();
+    request.frame_budget = 1452;
+    let mut bytes = Payload::Request(request).encode().unwrap();
+    let end = bytes.len();
+    let tlv = bytes[end - 6..].to_vec();
+    bytes[end - 8..end - 6].copy_from_slice(&12u16.to_be_bytes());
+    bytes.extend(tlv);
+    assert!(Payload::decode(6, &bytes).is_err());
+}

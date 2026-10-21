@@ -38,6 +38,16 @@ fn main() -> std::process::ExitCode {
     };
     // Independent mode, branched before the loopback scenario table: it measures four same-socket
     // STUN observations in one real Node socket and stays out of `all`.
+    #[cfg(target_os = "linux")]
+    if name == "l3" {
+        return match mesh_lab::l3::run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("L3_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if name == "nat_stun" {
         let probe = probe::run();
         println!("{}", probe.line());

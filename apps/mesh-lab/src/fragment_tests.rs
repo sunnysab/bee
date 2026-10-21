@@ -95,26 +95,25 @@ fn proven_1500_budget_sends_1280_without_fragmentation() {
 }
 
 #[test]
-fn missing_capability_cannot_fragment_and_epoch_and_revocation_release_state() {
-    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    nodes[0].fragmentation_enabled = false;
-    session(&mut nodes, 0, 1, 0).unwrap();
-    let p = path(&mut nodes, &[0, 1], 0).unwrap();
-    assert!(
-        nodes[0]
-            .send_packet(p, &ip(1280, true), 8, None, 0)
-            .is_err()
-    );
-    assert!(
-        nodes[1]
-            .send_packet(p, &ip(1280, true), 8, None, 0)
-            .is_err()
-    );
-    let small = ip(40, true);
-    let frame = nodes[0].send_ip(p, &small, 8, None, 0).unwrap();
-    assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
-    pump(&mut nodes, 0).unwrap();
-    assert_eq!(nodes[1].receive_ip().unwrap().packet, small);
+fn missing_either_endpoint_capability_refuses_fragmentation_in_both_directions() {
+    for disabled in [0, 1] {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        nodes[disabled].fragmentation_enabled = false;
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let ab = path(&mut nodes, &[0, 1], 0).unwrap();
+        let ba = path(&mut nodes, &[1, 0], 0).unwrap();
+        for (index, path) in [(0, ab), (1, ba)] {
+            assert!(matches!(
+                nodes[index].send_packet(path, &ip(1280, true), 8, None, 0),
+                Err(mesh_core::Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"))
+            ));
+        }
+        let small = ip(40, true);
+        let frame = nodes[0].send_ip(ab, &small, 8, None, 0).unwrap();
+        assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, small);
+    }
 }
 
 #[test]
@@ -165,4 +164,77 @@ fn only_authenticated_fragments_allocate_and_loss_timeout_and_revocation_release
     let source = nodes[0].id();
     nodes[2].revoke_member(source, WALL, 5002);
     assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 0);
+}
+
+#[test]
+fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_rotation() {
+    use std::net::UdpSocket;
+    fn frames(node: &Node, path: mesh_core::PathId, packet: &[u8], now: u64) -> Vec<Vec<u8>> {
+        let r = node.paths.route(path, now / 1000).unwrap();
+        let mut frames = node.sessions[&(r.peer, r.epoch)]
+            .encrypt_packet(packet, r.label, 8, 1200, true, now / 1000)
+            .unwrap();
+        let crate::IngressMode::HopAuth { epoch } = r.mode else {
+            panic!("HopAuth required")
+        };
+        for frame in &mut frames {
+            frame.extend(
+                node.hop_keys[&(r.next, epoch)]
+                    .send
+                    .tag(path, r.generation, frame)
+                    .unwrap(),
+            );
+        }
+        frames
+    }
+    fn emit(nodes: &mut [Node], path: mesh_core::PathId, frame: &[u8], now: u64) {
+        let r = nodes[0].paths.route(path, now / 1000).unwrap();
+        let address = nodes[0].endpoint(r.next, now, None).unwrap();
+        nodes[0]
+            .transmit_bytes(r.next, address, frame, now)
+            .unwrap();
+        pump(nodes, now).unwrap();
+    }
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    session(&mut nodes, 0, 2, 0).unwrap();
+    let p = path(&mut nodes, &[0, 1, 2], 0).unwrap();
+    let source = nodes[0].id();
+    let target = nodes[2].id();
+    let epoch = nodes[0].session_epoch(target).unwrap();
+    let packet = ip(1280, true);
+    let pending = frames(&nodes[0], p, &packet, 0);
+    emit(&mut nodes, p, &pending[0], 0);
+    assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 1280);
+    let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let new_address = socket.local_addr().unwrap();
+    nodes[0].sockets[0] = socket;
+    // This is a controlled real source-tuple change, not a new claim of a real NAT topology.
+    let trigger = nodes[0].send_packet(p, &packet, 8, None, 1000).unwrap();
+    assert_eq!(DataHeader::decode(&trigger[0]).unwrap().counter, 2);
+    pump(&mut nodes, 1000).unwrap();
+    assert_eq!(nodes[1].stats.rebind_commits, 1);
+    assert_eq!(nodes[1].endpoint(source, 1000, None).unwrap(), new_address);
+    assert_eq!(nodes[0].session_epoch(target), Some(epoch));
+    emit(&mut nodes, p, &pending[1], 1001);
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 0);
+    let mut old = packet.clone();
+    old[42] = 1;
+    let old_frames = frames(&nodes[0], p, &old, 1002);
+    emit(&mut nodes, p, &old_frames[0], 1002);
+    session(&mut nodes, 0, 2, 1003).unwrap();
+    assert_ne!(nodes[0].session_epoch(target), Some(epoch));
+    let new_path = path(&mut nodes, &[0, 1, 2], 1003).unwrap();
+    let mut new = packet.clone();
+    new[42] = 2;
+    let fresh = nodes[0].send_packet(new_path, &new, 8, None, 1004).unwrap();
+    assert_eq!(DataHeader::decode(&fresh[0]).unwrap().counter, 0);
+    pump(&mut nodes, 1004).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, new);
+    assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 1280);
+    emit(&mut nodes, p, &old_frames[1], 1005);
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, old);
+    assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 0);
+    assert_eq!(nodes[1].session_count(), 0);
 }

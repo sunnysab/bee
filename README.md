@@ -84,3 +84,21 @@ cargo run -p mesh-lab -- --json all > results.jsonl 2> readable.log
 计数口径：`sent_packets` 仅统计本地产生并发出的业务DATA，`wire_sent_packets` 包含转发和测试注入，`injected_data_packets` 单列原始注入；`drop_reason_counts` 覆盖所有入站数据报。不得将不同口径的数值直接相减来宣称网络丢包率。
 
 `bind_trusted_lab` 只允许loopback监听及目标，避免把可信模式误挂到公网或wildcard。跨主机实验使用默认HopAuth；未来若要放宽到等效认证承载，需单独定义并审查。
+
+## M4 双栈 L3 隔离验收
+
+实现包含：加密Payload内的Overlay分片/有界重组、1280 MTU Linux TUN，以及不绕过Cookie/Noise/ACL/HopAuth的有界TCP/TLS回退。设计与预算见 [ADR-0006](docs/adr/0006-overlay-fragmentation.md) 和 [ADR-0007](docs/adr/0007-tls-frame-fallback.md)；阶段结论以 [M4实施记录](docs/m4-implementation.md) 与最终Gate JSON为准。
+
+真实应用fixture使用一个隔离进程中的三个独立Node对象（A→R→B、R无业务Session）和两个owned业务TUN namespace；这是等价受控拓扑，不是三台物理机或进程隔离证明。固定10轮，每轮双栈1280B ping、link断开/精确路由恢复、TUN/路由/owned进程回收；前5轮UDP，后5轮在Node禁用UDP后使用TLS；第0/9轮额外跑固定主机密钥校验的SSH和双族256KiB TCP文件SHA-256。
+
+```bash
+cargo build -p mesh-lab --locked
+# 在仍可联网的普通环境预取测试依赖；运行期隔离namespace没有外部网络。
+uv run --with asyncssh python -c 'import asyncssh'
+python3 scripts/m4-l3.py --self-test
+# 上限内退出，Ctrl+C/SIGTERM触发owned进程清理；不要在宿主配置任何TUN路由。
+timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
+  uv run --offline --with asyncssh python scripts/m4-l3.py
+```
+
+只配置owned namespace中的精确/32和/128路由，不修改宿主或默认路由。业务TUN的MTU固定1280；经验证的underlay1500全链预算1452时，1280B inner可不分片；underlay1280保守预算1200时分成1200B/192B两帧。动态PMTUD、产品级证书/持久身份、WSS、自动RouteGraph与公网部署均不在该MVP内；TLS DER私钥是公开测试fixture，绝不能部署。

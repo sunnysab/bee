@@ -29,6 +29,8 @@ mod audit_tests;
 pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
+#[cfg(target_os = "linux")]
+pub mod l3;
 pub mod stream;
 #[cfg(test)]
 mod stream_tests;

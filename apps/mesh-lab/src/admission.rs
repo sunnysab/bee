@@ -170,7 +170,7 @@ impl Limits {
             + self.responses * (2048 + MAX_OUTPUTS * 4096)
             + self.inbox * 65536
             + (512 << 10)
-            + self.neighbors * 2 * (104 << 10)
+            + self.neighbors * 2 * (192 << 10)
             + (self.ip_entries + self.prefix_entries) * 1024
             + STUN_BOUND;
         if bound > self.memory_bytes {
