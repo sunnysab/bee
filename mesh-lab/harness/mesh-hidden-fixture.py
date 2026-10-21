@@ -231,15 +231,17 @@ def source_hashes():
 def role_profile(role, profile):
     if profile not in MATRIX.CELLS:
         raise ValueError('INVALID_PROFILE')
-    return RELAY_PROFILE if role == 'R' else profile
+    return profile if role in ('A', 'B') else RELAY_PROFILE
 
 
-def destinations(role):
-    return [(host, port) for host in SIDES[role]['servers'] for port in (3478, 3479)]
+def destinations(role, sides=None):
+    sides = SIDES if sides is None else sides
+    return [(host, port) for host in sides[role]['servers'] for port in (3478, 3479)]
 
 
-def sources(role):
-    a, b = SIDES[role]['servers']
+def sources(role, sides=None):
+    sides = SIDES if sides is None else sides
+    a, b = sides[role]['servers']
     return [('same_tuple', (a, 3478)), ('same_ip_other_port', (a, 3479)),
             ('other_ip', (b, 3478))]
 
@@ -279,9 +281,10 @@ def inside(holder, argv):
     return result
 
 
-def setup_commands(pids):
+def setup_commands(pids, sides=None):
+    sides = SIDES if sides is None else sides
     commands = [('WAN', ['ip', 'link', 'add', BRIDGE, 'type', 'bridge'])]
-    for role, cfg in SIDES.items():
+    for role, cfg in sides.items():
         nat = cfg['nat']
         commands += [
             (nat, ['ip', 'link', 'add', cfg['lan_if'], 'type', 'veth',
@@ -304,7 +307,7 @@ def setup_commands(pids):
         for host in cfg['servers']:
             commands.append(('WAN', ['ip', 'addr', 'add', host + '/24', 'dev', BRIDGE]))
     commands += [('WAN', ['ip', 'link', 'set', BRIDGE, 'up'])]
-    commands += [(role, ['ip', 'link', 'set', 'lo', 'up']) for role in HOLDERS]
+    commands += [(role, ['ip', 'link', 'set', 'lo', 'up']) for role in pids]
     return commands
 
 
@@ -324,11 +327,13 @@ def set_forwarding(holder, enabled, interfaces=()):
     return values
 
 
-def configure(holders):
-    for role, argv in setup_commands({r: h['pid'] for r, h in holders.items()}):
+def configure(holders, sides=None):
+    sides = SIDES if sides is None else sides
+    roles = tuple(sides)
+    for role, argv in setup_commands({r: h['pid'] for r, h in holders.items()}, sides):
         inside(holders[role], argv)
     kernel = {}
-    for role, cfg in SIDES.items():
+    for role, cfg in sides.items():
         kernel[cfg['nat']] = set_forwarding(holders[cfg['nat']], True,
                                            (cfg['lan_if'], cfg['public_if']))
         kernel[role] = set_forwarding(holders[role], False)
@@ -338,9 +343,9 @@ def configure(holders):
         found = FIXTURE.inspect(holder['pid'])
         if found['default_routes']:
             raise FIXTURE.Failure('UNEXPECTED_DEFAULT_ROUTE')
-        expected = ['lo', BRIDGE, *(s['wan_if'] for s in SIDES.values())] if role == 'WAN' else (
-            ['lo', SIDES[role]['client_if']] if role in ROLES else
-            ['lo', *(next(s for s in SIDES.values() if s['nat'] == role)[key]
+        expected = ['lo', BRIDGE, *(s['wan_if'] for s in sides.values())] if role == 'WAN' else (
+            ['lo', sides[role]['client_if']] if role in roles else
+            ['lo', *(next(s for s in sides.values() if s['nat'] == role)[key]
                       for key in ('lan_if', 'public_if'))])
         if found['links'] != sorted(expected):
             raise FIXTURE.Failure('UNEXPECTED_CHILD_INTERFACES')
@@ -349,30 +354,34 @@ def configure(holders):
             'r_public_bind': False, 'r_kernel_forwarding': False}
 
 
-def nat_config(role, profile):
+def nat_config(role, profile, sides=None):
+    sides = SIDES if sides is None else sides
     mapping, filtering, allocator = role_profile(role, profile).split('-')
-    cfg = SIDES[role]
+    cfg = sides[role]
     return {'driver': str(Path(__file__)), 'alarm': WORKER_LIFE, 'role': 'worker_nat',
             'usernat': str(HERE / 'usernat.py'), 'tun': 'nat0', 'public': cfg['public'],
             'clients': cfg['client'] + '/30', 'mapping': mapping, 'filtering': filtering,
             'allocator': allocator}
 
 
-def observer_config():
+def observer_config(sides=None):
+    sides = SIDES if sides is None else sides
+    roles = tuple(sides)
     return {'driver': str(Path(__file__)), 'alarm': WORKER_LIFE, 'role': 'worker_observer',
             'stun': str(HERE / 'stun-server.py'),
-            'binds': [list(addr) for role in ROLES for addr in destinations(role)],
-            'filter_sources': [[label, list(addr)] for label, addr in sources('A')],
-            'filter_sources_by_side': {r: [[label, list(a)] for label, a in sources(r)] for r in ROLES},
-            'side_by_host': {host: r for r in ROLES for host in SIDES[r]['servers']}}
+            'binds': [list(addr) for role in roles for addr in destinations(role, sides)],
+            'filter_sources': [[label, list(addr)] for label, addr in sources('A', sides)],
+            'filter_sources_by_side': {r: [[label, list(a)] for label, a in sources(r, sides)] for r in roles},
+            'side_by_host': {host: r for r in roles for host in sides[r]['servers']}}
 
 
-def client_config(role, profile):
-    cfg = nat_config(role, profile)
+def client_config(role, profile, sides=None):
+    sides = SIDES if sides is None else sides
+    cfg = nat_config(role, profile, sides)
     cfg.update(role='worker_client', alarm=MATRIX.WORKER_ALARM,
-               client_ip=SIDES[role]['client'], dests=[list(a) for a in destinations(role)],
-               filter_sources=[[label, list(a)] for label, a in sources(role)],
-               observer_a=SIDES[role]['servers'][0], observer_b=SIDES[role]['servers'][1],
+               client_ip=sides[role]['client'], dests=[list(a) for a in destinations(role, sides)],
+               filter_sources=[[label, list(a)] for label, a in sources(role, sides)],
+               observer_a=sides[role]['servers'][0], observer_b=sides[role]['servers'][1],
                stun_port=3478, allocation_samples=MATRIX.ALLOCATION_SAMPLES,
                budget=MATRIX.CLIENT_BUDGET, axis=str(HERE / 'axis-selfcheck.py'))
     return cfg
@@ -407,17 +416,19 @@ def start_environment(fixture, holders, profile, started, traces):
             'settled': settled, 'snapshot': snapshot}
 
 
-def environment_verdict(profile, env):
+def environment_verdict(profile, env, sides=None):
+    sides = SIDES if sides is None else sides
+    roles = tuple(sides)
     errors, role_results = [], {}
     snapshot = env['snapshot']
     if snapshot.get('complete') is not True:
         errors += ['OBSERVER_SNAPSHOT_INCOMPLETE']
     per_side = (snapshot.get('filtering') or {}).get('sent_by_side') or {}
-    for role in ROLES:
+    for role in roles:
         mapping, filtering, allocator = role_profile(role, profile).split('-')
         client = env['clients'][role]
         problems = MATRIX.environment_problems(client, mapping, filtering, allocator)
-        served = {f'{h}:{p}': snapshot['stun'].get(f'{h}:{p}') for h, p in destinations(role)}
+        served = {f'{h}:{p}': snapshot['stun'].get(f'{h}:{p}') for h, p in destinations(role, sides)}
         sent = per_side.get(role) or {}
         received = (client.get('filtering') or {}).get('received') or {}
         if any(type(v) is not int or v < 1 for v in served.values()):
@@ -434,7 +445,7 @@ def environment_verdict(profile, env):
                              'served': served, 'sent': sent, 'received': received,
                              'trace': trace, 'ok': not problems, 'problems': problems}
         errors += [role + ': ' + p for p in problems]
-    return {'ok': not errors, 'profiles': {r: role_profile(r, profile) for r in ROLES},
+    return {'ok': not errors, 'profiles': {r: role_profile(r, profile) for r in roles},
             'roles': role_results, 'problems': errors}
 
 

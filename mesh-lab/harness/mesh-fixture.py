@@ -45,7 +45,7 @@ CMD_TIMEOUT = 10
 CLEANUP_WAIT = 3
 GRACEFUL_WAIT = 1  # holders exit on stdin EOF long before this
 HOLDER_LIFETIME = EXCHANGE_LIFETIME * 4  # holders also self-exit after this
-MAX_PROCESSES = 18  # outer bound only: each driver retains its smaller registration/live caps
+MAX_PROCESSES = 24  # outer bound only: each driver retains its smaller registration/live caps
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 INITIAL_UID_MAP = [(0, 0, 4294967295)]
 CAP_NET_ADMIN = 12
@@ -286,7 +286,7 @@ def stderr_tail(process):
 
 def holder_argv(lifetime=HOLDER_LIFETIME):
     """Prefer the stdlib os.unshare; fall back to util-linux `unshare --net`."""
-    if type(lifetime) is not int or not 1 <= lifetime <= 60:
+    if type(lifetime) is not int or not 1 <= lifetime <= 120:
         raise ValueError('HOLDER_LIFETIME_OUT_OF_RANGE')
     if hasattr(os, 'unshare'):
         return [sys.executable, '-c', HOLDER_SOURCE, 'unshare', str(lifetime)]
@@ -590,13 +590,13 @@ def self_test():
         failures.append('scope does not describe the two-child, no-default-route fixture')
     if MAX_PROCESSES < 6 or CHALLENGES < 1 or ATTEMPTS < 1:
         failures.append('bounded quantities are not positive')
-    # The largest mode is seven holders, three NATs, an observer, three sequential ENV
-    # clients, three Actors and a witness. Legacy driver caps remain 6/7/8 and 05A=14.
-    if MAX_PROCESSES != 18:
-        failures.append('the shared registration ceiling must be 18')
+    # The largest mode has nine holders, four NATs, one observer, four sequential ENV
+    # clients, four Actors and two witnesses. Legacy drivers retain their exact smaller caps.
+    if MAX_PROCESSES != 24:
+        failures.append('the shared registration ceiling must be 24')
     if holder_argv()[-1] != '32' or holder_argv(60)[-1] != '60':
         failures.append('default and explicit holder lifetimes were not pinned')
-    for invalid in (0, 61, True, '60'):
+    for invalid in (0, 121, True, '60'):
         try:
             holder_argv(invalid)
         except ValueError:

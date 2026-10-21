@@ -8,6 +8,7 @@ use std::{
 // `nat_stun`, `nat_peer` and `nat_relay` are binary-only real-network entries: none is a
 // `SCENARIOS` loopback scenario, and the latter two are one role of an externally held group.
 mod dual;
+mod failover;
 mod hidden;
 mod peer;
 mod probe;
@@ -49,7 +50,12 @@ fn main() -> std::process::ExitCode {
         println!("{}", pair.line());
         return std::process::ExitCode::from(pair.exit_code());
     }
-    // One role of the controlled dual-NAT cell; three of these make the one routed Relay path.
+    // One role of the controlled four-NAT failover cell; never part of the loopback suite.
+    if name == "nat_failover" {
+        let actor = failover::run();
+        println!("{}", actor.line());
+        return std::process::ExitCode::from(actor.exit_code());
+    }
     if name == "nat_dual" {
         let actor = dual::run();
         println!("{}", actor.line());
@@ -67,7 +73,7 @@ fn main() -> std::process::ExitCode {
     }
     if name != "all" && !SCENARIOS.contains(&name) {
         eprintln!(
-            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|nat_relay|nat_hidden|nat_dual|{}]",
+            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|nat_relay|nat_hidden|nat_dual|nat_failover|{}]",
             SCENARIOS.join("|")
         );
         return std::process::ExitCode::from(2);
