@@ -194,7 +194,7 @@ def start_environment(fixture, holders, started, traces):
 
 
 def source_hashes():
-    paths = [Path(__file__), HERE / 'failover-witness.py', HERE / 'mesh-hidden-fixture.py',
+    paths = [Path(__file__), HERE / 'failover-witness.py', HERE / 'relay-witness.py', HERE / 'mesh-hidden-fixture.py',
              HERE / 'mesh-fixture.py', HERE / 'mesh-nat-fixture.py', HERE / 'usernat.py',
              ROOT / 'apps/mesh-lab/src/failover.rs']
     return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in paths}
@@ -250,7 +250,9 @@ def phase(actors, name, expected=None, timeout=5):
 
 def sparse_witness_problems(role, witness, actors):
     errors, expected = [], {}
-    if not isinstance(witness, dict) or witness.get('status') != 'PASS' or witness.get('role') != role:
+    if (not isinstance(witness, dict) or witness.get('status') != 'PASS' or witness.get('role') != role
+            or witness.get('event') != 'result' or witness.get('scenario_id') != 'failover_witness'
+            or witness.get('scope') != 'private_relay_before_NAT_not_post_NAT_delivery'):
         return ['SPARSE_WITNESS_NOT_PASS']
     for flag in ('controlled_public_relay_test_allowed', 'public_deployment_allowed', 'raw_bytes_logged'):
         if witness.get(flag) is not False:
@@ -593,6 +595,9 @@ def run():
     initial_links = None
     try:
         checks, problems = BASE.preflight()
+        extra = MATRIX.preflight_extra()
+        problems = list(problems) + list(extra['problems'])
+        report['preflight'] = {'fixture': checks, 'lab': extra['checks']}
         initial_links = checks.get('interfaces')
         binary = MATRIX.node_binary_check(MATRIX.node_binary_path())
         report['binary'] = binary
@@ -694,7 +699,9 @@ def witness_checks():
             if ttl > 1:
                 value.append({'direction': direction, 'counter': counter, 'phase': 'egress',
                               'ttl': ttl - 1, 'label': 9, 'wire_len': 172, 'sha256': digest * 64})
-        witness = {'status': 'PASS', 'role': role, 'records': value, 'raw_bytes_logged': False,
+        witness = {'event': 'result', 'scenario_id': 'failover_witness',
+                   'scope': 'private_relay_before_NAT_not_post_NAT_delivery',
+                   'status': 'PASS', 'role': role, 'records': value, 'raw_bytes_logged': False,
                    'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
         count = expected_forwarded[role]
         actors[role] = {'result': {'session_count': 0,
@@ -702,6 +709,9 @@ def witness_checks():
                       'drop_reasons': {'TTL_EXPIRED': 1}},
             'resources': {'sessions': 0, 'inbox': 0}}}
         assert not sparse_witness_problems(role, witness, actors)
+        for field in ('event', 'scenario_id', 'scope'):
+            assert sparse_witness_problems(role, dict(witness, **{field: None}), actors)
+            assert sparse_witness_problems(role, dict(witness, **{field: 'wrong'}), actors)
         changed = [dict(r) for r in value]
         changed[1]['sha256'] = '0' * 64
         assert sparse_witness_problems(role, dict(witness, records=changed), actors)
@@ -770,7 +780,20 @@ def self_test():
     import contextlib
     import io
     from types import SimpleNamespace
-    from unittest.mock import Mock
+    from unittest.mock import Mock, patch
+    with (patch.object(BASE, 'preflight', return_value=({'interfaces': ['lo']}, [])),
+          patch.object(BASE, 'netns_interfaces', return_value=['lo']),
+          patch.object(BASE, 'cleanup', return_value={'reaped': True, 'error': None}),
+          patch.object(BASE.Fixture, 'spawn', side_effect=AssertionError('preflight must not spawn')),
+          patch.object(MATRIX, 'node_binary_check', return_value={'ok': True}),
+          patch.object(MATRIX.os.path, 'exists', return_value=False)):
+        unavailable = run()
+    assert unavailable['status'] == 'BLOCKED' and unavailable['cleanup']['registered'] == 0
+    assert unavailable['cleanup_complete'] and unavailable['mesh_protocol_tested'] is False
+    assert unavailable['preflight']['lab']['tun_device'] is False
+    assert '/dev/net/tun is missing' in unavailable['reason']
+    hashes = source_hashes()
+    assert hashes['mesh-lab/harness/relay-witness.py'] == hashlib.sha256((HERE / 'relay-witness.py').read_bytes()).hexdigest()
     usernat = HIDDEN.load(HERE / 'usernat.py', 'failover_nat_pure')
     nat = object.__new__(usernat.Nat)
     nat.a = SimpleNamespace(public='192.168.170.4', mapping='EIM', filtering='EIF', block_udp=True)
