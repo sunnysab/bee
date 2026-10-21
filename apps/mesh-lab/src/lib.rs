@@ -31,6 +31,8 @@ pub mod experiment;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 pub mod l3;
+#[cfg(test)]
+mod stabilization_tests;
 pub mod stream;
 #[cfg(test)]
 mod stream_tests;
