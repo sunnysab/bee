@@ -32,6 +32,8 @@ mod fragment_tests;
 mod stun;
 #[cfg(test)]
 mod stun_tests;
+#[cfg(target_os = "linux")]
+pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
 pub use mesh_core::transport::{

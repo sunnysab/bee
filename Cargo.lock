@@ -626,6 +626,7 @@ dependencies = [
 name = "mesh-lab"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mesh-core",
  "mesh-path",
  "mesh-wire",
