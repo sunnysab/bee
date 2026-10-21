@@ -50,7 +50,7 @@ CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身
 crates/mesh-wire   DATA/CONTROL/TLV/Cookie编解码、严格分流
 crates/mesh-core   身份、Noise/Session、标签转发、签名 CONTROL
 crates/mesh-path   无 socket/密钥的路径事务与租约状态机
-apps/mesh-lab     有界 UDP 运行时、复现实验 CLI
+apps/mesh-lab     有界 UDP/TLS 运行时、Linux TUN与复现实验 CLI
 fuzz/             独立的 cargo-fuzz targets 与 seeds
 mesh-lab/         保留的 R1 研究实验工具与历史数据
 ```
@@ -64,8 +64,8 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 - **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，隔离重绑定、完整[G-S1](docs/gs1-implementation.md)与独立增量技术复核已通过，但真实公网压力和正式外部安全审计仍未完成。不能把已认证邻接等同于无条件中继授权。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
 - 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
-- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片和TCP/TLS实验组件，但[M4最终Gate因旧安全负例回归而停工](docs/m4-implementation.md#停工收口m4-gate-fail未签发完整m4通过)；尚无产品级自动拓扑/Gossip、WSS、动态PMTUD、DNS/服务/联邦或单流聚合。
-- 默认UDP预算仍1200B；隔离M4组件已验证1280B IPv6 inner在underlay1280下通过端到端分片传输，但整体M4未验收通过。
+- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片和TCP/TLS实验组件，[M4稳定化必要Gate现已全部PASS](docs/m4-stabilization.md)，原停工与失败证据保留；尚无产品级自动拓扑/Gossip、WSS、动态PMTUD、DNS/服务/联邦或单流聚合。
+- 默认UDP预算仍1200B；隔离M4组件已验证1280B IPv6 inner在underlay1280下通过端到端分片传输，稳定化后的完整受控M4验收已通过，仍非公网许可。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
 - 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
 
@@ -87,7 +87,7 @@ cargo run -p mesh-lab -- --json all > results.jsonl 2> readable.log
 
 ## M4 双栈 L3 隔离验收
 
-实现包含：加密Payload内的Overlay分片/有界重组、1280 MTU Linux TUN，以及不绕过Cookie/Noise/ACL/HopAuth的有界TCP/TLS回退。设计与预算见 [ADR-0006](docs/adr/0006-overlay-fragmentation.md) 和 [ADR-0007](docs/adr/0007-tls-frame-fallback.md)；阶段结论以 [M4实施记录](docs/m4-implementation.md) 与最终Gate JSON为准。
+实现包含：加密Payload内的Overlay分片/有界重组、1280 MTU Linux TUN，以及不绕过Cookie/Noise/ACL/HopAuth的有界TCP/TLS回退。设计与预算见 [ADR-0006](docs/adr/0006-overlay-fragmentation.md) 和 [ADR-0007](docs/adr/0007-tls-frame-fallback.md)；当前结论见 [M4 Stabilization](docs/m4-stabilization.md) 和 [PASS Gate JSON](docs/evidence/m4s-gate.json)；[初轮M4记录](docs/m4-implementation.md)保留历史FAIL。
 
 真实应用fixture使用一个隔离进程中的三个独立Node对象（A→R→B、R无业务Session）和两个owned业务TUN namespace；这是等价受控拓扑，不是三台物理机或进程隔离证明。固定10轮，每轮双栈1280B ping、link断开/精确路由恢复、TUN/路由/owned进程回收；前5轮UDP，后5轮在Node禁用UDP后使用TLS；第0/9轮额外跑固定主机密钥校验的SSH和双族256KiB TCP文件SHA-256。
 
@@ -102,3 +102,5 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 ```
 
 只配置owned namespace中的精确/32和/128路由，不修改宿主或默认路由。业务TUN的MTU固定1280；经验证的underlay1500全链预算1452时，1280B inner可不分片；underlay1280保守预算1200时分成1200B/192B两帧。动态PMTUD、产品级证书/持久身份、WSS、自动RouteGraph与公网部署均不在该MVP内；TLS DER私钥是公开测试fixture，绝不能部署。
+
+稳定化修复保留了已有数据链路：实际出口MTU绑定socket/remote，缺邻接仍NO_NEIGHBOR，TLS替换显式区分wall/monotonic；新源码G-S1、376普通测试、全部6个ignored、4×20k ASan/fuzz、真实十轮与独立静态复核均通过。复跑完整门禁和限制见[M4稳定化说明](docs/m4-stabilization.md)。没有实现M5，两个公网许可仍false。
