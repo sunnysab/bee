@@ -26,15 +26,19 @@ mod admission;
 mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod egress_tests;
 pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 pub mod l3;
-#[cfg(test)]
-mod stabilization_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod mtu_tests;
 #[cfg(test)]
 mod neighbor_tests;
+#[cfg(test)]
+mod stabilization_tests;
 pub mod stream;
 #[cfg(test)]
 mod stream_tests;
@@ -90,7 +94,7 @@ impl Bucket {
     }
 }
 struct Neighbor {
-    frame_budget: usize,
+    mtus: BTreeMap<Endpoint, usize>,
     /// Endpoints handed to `add_peer`; a rebind candidate never becomes one of these.
     configured: BTreeSet<SocketAddr>,
     /// Configured and temporarily admitted destinations with their validation deadline.
@@ -101,7 +105,7 @@ struct Neighbor {
     output: Bucket,
     signatures: Bucket,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Endpoint {
     address: SocketAddr,
     socket: usize,
@@ -507,7 +511,7 @@ impl Node {
         self.neighbors.insert(
             id,
             Neighbor {
-                frame_budget: 1200,
+                mtus: BTreeMap::new(),
                 configured: addresses.iter().copied().collect(),
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
@@ -1283,6 +1287,10 @@ impl Node {
             self.trust
                 .member(&mesh_core::identity::node_id(frame.origin_public))?;
         }
+        let budget = self.egress_budget(next, endpoint)?;
+        if classify(bytes) == FrameKind::Data && bytes.len() > budget {
+            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+        }
         let peer = self
             .neighbors
             .get_mut(&next)
@@ -1658,43 +1666,127 @@ impl Node {
         self.install_with_budget(hops, lease, 1200, wall, now)
     }
 
-    /// Static effective-link budgets may only be configured before installing paths.
-    pub fn set_link_mtu(&mut self, peer: NodeId, mtu: usize, ipv6: bool) -> Result<()> {
+    /// Effective PMTU of one explicitly configured, actual socket/remote transport.
+    /// Unknown and rebound tuples remain at the conservative 1200-byte default.
+    pub fn set_transport_mtu(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        remote: SocketAddr,
+        mtu: usize,
+    ) -> Result<()> {
         if self.paths.path_count() != 0 {
             return Err(Error::Invalid("LINK_BUDGET_FROZEN"));
         }
-        let budget = mesh_core::packetizer::udp_budget(mtu, ipv6)?;
-        self.neighbors
+        let local = self
+            .sockets
+            .get(socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))?
+            .local_addr()?;
+        let kind = if local.is_ipv6() {
+            TransportKind::Udp6
+        } else {
+            TransportKind::Udp4
+        };
+        mesh_core::packetizer::frame_budget(Some(mtu), local, remote, kind)?;
+        let neighbor = self
+            .neighbors
             .get_mut(&peer)
-            .ok_or(Error::Invalid("UNKNOWN_NEIGHBOR"))?
-            .frame_budget = budget;
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        if !neighbor.configured.contains(&remote) {
+            return Err(Error::Invalid("UNCONFIGURED_ENDPOINT"));
+        }
+        let endpoint = Endpoint {
+            socket,
+            address: remote,
+        };
+        if !neighbor.mtus.contains_key(&endpoint) && neighbor.mtus.len() >= 4 {
+            return Err(Error::Invalid("MTU_RESOURCE_LIMITED"));
+        }
+        neighbor.mtus.insert(endpoint, mtu);
         Ok(())
     }
 
-    /// Missing adjacency is a Neighbor fault, never an MTU fault: both adjacent Neighbors are
-    /// resolved before any budget is compared.
-    fn check_path_budget(&self, request: &Request) -> Result<()> {
+    fn egress_budget(&self, peer: NodeId, endpoint: Endpoint) -> Result<usize> {
+        let neighbor = self
+            .neighbors
+            .get(&peer)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        let local = self
+            .sockets
+            .get(endpoint.socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))?
+            .local_addr()?;
+        if local.is_ipv6() != endpoint.address.is_ipv6() {
+            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+        }
+        if let Some((owner, transport)) = self.tls.get(&(endpoint.socket, endpoint.address)) {
+            if *owner != peer {
+                return Err(Error::Invalid("TLS_PEER_MISMATCH"));
+            }
+            let local = transport.local_addr()?;
+            let remote = transport.peer_addr()?;
+            let kind = if local.is_ipv6() {
+                TransportKind::TcpTls6
+            } else {
+                TransportKind::TcpTls4
+            };
+            mesh_core::packetizer::frame_budget(None, local, remote, kind)
+        } else {
+            let kind = if local.is_ipv6() {
+                TransportKind::Udp6
+            } else {
+                TransportKind::Udp4
+            };
+            mesh_core::packetizer::frame_budget(
+                neighbor.mtus.get(&endpoint).copied(),
+                local,
+                endpoint.address,
+                kind,
+            )
+        }
+    }
+
+    fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
         let index = request
             .hops
             .iter()
             .position(|id| *id == self.id())
             .ok_or(Error::Invalid("NOT_ON_PATH"))?;
-        let adjacent: Vec<&Neighbor> = [
+        let adjacent: Vec<_> = [
             index.checked_sub(1),
             (index + 1 < request.hops.len()).then_some(index + 1),
         ]
         .into_iter()
         .flatten()
-        .map(|other| {
-            self.neighbors
-                .get(&request.hops[other])
-                .ok_or(Error::Invalid("NO_NEIGHBOR"))
-        })
-        .collect::<Result<_>>()?;
-        if adjacent
-            .iter()
-            .any(|neighbor| neighbor.frame_budget < usize::from(request.frame_budget))
+        .map(|index| request.hops[index])
+        .collect();
+        // Preserve the Installer's missing-adjacency semantics before considering MTU.
+        let links = self.links(now);
+        for peer in &adjacent {
+            if !self.neighbors.contains_key(peer) || !links.contains_key(peer) {
+                return Err(Error::Invalid("NO_NEIGHBOR"));
+            }
+        }
+        let budgets = adjacent
+            .into_iter()
+            .map(|peer| {
+                let mut minimum = None;
+                for (&(socket, address), &until) in &self.neighbors[&peer].validated {
+                    if until <= now || (self.tls_only && !self.tls.contains_key(&(socket, address)))
+                    {
+                        continue;
+                    }
+                    let budget = self.egress_budget(peer, Endpoint { socket, address })?;
+                    minimum = Some(minimum.map_or(budget, |old: usize| old.min(budget)));
+                }
+                minimum.ok_or(Error::Invalid("NO_NEIGHBOR"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if budgets
+            .into_iter()
+            .any(|budget| usize::from(request.frame_budget) > budget)
         {
             return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
         }
@@ -1731,7 +1823,7 @@ impl Node {
             policy_hint: 0,
             frame_budget,
         };
-        self.check_path_budget(&request)?;
+        self.check_path_budget(&request, now)?;
         let live = self.links(now);
         let epochs = self.epochs();
         let access = Access {
@@ -1840,7 +1932,13 @@ impl Node {
         } else {
             28
         };
-        if packet.len() + overhead > usize::from(route.frame_budget) {
+        self.neighbors
+            .get(&route.next)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+        let address = self.endpoint(route.next, now, ipv6)?;
+        let endpoint = self.udp_endpoint(route.next, address)?;
+        let budget = usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
+        if packet.len() + overhead > budget {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
         self.send_packet(path, packet, ttl, ipv6, now)?
@@ -1865,22 +1963,18 @@ impl Node {
         if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
+        self.neighbors
+            .get(&route.next)
+            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
         let address = self.endpoint(route.next, now, ipv6)?;
-        if self.neighbors[&route.next].frame_budget < usize::from(route.frame_budget) {
-            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
-        }
+        let endpoint = self.udp_endpoint(route.next, address)?;
+        let budget = usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
         let session = self
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
-        let mut frames = session.encrypt_packet(
-            packet,
-            route.label,
-            ttl,
-            usize::from(route.frame_budget),
-            hop_auth,
-            now / 1000,
-        )?;
+        let mut frames =
+            session.encrypt_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
         for frame in &mut frames {
             if let IngressMode::HopAuth { epoch } = route.mode {
                 let key = self
@@ -1889,7 +1983,7 @@ impl Node {
                     .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
                 frame.extend(key.send.tag(path, route.generation, frame)?);
             }
-            self.transmit_bytes(route.next, address, frame, now)?;
+            self.transmit_on(route.next, endpoint, frame, now)?;
             self.stats.sent_data += 1;
         }
         Ok(frames)
@@ -2098,9 +2192,11 @@ impl Node {
                 .saturating_add(bytes.len() as u64);
         }
         let limit = if classify(bytes) == FrameKind::Data {
-            known
-                .and_then(|peer| self.neighbors.get(&peer).map(|n| n.frame_budget))
-                .unwrap_or(1200)
+            if let Some(peer) = known {
+                self.egress_budget(peer, arrival)?
+            } else {
+                1200
+            }
         } else {
             UDP_MAX
         };
@@ -2299,9 +2395,6 @@ impl Node {
                                 self.transmit_bytes(next, target, &bytes[..data_len], now)?
                             }
                             IngressMode::HopAuth { epoch } => {
-                                if data_len + 16 > self.neighbors[&next].frame_budget {
-                                    return Err(Error::Invalid("MTU_TOO_SMALL"));
-                                }
                                 let key = self
                                     .hop_keys
                                     .get(&(next, epoch))
@@ -2730,7 +2823,7 @@ impl Node {
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
-                    self.check_path_budget(request)?;
+                    self.check_path_budget(request, now)?;
                 }
                 let neighbors = self.links(now);
                 let epochs = self.epochs();

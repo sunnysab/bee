@@ -171,6 +171,7 @@ impl Limits {
             + self.inbox * 65536
             + (512 << 10)
             + self.neighbors * 2 * (192 << 10)
+            + self.neighbors * 4 * 128
             + (self.ip_entries + self.prefix_entries) * 1024
             + STUN_BOUND;
         if bound > self.memory_bytes {

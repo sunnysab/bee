@@ -61,7 +61,11 @@ fn configured_neighbor_budget_rejects_1201_and_1452_without_allocating() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
     let hops = vec![nodes[0].id(), nodes[1].id()];
-    assert!(nodes[0].install_with_budget(hops, 60, 1200, WALL, 0).is_ok());
+    assert!(
+        nodes[0]
+            .install_with_budget(hops, 60, 1200, WALL, 0)
+            .is_ok()
+    );
 }
 
 /// A satisfied budget check is not an authorization: an unauthorized path stays uninstalled.
@@ -89,13 +93,13 @@ fn missing_next_neighbor_outranks_an_undersized_previous_one() {
     let nodes = setup_hop(3, &[(0, 1)], false).unwrap();
     let hops = vec![nodes[0].id(), nodes[1].id(), nodes[2].id()];
     // 1472 exceeds the 1200B budget of the configured previous hop.
-    let result = nodes[1].check_path_budget(&request(hops.clone(), 1472));
+    let result = nodes[1].check_path_budget(&request(hops.clone(), 1472), 0);
     assert!(
         matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
         "actual: {result:?}"
     );
     // A missing Neighbor alone stays NO_NEIGHBOR even when no budget is exceeded.
-    let result = nodes[1].check_path_budget(&request(hops, 1200));
+    let result = nodes[1].check_path_budget(&request(hops, 1200), 0);
     assert!(
         matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
         "actual: {result:?}"
@@ -104,11 +108,11 @@ fn missing_next_neighbor_outranks_an_undersized_previous_one() {
     let nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let hops = vec![nodes[0].id(), nodes[1].id(), nodes[2].id()];
     // Both Neighbors exist, so the undersized carrier is the only remaining fault.
-    let result = nodes[1].check_path_budget(&request(hops.clone(), 1452));
+    let result = nodes[1].check_path_budget(&request(hops.clone(), 1452), 0);
     assert!(
         matches!(result, Err(Error::Invalid("PATH_MTU_EXCEEDED"))),
         "actual: {result:?}"
     );
-    let result = nodes[1].check_path_budget(&request(hops, 1200));
+    let result = nodes[1].check_path_budget(&request(hops, 1200), 0);
     assert!(result.is_ok(), "actual: {result:?}");
 }

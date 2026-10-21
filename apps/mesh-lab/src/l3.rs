@@ -90,7 +90,7 @@ pub fn run() -> Result<()> {
     };
     for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
         nodes[a].add_peer(ids[b], addresses[b].clone())?;
-        nodes[a].set_link_mtu(ids[b], mtu, true)?;
+        nodes[a].set_transport_mtu(ids[b], 0, addresses[b][0], mtu)?;
     }
     nodes[0].set_route(ids[2], ids[1])?;
     nodes[2].set_route(ids[0], ids[1])?;

@@ -46,8 +46,10 @@ fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
     // Only A-R has 1500; R-B stays at the unproven conservative budget.
-    nodes[0].set_link_mtu(ids[1], 1500, false).unwrap();
-    nodes[1].set_link_mtu(ids[0], 1500, false).unwrap();
+    let remote = nodes[1].addresses().unwrap()[0];
+    nodes[0].set_transport_mtu(ids[1], 0, remote, 1500).unwrap();
+    let remote = nodes[0].addresses().unwrap()[0];
+    nodes[1].set_transport_mtu(ids[0], 0, remote, 1500).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
     let rejected = nodes[0]
         .install_with_budget(ids.clone(), 60, 1452, WALL, 0)
@@ -62,7 +64,8 @@ fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
     let safe = nodes[0].install(ids.clone(), 60, WALL, 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert!(nodes[0].is_active(safe, 0));
-    assert!(nodes[0].set_link_mtu(ids[1], 1280, true).is_err());
+    let remote = nodes[1].addresses().unwrap()[0];
+    assert!(nodes[0].set_transport_mtu(ids[1], 0, remote, 1280).is_err());
     assert_eq!(
         nodes[0]
             .send_packet(safe, &ip(1280, true), 8, None, 0)
@@ -77,7 +80,8 @@ fn proven_1500_budget_sends_1280_without_fragmentation() {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
     for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
-        nodes[a].set_link_mtu(ids[b], 1500, true).unwrap();
+        let remote = nodes[b].addresses().unwrap()[0];
+        nodes[a].set_transport_mtu(ids[b], 0, remote, 1500).unwrap();
     }
     session(&mut nodes, 0, 2, 0).unwrap();
     let p = nodes[0]

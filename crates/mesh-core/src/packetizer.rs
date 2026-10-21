@@ -3,9 +3,11 @@
 //! No Session, Counter or I/O state lives here: the caller reserves a Counter
 //! group and passes its first Counter as `fragment_id`.
 use crate::session::validate_ip;
+use crate::transport::TransportKind;
 use crate::{Error, Result};
 use mesh_wire::fragment::{self, FragmentHeader};
 use mesh_wire::{DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN, TAG_LEN};
+use std::net::SocketAddr;
 
 /// Per-hop HopTag appended by the relaying layer.
 const HOP_TAG_LEN: usize = 16;
@@ -31,6 +33,37 @@ pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
         return Err(Error::Invalid("MTU_TOO_SMALL"));
     }
     Ok(budget)
+}
+
+/// Mesh Frame budget for one actual egress tuple.
+///
+/// The family comes from the real socket addresses via `is_ipv6`, so an IPv4-mapped IPv6 endpoint
+/// keeps its 48B overhead and is never canonicalized into an IPv4 authorization. UDP reuses
+/// `udp_budget` and falls back to the unproven 1200B default. TCP/TLS is a byte stream that may
+/// span segments: the kernel owns TCP PMTU and TLS record splitting, so no fixed header is
+/// subtracted and the existing 1472B Frame ceiling stays; only a declared link below the 1200B
+/// floor is refused. A declared MTU is never needed to reach 1472 on a stream, and never lowers it.
+pub fn frame_budget(
+    mtu: Option<usize>,
+    local: SocketAddr,
+    remote: SocketAddr,
+    kind: TransportKind,
+) -> Result<usize> {
+    let ipv6 = local.is_ipv6();
+    if ipv6 != remote.is_ipv6()
+        || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::TcpTls6)
+    {
+        return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+    }
+    match (kind, mtu) {
+        (TransportKind::Udp4 | TransportKind::Udp6, Some(mtu)) => udp_budget(mtu, ipv6),
+        (TransportKind::Udp4 | TransportKind::Udp6, None) => Ok(MIN_BUDGET),
+        // A declared link below the floor is refused instead of pretended usable.
+        (TransportKind::TcpTls4 | TransportKind::TcpTls6, Some(mtu)) if mtu < MIN_BUDGET => {
+            Err(Error::Invalid("MTU_TOO_SMALL"))
+        }
+        (TransportKind::TcpTls4 | TransportKind::TcpTls6, _) => Ok(MAX_BUDGET),
+    }
 }
 
 /// Splits one validated IP packet into `(prefix, body)` entries for encryption.
@@ -112,6 +145,52 @@ mod tests {
                 Err(Error::Invalid("MTU_TOO_SMALL"))
             ));
         }
+    }
+
+    #[test]
+    fn frame_budget_follows_the_real_socket_family_and_kind() {
+        let v4: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let v6: SocketAddr = "[::1]:9".parse().unwrap();
+        // Real IPv6 socket, so 48B overhead: the mapped form is not an IPv4 authorization.
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:9".parse().unwrap();
+        assert!(mapped.is_ipv6());
+        use TransportKind::{TcpTls4, TcpTls6, Udp4, Udp6};
+        assert_eq!(frame_budget(Some(1500), v4, v4, Udp4).unwrap(), 1472);
+        assert_eq!(frame_budget(Some(1500), v6, v6, Udp6).unwrap(), 1452);
+        assert_eq!(
+            frame_budget(Some(1500), mapped, mapped, Udp6).unwrap(),
+            1452
+        );
+        assert_eq!(frame_budget(None, v4, v4, Udp4).unwrap(), 1200);
+        assert_eq!(frame_budget(None, v6, v6, Udp6).unwrap(), 1200);
+        // A stream keeps the Frame ceiling; a declaration below the floor is the only refusal.
+        for mtu in [None, Some(1500), Some(9000)] {
+            assert_eq!(frame_budget(mtu, v4, v4, TcpTls4).unwrap(), 1472);
+            assert_eq!(frame_budget(mtu, v6, v6, TcpTls6).unwrap(), 1472);
+        }
+        for kind in [Udp4, Udp6, TcpTls4, TcpTls6] {
+            let (same, other) = if matches!(kind, Udp4 | TcpTls4) {
+                (v4, v6)
+            } else {
+                (v6, v4)
+            };
+            for (local, remote) in [(same, other), (other, same)] {
+                assert!(matches!(
+                    frame_budget(Some(1500), local, remote, kind),
+                    Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"))
+                ));
+            }
+        }
+        for (kind, address) in [(Udp4, v4), (Udp6, v6)] {
+            assert!(matches!(
+                frame_budget(Some(1199), address, address, kind),
+                Err(Error::Invalid("MTU_TOO_SMALL"))
+            ));
+        }
+        assert!(matches!(
+            frame_budget(Some(0), v4, v4, TcpTls4),
+            Err(Error::Invalid("MTU_TOO_SMALL"))
+        ));
     }
 
     #[test]

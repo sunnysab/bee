@@ -24,8 +24,10 @@ fn missing_neighbor_keeps_existing_error_semantics() {
 fn ipv4_profile_cannot_authorize_an_ipv6_oversized_egress() {
     let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
-    nodes[0].set_link_mtu(ids[1], 1500, false).unwrap();
-    nodes[1].set_link_mtu(ids[0], 1500, false).unwrap();
+    let remote = nodes[1].addresses().unwrap()[0];
+    nodes[0].set_transport_mtu(ids[1], 0, remote, 1500).unwrap();
+    let remote = nodes[0].addresses().unwrap()[0];
+    nodes[1].set_transport_mtu(ids[0], 0, remote, 1500).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
     let result = nodes[0].install_with_budget(ids, 60, 1472, WALL, 0);
     if let Ok(path) = result {
