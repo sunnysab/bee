@@ -45,6 +45,9 @@ mod stream_tests;
 mod stun;
 #[cfg(test)]
 mod stun_tests;
+mod tls;
+#[cfg(test)]
+mod tls_tests;
 #[cfg(target_os = "linux")]
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
@@ -308,40 +311,6 @@ impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
     pub fn require_tls(&mut self) {
         self.tls_only = true;
-    }
-
-    /// A transport mapping only: it grants no reachability, Noise identity or Label permission.
-    pub fn attach_tls(
-        &mut self,
-        peer: NodeId,
-        socket: usize,
-        address: SocketAddr,
-        transport: stream::TlsFrames,
-        now: u64,
-    ) -> Result<()> {
-        if self.scope != NetScope::LoopbackLab
-            || !address.ip().is_loopback()
-            || !transport.peer_addr()?.ip().is_loopback()
-            || !transport.local_addr()?.ip().is_loopback()
-        {
-            return Err(Error::Invalid("TLS_LAB_SCOPE_REQUIRED"));
-        }
-        self.trust.member(&peer)?;
-        if self.sockets.get(socket).is_none()
-            || !self
-                .neighbors
-                .get(&peer)
-                .is_some_and(|n| n.configured.contains(&address))
-        {
-            return Err(Error::Invalid("TLS_BOOTSTRAP_MISMATCH"));
-        }
-        if !self.tls.contains_key(&(socket, address)) && self.tls.len() >= self.limits.neighbors * 2
-        {
-            return Err(Error::Invalid("TLS_RESOURCE_LIMITED"));
-        }
-        self.mark_down(peer, 0, now);
-        self.tls.insert((socket, address), (peer, transport));
-        Ok(())
     }
 
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {

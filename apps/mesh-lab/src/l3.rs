@@ -101,8 +101,8 @@ pub fn run() -> Result<()> {
         }
         for (a, b) in [(0, 1), (1, 2)] {
             let (client, server) = crate::stream::lab_pair(0)?;
-            nodes[a].attach_tls(ids[b], 0, addresses[b][0], client, 0)?;
-            nodes[b].attach_tls(ids[a], 0, addresses[a][0], server, 0)?;
+            nodes[a].attach_tls(ids[b], 0, addresses[b][0], client, WALL, 0)?;
+            nodes[b].attach_tls(ids[a], 0, addresses[a][0], server, WALL, 0)?;
         }
     }
     nodes[0].begin_neighbor(ids[1], WALL, 0)?;

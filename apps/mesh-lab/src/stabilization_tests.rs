@@ -62,7 +62,9 @@ fn tls_replacement_abort_uses_protocol_wall_clock() {
     let a = nodes[0].id();
     let address = nodes[0].addresses().unwrap()[0];
     let (tls, _other) = stream::lab_pair(1000).unwrap();
-    nodes[1].attach_tls(a, 0, address, tls, 1000).unwrap();
+    nodes[1]
+        .attach_tls(a, 0, address, tls, WALL + 1, 1000)
+        .unwrap();
     let mut buffer = [0; 1472];
     let mut abort = None;
     for _ in 0..64 {

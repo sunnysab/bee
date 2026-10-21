@@ -1,0 +1,424 @@
+//! TLS attach seams: explicit protocol/monotonic clocks, edge-only cleanup and late ABORT bounds.
+use crate::{
+    Node,
+    experiment::{WALL, ipv4, path, pump, session, setup_hop},
+    stream,
+};
+use mesh_core::{
+    Error, NodeId, PathId, Result,
+    control::{Envelope, Payload, UDP_MAX},
+    identity::Trust,
+    transport::TransportKind,
+};
+use mesh_wire::{DataHeader, envelope::SignedFrame};
+use std::net::SocketAddr;
+
+fn ids(nodes: &[Node]) -> Vec<NodeId> {
+    nodes.iter().map(Node::id).collect()
+}
+
+/// Every datagram currently queued on the first local socket; the caller owns delivery.
+fn drain(node: &Node) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 1200];
+    while let Ok((n, _)) = node.sockets[0].recv_from(&mut buffer) {
+        out.push(buffer[..n].to_vec());
+    }
+    out
+}
+
+fn aborts(frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    frames
+        .into_iter()
+        .filter(|frame| {
+            SignedFrame::decode(frame.as_slice(), UDP_MAX)
+                .is_ok_and(|f| f.header.message_type == 10)
+        })
+        .collect()
+}
+
+fn abort_for(frames: Vec<Vec<u8>>, trust: &Trust, path: PathId) -> Vec<u8> {
+    frames
+        .into_iter()
+        .find(|frame| {
+            Envelope::decode(frame.as_slice(), trust, WALL + 1).is_ok_and(|envelope| {
+                matches!(
+                    envelope.payload,
+                    Payload::Abort { path: named, generation: 1, .. } if named == path
+                )
+            })
+        })
+        .expect("a signed ABORT for the retired path")
+}
+
+/// Hands one exact frame to a node through its real datagram entry, without a socket.
+fn deliver(
+    nodes: &mut [Node],
+    at: usize,
+    from: usize,
+    bytes: &[u8],
+    wall: u64,
+    now: u64,
+) -> Result<()> {
+    let address = nodes[from].addresses()?[0];
+    let mut buffer = bytes.to_vec();
+    nodes[at].datagram(address, &mut buffer, wall, now, true)
+}
+
+fn settle(nodes: &mut [Node], now: u64) {
+    for _ in 0..30 {
+        pump(nodes, now).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Replaces the A-R byte stream at both ends, exactly as a controlled lab swap does.
+fn replace(nodes: &mut [Node], a: usize, b: usize, now: u64) {
+    let ids = ids(nodes);
+    let a_addr = nodes[a].addresses().unwrap()[0];
+    let b_addr = nodes[b].addresses().unwrap()[0];
+    let (left, right) = stream::lab_pair(now).unwrap();
+    nodes[a]
+        .attach_tls(ids[b], 0, b_addr, left, WALL, now)
+        .unwrap();
+    nodes[b]
+        .attach_tls(ids[a], 0, a_addr, right, WALL, now)
+        .unwrap();
+}
+
+/// A-R-B with one end-to-end session and both directed paths ACTIVE.
+fn connected() -> (Vec<Node>, PathId, PathId) {
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    session(&mut nodes, 0, 2, 0).unwrap();
+    let forward = path(&mut nodes, &[0, 1, 2], 0).unwrap();
+    let backward = path(&mut nodes, &[2, 1, 0], 0).unwrap();
+    pump(&mut nodes, 0).unwrap();
+    (nodes, forward, backward)
+}
+
+#[test]
+fn replacing_the_r_a_leg_aborts_the_surviving_leg_and_keeps_end_to_end_state() {
+    let (mut nodes, forward, backward) = connected();
+    let ids = ids(&nodes);
+    let (a, r, b) = (ids[0], ids[1], ids[2]);
+    let packet = ipv4(b"TLS replacement keeps the end-to-end session");
+    let frame = nodes[0].send_ip(forward, &packet, 8, None, 0).unwrap();
+    pump(&mut nodes, 0).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    let counter = DataHeader::decode(&frame).unwrap().counter;
+    let epoch = nodes[0].session_epoch(b).unwrap();
+    assert_eq!(nodes[2].session_epoch(a), Some(epoch));
+
+    // Replace R's leg to A while the 60s lease is still valid at the protocol clock.
+    replace(&mut nodes, 1, 0, 100);
+
+    // The surviving R-B leg carries a real, still valid, signed ABORT of the reverse path.
+    let abort = abort_for(aborts(drain(&nodes[2])), &nodes[2].trust, backward);
+    deliver(&mut nodes, 2, 1, &abort, WALL, 100).unwrap();
+    assert!(!nodes[2].is_active(backward, 100));
+    assert!(!nodes[0].is_active(forward, 100));
+    assert!(!nodes[0].is_active(forward, 0));
+
+    // A pure transport swap keeps the end-to-end Session and its counter domain.
+    assert_eq!(nodes[0].session_epoch(b), Some(epoch));
+    assert_eq!(nodes[2].session_epoch(a), Some(epoch));
+    assert_eq!(nodes[0].session_count(), 1);
+    assert_eq!(nodes[2].session_count(), 1);
+    // Nor does the new mapping inherit the old verified tuple or Hop epoch of that edge.
+    assert!(nodes[0].neighbor_epoch(r).is_none());
+    assert!(nodes[0].neighbors[&r].validated.is_empty());
+    assert!(!nodes[0].links(100).contains_key(&r));
+
+    // A fresh NeighborAuth over the new stream, then a new Path on the same Session.
+    nodes[0].begin_neighbor(r, WALL, 200).unwrap();
+    settle(&mut nodes, 200);
+    assert!(nodes[0].neighbor_epoch(r).is_some());
+    assert_eq!(nodes[0].neighbor_epoch(r), nodes[1].neighbor_epoch(a));
+    let restored = path(&mut nodes, &[0, 1, 2], 200).unwrap();
+    assert_ne!(restored, forward);
+    assert_eq!(
+        nodes[0].path_transport(restored, false, 200).unwrap().kind,
+        TransportKind::TcpTls6
+    );
+    let next = nodes[0].send_ip(restored, &packet, 8, None, 200).unwrap();
+    assert_eq!(DataHeader::decode(&next).unwrap().counter, counter + 1);
+    pump(&mut nodes, 200).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+    assert!(nodes[1].stats.tls_received_frames > 0);
+}
+
+#[test]
+fn abort_signed_at_protocol_time_zero_is_only_valid_at_time_zero() {
+    let (mut nodes, _, _) = connected();
+    let ids = ids(&nodes);
+    let a_addr = nodes[0].addresses().unwrap()[0];
+    let (r_side, _client) = stream::lab_pair(100).unwrap();
+    nodes[1]
+        .attach_tls(ids[0], 0, a_addr, r_side, 0, 100)
+        .unwrap();
+    let found = aborts(drain(&nodes[2]));
+    assert!(!found.is_empty(), "the surviving leg must be notified");
+    for frame in &found {
+        // Both sides explicitly running at protocol time 0 keep the frame valid.
+        assert!(Envelope::decode(frame.as_slice(), &nodes[2].trust, 0).is_ok());
+        // The same bytes are already expired for every fixture that shares WALL.
+        assert!(matches!(
+            Envelope::decode(frame.as_slice(), &nodes[2].trust, WALL),
+            Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"))
+        ));
+    }
+}
+
+#[test]
+fn abort_at_the_shared_wall_verifies_and_keeps_expiry_and_signature_rules() {
+    let (mut nodes, forward, _backward) = connected();
+    let ids = ids(&nodes);
+    let a_addr = nodes[0].addresses().unwrap()[0];
+    let (r_side, _client) = stream::lab_pair(100).unwrap();
+    nodes[1]
+        .attach_tls(ids[0], 0, a_addr, r_side, WALL, 100)
+        .unwrap();
+    let abort = abort_for(aborts(drain(&nodes[2])), &nodes[2].trust, forward);
+    assert!(Envelope::decode(abort.as_slice(), &nodes[2].trust, WALL + 1).is_ok());
+    // The signed 60s lifetime is still enforced, exactly as before.
+    assert!(matches!(
+        Envelope::decode(abort.as_slice(), &nodes[2].trust, WALL + 301),
+        Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"))
+    ));
+    let mut tampered = abort;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(Envelope::decode(&tampered, &nodes[2].trust, WALL + 1).is_err());
+}
+
+#[test]
+fn replacement_deadlines_follow_the_monotonic_clock_not_a_wall_jump() {
+    let (mut nodes, forward, _backward) = connected();
+    let ids = ids(&nodes);
+    let (a, r) = (ids[0], ids[1]);
+    let a_addr = nodes[0].addresses().unwrap()[0];
+    let r_addr = nodes[1].addresses().unwrap()[0];
+    let (r_side, a_side) = stream::lab_pair(100).unwrap();
+    // The protocol clock may jump far ahead; every deadline below is a monotonic decision.
+    nodes[1]
+        .attach_tls(a, 0, a_addr, r_side, WALL + 5_000_000, 100)
+        .unwrap();
+    nodes[0]
+        .attach_tls(r, 0, r_addr, a_side, WALL + 5_000_000, 100)
+        .unwrap();
+    let _ = drain(&nodes[2]);
+    assert!(!nodes[0].links(100).contains_key(&r));
+    assert!(!nodes[0].is_active(forward, 100));
+    assert!(!nodes[0].is_active(forward, 0));
+
+    nodes[0].begin_neighbor(r, WALL, 200).unwrap();
+    settle(&mut nodes, 200);
+    let restored = path(&mut nodes, &[0, 1, 2], 200).unwrap();
+    assert!(nodes[0].is_active(restored, 200));
+    // The 60s lease starts at monotonic 0.2s and ends at monotonic second 60.
+    assert!(!nodes[0].is_active(restored, 61_000));
+}
+
+#[test]
+fn stale_udp_datagram_of_the_replaced_tuple_cannot_take_over_the_tls_mapping() {
+    let (mut nodes, forward, _backward) = connected();
+    let ids = ids(&nodes);
+    let a = ids[0];
+    let packet = ipv4(b"stale udp datagram of the replaced tuple");
+    nodes[0].send_ip(forward, &packet, 8, None, 0).unwrap();
+    let stale = drain(&nodes[1]);
+    assert!(!stale.is_empty());
+    let forwarded = nodes[1].stats.forwarded;
+    let delivered = nodes[2].inbox.len();
+    replace(&mut nodes, 1, 0, 100);
+    let a_addr = nodes[0].addresses().unwrap()[0];
+    for frame in &stale {
+        // The old UDP tuple is no longer a validated transport, so the frame is dropped at
+        // admission instead of being delivered, forwarded or charged as a candidate.
+        assert!(
+            nodes[1]
+                .datagram(a_addr, &mut frame.clone(), WALL, 300, true)
+                .is_err()
+        );
+    }
+    assert_eq!(nodes[1].stats.forwarded, forwarded);
+    assert_eq!(nodes[2].inbox.len(), delivered);
+    assert_eq!(nodes[1].resources().rebind_candidates, 0);
+    assert_eq!(nodes[1].resources().rebind_tuples, 0);
+    assert!(!nodes[1].links(300).contains_key(&a));
+    assert!(nodes[1].neighbor_epoch(a).is_none());
+}
+
+#[test]
+fn duplicate_or_late_abort_of_an_old_path_cannot_kill_a_ready_path() {
+    let (mut nodes, _forward, backward) = connected();
+    let ids = ids(&nodes);
+    let (r, b) = (ids[1], ids[2]);
+    replace(&mut nodes, 1, 0, 100);
+    let abort = abort_for(aborts(drain(&nodes[2])), &nodes[2].trust, backward);
+    assert!(nodes[2].is_active(backward, 100));
+    deliver(&mut nodes, 2, 1, &abort, WALL, 100).unwrap();
+    assert!(!nodes[2].is_active(backward, 100));
+
+    // A new path over the replacement-ready TLS leg is READY before the old ABORT re-appears.
+    nodes[0].begin_neighbor(r, WALL, 200).unwrap();
+    settle(&mut nodes, 200);
+    let restored = path(&mut nodes, &[0, 1, 2], 200).unwrap();
+    assert!(nodes[0].is_active(restored, 200));
+
+    // A retransmitted cached ABORT stays idempotent: the cached answer may repeat, the old ABORT
+    // is never applied a second time.
+    let errors = nodes[2].stats.control_errors;
+    deliver(&mut nodes, 2, 1, &abort, WALL, 200).unwrap();
+    assert!(!nodes[2].is_active(backward, 200));
+    assert_eq!(nodes[2].stats.control_errors, errors);
+
+    // A late ABORT naming the retired path with another generation is refused.
+    let late = {
+        let node = &mut nodes[1];
+        let network = node.trust.network;
+        node.signer
+            .encode(
+                &node.identity,
+                network,
+                b,
+                &Payload::Abort {
+                    path: backward,
+                    generation: 2,
+                    reason: 1,
+                },
+                WALL,
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        deliver(&mut nodes, 2, 1, &late, WALL, 200),
+        Err(Error::Invalid("STALE_GENERATION"))
+    ));
+
+    // The READY path is untouched by either late control frame and still carries DATA.
+    assert!(nodes[0].is_active(restored, 200));
+    let packet = ipv4(b"new path survives the retired abort");
+    nodes[0].send_ip(restored, &packet, 8, None, 200).unwrap();
+    pump(&mut nodes, 200).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
+}
+
+#[test]
+fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    session(&mut nodes, 0, 2, 0).unwrap();
+    let replaced = path(&mut nodes, &[0, 1, 2], 0).unwrap();
+    pump(&mut nodes, 0).unwrap();
+    let ids = ids(&nodes);
+    let (_a, r, b) = (ids[0], ids[1], ids[2]);
+    let epoch = nodes[0].session_epoch(b).unwrap();
+    let unrelated = nodes[1].neighbor_epoch(b);
+    assert!(unrelated.is_some());
+
+    // One in-flight NeighborAuth of the old edge: its half-open state and its already signed
+    // Signal must die with the replaced mapping instead of continuing on the new stream.
+    nodes[0].begin_neighbor(r, WALL, 50).unwrap();
+    let stale: Vec<PathId> = nodes[0]
+        .pending
+        .iter()
+        .filter(|(_, pending)| pending.packet.next == r)
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(!stale.is_empty());
+    replace(&mut nodes, 1, 0, 100);
+    assert!(stale.iter().all(|id| !nodes[0].pending.contains_key(id)));
+    assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+    assert!(nodes[0].challenges.values().all(|c| c.peer != r));
+    assert!(nodes[0].neighbor_epoch(r).is_none());
+    assert!(!nodes[0].is_active(replaced, 100));
+
+    for step in 2..=4u64 {
+        let now = step * 100;
+        replace(&mut nodes, 1, 0, now);
+        let resources = nodes[0].resources();
+        assert_eq!(resources.tls_connections, 1);
+        assert!(resources.retained_packet_bytes <= resources.memory_bound);
+        assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+        assert!(nodes[0].challenges.values().all(|c| c.peer != r));
+        assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
+        assert_eq!(nodes[0].session_count(), 1);
+        assert_eq!(nodes[0].session_epoch(b), Some(epoch));
+        assert!(nodes[0].sessions.keys().all(|(peer, _)| *peer == b));
+        assert!(!nodes[0].is_active(replaced, now));
+    }
+    // No cached answer of the replaced edge is republished on the new connection either.
+    assert!(
+        nodes[0]
+            .responses
+            .values()
+            .all(|cached| cached.output.iter().all(|packet| packet.next != r))
+    );
+    // The unrelated R-B adjacency keeps its epoch and validated tuple.
+    assert_eq!(nodes[1].neighbor_epoch(b), unrelated);
+    assert!(nodes[1].links(300).contains_key(&b));
+
+    // Unknown peers and unconfigured tuples are still refused before any state changes.
+    let r_addr = nodes[1].addresses().unwrap()[0];
+    let (client, _client) = stream::lab_pair(500).unwrap();
+    assert!(matches!(
+        nodes[0].attach_tls([9; 32], 0, r_addr, client, WALL, 500),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    let (client, _client) = stream::lab_pair(500).unwrap();
+    let stranger = SocketAddr::from(([127, 0, 0, 1], 1));
+    assert!(matches!(
+        nodes[0].attach_tls(r, 0, stranger, client, WALL, 500),
+        Err(Error::Invalid("TLS_BOOTSTRAP_MISMATCH"))
+    ));
+    assert_eq!(nodes[0].resources().tls_connections, 1);
+}
+
+#[test]
+fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
+    let (mut nodes, _forward, _backward) = connected();
+    let ids = ids(&nodes);
+    let (r, b) = (ids[1], ids[2]);
+    let epoch = nodes[0].session_epoch(b).unwrap();
+    replace(&mut nodes, 1, 0, 100);
+    nodes[0].begin_neighbor(r, WALL, 100).unwrap();
+    settle(&mut nodes, 100);
+    assert!(nodes[0].neighbor_epoch(r).is_some());
+
+    // The stream idle deadline is a monotonic decision: it tears the mapping down.
+    nodes[0].poll(WALL, 20_000).unwrap();
+    assert_eq!(nodes[0].resources().tls_connections, 0);
+    assert!(nodes[0].stats.tls_disconnects > 0);
+    assert!(nodes[0].neighbor_epoch(r).is_none());
+    // The end-to-end Session survives a transport disconnect, exactly like a lost Neighbor.
+    assert_eq!(nodes[0].session_epoch(b), Some(epoch));
+    assert_eq!(nodes[0].session_count(), 1);
+
+    // Reconnect with fresh streams that are not already past their own idle deadline.
+    replace(&mut nodes, 1, 0, 20_900);
+    assert_eq!(nodes[0].resources().tls_connections, 1);
+    assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
+    assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
+    assert!(
+        nodes[0]
+            .responses
+            .values()
+            .all(|cached| cached.output.iter().all(|packet| packet.next != r))
+    );
+
+    nodes[0].begin_neighbor(r, WALL, 21_000).unwrap();
+    settle(&mut nodes, 21_000);
+    assert!(nodes[0].neighbor_epoch(r).is_some());
+    let restored = path(&mut nodes, &[0, 1, 2], 21_000).unwrap();
+    assert_eq!(
+        nodes[0]
+            .path_transport(restored, false, 21_000)
+            .unwrap()
+            .kind,
+        TransportKind::TcpTls6
+    );
+    assert_eq!(nodes[0].session_epoch(b), Some(epoch));
+    let resources = nodes[0].resources();
+    assert_eq!(resources.tls_connections, 1);
+    assert!(resources.retained_packet_bytes <= resources.memory_bound);
+}

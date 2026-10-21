@@ -10,10 +10,10 @@ fn attach(nodes: &mut [Node], a: usize, b: usize, now: u64) {
     let addresses: Vec<_> = nodes.iter().map(|n| n.addresses().unwrap()[0]).collect();
     let (client, server) = stream::lab_pair(now).unwrap();
     nodes[a]
-        .attach_tls(ids[b], 0, addresses[b], client, now)
+        .attach_tls(ids[b], 0, addresses[b], client, WALL, now)
         .unwrap();
     nodes[b]
-        .attach_tls(ids[a], 0, addresses[a], server, now)
+        .attach_tls(ids[a], 0, addresses[a], server, WALL, now)
         .unwrap();
 }
 fn settle(nodes: &mut [Node], now: u64) {
