@@ -4,7 +4,7 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 
 ## 本轮范围
 
-- 固定 12B DATA header、28B header+tag 开销；接收方本地 Label、逐跳改 Label/TTL，Relay 不持有端到端密钥。
+- 固定 12B DATA header；TRUSTED_LAB 为28B、HOP_AUTH 为44B总开销；接收方本地 Label、逐跳改 Label/TTL，Relay 不持有端到端密钥。
 - Ed25519 allowlist + 签名 X25519 绑定证书、Noise XX；共享 Counter、4096 replay window、独立方向密钥、新握手/新标签的 Epoch 更替。
 - v0.2确定性签名控制编码、严格TLV、有限重传和MessageID去重；REQUEST/OFFER/COMMIT/READY、刷新/释放/失败清理、租约与标签隔离。
 - UDP邻接默认Cookie先于签名/Noise，双方READY后发布Hop keys；显式loopback可信实验保留签名挑战；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
@@ -40,7 +40,9 @@ CLI 默认运行全部场景。每个场景生成新的临时 Ed25519/X25519 身
 | hopauth | 认证邻接+逐跳HopTag，入口伪造/重放不转发，AB密文不解密 |
 | hop_rekey | Neighbor换代新Epoch/Label，AB Counter不重置，旧key隔离后释放 |
 
-**这些是 loopback 协议集成证据，不是 E4 全矩阵验收。** failover 的失效事件是测试注入，不能解释为真实故障检测速度。R1 的无公网 R、真实 NAT、端口分配矩阵仍需用 [`mesh-lab/`](mesh-lab/README.md) 的独立拓扑校准与证据采集；本 CLI 不冒充那个实验。
+**这些CLI场景是 loopback 协议集成证据，不替代真实NAT实验。** 上表`failover`仍为显式事件注入，不能解释为真实故障检测速度。独立owned namespace实验现已完成三NAT隐藏R、十八格直连/中继、跨进程IPv4/IPv6双活与固定10次双Relay真实故障切换，详见[M3实施记录](docs/m3-implementation.md)及[源码绑定汇总](docs/evidence/m3-completion-progress.json)。十次是用户批准的功能验收，不声称百次或长期稳定性。
+
+真实十轮入口是`mesh-lab/harness/mesh-failover-fixture.py --smoke`，由隔离父控制器启动四个`nat_failover`角色；它不包含在`--json all`里，也不能在普通宿主直接启动。构建、能力要求、一次性有界运行和回收验证见[M3复跑说明](docs/m3-implementation.md#复跑入口)。
 
 ## 工程边界
 
@@ -59,10 +61,10 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 
 ## 安全限制与未实现项目
 
-- **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，但真实公网压力、自动重绑定、完整G-S1和独立安全审查仍未完成。不能把已认证邻接等同于无条件中继授权。
+- **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，隔离重绑定、完整[G-S1](docs/gs1-implementation.md)与独立增量技术复核已通过，但真实公网压力和正式外部安全审计仍未完成。不能把已认证邻接等同于无条件中继授权。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
 - 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
-- 没有 NAT/STUN 客户端、自动拓扑/Gossip、TCP/TLS/WSS、TUN、PMTU/分片、流级调度、DNS/服务/联邦或单流聚合。帧分类器识别 STUN 不等于实现 NAT 发现。
+- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。尚无产品级自动拓扑/Gossip、外层TCP/TLS/WSS、业务TUN、PMTU/分片、DNS/服务/联邦或单流聚合；[M4目前仅完成准入评估](docs/m4-readiness.md)。
 - 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
 - 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
