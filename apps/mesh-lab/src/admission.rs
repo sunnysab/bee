@@ -168,7 +168,8 @@ impl Limits {
             + self.sessions * 8192
             + self.pending * 4096
             + self.responses * (2048 + MAX_OUTPUTS * 4096)
-            + self.inbox * 4096
+            + self.inbox * 65536
+            + (512 << 10)
             + (self.ip_entries + self.prefix_entries) * 1024
             + STUN_BOUND;
         if bound > self.memory_bytes {

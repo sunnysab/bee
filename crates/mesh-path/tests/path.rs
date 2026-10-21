@@ -89,6 +89,7 @@ impl Sim {
             target: self.ids[chain[chain.len() - 1]],
             hops: chain.iter().map(|i| self.ids[*i]).collect(),
             policy_hint: 0,
+            frame_budget: 1200,
             lease,
         }
     }
@@ -431,6 +432,7 @@ fn foreign_network_access_is_rejected() {
         hops: vec![a.id(), [7; 32]],
         lease: 60,
         policy_hint: 0,
+        frame_budget: 1200,
     };
     let err = inst.start(r, 0, &access).unwrap_err();
     assert!(matches!(err, mesh_core::Error::Invalid("NETWORK_DENIED")));

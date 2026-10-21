@@ -1,4 +1,5 @@
 //! Noise authentication and per-Epoch end-to-end DATA state.
+use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
 use crate::replay::Replay;
 use crate::{
@@ -299,6 +300,7 @@ impl Handshake {
             counter: AtomicU64::new(0),
             replay: Replay::default(),
             born: now_monotonic,
+            fragmentation: None,
         })
     }
 }
@@ -320,34 +322,59 @@ pub struct Session {
     counter: AtomicU64,
     replay: Replay,
     born: u64,
+    fragmentation: Option<bool>,
 }
+/// Only the Session can produce a fragment authenticated under its E2E key.
+pub enum Decrypted {
+    Packet(Vec<u8>),
+    Fragment(AuthenticatedFragment),
+}
+
 impl Session {
-    /// All paths borrow the same Session; there are no per-Path nonce counters.
-    pub fn encrypt(&self, packet: &[u8], label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
-        validate_ip(packet)?;
+    /// A signed, hash/Epoch-checked E2E READY freezes this capability once.
+    pub fn negotiate_fragmentation(&mut self, enabled: bool) -> Result<()> {
+        if self.fragmentation.is_some_and(|old| old != enabled) {
+            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
+        }
+        self.fragmentation = Some(enabled);
+        Ok(())
+    }
+
+    fn reserve(&self, count: u64, now: u64) -> Result<u64> {
         if now.saturating_sub(self.born) >= REKEY_SECS {
             return Err(Error::Invalid("REKEY_REQUIRED"));
         }
-        let counter = self
-            .counter
+        self.counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < REKEY_PACKETS).then(|| n + 1)
+                n.checked_add(count).filter(|end| *end <= REKEY_PACKETS)
             })
-            .map_err(|_| Error::Invalid("REKEY_REQUIRED"))?;
+            .map_err(|_| Error::Invalid("REKEY_REQUIRED"))
+    }
+
+    fn seal(
+        &self,
+        payload: &[u8],
+        prefix: u8,
+        counter: u64,
+        label: u16,
+        ttl: u8,
+    ) -> Result<Vec<u8>> {
         let header = DataHeader {
             ttl,
             label,
             counter,
         }
-        .encode_prefix()?;
+        .encode_with_prefix(prefix)?;
         let cipher = ChaCha20Poly1305::new_from_slice(&self.send[..])
             .map_err(|_| Error::Invalid("KEY_SIZE"))?;
+        let mut aad = self.send_aad.clone();
+        aad[b"mesh-data-v1\0".len()] = prefix;
         let body = cipher
             .encrypt(
                 &nonce(counter),
                 Payload {
-                    msg: packet,
-                    aad: &self.send_aad,
+                    msg: payload,
+                    aad: &aad,
                 },
             )
             .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
@@ -358,26 +385,81 @@ impl Session {
         out.extend(body);
         Ok(out)
     }
+
+    /// All paths borrow the same Session; there are no per-Path nonce counters.
+    pub fn encrypt(&self, packet: &[u8], label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
+        validate_ip(packet)?;
+        self.seal(
+            packet,
+            mesh_wire::DATA_PREFIX,
+            self.reserve(1, now)?,
+            label,
+            ttl,
+        )
+    }
+
+    /// Packetize before reserving one atomic, non-reusable Counter range for the whole IP packet.
+    pub fn encrypt_packet(
+        &self,
+        packet: &[u8],
+        label: u16,
+        ttl: u8,
+        frame_budget: usize,
+        hop_auth: bool,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
+        if plan.len() > 1 && self.fragmentation != Some(true) {
+            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+        }
+        let first = self.reserve(plan.len() as u64, now)?;
+        plan.iter_mut()
+            .enumerate()
+            .map(|(index, (prefix, payload))| {
+                if *prefix == mesh_wire::fragment::DATA_PREFIX {
+                    payload[..8].copy_from_slice(&first.to_be_bytes());
+                }
+                self.seal(payload, *prefix, first + index as u64, label, ttl)
+            })
+            .collect()
+    }
+
     /// &mut serializes replay check + authenticate + commit across every receiving Path.
-    pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+    pub fn decrypt_data(&mut self, frame: &[u8]) -> Result<Decrypted> {
         let header = DataHeader::decode(frame)?;
+        if frame[0] == mesh_wire::fragment::DATA_PREFIX && self.fragmentation != Some(true) {
+            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+        }
         if !self.replay.allows(header.counter) {
             return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
         }
         let cipher = ChaCha20Poly1305::new_from_slice(&self.recv[..])
             .map_err(|_| Error::Invalid("KEY_SIZE"))?;
+        let mut aad = self.recv_aad.clone();
+        aad[b"mesh-data-v1\0".len()] = frame[0];
         let packet = cipher
             .decrypt(
                 &nonce(header.counter),
                 Payload {
                     msg: &frame[HEADER_LEN..],
-                    aad: &self.recv_aad,
+                    aad: &aad,
                 },
             )
             .map_err(|_| Error::Invalid("AEAD_INVALID"))?;
         self.replay.commit(header.counter);
-        validate_ip(&packet)?;
-        Ok(packet)
+        if frame[0] == mesh_wire::fragment::DATA_PREFIX {
+            Ok(Decrypted::Fragment(AuthenticatedFragment::decode(&packet)?))
+        } else {
+            validate_ip(&packet)?;
+            Ok(Decrypted::Packet(packet))
+        }
+    }
+
+    pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+        match self.decrypt_data(frame)? {
+            Decrypted::Packet(packet) => Ok(packet),
+            Decrypted::Fragment(_) => Err(Error::Invalid("REASSEMBLY_REQUIRED")),
+        }
     }
 }
 
@@ -742,5 +824,111 @@ mod handshake_tests {
             context,
             prologue(network, a, b, [4; 16], Mode::NeighborAuth)
         );
+    }
+}
+
+#[cfg(test)]
+mod fragmentation_tests {
+    use super::*;
+    use crate::fragment::Reassembler;
+
+    fn ipv6(len: usize) -> Vec<u8> {
+        let mut packet = vec![0xa5; len];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        packet
+    }
+    fn capable_pair() -> (Session, Session) {
+        let (mut a, mut b) = tests::pair();
+        a.negotiate_fragmentation(true).unwrap();
+        b.negotiate_fragmentation(true).unwrap();
+        (a, b)
+    }
+    #[test]
+    fn independent_tags_counters_type_binding_and_out_of_order_reassembly() {
+        let (a, mut b) = capable_pair();
+        let packet = ipv6(1280);
+        let frames = a.encrypt_packet(&packet, 100, 8, 1200, true, 0).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames.iter().map(|f| f.len() + 16).collect::<Vec<_>>(),
+            [1200, 192]
+        );
+        assert_eq!(&frames[0][..12], &[0x12, 8, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(DataHeader::decode(&frames[1]).unwrap().counter, 1);
+        let mut assembler = Reassembler::default();
+        for index in [1, 0] {
+            let mut forged = frames[index].clone();
+            forged[0] = 0x11;
+            assert!(b.decrypt_data(&forged).is_err());
+            forged = frames[index].clone();
+            *forged.last_mut().unwrap() ^= 1;
+            assert!(b.decrypt_data(&forged).is_err());
+            assert_eq!(
+                assembler.resources(),
+                if index == 1 { (0, 0) } else { (1, 1280) }
+            );
+            let Decrypted::Fragment(fragment) = b.decrypt_data(&frames[index]).unwrap() else {
+                panic!("expected fragment")
+            };
+            let result = assembler.insert([1; 32], b.epoch, fragment, 0).unwrap();
+            assert_eq!(
+                result,
+                if index == 0 {
+                    Some(packet.clone())
+                } else {
+                    None
+                }
+            );
+            assert!(b.decrypt_data(&frames[index]).is_err());
+        }
+        assert_eq!(assembler.resources(), (0, 0));
+        let frame = a.encrypt_packet(&packet, 100, 8, 1452, true, 0).unwrap();
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame[0][0], 0x11);
+        assert_eq!(DataHeader::decode(&frame[0]).unwrap().counter, 2);
+        assert_eq!(b.decrypt(&frame[0]).unwrap(), packet);
+    }
+    #[test]
+    fn capabilities_rekey_and_failed_reservation_do_not_reset_or_reuse_counter() {
+        let (mut a, _) = tests::pair();
+        assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, 0).is_err());
+        assert_eq!(a.counter.load(Ordering::Relaxed), 0);
+        a.negotiate_fragmentation(true).unwrap();
+        assert!(a.negotiate_fragmentation(false).is_err());
+        a.counter.store(REKEY_PACKETS - 1, Ordering::Relaxed);
+        assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, 0).is_err());
+        assert_eq!(a.counter.load(Ordering::Relaxed), REKEY_PACKETS - 1);
+        let last = a.encrypt(&tests::ip(), 1, 8, 0).unwrap();
+        assert_eq!(
+            DataHeader::decode(&last).unwrap().counter,
+            REKEY_PACKETS - 1
+        );
+        assert!(a.encrypt(&tests::ip(), 1, 8, 0).is_err());
+        assert!(
+            a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, REKEY_SECS)
+                .is_err()
+        );
+    }
+    #[test]
+    fn simultaneous_paths_reserve_disjoint_whole_packet_counter_ranges() {
+        let (a, _) = capable_pair();
+        let counters = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..=16)
+                .map(|label| {
+                    let a = &a;
+                    scope.spawn(move || {
+                        a.encrypt_packet(&ipv6(1280), label, 8, 1200, true, 0)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .map(|frame| DataHeader::decode(&frame).unwrap().counter)
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(counters, (0..32).collect());
     }
 }

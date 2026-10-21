@@ -38,7 +38,7 @@ IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预�
 
 复用现有有界、有序、签名TLV，不增固定字段。注册：
 
-- `0x8004`：仅 E2E SESSION_READY，可选但发送Type2前双方必须支持；Value=`version:u8=1 || max_inner:u16=65535 || max_frame:u16=1472`（5B）。缺失表示只支持Type1。运行时必须在现有双方READY/hash/Epoch验证后才发布能力；Neighbor模式不得授予业务能力。未知/畸形关键项直接拒绝，不猜旧格式。两端声明必须与握手保存的能力一致，重传不得改值。它是同一经过Noise认证身份的签名READY协商，不改Noise Split或prologue。
+- `0x8004`：仅 E2E SESSION_READY，可选但发送Type2前双方必须支持；Value=`version:u8=1 || max_inner:u16=65535 || max_frame:u16=1472`（5B）。缺失表示只支持Type1。运行时必须在现有双方READY/hash/Epoch验证后才发布能力；Neighbor模式不得授予业务能力。未知/畸形关键项直接拒绝，不猜旧格式。响应方声明本地能力，发起方基于本地支持与该声明求交集后重新构造自己的确认（禁止盲目回显对端能力），响应方检查确认是自己声明的子集；按E2E Epoch冻结交集，重传不得改值。它是同一经过Noise认证身份的签名READY协商，不改Noise Split或prologue。
 - `0x8005`：仅 PATH_REQUEST，Value=`frame_budget:u16`（2B），范围1200..1472；缺失表示旧1200策略。请求原签名贯穿每跳，预算是同一Path/generation不可变的一部分。READY现有request_id关联对预算一起提供绑定，不另造ACK成功语义。
 
 支持Type2的节点默认声明能力；旧节点遇到未知关键项失败关闭，不承诺与裸v0.2互通。旧Type1加密向量与旧无扩展Codec向量必须保持不变。

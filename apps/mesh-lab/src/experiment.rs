@@ -751,6 +751,7 @@ mod control_v02_tests {
                 hash: [0; 32],
                 data_version: 1,
                 control_version: 1,
+                fragmentation: false,
             },
         };
         assert!(nodes[0].signal(&bad, WALL, 0).is_err());
@@ -797,6 +798,7 @@ mod control_v02_tests {
                 hash,
                 data_version: 1,
                 control_version: 1,
+                fragmentation: false,
             },
         };
         assert!(nodes[0].signal(&ready, WALL, 0).is_err());

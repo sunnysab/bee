@@ -1332,6 +1332,8 @@ mod tests {
 
     fn relay_resources() -> Resources {
         Resources {
+            reassembly_groups: 0,
+            reassembly_reserved_bytes: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 0,

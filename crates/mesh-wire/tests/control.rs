@@ -11,6 +11,7 @@ fn request() -> Request {
         hops: vec![[3; 32], [5; 32], [4; 32]],
         lease: 60,
         policy_hint: 0,
+        frame_budget: 1200,
     }
 }
 
@@ -41,6 +42,7 @@ fn samples() -> Vec<Payload> {
             hash: [3; 32],
             data_version: 1,
             control_version: 1,
+            fragmentation: false,
         },
         Payload::Candidate {
             batch: 5,
@@ -311,7 +313,8 @@ fn exact_layouts() {
             epoch: [0; 16],
             hash: [0; 32],
             data_version: 1,
-            control_version: 1
+            control_version: 1,
+            fragmentation: false,
         }
         .encode()
         .unwrap()
@@ -774,6 +777,7 @@ fn field_semantics() {
                 hash: [1; 32],
                 data_version: version,
                 control_version: 1,
+                fragmentation: false,
             }
             .encode()
             .is_err()
@@ -785,6 +789,7 @@ fn field_semantics() {
                 hash: [1; 32],
                 data_version: 1,
                 control_version: version,
+                fragmentation: false,
             }
             .encode()
             .is_err()
@@ -1145,4 +1150,36 @@ fn authenticated_context_extensions_are_required_and_strict() {
             assert!(Payload::decode(7, &bad).is_err());
         }
     }
+}
+
+#[test]
+fn m4_capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
+    let ready = Payload::SessionReady {
+        id: [1; 16],
+        epoch: [2; 16],
+        hash: [3; 32],
+        data_version: 1,
+        control_version: 1,
+        fragmentation: true,
+    };
+    let bytes = ready.encode().unwrap();
+    assert_eq!(&bytes[66..], &[0, 9, 0x80, 4, 0, 5, 1, 0xff, 0xff, 5, 0xc0]);
+    assert_eq!(Payload::decode(2, &bytes).unwrap(), ready);
+    let mut r = request();
+    r.frame_budget = 1452;
+    let p = Payload::Request(r.clone());
+    let bytes = p.encode().unwrap();
+    assert_eq!(&bytes[bytes.len() - 8..], &[0, 6, 0x80, 5, 0, 2, 5, 0xac]);
+    assert_eq!(Payload::decode(6, &bytes).unwrap(), p);
+    for budget in [0, 1199, 1473, u16::MAX] {
+        r.frame_budget = budget;
+        assert!(Payload::Request(r.clone()).encode().is_err());
+        let mut bad = bytes.clone();
+        let end = bad.len();
+        bad[end - 2..].copy_from_slice(&budget.to_be_bytes());
+        assert!(Payload::decode(6, &bad).is_err());
+    }
+    let mut invalid = ready.encode().unwrap();
+    *invalid.last_mut().unwrap() ^= 1;
+    assert!(Payload::decode(2, &invalid).is_err());
 }

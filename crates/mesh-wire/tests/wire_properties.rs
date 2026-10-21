@@ -87,7 +87,7 @@ proptest! {
     /// Any non-0x11 prefix on an otherwise valid header is a Type error.
     #[test]
     fn wrong_type_rejected(prefix: u8, ttl in 1u8..=u8::MAX, label in 1u16..=u16::MAX) {
-        prop_assume!(prefix != DATA_PREFIX);
+        prop_assume!(prefix != DATA_PREFIX && prefix != mesh_wire::fragment::DATA_PREFIX);
         let mut frame = raw_frame(ttl, label, 0);
         frame[0] = prefix;
         prop_assert_eq!(DataHeader::decode(&frame), Err(WireError::Type));
@@ -122,7 +122,7 @@ proptest! {
         prefix: u8,
         rest in prop::collection::vec(any::<u8>(), 0..16),
     ) {
-        prop_assume!(prefix != DATA_PREFIX && prefix != b'M');
+        prop_assume!(prefix != DATA_PREFIX && prefix != mesh_wire::fragment::DATA_PREFIX && prefix != b'M');
         let mut frame = vec![prefix];
         frame.extend(rest);
         prop_assert_eq!(classify(&frame), FrameKind::Unknown);

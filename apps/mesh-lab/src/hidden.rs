@@ -3275,6 +3275,8 @@ mod tests {
     /// An endpoint's resources after a committed remap that let its candidates expire.
     fn rebind_resources() -> Resources {
         Resources {
+            reassembly_groups: 0,
+            reassembly_reserved_bytes: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 1,
@@ -3305,6 +3307,8 @@ mod tests {
 
     fn relay_resources(forwarded: u64) -> Resources {
         Resources {
+            reassembly_groups: 0,
+            reassembly_reserved_bytes: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 0,

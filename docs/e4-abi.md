@@ -2,6 +2,8 @@
 
 本文件补充 `mesh_protocol_design_v0.1.md` 的 O-01/O-04/O-05，记录受控E4 ABI、已确认的关键TLV及HopAuth接线。包含初步G-S0 Cookie准入及有界资源预算，不代表完整公网部署验收；仍不包含TUN、PMTU、NAT发现或持久身份管理。本文件保留分阶段约束，早期缺项以末尾最新G-S0状态覆盖。所有整数无符号大端，除 DATA nonce 的 Counter 使用小端。结构体内存布局不是 ABI。
 
+> M4 扩展：下文 E4 的“只接受0x11/UDP数据1200B/完整IP”限制由 [ADR-0006](adr/0006-overlay-fragmentation.md) 明确扩展：新增0x12加密分片与经签名Path预算验证的DATA最大1472B；CONTROL仍1200B，旧Type1字节/AAD和安全语义不变。
+
 ## DATA、身份和密码学
 
 - DATA header 与草案 §4 完全相同。统一整帧上限 65535B，UDP 实验应用上限 1200B；内部 IP 必须完整。0x11 之外的 DATA 类型拒绝。

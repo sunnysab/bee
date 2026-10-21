@@ -55,6 +55,7 @@ pub struct Outbound {
     pub epoch: EpochId,
     pub mode: IngressMode,
     pub generation: u32,
+    pub frame_budget: u16,
     /// Actual source lease deadline in the Installer's monotonic second domain.
     pub lease_deadline_secs: u64,
 }
@@ -74,6 +75,7 @@ struct Path {
     epoch: EpochId,
     lease: u16,
     policy_hint: u16,
+    frame_budget: u16,
     /// Source: label the first hop asked for. Otherwise: this node's inbound label.
     label: Option<u16>,
     /// Intermediate: label the next hop asked for.
@@ -125,6 +127,7 @@ impl Installer {
                 && p.epoch == r.epoch
                 && p.lease == r.lease
                 && p.policy_hint == r.policy_hint
+                && p.frame_budget == r.frame_budget
             {
                 return Ok(Vec::new());
             }
@@ -140,6 +143,7 @@ impl Installer {
                 epoch: r.epoch,
                 lease: r.lease,
                 policy_hint: r.policy_hint,
+                frame_budget: r.frame_budget,
                 label: None,
                 next_label: 0,
                 input_mode: None,
@@ -228,6 +232,7 @@ impl Installer {
             mode: p.next_mode.ok_or(Error::Invalid("NO_EGRESS_MODE"))?,
             generation: p.generation,
             lease_deadline_secs: p.deadline,
+            frame_budget: p.frame_budget,
         })
     }
 
@@ -390,6 +395,7 @@ impl Installer {
                 || p.epoch != r.epoch
                 || p.lease != r.lease
                 || p.policy_hint != r.policy_hint
+                || p.frame_budget != r.frame_budget
             {
                 return Err(Error::Invalid("IMMUTABLE_PATH"));
             }
@@ -427,6 +433,7 @@ impl Installer {
                 epoch: r.epoch,
                 lease: r.lease,
                 policy_hint: r.policy_hint,
+                frame_budget: r.frame_budget,
                 label,
                 next_label: 0,
                 input_mode: Some(access.neighbors[&ingress]),

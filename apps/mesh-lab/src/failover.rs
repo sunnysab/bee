@@ -3324,6 +3324,8 @@ mod tests {
             ..Stats::default()
         });
         measured.resources = Some(Resources {
+            reassembly_groups: 0,
+            reassembly_reserved_bytes: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 1,
@@ -3565,6 +3567,8 @@ mod tests {
                 ..Stats::default()
             }),
             resources: Some(Resources {
+                reassembly_groups: 0,
+                reassembly_reserved_bytes: 0,
                 neighbors: 3,
                 handshakes: 0,
                 sessions: 0,
@@ -3618,6 +3622,8 @@ mod tests {
             session_count: Some(0),
             stats: Some(Stats::default()),
             resources: Some(Resources {
+                reassembly_groups: 0,
+                reassembly_reserved_bytes: 0,
                 neighbors: 3,
                 handshakes: 0,
                 sessions: 0,

@@ -7,11 +7,12 @@ use mesh_core::{
     EpochId, Error, NodeId, PathId, Result,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, UDP_MAX},
     cookie::CookieKeys,
+    fragment::Reassembler,
     identity::{Identity, Trust},
     label::{Action, Ingress, RelayPolicy, State as LabelState},
     random,
     rebind::{Config as RebindConfig, Observation, Rebindings},
-    session::{Handshake, Mode, NeighborSession, Session},
+    session::{Decrypted, Handshake, Mode, NeighborSession, Session},
 };
 use mesh_path::{Access, Effect, Installer};
 use mesh_wire::{FrameKind, classify};
@@ -26,6 +27,8 @@ mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
 pub mod experiment;
+#[cfg(test)]
+mod fragment_tests;
 mod stun;
 #[cfg(test)]
 mod stun_tests;
@@ -76,6 +79,7 @@ impl Bucket {
     }
 }
 struct Neighbor {
+    frame_budget: usize,
     /// Endpoints handed to `add_peer`; a rebind candidate never becomes one of these.
     configured: BTreeSet<SocketAddr>,
     /// Configured and temporarily admitted destinations with their validation deadline.
@@ -225,6 +229,8 @@ pub struct Resources {
     pub label_limiters: usize,
     pub retained_packet_bytes: usize,
     pub memory_bound: usize,
+    pub reassembly_groups: usize,
+    pub reassembly_reserved_bytes: usize,
 }
 
 pub struct Node {
@@ -249,6 +255,8 @@ pub struct Node {
     responses: BTreeMap<(NodeId, PathId), Cached>,
     handshakes: BTreeMap<PathId, HalfOpen>,
     sessions: BTreeMap<(NodeId, EpochId), Session>,
+    reassembler: Reassembler,
+    fragmentation_enabled: bool,
     preferred: BTreeMap<NodeId, EpochId>,
     hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
     hop_preferred: BTreeMap<NodeId, EpochId>,
@@ -377,6 +385,8 @@ impl Node {
             responses: BTreeMap::new(),
             handshakes: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            reassembler: Reassembler::default(),
+            fragmentation_enabled: true,
             preferred: BTreeMap::new(),
             hop_keys: BTreeMap::new(),
             hop_preferred: BTreeMap::new(),
@@ -437,6 +447,7 @@ impl Node {
         self.neighbors.insert(
             id,
             Neighbor {
+                frame_budget: 1200,
                 configured: addresses.iter().copied().collect(),
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
@@ -1572,6 +1583,55 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
+        self.install_with_budget(hops, lease, 1200, wall, now)
+    }
+
+    /// Static effective-link budgets may only be configured before installing paths.
+    pub fn set_link_mtu(&mut self, peer: NodeId, mtu: usize, ipv6: bool) -> Result<()> {
+        if self.paths.path_count() != 0 {
+            return Err(Error::Invalid("LINK_BUDGET_FROZEN"));
+        }
+        let budget = mesh_core::packetizer::udp_budget(mtu, ipv6)?;
+        self.neighbors
+            .get_mut(&peer)
+            .ok_or(Error::Invalid("UNKNOWN_NEIGHBOR"))?
+            .frame_budget = budget;
+        Ok(())
+    }
+
+    fn check_path_budget(&self, request: &Request) -> Result<()> {
+        request.validate()?;
+        let index = request
+            .hops
+            .iter()
+            .position(|id| *id == self.id())
+            .ok_or(Error::Invalid("NOT_ON_PATH"))?;
+        for other in [
+            index.checked_sub(1),
+            (index + 1 < request.hops.len()).then_some(index + 1),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if self
+                .neighbors
+                .get(&request.hops[other])
+                .is_none_or(|neighbor| neighbor.frame_budget < usize::from(request.frame_budget))
+            {
+                return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn install_with_budget(
+        &mut self,
+        hops: Vec<NodeId>,
+        lease: u16,
+        frame_budget: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<PathId> {
         if hops.first() != Some(&self.id()) {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
@@ -1592,7 +1652,9 @@ impl Node {
             hops,
             lease,
             policy_hint: 0,
+            frame_budget,
         };
+        self.check_path_budget(&request)?;
         let live = self.links(now);
         let epochs = self.epochs();
         let access = Access {
@@ -1667,6 +1729,7 @@ impl Node {
         })
     }
 
+    /// Compatibility entry for callers expecting exactly one wire frame.
     pub fn send_ip(
         &mut self,
         path: PathId,
@@ -1681,31 +1744,59 @@ impl Node {
         } else {
             28
         };
-        if packet.len() + overhead > UDP_MAX {
+        if packet.len() + overhead > usize::from(route.frame_budget) {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
-        if self.require_hop_auth && route.mode == IngressMode::TrustedLab {
+        self.send_packet(path, packet, ttl, ipv6, now)?
+            .pop()
+            .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
+    }
+
+    /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
+    pub fn send_packet(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let route = self.paths.route(path, now / 1000)?;
+        let hop_auth = matches!(route.mode, IngressMode::HopAuth { .. });
+        if self.require_hop_auth && !hop_auth {
             return Err(Error::Invalid("MODE_DOWNGRADE"));
         }
         if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
         let address = self.endpoint(route.next, now, ipv6)?;
+        if self.neighbors[&route.next].frame_budget < usize::from(route.frame_budget) {
+            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+        }
         let session = self
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
-        let mut frame = session.encrypt(packet, route.label, ttl, now / 1000)?;
-        if let IngressMode::HopAuth { epoch } = route.mode {
-            let key = self
-                .hop_keys
-                .get(&(route.next, epoch))
-                .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
-            frame.extend(key.send.tag(path, route.generation, &frame)?);
+        let mut frames = session.encrypt_packet(
+            packet,
+            route.label,
+            ttl,
+            usize::from(route.frame_budget),
+            hop_auth,
+            now / 1000,
+        )?;
+        for frame in &mut frames {
+            if let IngressMode::HopAuth { epoch } = route.mode {
+                let key = self
+                    .hop_keys
+                    .get(&(route.next, epoch))
+                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                frame.extend(key.send.tag(path, route.generation, frame)?);
+            }
+            self.transmit_bytes(route.next, address, frame, now)?;
+            self.stats.sent_data += 1;
         }
-        self.transmit_bytes(route.next, address, &frame, now)?;
-        self.stats.sent_data += 1;
-        Ok(frame)
+        Ok(frames)
     }
     pub fn release(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
         let effects = self.paths.release(path, now / 1000)?;
@@ -1773,6 +1864,11 @@ impl Node {
         self.inbox
             .retain(|received| !local_revoked && received.peer != peer);
         self.sessions.retain(|(owner, _), _| *owner != peer);
+        if local_revoked {
+            self.reassembler = Reassembler::default();
+        } else {
+            self.reassembler.remove_peer(peer);
+        }
         self.preferred.remove(&peer);
         self.mark_down(peer, wall, now);
     }
@@ -1874,7 +1970,14 @@ impl Node {
                 .unverified_input_bytes
                 .saturating_add(bytes.len() as u64);
         }
-        if bytes.len() > UDP_MAX {
+        let limit = if classify(bytes) == FrameKind::Data {
+            known
+                .and_then(|peer| self.neighbors.get(&peer).map(|n| n.frame_budget))
+                .unwrap_or(1200)
+        } else {
+            UDP_MAX
+        };
+        if bytes.len() > limit {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
         if !self.scope.permits_address(address.ip()) {
@@ -2061,7 +2164,7 @@ impl Node {
                                 self.transmit_bytes(next, target, &bytes[..data_len], now)?
                             }
                             IngressMode::HopAuth { epoch } => {
-                                if data_len + 16 > UDP_MAX {
+                                if data_len + 16 > self.neighbors[&next].frame_budget {
                                     return Err(Error::Invalid("MTU_TOO_SMALL"));
                                 }
                                 let key = self
@@ -2092,11 +2195,22 @@ impl Node {
                         if self.inbox.len() >= self.limits.inbox {
                             return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
                         }
-                        let packet = self
+                        let decoded = self
                             .sessions
                             .get_mut(&(source, epoch))
                             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
-                            .decrypt(&bytes[..data_len])?;
+                            .decrypt_data(&bytes[..data_len])?;
+                        let packet = match decoded {
+                            Decrypted::Packet(packet) => packet,
+                            Decrypted::Fragment(fragment) => {
+                                let Some(packet) =
+                                    self.reassembler.insert(source, epoch, fragment, now)?
+                                else {
+                                    return Ok(());
+                                };
+                                packet
+                            }
+                        };
                         self.inbox.push_back(Received {
                             socket: socket_index,
                             peer: source,
@@ -2480,6 +2594,9 @@ impl Node {
                 self.signal_at(e, wall, now, Some(endpoint))
             }
             p if p.path().is_some() => {
+                if let Payload::Request(request) = p {
+                    self.check_path_budget(request)?;
+                }
                 let neighbors = self.links(now);
                 let epochs = self.epochs();
                 let access = Access {
@@ -2632,6 +2749,8 @@ impl Node {
                                 hash,
                                 data_version: 1,
                                 control_version: 1,
+                                fragmentation: *mode == Mode::EndToEnd
+                                    && self.fragmentation_enabled,
                             },
                         }
                     }
@@ -2673,6 +2792,7 @@ impl Node {
                 hash,
                 data_version,
                 control_version,
+                fragmentation,
             } => {
                 let h = self
                     .handshakes
@@ -2692,6 +2812,7 @@ impl Node {
                         && address.is_some_and(|a| a.socket != h.socket))
                     || *data_version != 1
                     || *control_version != 1
+                    || (h.mode == Mode::NeighborAuth && *fragmentation)
                     || expected_hash != Some(*hash)
                 {
                     return Err(Error::Invalid("BAD_SESSION_READY"));
@@ -2708,6 +2829,18 @@ impl Node {
                 if mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions {
                     return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
                 }
+                let negotiated =
+                    mode == Mode::EndToEnd && self.fragmentation_enabled && *fragmentation;
+                if mode == Mode::EndToEnd {
+                    self.sessions
+                        .get_mut(&(e.origin, *epoch))
+                        .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
+                        .negotiate_fragmentation(negotiated)?;
+                }
+                let mut confirmation = e.payload.clone();
+                if let Payload::SessionReady { fragmentation, .. } = &mut confirmation {
+                    *fragmentation = negotiated;
+                }
                 let packets = if h.initiator {
                     let next = if mode == Mode::NeighborAuth {
                         e.origin
@@ -2716,11 +2849,11 @@ impl Node {
                     };
                     let packet = if mode == Mode::NeighborAuth {
                         let packet =
-                            self.sign_packet(next, e.origin, &e.payload, wall, now, address)?;
+                            self.sign_packet(next, e.origin, &confirmation, wall, now, address)?;
                         self.transmit(&packet, now)?;
                         packet
                     } else {
-                        self.send_new(next, e.origin, &e.payload, wall, now)?
+                        self.send_new(next, e.origin, &confirmation, wall, now)?
                     };
                     vec![packet]
                 } else {
@@ -2756,6 +2889,7 @@ impl Node {
         }
     }
     fn maintain(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.reassembler.expire(now);
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -2864,6 +2998,8 @@ impl Node {
             }
         }
         self.sessions.retain(|key, _| needed.contains(key));
+        self.reassembler
+            .retain_epochs(&self.sessions.keys().copied().collect());
         let mut hop_needed = self.paths.hop_references();
         hop_needed.extend(
             self.hop_preferred
@@ -2906,11 +3042,12 @@ impl Node {
             stun_pending: self.stun.counts().0,
             stun_observations: self.stun.counts().1,
             label_limiters: self.label_rates.len(),
-            retained_packet_bytes: self
-                .pending
-                .values()
-                .map(|p| p.packet.bytes.capacity())
-                .sum::<usize>()
+            retained_packet_bytes: self.reassembler.resources().1
+                + self
+                    .pending
+                    .values()
+                    .map(|p| p.packet.bytes.capacity())
+                    .sum::<usize>()
                 + self
                     .responses
                     .values()
@@ -2928,6 +3065,8 @@ impl Node {
                     .map(|probe| probe.packet.bytes.capacity())
                     .sum::<usize>(),
             memory_bound: self.memory_bound,
+            reassembly_groups: self.reassembler.resources().0,
+            reassembly_reserved_bytes: self.reassembler.resources().1,
         }
     }
 

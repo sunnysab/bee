@@ -15,6 +15,8 @@ pub const MAX_EXTENSION_BYTES: usize = 1024;
 pub const REQUEST_ID_TLV: u16 = 0x8001;
 pub const SESSION_MODE_TLV: u16 = 0x8002;
 pub const INGRESS_BINDING_TLV: u16 = 0x8003;
+pub const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
+pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -102,10 +104,14 @@ pub struct Request {
     pub hops: Vec<NodeId>,
     pub lease: u16,
     pub policy_hint: u16,
+    pub frame_budget: u16,
 }
 
 impl Request {
     pub fn validate(&self) -> Result<(), ControlError> {
+        if !(1200..=1472).contains(&self.frame_budget) {
+            return Err(invalid("frame budget"));
+        }
         path_nonzero(self.path)?;
         generation_nonzero(self.generation)?;
         if !(2..=MAX_HOPS).contains(&self.hops.len()) {
@@ -142,6 +148,7 @@ pub enum Payload {
         hash: [u8; 32],
         data_version: u8,
         control_version: u8,
+        fragmentation: bool,
     },
     Candidate {
         batch: u64,
@@ -320,12 +327,18 @@ impl Payload {
                 hash,
                 data_version,
                 control_version,
+                fragmentation,
             } => {
                 b.extend(id);
                 b.extend(epoch);
                 b.extend(hash);
                 b.push(*data_version);
                 b.push(*control_version);
+                if *fragmentation {
+                    tlv.extend(FRAGMENT_CAPABILITY_TLV.to_be_bytes());
+                    tlv.extend(5u16.to_be_bytes());
+                    tlv.extend([1, 0xff, 0xff, 0x05, 0xc0]);
+                }
             }
             Self::Candidate { batch, entries } => {
                 b.extend(batch.to_be_bytes());
@@ -380,6 +393,11 @@ impl Payload {
                 b.extend(request.lease.to_be_bytes());
                 b.extend(request.policy_hint.to_be_bytes());
                 b.extend(request.generation.to_be_bytes());
+                if request.frame_budget != 1200 {
+                    tlv.extend(FRAME_BUDGET_TLV.to_be_bytes());
+                    tlv.extend(2u16.to_be_bytes());
+                    tlv.extend(request.frame_budget.to_be_bytes());
+                }
             }
             Self::Offer {
                 ingress,
@@ -537,6 +555,7 @@ impl Payload {
                 hash: c.array()?,
                 data_version: c.u8()?,
                 control_version: c.u8()?,
+                fragmentation: false,
             },
             0x03 => {
                 let batch = c.u64()?;
@@ -607,6 +626,7 @@ impl Payload {
                     hops,
                     lease,
                     policy_hint,
+                    frame_budget: 1200,
                 })
             }
             0x07 => {
@@ -989,6 +1009,18 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                     _ => return Err(invalid("ingress mode or trusted epoch")),
                 };
                 present = true;
+            }
+            (FRAGMENT_CAPABILITY_TLV, Payload::SessionReady { fragmentation, .. }) => {
+                if value != [1, 0xff, 0xff, 0x05, 0xc0] {
+                    return Err(ControlError::Extensions("fragment capability"));
+                }
+                *fragmentation = true;
+            }
+            (FRAME_BUDGET_TLV, Payload::Request(request)) => {
+                let bytes: [u8; 2] = value
+                    .try_into()
+                    .map_err(|_| ControlError::Extensions("frame budget length"))?;
+                request.frame_budget = u16::from_be_bytes(bytes);
             }
             (ty, _) if ty & CRITICAL != 0 => {
                 return Err(ControlError::Extensions("unknown critical tlv"));

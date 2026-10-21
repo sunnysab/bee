@@ -2,6 +2,7 @@
 pub mod control;
 pub mod cookie;
 pub mod envelope;
+pub mod fragment;
 pub mod stun;
 
 pub const HEADER_LEN: usize = 12;
@@ -32,7 +33,7 @@ pub fn hop_fields(frame: &[u8]) -> Result<(u8, u16), WireError> {
     if frame.len() > u16::MAX as usize {
         return Err(WireError::TooLong);
     }
-    if frame[0] != DATA_PREFIX {
+    if !matches!(frame[0], DATA_PREFIX | fragment::DATA_PREFIX) {
         return Err(WireError::Type);
     }
     let ttl = frame[1];
@@ -54,11 +55,18 @@ impl DataHeader {
     }
 
     pub fn encode_prefix(&self) -> Result<[u8; HEADER_LEN], WireError> {
+        self.encode_with_prefix(DATA_PREFIX)
+    }
+
+    pub fn encode_with_prefix(&self, prefix: u8) -> Result<[u8; HEADER_LEN], WireError> {
+        if !matches!(prefix, DATA_PREFIX | fragment::DATA_PREFIX) {
+            return Err(WireError::Type);
+        }
         if self.ttl == 0 || self.label == 0 {
             return Err(WireError::Invalid);
         }
         let mut out = [0; HEADER_LEN];
-        out[0] = DATA_PREFIX;
+        out[0] = prefix;
         out[1] = self.ttl;
         out[2..4].copy_from_slice(&self.label.to_be_bytes());
         out[4..12].copy_from_slice(&self.counter.to_be_bytes());
@@ -102,7 +110,10 @@ pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>)
             return FrameKind::Stun;
         }
     }
-    if frame.first() == Some(&DATA_PREFIX) {
+    if matches!(
+        frame.first(),
+        Some(&DATA_PREFIX) | Some(&fragment::DATA_PREFIX)
+    ) {
         FrameKind::Data
     } else {
         FrameKind::Unknown
@@ -188,5 +199,27 @@ mod demux_tests {
         assert_eq!(classify(&stun(0x0011)), FrameKind::Stun);
         assert_eq!(classify(b"MCK1"), FrameKind::Cookie);
         assert_eq!(classify(b"MCK"), FrameKind::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod fragment_type_tests {
+    use super::*;
+    #[test]
+    fn registered_fragment_type_uses_the_same_twelve_byte_header() {
+        let header = DataHeader {
+            ttl: 8,
+            label: 100,
+            counter: 1,
+        };
+        let prefix = header.encode_with_prefix(fragment::DATA_PREFIX).unwrap();
+        assert_eq!(prefix, [0x12, 8, 0, 100, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut frame = prefix.to_vec();
+        frame.extend([0; 16]);
+        assert_eq!(classify(&frame), FrameKind::Data);
+        assert_eq!(DataHeader::decode(&frame), Ok(header));
+        frame[0] = 0x13;
+        assert_eq!(DataHeader::decode(&frame), Err(WireError::Type));
+        assert!(header.encode_with_prefix(0x13).is_err());
     }
 }

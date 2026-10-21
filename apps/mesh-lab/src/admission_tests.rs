@@ -505,6 +505,7 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
         hops: vec![client.id(), node.id()],
         lease: 60,
         policy_hint: 0,
+        frame_budget: 1200,
     });
     let mut raw = ControlSender::default()
         .encode(&client, node.trust.network, node.id(), &request, WALL)
@@ -817,6 +818,7 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
         epoch: client.session_epoch(server.id()).unwrap(),
         lease: 60,
         policy_hint: 0,
+        frame_budget: 1200,
     });
     let mut raw = ControlSender::default()
         .encode(
