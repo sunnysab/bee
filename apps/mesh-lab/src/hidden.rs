@@ -3277,6 +3277,8 @@ mod tests {
         Resources {
             reassembly_groups: 0,
             reassembly_reserved_bytes: 0,
+            tls_connections: 0,
+            tls_queued_frames: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 1,
@@ -3309,6 +3311,8 @@ mod tests {
         Resources {
             reassembly_groups: 0,
             reassembly_reserved_bytes: 0,
+            tls_connections: 0,
+            tls_queued_frames: 0,
             neighbors: 2,
             handshakes: 0,
             sessions: 0,

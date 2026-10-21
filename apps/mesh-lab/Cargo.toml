@@ -11,4 +11,5 @@ mesh-path = { path = "../../crates/mesh-path" }
 mimalloc = "0.1.52"
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 libc = "0.2"

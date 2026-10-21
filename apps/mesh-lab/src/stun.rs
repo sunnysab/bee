@@ -164,6 +164,9 @@ impl Node {
         server: SocketAddr,
         now: u64,
     ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
+        if self.tls_only {
+            return Err(Error::Invalid("UDP_BLOCKED"));
+        }
         let local = self
             .sockets
             .get(socket)
