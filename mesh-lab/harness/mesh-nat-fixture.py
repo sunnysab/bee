@@ -882,6 +882,14 @@ def worker_observer(cfg):
     served = {f'{host}:{port:d}': 0 for host, port in cfg['binds']}
     sent = {'same_tuple': 0, 'same_ip_other_port': 0, 'other_ip': 0}
     opens = 0
+    sent_by_side = {side: dict.fromkeys(sent, 0) for side in per_side or {}}
+
+    def filtering_counts():
+        result = {'opens': opens, 'sent': sent, 'sent_total': sum(sent.values())}
+        if per_side is not None:
+            result['sent_by_side'] = sent_by_side
+        return result
+
     try:
         print('ready', flush=True)
         stdin = sys.stdin.buffer
@@ -899,8 +907,7 @@ def worker_observer(cfg):
                     # serving. Anything else on stdin is ignored; EOF still ends the worker.
                     if key == OBSERVER_SNAPSHOT_KEY:
                         print(json.dumps({'event': 'snapshot', 'stun': served,
-                                          'filtering': {'opens': opens, 'sent': sent,
-                                                        'sent_total': sum(sent.values())}}),
+                                          'filtering': filtering_counts()}),
                               flush=True)
                     continue
                 host, port = item.getsockname()[:2]
@@ -938,12 +945,13 @@ def worker_observer(cfg):
                     except OSError:
                         continue
                     sent[label] += 1
+                    if per_side is not None:
+                        sent_by_side[side_of[host]][label] += 1
     finally:
         for sock in sockets.values():
             sock.close()
         print(json.dumps({'event': 'final', 'role': 'observer', 'stun': served,
-                          'filtering': {'opens': opens, 'sent': sent,
-                                        'sent_total': sum(sent.values())}}), flush=True)
+                          'filtering': filtering_counts()}), flush=True)
 
 
 def worker_nat(cfg):

@@ -55,6 +55,8 @@ pub struct Outbound {
     pub epoch: EpochId,
     pub mode: IngressMode,
     pub generation: u32,
+    /// Actual source lease deadline in the Installer's monotonic second domain.
+    pub lease_deadline_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,7 @@ impl Installer {
             epoch: p.epoch,
             mode: p.next_mode.ok_or(Error::Invalid("NO_EGRESS_MODE"))?,
             generation: p.generation,
+            lease_deadline_secs: p.deadline,
         })
     }
 

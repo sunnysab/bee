@@ -43,7 +43,7 @@ CMD_TIMEOUT = 10
 CLEANUP_WAIT = 3
 GRACEFUL_WAIT = 1  # holders exit on stdin EOF long before this
 HOLDER_LIFETIME = EXCHANGE_LIFETIME * 4  # holders also self-exit after this
-MAX_PROCESSES = 14  # shared outer bound: 5 holders + 2 NATs + observer + 2 clients + 3 Actors + witness
+MAX_PROCESSES = 18  # outer bound only: each driver retains its smaller registration/live caps
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 INITIAL_UID_MAP = [(0, 0, 4294967295)]
 CAP_NET_ADMIN = 12
@@ -59,14 +59,14 @@ REPORT_KEYS = (
 
 # Child that creates its own netns, reports pid + inode, then idles until stdin closes
 # (or its own deadline hits, so no holder can outlive the run).
-HOLDER_SOURCE = f"""
+HOLDER_SOURCE = """
 import os, select, sys
 if sys.argv[1] == 'unshare':
     os.unshare(getattr(os, 'CLONE_NEWNET', 0x40000000))
 inode = os.readlink('/proc/self/ns/net')
 sys.stdout.write('%d %s\\n' % (os.getpid(), inode))
 sys.stdout.flush()
-select.select([sys.stdin.buffer], [], [], {HOLDER_LIFETIME})
+select.select([sys.stdin.buffer], [], [], int(sys.argv[2]))
 """
 
 ECHO_SOURCE = f"\nimport json, socket, time\nsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\nsock.bind(('{ADDR_B}', {PORT:d}))\nprint('ready', flush=True)\nsock.settimeout({RECV_TIMEOUT})\ndeadline = time.monotonic() + {EXCHANGE_LIFETIME + QUIET}\nrecv = sent = 0\nlast = time.monotonic()\ntry:\n    while time.monotonic() < deadline:\n        try:\n            data, peer = sock.recvfrom(512)\n        except socket.timeout:\n            # Leave only once the peer went quiet; a live retry cycle keeps us up.\n            if recv and time.monotonic() - last >= {QUIET}:\n                break\n            continue\n        last = time.monotonic()\n        recv += 1\n        sock.sendto(b'echo:' + data, peer)\n        sent += 1\nfinally:\n    sock.close()\nprint(json.dumps({{'role': 'echo', 'sent': sent, 'recv': recv}}))\n"
@@ -282,20 +282,22 @@ def stderr_tail(process):
     return lines[-1] if lines else 'no stderr'
 
 
-def holder_argv():
+def holder_argv(lifetime=HOLDER_LIFETIME):
     """Prefer the stdlib os.unshare; fall back to util-linux `unshare --net`."""
+    if type(lifetime) is not int or not 1 <= lifetime <= 60:
+        raise ValueError('HOLDER_LIFETIME_OUT_OF_RANGE')
     if hasattr(os, 'unshare'):
-        return [sys.executable, '-c', HOLDER_SOURCE, 'unshare']
-    return ['unshare', '--net', sys.executable, '-c', HOLDER_SOURCE, 'keep']
+        return [sys.executable, '-c', HOLDER_SOURCE, 'unshare', str(lifetime)]
+    return ['unshare', '--net', sys.executable, '-c', HOLDER_SOURCE, 'keep', str(lifetime)]
 
 
-def start_netns(fixture, own_inode):
+def start_netns(fixture, own_inode, lifetime=HOLDER_LIFETIME):
     """Start an anonymous netns child; return {process, pid, inode}.
 
     The child reports its own pid and netns inode, so this works whether or not
     `unshare` execs the payload, and never guesses a pid from outside.
     """
-    process = fixture.spawn(holder_argv(), stdin=subprocess.PIPE)
+    process = fixture.spawn(holder_argv(lifetime), stdin=subprocess.PIPE)
     deadline = time.monotonic() + CMD_TIMEOUT
     line = None
     while line is None:
@@ -573,15 +575,19 @@ def self_test():
         failures.append('scope does not describe the two-child, no-default-route fixture')
     if MAX_PROCESSES < 6 or CHALLENGES < 1 or ATTEMPTS < 1:
         failures.append('bounded quantities are not positive')
-    # This is only the shared outer bound. The largest single mode is the M3 dual-NAT
-    # relay cell: 5 holders + 2 NATs + observer + 2 sequential clients + 3 Actors +
-    # witness = 14 registrations (peak 11). Older modes keep their own smaller caps
-    # (ENV 6/6, node-stun 7/6, mesh-pair 8/7) asserted at runtime, so this number can
-    # never widen their budget.
-    if MAX_PROCESSES != 14:
-        failures.append(f'the shared process budget is {MAX_PROCESSES:d} registrations, '
-                        'expected 14 for 5 holders + 2 NATs + observer + 2 clients + '
-                        '3 Actors + witness')
+    # The largest mode is seven holders, three NATs, an observer, three sequential ENV
+    # clients, three Actors and a witness. Legacy driver caps remain 6/7/8 and 05A=14.
+    if MAX_PROCESSES != 18:
+        failures.append('the shared registration ceiling must be 18')
+    if holder_argv()[-1] != '32' or holder_argv(60)[-1] != '60':
+        failures.append('default and explicit holder lifetimes were not pinned')
+    for invalid in (0, 61, True, '60'):
+        try:
+            holder_argv(invalid)
+        except ValueError:
+            pass
+        else:
+            failures.append('an invalid holder lifetime was accepted')
     return failures
 
 

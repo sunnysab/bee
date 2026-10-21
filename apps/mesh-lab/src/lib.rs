@@ -173,6 +173,25 @@ pub struct Received {
     pub packet: Vec<u8>,
 }
 
+/// Read-only, current HopAuth transport behind an ACTIVE source path.
+/// All addresses and the socket come from the same lookup used by DATA transmission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyTransport {
+    pub path: PathId,
+    pub peer: NodeId,
+    pub epoch: EpochId,
+    pub next_hop: NodeId,
+    pub hop_epoch: EpochId,
+    pub generation: u32,
+    pub label: u16,
+    pub socket: usize,
+    pub kind: TransportKind,
+    pub local_addr: SocketAddr,
+    pub remote_addr: SocketAddr,
+    /// Minimum actual Path/tuple lease, in local monotonic milliseconds.
+    pub expires_at: u64,
+}
+
 #[derive(Debug)]
 pub struct Resources {
     pub neighbors: usize,
@@ -1583,6 +1602,65 @@ impl Node {
     pub fn is_active(&self, path: PathId, now: u64) -> bool {
         self.paths.route(path, now / 1000).is_ok()
     }
+    /// Resolve an ACTIVE path to a current, actually validated transport without refreshing it.
+    pub fn path_transport(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
+        let route = self.paths.route(path, now / 1000)?;
+        if !self.trust.member(&self.id())?.data || !self.trust.member(&route.peer)?.data {
+            return Err(Error::Invalid("DATA_DENIED"));
+        }
+        let next = self.trust.member(&route.next)?;
+        if route.next != route.peer && !next.relay {
+            return Err(Error::Invalid("RELAY_DENIED"));
+        }
+        let IngressMode::HopAuth { epoch: hop_epoch } = route.mode else {
+            return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
+        };
+        if self.neighbor_epoch(route.next) != Some(hop_epoch) {
+            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        }
+        if !self.hop_keys.contains_key(&(route.next, hop_epoch)) {
+            return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+        }
+        if !self.sessions.contains_key(&(route.peer, route.epoch)) {
+            return Err(Error::Invalid("SESSION_NOT_FOUND"));
+        }
+        let address = self.endpoint(route.next, now, Some(ipv6))?;
+        let endpoint = self.udp_endpoint(route.next, address)?;
+        let until = self
+            .neighbors
+            .get(&route.next)
+            .and_then(|peer| peer.validated.get(&(endpoint.socket, address)))
+            .copied()
+            .filter(|until| *until > now)
+            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))?;
+        let local_addr = self
+            .sockets
+            .get(endpoint.socket)
+            .ok_or(Error::Invalid("NO_SOCKET"))?
+            .local_addr()?;
+        if local_addr.is_ipv6() != ipv6 || address.is_ipv6() != ipv6 {
+            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+        }
+        Ok(ReadyTransport {
+            path,
+            peer: route.peer,
+            epoch: route.epoch,
+            next_hop: route.next,
+            hop_epoch,
+            generation: route.generation,
+            label: route.label,
+            socket: endpoint.socket,
+            kind: if ipv6 {
+                TransportKind::Udp6
+            } else {
+                TransportKind::Udp4
+            },
+            local_addr,
+            remote_addr: address,
+            expires_at: until.min(route.lease_deadline_secs.saturating_mul(1000)),
+        })
+    }
+
     pub fn send_ip(
         &mut self,
         path: PathId,
@@ -3047,3 +3125,6 @@ mod rebind_lifecycle_tests;
 
 #[cfg(test)]
 mod rebind_race_tests;
+
+#[cfg(test)]
+mod transport_tests;
