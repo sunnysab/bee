@@ -598,6 +598,7 @@ def archive_actor(actor):
     return {'role': actor['role'], 'ready_ok': 'ready' in actor, 'bound': actor.get('bound'),
             'observed': actor.get('observed'), 'direct': actor.get('direct'),
             'neighbor_ready': actor.get('neighbor_ready'), 'paths_ready': actor.get('paths_ready'),
+            **{key: actor.get(key) for key in ('data', 'trigger_a', 'trigger_b', 'post', 'old_source', 'verify')},
             'result': result, 'exit': actor['process'].poll()}
 
 
@@ -632,6 +633,12 @@ def run_protocol(fixture, holders, env, report, started, traces, actors):
                             status='NOT_TESTED' if direct_ready else 'FAIL',
                             reason=None if direct_ready else 'BOUNDED_NEIGHBOR_AUTH_FAILED',
                             neighbor_ready=direct_ready, data_sent=0, data_received=0, payload_verified=0)
+    if not direct_ready:
+        drops = sum(after[r]['counts']['inbound_dropped'] - before[r]['counts']['inbound_dropped']
+                    for r in ('A', 'B'))
+        report['direct']['wire'] = {'nat_filter_drop_packets': drops}
+        report['direct']['reason'] = ('NAT_FILTER_DROP_DURING_CANDIDATE_ATTEMPT' if drops else
+                                      'BOUNDED_AUTH_FAILURE_WITHOUT_NAT_FILTER_DROP')
     if report['require_direct_failure'] and direct_ready:
         raise ProtocolFailure('DIRECT_NEGATIVE_CONTROL_SUCCEEDED')
     if report['require_direct_failure'] and not all(
@@ -712,6 +719,7 @@ def rebind_sequence(actors, nr, trace, report):
     phase(actors, 'post', timeout=5)
     # This is a measured fixture fault interval, not an async-subagent wait: cross the real
     # 3000ms cooldown before sending a valid old-tuple packet, then allow the 5s probe to expire.
+    window_started = time.monotonic()
     for actor in actors.values():
         doc(actor['process'], {'phase': 'old_source'})
     time.sleep(3.1)
@@ -724,6 +732,18 @@ def rebind_sequence(actors, nr, trace, report):
     report['rebind_events']['replay'] = replayed
     for actor in actors.values():
         actor_event(actor, 'old_source', timeout=10)
+    window_ms = round((time.monotonic() - window_started) * 1000)
+    if window_ms < 9000:
+        raise ProtocolFailure('OLD_SOURCE_CONTROLLER_WINDOW_SHORT')
+    report['rebind_events']['controller_window_ms'] = window_ms
+    for role, actor in actors.items():
+        event = actor['old_source']
+        if type(event.get('window_ms')) is not int or event['window_ms'] < 9000 \
+                or type(event.get('steady_samples')) is not int or event['steady_samples'] < 1:
+            raise ProtocolFailure('OLD_SOURCE_ACTOR_WINDOW_SHORT')
+        if role != 'R' and (event.get('remote_addr') != f'{SIDES["R"]["public"]}:{changed["new_port"]}'
+                            or event.get('commits') != 1):
+            raise ProtocolFailure('OLD_SOURCE_STEADY_TUPLE_NOT_PROVEN')
     report['rebind_events']['retired_drop'] = trace.wait_event('retired_drop')
     phase(actors, 'verify', timeout=5)
 
@@ -731,7 +751,6 @@ def rebind_sequence(actors, nr, trace, report):
 def rebind_problems(actors, report):
     errors = []
     mapping = (report.get('rebind_events') or {}).get('mapping') or {}
-    replay = (report.get('rebind_events') or {}).get('replay') or {}
     expected_remote = f'{SIDES["R"]["public"]}:{mapping.get("new_port")}'
     for role in ('A', 'B'):
         actor = actors.get(role) or {}
@@ -760,9 +779,11 @@ def rebind_problems(actors, report):
         if trigger is None:
             errors.append(role + ':REBIND_TRIGGER_NOT_WITNESSED')
         else:
-            incoming = trigger['wire_len'] + (replay.get('bytes', 0) if role == 'A' else 0)
-            if type(stats.get('rebind_probe_bytes')) is not int or stats['rebind_probe_bytes'] > 3 * incoming:
-                errors.append(role + ':REBIND_AMPLIFICATION_CREDIT_EXCEEDED')
+            incoming = stats.get('rebind_credited_bytes')
+            if (type(incoming) is not int or incoming < trigger['wire_len']
+                    or type(stats.get('rebind_probe_bytes')) is not int
+                    or stats['rebind_probe_bytes'] > 3 * incoming):
+                errors.append(role + ':REBIND_AUTHENTICATED_RX_CREDIT_NOT_PROVEN')
     return errors
 
 
@@ -883,10 +904,15 @@ def validate_report(record):
         problems.append('UNKNOWN_STATUS')
     if record.get('scenario_id') != 'hidden_relay' or record.get('profile') not in MATRIX.CELLS:
         problems.append('INVALID_CELL_IDENTITY')
+        return problems
     for key in ('host_network_mutated', 'controlled_public_relay_test_allowed', 'public_deployment_allowed'):
         if record.get(key) is not False:
             problems.append('CLOSED_FLAG_CHANGED: ' + key)
     if record.get('status') == 'PASS':
+        hashes = record.get('source_sha256')
+        if not isinstance(hashes, dict) or not hashes or any(
+                not MATRIX.pair_hex(value, 64) for value in hashes.values()):
+            problems.append('SOURCE_HASHES_INCOMPLETE')
         sent_count, received_count = (18, 17) if record.get('exercise_rebind') else (8, 8)
         profile = record['profile']
         env = record.get('env') or {}
@@ -977,6 +1003,12 @@ def run_cell(profile, *, exercise_rebind=False, require_direct_failure=False):
         report.update(status='FAIL', classification=classification, reason=str(exc))
     finally:
         cleaned = FIXTURE.cleanup(fixture.inner, None)
+        if cleaned.get('interrupted_during_cleanup'):
+            report['operator_interrupted'] = True
+            if report['status'] != 'FAIL':
+                report.update(status='NOT_TESTED', classification='INTERRUPTED', reason='operator interrupted during cleanup')
+            else:
+                report['reason'] = (report.get('reason') or '') + '; operator interrupted during cleanup'
         reader_states = [reader.stop() for reader in traces.values()]
         reader_ok = all(reader_states)
         final_links = FIXTURE.netns_interfaces()

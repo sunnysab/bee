@@ -1161,6 +1161,10 @@ fn rebind_event(
         "remote_changed": measured.rebind.remote_changed,
         "live_candidates": node.resources().rebind_candidates,
         "live_probes": node.resources().rebind_probes,
+        "window_ms": measured.rebind.old_source_ms,
+        "steady_samples": measured.rebind.steady_samples,
+        "credited_bytes": node.stats.rebind_credited_bytes,
+        "probe_bytes": node.stats.rebind_probe_bytes,
     })
 }
 
@@ -1525,6 +1529,7 @@ fn old_source_phase(
     let mut current = before.clone();
     loop {
         let now = pump(node, started).map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+        measured.rebind.steady_samples += 1;
         // A packet queued on this node is business state the old source must not be able to create.
         let inbox = node.resources().inbox;
         if extra.is_none() && inbox > 0 {
@@ -1554,6 +1559,12 @@ fn old_source_phase(
     measured.transport = current.clone();
     measured.rebind.current = current;
     measured.rebind.old_source_ms = now_ms(started).saturating_sub(begin);
+    if measured.rebind.old_source_ms < OLD_SOURCE_MS {
+        return Err(Outcome::Failed(
+            "OLD_SOURCE_SHORT",
+            "the old-source observation was cut short by the process deadline".into(),
+        ));
+    }
     if lost {
         return Err(Outcome::Failed(
             "PATH_TRANSPORT",
@@ -1743,6 +1754,7 @@ struct Rebind {
     remote_changed: bool,
     /// The measured length of the old-source window, not its configured bound.
     old_source_ms: u64,
+    steady_samples: u64,
     /// The trigger frames this endpoint spent that were never delivered as business traffic.
     trigger_dropped: u64,
 }
@@ -1934,6 +1946,11 @@ impl Measured {
         resources: Option<&Resources>,
     ) -> Result<(), (&'static str, String)> {
         let rebind = &self.rebind;
+        require(
+            rebind.old_source_ms >= OLD_SOURCE_MS && rebind.steady_samples > 0,
+            "OLD_SOURCE_SHORT",
+            "the full old-source observation window is missing",
+        )?;
         require(
             self.connection_kind == Some(ConnectionKind::Relayed),
             "REBIND_DIRECT_DENIED",
@@ -2836,6 +2853,7 @@ fn stats_json(stats: &Stats) -> Value {
         "rebind_candidates": stats.rebind_candidates,
         "rebind_probes": stats.rebind_probes,
         "rebind_probe_bytes": stats.rebind_probe_bytes,
+        "rebind_credited_bytes": stats.rebind_credited_bytes,
         "rebind_rejected": stats.rebind_rejected,
         "rebind_commits": stats.rebind_commits,
         "stun_requests": stats.stun_requests,
@@ -3242,6 +3260,7 @@ mod tests {
             current: Some(moved_transport()),
             remote_changed: true,
             old_source_ms: OLD_SOURCE_MS,
+            steady_samples: 1,
             trigger_dropped: 1,
         };
         measured.forwarded = Some(FORWARDED_REBIND);
@@ -3482,6 +3501,16 @@ mod tests {
             assert!(measured.verdict(Some(Role::A)).is_err());
         }
         assert!(counters_contiguous(&[]));
+    }
+
+    #[test]
+    fn an_old_source_window_cut_short_cannot_pass() {
+        let mut measured = passing_rebind();
+        measured.rebind.old_source_ms = OLD_SOURCE_MS - 1;
+        assert!(measured.verdict(Some(Role::A)).is_err());
+        measured.rebind.old_source_ms = OLD_SOURCE_MS;
+        measured.rebind.steady_samples = 0;
+        assert!(measured.verdict(Some(Role::A)).is_err());
     }
 
     #[test]

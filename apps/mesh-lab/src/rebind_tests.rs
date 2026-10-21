@@ -578,3 +578,86 @@ fn rb02_invalid_and_replayed_response() {
         })
     );
 }
+
+#[test]
+fn a_keyless_candidate_cannot_answer_with_another_member_or_a_forged_signature() {
+    let mut nodes = experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    experiment::session(&mut nodes, 0, 2, 0).unwrap();
+    let forward = experiment::path(&mut nodes, &[0, 1, 2], 0).unwrap();
+    experiment::path(&mut nodes, &[2, 1, 0], 0).unwrap();
+    let source = nodes[0].id();
+    let relay = nodes[1].id();
+    let old = nodes[0].addresses().unwrap()[0];
+    let target = nodes[1].addresses().unwrap()[0];
+    let wire = nodes[0]
+        .send_ip(forward, &experiment::ipv4(&[0x66; 880]), 8, None, AT)
+        .unwrap();
+    // Model a dropped original datagram before its receiver committed the Counter.
+    drain(&nodes[1].sockets[0]);
+    let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    observer.set_nonblocking(true).unwrap();
+    for extra in [1, 16] {
+        let mut padded = wire.clone();
+        padded.extend(vec![0x77; extra]);
+        observer.send_to(&padded, target).unwrap();
+        nodes[1].poll(WALL + AT / 1000, AT).unwrap();
+        assert_eq!(nodes[1].rebindings.candidate_count(), 0);
+        assert_eq!(nodes[1].stats.rebind_credited_bytes, 0);
+    }
+    observer.send_to(&wire, target).unwrap();
+    nodes[1].poll(WALL + AT / 1000, AT).unwrap();
+    assert_eq!(nodes[1].rebindings.candidate_count(), 1);
+    assert_eq!(nodes[1].stats.rebind_credited_bytes, wire.len() as u64);
+    let challenge = capture_probe(&observer, &nodes[1], AT);
+    let Payload::Probe {
+        id,
+        path,
+        challenge,
+        candidate,
+    } = challenge
+    else {
+        panic!("probe")
+    };
+    let (family, port, ip) = crate::address_fields(observer.local_addr().unwrap());
+    let ack = Payload::ProbeAck {
+        id,
+        path,
+        challenge,
+        candidate,
+        family,
+        port,
+        ip,
+    };
+    // The observer has its own authorized member key, but not the replayed source's key.
+    let other_member = mesh_core::control::ControlSender::default()
+        .encode(
+            &nodes[2].identity,
+            nodes[2].trust.network,
+            relay,
+            &ack,
+            WALL + AT / 1000,
+        )
+        .unwrap();
+    observer.send_to(&other_member, target).unwrap();
+    nodes[1].poll(WALL + AT / 1000, AT).unwrap();
+    assert_eq!(nodes[1].stats.rebind_commits, 0);
+    assert_eq!(nodes[1].endpoint(source, AT, None).unwrap(), old);
+    let mut forged = other_member;
+    let origin_offset = {
+        let parsed = mesh_wire::envelope::SignedFrame::decode(&forged, 1200).unwrap();
+        parsed.origin_public.as_ptr() as usize - forged.as_ptr() as usize
+    };
+    forged[origin_offset..origin_offset + 32].copy_from_slice(&nodes[0].identity.public());
+    let signature = forged.len() - 64;
+    forged[signature..].fill(0);
+    let checks = nodes[1].stats.signature_checks;
+    observer.send_to(&forged, target).unwrap();
+    nodes[1].poll(WALL + AT / 1000, AT).unwrap();
+    assert_eq!(
+        nodes[1].stats.signature_checks,
+        checks + 1,
+        "the claimed source still needs its Ed25519 signature"
+    );
+    assert_eq!(nodes[1].stats.rebind_commits, 0);
+    assert_eq!(nodes[1].endpoint(source, AT, None).unwrap(), old);
+}

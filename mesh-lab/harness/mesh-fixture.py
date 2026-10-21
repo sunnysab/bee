@@ -23,8 +23,10 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 ADDR_A = '10.77.0.1'
@@ -406,12 +408,25 @@ def delete_link(holder, name):
 
 def cleanup(fixture, holder_a):
     report = {'veth_deleted': None, 'reaped': True, 'parent_links_leaked': [],
-              'final_netns_interfaces': None, 'error': None}
+              'final_netns_interfaces': None, 'error': None, 'interrupted_during_cleanup': False}
+    handlers = {}
+
+    def defer_interrupt(*_args):
+        report['interrupted_during_cleanup'] = True
+
+    # A termination request cannot interrupt the bounded reaping transaction itself.
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, defer_interrupt)
     try:
         teardown(fixture, holder_a, report)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         report['error'] = repr(exc)
         report['reaped'] = False
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
     return report
 
 
@@ -588,6 +603,21 @@ def self_test():
             pass
         else:
             failures.append('an invalid holder lifetime was accepted')
+    # No process exists: this exercises a real signal only while the teardown is stubbed.
+    global teardown
+    original = teardown
+    prior = signal.getsignal(signal.SIGTERM)
+    try:
+        def signal_during_cleanup(_fixture, _holder, _report):
+            os.kill(os.getpid(), signal.SIGTERM)
+        teardown = signal_during_cleanup
+        cleaned = cleanup(Fixture(), None)
+        if not cleaned['interrupted_during_cleanup'] or not cleaned['reaped']:
+            failures.append('a signal interrupted the cleanup transaction')
+        if signal.getsignal(signal.SIGTERM) != prior:
+            failures.append('the cleanup signal handler was not restored')
+    finally:
+        teardown = original
     return failures
 
 

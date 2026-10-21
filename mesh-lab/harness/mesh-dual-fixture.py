@@ -246,6 +246,12 @@ def run():
                                                     else 'INVALID_LAB'), reason=str(exc))
     finally:
         clean = BASE.cleanup(fixture.inner, None)
+        if clean.get('interrupted_during_cleanup'):
+            report['operator_interrupted'] = True
+            if report['status'] != 'FAIL':
+                report.update(status='NOT_TESTED', classification='INTERRUPTED', reason='operator interrupted during cleanup')
+            else:
+                report['reason'] = (report.get('reason') or '') + '; operator interrupted during cleanup'
         readers = [t.stop() for t in traces.values()]
         links = BASE.netns_interfaces()
         complete = bool(clean['reaped'] and clean['error'] is None and all(readers)

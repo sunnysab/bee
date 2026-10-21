@@ -254,6 +254,32 @@ mod tests {
     }
 
     #[test]
+    fn candidate_preview_authenticates_appended_bytes_and_the_fixed_trailing_tag() {
+        let key = key_with_epoch([0x44; 16]);
+        let wire = data_wire(&key, 100, [0x33; 16], 1, 7);
+        let mut auth = ingress_auth(100, [0x33; 16], 1, &key);
+        for extra in [1, 16, 256] {
+            let mut padded = wire.clone();
+            padded.extend(vec![0x77; extra]);
+            assert!(matches!(
+                auth.preview(&padded),
+                Err(Error::Invalid("BAD_HOP_MAC"))
+            ));
+        }
+        let mut reused_tag = wire.clone();
+        reused_tag.extend([0u8; 16]);
+        reused_tag.extend_from_slice(&wire[wire.len() - 16..]);
+        assert!(matches!(
+            auth.preview(&reused_tag),
+            Err(Error::Invalid("BAD_HOP_MAC"))
+        ));
+        assert!(
+            auth.verify(&wire).is_ok(),
+            "invalid tails must not poison the replay window"
+        );
+    }
+
+    #[test]
     fn candidate_preview_never_consumes_replay_or_changes_input() {
         let key = key_with_epoch([0x44; 16]);
         let wire = data_wire(&key, 100, [0x33; 16], 1, 7);

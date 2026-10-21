@@ -157,6 +157,8 @@ pub struct Stats {
     pub rebind_candidates: u64,
     pub rebind_probes: u64,
     pub rebind_probe_bytes: u64,
+    /// Actual whole-wire bytes MAC-checked and credited to an admitted candidate.
+    pub rebind_credited_bytes: u64,
     pub rebind_rejected: u64,
     pub rebind_commits: u64,
     pub stun_requests: u64,
@@ -729,6 +731,10 @@ impl Node {
             },
             now,
         )?;
+        self.stats.rebind_credited_bytes = self
+            .stats
+            .rebind_credited_bytes
+            .saturating_add(bytes.len() as u64);
         // Same mutable transaction as the successful observation: a newly created candidate can no
         // longer appear without its endpoint, and no placeholder is inserted before the candidate.
         // Reaching this error is already excluded by the pure capacity precheck above.

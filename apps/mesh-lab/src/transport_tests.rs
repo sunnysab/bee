@@ -161,3 +161,26 @@ fn management_views_do_not_upgrade_explicit_trusted_lab_paths() {
         Err(Error::Invalid("HOP_AUTH_REQUIRED"))
     ));
 }
+
+#[test]
+fn the_view_uses_absolute_lease_time_at_a_nonzero_uptime() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 10_000).unwrap();
+    let a = nodes[0].id();
+    let b = nodes[1].id();
+    let path = nodes[0].install(vec![a, b], 10, WALL + 10, 10_000).unwrap();
+    pump(&mut nodes, 10_000).unwrap();
+    assert_eq!(
+        nodes[0].paths.route(path, 10).unwrap().lease_deadline_secs,
+        20
+    );
+    assert_eq!(
+        nodes[0]
+            .path_transport(path, false, 10_000)
+            .unwrap()
+            .expires_at,
+        20_000
+    );
+    assert!(nodes[0].path_transport(path, false, 19_999).is_ok());
+    assert!(nodes[0].path_transport(path, false, 20_000).is_err());
+}

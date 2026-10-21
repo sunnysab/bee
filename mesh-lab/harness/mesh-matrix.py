@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -174,6 +175,7 @@ def publish(profile, record):
     # Keep bounded actual facts, not only the producer's summary counts, for independent review.
     proof = ('actors', 'witness', 'namespaces', 'setup', 'direct_wire_trace', 'cold_relay')
     cell['evidence'] = {key: record[key] for key in proof if key in record}
+    cell['operator_interrupted'] = record.get('operator_interrupted') is True
     return cell
 
 
@@ -389,6 +391,8 @@ def direct_pass_problems(record):
     if not non_negative(leg.get('elapsed_ms')):
         problems.append('a direct PASS has no measured elapsed_ms')
     relayed = record.get('relayed') if isinstance(record.get('relayed'), dict) else {}
+    if relayed.get('attempted') is not False:
+        problems.append('a direct-selected cell also claimed a relay DATA attempt')
     for key in ('relay_forwarded', 'relay_session_count'):
         value = relayed.get(key)
         if value is not None and not is_zero(value):
@@ -443,6 +447,8 @@ def pass_problems(record):
     cleanup = record.get('cleanup') if isinstance(record.get('cleanup'), dict) else {}
     if cleanup.get('complete') is not True or not is_zero(cleanup.get('still_running')):
         problems.append('a PASS cell still has a registered child')
+    if hash_problems(record.get('source_sha256')):
+        problems.append('a PASS cell has invalid source digests')
     if not record.get('source_sha256'):
         problems.append('a PASS cell recorded no source hashes')
     if not isinstance(record.get('binary'), dict):
@@ -462,7 +468,7 @@ def pass_problems(record):
 def deep_problems(engine, record):
     try:
         deep = engine.validate_report(record)
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, AssertionError, MemoryError) as exc:
         return [f'engine.validate_report raised {exc!r}']
     if not isinstance(deep, list) or not all(isinstance(item, str) for item in deep):
         return ['engine.validate_report did not return a list of strings']
@@ -473,7 +479,7 @@ def execute(engine, profile):
     try:
         record = engine.run_cell(profile, exercise_rebind=False,
                                  require_direct_failure=False)
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, AssertionError, MemoryError) as exc:
         return None, [f'engine.run_cell raised {exc!r}']
     if not isinstance(record, dict):
         return None, [f'engine.run_cell returned {type(record).__name__}, not an object']
@@ -498,7 +504,7 @@ def settle(profile, record, problems):
         cell.update(status='FAIL', classification=CLEANUP_INCOMPLETE,
                     reason='cleanup did not complete; no later cell may run')
         return cell, False
-    return cell, True
+    return cell, cell.get('classification') != 'INTERRUPTED' and cell.get('operator_interrupted') is not True
 
 
 def base_report(mode):
@@ -535,7 +541,7 @@ def preflight_problems(preflight):
         return []
     try:
         checks, problems = preflight()
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, AssertionError, MemoryError) as exc:
         return [f'the fixture preflight raised {exc!r}']
     if not isinstance(checks, dict):
         return ['the fixture preflight returned no check map']
@@ -552,12 +558,15 @@ def run_matrix(engine, selected, engine_problem=None, preflight=None):
         return halt(report, 'BLOCKED', '; '.join(problems))
     try:
         hashes = engine.source_hashes()
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, AssertionError, MemoryError) as exc:
         return halt(report, 'FAIL', f'the engine could not hash its sources: {exc!r}')
     if not isinstance(hashes, dict) or not hashes or not all(
             isinstance(name, str) and isinstance(value, str)
             for name, value in hashes.items()):
         return halt(report, 'FAIL', 'the engine did not return a source hash map')
+    if hash_problems(hashes) or any(name in hashes and hashes[name] != value
+                                   for name, value in report['source_sha256'].items()):
+        return halt(report, 'FAIL', 'engine source hashes conflict with local measurements')
     report['source_sha256'].update(hashes)
     results = []
     stop = None
@@ -572,12 +581,13 @@ def run_matrix(engine, selected, engine_problem=None, preflight=None):
         cell, may_continue = settle(profile, record, cell_faults)
         results.append(cell)
         if not may_continue:
-            stop = 'an earlier cell did not clean up'
+            stop = ('operator interrupted the matrix' if cell.get('classification') == 'INTERRUPTED' or cell.get('operator_interrupted') is True
+                    else 'an earlier cell did not clean up')
     report['cells'] = results
     status, reason = NAT_FIXTURE.aggregate(results)
     report['status'] = status
     report['reason'] = reason
-    executed = [cell for cell in results if cell['status'] != 'NOT_TESTED']
+    executed = [cell for cell in results if cell.get('cleanup') is not None or started(cell)]
     report['cleanup_complete'] = bool(executed) and all(clean(cell) for cell in executed)
     report['counts'] = counts_for(results)
     report['mesh_protocol_tested'] = any(cell.get('mesh_protocol_tested') is True for cell in results)
@@ -636,7 +646,9 @@ def report_problems(report):
                 problems.append(f'cell {profile!r} passed without a protocol attempt')
             if cell.get('cleanup_complete') is not True:
                 problems.append(f'cell {profile!r} passed without cleanup')
-        elif status == 'NOT_TESTED' and classification == NOT_RUN and cell.get('mesh_protocol_tested') is not False:
+        elif status == 'NOT_TESTED' and classification == NOT_RUN and (
+                cell.get('mesh_protocol_tested') is not False
+                or any(cell.get(key) is not None for key in ('direct', 'relayed', 'cleanup'))):
             problems.append(f'cell {profile!r} claims a test it never ran')
         if status != 'NOT_TESTED' and not clean(cell):
             unclean.append(profile)
@@ -644,7 +656,7 @@ def report_problems(report):
         if len(set(requested)) != len(requested):
             problems.append('profiles_requested repeats a profile')
         ran = [cell.get('profile') for cell in cells
-               if isinstance(cell, dict) and cell.get('status') != 'NOT_TESTED']
+               if isinstance(cell, dict) and (cell.get('status') != 'NOT_TESTED' or started(cell))]
         if [profile for profile in ran if profile not in requested]:
             problems.append('a cell ran that was never requested')
     if unclean and report.get('cleanup_complete') is True:
@@ -665,6 +677,7 @@ def report_problems(report):
             problems.append('mesh_protocol_tested disagrees with the cells')
         if report.get('status') == 'PASS' and not all_passed:
             problems.append('the matrix claims PASS without 18 passing cells')
+    problems.extend(hash_problems(report.get('source_sha256')))
     counts = report.get('counts')
     if not isinstance(counts, dict):
         problems.append('counts is not an object')
@@ -751,9 +764,8 @@ def refused_record(profile):
     """The engine refused before any child existed: nothing ran, nothing to clean."""
     record = direct_record(profile)
     record.update(status='NOT_TESTED', classification='NOT_RUN',
-                  connection_kind=None, mesh_protocol_tested=False,
-                  direct=stub_leg(status='NOT_TESTED'),
-                  relayed=stub_leg(status='NOT_TESTED'),
+                  connection_kind=None, mesh_protocol_tested=False, env=None,
+                  direct=None, relayed=None,
                   cleanup=None, cleanup_complete=False, source_sha256={},
                   binary=None, connection_established_ms=None,
                   witness_verdict=None)
@@ -1061,7 +1073,7 @@ def stop_checks(failures):
            'a refused cell stopped the sweep')
     expect(failures, report['cells'][0]['status'] == 'NOT_TESTED',
            'a refused cell was upgraded or downgraded')
-    expect(failures, report['cells'][0]['direct']['status'] == 'NOT_TESTED',
+    expect(failures, report['cells'][0]['direct'] is None,
            'a refused cell filled a template leg status')
     expect(failures, report['status'] == 'NOT_TESTED',
            'a partially refused run is not NOT_TESTED')
@@ -1133,11 +1145,39 @@ def input_checks(failures):
         failures.append('self-test: the CLI accepted --cell with --self-test')
 
 
+def source_hash_checks(failures):
+    conflict = StubEngine({}, hashes={'mesh-matrix.py': '0' * 64})
+    report = run_matrix(conflict, CELLS)
+    expect(failures, report['status'] == 'FAIL' and conflict.calls == [],
+           'an engine replaced a locally measured source hash')
+    value = direct_record(CELLS[0])
+    value['relayed']['attempted'] = True
+    expect(failures, direct_pass_problems(value) != [],
+           'a direct cell counted an unused relay DATA attempt')
+
+
+def interruption_checks(failures):
+    current = direct_record(CELLS[0])
+    current.update(status='NOT_TESTED', classification='INTERRUPTED', connection_kind=None,
+                   reason='operator interrupted during real protocol work')
+    current['direct'] = stub_leg(status='FAIL', sent=0, received=0, verified=0)
+    engine = StubEngine({CELLS[0]: current, CELLS[1]: direct_record(CELLS[1])})
+    report = run_matrix(engine, CELLS[:2])
+    expect(failures, engine.calls == [(CELLS[0], False, False)],
+           'the matrix continued after an operator interruption')
+    expect(failures, report['status'] == 'NOT_TESTED' and report['cleanup_complete'] is True,
+           'a cleaned interrupted cell lost its NOT_TESTED or cleanup proof')
+    expect(failures, report['mesh_protocol_tested'] is True,
+           'the interrupted cell lost its actual protocol attempt')
+    expect(failures, report_problems(report) == [],
+           'the interrupted matrix produced invalid schema')
+
+
 def self_test():
     failures = []
     for check in (direct_matrix_checks, relay_matrix_checks, guard_checks,
                   engine_gate_checks, partial_checks, stop_checks, report_checks,
-                  input_checks):
+                  input_checks, interruption_checks, source_hash_checks):
         try:
             check(failures)
         except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
@@ -1164,6 +1204,7 @@ def check_mode(parser, args):
 
 
 def main(argv):
+    signal.signal(signal.SIGTERM, interrupted)
     parser = build_parser()
     args = parser.parse_args(argv)
     check_mode(parser, args)
@@ -1187,6 +1228,10 @@ def main(argv):
         report['reason'] = '; '.join(part for part in parts if part)
     print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT[report['status']]
+
+
+def interrupted(*_args):
+    raise KeyboardInterrupt
 
 
 if __name__ == '__main__':
