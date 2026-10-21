@@ -1,0 +1,91 @@
+# ADR-0009：M5 可信发现、有界链路状态与自治路径控制
+
+状态：冻结组件接口与记录ABI；集成、独立审查、物理机及完整M5 Gate尚未通过。基线：da6de2a6e3dea4bbfac17aff78fbf64b938ffafb。
+
+## 目的与不变量
+
+M4正式结项，不因后续尚缺物理机/生产PKI/长期压力而撤销PASS。M5实现身份与少量引导即可发现、认证、传播拓扑和自动安装既有Path，不引入BGP/DHT、固定中心控制服务器、M6或数据聚合。12B DATA、E2E密钥/Counter/nonce/Epoch、Label生命周期、HopAuth与既有Cookie门禁冻结。
+
+历史审计：ADR-0001的控制/Path所有权、0003的STUN“观测不授权”、0004的READY视图、0006/0008的预算与安全接线继续有效。现有agent笔记只覆盖E4/重绑定/实验，不含自治成员授权或链路数据库；部分重叠只互链，不重写历史。
+
+## 授权：离线Authority Ticket，不是中心控制服务器
+
+NetworkID与一组最多4个本地固定Authority Ed25519公钥来自受信配置；Authority可以离线签Ticket，不要求运行服务。Bootstrap是普通可替换Mesh成员，只提供入口/公开材料；其离线不撤销已建立Mesh。收到Gossip不能自行获得成员、DATA或Relay权限。
+
+Ticket为固定189B，所有整数大端：
+
+```text
+MTK1[4] | NetworkID[32] | IssuerPublic[32] | SubjectPublic[32]
+| Revision:u64 | NotBefore:u64 | Expires:u64 | Flags:u8 | Signature[64]
+```
+
+签名输入为 `"mesh-membership-v1\0" || 前125B`。Flags bit0=Relay、bit1=DATA、bit2=Revoked，其余拒绝；撤销时两个权限位必须0。Revision非0，`NotBefore <= wall < Expires`，有效区间最多3600秒；Issuer必须在本地Authority集合，Subject导出NodeID，不能拿Endpoint充身份。所有长短/尾字节/错网/未知位/签名/权限不一致均拒绝。
+
+每网络最多128个成员+撤销高水位槽。相同revision只允许相同Ticket幂等且不续期限；更低revision拒绝，同revision不同内容拒绝。过期/撤销不抹掉高水位，不靠驱逐活槽重置授权。表满失败关闭。只有经Authority与签名持有者校验后才同步既有Trust角色；撤销立即调用既有Node撤权，并使对应拓扑/候选/Path失效。
+
+## 身份、Endpoint Hint与候选
+
+NodeID=现有Ed25519域分离哈希，与NAT地址/端口分离。Endpoint Hint仅为有界待探测地址，不是活邻接；不得直接写Hop key、Session、validated或Label。MVP自动拨号只用UDP；TLS/WSS可用性不从一个Hint推断，已有M4 TLS安全机制不放宽。
+
+Hint固定22B：`Family:u8(4/6) | Transport:u8(1=UDP,2=TLS) | Port:u16 | Address[16] | Priority:u16`。IPv4地址前12B必须0；IPv6 mapped别名不用于绕过族/范围限制。端口非0，拒绝unspecified/multicast/broadcast/本机自身tuple，按现有NetScope限制loopback或owned私网/ULA，ControlledPublic继续关闭。每Node最多4个去重Hint。
+
+候选最多128个peer×4，按signed Node Record sequence替换；重复不能续期/重置探测信用。全局最多8次自动尝试/秒、每peer至少2秒冷却、每Hint每版本最多3次，不因网络错误无限发包。所有成功都必须走现有Cookie→Neighbor Noise→双方READY/可达确认，随后才产生本地已验证Link声明。真实STUN/PROBE_ACK观测可以进入自己的Hint，不授予对方身份或可达性。候选更新不重置业务Session/Counter。
+
+## 独立签名记录ABI
+
+记录是可缓存、不可重编码修改的公共对象；可由别的已认证邻居转发，但签名Origin不变。固定前缀95B，尾部签名64B，总长最大800B：
+
+```text
+M5R1[4] | Kind:u8(1=Node,2=Link) | NetworkID[32] | OriginPublic[32]
+| Sequence:u64 | Issued:u64 | Expires:u64 | PayloadLen:u16 | Payload | Signature[64]
+```
+
+签名输入 `"mesh-topology-v1\0" || 除Signature外全部字节`。Sequence非0，对每个逻辑record key比较，绝不以Gossip高水位错误拒绝乱序RPC。最长记录TTL30秒，未来倾斜最多5秒；签发到过期边界精确检查，接收时转换为剩余期限的单调deadline，重复不续期。未知kind、长度、flags/transport、错网、签名、越权、过期/重放/同序异文均拒绝。
+
+Node Payload：`NoiseStatic[32] | BootID[16] | Features:u64 | RelayEnabled:u8 | Ticket[189] | HintCount:u8 | Hints[count]`。BootID非0，重启重新随机；Ticket.Subject必须等于Origin，RelayEnabled不能越过Ticket.Relay授权。Features是能力，不授予权限。
+
+Link Payload：`NeighborID[32] | BootID[16] | PeerBootID[16] | NeighborNoiseHash[32] | Status:u8(1=Up,2=Down) | Transport:u8(1=Udp4,2=Udp6,3=TcpTls4,4=TcpTls6) | Cost:u32`。所有ID/hash非0，Cost 1..1000000，不能声明self-loop。
+
+有效图只接受双方当前Node Record及Ticket有效、双向Link Up、transport一致、两端boot互相匹配、相同已完成Neighbor Noise transcript hash的边。单方声称“A可连B”不能入图。公开hash不是Hop key或业务Session key。对端成员串通仍可拒绝服务；任何Path最终还必须由链上每个Node再次验证本地真实邻接、ACL、当前Hop Epoch与READY，不能凭远端声明激活Label。
+
+最多128个Node Record、每origin最多16个Link逻辑槽、全局2048个Link槽；原始记录总长受800B界，另有固定高水位/元数据预算。过期删除活内容但不驱逐仍需保留的防重放水位；容量满失败关闭，不为网络输入按NodeID/Sequence扩大数组。拓扑、目录、Gossip队列与规划临时图预留总量在集成时计入Node内存Gate，不能只证明单表有界。
+
+## CONTROL承载、引导与防重放持久性
+
+计划新增MCTL消息0x12 `AUTONOMY_RECORD`（单个记录，u16长度+record+原有扩展长度），定向发送给已认证直接邻居，外层签名者必须等于实际ingress；内部Record再按原Origin验签/授权。外层不是成员授权器。洪泛/反熵队列最多64个记录、去重、有界转发次数和每秒额度，禁止ACK风暴与无限扇出。
+
+计划注册关键TLV0x8006，SIGNAL1可携带本机Ticket，先完成原无状态Cookie，再验证Authority Ticket和该Subject的原始外层签名，之后才提交Trust/Noise状态。Ticket缺失时保留M4静态Trust路径；未知关键项失败关闭，不修改Noise prologue/Split。单独收到Node Record不授权；可携带的Ticket仍必须独立通过Authority检查，不能以Record的自签替代。
+
+记录Sequence必须跨相同身份重启单调。集成前实现与NodeID/NetworkID绑定的本地序号journal，使用进程级文件锁和先持久化预留区间再签发，崩溃可烧号不可重用；CONTROL持久身份的发送序号也不能悄悄重置。没有可靠journal或身份恢复条件时只能报告受控重启组件，不声称物理进程重启验收。BootID只区分运行实例，不能用随机boot逃逸旧Sequence/撤销水位。
+
+## 规划与Path控制
+
+Planner只接受已授权/已确认图：端点DATA授权、中间跳Relay授权，路径最多8个Node。先最小cost直连/多跳，再计算避开主路径内部Relay的备用路径；直连备用要排除主边而非空排除集。保留首跳可用IPv4/IPv6集合，不能为规划复制E2E Session/Counter。
+
+Controller是唯一运行时集成者：根据拓扑设置本地控制next-hop，经真实E2E Noise后调用已有Installer.install，只有PATH_READY路径才进入PathManager。周期续租/失效/撤销走既有状态机。变化/重启只产生新PathID或严格对应generation的通知，旧记录、旧ABORT、旧候选不得复活旧Label。路径/流/失败冷却/在建事务/诊断队列都有硬上限。M5不实现单流带宽聚合。
+
+## 文件所有权与阶段门禁
+
+本任务为multi-seam，父独占共享CONTROL/Node/Session/Path状态机；子代理仅read/edit/write明确文件，reviewer仅read，禁止搜索/Shell/嵌套代理；父执行命令并提交。全部搜索只在当前仓库及下列明确worktree，不扫描主目录。
+
+| Lane | Worktree | 唯一写文件/边界 | 下一验收 |
+|---|---|---|---|
+| A | /tmp/bee-m5-membership | core/membership.rs、core/discovery.rs | Ticket/撤销/有界候选纯组件 |
+| B | /tmp/bee-m5-topology | core/topology.rs | 记录编码/签名/重放/双向链路图纯组件 |
+| C | /tmp/bee-m5-routing | path/routing.rs | 模拟已确认图的直连、多跳、备用和ACL |
+| D | /tmp/bee-m5-review | 只读ADR/组件/集成 | 独立安全审查与负例建议 |
+| E | /tmp/bee-m5-physical | docs/m5-physical.md、scripts/m5-physical.py | 物理机inventory/安全预检方案，不自造外部机器 |
+| Parent | 当前主树 | 共享接口注册、CONTROL/Node/序号journal、集成、Gate和证据 | M5-00→01/02→03→04→05→06 |
+
+M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后接线。真实故障恢复固定10轮，大型fuzz/ASan集中稳定集成和最终Gate，不重复M4历史验收。
+
+三台真实物理机的受控私有SSH inventory、主机归属与网络修改权限尚未提供，物理预检与物理业务Gate单独BLOCKED，不能用namespace冒充。M5可以隔离开发，但M5全量Gate在所有必要事项（包括物理试验）通过前不能PASS，也不进入M6。公网两个许可始终false。
+
+## 备选与后果
+
+- 固定中心配置全网最简单，但违背自治/引导离线要求，拒绝；离线Authority只是授权信任根，不是在线控制器。
+- 直接采信单方签名Link省一次确认，但签名不等于可达，拒绝；双向声明和最终每跳真实Installer Gate都必须保留。
+- BGP/DHT更利于大规模互联，但本轮无必要，选择有界链路状态和本地规划。
+- 随机BootID代替持久Sequence实现简单，却会允许重启/旧记录重放，拒绝；无持久序号条件必须如实BLOCKED。
+
+代价是有限缓存与签名验证成本；容量到限、过期、短暂不一致均可失败关闭。静态授权上限、时钟合理同步、生产身份存储/PKI、物理网络与长期稳定性须分别验收，不借M4或纯组件PASS填满M5。
