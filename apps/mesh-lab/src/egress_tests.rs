@@ -52,7 +52,9 @@ fn prefer_family(nodes: &mut [Node], a: usize, b: usize, v6: bool) {
             *until = 0;
         }
     }
-    neighbor.validated.retain(|(_, address), _| address.is_ipv6() == v6);
+    neighbor
+        .validated
+        .retain(|(_, address), _| address.is_ipv6() == v6);
 }
 
 /// Installs under an explicit proposal and reports the Path only if it really became ACTIVE.
@@ -124,9 +126,7 @@ fn both_declared_families_cap_the_whole_chain_at_1452() {
     assert!(propose(&mut nodes, &[0, 1, 2], 1472, 0).is_none());
     let p = propose(&mut nodes, &[0, 1, 2], 1452, 10).unwrap();
     let packet = ip(1408, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(true), 10)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 10).unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1452]);
     pump(&mut nodes, 10).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
@@ -210,7 +210,10 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
     let frames = wire(&nodes[0], p, &ip(1428, false), 1472, 10);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1472);
-    let before = (nodes[0].stats.udp_sent_frames, nodes[0].stats.wire_sent_data);
+    let before = (
+        nodes[0].stats.udp_sent_frames,
+        nodes[0].stats.wire_sent_data,
+    );
     emit(&mut nodes, 0, p, &frames[0], 10).unwrap();
     assert_eq!(
         (
@@ -271,7 +274,10 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     assert_eq!(over[0].len(), 1453);
     emit(&mut nodes, 0, p, &over[0], 20).unwrap();
     pump(&mut nodes, 20).unwrap();
-    assert_eq!(nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"), Some(&1));
+    assert_eq!(
+        nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+        Some(&1)
+    );
     assert_eq!(nodes[1].stats.forwarded, 1);
     assert_eq!(nodes[1].stats.wire_sent_data, 1);
     assert!(nodes[2].receive_ip().is_none());
@@ -293,14 +299,52 @@ fn an_inner_ipv6_1280_fragments_over_an_ipv6_1280_underlay() {
     session(&mut nodes, 0, 1, 0).unwrap();
     let p = propose(&mut nodes, &[0, 1], 1232, 0).unwrap();
     let packet = ip(1280, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(true), 10)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 10).unwrap();
     // 1232 - 44 = 1188 payload ceiling: 1176 + 104 chunk bytes, whole frames 1232B and 160B.
-    assert_eq!(
-        frames.iter().map(Vec::len).collect::<Vec<_>>(),
-        [1232, 160]
-    );
+    assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1232, 160]);
     pump(&mut nodes, 10).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+}
+
+#[test]
+fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    for (a, b) in [(0, 1), (1, 0)] {
+        declare(&mut nodes, a, b, false, 1500).unwrap();
+    }
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let ab = propose(&mut nodes, &[0, 1], 1452, 0).unwrap();
+    let ba = propose(&mut nodes, &[1, 0], 1452, 0).unwrap();
+    let packet = ip(1280, true);
+    assert_eq!(
+        nodes[0].send_packet(ab, &packet, 8, None, 0).unwrap().len(),
+        1
+    );
+    pump(&mut nodes, 0).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    let source = nodes[0].id();
+    let epoch = nodes[1].session_epoch(source).unwrap();
+    let old = nodes[0].sockets[0].try_clone().unwrap();
+    let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    let address = replacement.local_addr().unwrap();
+    assert_ne!(address, old.local_addr().unwrap());
+    nodes[0].sockets[0] = replacement;
+    // A conservative authenticated trigger can pay for the existing B1 reachability challenge.
+    nodes[0]
+        .send_ip(ab, &ip(900, false), 8, None, 1000)
+        .unwrap();
+    pump(&mut nodes, 1000).unwrap();
+    assert_eq!(nodes[1].stats.rebind_commits, 1);
+    assert_eq!(nodes[1].endpoint(source, 1000, None).unwrap(), address);
+    assert_eq!(nodes[1].session_epoch(source), Some(epoch));
+    let frames = nodes[1].send_packet(ba, &packet, 8, None, 1001).unwrap();
+    assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
+    pump(&mut nodes, 1001).unwrap();
+    assert_eq!(nodes[0].receive_ip().unwrap().packet, packet);
+    let hops = vec![nodes[1].id(), source];
+    assert!(matches!(
+        nodes[1].install_with_budget(hops, 60, 1452, WALL + 1, 1001),
+        Err(Error::Invalid("PATH_MTU_EXCEEDED"))
+    ));
 }
