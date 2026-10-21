@@ -249,7 +249,8 @@ def run():
         if clean.get('interrupted_during_cleanup'):
             report['operator_interrupted'] = True
             if report['status'] != 'FAIL':
-                report.update(status='NOT_TESTED', classification='INTERRUPTED', reason='operator interrupted during cleanup')
+                report.update(status='NOT_TESTED', classification='INTERRUPTED',
+                              reason=((report.get('reason') + '; ') if report.get('reason') else '') + 'operator interrupted during cleanup')
             else:
                 report['reason'] = (report.get('reason') or '') + '; operator interrupted during cleanup'
         readers = [t.stop() for t in traces.values()]

@@ -496,10 +496,12 @@ def settle(profile, record, problems):
         # The engine raised or returned garbage: whether it cleaned up is unknown.
         return fail_cell(profile, INVALID_RECORD, '; '.join(problems)), False
     cell = publish(profile, record)
+    interrupted = record.get('classification') == 'INTERRUPTED' or record.get('operator_interrupted') is True
     if problems:
         cell.update(status='FAIL', classification=INVALID_RECORD,
-                    reason='; '.join(problems))
-        return cell, clean(cell)
+                    reason=('operator interrupted; ' if interrupted else '') + '; '.join(problems),
+                    operator_interrupted=interrupted)
+        return cell, clean(cell) and not interrupted
     if not clean(cell):
         cell.update(status='FAIL', classification=CLEANUP_INCOMPLETE,
                     reason='cleanup did not complete; no later cell may run')
@@ -1171,6 +1173,14 @@ def interruption_checks(failures):
            'the interrupted cell lost its actual protocol attempt')
     expect(failures, report_problems(report) == [],
            'the interrupted matrix produced invalid schema')
+    malformed = dict(current, direct=dict(current['direct'], elapsed_ms=True))
+    engine = StubEngine({CELLS[0]: malformed, CELLS[1]: direct_record(CELLS[1])})
+    report = run_matrix(engine, CELLS[:2])
+    expect(failures, len(engine.calls) == 1 and report['status'] == 'FAIL',
+           'a malformed interrupted cell resumed the matrix')
+    expect(failures, report['cells'][0].get('operator_interrupted') is True,
+           'an invalid record lost its original interruption')
+
 
 
 def self_test():
