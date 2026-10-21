@@ -64,8 +64,8 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 - **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，隔离重绑定、完整[G-S1](docs/gs1-implementation.md)与独立增量技术复核已通过，但真实公网压力和正式外部安全审计仍未完成。不能把已认证邻接等同于无条件中继授权。
 - 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
 - 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
-- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。尚无产品级自动拓扑/Gossip、外层TCP/TLS/WSS、业务TUN、PMTU/分片、DNS/服务/联邦或单流聚合；[M4目前仅完成准入评估](docs/m4-readiness.md)。
-- 小 IP 报文实验使用1200B UDP上限；不承诺1280B IPv6 overlay 在1280B underlay透明工作。
+- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片和TCP/TLS实验组件，但[M4最终Gate因旧安全负例回归而停工](docs/m4-implementation.md#停工收口m4-gate-fail未签发完整m4通过)；尚无产品级自动拓扑/Gossip、WSS、动态PMTUD、DNS/服务/联邦或单流聚合。
+- 默认UDP预算仍1200B；隔离M4组件已验证1280B IPv6 inner在underlay1280下通过端到端分片传输，但整体M4未验收通过。
 - 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
 - 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
 
