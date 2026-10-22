@@ -2037,6 +2037,35 @@ impl Node {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    fn retire_peer_business(&mut self, peer: NodeId, wall: u64, now: u64) {
+        self.sessions.retain(|(owner, _), _| *owner != peer);
+        self.preferred.remove(&peer);
+        self.handshakes
+            .retain(|_, h| h.mode != Mode::EndToEnd || h.peer != peer);
+        self.reassembler.remove_peer(peer);
+        self.inbox.retain(|r| r.peer != peer);
+        self.challenges.retain(|_, c| c.peer != peer);
+        self.responses.retain(|(origin, _), _| *origin != peer);
+        let paths = &self.paths;
+        self.pending.retain(|_, p| {
+            let Ok(f) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else {
+                return false;
+            };
+            f.recipient != &peer
+                && mesh_core::identity::node_id(f.origin_public) != peer
+                && !Payload::decode(f.header.message_type, f.payload)
+                    .ok()
+                    .and_then(|p| p.path())
+                    .is_some_and(|(id, _)| paths.contains_hop(id, peer))
+        });
+        for effect in self.paths.invalidate(peer, now / 1000) {
+            if self.effects(vec![effect], None, wall, now).is_err() {
+                self.stats.control_errors += 1;
+            }
+        }
+    }
+
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() && peer == self.id() {
@@ -2584,8 +2613,28 @@ impl Node {
                 // candidate lives in `endpoints` with a zero deadline, so reading that table here
                 // would let it skip the PathChallenge and become a verified transport.
                 if initial && !dynamic && !self.neighbors[&peer].configured.contains(&address) {
-                    self.replay.forget(&envelope);
-                    return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
+                    #[cfg(target_os = "linux")]
+                    let reintroduce = self.enrollment.is_some()
+                        && matches!(
+                            &envelope.payload,
+                            Payload::Signal {
+                                mode: Mode::NeighborAuth,
+                                step: 1,
+                                ticket: Some(_),
+                                ..
+                            }
+                        );
+                    #[cfg(not(target_os = "linux"))]
+                    let reintroduce = false;
+                    if !reintroduce {
+                        self.replay.forget(&envelope);
+                        return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
+                    }
+                    // Cookie, Subject signature, authority and replay passed; still no live tuple/Hop.
+                    self.mark_down(peer, wall, now);
+                    let n = self.neighbors.get_mut(&peer).expect("known peer");
+                    n.configured = BTreeSet::from([address]);
+                    n.endpoints = BTreeMap::from([(address, 0)]);
                 }
                 if dynamic {
                     if self.neighbors.len() >= self.limits.neighbors || self.routes.len() >= 4096 {

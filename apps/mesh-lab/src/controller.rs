@@ -491,4 +491,124 @@ mod tests {
         assert_eq!(n.resources().paths, 0);
         assert_eq!(n.session_count(), 0);
     }
+    #[test]
+    fn a_fresh_local_context_rejoins_on_a_new_socket_and_replaces_old_business_epochs() {
+        let mut lab = Lab::with_relay_data(3, false);
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        lab.nodes[1].connect_mesh(b).unwrap();
+        lab.pump(0, 5000);
+        let epoch = lab.nodes[1].session_epoch(b).unwrap();
+        assert!(!lab.nodes[1].mesh_paths(b, 5000).is_empty());
+        let old = lab.nodes.pop().unwrap();
+        let ticket = old.enrollment.as_ref().unwrap().own.clone();
+        let old_boot = old.mesh_topology(WALL + 5, 5000).unwrap().nodes[&b].boot;
+        let old_record = old
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .records(WALL + 5, 5000)
+            .into_iter()
+            .find(|r| r.id() == b && matches!(r.body, mesh_core::topology::Body::Node { .. }))
+            .unwrap();
+        let Node {
+            identity,
+            enrollment,
+            sockets,
+            ..
+        } = old;
+        drop(enrollment);
+        let mut fresh = Node::bind_member(
+            identity,
+            crate::enrollment::Config {
+                ticket,
+                authorities: vec![lab.root.public()],
+                sequence_file: lab.dir.join("2"),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            NetScope::LoopbackLab,
+            crate::Limits::default(),
+            WALL + 5,
+            5000,
+        )
+        .unwrap();
+        assert_ne!(
+            fresh.addresses().unwrap()[0],
+            sockets[0].local_addr().unwrap()
+        );
+        drop(sockets);
+        assert_eq!(fresh.id(), b);
+        assert_eq!(fresh.session_count(), 0);
+        let rt = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
+        let addr = lab.nodes[0].addresses().unwrap();
+        fresh.add_bootstrap(rt, addr, WALL + 5, 5000).unwrap();
+        lab.nodes.push(fresh);
+        lab.pump(5025, 14_000);
+        let graph = lab.nodes[1].mesh_topology(WALL + 14, 14_000).unwrap();
+        assert_ne!(
+            graph.nodes[&b].boot, old_boot,
+            "stats={:?}",
+            lab.nodes[0].stats
+        );
+        assert_ne!(lab.nodes[1].session_epoch(b), Some(epoch));
+        assert!(
+            !lab.nodes[1].mesh_paths(b, 14_000).is_empty(),
+            "source={:?} relay={:?} target={:?}",
+            lab.nodes[1].stats,
+            lab.nodes[0].stats,
+            lab.nodes[2].stats
+        );
+        lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 14_000)
+            .unwrap();
+        lab.pump(14_025, 14_200);
+        let got = lab.nodes[2].receive_ip().unwrap();
+        assert_eq!(got.peer, a);
+        assert_ne!(got.epoch, epoch);
+        let ingress = lab.nodes[0].id();
+        assert!(
+            lab.nodes[1]
+                .receive_autonomy(ingress, &old_record.encode().unwrap(), WALL + 14, 14_200)
+                .is_err()
+        );
+        // A local-context test, not evidence of process restart or physical host recovery.
+    }
+    #[test]
+    fn new_boot_retires_business_keys_even_after_the_old_live_node_record_expired() {
+        let mut lab = Lab::new(3);
+        let b = lab.nodes[2].id();
+        let ingress = lab.nodes[0].id();
+        lab.nodes[1].connect_mesh(b).unwrap();
+        lab.pump(0, 5000);
+        let epoch = lab.nodes[1].session_epoch(b).unwrap();
+        let e = lab.nodes[1].enrollment.as_mut().unwrap();
+        let mut record = e
+            .autonomy
+            .topology
+            .records(WALL + 5, 5000)
+            .into_iter()
+            .find(|r| r.id() == b && matches!(r.body, mesh_core::topology::Body::Node { .. }))
+            .unwrap();
+        e.autonomy.topology.expire(WALL + 40, 40_000);
+        assert!(e.autonomy.topology.known_boot(&b).is_some());
+        if let mesh_core::topology::Body::Node { boot, .. } = &mut record.body {
+            *boot = [29; 16];
+        }
+        let new = mesh_core::topology::Record::sign(
+            record.body,
+            &lab.nodes[2].identity,
+            [7; 32],
+            100_000,
+            WALL + 40,
+            WALL + 60,
+        )
+        .unwrap();
+        lab.nodes[1]
+            .receive_autonomy(ingress, &new.encode().unwrap(), WALL + 40, 40_000)
+            .unwrap();
+        assert!(!lab.nodes[1].sessions.contains_key(&(b, epoch)));
+        assert!(lab.nodes[1].session_epoch(b).is_none());
+    }
 }

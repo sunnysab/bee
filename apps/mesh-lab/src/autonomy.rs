@@ -45,6 +45,8 @@ pub(crate) struct State {
     bootstrap: BTreeSet<NodeId>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
+    observed_hops: BTreeMap<NodeId, mesh_core::EpochId>,
+    dial_after: BTreeMap<NodeId, u64>,
     queue: VecDeque<Flood>,
     output: Bucket,
     next_publish: u64,
@@ -77,6 +79,8 @@ impl State {
             bootstrap: BTreeSet::new(),
             boot: mesh_core::random()?,
             links: BTreeMap::new(),
+            observed_hops: BTreeMap::new(),
+            dial_after: BTreeMap::new(),
             queue: VecDeque::new(),
             output: Bucket::new(32, 32),
             next_publish: 0,
@@ -179,6 +183,8 @@ impl Node {
         let s = &mut e.autonomy;
         s.topology.remove_member(peer);
         s.directory.remove(&peer);
+        s.observed_hops.remove(&peer);
+        s.dial_after.remove(&peer);
         s.links.retain(|(id, _), _| *id != peer);
         if peer == own {
             s.queue.clear();
@@ -273,6 +279,16 @@ impl Node {
         if id == self.id() {
             return Ok(());
         }
+        if !self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .autonomy
+            .topology
+            .check_sequence(&record)?
+        {
+            return Ok(());
+        }
         if let Body::Node {
             ticket,
             boot,
@@ -292,20 +308,21 @@ impl Node {
             {
                 return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
             }
-            let old_boot = self
-                .mesh_topology(wall, now)
-                .and_then(|g| g.nodes.get(&id).map(|n| n.boot));
+            let s = &self.enrollment.as_ref().expect("enabled").autonomy;
+            let old_boot = s.topology.known_boot(&id);
+            let old_hop = s.observed_hops.get(&id).copied();
             self.admit_member_ticket(ticket.clone(), wall, now)?;
             if old_boot.is_some_and(|old| old != *boot) {
-                // A new run never inherits this process's old peer Session/Hop/Label context.
-                self.revoke_member(id, wall, now);
-                self.trust.add(
-                    ticket.claims.subject,
-                    ticket.claims.relay,
-                    ticket.claims.data,
-                );
+                let fresh = self
+                    .neighbor_epoch(id)
+                    .is_some_and(|epoch| Some(epoch) != old_hop);
+                self.retire_peer_business(id, wall, now);
+                if !fresh {
+                    self.mark_down(id, wall, now);
+                }
             }
         }
+        let observed_hop = self.neighbor_epoch(id);
         let e = self
             .enrollment
             .as_mut()
@@ -319,6 +336,13 @@ impl Node {
         }
         e.autonomy.accepted += 1;
         if let Body::Node { endpoints, .. } = &record.body {
+            if let Some(epoch) = observed_hop {
+                e.autonomy.observed_hops.insert(id, epoch);
+            }
+            e.autonomy
+                .dial_after
+                .entry(id)
+                .or_insert(now.saturating_add(1000));
             if e.autonomy.bootstrap.remove(&id) {
                 e.autonomy.directory.remove(&id);
             }
@@ -631,6 +655,16 @@ impl Node {
         excluded.extend(self.trust.members.keys().copied().filter(|peer| {
             self.check_member_lease(*peer, now, false).is_err()
                 || (self.id() > *peer
+                    && now
+                        < self
+                            .enrollment
+                            .as_ref()
+                            .expect("enabled")
+                            .autonomy
+                            .dial_after
+                            .get(peer)
+                            .copied()
+                            .unwrap_or(0)
                     && !self
                         .enrollment
                         .as_ref()
@@ -667,7 +701,19 @@ impl Node {
                 .autonomy
                 .bootstrap
                 .contains(&peer);
-            if !bootstrap && self.id() > peer {
+            if !bootstrap
+                && self.id() > peer
+                && now
+                    < self
+                        .enrollment
+                        .as_ref()
+                        .expect("enabled")
+                        .autonomy
+                        .dial_after
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or(0)
+            {
                 continue;
             }
             if !self.neighbors.contains_key(&peer) {
@@ -711,7 +757,7 @@ pub(crate) mod tests {
     pub(crate) struct Lab {
         pub(crate) nodes: Vec<Node>,
         pub(crate) root: Identity,
-        dir: PathBuf,
+        pub(crate) dir: PathBuf,
     }
     impl Drop for Lab {
         fn drop(&mut self) {
@@ -1084,6 +1130,51 @@ pub(crate) mod tests {
                 .claims
                 .revision,
             5
+        );
+    }
+    #[test]
+    fn stale_signed_boot_record_cannot_retire_the_current_boot_before_replay_rejection() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 2000);
+        let b = lab.nodes[2].id();
+        let ingress = lab.nodes[1].id();
+        let prior = lab.nodes[0]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .records(WALL + 2, 2000)
+            .into_iter()
+            .find(|r| r.id() == b && matches!(r.body, Body::Node { .. }))
+            .unwrap();
+        let mut body = prior.body.clone();
+        if let Body::Node { boot, .. } = &mut body {
+            *boot = [19; 16];
+        }
+        let fresh = Record::sign(
+            body,
+            &lab.nodes[2].identity,
+            [7; 32],
+            100_000,
+            WALL + 2,
+            WALL + 22,
+        )
+        .unwrap();
+        lab.nodes[0]
+            .receive_autonomy(ingress, &fresh.encode().unwrap(), WALL + 2, 2000)
+            .unwrap();
+        assert_eq!(
+            lab.nodes[0].mesh_topology(WALL + 2, 2000).unwrap().nodes[&b].boot,
+            [19; 16]
+        );
+        assert!(matches!(
+            lab.nodes[0].receive_autonomy(ingress, &prior.encode().unwrap(), WALL + 2, 2000),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        assert_eq!(
+            lab.nodes[0].mesh_topology(WALL + 2, 2000).unwrap().nodes[&b].boot,
+            [19; 16]
         );
     }
 }

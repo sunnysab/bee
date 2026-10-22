@@ -604,6 +604,33 @@ impl Topology {
         })
     }
 
+    /// Retained instance identity, not proof of current liveness or adjacency.
+    pub fn known_boot(&self, id: &NodeId) -> Option<[u8; 16]> {
+        self.nodes.get(id).map(|s| s.boot)
+    }
+
+    /// Replay preflight only; callers still need signature and authorization checks before mutation.
+    pub fn check_sequence(&self, record: &Record) -> Result<bool> {
+        let prior = match &record.body {
+            Body::Node { .. } => self
+                .nodes
+                .get(&record.id())
+                .map(|s| (s.sequence, s.fingerprint)),
+            Body::Link {
+                neighbor,
+                transport,
+                ..
+            } => self
+                .links
+                .get(&(record.id(), *neighbor, *transport))
+                .map(|s| (s.sequence, s.fingerprint)),
+        };
+        Ok(matches!(
+            decide(prior, record.sequence, fingerprint(record)?)?,
+            Decision::Replace
+        ))
+    }
+
     /// Verify first, mutate second; quota and replay decisions never consume a slot.
     pub fn insert(
         &mut self,
