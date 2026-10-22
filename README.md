@@ -103,4 +103,11 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 
 只配置owned namespace中的精确/32和/128路由，不修改宿主或默认路由。业务TUN的MTU固定1280；经验证的underlay1500全链预算1452时，1280B inner可不分片；underlay1280保守预算1200时分成1200B/192B两帧。动态PMTUD、产品级证书/持久身份、WSS、自动RouteGraph与公网部署均不在该MVP内；TLS DER私钥是公开测试fixture，绝不能部署。
 
-稳定化修复保留了已有数据链路：实际出口MTU绑定socket/remote，缺邻接仍NO_NEIGHBOR，TLS替换显式区分wall/monotonic；新源码G-S1、376普通测试、全部6个ignored、4×20k ASan/fuzz、真实十轮与独立静态复核均通过。复跑完整门禁和限制见[M4稳定化说明](docs/m4-stabilization.md)。没有实现M5，两个公网许可仍false。
+稳定化修复保留了已有数据链路：实际出口MTU绑定socket/remote，缺邻接仍NO_NEIGHBOR，TLS替换显式区分wall/monotonic；新源码G-S1、376普通测试、全部6个ignored、4×20k ASan/fuzz、真实十轮与独立静态复核均通过。复跑完整门禁和限制见[M4稳定化说明](docs/m4-stabilization.md)。该次M4稳定化不包含M5，两个公网许可仍false。后续M5已进入组件阶段，见下节。
+
+
+## M5 自治组网：进行中
+
+[阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件PASS和完整Mesh Gate。已实现Authority Ticket与Cookie/签名持有者证明后的Bootstrap入网、持久序号租约、签名拓扑和双向Link库、有界主备规划器，以及M5 opt-in的Path源配额/防重放安全退休；默认M4模式保留。组件检查点与独立静态补审通过，不代表自治完成。
+
+运行时Gossip、Peer Exchange/自动拨号、自动Path控制器、自治恢复和完整M5 Gate尚未闭环。三物理机验收缺目标与授权，保持BLOCKED；[预检工具](docs/m5-physical.md)默认不连接任何机器，namespace不能替代物理机。公网两个许可仍false，未进入M6。
