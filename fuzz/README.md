@@ -5,7 +5,9 @@
 | target | 验证范围 |
 |---|---|
 | `wire` | DATA、MCK1、借用式 MCTL Envelope、默认/带已知事务的分流；任意输入不 panic |
-| `control` | 17种Payload直接解析与canonical roundtrip；真实Ed25519签名Envelope及原字节转发 |
+| `control` | 18种Payload直接解析与canonical roundtrip；真实Ed25519签名Envelope及原字节转发 |
+| `autonomy` | MTK1/M5R1解析、规范roundtrip、固定测试Authority/Subject签名验证、拓扑重放及容量边界 |
+| `fragment` | Overlay分片头/边界/任意输入，不绕E2E验证 |
 | `hop` | 固定Label入站验证、任意输入不panic、无效MAC大Counter不移动窗口、有效MAC与重复拒绝 |
 
 `control` 使用公开ACK测试向量的公钥作为唯一测试Allowlist，完整签名seed能进入验签成功分支；不使用生产身份或秘密。未知可选TLV可以从本地Payload结构丢弃，但中继必须转发原始SignedBody，fuzz会检查转发只修改HopLimit。
@@ -38,3 +40,5 @@ cargo +nightly clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- 
 直接普通构建后二进制能运行，不代表插桩成功；不能把无覆盖的smoke当作覆盖引导campaign。历史smoke证据保留在 `../docs/e4-results.md`，与本轮新协议证据分开。
 
 `hop`使用公开KDF测试输入构造方向key，并将输入作为合成DATA的密文字节重算有效HopTag，确保每轮进入认证成功及replay分支；占位E2E Tag不代表业务AEAD通过。另对任意原始输入直接调用入口。所有Fixture秘密均为公开测试材料，不用于生产。
+
+M5使用仅含公开Ticket与Node记录的有效签名语料；生成用的临时私钥不入仓库，固定的public key只是测试信任根。autonomy fuzz不是持久状态或真实网络Gate。统一M5复跑入口为`python3 scripts/gate.py m5 --output <新目录> --review <当前源码绑定的审查JSON>`；物理机无授权证据时整体仍BLOCKED。
