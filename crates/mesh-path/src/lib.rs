@@ -220,6 +220,9 @@ impl Installer {
             {
                 continue;
             }
+            let issued = issued
+                .max(wall_after.saturating_sub(RETENTION_SECS))
+                .saturating_add(300);
             let source = path.hops[0];
             if !policy.floors.contains_key(&source) && policy.floors.len() >= MAX_REPLAY_SOURCES {
                 continue;
@@ -609,8 +612,8 @@ impl Installer {
                 refresh_at: 0,
                 pending: BTreeMap::new(),
                 retired: None,
-                request_issued: None,
-                signature_until: 0,
+                request_issued: Some(e.issued),
+                signature_until: e.expires,
             },
         );
         match label {
@@ -1517,8 +1520,15 @@ mod retention_tests {
             Err(Error::Invalid("STALE_PATH_REQUEST"))
         ));
         assert_eq!(i.path_count(), 0);
+        let unseen_future = f.envelope(f.request(1), 400);
+        i.observe_time(401, 1441);
+        assert!(matches!(
+            i.handle(&unseen_future, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
         // Lower RPC sequence is not a global replay rule; a fresh request time is accepted.
-        let mut fresh = f.envelope(f.request(2), 101);
+        i.observe_time(401, 1441);
+        let mut fresh = f.envelope(f.request(2), 401);
         fresh.sequence = 1;
         assert!(i.handle(&fresh, f.source, 1441, &f.access()).is_ok());
         assert_eq!(i.path_count(), 1);
@@ -1534,10 +1544,10 @@ mod retention_tests {
         source.release([1; 16], 0).unwrap();
         assert_eq!(source.reap_retired(1540, 1440), vec![[1; 16]]);
         // A failed unsigned source attempt must not leak an uncollectable quota slot.
-        source.observe_time(200, 1500);
+        source.observe_time(1600, 1500);
         source.start(f.request(2), 1500, &f.access()).unwrap();
         source.release([2; 16], 1500).unwrap();
-        assert_eq!(source.reap_retired(1640, 2940), vec![[2; 16]]);
+        assert_eq!(source.reap_retired(3040, 2940), vec![[2; 16]]);
         let mut legacy = Installer::new(f.target, f.trust.network);
         legacy
             .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
