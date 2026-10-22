@@ -344,6 +344,8 @@ def run(args):
         result['status'] = 'PASS_COMPONENT'
     except (ValueError, OSError, BASE.Stage, BASE.Interrupted) as error:
         result['reason'].append(str(error)[:512])
+        if getattr(error, 'stderr_tail', ''):
+            result['diagnostic_stderr'] = error.stderr_tail
     finally:
         RUN_DEADLINE = float('inf')  # Cleanup always gets its independent bounded recovery budget.
         for role, session in reversed(list(sessions.items())):

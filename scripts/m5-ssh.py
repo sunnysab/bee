@@ -707,7 +707,9 @@ def run_command(argv, label, deadline, reap_budget=STAGE_TIMEOUT):
     finally:
         reap(process, reap_budget)
     if failure is not None:
-        raise Stage(failure)
+        error = Stage(failure)
+        error.stderr_tail = sanitize(stderr)
+        raise error
     return stdout, stderr
 
 
