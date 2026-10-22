@@ -10,7 +10,7 @@ use mesh_core::{
 };
 use std::{net::SocketAddr, ops::Range, path::PathBuf};
 
-const MEMORY_BOUND: usize = 256 << 10;
+const MEMORY_BOUND: usize = (256 << 10) + crate::autonomy::MEMORY_BOUND;
 const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
 
@@ -21,11 +21,12 @@ pub struct Config {
 }
 pub(crate) struct Enrollment {
     pub(crate) members: Members,
-    roots: Vec<[u8; 32]>,
+    pub(crate) roots: Vec<[u8; 32]>,
     pub(crate) own: Ticket,
     journal: Journal,
     records: Range<u64>,
     wall: u64,
+    pub(crate) autonomy: crate::autonomy::State,
 }
 
 impl Node {
@@ -65,6 +66,7 @@ impl Node {
             journal,
             records,
             wall,
+            autonomy: crate::autonomy::State::new(network, scope)?,
         });
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);
@@ -89,7 +91,8 @@ impl Node {
             return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
         }
         self.admit_member_ticket(ticket, wall, now)?;
-        self.add_peer(id, addresses)?;
+        self.add_peer(id, addresses.clone())?;
+        self.seed_bootstrap(id, addresses, wall, now)?;
         Ok(id)
     }
 
@@ -101,6 +104,7 @@ impl Node {
             .enrollment
             .as_mut()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        state.autonomy.check_ticket(&ticket)?;
         let changed = state.members.apply(ticket.clone(), wall, now)?;
         state.wall = wall;
         let active = state.members.get(&id, wall, now).is_ok();

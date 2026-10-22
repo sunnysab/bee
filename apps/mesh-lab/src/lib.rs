@@ -26,6 +26,8 @@ mod admission;
 mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
+#[cfg(target_os = "linux")]
+pub mod autonomy;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(target_os = "linux")]
@@ -226,6 +228,8 @@ pub struct ReadyTransport {
 
 #[derive(Debug)]
 pub struct Resources {
+    #[cfg(target_os = "linux")]
+    pub autonomy: Option<autonomy::Resources>,
     pub neighbors: usize,
     pub handshakes: usize,
     pub sessions: usize,
@@ -2031,6 +2035,8 @@ impl Node {
             self.handshakes.clear();
             self.hop_preferred.clear();
         }
+        #[cfg(target_os = "linux")]
+        self.withdraw_topology(peer);
         self.trust.members.remove(&peer);
         let paths = &self.paths;
         let local_revoked = peer == self.id();
@@ -2134,6 +2140,11 @@ impl Node {
             }
         }
         self.maintain(wall, now)?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.autonomy_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         Ok(())
     }
     fn record_drop(&mut self, error: Error) {
@@ -2511,6 +2522,15 @@ impl Node {
                 {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
+                let autonomy = matches!(envelope.payload, Payload::Autonomy { .. });
+                if autonomy
+                    && (envelope.origin != peer
+                        || envelope.recipient != self.id()
+                        || !validated
+                        || !self.hop_preferred.contains_key(&peer))
+                {
+                    return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                }
                 if !self.replay.check(&envelope, bytes, wall)? {
                     let outputs = self
                         .responses
@@ -2531,7 +2551,7 @@ impl Node {
                     return Err(error);
                 }
                 self.responses.retain(|_, c| c.expires > wall);
-                if self.responses.len() >= self.limits.responses {
+                if !autonomy && self.responses.len() >= self.limits.responses {
                     self.replay.forget(&envelope);
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
@@ -2641,13 +2661,15 @@ impl Node {
                     self.replay.forget(&envelope);
                     return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
                 }
-                self.responses.insert(
-                    (envelope.origin, envelope.id),
-                    Cached {
-                        expires: envelope.expires,
-                        output: outputs,
-                    },
-                );
+                if !autonomy {
+                    self.responses.insert(
+                        (envelope.origin, envelope.id),
+                        Cached {
+                            expires: envelope.expires,
+                            output: outputs,
+                        },
+                    );
+                }
                 // Noise2 already succeeded: cache its exact bytes before a fallible ACK send.
                 if let Some(error) = response_error {
                     return Err(error);
@@ -2684,6 +2706,22 @@ impl Node {
     ) -> Result<Vec<Datagram>> {
         let address = endpoint.address;
         match &e.payload {
+            #[cfg(target_os = "linux")]
+            Payload::Autonomy { record } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self.neighbors.get(&ingress).is_some_and(|n| {
+                        n.validated
+                            .get(&(endpoint.socket, endpoint.address))
+                            .is_some_and(|until| *until > now)
+                    })
+                    || !self.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_autonomy(ingress, record, wall, now)?;
+                Ok(Vec::new())
+            }
             Payload::Ack { id, .. } => {
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_ACK"));
@@ -3274,6 +3312,8 @@ impl Node {
     pub fn resources(&self) -> Resources {
         let (source_ips, prefixes) = self.admission.entries();
         Resources {
+            #[cfg(target_os = "linux")]
+            autonomy: self.autonomy_resources(),
             neighbors: self.neighbors.len(),
             handshakes: self.handshakes.len(),
             sessions: self.sessions.len(),

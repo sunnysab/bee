@@ -7,7 +7,7 @@ use crate::membership::Members;
 use crate::transport::{NetScope, TransportKind};
 use crate::{Error, NodeId, Result};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Longest hint validity the ADR allows.
@@ -259,6 +259,15 @@ impl Directory {
     /// Next UDP probe target, honouring the per-hint, per-peer and global budgets.
     /// TLS hints are cached but never dialed from here.
     pub fn next_attempt(&mut self, now: u64) -> Option<(NodeId, SocketAddr)> {
+        self.next_attempt_excluding(now, &BTreeSet::new())
+    }
+
+    /// Ready/pending peers consume no dial credit and cannot starve undiscovered peers.
+    pub fn next_attempt_excluding(
+        &mut self,
+        now: u64,
+        excluded: &BTreeSet<NodeId>,
+    ) -> Option<(NodeId, SocketAddr)> {
         let now = now.max(self.clock);
         self.clock = now;
         while let Some(front) = self.attempts.front() {
@@ -272,7 +281,7 @@ impl Directory {
         }
         let mut best: Option<Probe> = None;
         for (id, peer) in &self.peers {
-            if now >= peer.deadline {
+            if now >= peer.deadline || excluded.contains(id) {
                 continue;
             }
             if let Some(last) = peer.last_attempt

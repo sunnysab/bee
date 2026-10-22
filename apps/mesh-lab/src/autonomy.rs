@@ -1,0 +1,992 @@
+//! Signed public-object flooding over real direct Neighbors; never a Label installer.
+use crate::{Bucket, Node};
+use mesh_core::{
+    Error, NodeId, Result,
+    control::Payload,
+    discovery::{Directory, EndpointHint, HintUpdate},
+    membership::Ticket,
+    session::Mode,
+    topology::{Body, GraphSnapshot, Record, Topology},
+    transport::{NetScope, TransportKind},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    net::SocketAddr,
+};
+
+// Conservative maximum, including tree/Vec slack, the directory, queue, and a temporary graph.
+// 128 Node slots*2KiB + 2048 Link slots*1KiB + 128*4 hints*256B +
+// 64 queued objects*(1KiB object + 64 targets*64B) + scratch < 4MiB.
+pub(crate) const MEMORY_BOUND: usize = 4 << 20;
+const QUEUE: usize = 64;
+const REFRESH: u64 = 10_000;
+const MAX_LOCAL_LINKS: usize = 16;
+
+type LinkKey = (NodeId, TransportKind);
+type LinkFact = ([u8; 16], [u8; 32]);
+#[derive(Clone, PartialEq, Eq)]
+enum Key {
+    Ticket(NodeId),
+    Node(NodeId),
+    Link(NodeId, NodeId, TransportKind),
+}
+struct Flood {
+    key: Key,
+    bytes: Vec<u8>,
+    targets: VecDeque<NodeId>,
+    expires: u64,
+    deadline: u64,
+}
+pub(crate) struct State {
+    pub(crate) topology: Topology,
+    directory: Directory,
+    tickets: BTreeMap<NodeId, Ticket>,
+    ticket_cursor: usize,
+    bootstrap: BTreeSet<NodeId>,
+    boot: [u8; 16],
+    links: BTreeMap<LinkKey, LinkFact>,
+    queue: VecDeque<Flood>,
+    output: Bucket,
+    next_publish: u64,
+    next_entropy: u64,
+    cursor: usize,
+    accepted: u64,
+    sent: u64,
+    dials: u64,
+    queue_dropped: u64,
+}
+impl State {
+    pub(crate) fn check_ticket(&self, ticket: &Ticket) -> Result<()> {
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        if let Some(prior) = self.tickets.get(&id) {
+            if prior.claims.revision > ticket.claims.revision {
+                return Err(Error::Invalid("STALE_REVISION"));
+            }
+            if prior.claims.revision == ticket.claims.revision && prior != ticket {
+                return Err(Error::Invalid("REVISION_CONFLICT"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
+        Ok(Self {
+            topology: Topology::new(network)?,
+            directory: Directory::new(scope)?,
+            tickets: BTreeMap::new(),
+            ticket_cursor: 0,
+            bootstrap: BTreeSet::new(),
+            boot: mesh_core::random()?,
+            links: BTreeMap::new(),
+            queue: VecDeque::new(),
+            output: Bucket::new(32, 32),
+            next_publish: 0,
+            next_entropy: 0,
+            cursor: 0,
+            accepted: 0,
+            sent: 0,
+            dials: 0,
+            queue_dropped: 0,
+        })
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Resources {
+    pub members: usize,
+    pub authority_tickets: usize,
+    pub node_slots: usize,
+    pub link_slots: usize,
+    pub candidate_peers: usize,
+    pub hints: usize,
+    pub queued_objects: usize,
+    pub queued_targets: usize,
+    pub accepted: u64,
+    pub sent: u64,
+    pub dials: u64,
+    pub queue_dropped: u64,
+}
+impl Node {
+    pub fn autonomy_resources(&self) -> Option<Resources> {
+        let e = self.enrollment.as_ref()?;
+        let s = &e.autonomy;
+        let (node_slots, link_slots) = s.topology.resources();
+        let (candidate_peers, hints) = s.directory.resources();
+        Some(Resources {
+            members: e.members.resources(),
+            authority_tickets: s.tickets.len(),
+            node_slots,
+            link_slots,
+            candidate_peers,
+            hints,
+            queued_objects: s.queue.len(),
+            queued_targets: s.queue.iter().map(|f| f.targets.len()).sum(),
+            accepted: s.accepted,
+            sent: s.sent,
+            dials: s.dials,
+            queue_dropped: s.queue_dropped,
+        })
+    }
+    /// Planning input only: the final per-hop Installer/HopAuth/READY gates are still mandatory.
+    pub fn mesh_topology(&self, wall: u64, now: u64) -> Option<GraphSnapshot> {
+        let e = self.enrollment.as_ref()?;
+        Some(e.autonomy.topology.snapshot(&e.members, wall, now))
+    }
+    pub(crate) fn seed_bootstrap(
+        &mut self,
+        peer: NodeId,
+        addresses: Vec<SocketAddr>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let e = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let expires = e
+            .members
+            .get(&peer, wall, now)?
+            .expires
+            .min(wall.saturating_add(30));
+        e.autonomy.directory.update(
+            HintUpdate {
+                peer,
+                sequence: 1,
+                expires,
+                hints: addresses
+                    .into_iter()
+                    .map(|address| EndpointHint {
+                        address,
+                        transport: if address.is_ipv6() {
+                            TransportKind::Udp6
+                        } else {
+                            TransportKind::Udp4
+                        },
+                        priority: 0,
+                    })
+                    .collect(),
+            },
+            &e.members,
+            wall,
+            now,
+        )?;
+        e.autonomy.bootstrap.insert(peer);
+        Ok(())
+    }
+    pub(crate) fn withdraw_topology(&mut self, peer: NodeId) {
+        let own = self.id();
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let s = &mut e.autonomy;
+        s.topology.remove_member(peer);
+        s.directory.remove(&peer);
+        s.links.retain(|(id, _), _| *id != peer);
+        if peer == own {
+            s.queue.clear();
+            s.links.clear();
+            return;
+        }
+        s.queue.retain_mut(|f| {
+            f.targets.retain(|id| *id != peer);
+            !matches!(f.key,Key::Node(id) if id==peer)
+                && !matches!(f.key,Key::Link(a,b,_) if a==peer || b==peer)
+        });
+    }
+    /// Public authority objects are cached/relayed without making their subject a live peer.
+    pub fn publish_member_ticket(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<()> {
+        self.accept_authority_ticket(ticket, None, wall, now)
+    }
+    fn accept_authority_ticket(
+        &mut self,
+        ticket: Ticket,
+        ingress: Option<NodeId>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let e = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        ticket.verify(self.trust.network, &e.roots, wall)?;
+        e.autonomy.check_ticket(&ticket)?;
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        if let Some(prior) = e.members.ticket(&id) {
+            if prior.claims.revision > ticket.claims.revision {
+                return Err(Error::Invalid("STALE_REVISION"));
+            }
+            if prior.claims.revision == ticket.claims.revision && prior != &ticket {
+                return Err(Error::Invalid("REVISION_CONFLICT"));
+            }
+        }
+        if e.autonomy.tickets.get(&id) == Some(&ticket) {
+            return Ok(());
+        }
+        if !e.autonomy.tickets.contains_key(&id) && e.autonomy.tickets.len() >= 256 {
+            return Err(Error::Invalid("AUTHORITY_CACHE_FULL"));
+        }
+        let changed = e
+            .members
+            .ticket(&id)
+            .is_none_or(|t| t.claims.revision < ticket.claims.revision);
+        if ticket.claims.revoked && id != self.id() && self.gossip_peers(now).contains(&id) {
+            // Best effort before closing the subject's transport; safety never depends on delivery.
+            let _ = self.send_new(
+                id,
+                id,
+                &Payload::Autonomy {
+                    record: ticket.encode()?,
+                },
+                wall,
+                now,
+            );
+        }
+        if ticket.claims.revoked || id == self.id() {
+            self.admit_member_ticket(ticket.clone(), wall, now)?;
+        } else if changed && self.trust.members.contains_key(&id) {
+            // A new Authority decision retires old rights immediately; granting new rights waits for PoP.
+            self.revoke_member(id, wall, now);
+        }
+        let bytes = ticket.encode()?;
+        let expires = ticket.claims.expires;
+        self.enrollment
+            .as_mut()
+            .expect("present")
+            .autonomy
+            .tickets
+            .insert(id, ticket);
+        self.flood(Key::Ticket(id), bytes, expires, ingress, wall, now);
+        Ok(())
+    }
+    pub(crate) fn receive_autonomy(
+        &mut self,
+        ingress: NodeId,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_member_lease(ingress, now, false)?;
+        if bytes.starts_with(b"MTK1") {
+            return self.accept_authority_ticket(Ticket::decode(bytes)?, Some(ingress), wall, now);
+        }
+        let record = Record::decode(bytes)?;
+        record.verify_origin(self.trust.network, wall)?;
+        let id = record.id();
+        if id == self.id() {
+            return Ok(());
+        }
+        if let Body::Node {
+            ticket,
+            boot,
+            endpoints,
+            ..
+        } = &record.body
+        {
+            let ticket = Ticket::decode(ticket)?;
+            if ticket.claims.subject != record.public {
+                return Err(Error::Invalid("TICKET_SUBJECT_MISMATCH"));
+            }
+            // Bad scopes/self aliases cannot turn signed public hints into local dial targets.
+            let own = self.addresses()?;
+            if endpoints
+                .iter()
+                .any(|h| own.contains(&h.address) || !self.scope.permits_address(h.address.ip()))
+            {
+                return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
+            }
+            let old_boot = self
+                .mesh_topology(wall, now)
+                .and_then(|g| g.nodes.get(&id).map(|n| n.boot));
+            self.admit_member_ticket(ticket.clone(), wall, now)?;
+            if old_boot.is_some_and(|old| old != *boot) {
+                // A new run never inherits this process's old peer Session/Hop/Label context.
+                self.revoke_member(id, wall, now);
+                self.trust.add(
+                    ticket.claims.subject,
+                    ticket.claims.relay,
+                    ticket.claims.data,
+                );
+            }
+        }
+        let e = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        if !e
+            .autonomy
+            .topology
+            .insert(record.clone(), &e.members, wall, now)?
+        {
+            return Ok(());
+        }
+        e.autonomy.accepted += 1;
+        if let Body::Node { endpoints, .. } = &record.body {
+            if e.autonomy.bootstrap.remove(&id) {
+                e.autonomy.directory.remove(&id);
+            }
+            e.autonomy.directory.update(
+                HintUpdate {
+                    peer: id,
+                    sequence: record.sequence,
+                    expires: record.expires,
+                    hints: endpoints.clone(),
+                },
+                &e.members,
+                wall,
+                now,
+            )?;
+        }
+        self.flood(
+            record_key(&record),
+            bytes.to_vec(),
+            record.expires,
+            Some(ingress),
+            wall,
+            now,
+        );
+        Ok(())
+    }
+    fn gossip_peers(&self, now: u64) -> VecDeque<NodeId> {
+        self.hop_preferred
+            .keys()
+            .copied()
+            .filter(|peer| {
+                self.live(now).contains(peer) && self.check_member_lease(*peer, now, false).is_ok()
+            })
+            .take(64)
+            .collect()
+    }
+    fn flood(
+        &mut self,
+        key: Key,
+        bytes: Vec<u8>,
+        expires: u64,
+        skip: Option<NodeId>,
+        wall: u64,
+        now: u64,
+    ) {
+        let mut targets = self.gossip_peers(now);
+        targets.retain(|peer| Some(*peer) != skip);
+        if targets.is_empty() {
+            return;
+        }
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let s = &mut e.autonomy;
+        // Coalesce a newer signed version; identical anti-entropy must not reset an in-flight cursor.
+        if let Some(f) = s.queue.iter_mut().find(|f| f.key == key) {
+            if f.bytes == bytes {
+                return;
+            }
+            *f = Flood {
+                key,
+                bytes,
+                targets,
+                expires,
+                deadline: now.saturating_add(expires.saturating_sub(wall) * 1000),
+            };
+            return;
+        }
+        if s.queue.len() >= QUEUE {
+            s.queue_dropped += 1;
+            return;
+        }
+        s.queue.push_back(Flood {
+            key,
+            bytes,
+            targets,
+            expires,
+            deadline: now.saturating_add(expires.saturating_sub(wall) * 1000),
+        });
+    }
+    fn publish_record(&mut self, body: Body, wall: u64, now: u64) -> Result<()> {
+        let sequence = self.next_record_sequence()?;
+        let e = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let expires = e.own.claims.expires.min(wall.saturating_add(30));
+        let record = Record::sign(
+            body,
+            &self.identity,
+            self.trust.network,
+            sequence,
+            wall,
+            expires,
+        )?;
+        let bytes = record.encode()?;
+        let e = self.enrollment.as_mut().expect("present");
+        e.autonomy
+            .topology
+            .insert(record.clone(), &e.members, wall, now)?;
+        self.flood(record_key(&record), bytes, expires, None, wall, now);
+        Ok(())
+    }
+    pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        let Some(e) = self.enrollment.as_mut() else {
+            return Ok(());
+        };
+        e.autonomy.topology.expire(wall, now);
+        e.autonomy.directory.expire(now);
+        e.autonomy
+            .queue
+            .retain(|f| f.expires > wall && f.deadline > now && !f.targets.is_empty());
+        if e.members.get(&self.identity.id(), wall, now).is_err() {
+            return Ok(());
+        }
+        let refresh = now >= e.autonomy.next_publish;
+        if refresh {
+            let boot = e.autonomy.boot;
+            let relay = e.own.claims.relay;
+            let ticket = e.own.encode()?;
+            let noise_static = self
+                .identity
+                .certificate(self.trust.network, wall, wall + 30)[64..96]
+                .try_into()
+                .expect("certificate width");
+            let endpoints = self
+                .addresses()?
+                .into_iter()
+                .take(4)
+                .filter(|a| !a.ip().is_unspecified())
+                .map(|address| EndpointHint {
+                    address,
+                    transport: if address.is_ipv6() {
+                        TransportKind::Udp6
+                    } else {
+                        TransportKind::Udp4
+                    },
+                    priority: 0,
+                })
+                .collect();
+            self.publish_record(
+                Body::Node {
+                    noise_static,
+                    boot,
+                    features: 0,
+                    relay,
+                    ticket,
+                    endpoints,
+                },
+                wall,
+                now,
+            )?;
+            self.enrollment
+                .as_mut()
+                .expect("present")
+                .autonomy
+                .next_publish = now.saturating_add(REFRESH);
+        }
+        self.publish_links(refresh, wall, now)?;
+        self.discover_peers(wall, now);
+        let e = self.enrollment.as_mut().expect("present");
+        if now >= e.autonomy.next_entropy {
+            e.autonomy.next_entropy = now.saturating_add(100);
+            let authority = e
+                .autonomy
+                .tickets
+                .values()
+                .filter(|t| t.claims.expires > wall)
+                .nth(e.autonomy.ticket_cursor)
+                .cloned();
+            e.autonomy.ticket_cursor = if authority.is_some() {
+                e.autonomy.ticket_cursor + 1
+            } else {
+                0
+            };
+            let record = e
+                .autonomy
+                .topology
+                .next_record(&mut e.autonomy.cursor, wall, now);
+            if let Some(t) = authority {
+                self.flood(
+                    Key::Ticket(mesh_core::identity::node_id(&t.claims.subject)),
+                    t.encode()?,
+                    t.claims.expires,
+                    None,
+                    wall,
+                    now,
+                );
+            }
+            if let Some(r) = record {
+                self.flood(record_key(&r), r.encode()?, r.expires, None, wall, now);
+            }
+        }
+        for _ in 0..32 {
+            let s = &mut self.enrollment.as_mut().expect("present").autonomy;
+            if s.queue.is_empty() || !s.output.take(1, now) {
+                break;
+            }
+            let f = s.queue.front_mut().expect("nonempty");
+            let peer = f.targets.pop_front().expect("pruned");
+            let bytes = f.bytes.clone();
+            if f.targets.is_empty() {
+                s.queue.pop_front();
+            }
+            // Expired or withdrawn recipients are dropped, never force-validated to flush a queue.
+            if !self.gossip_peers(now).contains(&peer) {
+                continue;
+            }
+            match self.send_new(peer, peer, &Payload::Autonomy { record: bytes }, wall, now) {
+                Ok(_) => self.enrollment.as_mut().expect("present").autonomy.sent += 1,
+                Err(_) => self.stats.control_errors += 1,
+            }
+        }
+        Ok(())
+    }
+    fn publish_links(&mut self, refresh: bool, wall: u64, now: u64) -> Result<()> {
+        let graph = self.mesh_topology(wall, now).expect("enabled");
+        let boot = self.enrollment.as_ref().expect("present").autonomy.boot;
+        let mut actual = BTreeMap::new();
+        for peer in self.gossip_peers(now) {
+            let Some(view) = graph.nodes.get(&peer) else {
+                continue;
+            };
+            let epoch = self.hop_preferred[&peer];
+            let Some(hop) = self.hop_keys.get(&(peer, epoch)) else {
+                continue;
+            };
+            for ((socket, address), until) in &self.neighbors[&peer].validated {
+                if *until <= now || (self.tls_only && !self.tls.contains_key(&(*socket, *address)))
+                {
+                    continue;
+                }
+                let transport = match (
+                    self.tls.contains_key(&(*socket, *address)),
+                    address.is_ipv6(),
+                ) {
+                    (false, false) => TransportKind::Udp4,
+                    (false, true) => TransportKind::Udp6,
+                    (true, false) => TransportKind::TcpTls4,
+                    (true, true) => TransportKind::TcpTls6,
+                };
+                if actual.len() < MAX_LOCAL_LINKS {
+                    actual.insert((peer, transport), (view.boot, hop.hash));
+                }
+            }
+        }
+        let prior = self
+            .enrollment
+            .as_ref()
+            .expect("present")
+            .autonomy
+            .links
+            .clone();
+        for (key, fact) in &actual {
+            if refresh || prior.get(key) != Some(fact) {
+                self.publish_record(
+                    Body::Link {
+                        neighbor: key.0,
+                        boot,
+                        peer_boot: fact.0,
+                        proof: fact.1,
+                        up: true,
+                        transport: key.1,
+                        cost: 1,
+                    },
+                    wall,
+                    now,
+                )?;
+            }
+        }
+        for (key, fact) in &prior {
+            if !actual.contains_key(key) && self.trust.member(&key.0).is_ok() {
+                self.publish_record(
+                    Body::Link {
+                        neighbor: key.0,
+                        boot,
+                        peer_boot: fact.0,
+                        proof: fact.1,
+                        up: false,
+                        transport: key.1,
+                        cost: 1,
+                    },
+                    wall,
+                    now,
+                )?;
+            }
+        }
+        self.enrollment.as_mut().expect("present").autonomy.links = actual;
+        Ok(())
+    }
+    fn discover_peers(&mut self, wall: u64, now: u64) {
+        let mut excluded = self.live(now);
+        excluded.insert(self.id());
+        excluded.extend(
+            self.handshakes
+                .values()
+                .filter(|h| h.mode == Mode::NeighborAuth)
+                .map(|h| h.peer),
+        );
+        for _ in 0..8 {
+            let Some((peer, address)) = self
+                .enrollment
+                .as_mut()
+                .expect("present")
+                .autonomy
+                .directory
+                .next_attempt_excluding(now, &excluded)
+            else {
+                break;
+            };
+            if self.check_member_lease(peer, now, false).is_err() {
+                continue;
+            }
+            // Both ends may know the hints; deterministic initiator avoids simultaneous Noise races.
+            let bootstrap = self
+                .enrollment
+                .as_ref()
+                .expect("present")
+                .autonomy
+                .bootstrap
+                .contains(&peer);
+            if !bootstrap && self.id() > peer {
+                continue;
+            }
+            if !self.neighbors.contains_key(&peer) {
+                if self.add_peer(peer, vec![address]).is_err() {
+                    continue;
+                }
+            } else if !self.neighbors[&peer].configured.contains(&address) {
+                // A signed hint can replace an unvalidated candidate, never a live tuple.
+                let n = self.neighbors.get_mut(&peer).expect("present");
+                if n.validated.values().any(|until| *until > now) {
+                    continue;
+                }
+                n.configured = BTreeSet::from([address]);
+                n.endpoints = BTreeMap::from([(address, 0)]);
+            }
+            if self.begin_neighbor_at(peer, address, wall, now).is_ok() {
+                self.enrollment.as_mut().expect("present").autonomy.dials += 1;
+                excluded.insert(peer);
+            }
+        }
+    }
+}
+fn record_key(record: &Record) -> Key {
+    match record.body {
+        Body::Node { .. } => Key::Node(record.id()),
+        Body::Link {
+            neighbor,
+            transport,
+            ..
+        } => Key::Link(record.id(), neighbor, transport),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, enrollment::Config};
+    use mesh_core::{identity::Identity, membership::TicketClaims};
+    use std::path::PathBuf;
+    const WALL: u64 = 1000;
+    struct Lab {
+        nodes: Vec<Node>,
+        root: Identity,
+        dir: PathBuf,
+    }
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            self.nodes.clear();
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+    impl Lab {
+        fn new(count: usize) -> Self {
+            let root = Identity::generate().unwrap();
+            let n = u64::from_be_bytes(mesh_core::random().unwrap());
+            let dir =
+                std::env::temp_dir().join(format!("bee-m5-live-{}-{n:x}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let mut nodes = Vec::new();
+            for i in 0..count {
+                let identity = Identity::generate().unwrap();
+                let ticket = grant(&root, identity.public(), 1, false);
+                nodes.push(
+                    Node::bind_member(
+                        identity,
+                        Config {
+                            ticket,
+                            authorities: vec![root.public()],
+                            sequence_file: dir.join(i.to_string()),
+                        },
+                        &["127.0.0.1:0".parse().unwrap()],
+                        NetScope::LoopbackLab,
+                        Limits::default(),
+                        WALL,
+                        0,
+                    )
+                    .unwrap(),
+                );
+            }
+            let rt = nodes[0].enrollment.as_ref().unwrap().own.clone();
+            let addr = nodes[0].addresses().unwrap();
+            for node in &mut nodes[1..] {
+                node.add_bootstrap(rt.clone(), addr.clone(), WALL, 0)
+                    .unwrap();
+            }
+            Self { nodes, root, dir }
+        }
+        fn pump(&mut self, start: u64, end: u64) {
+            for now in (start..=end).step_by(25) {
+                for _ in 0..4 {
+                    for n in &mut self.nodes {
+                        n.poll(WALL + now / 1000, now).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    fn grant(root: &Identity, subject: [u8; 32], revision: u64, revoked: bool) -> Ticket {
+        Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject,
+                revision,
+                not_before: WALL,
+                expires: WALL + 3600,
+                relay: !revoked,
+                data: !revoked,
+                revoked,
+            },
+            root,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn bootstrap_only_nodes_discover_peers_and_confirm_real_bilateral_links_without_paths() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 5000);
+        for n in &lab.nodes {
+            let g = n.mesh_topology(WALL + 5, 5000).unwrap();
+            assert_eq!(
+                g.nodes.len(),
+                3,
+                "node={:?} resources={:?} stats={:?}",
+                n.id(),
+                n.autonomy_resources(),
+                n.stats
+            );
+            assert_eq!(g.links.len(), 3, "graph={g:?} stats={:?}", n.stats);
+            assert_eq!(n.resources().paths, 0);
+            assert_eq!(n.resources().labels, 0);
+            assert_eq!(n.session_count(), 0);
+            assert!(n.autonomy_resources().unwrap().sent > 0);
+            assert!(
+                n.resources().responses < 40,
+                "Gossip never needs an ACK/response cache slot"
+            );
+        }
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        let ae = lab.nodes[1].neighbor_epoch(b).unwrap();
+        let be = lab.nodes[2].neighbor_epoch(a).unwrap();
+        assert_eq!(
+            lab.nodes[1].hop_keys[&(b, ae)].hash,
+            lab.nodes[2].hop_keys[&(a, be)].hash
+        );
+    }
+    #[test]
+    fn cached_records_repair_a_lost_initial_node_flood_without_a_new_signed_version() {
+        let mut lab = Lab::new(3);
+        let b = lab.nodes[2].id();
+        let mut dropped = 0;
+        for now in (0..=3000).step_by(25) {
+            for _ in 0..4 {
+                lab.nodes[0].poll(WALL + now / 1000, now).unwrap();
+                lab.nodes[2].poll(WALL + now / 1000, now).unwrap();
+                let a = &mut lab.nodes[1];
+                a.enrollment_tick(WALL + now / 1000, now).unwrap();
+                let mut buf = [0; 1200];
+                while let Ok((len, src)) = a.sockets[0].recv_from(&mut buf) {
+                    let discard = mesh_wire::envelope::SignedFrame::decode(&buf[..len], 1200)
+                        .ok()
+                        .and_then(|f| Payload::decode(f.header.message_type, f.payload).ok())
+                        .and_then(|p| {
+                            if let Payload::Autonomy { record } = p {
+                                Record::decode(&record).ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some_and(|r| r.id() == b && matches!(r.body, Body::Node { .. }));
+                    if discard {
+                        dropped += 1;
+                    } else if let Err(error) =
+                        a.datagram(src, &mut buf[..len], WALL + now / 1000, now, true)
+                    {
+                        a.record_drop(error);
+                    }
+                }
+                a.poll(WALL + now / 1000, now).unwrap();
+            }
+        }
+        assert!(dropped > 0);
+        assert!(
+            !lab.nodes[1]
+                .mesh_topology(WALL + 3, 3000)
+                .unwrap()
+                .nodes
+                .contains_key(&b)
+        );
+        let sequence = lab.nodes[2]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .records(WALL + 3, 3000)
+            .into_iter()
+            .find(|r| r.id() == b && matches!(r.body, Body::Node { .. }))
+            .unwrap()
+            .sequence;
+        lab.pump(3025, 9000);
+        let e = lab.nodes[1].enrollment.as_ref().unwrap();
+        assert!(
+            e.autonomy
+                .topology
+                .snapshot(&e.members, WALL + 9, 9000)
+                .nodes
+                .contains_key(&b)
+        );
+        assert!(
+            e.autonomy
+                .topology
+                .records(WALL + 9, 9000)
+                .iter()
+                .any(|r| r.id() == b
+                    && matches!(r.body, Body::Node { .. })
+                    && r.sequence == sequence)
+        );
+    }
+    #[test]
+    fn discovered_peers_continue_gossip_after_the_only_bootstrap_stops_polling() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 3000);
+        for now in (3025..=35_000).step_by(25) {
+            for _ in 0..4 {
+                for n in &mut lab.nodes[1..] {
+                    n.poll(WALL + now / 1000, now).unwrap();
+                }
+            }
+        }
+        for n in &lab.nodes[1..] {
+            let graph = n.mesh_topology(WALL + 35, 35_000).unwrap();
+            assert_eq!(graph.nodes.len(), 2);
+            assert_eq!(graph.links.len(), 1);
+        }
+    }
+    #[test]
+    fn authority_revocation_is_relayed_and_old_records_cannot_restore_the_subject() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 3000);
+        let b = lab.nodes[2].id();
+        let old = lab.nodes[2].enrollment.as_ref().unwrap().own.clone();
+        let revoke = grant(&lab.root, old.claims.subject, 2, true);
+        lab.nodes[0]
+            .publish_member_ticket(revoke, WALL + 3, 3000)
+            .unwrap();
+        lab.pump(3025, 6500);
+        for n in &lab.nodes[..2] {
+            assert!(n.trust.member(&b).is_err(), "stats={:?}", n.stats);
+            assert!(
+                !n.mesh_topology(WALL + 6, 6500)
+                    .unwrap()
+                    .nodes
+                    .contains_key(&b)
+            );
+            assert!(n.neighbor_epoch(b).is_none());
+        }
+        assert!(
+            lab.nodes[1]
+                .admit_member_ticket(old, WALL + 6, 6500)
+                .is_err()
+        );
+        assert!(lab.nodes[2].hop_preferred.is_empty());
+    }
+    #[test]
+    fn unpossessed_authority_grants_are_only_relay_material_not_membership() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1500);
+        let identity = Identity::generate().unwrap();
+        let id = identity.id();
+        let t = grant(&lab.root, identity.public(), 1, false);
+        lab.nodes[0]
+            .publish_member_ticket(t, WALL + 1, 1500)
+            .unwrap();
+        lab.pump(1525, 2500);
+        for n in &lab.nodes {
+            assert!(n.trust.member(&id).is_err());
+            assert!(n.enrollment.as_ref().unwrap().members.ticket(&id).is_none());
+            assert!(
+                n.enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .tickets
+                    .contains_key(&id)
+            );
+        }
+    }
+    #[test]
+    fn a_signed_rumor_and_a_valid_authority_ticket_still_need_the_subject_signature() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1500);
+        let peer = lab.nodes[0].id();
+        let target = lab.nodes[1].id();
+        let stranger = Identity::generate().unwrap();
+        let t = grant(&lab.root, stranger.public(), 1, false);
+        let mut r = Record::sign(
+            Body::Node {
+                noise_static: [1; 32],
+                boot: [2; 16],
+                features: 0,
+                relay: true,
+                ticket: t.encode().unwrap(),
+                endpoints: vec![],
+            },
+            &stranger,
+            [7; 32],
+            1,
+            WALL + 1,
+            WALL + 21,
+        )
+        .unwrap();
+        r.signature[0] ^= 1;
+        let members = lab.nodes[1].member_count();
+        lab.nodes[0]
+            .send_new(
+                target,
+                target,
+                &Payload::Autonomy {
+                    record: r.encode().unwrap(),
+                },
+                WALL + 1,
+                1500,
+            )
+            .unwrap();
+        lab.nodes[1].poll(WALL + 1, 1500).unwrap();
+        assert_eq!(lab.nodes[1].member_count(), members);
+        assert!(lab.nodes[1].trust.member(&stranger.id()).is_err());
+        // A third-party wrapper may be verified, but it is not the direct carrier signer.
+        let endpoint = lab.nodes[1]
+            .udp_endpoint(peer, lab.nodes[0].addresses().unwrap()[0])
+            .unwrap();
+        let e = mesh_core::control::Envelope {
+            id: [1; 16],
+            origin: stranger.id(),
+            recipient: target,
+            sequence: 1,
+            issued: WALL,
+            expires: WALL + 30,
+            hop_limit: 8,
+            payload: Payload::Autonomy {
+                record: r.encode().unwrap(),
+            },
+        };
+        assert!(matches!(
+            lab.nodes[1].control_at(&e, peer, endpoint, &[], WALL + 1, 1500),
+            Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"))
+        ));
+    }
+}

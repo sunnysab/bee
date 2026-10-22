@@ -1332,6 +1332,8 @@ mod tests {
 
     fn relay_resources() -> Resources {
         Resources {
+            #[cfg(target_os = "linux")]
+            autonomy: None,
             reassembly_groups: 0,
             reassembly_reserved_bytes: 0,
             tls_connections: 0,

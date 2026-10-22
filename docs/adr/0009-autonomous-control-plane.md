@@ -99,3 +99,13 @@ M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后�
 - 随机BootID代替持久Sequence实现简单，却会允许重启/旧记录重放，拒绝；无持久序号条件必须如实BLOCKED。
 
 代价是有限缓存与签名验证成本；容量到限、过期、短暂不一致均可失败关闭。静态授权上限、时钟合理同步、生产身份存储/PKI、物理网络与长期稳定性须分别验收，不借M4或纯组件PASS填满M5。
+
+## 运行时接线补充（M5-01/02）
+
+`autonomy.rs`在opt-in Enrollment内持有Topology、Directory与最多256项Authority对象缓存。MTK1撤销可直接生效，未被Subject签名证明的新grant只缓存/转发，不添加Trust；已有权限遇更高Authority决定先退休，等待Subject的有效Node Record或Neighbor SIGNAL1证明再授予。发给本机的续期票据由本机已持有的身份接收。缓存高水位同时约束SIGNAL和Node Record准入，过期内容不丢revision。撤销在关闭该Subject transport前作一次best-effort通知，但安全性不依赖其收到或合作。
+
+0x12只允许真实已完成Neighbor Noise、当前实际接收tuple已验证的direct ingress，且origin==ingress、recipient==self；不影响其它E2E CONTROL的合法多跳转发。Gossip无ACK/response缓存，仍经过原有CONTROL验签/replay/全局与邻居限速。队列64项，单项最多64个目标，按逻辑record key合并；总输出burst32、每秒32。100ms步进轮转一个活记录与一个Authority对象做反熵，不复制整库；更新通告不在重复接收时重置期限。最大规模下的收敛吞吐仍须性能Gate，限额不是吞吐承诺。
+
+每10秒重新签发本机Node及实际Link（TTL不超过30秒及本机授权剩余期）；本机Link只从当前hop_preferred、NeighborSession.hash、已验证实际UDP/TLS tuple与对端当前BootID产生。最多16个本地Link逻辑槽；Down同样签名，远端图只能使用双方当前确认。新的已签BootID先退休旧Peer认证/业务上下文，不将新Hint当可达证据。Directory排除已ready/在建Peer而不消耗拨号信用，自动拨号仍只用UDP；确定性NodeID发起规则避免双发Noise冲突，trusted Bootstrap初始配置另有一次有界探测预算。
+
+额外保守预留4MiB：128 Node槽×2KiB、2048 Link槽×1KiB、512 hint×256B、64队列×(1KiB对象+64目标×64B)及临时图/scratch；原Members/Journal的256KiB另计。Node.resources增加实际成员/Authority缓存/Node与Link槽/目录/队列/累计发送计数；这是协议状态预算，不是进程RSS保证。物理机与全M5资源/安全Gate仍未通过。

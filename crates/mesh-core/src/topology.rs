@@ -183,6 +183,14 @@ impl Record {
         })
     }
 
+    /// Checks the signed origin and bounded window, but grants no membership or adjacency.
+    pub fn verify_origin(&self, network: NetworkId, wall: u64) -> Result<()> {
+        if self.network != network {
+            return Err(Error::Invalid("BAD_NETWORK"));
+        }
+        self.check_received(wall)
+    }
+
     /// Signature, record window and current authorization.
     pub fn verify(&self, members: &Members, wall: u64, now: u64) -> Result<()> {
         self.verify_parts(members, wall, now).map(|_| ())
@@ -741,6 +749,28 @@ impl Topology {
             }
         }
         out
+    }
+
+    /// One live public object for a bounded round-robin anti-entropy walk; clones only one record.
+    pub fn next_record(&self, cursor: &mut usize, wall: u64, now: u64) -> Option<Record> {
+        let records = || {
+            self.nodes
+                .values()
+                .filter(|s| s.live(wall, now))
+                .filter_map(|s| s.record.as_ref())
+                .chain(
+                    self.links
+                        .values()
+                        .filter(|s| s.live(now))
+                        .filter_map(|s| s.record.as_ref()),
+                )
+        };
+        let record = records().nth(*cursor).or_else(|| {
+            *cursor = 0;
+            records().next()
+        })?;
+        *cursor += 1;
+        Some(record.clone())
     }
 
     /// Retained Node and Link slots, replay floors included.

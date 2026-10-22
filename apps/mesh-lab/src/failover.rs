@@ -3324,6 +3324,8 @@ mod tests {
             ..Stats::default()
         });
         measured.resources = Some(Resources {
+            #[cfg(target_os = "linux")]
+            autonomy: None,
             reassembly_groups: 0,
             reassembly_reserved_bytes: 0,
             tls_connections: 0,
@@ -3569,6 +3571,8 @@ mod tests {
                 ..Stats::default()
             }),
             resources: Some(Resources {
+                #[cfg(target_os = "linux")]
+                autonomy: None,
                 reassembly_groups: 0,
                 reassembly_reserved_bytes: 0,
                 tls_connections: 0,
@@ -3626,6 +3630,8 @@ mod tests {
             session_count: Some(0),
             stats: Some(Stats::default()),
             resources: Some(Resources {
+                #[cfg(target_os = "linux")]
+                autonomy: None,
                 reassembly_groups: 0,
                 reassembly_reserved_bytes: 0,
                 tls_connections: 0,
