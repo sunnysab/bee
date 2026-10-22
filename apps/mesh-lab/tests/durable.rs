@@ -28,6 +28,18 @@ fn emit(value: Value) {
 fn ticket(dir: &Path, role: &str) -> Ticket {
     Ticket::decode(&fs::read(dir.join(format!("{role}.ticket"))).unwrap()).unwrap()
 }
+fn actor_probe(packet: &[u8]) -> Option<u32> {
+    if packet.len() != 24
+        || packet[0] != 0x45
+        || packet[1] != 0
+        || packet[2..4] != 24u16.to_be_bytes()
+        || packet[4..20].iter().any(|byte| *byte != 0)
+    {
+        return None;
+    }
+    let value = u32::from_be_bytes(packet[20..24].try_into().ok()?);
+    (value > 0).then_some(value)
+}
 fn command_line(reader: &mut impl BufRead) -> Option<String> {
     let mut line = String::new();
     let read = std::io::Read::take(reader, 4097)
@@ -189,6 +201,7 @@ fn durable_process_actor() {
     let mut minimum_paths = 1;
     let mut await_path = None;
     let mut last_path = None;
+    let mut completed_probes = 0u32;
     while start.elapsed() < Duration::from_secs(240) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
@@ -242,6 +255,10 @@ fn durable_process_actor() {
             let mut packet = vec![0; 24];
             packet[0] = 0x45;
             packet[2..4].copy_from_slice(&24u16.to_be_bytes());
+            let probe = completed_probes
+                .checked_add(1)
+                .expect("bounded actor probe count");
+            packet[20..24].copy_from_slice(&probe.to_be_bytes());
             let flow = FlowKey {
                 source: "10.0.0.1".parse().unwrap(),
                 destination: "10.0.0.2".parse().unwrap(),
@@ -252,8 +269,9 @@ fn durable_process_actor() {
             match n.send_mesh(peer, flow, &packet, 8, now) {
                 Ok(selected) => {
                     last_path = Some(selected.path);
+                    completed_probes = probe;
                     emit(
-                        json!({"event":"sent","epoch":selected.epoch,"next_hop":selected.next_hop,"paths":n.mesh_paths(peer,now).len()}),
+                        json!({"event":"sent","epoch":selected.epoch,"next_hop":selected.next_hop,"paths":n.mesh_paths(peer,now).len(),"probe":probe}),
                     );
                     send = false;
                 }
@@ -263,7 +281,9 @@ fn durable_process_actor() {
             }
         }
         while let Some(received) = n.receive_ip() {
-            emit(json!({"event":"received","epoch":received.epoch,"peer":received.peer}));
+            emit(
+                json!({"event":"received","epoch":received.epoch,"peer":received.peer,"probe":actor_probe(&received.packet)}),
+            );
         }
         if attempt.is_some_and(|until| now >= until) {
             emit(
@@ -790,4 +810,27 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
 }
 fn failed_role(first: &Value, r1: &[u8; 32]) -> &'static str {
     if first == &json!(r1) { "r1" } else { "r2" }
+}
+
+#[test]
+fn public_probe_numbers_correlate_actual_actor_delivery_without_logging_payload() {
+    let (temp, _root) = fixture();
+    let mut receiver = Actor::spawn(&temp.0, "a", None);
+    let ready = receiver.next("ready");
+    let mut sender = Actor::spawn(&temp.0, "b", Some(ready["address"].as_str().unwrap()));
+    sender.next("ready");
+    let mut epoch = None;
+    for probe in 1..=2 {
+        sender.send("send");
+        let sent = sender.next("sent");
+        let got = receiver.next("received");
+        assert_eq!(sent["probe"], probe);
+        assert_eq!(got["probe"], probe);
+        assert_eq!(sent["epoch"], got["epoch"]);
+        if let Some(prior) = epoch {
+            assert_eq!(sent["epoch"], prior);
+        }
+        epoch = Some(sent["epoch"].clone());
+    }
+    assert!(actor_probe(&[0; 24]).is_none());
 }

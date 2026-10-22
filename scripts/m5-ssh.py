@@ -19,6 +19,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -314,6 +315,27 @@ def load_fixture(path):
     return uploads, []
 
 
+def claim_fixture(path):
+    """Burn this ephemeral identity set before upload; never reset its remote journals by rerun."""
+    marker = os.path.join(path, '.m5-ssh-claimed')
+    try:
+        descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(b'claimed\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except FileExistsError:
+        return ['FIXTURE_ALREADY_CLAIMED']
+    except OSError:
+        return ['FIXTURE_CLAIM_FAILED']
+    return []
+
+
 def check_binary(path):
     if not path:
         return ['BINARY_NOT_PROVIDED']
@@ -353,7 +375,7 @@ def ssh_argv(target, script):
     '''
     return ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
             '-oUpdateHostKeys=no', f'-oConnectTimeout={CONNECT_TIMEOUT}',
-            target, script]
+            target, 'exec /bin/sh -c ' + shlex.quote(script)]
 
 
 def scp_argv(target, source, destination):
@@ -768,6 +790,8 @@ def drive(sessions, evidence, deadline):
     evidence['two_path_epochs'] = [sent.get('epoch'), delivered.get('epoch')]
     evidence['two_path_peer'] = delivered.get('peer')
     evidence['delivered_epoch'] = delivered.get('epoch')
+    evidence['initial_probe'] = sent.get('probe')
+    evidence['initial_received_probe'] = delivered.get('probe')
     for number in range(1, SEND_ROUNDS + 1):
         send_command(sender, 'send')
         sent = sender.next_event('sent', stage_deadline(deadline))
@@ -777,7 +801,8 @@ def drive(sessions, evidence, deadline):
             raise Stage(f'RECEIVED_PEER_MISMATCH:{number}')
         evidence['sends'].append({'round': number, 'epoch': sent.get('epoch'),
                                   'received_epoch': delivered.get('epoch'),
-                                  'paths': sent.get('paths')})
+                                  'paths': sent.get('paths'), 'probe': sent.get('probe'),
+                                  'received_probe': delivered.get('probe')})
     send_command(relay, 'status')
     status = relay.next_event('status', stage_deadline(deadline))
     evidence['relay_sessions'] = status.get('sessions')
@@ -846,6 +871,9 @@ def verdict(evidence):
         problems.append('DELIVERED_EPOCH_INVALID')
     elif len(two) == 2 and first != two[1]:
         problems.append('TWO_PATH_EPOCH_MISMATCH')
+    initial_probe = evidence.get('initial_probe')
+    if type(initial_probe) is not int or initial_probe <= 0 or type(evidence.get('initial_received_probe')) is not int or initial_probe != evidence.get('initial_received_probe'):
+        problems.append('INITIAL_PROBE_MISMATCH')
     sends = evidence.get('sends') or []
     if len(sends) != SEND_ROUNDS:
         problems.append('SEND_ROUNDS')
@@ -855,6 +883,11 @@ def verdict(evidence):
            or send.get('epoch') != send.get('received_epoch')
            or send.get('epoch') != first for send in sends):
         problems.append('EPOCH_MISMATCH')
+    if any(type(send.get('probe')) is not int or type(send.get('received_probe')) is not int
+           or type(initial_probe) is not int or send.get('probe') != initial_probe + number
+           or send.get('probe') != send.get('received_probe')
+           for number, send in enumerate(sends, 1)):
+        problems.append('PROBE_CORRELATION_MISMATCH')
     sessions = evidence.get('relay_sessions')
     if type(sessions) is not int or sessions != 0:
         problems.append('RELAY_SESSIONS')
@@ -902,6 +935,8 @@ def report(status, reason, rows=(), evidence=None, meta=None, executed=False):
         'two_path_send': evidence.get('paths_two'),
         'two_path_epochs': evidence.get('two_path_epochs'),
         'two_path_peer': evidence.get('two_path_peer'),
+        'initial_probe': evidence.get('initial_probe'),
+        'initial_received_probe': evidence.get('initial_received_probe'),
         'relay_sessions': evidence.get('relay_sessions'),
         'relay_forwarded': evidence.get('relay_forwarded'),
         'node_ids': evidence.get('node_ids') or {},
@@ -1003,6 +1038,9 @@ def run(args):
             digest = sha256_file(args.binary)
         except OSError:
             problems.append('BINARY_UNREADABLE')
+    if problems:
+        return report('BLOCKED', problems)
+    problems = claim_fixture(args.fixture)
     if problems:
         return report('BLOCKED', problems)
     inputs = {'binary': args.binary, 'binary_sha256': digest, 'fixture': fixture}
@@ -1161,9 +1199,16 @@ def self_checks():
     assert check_fixture_file(os.path.abspath(__file__), 'root.pub') == \
         'FIXTURE_SIZE'
 
+    # This setup is single-use: a rerun must not pair persistent identities with fresh journals.
+    with tempfile.TemporaryDirectory(prefix='bee-m5-claim-selftest-') as directory:
+        assert claim_fixture(directory) == []
+        assert claim_fixture(directory) == ['FIXTURE_ALREADY_CLAIMED']
+        assert os.stat(os.path.join(directory, '.m5-ssh-claimed')).st_mode & 0o777 == 0o600
+
     # Fixed ssh/scp shapes: no -F, no -i, no accept-new, no keyscan.
     argv = ssh_argv('sab@archlinux30', 'true')
-    assert argv[0] == 'ssh' and argv[-2:] == ['sab@archlinux30', 'true'], argv
+    assert argv[0] == 'ssh' and argv[-2] == 'sab@archlinux30', argv
+    assert shlex.split(argv[-1]) == ['exec', '/bin/sh', '-c', 'true']
     for option in ('-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
                    '-oUpdateHostKeys=no', '-oConnectTimeout=5'):
         assert option in argv, option
@@ -1396,6 +1441,7 @@ def self_checks():
                 'two_path_epochs': [first, first],
                 'two_path_peer': ids['b'],
                 'delivered_epoch': first,
+                'initial_probe': 1, 'initial_received_probe': 1,
                 'sends': [{'round': number, 'epoch': first,
                            'received_epoch': first, 'paths': 2}
                           for number in range(1, SEND_ROUNDS + 1)],
@@ -1403,9 +1449,20 @@ def self_checks():
                 'cleanup': {role: {'ok': True, 'pid': 'none', 'killed': 'no',
                                    'removed': 'yes'} for role in ROLES}}
         data.update(overrides)
+        for i, send in enumerate(data['sends'], 2):
+            send.setdefault('probe', i)
+            send.setdefault('received_probe', i)
         return data
 
     assert verdict(evidence()) == ('PASS', []), verdict(evidence())
+    duplicate = evidence()
+    duplicate['sends'][1]['received_probe'] = duplicate['sends'][0]['received_probe']
+    assert 'PROBE_CORRELATION_MISMATCH' in verdict(duplicate)[1]
+    assert 'INITIAL_PROBE_MISMATCH' in verdict(evidence(initial_received_probe=2))[1]
+    missing_probe = evidence()
+    del missing_probe['sends'][0]['probe']
+    assert 'PROBE_CORRELATION_MISMATCH' in verdict(missing_probe)[1]
+
     claimed = evidence(status='PASS', mesh_protocol_tested=True,
                        physical_mesh_gate='PASS', public_deployment_allowed=True)
     assert verdict(claimed) == ('PASS', []), verdict(claimed)
@@ -1511,7 +1568,8 @@ def self_checks():
         'physical_mesh_gate', 'mesh_protocol_tested', 'public_deployment_allowed',
         'controlled_public_relay_test_allowed', 'native_nat_evidence',
         'inventory_path', 'binary_path', 'binary_sha256', 'fixture_path', 'hosts',
-        'two_path_send', 'two_path_epochs', 'two_path_peer', 'relay_sessions',
+        'two_path_send', 'two_path_epochs', 'two_path_peer', 'initial_probe',
+        'initial_received_probe', 'relay_sessions',
         'relay_forwarded', 'node_ids', 'rounds', 'limitations'}, sorted(record)
     rows = [clean_row(blank_row(host_of(role))) for role in ROLES]
     assert set(rows[0]) == set(HOST_ROW_FIELDS), sorted(rows[0])
