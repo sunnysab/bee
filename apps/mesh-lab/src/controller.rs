@@ -316,6 +316,27 @@ impl Node {
                     .is_some_and(|s| s.needs_rekey(now / 1000))
         });
         if epoch.is_none() || rekey {
+            // A hop ACK only proves transport receipt, not an E2E Noise response.
+            // Retry unanswered initial requests with a fresh transcript; never rewind split state.
+            let expired: BTreeSet<_> = self
+                .handshakes
+                .iter()
+                .filter(|(_, h)| {
+                    h.peer == peer
+                        && h.mode == Mode::EndToEnd
+                        && h.initiator
+                        && h.expected_epoch.is_none()
+                        && now >= h.expires.saturating_sub(10_000).saturating_add(2000)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            self.handshakes.retain(|id, _| !expired.contains(id));
+            if !expired.is_empty() {
+                self.pending.retain(|_,p| {
+                let Ok(f)=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes,1200) else{return true;};
+                !matches!(mesh_core::control::Payload::decode(f.header.message_type,f.payload),Ok(mesh_core::control::Payload::Signal{mode:Mode::EndToEnd,id,step:1,..}) if expired.contains(&id))
+            });
+            }
             if now >= target.next_attempt
                 && !self
                     .handshakes
@@ -613,5 +634,63 @@ mod tests {
             .unwrap();
         assert!(!lab.nodes[1].sessions.contains_key(&(b, epoch)));
         assert!(lab.nodes[1].session_epoch(b).is_none());
+    }
+    #[test]
+    fn missing_return_route_never_consumes_the_received_initial_noise_state() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 1500);
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        let relay = lab.nodes[0].id();
+        lab.nodes[1].set_route(b, relay).unwrap();
+        let hid = lab.nodes[1].begin_session(b, WALL + 1, 1500).unwrap();
+        let raw=lab.nodes[1].pending.values().find(|p| {
+            let f=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes,1200).unwrap();
+            matches!(mesh_core::control::Payload::decode(f.header.message_type,f.payload),Ok(mesh_core::control::Payload::Signal{id,mode:Mode::EndToEnd,step:1,..}) if id==hid)
+        }).unwrap().packet.bytes.clone();
+        let envelope =
+            mesh_core::control::Envelope::decode(&raw, &lab.nodes[2].trust, WALL + 1).unwrap();
+        let address = lab.nodes[0].addresses().unwrap()[0];
+        lab.nodes[2].routes.remove(&a);
+        lab.nodes[2].neighbors.remove(&a);
+        let started = lab.nodes[2].stats.noise_started;
+        assert!(matches!(
+            lab.nodes[2].control(&envelope, relay, address, &raw, WALL + 1, 1500),
+            Err(Error::Invalid("NO_CONTROL_ROUTE"))
+        ));
+        assert!(!lab.nodes[2].handshakes.contains_key(&hid));
+        assert_eq!(lab.nodes[2].stats.noise_started, started);
+        lab.nodes[2].set_route(a, relay).unwrap();
+        assert!(
+            lab.nodes[2]
+                .control(&envelope, relay, address, &raw, WALL + 1, 1500)
+                .is_ok()
+        );
+    }
+    #[test]
+    fn unanswered_initial_e2e_request_retries_with_a_new_transcript_after_hop_ack() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1500);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.nodes[0].controller_tick(WALL + 2, 2000).unwrap();
+        let old = *lab.nodes[0]
+            .handshakes
+            .iter()
+            .find(|(_, h)| h.mode == Mode::EndToEnd && h.initiator)
+            .unwrap()
+            .0;
+        // No responder poll: a transport ACK or vanished return route cannot complete Noise.
+        lab.nodes[0].controller_tick(WALL + 4, 4200).unwrap();
+        assert!(!lab.nodes[0].handshakes.contains_key(&old));
+        assert_eq!(
+            lab.nodes[0]
+                .handshakes
+                .values()
+                .filter(|h| h.mode == Mode::EndToEnd && h.initiator)
+                .count(),
+            1
+        );
+        assert_eq!(lab.nodes[0].session_count(), 0);
     }
 }

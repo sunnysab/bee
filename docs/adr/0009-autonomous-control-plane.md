@@ -120,3 +120,6 @@ M5的本地邻接故障只使本地相邻段所用Path失效，不把“失去�
 
 
 NAT下不同身份可以有相同私有IP:Port。接收已签Node Record时，不能因其中一个Hint等于本机tuple就丢弃该身份/Boot事实；原始签名对象保持不变，仅在写入本地Directory时过滤self alias与超出NetScope的Hint，不产生拨号信用或活邻接。这不放宽签名/Authority/版本/Graph双向Link门禁。
+
+
+拓扑异步收敛时，发起方可先看到已确认路径，而接收方尚无返回控制路由。M5在消耗收到的E2E Noise状态之前先检查可认证响应的当前next-hop/tuple；无返回路由失败不留下半开事务。逐跳ACK只证明该跳收到，不证明E2E Noise已答复，因此Controller对发起后2秒仍未收到Noise2且尚未split的初始请求，丢弃该本地临时握手/pending S1并用新随机HandshakeID/新Noise transcript重新尝试；已split或在等双向READY的状态不重置，仍走原超时。既有M4默认和签名/nonce规则不变，每目标2秒冷却、半开/会话硬配额继续生效。

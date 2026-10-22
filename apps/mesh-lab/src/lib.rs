@@ -3030,6 +3030,27 @@ impl Node {
                 {
                     return Err(Error::Invalid("SESSION_RESOURCE_LIMITED"));
                 }
+                #[cfg(target_os = "linux")]
+                if self.enrollment.is_some() && *mode == Mode::EndToEnd {
+                    // Asymmetric Gossip may expose an origin before its return route converges.
+                    // Never consume Noise state when no authenticated response can leave yet.
+                    let next = self
+                        .routes
+                        .get(&e.origin)
+                        .copied()
+                        .or_else(|| {
+                            address
+                                .filter(|a| {
+                                    self.neighbors
+                                        .get(&e.origin)
+                                        .is_some_and(|n| n.endpoints.contains_key(&a.address))
+                                })
+                                .map(|_| e.origin)
+                        })
+                        .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?;
+                    self.check_member_lease(next, now, false)?;
+                    self.endpoint(next, now, None)?;
+                }
                 let response = match step {
                     1 => {
                         if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
