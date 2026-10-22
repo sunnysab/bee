@@ -252,7 +252,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
                     let graph = n.mesh_topology(wall(), now).unwrap();
                     emit(json!({"event":"status","sessions":n.session_count(),
                     "paths":n.mesh_paths(peer,now).len(),"ready_paths":n.mesh_controller_resources().map(|r|r.ready_paths),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
-                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"tun":bridge.as_ref().map(business::Bridge::status),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer))}));
+                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"tun":bridge.as_ref().map(business::Bridge::status),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer)),"handshakes":n.resources().handshakes,"pending":n.resources().pending,"responses":n.resources().responses,"diagnose":n.diagnose(),"peer_boot":graph.nodes.get(&peer).map(|v|v.boot),"direct_hop":n.neighbor_epoch(peer),"node_facts_sample":graph.nodes.values().take(3).map(|v|json!({"id":v.id,"boot":v.boot})).collect::<Vec<_>>()}));
                 }
                 "recover" => {
                     await_epoch = n.session_epoch(peer);

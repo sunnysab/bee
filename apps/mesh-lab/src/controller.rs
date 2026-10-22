@@ -717,6 +717,77 @@ mod tests {
         assert!(!lab.nodes[0].handshakes.contains_key(&outbound));
     }
     #[test]
+    fn crossed_initial_e2e_handshakes_agree_on_one_epoch_without_rewinding_split_state() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let a = lab.nodes[0].id();
+        let b = lab.nodes[1].id();
+        lab.nodes[0].begin_session(b, WALL + 1, 1000).unwrap();
+        lab.nodes[1].begin_session(a, WALL + 1, 1000).unwrap();
+        lab.pump(1025, 4000);
+        assert!(lab.nodes[0].session_epoch(b).is_some());
+        assert_eq!(
+            lab.nodes[0].session_epoch(b),
+            lab.nodes[1].session_epoch(a),
+            "crossed Noise must not leave asymmetric preferred epochs"
+        );
+        assert_eq!(lab.nodes[0].session_count(), 1);
+        assert_eq!(lab.nodes[1].session_count(), 1);
+    }
+
+    #[test]
+    fn crossed_e2e_initials_never_cancel_a_split_or_responder_context() {
+        for split in [false, true] {
+            let mut lab = Lab::new(2);
+            lab.pump(0, 1000);
+            let peer = lab.nodes[1].id();
+            let own = lab.nodes[0].id();
+            let pending = lab.nodes[0].begin_session(peer, WALL + 1, 1000).unwrap();
+            let state = lab.nodes[0].handshakes.get_mut(&pending).unwrap();
+            if split {
+                state.expected_epoch = Some([7; 16]);
+            } else {
+                state.initiator = false;
+            }
+            let handshake = [0x71; 16];
+            let mut incoming = mesh_core::session::Handshake::new(
+                &lab.nodes[1].identity,
+                &lab.nodes[1].trust,
+                own,
+                true,
+                handshake,
+                WALL + 1,
+            )
+            .unwrap();
+            let envelope = mesh_core::control::Envelope {
+                id: handshake,
+                origin: peer,
+                recipient: own,
+                sequence: 1,
+                issued: WALL + 1,
+                expires: WALL + 31,
+                hop_limit: 8,
+                payload: mesh_core::control::Payload::Signal {
+                    mode: Mode::EndToEnd,
+                    id: handshake,
+                    step: 1,
+                    cookie: [0; 16],
+                    noise: incoming.write().unwrap(),
+                    ticket: None,
+                },
+            };
+            assert!(matches!(
+                lab.nodes[0].signal(&envelope, WALL + 1, 1000),
+                Err(Error::Invalid("E2E_HANDSHAKE_BUSY"))
+            ));
+            let state = &lab.nodes[0].handshakes[&pending];
+            assert_eq!(state.expected_epoch, split.then_some([7; 16]));
+            assert_eq!(state.initiator, split);
+            assert_eq!(lab.nodes[0].handshakes.len(), 1);
+        }
+    }
+
+    #[test]
     fn simultaneous_ready_neighbor_rekeys_choose_one_transcript_without_dropping_both() {
         let mut lab = Lab::new(2);
         lab.pump(0, 1000);

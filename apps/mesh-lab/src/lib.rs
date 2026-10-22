@@ -3089,6 +3089,32 @@ impl Node {
                             return Err(Error::Invalid("BAD_INITIAL_NOISE"));
                         }
                         #[cfg(target_os = "linux")]
+                        if self.enrollment.is_some() && *mode == Mode::EndToEnd {
+                            let initial: BTreeSet<_> = self
+                                .handshakes
+                                .iter()
+                                .filter(|(_, h)| {
+                                    h.peer == e.origin
+                                        && h.mode == Mode::EndToEnd
+                                        && h.initiator
+                                        && h.expected_epoch.is_none()
+                                })
+                                .map(|(id, _)| *id)
+                                .collect();
+                            // Crossed initial E2E handshakes otherwise publish different preferred epochs.
+                            if !initial.is_empty() && self.id() < e.origin {
+                                return Err(Error::Invalid("E2E_HANDSHAKE_BUSY"));
+                            }
+                            self.discard_initial_handshakes(&initial);
+                            if self
+                                .handshakes
+                                .values()
+                                .any(|h| h.peer == e.origin && h.mode == Mode::EndToEnd)
+                            {
+                                return Err(Error::Invalid("E2E_HANDSHAKE_BUSY"));
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
                         if self.enrollment.is_some()
                             && *mode == Mode::NeighborAuth
                             && ticket.is_some()

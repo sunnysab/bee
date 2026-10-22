@@ -278,9 +278,19 @@ def restart_component(sessions, result):
         if not BASE.is_byte_list(ready.get('boot'), 16) or tuple(ready['boot']) in seen_boots:
             raise ValueError('RESTART_BOOT_REUSED')
         seen_boots.add(tuple(ready['boot']))
+        row.update(old_ready=previous, new_ready=ready, same_original_journal_auth=True)
         result['epoch'] = None
         result['last_probe'] = 0
-        delivered = probe(sessions, 'send_two', result, result['ids']['a'])
+        try:
+            delivered = probe(sessions, 'send_two', result, result['ids']['a'])
+        except (BASE.Stage, ValueError):
+            row['diagnostic'] = {}
+            for role, session in sessions.items():
+                try:
+                    row['diagnostic'][role] = actor_status(session)
+                except (BASE.Stage, ValueError) as diagnostic_error:
+                    row['diagnostic'][role] = {'error': str(diagnostic_error)}
+            raise
         if tuple(delivered['sent']['epoch']) in seen_epochs or delivered['sent']['paths'] < 2:
             raise ValueError('RESTART_EPOCH_OR_READY')
         seen_epochs.add(tuple(delivered['sent']['epoch']))
