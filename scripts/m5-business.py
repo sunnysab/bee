@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -103,12 +104,53 @@ def checked(argv):
     return stdout
 
 
+def namespace_links(links, addresses):
+    names = sorted(row['ifname'] for row in links)
+    if len(names) != len(set(names)):
+        raise ValueError('NAMESPACE_DUPLICATE_LINK')
+    by_name = {row['ifname']: row.get('addr_info', []) for row in addresses}
+    inert = []
+    defaults = {'gre0': 'gre', 'gretap0': 'gretap', 'erspan0': 'erspan'}
+    for row in links:
+        name = row['ifname']
+        if name not in defaults:
+            continue
+        detail = row.get('linkinfo', {})
+        data = detail.get('info_data', {})
+        if (detail.get('info_kind') != defaults[name] or row.get('netns-immutable') is not True
+                or 'UP' in row.get('flags', []) or row.get('operstate') != 'DOWN'
+                or name not in by_name or by_name[name] or row.get('master') is not None
+                or row.get('link') is not None or row.get('link_index') is not None
+                or data.get('local') != 'any' or data.get('remote') != 'any'):
+            raise ValueError('NAMESPACE_FALLBACK_NOT_INERT')
+        inert.append(name)
+    return {'links': names, 'business_links': sorted(set(names) - set(inert)),
+            'inert_kernel_links': sorted(inert)}
+
+
 def snapshot(namespace):
     def data(args):
         return json.loads(checked(['nsenter', f'--net={namespace}', '--', 'ip', '-j', *args]))
-    return {'links': sorted(row['ifname'] for row in data(['link', 'show'])),
+    return {**namespace_links(data(['-d', 'link', 'show']), data(['addr', 'show'])),
             'default4': data(['-4', 'route', 'show', 'default']),
-            'default6': data(['-6', 'route', 'show', 'default'])}
+            'default6': data(['-6', 'route', 'show', 'default']),
+            'main4': data(['-4', 'route', 'show', 'table', 'main']),
+            'main6': data(['-6', 'route', 'show', 'table', 'main'])}
+
+
+def valid_main_routes(view, peer=None):
+    for index, field in enumerate(('main4', 'main6')):
+        business = []
+        for route in view[field]:
+            network = str(ipaddress.ip_network(route.get('dst', 'default'), strict=False))
+            if (route.get('dev') == 'lo' and route.get('protocol') == 'kernel'
+                    and network in ('127.0.0.0/8', '::1/128')):
+                continue
+            business.append((network, route.get('dev')))
+        expected = [] if peer is None else [(str(ipaddress.ip_network(peer[index])), 'm5tun0')]
+        if business != expected:
+            return False
+    return True
 
 
 def recv_exact(connection, size):
@@ -192,6 +234,7 @@ def coordinator(args):
         raise ValueError('BUSINESS_BIND')
     deadline = time.monotonic() + HARD_DEADLINE
     holder = namespace_fd = actor = None
+    baseline = {'inert_kernel_links': []}
     apps = []
     cleanup = {'actor': False, 'apps': False, 'namespace': False}
     previous = {sig: signal.signal(sig, BASE._interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -212,7 +255,8 @@ def coordinator(args):
                 raise ValueError('NAMESPACE_HOLDER_DEADLINE')
             namespace_fd = os.open(f'/proc/{holder.pid}/ns/net', os.O_RDONLY | os.O_CLOEXEC)
             namespace = f'/proc/{os.getpid()}/fd/{namespace_fd}'
-            if snapshot(namespace)['links'] != ['lo']:
+            baseline = snapshot(namespace)
+            if baseline['business_links'] != ['lo'] or baseline['default4'] or baseline['default6'] or not valid_main_routes(baseline):
                 raise ValueError('NAMESPACE_NOT_EMPTY')
             namespace_meta = {'holder_pid': holder.pid, 'inode': inode, 'host_inode': Path('/proc/self/ns/net').stat().st_ino}
         environment = {k: v for k, v in os.environ.items() if not k.startswith(('MESH_M5_', 'MESH_DURABLE_'))}
@@ -226,19 +270,27 @@ def coordinator(args):
                                    bufsize=0, start_new_session=True)
         remember(directory, 'actor', process, binary=True)
         actor = BASE.Session(process, 'actor')
-        ready = actor.next_event('ready', min(deadline, time.monotonic() + 20))
+        try:
+            ready = actor.next_event('ready', min(deadline, time.monotonic() + 20))
+        except BASE.Stage as error:
+            raise ValueError('ACTOR_STARTUP:' + str(error) + ':' + actor.stderr_tail()) from error
         if holder:
             local = ADDRESSES[args.role]
             peer = ADDRESSES['b' if args.role == 'a' else 'a']
-            for command in [['link', 'set', 'lo', 'up'], ['link', 'set', 'm5tun0', 'up'],
-                            ['addr', 'add', local[0] + '/32', 'dev', 'm5tun0'],
-                            ['-6', 'addr', 'add', local[1] + '/128', 'dev', 'm5tun0', 'nodad'],
+            for command in [['link', 'set', 'lo', 'up'],
+                            ['link', 'set', 'm5tun0', 'addrgenmode', 'none'],
+                            ['link', 'set', 'm5tun0', 'up'],
+                            ['addr', 'add', local[0] + '/32', 'dev', 'm5tun0', 'noprefixroute'],
+                            ['-6', 'addr', 'add', local[1] + '/128', 'dev', 'm5tun0', 'nodad', 'noprefixroute'],
                             ['route', 'add', peer[0] + '/32', 'dev', 'm5tun0'],
                             ['-6', 'route', 'add', peer[1] + '/128', 'dev', 'm5tun0']]:
                 checked(['nsenter', f'--net={namespace}', '--', 'ip', *command])
             current = snapshot(namespace)
-            if current != {'links': ['lo', 'm5tun0'], 'default4': [], 'default6': []}:
+            if (current['business_links'] != ['lo', 'm5tun0'] or current['default4'] or current['default6']
+                    or current['inert_kernel_links'] != baseline['inert_kernel_links']):
                 raise ValueError('BUSINESS_NAMESPACE_CONFIG')
+            if not valid_main_routes(current, peer):
+                raise ValueError('BUSINESS_EXACT_MAIN_ROUTE:' + json.dumps({'main4': current['main4'], 'main6': current['main6']}))
             namespace_meta.update(current)
         ready.update(coordinator_pid=os.getpid(), business_namespace=namespace_meta)
         emit(ready)
@@ -318,9 +370,18 @@ def coordinator(args):
             BASE.reap(holder, 1)
         cleanup['holder'] = holder is None or holder.poll() is not None
         if namespace_fd is not None:
-            cleanup['namespace_snapshot'] = snapshot(f'/proc/{os.getpid()}/fd/{namespace_fd}')
-            cleanup['namespace'] = cleanup['holder'] and cleanup['namespace_snapshot'] == {'links': ['lo'], 'default4': [], 'default6': []}
-            os.close(namespace_fd)
+            try:
+                cleanup['namespace_snapshot'] = snapshot(f'/proc/{os.getpid()}/fd/{namespace_fd}')
+                view = cleanup['namespace_snapshot']
+                cleanup['namespace'] = (cleanup['holder'] and view['business_links'] == ['lo']
+                                        and not view['default4'] and not view['default6']
+                                        and valid_main_routes(view)
+                                        and view['inert_kernel_links'] == baseline['inert_kernel_links'])
+            except (BASE.Stage, OSError, ValueError) as error:
+                cleanup['namespace'] = False
+                cleanup['namespace_error'] = str(error)[:256]
+            finally:
+                os.close(namespace_fd)
         else:
             cleanup['namespace'] = True
         emit({'event': 'business_cleanup', **cleanup})
@@ -361,7 +422,7 @@ def main():
             result = subprocess.run(['ping', '-' + str(family), '-n', '-c', '1', '-W', '2', '-M', 'do', '-s',
                                      '1252' if family == 4 else '1232', target], capture_output=True, timeout=5, check=False)
             if result.returncode:
-                raise ValueError('PING_FAILED')
+                raise ValueError('PING_FAILED:' + str(family) + ':' + BASE.sanitize(result.stdout + result.stderr, 256))
             emit({'event': 'app_ping', 'family': family, 'inner_bytes': 1280, 'exit': 0})
         elif args.cleanup:
             processes = cleanup_processes(validate_directory(args.directory))

@@ -233,7 +233,7 @@ fn durable_process_actor() {
                 "status" => {
                     let graph = n.mesh_topology(wall(), now).unwrap();
                     emit(json!({"event":"status","sessions":n.session_count(),
-                    "paths":n.mesh_paths(peer,now).len(),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
+                    "paths":n.mesh_paths(peer,now).len(),"ready_paths":n.mesh_controller_resources().map(|r|r.ready_paths),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
                     "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"tun":bridge.as_ref().map(business::Bridge::status),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer))}));
                 }
                 "recover" => {

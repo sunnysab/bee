@@ -580,6 +580,10 @@ class Session:
         if not isinstance(value, dict) or not isinstance(value.get('event'), str):
             self.failure = 'ACTOR_JSON_SHAPE'
             return
+        if value['event'] == 'business_cleanup':
+            self.cleanup_event = value
+        if value['event'] == 'business_failed':
+            self.failure = 'BUSINESS_FAILED:' + sanitize(str(value.get('reason', 'UNKNOWN')).encode('ascii', 'replace'))
         self.events.append(value)
 
     def drain(self):

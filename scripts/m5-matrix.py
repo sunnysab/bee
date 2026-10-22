@@ -168,6 +168,12 @@ def actor_status(session):
 
 
 def application(sessions, family, evidence, via_relay=False):
+    ready_until = until(20)
+    for role in ('a', 'b'):
+        while actor_status(sessions[role]).get('ready_paths', 0) < (1 if via_relay else 2):
+            if time.monotonic() >= ready_until:
+                raise ValueError('BIDIRECTIONAL_APPLICATION_PATH_NOT_READY')
+            time.sleep(0.2)
     before = {role: actor_status(sessions[role]) for role in ('a', 'b')} if via_relay else None
     sessions['a'].send('ping' + str(family))
     ping = next_event(sessions['a'], 'app_ping', 10)
@@ -275,7 +281,7 @@ def run(args):
             failure = BASE.validate_ready(ready, host['bind'], role)
             if failure or not BASE.is_byte_list(ready.get('boot'), 16):
                 raise ValueError(failure or 'BOOT_MISSING')
-            if role != 'r1' and (ready.get('business_namespace', {}).get('links') != ['lo', 'm5tun0'] or ready['business_namespace']['default4'] or ready['business_namespace']['default6']):
+            if role != 'r1' and (ready.get('business_namespace', {}).get('business_links') != ['lo', 'm5tun0'] or ready['business_namespace']['default4'] or ready['business_namespace']['default6']):
                 raise ValueError('BUSINESS_ISOLATION_MISSING')
             result['ids'][role] = ready['id']
             result['ready'][role] = ready
@@ -343,6 +349,8 @@ def run(args):
                 if not all(cleanup.get(field) is True for field in ('actor', 'apps', 'namespace')) or session.process.returncode:
                     raise ValueError('BUSINESS_CLEANUP')
             except (ValueError, BASE.Stage, subprocess.TimeoutExpired) as error:
+                if getattr(session, 'cleanup_event', None) is not None:
+                    result['cleanup'][role] = session.cleanup_event
                 result['reason'].append('CLEANUP:' + role + ':' + str(error)[:256])
             finally:
                 BASE.reap(session.process, 1)
@@ -435,6 +443,37 @@ def self_test():
                 pass
             else:
                 raise AssertionError('BOOL_SCOPE_REQUIRED')
+        links = [{'ifname': 'lo'}, {'ifname': 'gre0', 'netns-immutable': True, 'operstate': 'DOWN',
+                                  'flags': ['NOARP'], 'linkinfo': {'info_kind': 'gre', 'info_data': {'local': 'any', 'remote': 'any'}}}]
+        addresses = [{'ifname': 'lo', 'addr_info': []}, {'ifname': 'gre0', 'addr_info': []}]
+        view = BUSINESS.namespace_links(links, addresses)
+        assert view['links'] == ['gre0', 'lo'] and view['business_links'] == ['lo']
+        for field, bad in [('flags', ['UP']), ('netns-immutable', False), ('operstate', 'UP')]:
+            corrupt = json.loads(json.dumps(links))
+            corrupt[1][field] = bad
+            try:
+                BUSINESS.namespace_links(corrupt, addresses)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('ACTIVE_OR_UNKNOWN_FALLBACK_ACCEPTED')
+        addresses[1]['addr_info'] = [{'local': '10.0.0.1'}]
+        try:
+            BUSINESS.namespace_links(links, addresses)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('ADDRESSED_FALLBACK_ACCEPTED')
+        loopback = {'dst': '::1', 'dev': 'lo', 'protocol': 'kernel'}
+        assert BUSINESS.valid_main_routes({'main4': [], 'main6': [loopback]})
+        assert not BUSINESS.valid_main_routes({'main4': [{'dst': '172.30.5.2', 'dev': 'lo'}], 'main6': [loopback]})
+        assert BUSINESS.valid_main_routes({'main4': [{'dst': '172.30.5.2', 'dev': 'm5tun0'}],
+                                           'main6': [loopback, {'dst': 'fd42:5::2', 'dev': 'm5tun0'}]}, BUSINESS.ADDRESSES['b'])
+        failed = BASE.Session.__new__(BASE.Session)
+        failed.events = BASE.collections.deque()
+        failed.failure = None
+        failed.actor_line(b'M5_ACTOR {"event":"business_failed","reason":"NAMESPACE_NOT_EMPTY"}')
+        assert failed.failure == 'BUSINESS_FAILED:NAMESPACE_NOT_EMPTY'
         class Fake:
             def __init__(self, event):
                 self.event = event
