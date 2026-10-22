@@ -19,10 +19,17 @@ SPEC.loader.exec_module(BUSINESS)
 BASE = BUSINESS.BASE
 ROUNDS = 10
 TOTAL = 1100
+RUN_DEADLINE = float('inf')
+
+
+def until(seconds):
+    if time.monotonic() >= RUN_DEADLINE:
+        raise ValueError('TOTAL_DEADLINE')
+    return min(RUN_DEADLINE, time.monotonic() + seconds)
 
 
 def command(host, script, seconds=10):
-    return BASE.run_command(BASE.ssh_argv(host['ssh_target'], script), host['role'], time.monotonic() + seconds, 2)[0]
+    return BASE.run_command(BASE.ssh_argv(host['ssh_target'], script), host['role'], until(seconds), 2)[0]
 
 
 def parse_inventory(path):
@@ -60,7 +67,7 @@ def guard(host, table, a, b):
     process = BASE.spawn(BASE.ssh_argv(host['ssh_target'], script), 'lease', stdin=True)
     session = Guard(process, 'lease-' + host['role'])
     try:
-        ready = session.next_event('lease_ready', time.monotonic() + 10)
+        ready = session.next_event('lease_ready', until(10))
         if ready.get('table') != table or ready.get('owned') is not True or ready.get('active') is not False:
             raise ValueError('LEASE_READY')
     except BaseException:
@@ -81,7 +88,7 @@ def lease_status(session, action):
     session.send(action)
     if action != 'status':
         session.send('status')
-    row = session.next_event('lease_status', time.monotonic() + 8)
+    row = session.next_event('lease_status', until(8))
     if type(row.get('packets')) is not int or row['packets'] < 0 or type(row.get('active')) is not bool:
         raise ValueError('LEASE_STATUS')
     if (action == 'drop' and row['active'] is not True) or (action == 'clear' and row['active'] is not False):
@@ -109,7 +116,7 @@ done; printf 'GUARD_REMAINS\\n'; exit 2'''
 
 
 def next_event(session, kind, seconds=30):
-    return session.next_event(kind, time.monotonic() + seconds)
+    return session.next_event(kind, until(seconds))
 
 
 def probe(sessions, command_name, evidence, expected_hop=None):
@@ -166,6 +173,7 @@ def application(sessions, family, evidence, via_relay=False):
 
 
 def run(args):
+    global RUN_DEADLINE
     result = {'scope': 'three_physical_host_tun_recovery_component', 'status': 'BLOCKED', 'executed': False,
               'physical_mesh_gate': 'NOT_TESTED', 'full_m5_status': 'BLOCKED', 'mesh_protocol_tested': False,
               'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False,
@@ -188,7 +196,7 @@ def run(args):
     hosts = {h['role']: h for h in config['hosts']}
     sessions, leases, threads = {}, {}, []
     stops = []
-    deadline = time.monotonic() + TOTAL
+    deadline = RUN_DEADLINE = time.monotonic() + TOTAL
     previous = {sig: signal.signal(sig, BASE._interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         for role in BASE.ROLES:
@@ -200,7 +208,7 @@ def run(args):
             files = [(args.binary, Path(args.binary).name), *uploads[role]]
             files += [(str(Path(__file__).with_name(name)), name) for name in ('m5-ssh.py', 'm5-business.py', 'm5-lease.py')]
             for local, name in files:
-                BASE.run_command(BASE.scp_argv(host['ssh_target'], local, directory + '/' + name), 'upload', time.monotonic() + 20, 2)
+                BASE.run_command(BASE.scp_argv(host['ssh_target'], local, directory + '/' + name), 'upload', until(20), 2)
             command(host, f'chmod 600 {shlex.quote(directory + "/" + role + ".id")} && chmod 500 {shlex.quote(directory + "/" + Path(args.binary).name)}')
             for local, name in files:
                 if name.endswith('.id'):
@@ -279,14 +287,19 @@ def run(args):
             for lease in leases.values():
                 lease_status(lease, 'clear')
             row['restored'] = probe(sessions, 'send_two', result, result['ids']['a'])
+            if row['restored']['sent']['paths'] < 2:
+                raise ValueError('RESTORED_BACKUP_NOT_READY')
             row['status'] = 'PASS'
         result['final_status'] = {role: actor_status(session) for role, session in sessions.items()}
+        if result['final_status']['b'].get('paths', 0) < 2 or result['final_status']['r1'].get('sessions') != 0:
+            raise ValueError('FINAL_DUAL_READY_OR_RELAY_STATE')
         if len(result['rounds']) != ROUNDS or any(row['status'] != 'PASS' for row in result['rounds']):
             raise ValueError('TEN_FAULT_ROUNDS_REQUIRED')
         result['status'] = 'PASS_COMPONENT'
     except (ValueError, OSError, BASE.Stage, BASE.Interrupted) as error:
         result['reason'].append(str(error)[:512])
     finally:
+        RUN_DEADLINE = float('inf')  # Cleanup always gets its independent bounded recovery budget.
         for role, session in reversed(list(sessions.items())):
             try:
                 session.send('stop')
@@ -344,6 +357,7 @@ def self_test():
     BASE.spawn = forbidden
     try:
         assert run(argparse.Namespace(execute=False))['reason'] == ['EXECUTE_NOT_REQUESTED']
+        assert time.monotonic() < until(1) <= time.monotonic() + 1
         data = {'operator_physical_attestation': True, 'owned_business_namespace_allowed': True, 'owned_nft_fault_allowed': True,
                 'hosts': [{'role': 'a', 'ssh_target': 'work', 'bind': '[fd42:55::1]:47817'},
                           {'role': 'r1', 'ssh_target': 'sab@archlinux30', 'bind': '[fd42:55::2]:47817'},
