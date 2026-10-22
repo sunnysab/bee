@@ -1253,6 +1253,8 @@ impl Node {
         bytes: &[u8],
         now: u64,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(next, now, false)?;
         let address = endpoint.address;
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
@@ -1531,6 +1533,8 @@ impl Node {
         address: Option<SocketAddr>,
         socket: Option<usize>,
     ) -> Result<PathId> {
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         if self.handshakes.len() >= self.limits.handshakes
             || (mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
             || (mode == Mode::NeighborAuth && self.hop_keys.len() >= self.limits.sessions)
@@ -1799,6 +1803,8 @@ impl Node {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
         let target = *hops.last().ok_or(Error::Invalid("EMPTY_PATH"))?;
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(target, now, true)?;
         let epoch = self
             .session_epoch(target)
             .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
@@ -1920,6 +1926,8 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
         let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
             44
@@ -1949,6 +1957,8 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
         let hop_auth = matches!(route.mode, IngressMode::HopAuth { .. });
         if self.require_hop_auth && !hop_auth {
@@ -2014,6 +2024,13 @@ impl Node {
         }
     }
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        if self.enrollment.is_some() && peer == self.id() {
+            self.sessions.clear();
+            self.preferred.clear();
+            self.handshakes.clear();
+            self.hop_preferred.clear();
+        }
         self.trust.members.remove(&peer);
         let paths = &self.paths;
         let local_revoked = peer == self.id();

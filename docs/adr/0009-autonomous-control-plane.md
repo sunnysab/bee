@@ -23,7 +23,7 @@ MTK1[4] | NetworkID[32] | IssuerPublic[32] | SubjectPublic[32]
 
 签名输入为 `"mesh-membership-v1\0" || 前125B`。Flags bit0=Relay、bit1=DATA、bit2=Revoked，其余拒绝；撤销时两个权限位必须0。Revision非0，`NotBefore <= wall < Expires`，有效区间最多3600秒；Issuer必须在本地Authority集合，Subject导出NodeID，不能拿Endpoint充身份。所有长短/尾字节/错网/未知位/签名/权限不一致均拒绝。
 
-每网络最多128个有效成员、总共最多256个成员/撤销/过期高水位槽。相同revision只允许相同Ticket幂等且不续期限；更低revision拒绝，同revision不同内容拒绝；更高revision且Authority签名有效的新grant可明确重新授权，旧撤销不能覆盖新grant。重新授权必须退休旧认证上下文，不得复活旧Path。过期/撤销不抹掉高水位，不靠驱逐活槽重置授权。表满失败关闭。只有经Authority与签名持有者校验后才同步既有Trust角色；撤销立即调用既有Node撤权，并使对应拓扑/候选/Path失效。
+每网络最多128个有效成员、总共最多256个成员/撤销/过期高水位槽。相同revision只允许相同Ticket幂等且不续期限；更低revision拒绝，同revision不同内容拒绝；更高revision且Authority签名有效的新grant可明确重新授权，旧撤销不能覆盖新grant。重新授权必须退休旧认证上下文，不得复活旧Path。本地已撤权而Trust条目缺失时，同一revision票据不能重新添加权限；只有显式新的Authority revision可重新授权（强制本地deny策略如需永不被Authority覆盖，须独立配置/验收）。过期/撤销不抹掉高水位，不靠驱逐活槽重置授权。表满失败关闭。已观察到的到期/撤销是失效状态，墙钟回拨或同票重放不能恢复；只有新Authority revision才可重新授权。公共发送/新会话/建路入口也必须按本地单调租约检查，不能等待下一次poll才阻断过期发送。只有经Authority与签名持有者校验后才同步既有Trust角色；撤销立即调用既有Node撤权，并使对应拓扑/候选/Path失效。
 
 ## 身份、Endpoint Hint与候选
 

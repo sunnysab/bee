@@ -175,7 +175,11 @@ struct Entry {
 impl Entry {
     fn live(&self, wall: u64, now: u64) -> bool {
         let claims = &self.ticket.claims;
-        !claims.revoked && now < self.deadline && wall >= claims.not_before && wall < claims.expires
+        !claims.revoked
+            && !self.reported
+            && now < self.deadline
+            && wall >= claims.not_before
+            && wall < claims.expires
     }
 }
 
@@ -693,5 +697,32 @@ mod tests {
             members.apply(overflow, 1000, 60_000),
             Err(Error::Invalid("MEMBERSHIP_FULL"))
         ));
+    }
+}
+
+#[cfg(test)]
+mod expiry_regression_tests {
+    use super::*;
+    #[test]
+    fn an_observed_expiry_cannot_be_undone_by_a_wall_clock_rollback_and_same_ticket() {
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let claims = TicketClaims {
+            network: [6; 32],
+            subject: subject.public(),
+            revision: 1,
+            not_before: 1000,
+            expires: 1060,
+            relay: true,
+            data: true,
+            revoked: false,
+        };
+        let ticket = Ticket::sign(claims, &root).unwrap();
+        let mut members = Members::new([6; 32], vec![root.public()]).unwrap();
+        members.apply(ticket.clone(), 1000, 0).unwrap();
+        assert_eq!(members.expire(1060, 1), vec![subject.id()]);
+        assert!(members.get(&subject.id(), 1000, 2).is_err());
+        assert!(!members.apply(ticket, 1000, 2).unwrap());
+        assert!(members.trust(1000, 2).member(&subject.id()).is_err());
     }
 }

@@ -25,6 +25,7 @@ pub(crate) struct Enrollment {
     pub(crate) own: Ticket,
     journal: Journal,
     records: Range<u64>,
+    wall: u64,
 }
 
 impl Node {
@@ -63,6 +64,7 @@ impl Node {
             own: config.ticket,
             journal,
             records,
+            wall,
         });
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);
@@ -100,7 +102,11 @@ impl Node {
             .as_mut()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
         let changed = state.members.apply(ticket.clone(), wall, now)?;
+        state.wall = wall;
         let active = state.members.get(&id, wall, now).is_ok();
+        if active && !changed && !prior {
+            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+        }
         if id == self.id() && active {
             self.enrollment.as_mut().expect("present").own = ticket.clone();
         }
@@ -129,6 +135,19 @@ impl Node {
             .map(|state| state.members.resources())
     }
 
+    /// Public send APIs may run just before poll: a cached Trust is not a fresh lease.
+    pub(crate) fn check_member_lease(&self, peer: NodeId, now: u64, data: bool) -> Result<()> {
+        let Some(state) = &self.enrollment else {
+            return Ok(());
+        };
+        let own = state.members.get(&self.id(), state.wall, now)?;
+        let remote = state.members.get(&peer, state.wall, now)?;
+        if data && (!own.data || !remote.data) {
+            return Err(Error::Invalid("DATA_DENIED"));
+        }
+        Ok(())
+    }
+
     /// A record sequence has a durable reservation independent of the DATA counter/key domain.
     pub fn next_record_sequence(&mut self) -> Result<u64> {
         let state = self
@@ -147,6 +166,7 @@ impl Node {
         let Some(state) = self.enrollment.as_mut() else {
             return Ok(());
         };
+        state.wall = wall;
         if self.signer.remaining() < LOW_WATER {
             self.signer = ControlSender::with_sequence_range(state.journal.reserve(LEASE)?)?;
         }
@@ -470,5 +490,55 @@ mod tests {
             nodes[0].begin_session(r, WALL, 2),
             Err(Error::Invalid("DATA_DENIED"))
         ));
+    }
+    #[test]
+    fn a_sender_cannot_use_an_expired_authority_lease_just_before_its_next_poll() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        nodes[0].begin_session(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let path = nodes[0].install(vec![a, r], 30, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let mut packet = vec![0; 24];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
+        let sent = nodes[0].stats.sent_data;
+        let result = nodes[0].send_packet(path, &packet, 8, None, 20_000);
+        assert!(
+            result.is_err(),
+            "a valid Path is not an unexpired membership lease"
+        );
+        assert_eq!(nodes[0].stats.sent_data, sent);
+    }
+    #[test]
+    fn replaying_the_same_authority_ticket_does_not_undo_a_local_revocation() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let ticket = nodes[0].enrollment.as_ref().unwrap().own.clone();
+        nodes[1].revoke_member(a, WALL, 1);
+        assert!(matches!(
+            nodes[1].admit_member_ticket(ticket.clone(), WALL, 1),
+            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+        ));
+        assert!(nodes[1].trust.member(&a).is_err());
+        let mut claims = ticket.claims;
+        claims.revision = 2;
+        assert!(
+            nodes[1]
+                .admit_member_ticket(Ticket::sign(claims, &root).unwrap(), WALL, 2)
+                .unwrap()
+        );
+        assert!(nodes[1].trust.member(&a).is_ok());
+        assert!(nodes[1].neighbor_epoch(a).is_none());
     }
 }
