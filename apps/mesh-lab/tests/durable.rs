@@ -69,7 +69,10 @@ fn durable_process_actor() {
             authorities: vec![root],
             sequence_file: dir.join(format!("{role}.sequence")),
         },
-        &["127.0.0.1:0".parse().unwrap()],
+        &[std::env::var("MESH_DURABLE_BIND")
+            .unwrap_or_else(|_| "127.0.0.1:0".into())
+            .parse()
+            .unwrap()],
         NetScope::LoopbackLab,
         Limits::default(),
         wall(),
@@ -106,6 +109,7 @@ fn durable_process_actor() {
         }
     });
     let mut send = false;
+    let mut await_epoch = None;
     let mut attempt = None;
     while start.elapsed() < Duration::from_secs(90) {
         let now = start.elapsed().as_millis() as u64;
@@ -113,6 +117,10 @@ fn durable_process_actor() {
         while let Ok(cmd) = rx.try_recv() {
             match cmd.trim() {
                 "send" => send = true,
+                "recover" => {
+                    await_epoch = n.session_epoch(peer);
+                    send = true;
+                }
                 "revoke" => {
                     n.publish_member_ticket(ticket(&dir, "revocation"), wall(), now)
                         .unwrap();
@@ -132,7 +140,10 @@ fn durable_process_actor() {
                 _ => panic!("unknown owned actor command"),
             }
         }
-        if send && !n.mesh_paths(peer, now).is_empty() {
+        if send
+            && !n.mesh_paths(peer, now).is_empty()
+            && await_epoch.is_none_or(|old| n.session_epoch(peer) != Some(old))
+        {
             let mut packet = vec![0; 24];
             packet[0] = 0x45;
             packet[2..4].copy_from_slice(&24u16.to_be_bytes());
@@ -187,6 +198,11 @@ impl Actor {
         if let Some(addr) = bootstrap {
             cmd.env("MESH_DURABLE_BOOTSTRAP", addr);
         }
+        if role == "a"
+            && let Ok(addr) = fs::read_to_string(dir.join("a.bind"))
+        {
+            cmd.env("MESH_DURABLE_BIND", addr.trim());
+        }
         let mut child = cmd.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(16);
@@ -204,7 +220,7 @@ impl Actor {
         Self { child, lines: rx }
     }
     fn next(&mut self, event: &str) -> Value {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(18);
         loop {
             let left = end.saturating_duration_since(Instant::now());
             let value = self
@@ -236,8 +252,7 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-#[test]
-fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_floors() {
+fn fixture() -> (Temp, Identity) {
     use std::os::unix::fs::DirBuilderExt;
     let dir = std::env::temp_dir().join(format!(
         "bee-m5-process-{}-{:x}",
@@ -268,6 +283,12 @@ fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_f
         .unwrap();
         fs::write(dir.join(format!("{role}.ticket")), t.encode().unwrap()).unwrap();
     }
+    (temp, root)
+}
+#[test]
+fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_floors() {
+    let (temp, root) = fixture();
+    let dir = &temp.0;
     let mut receiver = Actor::spawn(dir, "a", None);
     let receiver_ready = receiver.next("ready");
     let addr = receiver_ready["address"].as_str().unwrap();
@@ -338,4 +359,35 @@ fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_f
         "old_ticket_network_join_rejected":true,"public_deployment_allowed":false,"controlled_public_relay_test_allowed":false})
     );
     // Every owned child is killed/reaped before Temp removes any identity/journal files.
+}
+
+#[test]
+fn surviving_sender_recovers_automatically_when_the_receiver_reexecutes_on_its_known_endpoint() {
+    let (temp, _root) = fixture();
+    let dir = &temp.0;
+    let mut receiver = Actor::spawn(dir, "a", None);
+    let ready = receiver.next("ready");
+    let address = ready["address"].as_str().unwrap();
+    fs::write(dir.join("a.bind"), address).unwrap();
+    let mut sender = Actor::spawn(dir, "b", Some(address));
+    sender.next("ready");
+    sender.send("send");
+    let prior = sender.next("sent");
+    receiver.next("received");
+    let recovery = Instant::now();
+    receiver.crash();
+    let mut receiver2 = Actor::spawn(dir, "a", None);
+    let restarted = receiver2.next("ready");
+    assert_eq!(ready["address"], restarted["address"]);
+    sender.send("recover");
+    let current = sender.next("sent");
+    let received = receiver2.next("received");
+    assert_ne!(prior["epoch"], current["epoch"]);
+    assert_eq!(current["epoch"], received["epoch"]);
+    println!(
+        "M5_RECEIVER_RECOVERY {}",
+        json!({"status":"PASS","fault":"SIGKILL_receiver_then_reexec_same_known_endpoint",
+        "surviving_sender":true,"manual_mark_down":false,"manual_neighbor_or_path_calls":false,"recovery_ms":recovery.elapsed().as_millis(),
+        "old_pid":ready["pid"],"new_pid":restarted["pid"],"epoch_changed":true,"scope":"loopback UDP processes, not NAT/relay/physical Gate"})
+    );
 }

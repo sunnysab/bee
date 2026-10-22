@@ -1448,6 +1448,10 @@ impl Node {
             .flat_map(|(peer, n)| n.endpoints.keys().map(|a| (*peer, *a)))
             .collect();
         for (peer, address) in targets {
+            #[cfg(target_os = "linux")]
+            if self.enrollment.is_some() && self.neighbor_epoch(peer).is_none() {
+                continue;
+            }
             // Public bootstrap uses begin_neighbor + Cookie; PROBE never precedes reachability proof.
             if self.require_hop_auth && self.neighbors[&peer].endpoints[&address] <= now {
                 continue;
@@ -1489,7 +1493,20 @@ impl Node {
                     path: [0; 16],
                     candidate: 0,
                     message_id,
-                    expires: now + 10_000,
+                    expires: now + {
+                        #[cfg(target_os = "linux")]
+                        {
+                            if self.enrollment.is_some() {
+                                5000
+                            } else {
+                                10_000
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            10_000
+                        }
+                    },
                 },
             );
             self.transmit(&packet, now)?;
@@ -3325,6 +3342,32 @@ impl Node {
                 self.sessions.remove(&(h.peer, epoch));
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.enrollment.is_some() {
+            let failed: Vec<_> = self
+                .challenges
+                .values()
+                .filter(|c| c.expires <= now && c.path == [0; 16] && c.candidate == 0)
+                .map(|c| (c.peer, c.socket, c.address, c.message_id))
+                .collect();
+            for (peer, socket, address, message) in failed {
+                self.pending.remove(&message);
+                if let Some(n) = self.neighbors.get_mut(&peer) {
+                    n.validated.remove(&(socket, address));
+                    if !n
+                        .validated
+                        .iter()
+                        .any(|((_, a), until)| *a == address && *until > now)
+                        && let Some(until) = n.endpoints.get_mut(&address)
+                    {
+                        *until = 0;
+                    }
+                    if !n.validated.values().any(|until| *until > now) {
+                        self.mark_down(peer, wall, now);
+                    }
+                }
+            }
+        }
         self.challenges.retain(|_, c| c.expires > now);
         self.candidates.retain(|_, (_, expires)| *expires > wall);
         self.label_rates
@@ -3390,7 +3433,15 @@ impl Node {
                 .map(|(peer, epoch)| (*peer, *epoch)),
         );
         self.hop_keys.retain(|key, _| hop_needed.contains(key));
-        if now.saturating_sub(self.last_probe) >= 20_000 {
+        #[cfg(target_os = "linux")]
+        let probe_interval = if self.enrollment.is_some() {
+            5000
+        } else {
+            20_000
+        };
+        #[cfg(not(target_os = "linux"))]
+        let probe_interval = 20_000;
+        if now.saturating_sub(self.last_probe) >= probe_interval {
             let _ = self.probe_all(wall, now);
         }
         Ok(())
