@@ -17,6 +17,7 @@ pub const SESSION_MODE_TLV: u16 = 0x8002;
 pub const INGRESS_BINDING_TLV: u16 = 0x8003;
 pub const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
 pub const FRAME_BUDGET_TLV: u16 = 0x8005;
+pub const AUTONOMY_RECORD_MAX: usize = 800;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -135,6 +136,9 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
+    Autonomy {
+        record: Vec<u8>,
+    },
     Signal {
         mode: SessionMode,
         id: [u8; 16],
@@ -243,6 +247,7 @@ pub enum Payload {
 impl Payload {
     pub fn code(&self) -> u8 {
         match self {
+            Self::Autonomy { .. } => 0x12,
             Self::Signal { .. } => 0x01,
             Self::SessionReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
@@ -269,7 +274,8 @@ impl Payload {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
             self,
-            Self::Ack { .. }
+            Self::Autonomy { .. }
+                | Self::Ack { .. }
                 | Self::ProbeAck { .. }
                 | Self::NodeAnnounce { .. }
                 | Self::LinkAnnounce { .. }
@@ -305,6 +311,10 @@ impl Payload {
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
+            Self::Autonomy { record } => {
+                b.extend(u16_len(record.len())?.to_be_bytes());
+                b.extend(record);
+            }
             Self::Signal {
                 mode,
                 id,
@@ -721,6 +731,15 @@ impl Payload {
                 path: c.array()?,
                 reason: c.u16()?,
             },
+            0x12 => {
+                let len = c.u16()? as usize;
+                if !(1..=AUTONOMY_RECORD_MAX).contains(&len) {
+                    return Err(invalid("autonomy record length"));
+                }
+                Self::Autonomy {
+                    record: c.take(len)?.to_vec(),
+                }
+            }
             _ => return Err(ControlError::UnknownCode(code)),
         };
         let ext_len = c.u16()? as usize;
@@ -861,6 +880,11 @@ impl Payload {
                 // §5.3 registry: 1..=10, unregistered codes are rejected.
                 if !(1..=10).contains(reason) {
                     return Err(invalid("error code"));
+                }
+            }
+            Self::Autonomy { record } => {
+                if !(1..=AUTONOMY_RECORD_MAX).contains(&record.len()) {
+                    return Err(invalid("autonomy record length"));
                 }
             }
             Self::NodeAnnounce { .. } => {}

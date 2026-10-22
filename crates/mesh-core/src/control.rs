@@ -467,3 +467,36 @@ mod sequence_range_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod autonomy_carrier_tests {
+    use super::*;
+    #[test]
+    fn m5_record_carrier_keeps_signed_unicast_and_udp_budget() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), false, false);
+        let payload = Payload::Autonomy {
+            record: vec![7; 800],
+        };
+        let mut sender = ControlSender::default();
+        let frame = sender
+            .encode(&identity, trust.network, [2; 32], &payload, 100)
+            .unwrap();
+        assert_eq!(frame.len(), 1015);
+        assert_eq!(frame[5], 0x12);
+        assert_eq!(HEADER, 25);
+        assert_eq!(
+            Envelope::decode(&frame, &trust, 100).unwrap().payload,
+            payload
+        );
+        assert!(
+            sender
+                .encode(&identity, trust.network, [0; 32], &payload, 100)
+                .is_err()
+        );
+        let mut tampered = frame;
+        tampered[HEADER + 123] ^= 1;
+        assert!(Envelope::decode(&tampered, &trust, 100).is_err());
+    }
+}

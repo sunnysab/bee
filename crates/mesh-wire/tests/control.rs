@@ -132,14 +132,17 @@ fn samples() -> Vec<Payload> {
             flags: 3,
             ttl: 900,
         },
+        Payload::Autonomy {
+            record: b"M5R1".to_vec(),
+        },
     ]
 }
 
 #[test]
-fn all_seventeen_codes() {
+fn all_eighteen_codes() {
     let expected = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11,
+        0x10, 0x11, 0x12,
     ];
     let mut codes: Vec<u8> = samples().iter().map(Payload::code).collect();
     codes.sort_unstable();
@@ -149,7 +152,7 @@ fn all_seventeen_codes() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x12, 0x13, 0xff] {
+    for code in [0x00, 0x13, 0x14, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
             Err(ControlError::UnknownCode(code))
@@ -965,7 +968,8 @@ fn helpers() {
             p.needs_ack(),
             !matches!(
                 p,
-                Payload::Ack { .. }
+                Payload::Autonomy { .. }
+                    | Payload::Ack { .. }
                     | Payload::ProbeAck { .. }
                     | Payload::NodeAnnounce { .. }
                     | Payload::LinkAnnounce { .. }
@@ -1222,4 +1226,36 @@ fn m4_tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
     bytes[end - 8..end - 6].copy_from_slice(&12u16.to_be_bytes());
     bytes.extend(tlv);
     assert!(Payload::decode(6, &bytes).is_err());
+}
+
+#[test]
+fn m5_record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
+    let p = Payload::Autonomy {
+        record: b"M5R1".to_vec(),
+    };
+    assert_eq!(p.code(), 0x12);
+    assert!(!p.needs_ack());
+    assert!(p.path().is_none());
+    assert_eq!(p.encode().unwrap(), [0, 4, b'M', b'5', b'R', b'1', 0, 0]);
+    assert_eq!(Payload::decode(0x12, &p.encode().unwrap()).unwrap(), p);
+    assert!(Payload::Autonomy { record: Vec::new() }.encode().is_err());
+    assert!(
+        Payload::Autonomy {
+            record: vec![0; 801]
+        }
+        .encode()
+        .is_err()
+    );
+    let max = Payload::Autonomy {
+        record: vec![0; 800],
+    };
+    assert_eq!(max.encode().unwrap().len(), 804);
+    for bytes in [
+        vec![0, 0, 0, 0],
+        vec![3, 33],
+        vec![0, 1, 0],
+        vec![0, 1, 0, 0, 0, 9],
+    ] {
+        assert!(Payload::decode(0x12, &bytes).is_err());
+    }
 }

@@ -16,7 +16,7 @@ pub struct Header {
 
 impl Header {
     pub fn encode(&self) -> Result<[u8; HEADER_LEN], WireError> {
-        if !(1..=17).contains(&self.message_type)
+        if !(1..=18).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
             || (self.body_len as usize) < BODY_MIN
             || HEADER_LEN + self.body_len as usize > STREAM_MAX
