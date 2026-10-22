@@ -43,3 +43,10 @@ path = "fuzz_targets/fragment.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "autonomy"
+path = "fuzz_targets/autonomy.rs"
+test = false
+doc = false
+bench = false
