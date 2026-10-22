@@ -178,7 +178,7 @@ def run(args):
               'physical_mesh_gate': 'NOT_TESTED', 'full_m5_status': 'BLOCKED', 'mesh_protocol_tested': False,
               'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False,
               'native_nat_evidence': False, 'underlay': 'existing Tailscale ULA', 'rounds': [], 'probes': [],
-              'applications': [], 'rollback_drills': [], 'cleanup': {}, 'reason': [], 'hosts': []}
+              'applications': [], 'rollback_drills': [], 'cleanup': {}, 'reason': [], 'hosts': [], 'prepared': False}
     if not args.execute:
         result['reason'] = ['EXECUTE_NOT_REQUESTED']
         return result
@@ -203,12 +203,17 @@ def run(args):
             host = hosts[role]
             directory = host['directory'] = f'/tmp/bee-m5-physical-{nonce}-{role}'
             result['hosts'].append({'role': role, 'ssh_target': host['ssh_target'], 'directory': directory, 'bind': host['bind']})
+            result['active_stage'] = 'mkdir:' + role
             command(host, BASE.setup_script(directory))
             host['owned'] = True
             files = [(args.binary, Path(args.binary).name), *uploads[role]]
             files += [(str(Path(__file__).with_name(name)), name) for name in ('m5-ssh.py', 'm5-business.py', 'm5-lease.py')]
             for local, name in files:
-                BASE.run_command(BASE.scp_argv(host['ssh_target'], local, directory + '/' + name), 'upload', until(20), 2)
+                result['active_stage'] = 'upload:' + role + '/' + name
+                argv = BASE.scp_argv(host['ssh_target'], local, directory + '/' + name)
+                if name == Path(args.binary).name:
+                    argv.insert(1, '-C')
+                BASE.run_command(argv, 'upload:' + role + '/' + name, until(300 if name == Path(args.binary).name else 20), 2)
             command(host, f'chmod 600 {shlex.quote(directory + "/" + role + ".id")} && chmod 500 {shlex.quote(directory + "/" + Path(args.binary).name)}')
             for local, name in files:
                 if name.endswith('.id'):
@@ -217,7 +222,9 @@ def run(args):
                 actual = command(host, 'sha256sum ' + shlex.quote(directory + '/' + name)).split()[0].decode()
                 if actual != BASE.sha256_file(local):
                     raise ValueError('UPLOADED_FILE_SHA_MISMATCH:' + role + ':' + name)
+        result['prepared'] = True
         for role in ('a', 'b'):
+            result['active_stage'] = 'rollback-drill:' + role
             drill = {'host': hosts[role]['ssh_target'], 'table': 'bee_m5_' + secrets.token_hex(8), 'status': 'FAIL'}
             result['rollback_drills'].append(drill)
             drill.update(rollback_drill(hosts[role], drill['table'], hosts['a'], hosts['b']))
@@ -237,6 +244,7 @@ def run(args):
             script = 'exec unshare --user --map-root-user -- python3 ' + shlex.quote(host['directory'] + '/m5-business.py')
             script += ' --role ' + role + ' --directory ' + shlex.quote(host['directory']) + ' --binary ' + shlex.quote(Path(args.binary).name)
             script += ' --bind ' + shlex.quote(host['bind']) + ' --hub ' + shlex.quote(hosts['r1']['bind'])
+            result['active_stage'] = 'start-business:' + role
             sessions[role] = BASE.Session(BASE.spawn(BASE.ssh_argv(host['ssh_target'], script), role, stdin=True), role)
             ready = next_event(sessions[role], 'ready', 25)
             failure = BASE.validate_ready(ready, host['bind'], role)
@@ -256,6 +264,7 @@ def run(args):
         for family in (4, 6):
             application(sessions, family, result)
         for number in range(1, ROUNDS + 1):
+            result['active_stage'] = 'fault-round:' + str(number)
             row = {'round': number, 'status': 'FAIL'}
             result['rounds'].append(row)
             if time.monotonic() >= deadline:
@@ -332,6 +341,10 @@ def run(args):
             if not host.get('owned'):
                 continue
             try:
+                if not result['prepared']:
+                    command(host, 'rm -rf -- ' + shlex.quote(host['directory']) + ' && test ! -e ' + shlex.quote(host['directory']))
+                    result['cleanup'][host['role']] = {'not_started': True, 'directory_removed': True}
+                    continue
                 helper = shlex.quote(host['directory'] + '/m5-business.py')
                 response = command(host, 'python3 ' + helper + ' --cleanup --directory ' + shlex.quote(host['directory']))
                 record = json.loads(response.decode().split('M5_ACTOR ', 1)[1])
