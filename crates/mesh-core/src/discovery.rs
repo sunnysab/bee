@@ -268,6 +268,16 @@ impl Directory {
         now: u64,
         excluded: &BTreeSet<NodeId>,
     ) -> Option<(NodeId, SocketAddr)> {
+        self.next_family_attempt(now, excluded, &BTreeSet::new())
+    }
+
+    /// Established UDP families consume no further credit, but another family may authenticate.
+    pub fn next_family_attempt(
+        &mut self,
+        now: u64,
+        excluded: &BTreeSet<NodeId>,
+        validated: &BTreeSet<(NodeId, bool)>,
+    ) -> Option<(NodeId, SocketAddr)> {
         let now = now.max(self.clock);
         self.clock = now;
         while let Some(front) = self.attempts.front() {
@@ -290,7 +300,8 @@ impl Directory {
                 continue;
             }
             for (index, hint) in peer.hints.iter().enumerate() {
-                if peer.counts[index] >= HINT_ATTEMPTS
+                if validated.contains(&(*id, hint.address.is_ipv6()))
+                    || peer.counts[index] >= HINT_ATTEMPTS
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                 {
                     continue;

@@ -716,4 +716,62 @@ mod tests {
         );
         assert!(!lab.nodes[0].handshakes.contains_key(&outbound));
     }
+    #[test]
+    fn simultaneous_ready_neighbor_rekeys_choose_one_transcript_without_dropping_both() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let a = lab.nodes[0].id();
+        let b = lab.nodes[1].id();
+        let old = lab.nodes[0].neighbor_epoch(b).unwrap();
+        lab.nodes[0].begin_neighbor(b, WALL + 1, 1000).unwrap();
+        lab.nodes[1].begin_neighbor(a, WALL + 1, 1000).unwrap();
+        lab.pump(1025, 2500);
+        assert_eq!(
+            lab.nodes[0].neighbor_epoch(b),
+            lab.nodes[1].neighbor_epoch(a)
+        );
+        assert_ne!(lab.nodes[0].neighbor_epoch(b), Some(old));
+    }
+    #[test]
+    fn automatic_dual_stack_authenticates_both_families_and_uses_one_business_counter() {
+        let mut lab = Lab::dual(2);
+        let a = lab.nodes[0].id();
+        let b = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(b).unwrap();
+        lab.pump(0, 10_000);
+        let graph = lab.nodes[0].mesh_topology(WALL + 10, 10_000).unwrap();
+        assert!(
+            graph
+                .links
+                .iter()
+                .any(|l| l.transport == mesh_core::transport::TransportKind::Udp4)
+        );
+        assert!(
+            graph
+                .links
+                .iter()
+                .any(|l| l.transport == mesh_core::transport::TransportKind::Udp6)
+        );
+        let path = lab.nodes[0].mesh_paths(b, 10_000)[0];
+        let v4 = lab.nodes[0].path_transport(path, false, 10_000).unwrap();
+        let v6 = lab.nodes[0].path_transport(path, true, 10_000).unwrap();
+        assert_eq!(v4.epoch, v6.epoch);
+        assert_eq!(v4.hop_epoch, v6.hop_epoch);
+        let f4 = lab.nodes[0]
+            .send_packet(path, &packet(), 8, Some(false), 10_000)
+            .unwrap();
+        let f6 = lab.nodes[0]
+            .send_packet(path, &packet(), 8, Some(true), 10_000)
+            .unwrap();
+        assert_eq!(mesh_wire::DataHeader::decode(&f4[0]).unwrap().counter, 0);
+        assert_eq!(mesh_wire::DataHeader::decode(&f6[0]).unwrap().counter, 1);
+        lab.pump(10_025, 10_200);
+        let x = lab.nodes[1].receive_ip().unwrap();
+        let y = lab.nodes[1].receive_ip().unwrap();
+        assert_eq!(x.peer, a);
+        assert_eq!(y.peer, a);
+        assert_ne!(x.socket, y.socket);
+        assert_eq!(x.epoch, y.epoch);
+        assert_eq!(lab.nodes[0].session_count(), 1);
+    }
 }

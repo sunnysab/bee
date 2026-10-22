@@ -673,8 +673,17 @@ impl Node {
         Ok(())
     }
     fn discover_peers(&mut self, wall: u64, now: u64) {
-        let mut excluded = self.live(now);
-        excluded.insert(self.id());
+        let mut excluded = BTreeSet::from([self.id()]);
+        let validated: BTreeSet<_> = self
+            .neighbors
+            .iter()
+            .flat_map(|(id, n)| {
+                n.validated
+                    .iter()
+                    .filter(|(_, until)| **until > now)
+                    .map(move |((_, address), _)| (*id, address.is_ipv6()))
+            })
+            .collect();
         excluded.extend(self.trust.members.keys().copied().filter(|peer| {
             let state = self.enrollment.as_ref().expect("enabled");
             // Relay-only nodes accept endpoint-initiated joins instead of reverse-dialing
@@ -719,7 +728,7 @@ impl Node {
                 .expect("present")
                 .autonomy
                 .directory
-                .next_attempt_excluding(now, &excluded)
+                .next_family_attempt(now, &excluded, &validated)
             else {
                 break;
             };
@@ -754,13 +763,22 @@ impl Node {
                     continue;
                 }
             } else if !self.neighbors[&peer].configured.contains(&address) {
-                // A signed hint can replace an unvalidated candidate, never a live tuple.
                 let n = self.neighbors.get_mut(&peer).expect("present");
                 if n.validated.values().any(|until| *until > now) {
-                    continue;
+                    // An alternative family is still only a candidate, never an overwrite.
+                    if n.configured.len() >= 2
+                        || n.configured
+                            .iter()
+                            .any(|a| a.is_ipv6() == address.is_ipv6())
+                    {
+                        continue;
+                    }
+                    n.configured.insert(address);
+                    n.endpoints.insert(address, 0);
+                } else {
+                    n.configured = BTreeSet::from([address]);
+                    n.endpoints = BTreeMap::from([(address, 0)]);
                 }
-                n.configured = BTreeSet::from([address]);
-                n.endpoints = BTreeMap::from([(address, 0)]);
             }
             if self.begin_neighbor_at(peer, address, wall, now).is_ok() {
                 self.enrollment.as_mut().expect("present").autonomy.dials += 1;
@@ -803,6 +821,17 @@ pub(crate) mod tests {
             Self::with_relay_data(count, true)
         }
         pub(crate) fn with_relay_data(count: usize, relay_data: bool) -> Self {
+            Self::with_families(count, relay_data, false)
+        }
+        pub(crate) fn dual(count: usize) -> Self {
+            Self::with_families(count, true, true)
+        }
+        fn with_families(count: usize, relay_data: bool, dual: bool) -> Self {
+            let addresses = if dual {
+                vec!["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]
+            } else {
+                vec!["127.0.0.1:0".parse().unwrap()]
+            };
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
             let dir =
@@ -825,7 +854,7 @@ pub(crate) mod tests {
                             authorities: vec![root.public()],
                             sequence_file: dir.join(i.to_string()),
                         },
-                        &["127.0.0.1:0".parse().unwrap()],
+                        &addresses,
                         NetScope::LoopbackLab,
                         Limits::default(),
                         WALL,

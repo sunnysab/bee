@@ -2673,11 +2673,26 @@ impl Node {
                         self.replay.forget(&envelope);
                         return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
                     }
-                    // Cookie, Subject signature, authority and replay passed; still no live tuple/Hop.
-                    self.mark_down(peer, wall, now);
-                    let n = self.neighbors.get_mut(&peer).expect("known peer");
-                    n.configured = BTreeSet::from([address]);
-                    n.endpoints = BTreeMap::from([(address, 0)]);
+                    // Cookie, Subject signature, authority and replay passed; still no new live tuple/Hop.
+                    let alternative = self.neighbors[&peer]
+                        .validated
+                        .iter()
+                        .any(|((_, a), until)| *until > now && a.is_ipv6() != address.is_ipv6())
+                        && !self.neighbors[&peer]
+                            .configured
+                            .iter()
+                            .any(|a| a.is_ipv6() == address.is_ipv6())
+                        && self.neighbors[&peer].configured.len() < 2;
+                    if alternative {
+                        let n = self.neighbors.get_mut(&peer).expect("known peer");
+                        n.configured.insert(address);
+                        n.endpoints.insert(address, 0);
+                    } else {
+                        self.mark_down(peer, wall, now);
+                        let n = self.neighbors.get_mut(&peer).expect("known peer");
+                        n.configured = BTreeSet::from([address]);
+                        n.endpoints = BTreeMap::from([(address, 0)]);
+                    }
                 }
                 if dynamic {
                     if self.neighbors.len() >= self.limits.neighbors || self.routes.len() >= 4096 {
@@ -3083,6 +3098,7 @@ impl Node {
                                     })
                                 }))
                         {
+                            let had_live_tuple = self.live(now).contains(&e.origin);
                             let collisions = self
                                 .handshakes
                                 .iter()
@@ -3091,7 +3107,8 @@ impl Node {
                                         && h.mode == Mode::NeighborAuth
                                         && h.initiator
                                         && h.expected_epoch.is_none()
-                                        && (h.cookie_retries == 0 || e.origin < self.id())
+                                        && ((h.cookie_retries == 0 && !had_live_tuple)
+                                            || e.origin < self.id())
                                 })
                                 .map(|(id, _)| *id)
                                 .collect();
