@@ -8,7 +8,7 @@
 
 ## 决定
 
-M5专用的新tuple Neighbor SIGNAL1必须仍先过原无状态Cookie、固定Authority Ticket、Subject外层原始签名、当前撤权/版本水位与CONTROL replay。只在全部成功后，且确实为带票的Neighbor SIGNAL1时，允许以已证明持有身份的主体重建本地候选tuple。先退休旧本地相邻段/transport，再走原Noise/双向READY；不从Hint、NodeID或单个Cookie直接取得Hop/Label。不能在replay检查前退休，否则旧SIGNAL重放可以打断当前邻接。新tuple不直接重置业务Session/Counter：它可能只是同进程更换邻接；业务上下文只在更高授权或新Boot等明确事件时退休。
+M5专用的新tuple Neighbor SIGNAL1必须仍先过原无状态Cookie（或该tuple此前已完成PathChallenge/REBIND验证，本次更高Authority revision的带票SIGNAL1重新通过Authority、Subject签名及replay）、固定Authority Ticket、Subject外层原始签名、当前撤权/版本水位与CONTROL replay。只在全部成功后，且确实为带票的Neighbor SIGNAL1时，允许以已证明持有身份的主体重建本地候选tuple。先退休旧本地相邻段/transport，再走原Noise/双向READY；不从Hint、NodeID或单个Cookie直接取得Hop/Label。不能在replay检查前退休，否则旧SIGNAL重放可以打断当前邻接。新tuple不直接重置业务Session/Counter：它可能只是同进程更换邻接；业务上下文只在更高授权或新Boot等明确事件时退休。
 
 Node Record也须在任何成员/Boot副作用之前完成签名与拓扑sequence/fingerprint预检。过期后保留的Boot参与变更判定；旧签名Boot记录被拒时不得先清掉当前活记录/业务上下文。新Boot退休所有包含该Peer的业务Path、E2E Session、旧事务与收件箱。若本地Neighbor Epoch已不同于上一次接受该Peer Node记录时观察的Epoch，保留这条刚完成的新Noise邻接，避免“重连完成→收到新Boot→再次杀死刚重连邻接”的循环；否则旧Hop/tuple也退休。图仍要求新Boot下的新双向Link与当前Noise hash，不能靠保留的单侧Hop事实激活路径。
 

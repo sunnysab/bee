@@ -192,6 +192,11 @@ impl Node {
         e.controller.next_tick = now.saturating_add(200);
         let graph = e.autonomy.topology.snapshot(&e.members, wall, now);
         self.control_routes(&graph, now);
+        let edges: BTreeSet<_> = graph
+            .links
+            .iter()
+            .map(|l| (l.a.min(l.b), l.a.max(l.b)))
+            .collect();
         let targets: Vec<_> = self
             .enrollment
             .as_ref()
@@ -211,7 +216,7 @@ impl Node {
                 .targets
                 .remove(&peer)
                 .expect("listed");
-            let result = self.reconcile(peer, &mut target, &graph, wall, now);
+            let result = self.reconcile(peer, &mut target, &graph, &edges, wall, now);
             self.enrollment
                 .as_mut()
                 .expect("enabled")
@@ -227,6 +232,7 @@ impl Node {
     }
     fn control_routes(&mut self, graph: &GraphSnapshot, now: u64) {
         let own = self.id();
+        let live = self.links(now);
         let mut routes = BTreeMap::new();
         let mut seen = BTreeSet::from([own]);
         let mut queue = VecDeque::from([(own, own, 0)]);
@@ -246,7 +252,7 @@ impl Node {
                     continue;
                 }
                 let first = if at == own { next } else { first };
-                if !self.links(now).contains_key(&first) {
+                if !live.contains_key(&first) {
                     continue;
                 }
                 seen.insert(next);
@@ -271,6 +277,7 @@ impl Node {
         peer: NodeId,
         target: &mut Target,
         graph: &GraphSnapshot,
+        edges: &BTreeSet<(NodeId, NodeId)>,
         wall: u64,
         now: u64,
     ) -> Result<()> {
@@ -280,7 +287,7 @@ impl Node {
                 && epoch == Some(p.epoch)
                 && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
                 && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,mesh_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
-                && edges_present(&p.hops, graph);
+                && edges_present(&p.hops, edges);
             if !keep {
                 self.enrollment
                     .as_mut()
@@ -388,13 +395,9 @@ impl Node {
         Ok(())
     }
 }
-fn edges_present(hops: &[NodeId], graph: &GraphSnapshot) -> bool {
-    hops.windows(2).all(|pair| {
-        graph
-            .links
-            .iter()
-            .any(|l| (l.a == pair[0] && l.b == pair[1]) || (l.b == pair[0] && l.a == pair[1]))
-    })
+fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
+    hops.windows(2)
+        .all(|pair| edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1]))))
 }
 
 #[cfg(test)]

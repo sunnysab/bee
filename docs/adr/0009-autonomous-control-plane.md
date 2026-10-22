@@ -108,7 +108,7 @@ M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后�
 
 每10秒重新签发本机Node及实际Link（TTL不超过30秒及本机授权剩余期）；本机Link只从当前hop_preferred、NeighborSession.hash、已验证实际UDP/TLS tuple与对端当前BootID产生。最多16个本地Link逻辑槽；Down同样签名，远端图只能使用双方当前确认。新的已签BootID先退休旧Peer认证/业务上下文，不将新Hint当可达证据。Directory排除已ready/在建Peer而不消耗拨号信用，自动拨号仍只用UDP；确定性NodeID发起规则避免双发Noise冲突，trusted Bootstrap初始配置另有一次有界探测预算。
 
-额外保守预留4MiB：128 Node槽×2KiB、2048 Link槽×1KiB、512 hint×256B、64队列×(1KiB对象+64目标×64B)及临时图/scratch；原Members/Journal的256KiB另计。Node.resources增加实际成员/Authority缓存/Node与Link槽/目录/队列/累计发送计数；这是协议状态预算，不是进程RSS保证。物理机与全M5资源/安全Gate仍未通过。
+额外保守预留4MiB：128 Node槽×2KiB、2048 Link槽×1KiB、512 hint×256B、64队列×(1KiB对象+64目标×64B)及临时图/scratch；原Members/Journal的256KiB另计。Node.resources增加实际成员/Authority缓存/Node与Link槽/目录/队列/observed_hops与dial_after/累计发送计数；这是协议状态预算，不是进程RSS保证。物理机与全M5资源/安全Gate仍未通过。
 
 ## 自动Path控制接线（M5-03/04）
 
