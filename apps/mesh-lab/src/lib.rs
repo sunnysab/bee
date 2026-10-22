@@ -1591,6 +1591,7 @@ impl Node {
             next,
             peer,
             &Payload::Signal {
+                ticket: None,
                 mode,
                 id,
                 step: 1,
@@ -2886,6 +2887,7 @@ impl Node {
                             },
                         );
                         Payload::Signal {
+                            ticket: None,
                             mode: *mode,
                             id: *id,
                             step: 2,
@@ -2936,6 +2938,7 @@ impl Node {
                         self.handshakes.insert(*id, h);
                         match outgoing {
                             Some(noise) => Payload::Signal {
+                                ticket: None,
                                 mode: *mode,
                                 id: *id,
                                 step: 3,

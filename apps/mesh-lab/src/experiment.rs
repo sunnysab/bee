@@ -916,6 +916,7 @@ mod neighbor_tests {
             expires: WALL + 60,
             hop_limit: 8,
             payload: Payload::Signal {
+                ticket: None,
                 mode: Mode::EndToEnd,
                 id,
                 step: 2,
@@ -962,6 +963,7 @@ mod neighbor_tests {
             expires: WALL + 60,
             hop_limit: 8,
             payload: Payload::Signal {
+                ticket: None,
                 mode: Mode::NeighborAuth,
                 id: [7; 16],
                 step: 1,

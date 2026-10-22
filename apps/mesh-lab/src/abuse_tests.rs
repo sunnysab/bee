@@ -105,6 +105,7 @@ fn signal1(
             network,
             recipient,
             &Payload::Signal {
+                ticket: None,
                 mode: Mode::NeighborAuth,
                 id,
                 step: 1,

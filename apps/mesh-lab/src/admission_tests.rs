@@ -23,6 +23,7 @@ fn signal(node: &Node, client: &Identity, id: PathId, cookie: [u8; 16], noise: V
             node.trust.network,
             node.id(),
             &Payload::Signal {
+                ticket: None,
                 mode: Mode::NeighborAuth,
                 id,
                 step: 1,

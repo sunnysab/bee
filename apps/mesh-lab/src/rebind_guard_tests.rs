@@ -38,6 +38,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     )
     .unwrap();
     let signal = Payload::Signal {
+        ticket: None,
         mode: Mode::NeighborAuth,
         id: hid,
         step: 1,

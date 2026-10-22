@@ -282,6 +282,7 @@ mod tests {
     fn udp_limit_is_checked_by_signed_envelope_before_length_encoding() {
         let identity = Identity::generate().unwrap();
         let exact = Payload::Signal {
+            ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
@@ -297,6 +298,7 @@ mod tests {
             UDP_MAX
         );
         let oversized = Payload::Signal {
+            ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
@@ -385,6 +387,7 @@ mod binding_signature_tests {
         let mut trust = Trust::new([1; 32]);
         trust.add(signer.public(), true, true);
         let payload = Payload::Signal {
+            ticket: None,
             mode: SessionMode::EndToEnd,
             id: [3; 16],
             step: 1,
@@ -498,5 +501,44 @@ mod autonomy_carrier_tests {
         let mut tampered = frame;
         tampered[HEADER + 123] ^= 1;
         assert!(Envelope::decode(&tampered, &trust, 100).is_err());
+    }
+}
+
+#[cfg(test)]
+mod membership_carrier_tests {
+    use super::*;
+    #[test]
+    fn membership_ticket_is_in_the_existing_signature_and_udp_budget() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), false, false);
+        let mut sender = ControlSender::default();
+        let mut payload = Payload::Signal {
+            mode: SessionMode::NeighborAuth,
+            id: [1; 16],
+            step: 1,
+            cookie: [0; 16],
+            noise: vec![2; 754],
+            ticket: Some(vec![3; 189]),
+        };
+        let frame = sender
+            .encode(&identity, trust.network, [2; 32], &payload, 100)
+            .unwrap();
+        assert_eq!(frame.len(), 1200);
+        assert_eq!(
+            Envelope::decode(&frame, &trust, 100).unwrap().payload,
+            payload
+        );
+        let mut tampered = frame;
+        let last_ticket_byte = tampered.len() - 65;
+        tampered[last_ticket_byte] ^= 1;
+        assert!(Envelope::decode(&tampered, &trust, 100).is_err());
+        if let Payload::Signal { noise, .. } = &mut payload {
+            noise.push(2);
+        }
+        assert!(matches!(
+            sender.encode(&identity, trust.network, [2; 32], &payload, 100),
+            Err(Error::Invalid("CONTROL_TOO_LARGE"))
+        ));
     }
 }

@@ -30,6 +30,7 @@ fn candidate(id: u32) -> Candidate {
 fn samples() -> Vec<Payload> {
     vec![
         Payload::Signal {
+            ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
@@ -326,6 +327,7 @@ fn exact_layouts() {
     );
     assert_eq!(
         Payload::Signal {
+            ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [0; 16],
             step: 1,
@@ -750,6 +752,7 @@ fn request_semantics() {
 #[test]
 fn field_semantics() {
     let signal = |step: u8, cookie: [u8; 16], noise: Vec<u8>| Payload::Signal {
+        ticket: None,
         mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step,
@@ -1029,6 +1032,7 @@ fn helpers() {
     );
     assert_eq!(
         Payload::Signal {
+            ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
             id: [1; 16],
             step: 1,
@@ -1053,6 +1057,7 @@ fn helpers() {
 fn oversized_payload_rejected() {
     // SIGNAL fixed part plus mode extension is 42 bytes, so 65282 noise bytes is the exact max.
     let max = Payload::Signal {
+        ticket: None,
         mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step: 1,
@@ -1063,6 +1068,7 @@ fn oversized_payload_rejected() {
     assert_eq!(bytes.len(), TCP_PAYLOAD_MAX);
     assert_eq!(Payload::decode(0x01, &bytes), Ok(max));
     let too_much = Payload::Signal {
+        ticket: None,
         mode: mesh_wire::control::SessionMode::EndToEnd,
         id: [1; 16],
         step: 1,
@@ -1102,6 +1108,7 @@ proptest! {
 fn authenticated_context_extensions_are_required_and_strict() {
     for mode in [SessionMode::EndToEnd, SessionMode::NeighborAuth] {
         let payload = Payload::Signal {
+            ticket: None,
             mode,
             id: [1; 16],
             step: 1,
@@ -1258,4 +1265,49 @@ fn m5_record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
     ] {
         assert!(Payload::decode(0x12, &bytes).is_err());
     }
+}
+
+#[test]
+fn m5_membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
+    let payload = Payload::Signal {
+        mode: SessionMode::NeighborAuth,
+        id: [1; 16],
+        step: 1,
+        cookie: [0; 16],
+        noise: vec![2; 32],
+        ticket: Some(vec![0x55; 189]),
+    };
+    let bytes = payload.encode().unwrap();
+    assert_eq!(bytes.len(), 267);
+    assert_eq!(&bytes[67..76], &[0, 198, 0x80, 2, 0, 1, 2, 0x80, 6]);
+    assert_eq!(Payload::decode(1, &bytes).unwrap(), payload);
+    for length in [0, 188, 190] {
+        let mut bad = payload.clone();
+        if let Payload::Signal { ticket, .. } = &mut bad {
+            *ticket = Some(vec![0; length]);
+        }
+        assert!(bad.encode().is_err());
+    }
+    for (mode, step) in [
+        (SessionMode::EndToEnd, 1),
+        (SessionMode::NeighborAuth, 2),
+        (SessionMode::NeighborAuth, 3),
+    ] {
+        let mut bad = payload.clone();
+        if let Payload::Signal {
+            mode: m, step: s, ..
+        } = &mut bad
+        {
+            *m = mode;
+            *s = step;
+        }
+        assert!(bad.encode().is_err());
+    }
+    let mut duplicate = bytes.clone();
+    duplicate.extend_from_slice(&bytes[74..]);
+    duplicate[67..69].copy_from_slice(&391u16.to_be_bytes());
+    assert!(Payload::decode(1, &duplicate).is_err());
+    let mut short = bytes;
+    short.pop();
+    assert!(Payload::decode(1, &short).is_err());
 }

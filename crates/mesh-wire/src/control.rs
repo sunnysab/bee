@@ -18,6 +18,8 @@ pub const INGRESS_BINDING_TLV: u16 = 0x8003;
 pub const FRAGMENT_CAPABILITY_TLV: u16 = 0x8004;
 pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 pub const AUTONOMY_RECORD_MAX: usize = 800;
+pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
+pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -145,6 +147,7 @@ pub enum Payload {
         step: u8,
         cookie: [u8; 16],
         noise: Vec<u8>,
+        ticket: Option<Vec<u8>>,
     },
     SessionReady {
         id: [u8; 16],
@@ -321,6 +324,7 @@ impl Payload {
                 step,
                 cookie,
                 noise,
+                ticket,
             } => {
                 b.extend(id);
                 b.push(*step);
@@ -330,6 +334,11 @@ impl Payload {
                 tlv.extend(SESSION_MODE_TLV.to_be_bytes());
                 tlv.extend(1u16.to_be_bytes());
                 tlv.push(*mode as u8);
+                if let Some(ticket) = ticket {
+                    tlv.extend(MEMBERSHIP_TICKET_TLV.to_be_bytes());
+                    tlv.extend((MEMBERSHIP_TICKET_LEN as u16).to_be_bytes());
+                    tlv.extend(ticket);
+                }
             }
             Self::SessionReady {
                 id,
@@ -552,6 +561,7 @@ impl Payload {
                 let len = c.u16()? as usize;
                 let noise = c.take(len)?.to_vec();
                 Self::Signal {
+                    ticket: None,
                     mode: SessionMode::EndToEnd,
                     id,
                     step,
@@ -755,11 +765,20 @@ impl Payload {
     fn check(&self) -> Result<(), ControlError> {
         match self {
             Self::Signal {
+                mode,
                 step,
                 cookie,
                 noise,
+                ticket,
                 ..
             } => {
+                if let Some(ticket) = ticket
+                    && (*mode != SessionMode::NeighborAuth
+                        || *step != 1
+                        || ticket.len() != MEMBERSHIP_TICKET_LEN)
+                {
+                    return Err(invalid("membership ticket context or length"));
+                }
                 if !(1..=3).contains(step) {
                     return Err(invalid("noise step"));
                 }
@@ -1045,6 +1064,12 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                     .try_into()
                     .map_err(|_| ControlError::Extensions("frame budget length"))?;
                 request.frame_budget = u16::from_be_bytes(bytes);
+            }
+            (MEMBERSHIP_TICKET_TLV, Payload::Signal { ticket, .. }) => {
+                if value.len() != MEMBERSHIP_TICKET_LEN {
+                    return Err(ControlError::Extensions("membership ticket length"));
+                }
+                *ticket = Some(value.to_vec());
             }
             (ty, _) if ty & CRITICAL != 0 => {
                 return Err(ControlError::Extensions("unknown critical tlv"));

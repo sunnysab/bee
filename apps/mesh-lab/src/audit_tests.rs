@@ -134,6 +134,7 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
         .unwrap()
         .cookie;
     let payload = Payload::Signal {
+        ticket: None,
         mode: Mode::NeighborAuth,
         id: hid,
         step: 1,
