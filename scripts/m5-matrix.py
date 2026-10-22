@@ -200,6 +200,100 @@ def application(sessions, family, evidence, via_relay=False):
     return row
 
 
+def recovery_component(sessions, leases, result, deadline):
+    result['active_stage'] = 'initial-dual-probe'
+    initial = probe(sessions, 'send_two', result, result['ids']['a'])
+    if initial['sent']['paths'] < 2:
+        raise ValueError('BACKUP_NOT_READY')
+    result['active_stage'] = 'start-application-server'
+    sessions['b'].send('app_server')
+    next_event(sessions['b'], 'app_server_ready', 20)
+    for family in (4, 6):
+        application(sessions, family, result)
+    for number in range(1, ROUNDS + 1):
+        result['active_stage'] = 'fault-round:' + str(number)
+        row = {'round': number, 'status': 'FAIL'}
+        result['rounds'].append(row)
+        if time.monotonic() >= deadline:
+            raise ValueError('TOTAL_DEADLINE')
+        row['before'] = probe(sessions, 'send_two', result, result['ids']['a'])
+        if row['before']['sent']['paths'] < 2:
+            raise ValueError('BACKUP_NOT_READY')
+        row['lease_before'] = {role: lease_status(lease, 'status') for role, lease in leases.items()}
+        row['relay_before'] = actor_status(sessions['r1'])
+        for lease in leases.values():
+            lease_status(lease, 'drop')
+        started = time.monotonic_ns()
+        row['fault'] = probe(sessions, 'send_after_loss', result, result['ids']['r1'])
+        row['recovery_ns'] = time.monotonic_ns() - started
+        row['lease_fault'] = {role: lease_status(lease, 'status') for role, lease in leases.items()}
+        row['relay_fault'] = actor_status(sessions['r1'])
+        if (sum(v['packets'] for v in row['lease_fault'].values()) <= sum(v['packets'] for v in row['lease_before'].values())
+                or row['relay_fault'].get('sessions') != 0
+                or row['relay_fault']['forwarded'] < row['relay_before']['forwarded'] + 1):
+            raise ValueError('ACTUAL_RELAY_OR_DROP_EVIDENCE')
+        if number in (1, ROUNDS):
+            ready_until = time.monotonic() + 15
+            while actor_status(sessions['a']).get('direct_link') is not False:
+                if time.monotonic() >= ready_until:
+                    raise ValueError('BOTH_ENDPOINT_DIRECT_LOSS_REQUIRED')
+                time.sleep(0.5)
+            for family in (4, 6):
+                application(sessions, family, result, via_relay=True)
+        for lease in leases.values():
+            lease_status(lease, 'clear')
+        row['restored'] = probe(sessions, 'send_two', result, result['ids']['a'])
+        if row['restored']['sent']['paths'] < 2:
+            raise ValueError('RESTORED_BACKUP_NOT_READY')
+        row['status'] = 'PASS'
+    result['final_status'] = {role: actor_status(session) for role, session in sessions.items()}
+    if result['final_status']['b'].get('paths', 0) < 2 or result['final_status']['r1'].get('sessions') != 0:
+        raise ValueError('FINAL_DUAL_READY_OR_RELAY_STATE')
+    if len(result['rounds']) != ROUNDS or any(row['status'] != 'PASS' for row in result['rounds']):
+        raise ValueError('TEN_FAULT_ROUNDS_REQUIRED')
+
+
+def restart_component(sessions, result):
+    result['active_stage'] = 'initial-restart-business'
+    original = probe(sessions, 'send_two', result, result['ids']['a'])
+    sessions['b'].send('app_server')
+    next_event(sessions['b'], 'app_server_ready', 20)
+    for family in (4, 6):
+        application(sessions, family, result)
+    previous = result['ready']['b']
+    epoch = original['sent']['epoch']
+    seen_boots = {tuple(previous['boot'])}
+    seen_epochs = {tuple(epoch)}
+    for number in range(1, ROUNDS + 1):
+        result['active_stage'] = 'restart-round:' + str(number)
+        row = {'round': number, 'status': 'FAIL'}
+        result['rounds'].append(row)
+        sessions['b'].send('restart')
+        ready = next_event(sessions['b'], 'restarted', 150)
+        if (ready.get('id') != previous['id'] or ready.get('pid') == previous['pid']
+                or ready.get('boot') == previous['boot'] or ready.get('sequence', 0) <= previous['sequence']
+                or ready.get('old_pid') != previous['pid'] or ready.get('old_exit') != -9
+                or ready.get('identity_and_journal_directory_unchanged') is not True):
+            raise ValueError('PHYSICAL_DURABLE_RESTART_PROOF')
+        if not BASE.is_byte_list(ready.get('boot'), 16) or tuple(ready['boot']) in seen_boots:
+            raise ValueError('RESTART_BOOT_REUSED')
+        seen_boots.add(tuple(ready['boot']))
+        result['epoch'] = None
+        result['last_probe'] = 0
+        delivered = probe(sessions, 'send_two', result, result['ids']['a'])
+        if tuple(delivered['sent']['epoch']) in seen_epochs or delivered['sent']['paths'] < 2:
+            raise ValueError('RESTART_EPOCH_OR_READY')
+        seen_epochs.add(tuple(delivered['sent']['epoch']))
+        row.update(status='PASS', old_ready=previous, new_ready=ready, delivered=delivered,
+                   epoch_changed=True, same_original_journal_auth=True)
+        previous, epoch = ready, delivered['sent']['epoch']
+    for family in (4, 6):
+        application(sessions, family, result)
+    result['final_status'] = {role: actor_status(session) for role, session in sessions.items()}
+    if len(result['rounds']) != ROUNDS or result['final_status']['r1'].get('sessions') != 0:
+        raise ValueError('TEN_RESTART_ROUNDS_OR_RELAY_STATE')
+
+
 def run(args):
     global RUN_DEADLINE, SSH_CONTROL
     result = {'scope': 'three_physical_host_tun_recovery_component', 'status': 'BLOCKED', 'executed': False,
@@ -218,6 +312,10 @@ def run(args):
     problems = BASE.claim_fixture(args.fixture)
     if problems:
         raise ValueError(','.join(problems))
+    suite = getattr(args, 'suite', 'recovery')
+    result['suite'] = suite
+    if suite == 'restart':
+        result['scope'] = 'three_physical_host_same_identity_process_restart_component'
     nonce = secrets.token_hex(8)
     digest = BASE.sha256_file(args.binary)
     result.update(executed=True, binary_sha256=digest, inventory=args.inventory, work_jump=WORK_JUMP)
@@ -258,20 +356,21 @@ def run(args):
                 if actual != BASE.sha256_file(local):
                     raise ValueError('UPLOADED_FILE_SHA_MISMATCH:' + role + ':' + name)
         result['prepared'] = True
-        for role in ('a', 'b'):
-            result['active_stage'] = 'rollback-drill:' + role
-            drill = {'host': hosts[role]['ssh_target'], 'table': 'bee_m5_' + secrets.token_hex(8), 'status': 'FAIL'}
-            result['rollback_drills'].append(drill)
-            drill.update(rollback_drill(hosts[role], drill['table'], hosts['a'], hosts['b']))
-            drill['status'] = 'PASS'
-            lease, ready = guard(hosts[role], 'bee_m5_' + nonce, hosts['a'], hosts['b'])
-            leases[role] = lease
-            result.setdefault('leases', {})[role] = ready
-            stop = threading.Event()
-            thread = threading.Thread(target=heartbeat, args=(lease, stop), daemon=True)
-            stops.append(stop)
-            thread.start()
-            threads.append(thread)
+        if suite == 'recovery':
+            for role in ('a', 'b'):
+                result['active_stage'] = 'rollback-drill:' + role
+                drill = {'host': hosts[role]['ssh_target'], 'table': 'bee_m5_' + secrets.token_hex(8), 'status': 'FAIL'}
+                result['rollback_drills'].append(drill)
+                drill.update(rollback_drill(hosts[role], drill['table'], hosts['a'], hosts['b']))
+                drill['status'] = 'PASS'
+                lease, ready = guard(hosts[role], 'bee_m5_' + nonce, hosts['a'], hosts['b'])
+                leases[role] = lease
+                result.setdefault('leases', {})[role] = ready
+                stop = threading.Event()
+                thread = threading.Thread(target=heartbeat, args=(lease, stop), daemon=True)
+                stops.append(stop)
+                thread.start()
+                threads.append(thread)
         result['ids'] = {}
         result['ready'] = {}
         for role in BASE.ROLES:
@@ -291,56 +390,10 @@ def run(args):
             result['ready'][role] = ready
         if len({json.dumps(value) for value in result['ids'].values()}) != 3:
             raise ValueError('DUPLICATE_IDENTITY')
-        result['active_stage'] = 'initial-dual-probe'
-        initial = probe(sessions, 'send_two', result, result['ids']['a'])
-        if initial['sent']['paths'] < 2:
-            raise ValueError('BACKUP_NOT_READY')
-        result['active_stage'] = 'start-application-server'
-        sessions['b'].send('app_server')
-        next_event(sessions['b'], 'app_server_ready', 20)
-        for family in (4, 6):
-            application(sessions, family, result)
-        for number in range(1, ROUNDS + 1):
-            result['active_stage'] = 'fault-round:' + str(number)
-            row = {'round': number, 'status': 'FAIL'}
-            result['rounds'].append(row)
-            if time.monotonic() >= deadline:
-                raise ValueError('TOTAL_DEADLINE')
-            row['before'] = probe(sessions, 'send_two', result, result['ids']['a'])
-            if row['before']['sent']['paths'] < 2:
-                raise ValueError('BACKUP_NOT_READY')
-            row['lease_before'] = {role: lease_status(lease, 'status') for role, lease in leases.items()}
-            row['relay_before'] = actor_status(sessions['r1'])
-            for lease in leases.values():
-                lease_status(lease, 'drop')
-            started = time.monotonic_ns()
-            row['fault'] = probe(sessions, 'send_after_loss', result, result['ids']['r1'])
-            row['recovery_ns'] = time.monotonic_ns() - started
-            row['lease_fault'] = {role: lease_status(lease, 'status') for role, lease in leases.items()}
-            row['relay_fault'] = actor_status(sessions['r1'])
-            if (sum(v['packets'] for v in row['lease_fault'].values()) <= sum(v['packets'] for v in row['lease_before'].values())
-                    or row['relay_fault'].get('sessions') != 0
-                    or row['relay_fault']['forwarded'] < row['relay_before']['forwarded'] + 1):
-                raise ValueError('ACTUAL_RELAY_OR_DROP_EVIDENCE')
-            if number in (1, ROUNDS):
-                ready_until = time.monotonic() + 15
-                while actor_status(sessions['a']).get('direct_link') is not False:
-                    if time.monotonic() >= ready_until:
-                        raise ValueError('BOTH_ENDPOINT_DIRECT_LOSS_REQUIRED')
-                    time.sleep(0.5)
-                for family in (4, 6):
-                    application(sessions, family, result, via_relay=True)
-            for lease in leases.values():
-                lease_status(lease, 'clear')
-            row['restored'] = probe(sessions, 'send_two', result, result['ids']['a'])
-            if row['restored']['sent']['paths'] < 2:
-                raise ValueError('RESTORED_BACKUP_NOT_READY')
-            row['status'] = 'PASS'
-        result['final_status'] = {role: actor_status(session) for role, session in sessions.items()}
-        if result['final_status']['b'].get('paths', 0) < 2 or result['final_status']['r1'].get('sessions') != 0:
-            raise ValueError('FINAL_DUAL_READY_OR_RELAY_STATE')
-        if len(result['rounds']) != ROUNDS or any(row['status'] != 'PASS' for row in result['rounds']):
-            raise ValueError('TEN_FAULT_ROUNDS_REQUIRED')
+        if suite == 'restart':
+            restart_component(sessions, result)
+        else:
+            recovery_component(sessions, leases, result, deadline)
         result['status'] = 'PASS_COMPONENT'
     except (ValueError, OSError, BASE.Stage, BASE.Interrupted) as error:
         result['reason'].append(str(error)[:512])
@@ -517,6 +570,7 @@ def main():
     for name in ('inventory', 'binary', 'fixture', 'output'):
         parser.add_argument('--' + name)
     parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--suite', choices=('recovery', 'restart'), default='recovery')
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--work-jump', action='store_true', help='use the operator-authorized 192.168.2.200 route for pinned work only')
     args = parser.parse_args()

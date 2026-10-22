@@ -1357,3 +1357,7 @@ pub(crate) mod tests {
         assert!(next.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "boundary_tests.rs"]
+pub(crate) mod boundary_tests;

@@ -259,40 +259,45 @@ def coordinator(args):
             if baseline['business_links'] != ['lo'] or baseline['default4'] or baseline['default6'] or not valid_main_routes(baseline):
                 raise ValueError('NAMESPACE_NOT_EMPTY')
             namespace_meta = {'holder_pid': holder.pid, 'inode': inode, 'host_inode': Path('/proc/self/ns/net').stat().st_ino}
-        environment = {k: v for k, v in os.environ.items() if not k.startswith(('MESH_M5_', 'MESH_DURABLE_'))}
-        environment.update(MESH_DURABLE_CHILD=args.role, MESH_DURABLE_DIR=str(directory), MESH_DURABLE_BIND=args.bind,
-                           MESH_M5_PRIVATE_CELL='1', MESH_M5_PHYSICAL_TEST='1',
-                           MESH_M5_BOOTSTRAPS=json.dumps([] if args.role == 'r1' else [['r1', args.hub]]))
-        if holder:
-            environment.update(MESH_M5_BUSINESS_PID=str(holder.pid), MESH_M5_BUSINESS_INODE=str(inode))
-        process = subprocess.Popen([str(binary), '--exact', 'durable_process_actor', '--nocapture', '--test-threads=1'],
-                                   env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   bufsize=0, start_new_session=True)
-        remember(directory, 'actor', process, binary=True)
-        actor = BASE.Session(process, 'actor')
-        try:
-            ready = actor.next_event('ready', min(deadline, time.monotonic() + 20))
-        except BASE.Stage as error:
-            raise ValueError('ACTOR_STARTUP:' + str(error) + ':' + actor.stderr_tail()) from error
-        if holder:
-            local = ADDRESSES[args.role]
-            peer = ADDRESSES['b' if args.role == 'a' else 'a']
-            for command in [['link', 'set', 'lo', 'up'],
-                            ['link', 'set', 'm5tun0', 'addrgenmode', 'none'],
-                            ['link', 'set', 'm5tun0', 'up'],
-                            ['addr', 'add', local[0] + '/32', 'dev', 'm5tun0', 'noprefixroute'],
-                            ['-6', 'addr', 'add', local[1] + '/128', 'dev', 'm5tun0', 'nodad', 'noprefixroute'],
-                            ['route', 'add', peer[0] + '/32', 'dev', 'm5tun0'],
-                            ['-6', 'route', 'add', peer[1] + '/128', 'dev', 'm5tun0']]:
-                checked(['nsenter', f'--net={namespace}', '--', 'ip', *command])
-            current = snapshot(namespace)
-            if (current['business_links'] != ['lo', 'm5tun0'] or current['default4'] or current['default6']
-                    or current['inert_kernel_links'] != baseline['inert_kernel_links']):
-                raise ValueError('BUSINESS_NAMESPACE_CONFIG')
-            if not valid_main_routes(current, peer):
-                raise ValueError('BUSINESS_EXACT_MAIN_ROUTE:' + json.dumps({'main4': current['main4'], 'main6': current['main6']}))
-            namespace_meta.update(current)
-        ready.update(coordinator_pid=os.getpid(), business_namespace=namespace_meta)
+        def start_node():
+            nonlocal actor
+            environment = {k: v for k, v in os.environ.items() if not k.startswith(('MESH_M5_', 'MESH_DURABLE_'))}
+            environment.update(MESH_DURABLE_CHILD=args.role, MESH_DURABLE_DIR=str(directory), MESH_DURABLE_BIND=args.bind,
+                               MESH_M5_PRIVATE_CELL='1', MESH_M5_PHYSICAL_TEST='1',
+                               MESH_M5_BOOTSTRAPS=json.dumps([] if args.role == 'r1' else [['r1', args.hub]]))
+            if holder:
+                environment.update(MESH_M5_BUSINESS_PID=str(holder.pid), MESH_M5_BUSINESS_INODE=str(inode))
+            process = subprocess.Popen([str(binary), '--exact', 'durable_process_actor', '--nocapture', '--test-threads=1'],
+                                       env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       bufsize=0, start_new_session=True)
+            remember(directory, 'actor', process, binary=True)
+            actor = BASE.Session(process, 'actor')
+            try:
+                ready = actor.next_event('ready', min(deadline, time.monotonic() + 20))
+            except BASE.Stage as error:
+                raise ValueError('ACTOR_STARTUP:' + str(error) + ':' + actor.stderr_tail()) from error
+            if holder:
+                local = ADDRESSES[args.role]
+                peer = ADDRESSES['b' if args.role == 'a' else 'a']
+                for command in [['link', 'set', 'lo', 'up'],
+                                ['link', 'set', 'm5tun0', 'addrgenmode', 'none'],
+                                ['link', 'set', 'm5tun0', 'up'],
+                                ['addr', 'add', local[0] + '/32', 'dev', 'm5tun0', 'noprefixroute'],
+                                ['-6', 'addr', 'add', local[1] + '/128', 'dev', 'm5tun0', 'nodad', 'noprefixroute'],
+                                ['route', 'add', peer[0] + '/32', 'dev', 'm5tun0'],
+                                ['-6', 'route', 'add', peer[1] + '/128', 'dev', 'm5tun0']]:
+                    checked(['nsenter', f'--net={namespace}', '--', 'ip', *command])
+                current = snapshot(namespace)
+                if (current['business_links'] != ['lo', 'm5tun0'] or current['default4'] or current['default6']
+                        or current['inert_kernel_links'] != baseline['inert_kernel_links']):
+                    raise ValueError('BUSINESS_NAMESPACE_CONFIG')
+                if not valid_main_routes(current, peer):
+                    raise ValueError('BUSINESS_EXACT_MAIN_ROUTE:' + json.dumps({'main4': current['main4'], 'main6': current['main6']}))
+                namespace_meta.update(current)
+            ready.update(coordinator_pid=os.getpid(), business_namespace=namespace_meta)
+            return ready
+
+        ready = start_node()
         emit(ready)
         pending = bytearray()
         while time.monotonic() < deadline:
@@ -333,7 +338,31 @@ def coordinator(args):
                 command = raw.decode('ascii')
                 if command == 'stop':
                     return
+                if command == 'restart':
+                    old = ready
+                    actor.process.kill()
+                    actor.process.wait(timeout=5)
+                    if actor.process.returncode != -signal.SIGKILL:
+                        raise ValueError('RESTART_OLD_ACTOR_NOT_KILLED')
+                    BASE.reap(actor.process, 1)
+                    if holder:
+                        closed = snapshot(namespace)
+                        if (closed['business_links'] != ['lo'] or closed['inert_kernel_links'] != baseline['inert_kernel_links']
+                                or not valid_main_routes(closed)):
+                            raise ValueError('RESTART_OLD_TUN_NOT_CLOSED')
+                    ready = start_node()
+                    if (ready['id'] != old['id'] or ready['pid'] == old['pid'] or ready['boot'] == old['boot']
+                            or ready['sequence'] <= old['sequence']):
+                        raise ValueError('DURABLE_RESTART_ID_BOOT_SEQUENCE')
+                    emit({**ready, 'event': 'restarted', 'old_pid': old['pid'], 'old_boot': old['boot'],
+                          'old_sequence': old['sequence'], 'old_exit': -signal.SIGKILL,
+                          'identity_and_journal_directory_unchanged': True})
+                    continue
                 if command in ('send', 'send_two', 'send_after_loss', 'status', 'recover', 'revoke', 'floor', 'attempt'):
+                    actor.send(command)
+                    continue
+                if (command in ('boundary_status', 'quiet', 'loud', 'revoke_relay', 'floor_relay', 'try_send')
+                        or command.startswith(('record ', 'edge ', 'inject_batch ', 'self_links '))):
                     actor.send(command)
                     continue
                 words = command.split()
