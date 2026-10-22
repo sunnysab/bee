@@ -326,17 +326,14 @@ impl Node {
                         && h.mode == Mode::EndToEnd
                         && h.initiator
                         && h.expected_epoch.is_none()
-                        && now >= h.expires.saturating_sub(10_000).saturating_add(2000)
+                        && now
+                            >= h.expires
+                                .saturating_sub(crate::HALF_OPEN_TTL_MS)
+                                .saturating_add(2000)
                 })
                 .map(|(id, _)| *id)
                 .collect();
-            self.handshakes.retain(|id, _| !expired.contains(id));
-            if !expired.is_empty() {
-                self.pending.retain(|_,p| {
-                let Ok(f)=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes,1200) else{return true;};
-                !matches!(mesh_core::control::Payload::decode(f.header.message_type,f.payload),Ok(mesh_core::control::Payload::Signal{mode:Mode::EndToEnd,id,step:1,..}) if expired.contains(&id))
-            });
-            }
+            self.discard_initial_handshakes(&expired);
             if now >= target.next_attempt
                 && !self
                     .handshakes
@@ -692,5 +689,31 @@ mod tests {
             1
         );
         assert_eq!(lab.nodes[0].session_count(), 0);
+    }
+    #[test]
+    fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let a = lab.nodes[0].id();
+        let b = lab.nodes[1].id();
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bad = dead.local_addr().unwrap();
+        lab.nodes[0].mark_down(b, WALL + 1, 1000);
+        lab.nodes[1].mark_down(a, WALL + 1, 1000);
+        let n = lab.nodes[0].neighbors.get_mut(&b).unwrap();
+        n.configured = BTreeSet::from([bad]);
+        n.endpoints = BTreeMap::from([(bad, 0)]);
+        let outbound = lab.nodes[0]
+            .begin_neighbor_at(b, bad, WALL + 1, 1000)
+            .unwrap();
+        lab.nodes[1].begin_neighbor(a, WALL + 1, 1000).unwrap();
+        lab.pump(1025, 2500);
+        assert!(
+            lab.nodes[0].neighbor_epoch(b).is_some(),
+            "a={:?} b={:?}",
+            lab.nodes[0].stats,
+            lab.nodes[1].stats
+        );
+        assert!(!lab.nodes[0].handshakes.contains_key(&outbound));
     }
 }

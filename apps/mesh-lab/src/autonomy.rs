@@ -43,6 +43,7 @@ pub(crate) struct State {
     tickets: BTreeMap<NodeId, Ticket>,
     ticket_cursor: usize,
     bootstrap: BTreeSet<NodeId>,
+    seeds: BTreeSet<NodeId>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
     observed_hops: BTreeMap<NodeId, mesh_core::EpochId>,
@@ -86,6 +87,7 @@ impl State {
             tickets: BTreeMap::new(),
             ticket_cursor: 0,
             bootstrap: BTreeSet::new(),
+            seeds: BTreeSet::new(),
             boot: mesh_core::random()?,
             links: BTreeMap::new(),
             observed_hops: BTreeMap::new(),
@@ -113,6 +115,7 @@ pub struct Resources {
     pub observed_hops: usize,
     pub dial_after: usize,
     pub candidate_peers: usize,
+    pub bootstrap_seeds: usize,
     pub hints: usize,
     pub queued_objects: usize,
     pub queued_targets: usize,
@@ -137,6 +140,7 @@ impl Node {
             observed_hops: s.observed_hops.len(),
             dial_after: s.dial_after.len(),
             candidate_peers,
+            bootstrap_seeds: s.seeds.len(),
             hints,
             queued_objects: s.queue.len(),
             queued_targets: s.queue.iter().map(|f| f.targets.len()).sum(),
@@ -190,6 +194,7 @@ impl Node {
             now,
         )?;
         e.autonomy.bootstrap.insert(peer);
+        e.autonomy.seeds.insert(peer);
         Ok(())
     }
     pub(crate) fn withdraw_topology(&mut self, peer: NodeId) {
@@ -671,7 +676,17 @@ impl Node {
         let mut excluded = self.live(now);
         excluded.insert(self.id());
         excluded.extend(self.trust.members.keys().copied().filter(|peer| {
-            self.check_member_lease(*peer, now, false).is_err()
+            let state = self.enrollment.as_ref().expect("enabled");
+            // Relay-only nodes accept endpoint-initiated joins instead of reverse-dialing
+            // every private DATA hint. Explicit seeds and other relays remain eligible.
+            let endpoint_only = !state.own.claims.data
+                && !state.autonomy.seeds.contains(peer)
+                && state
+                    .members
+                    .get(peer, wall, now)
+                    .is_ok_and(|claims| claims.data);
+            endpoint_only
+                || self.check_member_lease(*peer, now, false).is_err()
                 || (self.id() > *peer
                     && now
                         < self

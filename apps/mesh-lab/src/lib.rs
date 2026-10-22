@@ -70,6 +70,7 @@ pub use mesh_core::transport::{
 pub use stun::StunObservation;
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
+const HALF_OPEN_TTL_MS: u64 = 10_000;
 /// Local challenge deadline; a candidate that is not confirmed inside it is dropped.
 const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
@@ -1666,10 +1667,21 @@ impl Node {
                 initiator: true,
                 socket: target.socket,
                 cookie_retries: 0,
-                expires: now + 10000,
+                expires: now + HALF_OPEN_TTL_MS,
             },
         );
         Ok(id)
+    }
+    #[cfg(target_os = "linux")]
+    fn discard_initial_handshakes(&mut self, ids: &BTreeSet<PathId>) {
+        self.handshakes.retain(|id, _| !ids.contains(id));
+        if ids.is_empty() {
+            return;
+        }
+        self.pending.retain(|_,p| {
+            let Ok(frame)=mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes,UDP_MAX) else{return true;};
+            !matches!(Payload::decode(frame.header.message_type,frame.payload),Ok(Payload::Signal{id,step:1,..}) if ids.contains(&id))
+        });
     }
     pub fn neighbor_epoch(&self, peer: NodeId) -> Option<EpochId> {
         self.hop_preferred.get(&peer).copied()
@@ -3023,6 +3035,8 @@ impl Node {
                 id,
                 step,
                 noise,
+                cookie,
+                ticket,
                 ..
             } => {
                 if (*mode == Mode::EndToEnd && self.sessions.len() >= self.limits.sessions)
@@ -3055,6 +3069,33 @@ impl Node {
                     1 => {
                         if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
                             return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+                        }
+                        #[cfg(target_os = "linux")]
+                        if self.enrollment.is_some()
+                            && *mode == Mode::NeighborAuth
+                            && ticket.is_some()
+                            && (*cookie != [0; 16]
+                                || address.is_some_and(|a| {
+                                    self.neighbors.get(&e.origin).is_some_and(|n| {
+                                        n.validated
+                                            .get(&(a.socket, a.address))
+                                            .is_some_and(|until| *until > now)
+                                    })
+                                }))
+                        {
+                            let collisions = self
+                                .handshakes
+                                .iter()
+                                .filter(|(_, h)| {
+                                    h.peer == e.origin
+                                        && h.mode == Mode::NeighborAuth
+                                        && h.initiator
+                                        && h.expected_epoch.is_none()
+                                        && (h.cookie_retries == 0 || e.origin < self.id())
+                                })
+                                .map(|(id, _)| *id)
+                                .collect();
+                            self.discard_initial_handshakes(&collisions);
                         }
                         if *mode == Mode::NeighborAuth
                             && self
@@ -3099,7 +3140,7 @@ impl Node {
                                 initiator: false,
                                 socket: address.map_or(0, |target| target.socket),
                                 cookie_retries: 0,
-                                expires: now + 10000,
+                                expires: now + HALF_OPEN_TTL_MS,
                             },
                         );
                         Payload::Signal {

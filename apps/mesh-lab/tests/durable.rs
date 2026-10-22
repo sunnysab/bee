@@ -55,6 +55,11 @@ fn durable_process_actor() {
         return;
     };
     let dir = PathBuf::from(std::env::var_os("MESH_DURABLE_DIR").unwrap());
+    if std::env::var_os("MESH_M5_NETNS_PENDING").is_some() {
+        emit(json!({"event":"namespace","pid":std::process::id()}));
+        let mut input = BufReader::new(std::io::stdin());
+        assert_eq!(command_line(&mut input).unwrap().trim(), "network_ready");
+    }
     let start = Instant::now();
     let peer_role = if role == "a" { "b" } else { "a" };
     let own = ticket(&dir, &role);
@@ -73,13 +78,28 @@ fn durable_process_actor() {
             .unwrap_or_else(|_| "127.0.0.1:0".into())
             .parse()
             .unwrap()],
-        NetScope::LoopbackLab,
+        if std::env::var_os("MESH_M5_PRIVATE_CELL").is_some() {
+            NetScope::IsolatedLab
+        } else {
+            NetScope::LoopbackLab
+        },
         Limits::default(),
         wall(),
         0,
     )
     .unwrap();
-    if role == "b" {
+    if let Ok(config) = std::env::var("MESH_M5_BOOTSTRAPS") {
+        let seeds: Vec<(String, String)> = serde_json::from_str(&config).unwrap();
+        for (seed, address) in seeds {
+            n.add_bootstrap(
+                ticket(&dir, &seed),
+                vec![address.parse().unwrap()],
+                wall(),
+                0,
+            )
+            .unwrap();
+        }
+    } else if role == "b" {
         n.add_bootstrap(
             other,
             vec![
@@ -92,6 +112,8 @@ fn durable_process_actor() {
             0,
         )
         .unwrap();
+    }
+    if role == "b" {
         n.connect_mesh(peer).unwrap();
     }
     n.poll(wall(), 0).unwrap();
@@ -111,12 +133,31 @@ fn durable_process_actor() {
     let mut send = false;
     let mut await_epoch = None;
     let mut attempt = None;
-    while start.elapsed() < Duration::from_secs(90) {
+    let mut minimum_paths = 1;
+    let mut await_path = None;
+    let mut last_path = None;
+    while start.elapsed() < Duration::from_secs(240) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
         while let Ok(cmd) = rx.try_recv() {
             match cmd.trim() {
                 "send" => send = true,
+                "send_two" => {
+                    send = true;
+                    minimum_paths = 2;
+                    await_path = None;
+                }
+                "send_after_loss" => {
+                    send = true;
+                    minimum_paths = 1;
+                    await_path = last_path;
+                }
+                "status" => {
+                    let graph = n.mesh_topology(wall(), now).unwrap();
+                    emit(json!({"event":"status","sessions":n.session_count(),
+                    "paths":n.mesh_paths(peer,now).len(),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
+                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors}));
+                }
                 "recover" => {
                     await_epoch = n.session_epoch(peer);
                     send = true;
@@ -141,7 +182,8 @@ fn durable_process_actor() {
             }
         }
         if send
-            && !n.mesh_paths(peer, now).is_empty()
+            && n.mesh_paths(peer, now).len() >= minimum_paths
+            && await_path.is_none_or(|old| !n.mesh_paths(peer, now).contains(&old))
             && await_epoch.is_none_or(|old| n.session_epoch(peer) != Some(old))
         {
             let mut packet = vec![0; 24];
@@ -156,7 +198,10 @@ fn durable_process_actor() {
             };
             match n.send_mesh(peer, flow, &packet, 8, now) {
                 Ok(selected) => {
-                    emit(json!({"event":"sent","epoch":selected.epoch}));
+                    last_path = Some(selected.path);
+                    emit(
+                        json!({"event":"sent","epoch":selected.epoch,"next_hop":selected.next_hop,"paths":n.mesh_paths(peer,now).len()}),
+                    );
                     send = false;
                 }
                 // These readiness errors precede encryption; this is the application's next attempt.
@@ -203,6 +248,9 @@ impl Actor {
         {
             cmd.env("MESH_DURABLE_BIND", addr.trim());
         }
+        Self::launch(cmd)
+    }
+    fn launch(mut cmd: Command) -> Self {
         let mut child = cmd.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(16);
@@ -219,14 +267,58 @@ impl Actor {
         });
         Self { child, lines: rx }
     }
+    fn spawn_nat(
+        dir: &Path,
+        role: &str,
+        bind: &str,
+        seeds: &[(String, String)],
+        namespace: Option<&Path>,
+    ) -> Self {
+        let mut cmd = if let Some(ns) = namespace {
+            let mut c = Command::new("nsenter");
+            c.arg(format!("--net={}", ns.display()));
+            c.arg("--");
+            c
+        } else {
+            let mut c = Command::new("unshare");
+            c.args(["--net", "--"]);
+            c
+        };
+        cmd.arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "durable_process_actor",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MESH_DURABLE_CHILD", role)
+            .env("MESH_DURABLE_DIR", dir)
+            .env("MESH_DURABLE_BIND", bind)
+            .env("MESH_M5_PRIVATE_CELL", "1")
+            .env("MESH_M5_BOOTSTRAPS", serde_json::to_string(seeds).unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if namespace.is_none() {
+            cmd.env("MESH_M5_NETNS_PENDING", "1");
+        }
+        Self::launch(cmd)
+    }
     fn next(&mut self, event: &str) -> Value {
         let end = Instant::now() + Duration::from_secs(18);
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            let value = self
-                .lines
-                .recv_timeout(left)
-                .expect("bounded actor event deadline");
+            let value = match self.lines.recv_timeout(left) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.send("status");
+                    let diagnostic = self.lines.recv_timeout(Duration::from_secs(2));
+                    panic!(
+                        "actor {} waiting for {event}: {error}; diagnostic={diagnostic:?}",
+                        self.child.id()
+                    );
+                }
+            };
             if value["event"] == event {
                 return value;
             }
@@ -390,4 +482,259 @@ fn surviving_sender_recovers_automatically_when_the_receiver_reexecutes_on_its_k
         "surviving_sender":true,"manual_mark_down":false,"manual_neighbor_or_path_calls":false,"recovery_ms":recovery.elapsed().as_millis(),
         "old_pid":ready["pid"],"new_pid":restarted["pid"],"epoch_changed":true,"scope":"loopback UDP processes, not NAT/relay/physical Gate"})
     );
+}
+
+fn tool(program: &str, args: &[&str]) -> String {
+    let output = Command::new(program).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "owned network command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+struct NatPeer {
+    actor: Actor,
+    namespace: fs::File,
+    role: String,
+    bind: String,
+    seeds: Vec<(String, String)>,
+}
+impl NatPeer {
+    fn path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            self.namespace.as_raw_fd()
+        ))
+    }
+    fn create(
+        dir: &Path,
+        role: &str,
+        address: &str,
+        gateway: &str,
+        seeds: Vec<(String, String)>,
+    ) -> Self {
+        let bind = format!("{address}:47777");
+        let mut actor = Actor::spawn_nat(dir, role, &bind, &seeds, None);
+        let event = actor.next("namespace");
+        assert_eq!(event["pid"], actor.child.id());
+        let namespace = fs::File::open(format!("/proc/{}/ns/net", actor.child.id())).unwrap();
+        let mut peer = Self {
+            actor,
+            namespace,
+            role: role.into(),
+            bind,
+            seeds,
+        };
+        let ns = peer.path();
+        let ns = ns.to_str().unwrap();
+        let parent = format!("p_{role}");
+        let child = format!("v_{role}");
+        let pid = peer.actor.child.id().to_string();
+        tool(
+            "ip",
+            &[
+                "link", "add", &parent, "type", "veth", "peer", "name", &child,
+            ],
+        );
+        tool(
+            "ip",
+            &["addr", "add", &format!("{gateway}/24"), "dev", &parent],
+        );
+        tool("ip", &["link", "set", &parent, "up"]);
+        tool("ip", &["link", "set", &child, "netns", &pid]);
+        for args in [
+            vec!["link", "set", "lo", "up"],
+            vec!["link", "set", &child, "name", "eth0"],
+            vec!["link", "set", "eth0", "up"],
+            vec!["addr", "add", &format!("{address}/24"), "dev", "eth0"],
+            vec!["route", "add", "default", "via", gateway],
+        ] {
+            let mut command = Command::new("nsenter");
+            let output = command
+                .arg(format!("--net={ns}"))
+                .args(["--", "ip"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "owned peer setup: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        peer.actor.send("network_ready");
+        peer.actor.next("ready");
+        peer
+    }
+    fn restart(&mut self, dir: &Path) -> Value {
+        self.actor = Actor::spawn_nat(dir, &self.role, &self.bind, &self.seeds, Some(&self.path()));
+        self.actor.next("ready")
+    }
+}
+fn nft_counter(value: &Value, name: &str) -> u64 {
+    value["nftables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("rule"))
+        .filter(|r| r["comment"] == name)
+        .flat_map(|r| r["expr"].as_array().unwrap())
+        .filter_map(|e| e.get("counter"))
+        .map(|c| c["packets"].as_u64().unwrap())
+        .sum()
+}
+#[test]
+#[ignore = "requires an explicitly owned user/network namespace with ip/nft/nsenter"]
+fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_routes() {
+    assert_eq!(
+        std::env::var("MESH_M5_NAT_CELL").as_deref(),
+        Ok("1"),
+        "run only in the owned namespace wrapper"
+    );
+    let map = fs::read_to_string("/proc/self/uid_map").unwrap();
+    let mapping: Vec<_> = map.split_whitespace().collect();
+    assert_eq!(mapping.len(), 3);
+    assert_eq!(mapping[0], "0");
+    assert_eq!(mapping[2], "1", "host user namespace is forbidden");
+    tool("ip", &["link", "set", "lo", "up"]);
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+    let (temp, root) = fixture();
+    let dir = &temp.0;
+    let now = wall();
+    for role in ["r1", "r2"] {
+        let identity = mesh_lab::identity::create(&dir.join(format!("{role}.id"))).unwrap();
+        let grant = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: identity.public(),
+                revision: 1,
+                not_before: now,
+                expires: now + 3600,
+                relay: true,
+                data: false,
+                revoked: false,
+            },
+            &root,
+        )
+        .unwrap();
+        fs::write(dir.join(format!("{role}.ticket")), grant.encode().unwrap()).unwrap();
+    }
+    // This long, owned cell needs fresh valid endpoint grants, not the short two-process window.
+    for role in ["a", "b"] {
+        let mut claims = ticket(dir, role).claims;
+        claims.expires = now + 3600;
+        fs::write(
+            dir.join(format!("{role}.ticket")),
+            Ticket::sign(claims, &root).unwrap().encode().unwrap(),
+        )
+        .unwrap();
+    }
+    let mut r1 = NatPeer::create(dir, "r1", "10.200.1.2", "10.200.1.1", vec![]);
+    let mut r2 = NatPeer::create(dir, "r2", "10.200.2.2", "10.200.2.1", vec![]);
+    let seeds = vec![
+        ("r1".to_string(), "10.200.1.2:47777".to_string()),
+        ("r2".to_string(), "10.200.2.2:47777".to_string()),
+    ];
+    let mut nft = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    nft.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"table ip m5_owned {
+ chain forward { type filter hook forward priority filter; policy accept;
+  iifname "p_a" oifname "p_b" counter drop comment "direct_a_b"
+  iifname "p_b" oifname "p_a" counter drop comment "direct_b_a"
+ }
+ chain srcnat { type nat hook postrouting priority srcnat; policy accept;
+  ip saddr 10.210.1.2 oifname { "p_r1", "p_r2" } counter masquerade comment "nat_a"
+  ip saddr 10.210.2.2 oifname { "p_r1", "p_r2" } counter masquerade comment "nat_b"
+ }
+}
+"#,
+        )
+        .unwrap();
+    let output = nft.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "owned nft setup: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut receiver = NatPeer::create(dir, "a", "10.210.1.2", "10.210.1.1", seeds.clone());
+    let mut sender = NatPeer::create(dir, "b", "10.210.2.2", "10.210.2.1", seeds);
+    eprintln!("M5_NAT_PHASE initial_two_paths");
+    sender.actor.send("send_two");
+    let mut sent = sender.actor.next("sent");
+    let received = receiver.actor.next("received");
+    assert_eq!(sent["epoch"], received["epoch"]);
+    let epoch = sent["epoch"].clone();
+    let r1_id = mesh_core::identity::node_id(&ticket(dir, "r1").claims.subject);
+    let r2_id = mesh_core::identity::node_id(&ticket(dir, "r2").claims.subject);
+    let mut rounds = Vec::new();
+    for round in 0..10 {
+        eprintln!("M5_NAT_PHASE round={round} fault");
+        assert_eq!(sent["paths"], 2);
+        let first = sent["next_hop"].clone();
+        let failed = if first == json!(r1_id) {
+            &mut r1
+        } else {
+            assert_eq!(first, json!(r2_id));
+            &mut r2
+        };
+        let old_pid = failed.actor.child.id();
+        let fault = Instant::now();
+        failed.actor.crash();
+        sender.actor.send("send_after_loss");
+        let backup = sender.actor.next("sent");
+        let received = receiver.actor.next("received");
+        assert_ne!(backup["next_hop"], first);
+        assert_eq!(backup["epoch"], epoch);
+        assert_eq!(received["epoch"], epoch);
+        let failover_ms = fault.elapsed().as_millis();
+        let restore = Instant::now();
+        eprintln!("M5_NAT_PHASE round={round} restore");
+        let restarted = failed.restart(dir);
+        assert_ne!(restarted["pid"], old_pid);
+        sender.actor.send("send_two");
+        sent = sender.actor.next("sent");
+        assert_eq!(receiver.actor.next("received")["epoch"], epoch);
+        assert_eq!(sent["epoch"], epoch);
+        r1.actor.send("status");
+        r2.actor.send("status");
+        let status1 = r1.actor.next("status");
+        let status2 = r2.actor.next("status");
+        assert_eq!(status1["sessions"], 0);
+        assert_eq!(status2["sessions"], 0);
+        eprintln!("M5_NAT_PHASE round={round} complete");
+        rounds.push(json!({"round":round,"failed_role":failed_role(&first,&r1_id),"old_pid":old_pid,"new_pid":restarted["pid"],
+            "failover_ms":failover_ms,"restore_spare_ms":restore.elapsed().as_millis(),"standby_ready_before_fault":true,"epoch_unchanged":true,"delivered":true,"relay_business_sessions":[0,0]}));
+    }
+    let rules: Value =
+        serde_json::from_str(&tool("nft", &["-j", "list", "table", "ip", "m5_owned"])).unwrap();
+    let nat_a = nft_counter(&rules, "nat_a");
+    let nat_b = nft_counter(&rules, "nat_b");
+    let direct = nft_counter(&rules, "direct_a_b") + nft_counter(&rules, "direct_b_a");
+    assert!(nat_a > 0 && nat_b > 0, "kernel SNAT must actually execute");
+    assert!(
+        direct > 0,
+        "the disallowed direct candidates must reach the owned firewall"
+    );
+    println!(
+        "M5_NAT_RELAY_EVIDENCE {}",
+        json!({"status":"PASS","real_clock":true,"real_processes":4,"separate_network_namespaces":4,
+        "kernel_nat":true,"nat_packets":{"a":nat_a,"b":nat_b},"direct_blocked_packets":direct,"rounds":rounds,
+        "manual_overlay_trust_routes_paths_labels":false,"physical_hosts_tested":false,"address_family":"ipv4",
+        "public_deployment_allowed":false,"controlled_public_relay_test_allowed":false})
+    );
+}
+fn failed_role(first: &Value, r1: &[u8; 32]) -> &'static str {
+    if first == &json!(r1) { "r1" } else { "r2" }
 }

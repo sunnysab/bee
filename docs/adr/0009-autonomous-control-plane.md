@@ -123,3 +123,8 @@ NAT下不同身份可以有相同私有IP:Port。接收已签Node Record时，�
 
 
 拓扑异步收敛时，发起方可先看到已确认路径，而接收方尚无返回控制路由。M5在消耗收到的E2E Noise状态之前先检查可认证响应的当前next-hop/tuple；无返回路由失败不留下半开事务。逐跳ACK只证明该跳收到，不证明E2E Noise已答复，因此Controller对发起后2秒仍未收到Noise2且尚未split的初始请求，丢弃该本地临时握手/pending S1并用新随机HandshakeID/新Noise transcript重新尝试；已split或在等双向READY的状态不重置，仍走原超时。既有M4默认和签名/nonce规则不变，每目标2秒冷却、半开/会话硬配额继续生效。
+
+
+NAT下初始Neighbor冲突：在M5中，入向带票SIGNAL1已通过Cookie或既有已验证tuple、Authority/Subject签名及replay后，可替换同Peer尚未split的出向初始握手；出向尚未收到匹配Cookie时优先入向，有双方可达证明时按较小NodeID发起方确定性消解。绝不移除responder或expected_epoch已生成的状态，默认M4 busy规则不变。共享discard helper只删除选中的初始握手与对应S1 pending，不涉及业务Session/Counter。
+
+Relay-only节点不为每条远端DATA端点Hint主动扩张反向邻接：端点通过Bootstrap主动接入后，中继使用已验证的NAT tuple转发。其它Relay和显式operator Bootstrap seed仍可自动拨号；后者与临时bootstrap候选版本分开有界保留并报bootstrap_seeds。此为本地发现策略，不改变成员权限或接收入向连接。否则中继重启后对私有Hint的失败出向事务可能阻塞实际端点的合法再入网。
