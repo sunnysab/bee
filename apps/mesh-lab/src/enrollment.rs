@@ -11,7 +11,7 @@ use mesh_core::{
 use std::{net::SocketAddr, ops::Range, path::PathBuf};
 
 const MEMORY_BOUND: usize =
-    (256 << 10) + crate::autonomy::MEMORY_BOUND + crate::controller::MEMORY_BOUND;
+    (1280 << 10) + crate::autonomy::MEMORY_BOUND + crate::controller::MEMORY_BOUND;
 const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
 
@@ -22,6 +22,7 @@ pub struct Config {
 }
 pub(crate) struct Enrollment {
     pub(crate) members: Members,
+    pub(crate) authorization: crate::authorization::Store,
     pub(crate) roots: Vec<[u8; 32]>,
     pub(crate) own: Ticket,
     journal: Journal,
@@ -46,8 +47,31 @@ impl Node {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
         let network = config.ticket.claims.network;
+        config.ticket.verify(network, &config.authorities, wall)?;
+        let mut journal = Journal::open(&config.sequence_file, network, identity.id())?;
+        let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
+        authorization_path.push(".auth");
+        let mut authorization = crate::authorization::Store::open(
+            std::path::Path::new(&authorization_path),
+            network,
+            identity.id(),
+            journal.is_pristine(),
+            journal.was_created(),
+        )?;
+        for row in authorization.entries() {
+            row.ticket
+                .verify(network, &config.authorities, row.ticket.claims.not_before)?;
+        }
+        authorization.expire(wall)?;
+        authorization.check_ticket(&config.ticket)?;
+        if authorization.denied(&config.ticket) {
+            return Err(Error::Invalid("SELF_AUTHORIZATION_DENIED"));
+        }
+        authorization.remember(config.ticket.clone(), true, true, false)?;
         let mut members = Members::new(network, config.authorities.clone())?;
-        members.apply(config.ticket.clone(), wall, now)?;
+        for row in authorization.entries().filter(|row| row.member) {
+            members.restore_floor(row.ticket.clone(), row.proven, row.denied, wall, now)?;
+        }
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
         let mut node = Self::bind_in_scope(identity, trust, addresses, scope, limits)?;
@@ -58,17 +82,21 @@ impl Node {
         if bound > node.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
-        let mut journal = Journal::open(&config.sequence_file, network, node.id())?;
+        let mut autonomy = crate::autonomy::State::new(network, scope)?;
+        for row in authorization.entries().filter(|row| row.cached) {
+            autonomy.restore_authority(row.ticket.clone())?;
+        }
         node.signer = ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
         let records = journal.reserve(LEASE)?;
         node.enrollment = Some(Enrollment {
             members,
+            authorization,
             roots: config.authorities,
             own: config.ticket,
             journal,
             records,
             wall,
-            autonomy: crate::autonomy::State::new(network, scope)?,
+            autonomy,
             controller: crate::controller::State::new(network, scope)?,
         });
         node.paths.enable_churn_policy(64)?;
@@ -107,18 +135,28 @@ impl Node {
             .enrollment
             .as_mut()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        state.authorization.check_ticket(&ticket)?;
         state.autonomy.check_ticket(&ticket)?;
-        let changed = state.members.apply(ticket.clone(), wall, now)?;
-        state.wall = wall;
-        let active = state.members.get(&id, wall, now).is_ok();
-        if active && !changed && !prior {
+        if state.authorization.denied(&ticket) && !ticket.claims.revoked {
             return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
         }
+        let pending = state.authorization.pending_proof(&ticket);
+        let mut next = state.members.clone();
+        let changed = next.apply(ticket.clone(), wall, now)?;
+        let active = next.get(&id, wall, now).is_ok();
+        if active && !changed && !prior && !pending {
+            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+        }
+        state
+            .authorization
+            .remember(ticket.clone(), true, active, false)?;
+        state.members = next;
+        state.wall = wall;
         if id == self.id() && active {
             self.enrollment.as_mut().expect("present").own = ticket.clone();
         }
         if changed && prior {
-            self.revoke_member(id, wall, now);
+            self.retire_member(id, wall, now);
             if id == self.id() {
                 self.sessions.clear();
                 self.preferred.clear();
@@ -147,6 +185,7 @@ impl Node {
         let Some(state) = &self.enrollment else {
             return Ok(());
         };
+        state.authorization.ensure_healthy()?;
         let own = state.members.get(&self.id(), state.wall, now)?;
         let remote = state.members.get(&peer, state.wall, now)?;
         if data && (!own.data || !remote.data) {
@@ -173,13 +212,25 @@ impl Node {
         let Some(state) = self.enrollment.as_mut() else {
             return Ok(());
         };
+        state.authorization.ensure_healthy()?;
+        state.authorization.expire(wall)?;
         state.wall = wall;
         if self.signer.remaining() < LOW_WATER {
             self.signer = ControlSender::with_sequence_range(state.journal.reserve(LEASE)?)?;
         }
         let expired = state.members.expire(wall, now);
         for peer in expired {
-            self.revoke_member(peer, wall, now);
+            let state = self.enrollment.as_mut().expect("enabled");
+            let version = state.members.ticket(&peer).map(|t| t.claims.revision);
+            let same = state
+                .authorization
+                .entries()
+                .find(|r| mesh_core::identity::node_id(&r.ticket.claims.subject) == peer)
+                .is_some_and(|r| Some(r.ticket.claims.revision) == version);
+            if same {
+                state.authorization.deny(peer)?;
+            }
+            self.retire_member(peer, wall, now);
             if peer == self.id() {
                 self.sessions.clear();
                 self.preferred.clear();
@@ -552,5 +603,72 @@ mod tests {
         );
         assert!(nodes[1].trust.member(&a).is_ok());
         assert!(nodes[1].neighbor_epoch(a).is_none());
+    }
+    #[test]
+    fn missing_companion_state_never_reinitializes_a_used_identity_journal() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let identity = Identity::generate().unwrap();
+        let ticket = grant(&root, identity.public(), 1, WALL + 60);
+        let path = temp.0.join("sequence");
+        let first = node(&root, identity, ticket.clone(), path.clone());
+        let Node {
+            identity,
+            enrollment,
+            ..
+        } = first;
+        drop(enrollment);
+        std::fs::remove_file(temp.0.join("sequence.auth")).unwrap();
+        let result = Node::bind_member(
+            identity,
+            Config {
+                ticket,
+                authorities: vec![root.public()],
+                sequence_file: path,
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            NetScope::LoopbackLab,
+            Limits::default(),
+            WALL,
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+        ));
+    }
+    #[test]
+    fn local_denial_and_expired_authorization_survive_reopening_before_a_wall_rollback() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let ticket = nodes[0].enrollment.as_ref().unwrap().own.clone();
+        nodes[1].revoke_member(a, WALL, 1);
+        let old = nodes.pop().unwrap();
+        let own = old.enrollment.as_ref().unwrap().own.clone();
+        let Node {
+            identity,
+            enrollment,
+            ..
+        } = old;
+        drop(enrollment);
+        let mut receiver = node(&root, identity, own, temp.0.join("r"));
+        assert!(receiver.trust.member(&a).is_err());
+        assert!(matches!(
+            receiver.admit_member_ticket(ticket.clone(), WALL, 0),
+            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+        ));
+        let mut claims = ticket.claims;
+        claims.revision = 2;
+        assert!(
+            receiver
+                .admit_member_ticket(Ticket::sign(claims, &root).unwrap(), WALL, 1)
+                .unwrap()
+        );
+        assert!(receiver.trust.member(&a).is_ok());
     }
 }

@@ -1,7 +1,9 @@
 //! Ed25519 identity certificates binding the Noise static key to a member.
 use crate::{Error, NetworkId, NodeId, Result, random};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
 pub const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -47,6 +49,50 @@ impl Identity {
             public_dh,
         }
     }
+    /// Writes secret material only to a caller-owned protected sink; never log this stream.
+    pub fn write_private(&self, writer: &mut impl Write) -> Result<()> {
+        let mut bytes = Zeroizing::new([0u8; 132]);
+        bytes[..4].copy_from_slice(b"MKI1");
+        let seed = Zeroizing::new(self.signing.to_bytes());
+        bytes[4..36].copy_from_slice(&seed[..]);
+        bytes[36..68].copy_from_slice(&self.private);
+        bytes[68..100].copy_from_slice(&self.public_dh);
+        let mut hash = Sha256::new();
+        hash.update(b"mesh-private-identity-v1\0");
+        hash.update(&bytes[..100]);
+        bytes[100..].copy_from_slice(&hash.finalize());
+        writer.write_all(&bytes[..])?;
+        Ok(())
+    }
+    /// Reads a fixed private identity, validating its checksum and Noise public/private pair.
+    pub fn read_private(reader: &mut impl Read) -> Result<Self> {
+        let mut bytes = Zeroizing::new([0u8; 132]);
+        reader.read_exact(&mut bytes[..])?;
+        let mut extra = [0u8; 1];
+        if reader.read(&mut extra)? != 0 {
+            return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"mesh-private-identity-v1\0");
+        hash.update(&bytes[..100]);
+        if &bytes[..4] != b"MKI1" || hash.finalize()[..] != bytes[100..] {
+            return Err(Error::Invalid("CORRUPT_IDENTITY"));
+        }
+        use snow::resolvers::{CryptoResolver, DefaultResolver};
+        let mut dh = DefaultResolver
+            .resolve_dh(&snow::params::DHChoice::Curve25519)
+            .ok_or(Error::Invalid("DH_UNAVAILABLE"))?;
+        dh.set(&bytes[36..68]);
+        if dh.pubkey() != &bytes[68..100] {
+            return Err(Error::Invalid("IDENTITY_DH_MISMATCH"));
+        }
+        Ok(Self {
+            signing: SigningKey::from_bytes(bytes[4..36].try_into().expect("fixed identity")),
+            private: Zeroizing::new(bytes[36..68].to_vec()),
+            public_dh: bytes[68..100].try_into().expect("fixed identity"),
+        })
+    }
+
     pub fn public(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
@@ -188,5 +234,24 @@ mod tests {
                 .is_err()
         );
         assert_ne!(node_id(&a.public()), network_id(&a.public()));
+    }
+    #[test]
+    fn private_identity_roundtrip_is_fixed_and_tampering_fails_closed() {
+        let identity = Identity::generate().unwrap();
+        let mut encoded = Zeroizing::new(Vec::new());
+        identity.write_private(&mut *encoded).unwrap();
+        assert_eq!(encoded.len(), 132);
+        let restored = Identity::read_private(&mut &encoded[..]).unwrap();
+        assert_eq!(identity.id(), restored.id());
+        assert!(identity.private == restored.private);
+        assert_eq!(identity.public_dh, restored.public_dh);
+        for offset in [0, 4, 36, 68, 100, 131] {
+            let mut bad = encoded.clone();
+            bad[offset] ^= 1;
+            assert!(Identity::read_private(&mut &bad[..]).is_err());
+        }
+        assert!(Identity::read_private(&mut &encoded[..131]).is_err());
+        encoded.push(0);
+        assert!(Identity::read_private(&mut &encoded[..]).is_err());
     }
 }

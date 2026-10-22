@@ -22,6 +22,7 @@ pub struct Journal {
     next: u64,
     active: usize,
     poisoned: bool,
+    created: bool,
 }
 fn slot(prefix: &[u8; PREFIX], generation: u64, next: u64) -> [u8; SLOT] {
     let mut bytes = [0; SLOT];
@@ -115,8 +116,16 @@ impl Journal {
             next: newer.1,
             active,
             poisoned: false,
+            created,
         })
     }
+    pub(crate) fn was_created(&self) -> bool {
+        self.created
+    }
+    pub(crate) fn is_pristine(&self) -> bool {
+        self.generation == 1 && self.next == 1
+    }
+
     /// Persists a new upper bound before releasing the range. Failed/unused leases never rewind.
     pub fn reserve(&mut self, count: u64) -> Result<Range<u64>> {
         if self.poisoned {

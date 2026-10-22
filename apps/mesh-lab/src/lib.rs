@@ -27,6 +27,8 @@ mod admission_tests;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(target_os = "linux")]
+mod authorization;
+#[cfg(target_os = "linux")]
 pub mod autonomy;
 #[cfg(target_os = "linux")]
 pub mod controller;
@@ -37,6 +39,8 @@ pub mod enrollment;
 pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
+#[cfg(target_os = "linux")]
+pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod journal;
 #[cfg(target_os = "linux")]
@@ -2067,6 +2071,16 @@ impl Node {
     }
 
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        if let Some(e) = self.enrollment.as_mut()
+            && let Err(error) = e.authorization.deny(peer)
+        {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        self.retire_member(peer, wall, now);
+    }
+    fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() && peer == self.id() {
             self.sessions.clear();

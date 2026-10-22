@@ -58,6 +58,15 @@ pub(crate) struct State {
     queue_dropped: u64,
 }
 impl State {
+    pub(crate) fn restore_authority(&mut self, ticket: Ticket) -> Result<()> {
+        self.check_ticket(&ticket)?;
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        if !self.tickets.contains_key(&id) && self.tickets.len() >= 256 {
+            return Err(Error::Invalid("AUTHORITY_CACHE_FULL"));
+        }
+        self.tickets.insert(id, ticket);
+        Ok(())
+    }
     pub(crate) fn check_ticket(&self, ticket: &Ticket) -> Result<()> {
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         if let Some(prior) = self.tickets.get(&id) {
@@ -97,6 +106,7 @@ impl State {
 pub struct Resources {
     pub members: usize,
     pub authority_tickets: usize,
+    pub durable_floors: usize,
     pub node_slots: usize,
     pub link_slots: usize,
     pub observed_hops: usize,
@@ -119,6 +129,7 @@ impl Node {
         Some(Resources {
             members: e.members.resources(),
             authority_tickets: s.tickets.len(),
+            durable_floors: e.authorization.resources(),
             node_slots,
             link_slots,
             observed_hops: s.observed_hops.len(),
@@ -217,6 +228,7 @@ impl Node {
             .as_ref()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
         ticket.verify(self.trust.network, &e.roots, wall)?;
+        e.authorization.check_ticket(&ticket)?;
         e.autonomy.check_ticket(&ticket)?;
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         if let Some(prior) = e.members.ticket(&id) {
@@ -237,6 +249,11 @@ impl Node {
             .members
             .ticket(&id)
             .is_none_or(|t| t.claims.revision < ticket.claims.revision);
+        self.enrollment
+            .as_mut()
+            .expect("enabled")
+            .authorization
+            .remember(ticket.clone(), ticket.claims.revoked, false, true)?;
         if changed && id != self.id() && self.gossip_peers(now).contains(&id) {
             // Best effort before closing the subject's transport; safety never depends on delivery.
             let _ = self.send_new(
@@ -253,7 +270,7 @@ impl Node {
             self.admit_member_ticket(ticket.clone(), wall, now)?;
         } else if changed && self.trust.members.contains_key(&id) {
             // A new Authority decision retires old rights immediately; granting new rights waits for PoP.
-            self.revoke_member(id, wall, now);
+            self.retire_member(id, wall, now);
         }
         let bytes = ticket.encode()?;
         let expires = ticket.claims.expires;
@@ -1180,5 +1197,73 @@ pub(crate) mod tests {
             lab.nodes[0].mesh_topology(WALL + 2, 2000).unwrap().nodes[&b].boot,
             [19; 16]
         );
+    }
+    #[test]
+    fn pending_authority_floor_survives_reopen_without_granting_until_subject_proof() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 1500);
+        let peer = lab.nodes[2].id();
+        let mut claims = lab.nodes[2].enrollment.as_ref().unwrap().own.claims.clone();
+        claims.revision = 5;
+        claims.relay = false;
+        let latest = Ticket::sign(claims.clone(), &lab.root).unwrap();
+        lab.nodes[0]
+            .publish_member_ticket(latest.clone(), WALL + 1, 1500)
+            .unwrap();
+        let old = lab.nodes.remove(0);
+        let own = old.enrollment.as_ref().unwrap().own.clone();
+        let Node {
+            identity,
+            enrollment,
+            ..
+        } = old;
+        drop(enrollment);
+        let mut reopened = Node::bind_member(
+            identity,
+            Config {
+                ticket: own,
+                authorities: vec![lab.root.public()],
+                sequence_file: lab.dir.join("0"),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            NetScope::LoopbackLab,
+            Limits::default(),
+            WALL + 1,
+            0,
+        )
+        .unwrap();
+        assert!(reopened.trust.member(&peer).is_err());
+        assert!(
+            reopened
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .members
+                .get(&peer, WALL + 1, 0)
+                .is_err()
+        );
+        assert_eq!(
+            reopened
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .members
+                .ticket(&peer)
+                .unwrap()
+                .claims
+                .revision,
+            5
+        );
+        reopened.poll(WALL + 1, 1).unwrap();
+        claims.revision = 3;
+        claims.relay = true;
+        let stale = Ticket::sign(claims, &lab.root).unwrap();
+        assert!(matches!(
+            reopened.admit_member_ticket(stale, WALL + 1, 2),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+        assert!(reopened.admit_member_ticket(latest, WALL + 1, 2).unwrap());
+        assert!(!reopened.trust.member(&peer).unwrap().relay);
+        assert!(reopened.neighbor_epoch(peer).is_none());
     }
 }

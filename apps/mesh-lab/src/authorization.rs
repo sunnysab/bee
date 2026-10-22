@@ -1,0 +1,553 @@
+//! Durable receive-side authorization floors; signatures are verified by the caller.
+use mesh_core::{
+    Error, NetworkId, NodeId, Result,
+    identity::node_id,
+    membership::{TICKET_LEN, Ticket},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+const PREFIX: usize = 68;
+const CAPACITY: usize = 512;
+const ROW: usize = TICKET_LEN + 1;
+const SLOT: usize = 10 + CAPACITY * ROW + 32;
+const LENGTH: usize = PREFIX + 2 * SLOT;
+const DOMAIN: &[u8] = b"mesh-authorization-store-v1\0";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub ticket: Ticket,
+    pub member: bool,
+    pub proven: bool,
+    pub denied: bool,
+    pub cached: bool,
+}
+
+pub(crate) struct Store {
+    file: File,
+    prefix: [u8; PREFIX],
+    generation: u64,
+    active: usize,
+    entries: BTreeMap<NodeId, Entry>,
+    poisoned: bool,
+}
+
+fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(DOMAIN);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn encode(
+    prefix: &[u8; PREFIX],
+    generation: u64,
+    entries: &BTreeMap<NodeId, Entry>,
+) -> Result<Vec<u8>> {
+    if entries.len() > CAPACITY {
+        return Err(Error::Invalid("AUTHORIZATION_STORE_FULL"));
+    }
+    let mut bytes = vec![0; SLOT];
+    bytes[..8].copy_from_slice(&generation.to_be_bytes());
+    bytes[8..10].copy_from_slice(&(entries.len() as u16).to_be_bytes());
+    for (index, entry) in entries.values().enumerate() {
+        let start = 10 + index * ROW;
+        bytes[start..start + TICKET_LEN].copy_from_slice(&entry.ticket.encode()?);
+        bytes[start + TICKET_LEN] = u8::from(entry.member)
+            | (u8::from(entry.proven) << 1)
+            | (u8::from(entry.denied) << 2)
+            | (u8::from(entry.cached) << 3);
+    }
+    let hash = checksum(prefix, &bytes[..SLOT - 32]);
+    bytes[SLOT - 32..].copy_from_slice(&hash);
+    Ok(bytes)
+}
+
+fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, Entry>)> {
+    let corrupt = || Error::Invalid("AUTHORIZATION_STORE_CORRUPT");
+    if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
+        return Err(corrupt());
+    }
+    let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
+    let count = u16::from_be_bytes(bytes[8..10].try_into().expect("fixed slot")) as usize;
+    if count > CAPACITY || bytes[10 + count * ROW..SLOT - 32].iter().any(|b| *b != 0) {
+        return Err(corrupt());
+    }
+    let mut entries = BTreeMap::new();
+    let mut previous = None;
+    for row in bytes[10..10 + count * ROW].as_chunks::<ROW>().0 {
+        let ticket = Ticket::decode(&row[..TICKET_LEN]).map_err(|_| corrupt())?;
+        let id = node_id(&ticket.claims.subject);
+        let flags = row[TICKET_LEN];
+        if ticket.claims.network != prefix[4..36]
+            || previous.is_some_and(|p| p >= id)
+            || flags & !15 != 0
+            || (ticket.claims.revoked && flags & 4 == 0)
+        {
+            return Err(corrupt());
+        }
+        previous = Some(id);
+        entries.insert(
+            id,
+            Entry {
+                ticket,
+                member: flags & 1 != 0,
+                proven: flags & 2 != 0,
+                denied: flags & 4 != 0,
+                cached: flags & 8 != 0,
+            },
+        );
+    }
+    Ok((generation, entries))
+}
+
+impl Store {
+    /// The host owns the trusted parent directory and verifies ticket signatures before remember.
+    pub(crate) fn open(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        allow_create: bool,
+        require_new: bool,
+    ) -> Result<Self> {
+        if network == [0; 32] || owner == [0; 32] {
+            return Err(Error::Invalid("BAD_AUTHORIZATION_CONTEXT"));
+        }
+        let options = || {
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            options
+        };
+        let (mut file, created) = if allow_create {
+            match options().create_new(true).open(path) {
+                Ok(file) => (file, true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if require_new {
+                        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+                    }
+                    (options().open(path)?, false)
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            match options().open(path) {
+                Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
+                Ok(file) => (file, false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        file.try_lock()
+            .map_err(|_| Error::Invalid("AUTHORIZATION_STORE_LOCKED"))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments and only returns the effective uid.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"));
+        }
+        let mut prefix = [0; PREFIX];
+        prefix[..4].copy_from_slice(b"MSF1");
+        prefix[4..36].copy_from_slice(&network);
+        prefix[36..].copy_from_slice(&owner);
+        if created {
+            let empty = BTreeMap::new();
+            file.write_all(&prefix)?;
+            file.write_all(&encode(&prefix, 1, &empty)?)?;
+            file.write_all(&encode(&prefix, 0, &empty)?)?;
+            file.sync_all()?;
+            File::open(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )?
+            .sync_all()?;
+        }
+        if file.metadata()?.len() != LENGTH as u64 {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_CORRUPT"));
+        }
+        let mut bytes = vec![0; LENGTH];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut bytes)?;
+        if bytes[..PREFIX] != prefix {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_CONTEXT"));
+        }
+        let a = decode(&prefix, &bytes[PREFIX..PREFIX + SLOT])?;
+        let b = decode(&prefix, &bytes[PREFIX + SLOT..])?;
+        let (active, newer, older) = if a.0 > b.0 { (0, a, b) } else { (1, b, a) };
+        if older.0.checked_add(1) != Some(newer.0) {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_CORRUPT"));
+        }
+        Ok(Self {
+            file,
+            prefix,
+            generation: newer.0,
+            active,
+            entries: newer.1,
+            poisoned: false,
+        })
+    }
+
+    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values().filter(|_| !self.poisoned)
+    }
+
+    /// Only revision/equivocation checks; signature and context validation belong to remember/caller.
+    pub(crate) fn check_ticket(&self, ticket: &Ticket) -> Result<()> {
+        self.ensure_healthy()?;
+        if let Some(entry) = self.entries.get(&node_id(&ticket.claims.subject)) {
+            if ticket.claims.revision < entry.ticket.claims.revision {
+                return Err(Error::Invalid("STALE_REVISION"));
+            }
+            if ticket.claims.revision == entry.ticket.claims.revision && *ticket != entry.ticket {
+                return Err(Error::Invalid("REVISION_CONFLICT"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn denied(&self, ticket: &Ticket) -> bool {
+        self.poisoned
+            || self
+                .entries
+                .get(&node_id(&ticket.claims.subject))
+                .is_some_and(|entry| {
+                    entry.ticket.claims.revision == ticket.claims.revision && entry.denied
+                })
+    }
+
+    pub(crate) fn pending_proof(&self, ticket: &Ticket) -> bool {
+        !self.poisoned
+            && self
+                .entries
+                .get(&node_id(&ticket.claims.subject))
+                .is_some_and(|entry| {
+                    entry.ticket == *ticket
+                        && !entry.proven
+                        && !entry.denied
+                        && !ticket.claims.revoked
+                })
+    }
+
+    pub(crate) fn resources(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn persist(&mut self, entries: BTreeMap<NodeId, Entry>) -> Result<()> {
+        self.ensure_healthy()?;
+        if entries == self.entries {
+            return Ok(());
+        }
+        self.poisoned = true;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Invalid("AUTHORIZATION_GENERATION_EXHAUSTED"))?;
+        let bytes = encode(&self.prefix, generation, &entries)?;
+        let inactive = 1 - self.active;
+        self.file
+            .seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        self.entries = entries;
+        self.generation = generation;
+        self.active = inactive;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub(crate) fn remember(
+        &mut self,
+        ticket: Ticket,
+        member: bool,
+        proven: bool,
+        cached: bool,
+    ) -> Result<()> {
+        self.check_ticket(&ticket)?;
+        ticket.encode()?;
+        if ticket.claims.network != self.prefix[4..36] {
+            return Err(Error::Invalid("BAD_TICKET_NETWORK"));
+        }
+        let id = node_id(&ticket.claims.subject);
+        let mut next = Entry {
+            denied: ticket.claims.revoked,
+            ticket,
+            member,
+            proven,
+            cached,
+        };
+        if let Some(old) = self.entries.get(&id) {
+            next.member |= old.member;
+            next.cached |= old.cached;
+            if next.ticket == old.ticket {
+                if old.denied && proven {
+                    return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+                }
+                next.proven |= old.proven;
+                next.denied |= old.denied;
+            }
+        } else if self.entries.len() == CAPACITY {
+            return Err(Error::Invalid("AUTHORIZATION_STORE_FULL"));
+        }
+        if self.entries.get(&id) == Some(&next) {
+            return Ok(());
+        }
+        let mut entries = self.entries.clone();
+        entries.insert(id, next);
+        self.persist(entries)
+    }
+
+    pub(crate) fn deny(&mut self, id: NodeId) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.entries.get(&id).is_none_or(|entry| entry.denied) {
+            return Ok(());
+        }
+        let mut entries = self.entries.clone();
+        if let Some(entry) = entries.get_mut(&id) {
+            entry.denied = true;
+        }
+        self.persist(entries)
+    }
+
+    pub(crate) fn expire(&mut self, wall: u64) -> Result<()> {
+        self.ensure_healthy()?;
+        if !self
+            .entries
+            .values()
+            .any(|e| !e.denied && e.ticket.claims.expires <= wall)
+        {
+            return Ok(());
+        }
+        let mut entries = self.entries.clone();
+        for entry in entries.values_mut() {
+            entry.denied |= entry.ticket.claims.expires <= wall;
+        }
+        self.persist(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::membership::TicketClaims;
+
+    struct Temp(std::path::PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let id = u64::from_be_bytes(mesh_core::random().unwrap());
+            let path = std::env::temp_dir().join(format!(
+                "bee-m5-authorization-{}-{id:x}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("authorization")
+        }
+        fn open(&self) -> Store {
+            Store::open(&self.path(), [1; 32], [2; 32], true, false).unwrap()
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    // The store deliberately performs structural checks, not signature verification.
+    fn ticket(subject: u64, revision: u64) -> Ticket {
+        let mut public = [3; 32];
+        public[..8].copy_from_slice(&subject.to_be_bytes());
+        Ticket {
+            claims: TicketClaims {
+                network: [1; 32],
+                subject: public,
+                revision,
+                not_before: 10,
+                expires: 100,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            issuer: [4; 32],
+            signature: [0; 64],
+        }
+    }
+
+    #[test]
+    fn floors_denial_and_proof_survive_reopen() {
+        let temp = Temp::new();
+        let mut store = temp.open();
+        let first = ticket(1, 1);
+        store.remember(first.clone(), true, false, false).unwrap();
+        assert!(store.pending_proof(&first));
+        store.remember(first.clone(), false, true, true).unwrap();
+        assert!(!store.pending_proof(&first));
+        store.deny(node_id(&first.claims.subject)).unwrap();
+        drop(store);
+        let mut store = temp.open();
+        assert!(store.denied(&first));
+        assert!(matches!(
+            store.remember(first.clone(), false, true, false),
+            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+        ));
+        store.remember(first.clone(), false, false, false).unwrap();
+        assert!(store.denied(&first));
+        let next = ticket(1, 2);
+        store.remember(next.clone(), false, true, false).unwrap();
+        assert!(!store.denied(&next));
+        let entry = store.entries().next().unwrap();
+        assert!(entry.member && entry.cached && entry.proven);
+        drop(store);
+        let mut store = temp.open();
+        assert!(store.check_ticket(&first).is_err());
+        let mut conflict = next.clone();
+        conflict.signature[0] = 1;
+        assert!(store.check_ticket(&conflict).is_err());
+        store.expire(100).unwrap();
+        drop(store);
+        let store = temp.open();
+        assert!(store.denied(&next));
+        assert!(!store.pending_proof(&next));
+    }
+
+    #[test]
+    fn either_slot_damage_or_truncation_is_fatal() {
+        let temp = Temp::new();
+        let mut store = temp.open();
+        store.remember(ticket(1, 1), true, false, false).unwrap();
+        drop(store);
+        let original = std::fs::read(temp.path()).unwrap();
+        for index in [PREFIX, PREFIX + 20, PREFIX + SLOT, LENGTH - 1] {
+            let mut bad = original.clone();
+            bad[index] ^= 1;
+            std::fs::write(temp.path(), bad).unwrap();
+            assert!(Store::open(&temp.path(), [1; 32], [2; 32], false, false).is_err());
+        }
+        for length in [0, LENGTH - 1, LENGTH + 1] {
+            let mut bad = original.clone();
+            bad.resize(length, 0);
+            std::fs::write(temp.path(), bad).unwrap();
+            assert!(Store::open(&temp.path(), [1; 32], [2; 32], false, false).is_err());
+        }
+    }
+
+    #[test]
+    fn creation_lock_context_permissions_and_symlink_policy() {
+        let temp = Temp::new();
+        assert!(matches!(
+            Store::open(&temp.path(), [1; 32], [2; 32], false, false),
+            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+        ));
+        let store = Store::open(&temp.path(), [1; 32], [2; 32], true, true).unwrap();
+        assert!(Store::open(&temp.path(), [1; 32], [2; 32], true, false).is_err());
+        assert!(matches!(
+            Store::open(&temp.path(), [1; 32], [2; 32], true, true),
+            Err(Error::Invalid("STATE_PAIR_MISMATCH"))
+        ));
+        drop(store);
+        assert!(Store::open(&temp.path(), [9; 32], [2; 32], false, false).is_err());
+        assert!(Store::open(&temp.path(), [1; 32], [9; 32], false, false).is_err());
+        let link = temp.0.join("link");
+        std::os::unix::fs::symlink(temp.path(), &link).unwrap();
+        assert!(Store::open(&link, [1; 32], [2; 32], true, false).is_err());
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            Store::open(&temp.path(), [1; 32], [2; 32], false, false),
+            Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"))
+        ));
+    }
+
+    #[test]
+    fn capacity_never_evicts_floors_and_unknown_deny_is_noop() {
+        let temp = Temp::new();
+        let mut store = temp.open();
+        store.deny([9; 32]).unwrap();
+        assert_eq!(store.resources(), 0);
+        // Seed a valid full snapshot in one durable write to keep this test small.
+        let entries = (0..CAPACITY as u64)
+            .map(|subject| {
+                let ticket = ticket(subject, 1);
+                (
+                    node_id(&ticket.claims.subject),
+                    Entry {
+                        ticket,
+                        member: true,
+                        proven: false,
+                        denied: false,
+                        cached: false,
+                    },
+                )
+            })
+            .collect();
+        store.persist(entries).unwrap();
+        assert_eq!(store.resources(), CAPACITY);
+        assert!(matches!(
+            store.remember(ticket(999, 1), true, false, false),
+            Err(Error::Invalid("AUTHORIZATION_STORE_FULL"))
+        ));
+        store.expire(100).unwrap();
+        drop(store);
+        let mut store = temp.open();
+        assert_eq!(store.resources(), CAPACITY);
+        assert!(store.entries().all(|entry| entry.denied));
+        assert!(store.remember(ticket(999, 1), true, false, false).is_err());
+        store.remember(ticket(0, 2), true, true, false).unwrap();
+    }
+
+    #[test]
+    fn failed_persistence_poison_does_not_publish() {
+        let temp = Temp::new();
+        let mut store = temp.open();
+        store.generation = u64::MAX;
+        assert!(store.remember(ticket(1, 1), true, false, false).is_err());
+        assert!(store.entries.is_empty());
+        assert!(store.ensure_healthy().is_err());
+        assert!(store.check_ticket(&ticket(1, 1)).is_err());
+        assert!(store.deny([9; 32]).is_err());
+        assert!(store.expire(100).is_err());
+        assert!(store.denied(&ticket(1, 1)));
+        assert!(!store.pending_proof(&ticket(1, 1)));
+    }
+    #[test]
+    fn runtime_persistence_failure_blocks_next_poll_and_member_send_boundary() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        lab.pump(0, 1000);
+        let peer = lab.nodes[1].id();
+        let receiver = &mut lab.nodes[0];
+        let e = receiver.enrollment.as_mut().unwrap();
+        // Replace only this owned test descriptor with a read-only one: write_all must fail.
+        e.authorization.file = File::open(lab.dir.join("0.auth")).unwrap();
+        assert!(e.authorization.deny(peer).is_err());
+        assert!(matches!(
+            receiver.check_member_lease(peer, 1000, false),
+            Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))
+        ));
+        assert!(matches!(
+            receiver.poll(1001, 1000),
+            Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))
+        ));
+    }
+}

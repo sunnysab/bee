@@ -170,16 +170,17 @@ struct Entry {
     deadline: u64,
     /// Set once `expire` reported this entry, so callers see each loss exactly once.
     reported: bool,
+    /// Restored authority facts cannot grant membership before fresh subject proof.
+    pending: bool,
 }
 
 impl Entry {
-    fn live(&self, wall: u64, now: u64) -> bool {
+    fn within_lease(&self, wall: u64, now: u64) -> bool {
         let claims = &self.ticket.claims;
-        !claims.revoked
-            && !self.reported
-            && now < self.deadline
-            && wall >= claims.not_before
-            && wall < claims.expires
+        !claims.revoked && now < self.deadline && wall >= claims.not_before && wall < claims.expires
+    }
+    fn live(&self, wall: u64, now: u64) -> bool {
+        !self.reported && !self.pending && self.within_lease(wall, now)
     }
 }
 
@@ -187,6 +188,7 @@ impl Entry {
 /// `MAX_MEMBERS` retained (revoked/expired) anti-replay slots. Nothing is ever evicted
 /// to make room, so an old ticket cannot be replayed into a freed slot; an exhausted
 /// table fails closed.
+#[derive(Clone)]
 pub struct Members {
     network: NetworkId,
     authorities: Vec<[u8; 32]>,
@@ -221,7 +223,7 @@ impl Members {
     }
 
     /// `wall` is UNIX seconds, `now` a local monotonic clock in **milliseconds**.
-    /// Returns `true` only when the stored ticket actually changed.
+    /// Returns `true` when the ticket changes or a restored pending floor obtains subject proof.
     pub fn apply(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<bool> {
         ticket.verify(self.network, &self.authorities, wall)?;
         let now = now.max(self.clock);
@@ -238,11 +240,31 @@ impl Members {
                     if !identical {
                         return Err(Error::Invalid("REVISION_CONFLICT"));
                     }
-                    // Idempotent replay: keep the original deadline.
+                    let activate = self
+                        .entries
+                        .get(&id)
+                        .is_some_and(|entry| entry.pending && !entry.reported);
+                    if activate
+                        && self.entries.values().filter(|e| e.live(wall, now)).count()
+                            >= MAX_MEMBERS
+                    {
+                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                    }
+                    if activate {
+                        self.entries.get_mut(&id).expect("existing").pending = false;
+                    }
+                    // Idempotent replay or restored proof: never extend the original deadline.
                     self.clock = now;
-                    Ok(false)
+                    Ok(activate)
                 }
                 Ordering::Greater => {
+                    if !ticket.claims.revoked
+                        && !self.entries[&id].live(wall, now)
+                        && self.entries.values().filter(|e| e.live(wall, now)).count()
+                            >= MAX_MEMBERS
+                    {
+                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                    }
                     // Only a strictly newer Authority-signed state may supersede revocation.
                     self.clock = now;
                     self.entries.insert(
@@ -251,6 +273,7 @@ impl Members {
                             ticket,
                             deadline,
                             reported: false,
+                            pending: false,
                         },
                     );
                     Ok(true)
@@ -279,9 +302,57 @@ impl Members {
                 ticket,
                 deadline,
                 reported: false,
+                pending: false,
             },
         );
         Ok(true)
+    }
+
+    /// Restore trusted durable facts, never from network input. Pending rows require a later
+    /// `apply` after subject proof; denied/observed-expired rows need a strictly newer grant.
+    pub fn restore_floor(
+        &mut self,
+        ticket: Ticket,
+        proven: bool,
+        denied: bool,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        ticket.verify(self.network, &self.authorities, ticket.claims.not_before)?;
+        let id = node_id(&ticket.claims.subject);
+        if self.entries.contains_key(&id) {
+            return Err(Error::Invalid("DUPLICATE_AUTHORIZATION_FLOOR"));
+        }
+        if self.entries.len() >= 2 * MAX_MEMBERS {
+            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+        }
+        let blocked = denied
+            || ticket.claims.revoked
+            || wall < ticket.claims.not_before
+            || wall >= ticket.claims.expires;
+        if proven
+            && !blocked
+            && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS
+        {
+            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+        }
+        let now = now.max(self.clock);
+        self.clock = now;
+        let deadline = if blocked {
+            now
+        } else {
+            now.saturating_add((ticket.claims.expires - wall) * 1000)
+        };
+        self.entries.insert(
+            id,
+            Entry {
+                ticket,
+                deadline,
+                reported: blocked,
+                pending: !proven && !blocked,
+            },
+        );
+        Ok(())
     }
 
     /// Claims of a member currently valid for this network and wall clock.
@@ -323,7 +394,7 @@ impl Members {
         self.clock = now;
         let mut lost = Vec::new();
         for (id, entry) in &mut self.entries {
-            if entry.live(wall, now) || entry.reported {
+            if entry.within_lease(wall, now) || entry.reported {
                 continue;
             }
             entry.reported = true;
@@ -366,6 +437,58 @@ mod tests {
         Members::new(NET, vec![root.public()]).unwrap()
     }
 
+    #[test]
+    fn reauthorizing_a_retained_subject_cannot_exceed_the_live_member_cap() {
+        let root = authority(1);
+        let mut m = table();
+        let mut t = claims([250; 32], 1);
+        t.revoked = true;
+        t.relay = false;
+        t.data = false;
+        m.apply(Ticket::sign(t, &root).unwrap(), 1000, 0).unwrap();
+        for id in 1..=128u8 {
+            m.apply(Ticket::sign(claims([id; 32], 1), &root).unwrap(), 1000, 0)
+                .unwrap();
+        }
+        assert!(matches!(
+            m.apply(Ticket::sign(claims([250; 32], 2), &root).unwrap(), 1000, 0),
+            Err(Error::Invalid("MEMBERSHIP_FULL"))
+        ));
+        assert!(m.ticket(&node_id(&[250; 32])).unwrap().claims.revoked);
+    }
+    #[test]
+    fn restored_pending_floors_need_proof_without_extending_the_restored_deadline() {
+        let root = authority(1);
+        let t = Ticket::sign(claims([9; 32], 3), &root).unwrap();
+        let id = node_id(&[9; 32]);
+        let mut m = table();
+        m.restore_floor(t.clone(), false, false, 1000, 0).unwrap();
+        assert!(m.get(&id, 1000, 0).is_err());
+        assert!(m.expire(1000, 1).is_empty());
+        assert!(m.apply(t.clone(), 1000, 20_000).unwrap());
+        assert!(m.get(&id, 1000, 59_999).is_ok());
+        assert!(m.get(&id, 1000, 60_000).is_err());
+        let mut denied = table();
+        denied
+            .restore_floor(t.clone(), true, true, 1000, 0)
+            .unwrap();
+        assert!(!denied.apply(t, 1000, 1).unwrap());
+        assert!(denied.get(&id, 1000, 1).is_err());
+    }
+    #[test]
+    fn expired_durable_floors_are_kept_without_requiring_a_current_ticket_window() {
+        let root = authority(1);
+        let t = Ticket::sign(claims([9; 32], 3), &root).unwrap();
+        let id = node_id(&[9; 32]);
+        let mut m = table();
+        m.restore_floor(t.clone(), true, false, 2000, 0).unwrap();
+        assert_eq!(m.ticket(&id), Some(&t));
+        assert!(m.get(&id, 1000, 1).is_err());
+        assert!(matches!(
+            m.apply(Ticket::sign(claims([9; 32], 2), &root).unwrap(), 1000, 1),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+    }
     #[test]
     fn ticket_encoding_is_fixed_189_bytes_at_frozen_offsets() {
         let root = authority(1);
