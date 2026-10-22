@@ -20,6 +20,24 @@ BASE = BUSINESS.BASE
 ROUNDS = 10
 TOTAL = 1100
 RUN_DEADLINE = float('inf')
+WORK_JUMP = False
+# The operator authorized this route; keep the destination's original work host-key pin.
+WORK_PROXY = ('ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=no '
+              '-oForwardAgent=no -oConnectTimeout=5 -W 100.118.36.111:22 root@192.168.2.200')
+
+
+def with_work_jump(argv, target):
+    if WORK_JUMP and target == 'work':
+        return [argv[0], '-oProxyCommand=' + WORK_PROXY, '-oForwardAgent=no', *argv[1:]]
+    return argv
+
+
+def ssh_argv(target, script):
+    return with_work_jump(BASE.ssh_argv(target, script), target)
+
+
+def scp_argv(target, source, destination):
+    return with_work_jump(BASE.scp_argv(target, source, destination), target)
 
 
 def until(seconds):
@@ -29,7 +47,7 @@ def until(seconds):
 
 
 def command(host, script, seconds=10):
-    return BASE.run_command(BASE.ssh_argv(host['ssh_target'], script), host['role'], until(seconds), 2)[0]
+    return BASE.run_command(ssh_argv(host['ssh_target'], script), host['role'], until(seconds), 2)[0]
 
 
 def parse_inventory(path):
@@ -64,7 +82,7 @@ def guard(host, table, a, b):
     script = 'exec sudo -n setsid python3 ' + shlex.quote(host['directory'] + '/m5-lease.py')
     script += ' --execute --table ' + table + ' --a ' + str(a['_address']) + ' --a-port ' + str(a['_port'])
     script += ' --b ' + str(b['_address']) + ' --b-port ' + str(b['_port'])
-    process = BASE.spawn(BASE.ssh_argv(host['ssh_target'], script), 'lease', stdin=True)
+    process = BASE.spawn(ssh_argv(host['ssh_target'], script), 'lease', stdin=True)
     session = Guard(process, 'lease-' + host['role'])
     try:
         ready = session.next_event('lease_ready', until(10))
@@ -192,7 +210,7 @@ def run(args):
         raise ValueError(','.join(problems))
     nonce = secrets.token_hex(8)
     digest = BASE.sha256_file(args.binary)
-    result.update(executed=True, binary_sha256=digest, inventory=args.inventory)
+    result.update(executed=True, binary_sha256=digest, inventory=args.inventory, work_jump=WORK_JUMP)
     hosts = {h['role']: h for h in config['hosts']}
     sessions, leases, threads = {}, {}, []
     stops = []
@@ -210,7 +228,7 @@ def run(args):
             files += [(str(Path(__file__).with_name(name)), name) for name in ('m5-ssh.py', 'm5-business.py', 'm5-lease.py')]
             for local, name in files:
                 result['active_stage'] = 'upload:' + role + '/' + name
-                argv = BASE.scp_argv(host['ssh_target'], local, directory + '/' + name)
+                argv = scp_argv(host['ssh_target'], local, directory + '/' + name)
                 if name == Path(args.binary).name:
                     argv.insert(1, '-C')
                 BASE.run_command(argv, 'upload:' + role + '/' + name, until(300 if name == Path(args.binary).name else 20), 2)
@@ -245,7 +263,7 @@ def run(args):
             script += ' --role ' + role + ' --directory ' + shlex.quote(host['directory']) + ' --binary ' + shlex.quote(Path(args.binary).name)
             script += ' --bind ' + shlex.quote(host['bind']) + ' --hub ' + shlex.quote(hosts['r1']['bind'])
             result['active_stage'] = 'start-business:' + role
-            sessions[role] = BASE.Session(BASE.spawn(BASE.ssh_argv(host['ssh_target'], script), role, stdin=True), role)
+            sessions[role] = BASE.Session(BASE.spawn(ssh_argv(host['ssh_target'], script), role, stdin=True), role)
             ready = next_event(sessions[role], 'ready', 25)
             failure = BASE.validate_ready(ready, host['bind'], role)
             if failure or not BASE.is_byte_list(ready.get('boot'), 16):
@@ -364,12 +382,22 @@ def run(args):
 
 
 def self_test():
+    global WORK_JUMP
+    prior_jump = WORK_JUMP
     original = BASE.spawn
     def forbidden(*_args, **_kwargs):
         raise AssertionError('SELF_TEST_NO_SPAWN')
     BASE.spawn = forbidden
     try:
         assert run(argparse.Namespace(execute=False))['reason'] == ['EXECUTE_NOT_REQUESTED']
+        WORK_JUMP = True
+        for argv in (ssh_argv('work', 'true'), scp_argv('work', '/tmp/public', '/tmp/owned/public')):
+            assert '-oProxyCommand=' + WORK_PROXY in argv and '-oForwardAgent=no' in argv
+            assert '-oStrictHostKeyChecking=yes' in argv and '-oBatchMode=yes' in argv
+        assert all(not word.startswith('-oProxyCommand=') for word in ssh_argv('sab@archlinux30', 'true'))
+        WORK_JUMP = False
+        assert all(not word.startswith('-oProxyCommand=') for word in ssh_argv('work', 'true'))
+
         assert time.monotonic() < until(1) <= time.monotonic() + 1
         data = {'operator_physical_attestation': True, 'owned_business_namespace_allowed': True, 'owned_nft_fault_allowed': True,
                 'hosts': [{'role': 'a', 'ssh_target': 'work', 'bind': '[fd42:55::1]:47817'},
@@ -412,15 +440,19 @@ def self_test():
                 raise AssertionError('PROBE_OR_RELAY_FALSE_POSITIVE')
     finally:
         BASE.spawn = original
+        WORK_JUMP = prior_jump
 
 
 def main():
+    global WORK_JUMP
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('inventory', 'binary', 'fixture', 'output'):
         parser.add_argument('--' + name)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--work-jump', action='store_true', help='use the operator-authorized 192.168.2.200 route for pinned work only')
     args = parser.parse_args()
+    WORK_JUMP = args.work_jump
     if args.self_test:
         self_test()
         print('SELF_TEST PASS')
