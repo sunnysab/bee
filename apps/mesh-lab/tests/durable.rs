@@ -42,9 +42,62 @@ fn command_line(reader: &mut impl BufRead) -> Option<String> {
     );
     Some(line)
 }
+fn create_cross_host_fixture(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    // Explicit local setup only: never replace existing identity or state directories.
+    fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    let authority = Identity::generate().unwrap();
+    let network = mesh_core::identity::network_id(&authority.public());
+    fs::write(dir.join("root.pub"), authority.public()).unwrap();
+    let now = wall();
+    let mut roles = serde_json::Map::new();
+    for role in ["a", "r1", "b"] {
+        let identity = mesh_lab::identity::create(&dir.join(format!("{role}.id"))).unwrap();
+        let claims = TicketClaims {
+            network,
+            subject: identity.public(),
+            revision: 1,
+            not_before: now,
+            expires: now + 3600,
+            relay: role == "r1",
+            data: role != "r1",
+            revoked: false,
+        };
+        fs::write(
+            dir.join(format!("{role}.ticket")),
+            Ticket::sign(claims.clone(), &authority)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        roles.insert(role.into(), json!(identity.id()));
+        if role == "b" {
+            let mut revoked = claims;
+            revoked.revision = 2;
+            revoked.revoked = true;
+            revoked.relay = false;
+            revoked.data = false;
+            fs::write(
+                dir.join("revocation.ticket"),
+                Ticket::sign(revoked, &authority).unwrap().encode().unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    emit(
+        json!({"event":"fixture_ready","network":network,"roles":roles,
+        "public_deployment_allowed":false,"controlled_public_relay_test_allowed":false}),
+    );
+}
+
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
 #[test]
 fn durable_process_actor() {
+    if let Some(dir) = std::env::var_os("MESH_M5_FIXTURE_DIR") {
+        create_cross_host_fixture(Path::new(&dir));
+        return;
+    }
     let Ok(role) = std::env::var("MESH_DURABLE_CHILD") else {
         const {
             assert!(
