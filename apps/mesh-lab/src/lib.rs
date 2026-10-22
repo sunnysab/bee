@@ -3463,7 +3463,11 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         let probe_interval = 20_000;
         if now.saturating_sub(self.last_probe) >= probe_interval {
-            let _ = self.probe_all(wall, now);
+            let result = self.probe_all(wall, now);
+            #[cfg(target_os = "linux")]
+            if self.enrollment.is_some() && result.is_err() {
+                self.stats.control_errors += 1;
+            }
         }
         Ok(())
     }

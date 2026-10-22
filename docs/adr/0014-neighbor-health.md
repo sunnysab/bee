@@ -17,3 +17,5 @@
 不等待一次业务UDP send成功作为可达性（UDP可写不代表远端在线），也不在旧validated/Noise状态上直接拼新Boot；不改变默认M4计时器或用全局成员撤销代替单tuple故障。
 
 真实独立进程测试保持发送方存活、SIGKILL接收/Bootstrap进程并在其已知Endpoint重新exec；发送方无手工mark_down、begin_neighbor、route或Path调用，健康失败触发自动再认证、新E2E与新Path后实际交付。日志记录真实耗时，仅是loopback进程测试，不替代NAT/Relay十轮或三物理机验收。
+
+PROBE本身进入原pending重试，5秒窗口内包含初发与0.2/0.6/1.4/3.0秒的相同签名重发；一次Probe或ProbeAck丢失不会立即拆邻接，接收端缓存的匹配ProbeAck可答复重复帧。容量/发送错误在M5调度中累计control_errors；计数不伪装成入站丢包。

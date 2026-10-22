@@ -543,6 +543,9 @@ mod tests {
         // Replace only this owned test descriptor with a read-only one: write_all must fail.
         e.authorization.file = File::open(lab.dir.join("0.auth")).unwrap();
         assert!(e.authorization.deny(peer).is_err());
+        let resources = receiver.autonomy_resources().unwrap();
+        assert!(!resources.authorization_healthy);
+        assert!(resources.durable_floors > 0);
         assert!(matches!(
             receiver.check_member_lease(peer, 1000, false),
             Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))

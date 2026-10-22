@@ -70,3 +70,5 @@ Node将接收文件固定为sequence文件名追加`.auth`，不使用替换exte
 授权store写入失败使实例poison：下一次poll在收包前返回错误，公共发送/会话/建路入口的租约检查也先ensure_healthy，不继续使用缓存Trust。失败的持久操作不能当作已接受授权/已持久撤销；宿主必须处理错误，不用旧slot兜底。全部接收状态、解码临时表及snapshot额外保守预留1MiB，durable_floors纳入资源计数。恶意磁盘回滚、任意未来时钟和管理员删除所有配对文件仍不在本威胁模型内。
 
 单调期限在新进程中按当前可信wall与票面Expires重锚；不承诺不同进程本地Instant数值可比较，也不突破票面Expires。相同票在同一进程内的apply/PoP提升不续原deadline，已经写入denied的到期或撤权在重开后也不恢复。长期墙钟恶意回拨/磁盘回滚不由这项本地双slot完整性机制解决。
+
+资源报告的durable_floors是实际保留条目数，不是授权可用性；另报authorization_healthy明确区分poison状态。不能以“计数非零”作为权限判断。
