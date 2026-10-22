@@ -1,0 +1,1531 @@
+//! Bounded signed topology records and the confirmed adjacency graph (ADR-0009).
+//!
+//! Two clocks enter this module and they are not interchangeable: `wall` is the UNIX
+//! second clock that membership tickets and record windows are checked against
+//! (`NotBefore <= wall < Expires`), `now` is the local monotonic millisecond clock used
+//! for record liveness. The remaining wire lease is converted once at ingest into a
+//! monotonic deadline, so a later wall-clock step cannot revive or shorten a record.
+//!
+//! A record is public and may be forwarded by any authenticated neighbour; only the
+//! signed Origin authorizes it. Nothing here grants membership, DATA, Relay or a Path:
+//! the graph is planning input, and every hop still has to pass its own local
+//! authentication, ACL, Hop Epoch and READY gate before a Label is activated. The
+//! Node Noise hash is public transcript material, never a Hop or session key.
+use crate::discovery::EndpointHint;
+use crate::identity::{Identity, node_id};
+use crate::membership::Members;
+use crate::transport::TransportKind;
+use crate::{Error, NetworkId, NodeId, Result};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::BTreeMap;
+
+const MAGIC: [u8; 4] = *b"M5R1";
+const DOMAIN: &[u8] = b"mesh-topology-v1\0";
+const KIND_NODE: u8 = 1;
+const KIND_LINK: u8 = 2;
+const PREFIX_LEN: usize = 95;
+const SIG_LEN: usize = 64;
+const MAX_RECORD: usize = 800;
+const TICKET_LEN: usize = 189;
+const HINT_LEN: usize = 22;
+const MAX_HINTS: usize = 4;
+/// Wire windows are UNIX seconds; the ADR caps a record at 30s with 5s of skew.
+const MAX_TTL_SECS: u64 = 30;
+const MAX_SKEW_SECS: u64 = 5;
+const MAX_COST: u32 = 1_000_000;
+const MAX_NODES: usize = 128;
+const MAX_LINKS: usize = 2048;
+const MAX_LINKS_PER_ORIGIN: usize = 16;
+
+const STATUS_UP: u8 = 1;
+const STATUS_DOWN: u8 = 2;
+
+// Node payload layout: static 0..32, boot 32..48, features 48..56, relay 56,
+// ticket 57..246, hint count 246, hints 247...
+const NODE_TICKET: std::ops::Range<usize> = 57..246;
+const NODE_HINTS: usize = 246;
+const NODE_FIXED: usize = 247;
+const LINK_PAYLOAD: usize = 102;
+
+fn transport_byte(kind: TransportKind) -> u8 {
+    match kind {
+        TransportKind::Udp4 => 1,
+        TransportKind::Udp6 => 2,
+        TransportKind::TcpTls4 => 3,
+        TransportKind::TcpTls6 => 4,
+    }
+}
+
+fn transport_from(byte: u8) -> Result<TransportKind> {
+    match byte {
+        1 => Ok(TransportKind::Udp4),
+        2 => Ok(TransportKind::Udp6),
+        3 => Ok(TransportKind::TcpTls4),
+        4 => Ok(TransportKind::TcpTls6),
+        _ => Err(Error::Invalid("BAD_TRANSPORT")),
+    }
+}
+
+/// Hints are deduplicated on their canonical encoding, not on struct equality.
+fn unique_hints(endpoints: &[EndpointHint]) -> Result<()> {
+    let mut seen: Vec<[u8; HINT_LEN]> = Vec::with_capacity(endpoints.len());
+    for hint in endpoints {
+        let bytes = hint.encode()?;
+        if seen.iter().any(|known| known[..20] == bytes[..20]) {
+            return Err(Error::Invalid("DUPLICATE_HINT"));
+        }
+        seen.push(bytes);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    Node {
+        noise_static: [u8; 32],
+        boot: [u8; 16],
+        features: u64,
+        relay: bool,
+        ticket: Vec<u8>,
+        endpoints: Vec<EndpointHint>,
+    },
+    Link {
+        neighbor: NodeId,
+        boot: [u8; 16],
+        peer_boot: [u8; 16],
+        /// Public Neighbor Noise transcript hash (`h_final`), never a Hop or session key.
+        proof: [u8; 32],
+        up: bool,
+        transport: TransportKind,
+        cost: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub network: NetworkId,
+    pub public: [u8; 32],
+    pub sequence: u64,
+    pub issued: u64,
+    pub expires: u64,
+    pub body: Body,
+    pub signature: [u8; 64],
+}
+
+/// Membership facts a record may rely on. Kept separate from `Members` so record and
+/// graph checks stay testable without authority fixtures.
+#[derive(Clone, Copy)]
+struct Grant {
+    network: NetworkId,
+    /// Raw `SubjectPublic` from the current ticket; `NodeId` is derived from it.
+    public: [u8; 32],
+    revision: u64,
+    expires: u64,
+    relay: bool,
+    data: bool,
+}
+
+impl Record {
+    pub fn sign(
+        body: Body,
+        identity: &Identity,
+        network: NetworkId,
+        sequence: u64,
+        issued: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        let mut record = Self {
+            network,
+            public: identity.public(),
+            sequence,
+            issued,
+            expires,
+            body,
+            signature: [0; SIG_LEN],
+        };
+        record.check_structure()?;
+        let mut input = DOMAIN.to_vec();
+        input.extend(record.unsigned()?);
+        record.signature = identity.sign(&input);
+        Ok(record)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.unsigned()?;
+        out.extend(self.signature);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < PREFIX_LEN + SIG_LEN || bytes.len() > MAX_RECORD {
+            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+        }
+        if bytes[..4] != MAGIC {
+            return Err(Error::Invalid("BAD_RECORD_MAGIC"));
+        }
+        let payload_len = usize::from(u16::from_be_bytes(
+            bytes[93..95].try_into().expect("width checked"),
+        ));
+        if PREFIX_LEN + payload_len + SIG_LEN != bytes.len() {
+            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+        }
+        let body = Body::decode(bytes[4], &bytes[PREFIX_LEN..PREFIX_LEN + payload_len])?;
+        Ok(Self {
+            network: bytes[5..37].try_into().expect("width checked"),
+            public: bytes[37..69].try_into().expect("width checked"),
+            sequence: u64::from_be_bytes(bytes[69..77].try_into().expect("width checked")),
+            issued: u64::from_be_bytes(bytes[77..85].try_into().expect("width checked")),
+            expires: u64::from_be_bytes(bytes[85..93].try_into().expect("width checked")),
+            body,
+            signature: bytes[PREFIX_LEN + payload_len..]
+                .try_into()
+                .expect("width checked"),
+        })
+    }
+
+    /// Signature, record window and current authorization.
+    pub fn verify(&self, members: &Members, wall: u64, now: u64) -> Result<()> {
+        self.verify_parts(members, wall, now).map(|_| ())
+    }
+
+    pub fn id(&self) -> NodeId {
+        node_id(&self.public)
+    }
+
+    /// Convert the wire lease (UNIX seconds) into a monotonic millisecond deadline.
+    fn deadline(&self, wall: u64, now: u64) -> Result<u64> {
+        if self.expires <= wall {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        Ok(now.saturating_add((self.expires - wall) * 1_000))
+    }
+
+    fn kind(&self) -> u8 {
+        match &self.body {
+            Body::Node { .. } => KIND_NODE,
+            Body::Link { .. } => KIND_LINK,
+        }
+    }
+
+    fn payload(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match &self.body {
+            Body::Node {
+                noise_static,
+                boot,
+                features,
+                relay,
+                ticket,
+                endpoints,
+            } => {
+                if ticket.len() != TICKET_LEN {
+                    return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+                }
+                if endpoints.len() > MAX_HINTS {
+                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                }
+                out.extend(noise_static);
+                out.extend(boot);
+                out.extend(features.to_be_bytes());
+                out.push(u8::from(*relay));
+                out.extend(ticket);
+                out.push(endpoints.len() as u8);
+                for hint in endpoints {
+                    out.extend(hint.encode()?);
+                }
+            }
+            Body::Link {
+                neighbor,
+                boot,
+                peer_boot,
+                proof,
+                up,
+                transport,
+                cost,
+            } => {
+                out.extend(neighbor);
+                out.extend(boot);
+                out.extend(peer_boot);
+                out.extend(proof);
+                out.push(if *up { STATUS_UP } else { STATUS_DOWN });
+                out.push(transport_byte(*transport));
+                out.extend(cost.to_be_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every byte the signature covers, in canonical order.
+    fn unsigned(&self) -> Result<Vec<u8>> {
+        let payload = self.payload()?;
+        let payload_len =
+            u16::try_from(payload.len()).map_err(|_| Error::Invalid("BAD_PAYLOAD_LENGTH"))?;
+        let mut out = Vec::with_capacity(PREFIX_LEN + payload.len());
+        out.extend(MAGIC);
+        out.push(self.kind());
+        out.extend(self.network);
+        out.extend(self.public);
+        out.extend(self.sequence.to_be_bytes());
+        out.extend(self.issued.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
+        out.extend(payload_len.to_be_bytes());
+        out.extend(payload);
+        if out.len() + SIG_LEN > MAX_RECORD {
+            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+        }
+        Ok(out)
+    }
+
+    /// Structure that must hold for both signing and receiving.
+    fn check_structure(&self) -> Result<()> {
+        self.check_body()?;
+        if self.expires <= self.issued || self.expires - self.issued > MAX_TTL_SECS {
+            return Err(Error::Invalid("BAD_TTL"));
+        }
+        Ok(())
+    }
+
+    fn check_body(&self) -> Result<()> {
+        if self.sequence == 0 {
+            return Err(Error::Invalid("ZERO_SEQUENCE"));
+        }
+        if self.public == [0; 32] {
+            return Err(Error::Invalid("ZERO_ORIGIN"));
+        }
+        match &self.body {
+            Body::Node {
+                noise_static,
+                boot,
+                ticket,
+                endpoints,
+                ..
+            } => {
+                if noise_static == &[0; 32] {
+                    return Err(Error::Invalid("ZERO_NOISE_STATIC"));
+                }
+                if boot == &[0; 16] {
+                    return Err(Error::Invalid("ZERO_BOOT"));
+                }
+                if ticket.len() != TICKET_LEN {
+                    return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+                }
+                if endpoints.len() > MAX_HINTS {
+                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                }
+                unique_hints(endpoints)?;
+            }
+            Body::Link {
+                neighbor,
+                boot,
+                peer_boot,
+                proof,
+                cost,
+                ..
+            } => {
+                if *neighbor == [0; 32] {
+                    return Err(Error::Invalid("ZERO_NEIGHBOR"));
+                }
+                if *neighbor == self.id() {
+                    return Err(Error::Invalid("SELF_LINK"));
+                }
+                if boot == &[0; 16] || peer_boot == &[0; 16] {
+                    return Err(Error::Invalid("ZERO_BOOT"));
+                }
+                if proof == &[0; 32] {
+                    return Err(Error::Invalid("ZERO_PROOF"));
+                }
+                if !(1..=MAX_COST).contains(cost) {
+                    return Err(Error::Invalid("BAD_COST"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Receive check against the UNIX second clock: structure, window, signature.
+    fn check_received(&self, wall: u64) -> Result<()> {
+        self.check_structure()?;
+        if self.issued > wall.saturating_add(MAX_SKEW_SECS) {
+            return Err(Error::Invalid("ISSUED_IN_FUTURE"));
+        }
+        if self.expires <= wall {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        let key =
+            VerifyingKey::from_bytes(&self.public).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
+        let signature =
+            Signature::from_slice(&self.signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+        let mut input = DOMAIN.to_vec();
+        input.extend(self.unsigned()?);
+        key.verify_strict(&input, &signature)
+            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+    }
+
+    fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<Grant> {
+        self.check_received(wall)?;
+        let grant = self.grant(members, wall, now)?;
+        self.check_grant(grant)?;
+        if let Body::Link { neighbor, .. } = &self.body {
+            // A link whose far end is not a current member can never enter the graph.
+            members.get(neighbor, wall, now)?;
+        }
+        Ok(grant)
+    }
+
+    /// Boundary glue to lane A: the embedded ticket must be the member's current
+    /// credential and the authorization window must be open now.
+    fn grant(&self, members: &Members, wall: u64, now: u64) -> Result<Grant> {
+        let id = self.id();
+        let claims = members.get(&id, wall, now)?;
+        if let Body::Node { ticket, .. } = &self.body {
+            let current = members
+                .ticket(&id)
+                .ok_or(Error::Invalid("TICKET_MISMATCH"))?;
+            if current.encode()?.as_slice() != ticket.as_slice() {
+                return Err(Error::Invalid("TICKET_MISMATCH"));
+            }
+        }
+        Ok(Grant {
+            network: claims.network,
+            public: claims.subject,
+            revision: claims.revision,
+            expires: claims.expires,
+            relay: claims.relay,
+            data: claims.data,
+        })
+    }
+
+    fn check_grant(&self, grant: Grant) -> Result<()> {
+        if grant.network != self.network {
+            return Err(Error::Invalid("BAD_NETWORK"));
+        }
+        // The signing key must be the authorized subject: the raw public key and its
+        // NodeId derivation are both checked, so a hash collision or a substituted
+        // origin cannot borrow another member's ticket.
+        if grant.public != self.public || node_id(&grant.public) != self.id() {
+            return Err(Error::Invalid("IDENTITY_MISMATCH"));
+        }
+        if let Body::Node { relay, .. } = &self.body {
+            // A record advertises capability; it never grants Relay on its own.
+            if *relay && !grant.relay {
+                return Err(Error::Invalid("RELAY_NOT_AUTHORIZED"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Body {
+    fn decode(kind: u8, payload: &[u8]) -> Result<Self> {
+        match kind {
+            KIND_NODE => {
+                if payload.len() < NODE_FIXED {
+                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                }
+                let count = usize::from(payload[NODE_HINTS]);
+                if count > MAX_HINTS {
+                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                }
+                if payload.len() != NODE_FIXED + count * HINT_LEN {
+                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                }
+                let mut endpoints = Vec::with_capacity(count);
+                for index in 0..count {
+                    let start = NODE_FIXED + index * HINT_LEN;
+                    endpoints.push(EndpointHint::decode(&payload[start..start + HINT_LEN])?);
+                }
+                unique_hints(&endpoints)?;
+                Ok(Self::Node {
+                    noise_static: payload[..32].try_into().expect("width checked"),
+                    boot: payload[32..48].try_into().expect("width checked"),
+                    features: u64::from_be_bytes(
+                        payload[48..56].try_into().expect("width checked"),
+                    ),
+                    relay: match payload[56] {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(Error::Invalid("BAD_FLAGS")),
+                    },
+                    ticket: payload[NODE_TICKET].to_vec(),
+                    endpoints,
+                })
+            }
+            KIND_LINK => {
+                if payload.len() != LINK_PAYLOAD {
+                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                }
+                Ok(Self::Link {
+                    neighbor: payload[..32].try_into().expect("width checked"),
+                    boot: payload[32..48].try_into().expect("width checked"),
+                    peer_boot: payload[48..64].try_into().expect("width checked"),
+                    proof: payload[64..96].try_into().expect("width checked"),
+                    up: match payload[96] {
+                        STATUS_UP => true,
+                        STATUS_DOWN => false,
+                        _ => return Err(Error::Invalid("BAD_LINK_STATUS")),
+                    },
+                    transport: transport_from(payload[97])?,
+                    cost: u32::from_be_bytes(payload[98..102].try_into().expect("width checked")),
+                })
+            }
+            _ => Err(Error::Invalid("BAD_RECORD_KIND")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeView {
+    pub id: NodeId,
+    pub relay: bool,
+    pub data: bool,
+    pub boot: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkView {
+    pub a: NodeId,
+    pub b: NodeId,
+    pub transport: TransportKind,
+    pub cost: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphSnapshot {
+    pub network: NetworkId,
+    pub nodes: BTreeMap<NodeId, NodeView>,
+    pub links: Vec<LinkView>,
+}
+
+type LinkKey = (NodeId, NodeId, TransportKind);
+
+/// A slot keeps its replay floor after the live record expires, which is why quota
+/// counts retired slots too: a hostile origin can only burn its own slots.
+struct NodeSlot {
+    sequence: u64,
+    fingerprint: [u8; 32],
+    /// Monotonic millisecond deadline converted from the wire expiry at ingest.
+    deadline: u64,
+    /// Ticket expiry on the UNIX second clock.
+    auth_expires: u64,
+    revision: u64,
+    relay: bool,
+    boot: [u8; 16],
+    record: Option<Record>,
+}
+
+impl NodeSlot {
+    fn live(&self, wall: u64, now: u64) -> bool {
+        self.record.is_some() && self.deadline > now && self.auth_expires > wall
+    }
+}
+
+struct LinkSlot {
+    sequence: u64,
+    fingerprint: [u8; 32],
+    deadline: u64,
+    record: Option<Record>,
+}
+
+impl LinkSlot {
+    fn live(&self, now: u64) -> bool {
+        self.record.is_some() && self.deadline > now
+    }
+}
+
+enum Decision {
+    Skip,
+    Replace,
+}
+
+fn decide(
+    existing: Option<(u64, [u8; 32])>,
+    sequence: u64,
+    fingerprint: [u8; 32],
+) -> Result<Decision> {
+    let Some((seen, seen_fingerprint)) = existing else {
+        return Ok(Decision::Replace);
+    };
+    if seen > sequence {
+        return Err(Error::Invalid("STALE_SEQUENCE"));
+    }
+    if seen == sequence {
+        return if seen_fingerprint == fingerprint {
+            Ok(Decision::Skip)
+        } else {
+            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+        };
+    }
+    Ok(Decision::Replace)
+}
+
+fn fingerprint(record: &Record) -> Result<[u8; 32]> {
+    Ok(*blake3::hash(&record.encode()?).as_bytes())
+}
+
+/// Boot/proof/cost of an Up declaration; anything else cannot confirm an edge.
+type UpParts = ([u8; 16], [u8; 16], [u8; 32], u32);
+
+fn up_parts(record: Option<&Record>) -> Option<UpParts> {
+    match record.map(|record| &record.body) {
+        Some(Body::Link {
+            boot,
+            peer_boot,
+            proof,
+            up: true,
+            cost,
+            ..
+        }) => Some((*boot, *peer_boot, *proof, *cost)),
+        _ => None,
+    }
+}
+
+pub struct Topology {
+    network: NetworkId,
+    nodes: BTreeMap<NodeId, NodeSlot>,
+    links: BTreeMap<LinkKey, LinkSlot>,
+    link_slots: BTreeMap<NodeId, usize>,
+}
+
+impl Topology {
+    pub fn new(network: NetworkId) -> Result<Self> {
+        Ok(Self {
+            network,
+            nodes: BTreeMap::new(),
+            links: BTreeMap::new(),
+            link_slots: BTreeMap::new(),
+        })
+    }
+
+    /// Verify first, mutate second; quota and replay decisions never consume a slot.
+    pub fn insert(
+        &mut self,
+        record: Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        if record.network != self.network {
+            return Err(Error::Invalid("BAD_NETWORK"));
+        }
+        let grant = record.verify_parts(members, wall, now)?;
+        self.admit(record, grant, wall, now)
+    }
+
+    /// Post-verification state change, split out so quota and graph logic stay
+    /// testable without authority fixtures. Callers must have verified `record`.
+    fn admit(&mut self, record: Record, grant: Grant, wall: u64, now: u64) -> Result<bool> {
+        let fingerprint = fingerprint(&record)?;
+        let deadline = record.deadline(wall, now)?;
+        let sequence = record.sequence;
+        let origin = record.id();
+        let node = match &record.body {
+            Body::Node { boot, relay, .. } => Some((*boot, *relay)),
+            Body::Link { .. } => None,
+        };
+        let link = match &record.body {
+            Body::Link {
+                neighbor,
+                transport,
+                ..
+            } => Some((origin, *neighbor, *transport)),
+            Body::Node { .. } => None,
+        };
+        if let Some((boot, relay)) = node {
+            let existing = self
+                .nodes
+                .get(&origin)
+                .map(|slot| (slot.sequence, slot.fingerprint));
+            match decide(existing, sequence, fingerprint)? {
+                Decision::Skip => return Ok(false),
+                Decision::Replace => {}
+            }
+            if existing.is_none() && self.nodes.len() >= MAX_NODES {
+                return Err(Error::Invalid("NODE_QUOTA"));
+            }
+            if self
+                .nodes
+                .get(&origin)
+                .is_some_and(|prior| prior.boot != boot || prior.revision != grant.revision)
+            {
+                // A new run or authorization must obtain fresh bilateral Link confirmations.
+                for ((owner, neighbor, _), slot) in &mut self.links {
+                    if *owner == origin || *neighbor == origin {
+                        slot.record = None;
+                    }
+                }
+            }
+            self.nodes.insert(
+                origin,
+                NodeSlot {
+                    sequence,
+                    fingerprint,
+                    deadline,
+                    auth_expires: grant.expires,
+                    revision: grant.revision,
+                    relay,
+                    boot,
+                    record: Some(record),
+                },
+            );
+            return Ok(true);
+        }
+        let Some(key) = link else {
+            return Err(Error::Invalid("BAD_RECORD_KIND"));
+        };
+        let existing = self
+            .links
+            .get(&key)
+            .map(|slot| (slot.sequence, slot.fingerprint));
+        match decide(existing, sequence, fingerprint)? {
+            Decision::Skip => return Ok(false),
+            Decision::Replace => {}
+        }
+        if existing.is_none() {
+            if self.links.len() >= MAX_LINKS {
+                return Err(Error::Invalid("LINK_QUOTA"));
+            }
+            let used = self.link_slots.get(&origin).copied().unwrap_or(0);
+            if used >= MAX_LINKS_PER_ORIGIN {
+                return Err(Error::Invalid("LINK_ORIGIN_QUOTA"));
+            }
+            self.link_slots.insert(origin, used + 1);
+        }
+        self.links.insert(
+            key,
+            LinkSlot {
+                sequence,
+                fingerprint,
+                deadline,
+                record: Some(record),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Drop expired live payloads but keep the replay floor and its slot.
+    pub fn expire(&mut self, wall: u64, now: u64) {
+        for slot in self.nodes.values_mut() {
+            if slot.record.is_some() && !slot.live(wall, now) {
+                slot.record = None;
+            }
+        }
+        for slot in self.links.values_mut() {
+            if slot.record.is_some() && !slot.live(now) {
+                slot.record = None;
+            }
+        }
+    }
+
+    /// Revocation keeps sequence floors so old records cannot come back later.
+    pub fn remove_member(&mut self, id: NodeId) {
+        if let Some(slot) = self.nodes.get_mut(&id) {
+            slot.record = None;
+        }
+        for ((origin, neighbor, _), slot) in self.links.iter_mut() {
+            if *origin == id || *neighbor == id {
+                slot.record = None;
+            }
+        }
+    }
+
+    pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
+        let mut out = Vec::new();
+        for slot in self.nodes.values() {
+            if slot.live(wall, now) {
+                out.extend(slot.record.clone());
+            }
+        }
+        for slot in self.links.values() {
+            if slot.live(now) {
+                out.extend(slot.record.clone());
+            }
+        }
+        out
+    }
+
+    /// Retained Node and Link slots, replay floors included.
+    pub fn resources(&self) -> (usize, usize) {
+        (self.nodes.len(), self.links.len())
+    }
+
+    pub fn snapshot(&self, members: &Members, wall: u64, now: u64) -> GraphSnapshot {
+        self.graph(wall, now, |id| {
+            members.get(id, wall, now).ok().map(|claims| Grant {
+                network: claims.network,
+                public: claims.subject,
+                revision: claims.revision,
+                expires: claims.expires,
+                relay: claims.relay,
+                data: claims.data,
+            })
+        })
+    }
+
+    /// Only edges confirmed from both sides enter the graph; a one-sided claim never
+    /// does. Each undirected edge is emitted once with `a < b` and the larger cost.
+    fn graph(&self, wall: u64, now: u64, auth: impl Fn(&NodeId) -> Option<Grant>) -> GraphSnapshot {
+        let mut nodes = BTreeMap::new();
+        for (id, slot) in &self.nodes {
+            if !slot.live(wall, now) {
+                continue;
+            }
+            let Some(grant) = auth(id) else {
+                continue;
+            };
+            // A renewed or revoked ticket invalidates records signed under the old one.
+            if grant.network != self.network
+                || node_id(&grant.public) != *id
+                || grant.revision != slot.revision
+            {
+                continue;
+            }
+            if slot.relay && !grant.relay {
+                continue;
+            }
+            nodes.insert(
+                *id,
+                NodeView {
+                    id: *id,
+                    relay: slot.relay,
+                    data: grant.data,
+                    boot: slot.boot,
+                },
+            );
+        }
+
+        let mut links = Vec::new();
+        for (key, slot) in &self.links {
+            let (origin, neighbor, transport) = *key;
+            if origin >= neighbor || !slot.live(now) {
+                continue;
+            }
+            let (Some(node_a), Some(node_b)) = (nodes.get(&origin), nodes.get(&neighbor)) else {
+                continue;
+            };
+            let reverse = self.links.get(&(neighbor, origin, transport));
+            let (Some(near), Some(far)) = (
+                up_parts(slot.record.as_ref()),
+                up_parts(reverse.and_then(|reverse| reverse.record.as_ref())),
+            ) else {
+                continue;
+            };
+            let (a_boot, a_peer, a_proof, a_cost) = near;
+            let (b_boot, b_peer, b_proof, b_cost) = far;
+            if a_peer != b_boot || b_peer != a_boot || a_proof != b_proof {
+                continue;
+            }
+            if a_boot != node_a.boot || a_peer != node_b.boot {
+                continue;
+            }
+            links.push(LinkView {
+                a: origin,
+                b: neighbor,
+                transport,
+                cost: a_cost.max(b_cost),
+            });
+        }
+
+        GraphSnapshot {
+            network: self.network,
+            nodes,
+            links,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NET: NetworkId = [7; 32];
+    const AUTH: u64 = 100_000;
+    /// UNIX seconds for wire windows.
+    const WALL: u64 = 1_000;
+    /// Local monotonic milliseconds.
+    const NOW: u64 = 50_000;
+
+    /// Public keys are `[public; 32]` in fixtures so `NodeId` is derivable both ways.
+    fn node_record(public: u8, sequence: u64, boot: u8, expires: u64) -> Record {
+        Record {
+            network: NET,
+            public: [public; 32],
+            sequence,
+            issued: expires.saturating_sub(20),
+            expires,
+            body: Body::Node {
+                noise_static: [public | 1; 32],
+                boot: [boot; 16],
+                features: 0,
+                relay: true,
+                ticket: vec![0; TICKET_LEN],
+                endpoints: Vec::new(),
+            },
+            signature: [0; SIG_LEN],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn link_record(
+        public: u8,
+        neighbor: u8,
+        transport: TransportKind,
+        boots: (u8, u8),
+        proof: u8,
+        up: bool,
+        cost: u32,
+        sequence: u64,
+        expires: u64,
+    ) -> Record {
+        Record {
+            network: NET,
+            public: [public; 32],
+            sequence,
+            issued: expires.saturating_sub(20),
+            expires,
+            body: Body::Link {
+                neighbor: node_id(&[neighbor; 32]),
+                boot: [boots.0; 16],
+                peer_boot: [boots.1; 16],
+                proof: [proof; 32],
+                up,
+                transport,
+                cost,
+            },
+            signature: [0; SIG_LEN],
+        }
+    }
+
+    fn grant(public: u8, revision: u64) -> Grant {
+        Grant {
+            network: NET,
+            public: [public; 32],
+            revision,
+            expires: AUTH,
+            relay: true,
+            data: true,
+        }
+    }
+
+    /// Stands in for `Members` inside the graph: the subject is the node's own key.
+    /// Fixture keys are `[p; 32]` for small `p`, so the originating public key is found
+    /// by deriving candidates; the real `node_id` derivation stays under test.
+    fn authorized(id: &NodeId, revision: u64) -> Option<Grant> {
+        (1u8..=16)
+            .find(|public| node_id(&[*public; 32]) == *id)
+            .map(|public| grant(public, revision))
+    }
+
+    fn all_authorized(id: &NodeId) -> Option<Grant> {
+        authorized(id, 1)
+    }
+
+    fn pair(expires: u64) -> (Topology, u8, u8) {
+        let mut topology = Topology::new(NET).unwrap();
+        for public in [1u8, 2] {
+            let record = node_record(public, 1, public, expires);
+            assert!(topology.admit(record, grant(public, 1), WALL, NOW).unwrap());
+        }
+        (topology, 1, 2)
+    }
+
+    #[test]
+    fn signed_records_round_trip_and_keep_their_length() {
+        let identity = Identity::generate().unwrap();
+        let node = Record::sign(
+            Body::Node {
+                noise_static: [3; 32],
+                boot: [4; 16],
+                features: 9,
+                relay: false,
+                ticket: vec![5; TICKET_LEN],
+                endpoints: Vec::new(),
+            },
+            &identity,
+            NET,
+            7,
+            100,
+            120,
+        )
+        .unwrap();
+        let bytes = node.encode().unwrap();
+        assert_eq!(bytes.len(), PREFIX_LEN + NODE_FIXED + SIG_LEN);
+        assert_eq!(Record::decode(&bytes).unwrap(), node);
+        assert_eq!(node.id(), identity.id());
+        assert!(node.check_received(100).is_ok());
+        assert_eq!(node.deadline(100, NOW).unwrap(), NOW + 20_000);
+
+        let link = Record::sign(
+            Body::Link {
+                neighbor: [9; 32],
+                boot: [4; 16],
+                peer_boot: [6; 16],
+                proof: [8; 32],
+                up: true,
+                transport: TransportKind::Udp6,
+                cost: 42,
+            },
+            &identity,
+            NET,
+            8,
+            100,
+            130,
+        )
+        .unwrap();
+        let bytes = link.encode().unwrap();
+        assert_eq!(bytes.len(), PREFIX_LEN + LINK_PAYLOAD + SIG_LEN);
+        assert_eq!(Record::decode(&bytes).unwrap(), link);
+        assert!(link.check_received(100).is_ok());
+    }
+
+    #[test]
+    fn decode_rejects_malformed_and_non_canonical_bytes() {
+        let good = node_record(1, 1, 1, 100).encode().unwrap();
+
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        assert!(matches!(
+            Record::decode(&bad),
+            Err(Error::Invalid("BAD_RECORD_MAGIC"))
+        ));
+
+        let mut trunc = good.clone();
+        trunc.pop();
+        assert!(matches!(
+            Record::decode(&trunc),
+            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+        ));
+
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(matches!(
+            Record::decode(&trailing),
+            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+        ));
+
+        let mut kind = good.clone();
+        kind[4] = 3;
+        assert!(matches!(
+            Record::decode(&kind),
+            Err(Error::Invalid("BAD_RECORD_KIND"))
+        ));
+
+        let mut flags = good.clone();
+        flags[PREFIX_LEN + 56] = 2;
+        assert!(matches!(
+            Record::decode(&flags),
+            Err(Error::Invalid("BAD_FLAGS"))
+        ));
+
+        let mut hints = good.clone();
+        hints[PREFIX_LEN + NODE_HINTS] = MAX_HINTS as u8 + 1;
+        assert!(matches!(
+            Record::decode(&hints),
+            Err(Error::Invalid("TOO_MANY_HINTS"))
+        ));
+
+        let mut status = link_record(1, 2, TransportKind::Udp4, (1, 2), 3, true, 1, 1, 100)
+            .encode()
+            .unwrap();
+        status[PREFIX_LEN + 96] = 3;
+        assert!(matches!(
+            Record::decode(&status),
+            Err(Error::Invalid("BAD_LINK_STATUS"))
+        ));
+        status[PREFIX_LEN + 96] = STATUS_UP;
+        status[PREFIX_LEN + 97] = 5;
+        assert!(matches!(
+            Record::decode(&status),
+            Err(Error::Invalid("BAD_TRANSPORT"))
+        ));
+    }
+
+    #[test]
+    fn structure_and_window_checks_reject_abuse() {
+        let identity = Identity::generate().unwrap();
+        let node = || Body::Node {
+            noise_static: [3; 32],
+            boot: [4; 16],
+            features: 0,
+            relay: true,
+            ticket: vec![5; TICKET_LEN],
+            endpoints: Vec::new(),
+        };
+        assert!(matches!(
+            Record::sign(node(), &identity, NET, 1, 100, 131),
+            Err(Error::Invalid("BAD_TTL"))
+        ));
+        assert!(matches!(
+            Record::sign(node(), &identity, NET, 1, 120, 120),
+            Err(Error::Invalid("BAD_TTL"))
+        ));
+        assert!(matches!(
+            Record::sign(node(), &identity, NET, 0, 100, 120),
+            Err(Error::Invalid("ZERO_SEQUENCE"))
+        ));
+        let mut zero_boot = node();
+        if let Body::Node { boot, .. } = &mut zero_boot {
+            *boot = [0; 16];
+        }
+        assert!(matches!(
+            Record::sign(zero_boot, &identity, NET, 1, 100, 120),
+            Err(Error::Invalid("ZERO_BOOT"))
+        ));
+
+        let link = |neighbor: [u8; 32], cost: u32, proof: [u8; 32]| Body::Link {
+            neighbor,
+            boot: [4; 16],
+            peer_boot: [6; 16],
+            proof,
+            up: true,
+            transport: TransportKind::Udp4,
+            cost,
+        };
+        assert!(matches!(
+            Record::sign(link(identity.id(), 1, [8; 32]), &identity, NET, 1, 100, 120),
+            Err(Error::Invalid("SELF_LINK"))
+        ));
+        assert!(matches!(
+            Record::sign(link([9; 32], 0, [8; 32]), &identity, NET, 1, 100, 120),
+            Err(Error::Invalid("BAD_COST"))
+        ));
+        assert!(matches!(
+            Record::sign(
+                link([9; 32], MAX_COST + 1, [8; 32]),
+                &identity,
+                NET,
+                1,
+                100,
+                120
+            ),
+            Err(Error::Invalid("BAD_COST"))
+        ));
+        assert!(matches!(
+            Record::sign(link([9; 32], 1, [0; 32]), &identity, NET, 1, 100, 120),
+            Err(Error::Invalid("ZERO_PROOF"))
+        ));
+
+        let signed = Record::sign(link([9; 32], 5, [8; 32]), &identity, NET, 1, 100, 120).unwrap();
+        assert!(signed.check_received(100).is_ok());
+        // 5s of skew is allowed on the UNIX second clock, one more is not.
+        assert!(signed.check_received(95).is_ok());
+        assert!(matches!(
+            signed.check_received(94),
+            Err(Error::Invalid("ISSUED_IN_FUTURE"))
+        ));
+        assert!(matches!(
+            signed.check_received(120),
+            Err(Error::Invalid("EXPIRED"))
+        ));
+        let mut tampered = signed.encode().unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(matches!(
+            Record::decode(&tampered).unwrap().check_received(100),
+            Err(Error::Invalid("BAD_SIGNATURE"))
+        ));
+        let mut swapped = signed.encode().unwrap();
+        swapped[PREFIX_LEN + 96] = STATUS_DOWN;
+        assert!(matches!(
+            Record::decode(&swapped).unwrap().check_received(100),
+            Err(Error::Invalid("BAD_SIGNATURE"))
+        ));
+    }
+
+    #[test]
+    fn authorization_gate_rejects_wrong_network_identity_and_relay_escalation() {
+        let record = node_record(1, 1, 1, 100);
+        let mut wrong_key = grant(1, 1);
+        wrong_key.public = [3; 32];
+        assert!(matches!(
+            record.check_grant(wrong_key),
+            Err(Error::Invalid("IDENTITY_MISMATCH"))
+        ));
+        let mut other = grant(1, 1);
+        other.network = [8; 32];
+        assert!(matches!(
+            record.check_grant(other),
+            Err(Error::Invalid("BAD_NETWORK"))
+        ));
+        let mut no_relay = grant(1, 1);
+        no_relay.relay = false;
+        assert!(matches!(
+            record.check_grant(no_relay),
+            Err(Error::Invalid("RELAY_NOT_AUTHORIZED"))
+        ));
+        assert!(record.check_grant(grant(1, 1)).is_ok());
+    }
+
+    #[test]
+    fn deadline_conversion_uses_milliseconds() {
+        let record = node_record(1, 1, 1, 1_030);
+        assert_eq!(record.deadline(1_000, NOW).unwrap(), NOW + 30_000);
+        // A lease already over on the wire is not revived by the monotonic clock.
+        assert!(matches!(
+            record.deadline(1_030, NOW),
+            Err(Error::Invalid("EXPIRED"))
+        ));
+    }
+
+    #[test]
+    fn replay_conflict_and_repeats_do_not_extend_lease() {
+        let (mut topology, a, _) = pair(1_020);
+        assert_eq!(topology.resources(), (2, 0));
+
+        // Same bytes again: idempotent, no renewal.
+        assert!(
+            !topology
+                .admit(node_record(a, 1, a, 1_020), grant(a, 1), WALL, NOW)
+                .unwrap()
+        );
+        assert_eq!(topology.records(WALL, NOW + 20_000).len(), 0);
+
+        // Same sequence, different content.
+        assert!(matches!(
+            topology.admit(node_record(a, 1, 9, 1_020), grant(a, 1), WALL, NOW),
+            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+        ));
+        assert!(
+            topology
+                .admit(node_record(a, 2, a, 1_020), grant(a, 1), WALL, NOW)
+                .unwrap()
+        );
+        assert!(matches!(
+            topology.admit(node_record(a, 1, a, 1_020), grant(a, 1), WALL, NOW),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        // An authorized high sequence burns only its own floor, not the tables.
+        assert!(
+            topology
+                .admit(node_record(a, u64::MAX, a, 1_020), grant(a, 1), WALL, NOW)
+                .unwrap()
+        );
+        assert_eq!(topology.resources(), (2, 0));
+        assert!(matches!(
+            topology.admit(node_record(a, 5, a, 1_020), grant(a, 1), WALL, NOW),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+    }
+
+    #[test]
+    fn expiry_retires_payloads_but_keeps_floors_and_slots() {
+        let (mut topology, a, _) = pair(1_020);
+        assert_eq!(topology.records(WALL, NOW).len(), 2);
+        assert_eq!(topology.records(WALL, NOW + 20_000).len(), 0);
+        topology.expire(WALL, NOW + 20_000);
+        assert_eq!(topology.resources(), (2, 0));
+        // The retired record cannot be replayed into the live set.
+        assert!(
+            !topology
+                .admit(node_record(a, 1, a, 1_020), grant(a, 1), WALL, NOW)
+                .unwrap()
+        );
+        assert_eq!(topology.records(WALL, NOW).len(), 0);
+        assert!(matches!(
+            topology.admit(node_record(a, 1, 9, 1_021), grant(a, 1), WALL, NOW),
+            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+        ));
+        assert!(
+            topology
+                .admit(node_record(a, 2, a, 1_021), grant(a, 1), WALL, NOW)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn replica_antientropy_merge_is_idempotent() {
+        let (mut left, a, b) = pair(1_020);
+        let (mut right, _, _) = pair(1_020);
+        for (origin, neighbor, sequence) in [(a, b, 1), (b, a, 1)] {
+            let record = link_record(
+                origin,
+                neighbor,
+                TransportKind::Udp4,
+                (origin, neighbor),
+                3,
+                true,
+                1,
+                sequence,
+                1_020,
+            );
+            assert!(
+                left.admit(record.clone(), grant(origin, 1), WALL, NOW)
+                    .unwrap()
+            );
+            assert!(right.admit(record, grant(origin, 1), WALL, NOW).unwrap());
+        }
+        for record in right.records(WALL, NOW) {
+            // Re-merging the peer's view changes nothing and renews nothing.
+            assert!(!left.admit(record, grant(1, 1), WALL, NOW).unwrap());
+        }
+        assert_eq!(left.records(WALL, NOW), right.records(WALL, NOW));
+        assert_eq!(left.resources(), (2, 2));
+        assert_eq!(left.graph(WALL, NOW, all_authorized).links.len(), 1);
+    }
+
+    #[test]
+    fn node_and_link_quotas_fail_closed() {
+        let mut topology = Topology::new(NET).unwrap();
+        for public in 1..=MAX_NODES as u8 {
+            assert!(
+                topology
+                    .admit(
+                        node_record(public, 1, public, 1_020),
+                        grant(public, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            topology.admit(node_record(200, 1, 200, 1_020), grant(200, 1), WALL, NOW),
+            Err(Error::Invalid("NODE_QUOTA"))
+        ));
+        // An existing origin can still update inside its own slot.
+        assert!(
+            topology
+                .admit(node_record(1, 2, 1, 1_020), grant(1, 1), WALL, NOW)
+                .is_ok()
+        );
+
+        let neighbor_set = 2..=(MAX_LINKS_PER_ORIGIN as u8 + 1);
+        for neighbor in neighbor_set {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            1,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (1, neighbor),
+                            3,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(1, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(matches!(
+            topology.admit(
+                link_record(1, 99, TransportKind::Udp4, (1, 99), 3, true, 1, 2, 1_020),
+                grant(1, 1),
+                WALL,
+                NOW
+            ),
+            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+        ));
+
+        // Global link slots: 128 origins x 16 links is exactly the ceiling.
+        for origin in 2..=MAX_NODES as u8 {
+            for index in 0..MAX_LINKS_PER_ORIGIN as u8 {
+                let neighbor = origin.wrapping_add(index + 1);
+                assert!(
+                    topology
+                        .admit(
+                            link_record(
+                                origin,
+                                neighbor,
+                                TransportKind::Udp4,
+                                (origin, neighbor),
+                                3,
+                                true,
+                                1,
+                                1,
+                                1_020
+                            ),
+                            grant(origin, 1),
+                            WALL,
+                            NOW
+                        )
+                        .unwrap()
+                );
+            }
+        }
+        assert_eq!(topology.resources().1, MAX_LINKS);
+        assert!(matches!(
+            topology.admit(
+                link_record(
+                    201,
+                    202,
+                    TransportKind::Udp4,
+                    (201, 202),
+                    3,
+                    true,
+                    1,
+                    1,
+                    1_020
+                ),
+                grant(201, 1),
+                WALL,
+                NOW
+            ),
+            Err(Error::Invalid("LINK_QUOTA"))
+        ));
+    }
+
+    #[test]
+    fn graph_requires_two_sided_matching_proof_boot_and_transport() {
+        let (mut topology, a, b) = pair(1_020);
+        assert!(
+            topology
+                .admit(
+                    link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 10, 1, 1_020),
+                    grant(a, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        // A one-sided claim never confirms an edge.
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+
+        assert!(
+            topology
+                .admit(
+                    link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 5, 1, 1_020),
+                    grant(b, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        let graph = topology.graph(WALL, NOW, all_authorized);
+        assert_eq!(graph.nodes.len(), 2);
+        let (x, y) = (node_id(&[a; 32]), node_id(&[b; 32]));
+        let (low, high) = if x < y { (x, y) } else { (y, x) };
+        assert_eq!(
+            graph.links,
+            vec![LinkView {
+                a: low,
+                b: high,
+                transport: TransportKind::Udp4,
+                cost: 10,
+            }]
+        );
+
+        // Mismatched proof, mismatched transport and Down never confirm an edge.
+        assert!(
+            topology
+                .admit(
+                    link_record(b, a, TransportKind::Udp4, (b, a), 4, true, 5, 2, 1_020),
+                    grant(b, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+        assert!(
+            topology
+                .admit(
+                    link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 5, 3, 1_020),
+                    grant(b, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        assert!(
+            topology
+                .admit(
+                    link_record(b, a, TransportKind::Udp6, (b, a), 3, true, 5, 4, 1_020),
+                    grant(b, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
+        assert!(
+            topology
+                .admit(
+                    link_record(b, a, TransportKind::Udp4, (b, a), 3, false, 5, 5, 1_020),
+                    grant(b, 1),
+                    WALL,
+                    NOW
+                )
+                .unwrap()
+        );
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+    }
+
+    #[test]
+    fn new_boot_new_ticket_and_revocation_remove_edges() {
+        let (mut topology, a, b) = pair(1_020);
+        for (origin, neighbor) in [(a, b), (b, a)] {
+            assert!(
+                topology
+                    .admit(
+                        link_record(
+                            origin,
+                            neighbor,
+                            TransportKind::Udp4,
+                            (origin, neighbor),
+                            3,
+                            true,
+                            1,
+                            1,
+                            1_020
+                        ),
+                        grant(origin, 1),
+                        WALL,
+                        NOW
+                    )
+                    .unwrap()
+            );
+        }
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
+
+        // A restarted peer invalidates every link that still names its old boot.
+        assert!(
+            topology
+                .admit(node_record(b, 2, 9, 1_020), grant(b, 1), WALL, NOW)
+                .unwrap()
+        );
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+
+        // Revocation drops the node and both edge directions; floors survive.
+        let slots = topology.resources();
+        topology.remove_member(node_id(&[b; 32]));
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).nodes.len(), 1);
+        assert_eq!(topology.resources(), slots);
+
+        // A renewed ticket revision invalidates records signed under the old one.
+        topology.remove_member(node_id(&[a; 32]));
+        assert!(
+            topology
+                .admit(node_record(a, 3, a, 1_020), grant(a, 2), WALL, NOW)
+                .unwrap()
+        );
+        assert!(topology.graph(WALL, NOW, all_authorized).nodes.is_empty());
+        let renewed = |id: &NodeId| authorized(id, 2);
+        assert_eq!(topology.graph(WALL, NOW, renewed).nodes.len(), 1);
+    }
+    #[test]
+    fn a_new_ticket_revision_cannot_revive_cached_links_with_the_same_boot() {
+        let (mut topology, a, b) = pair(1020);
+        let first = link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 1, 1, 1020);
+        let second = link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 1, 1, 1020);
+        topology
+            .admit(first.clone(), grant(a, 1), WALL, NOW)
+            .unwrap();
+        topology
+            .admit(second.clone(), grant(b, 1), WALL, NOW)
+            .unwrap();
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
+        topology
+            .admit(node_record(a, 2, a, 1020), grant(a, 2), WALL, NOW)
+            .unwrap();
+        let current = |id: &NodeId| authorized(id, if *id == node_id(&[a; 32]) { 2 } else { 1 });
+        assert!(topology.graph(WALL, NOW, current).links.is_empty());
+        assert!(!topology.admit(first, grant(a, 2), WALL, NOW).unwrap());
+        assert!(!topology.admit(second, grant(b, 1), WALL, NOW).unwrap());
+        assert!(topology.graph(WALL, NOW, current).links.is_empty());
+    }
+}

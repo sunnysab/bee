@@ -10,6 +10,7 @@ pub mod membership;
 pub mod packetizer;
 mod replay;
 pub mod session;
+pub mod topology;
 pub mod transport;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 32];
