@@ -1,0 +1,472 @@
+//! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
+use crate::{Limits, Node, journal::Journal};
+use mesh_core::{
+    Error, NodeId, Result,
+    control::{ControlSender, Envelope, Payload, UDP_MAX},
+    identity::Identity,
+    membership::{Members, Ticket},
+    session::Mode,
+    transport::NetScope,
+};
+use std::{net::SocketAddr, ops::Range, path::PathBuf};
+
+const MEMORY_BOUND: usize = 256 << 10;
+const LEASE: u64 = 65_536;
+const LOW_WATER: u64 = 32_768;
+
+pub struct Config {
+    pub ticket: Ticket,
+    pub authorities: Vec<[u8; 32]>,
+    pub sequence_file: PathBuf,
+}
+pub(crate) struct Enrollment {
+    pub(crate) members: Members,
+    roots: Vec<[u8; 32]>,
+    pub(crate) own: Ticket,
+    journal: Journal,
+    records: Range<u64>,
+}
+
+impl Node {
+    /// Creates a fresh opt-in member from an offline grant; no peer list or label is injected.
+    pub fn bind_member(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        scope: NetScope,
+        limits: Limits,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
+            return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+        }
+        let network = config.ticket.claims.network;
+        let mut members = Members::new(network, config.authorities.clone())?;
+        members.apply(config.ticket.clone(), wall, now)?;
+        members.get(&identity.id(), wall, now)?;
+        let trust = members.trust(wall, now);
+        let mut node = Self::bind_in_scope(identity, trust, addresses, scope, limits)?;
+        let bound = node
+            .memory_bound
+            .checked_add(MEMORY_BOUND)
+            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
+        if bound > node.limits.memory_bytes {
+            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
+        }
+        let mut journal = Journal::open(&config.sequence_file, network, node.id())?;
+        node.signer = ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
+        let records = journal.reserve(LEASE)?;
+        node.enrollment = Some(Enrollment {
+            members,
+            roots: config.authorities,
+            own: config.ticket,
+            journal,
+            records,
+        });
+        node.memory_bound = bound;
+        Ok(node)
+    }
+
+    /// Bootstrap grants are checked against the same pinned roots, not trusted because of an IP.
+    pub fn add_bootstrap(
+        &mut self,
+        ticket: Ticket,
+        addresses: Vec<SocketAddr>,
+        wall: u64,
+        now: u64,
+    ) -> Result<NodeId> {
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        if self.neighbors.contains_key(&id) {
+            return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));
+        }
+        let own = self.addresses()?;
+        if addresses.iter().any(|address| own.contains(address)) {
+            return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+        }
+        self.admit_member_ticket(ticket, wall, now)?;
+        self.add_peer(id, addresses)?;
+        Ok(id)
+    }
+
+    /// The authority decides roles. A role/revision change retires the prior authenticated epoch.
+    pub fn admit_member_ticket(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<bool> {
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        let prior = self.trust.members.contains_key(&id);
+        let state = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let changed = state.members.apply(ticket.clone(), wall, now)?;
+        let active = state.members.get(&id, wall, now).is_ok();
+        if id == self.id() && active {
+            self.enrollment.as_mut().expect("present").own = ticket.clone();
+        }
+        if changed && prior {
+            self.revoke_member(id, wall, now);
+            if id == self.id() {
+                self.sessions.clear();
+                self.preferred.clear();
+                self.handshakes.clear();
+                self.hop_preferred.clear();
+            }
+        }
+        if active {
+            self.trust.add(
+                ticket.claims.subject,
+                ticket.claims.relay,
+                ticket.claims.data,
+            );
+        }
+        Ok(changed)
+    }
+
+    pub fn member_count(&self) -> Option<usize> {
+        self.enrollment
+            .as_ref()
+            .map(|state| state.members.resources())
+    }
+
+    /// A record sequence has a durable reservation independent of the DATA counter/key domain.
+    pub fn next_record_sequence(&mut self) -> Result<u64> {
+        let state = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        if state.records.start >= state.records.end {
+            state.records = state.journal.reserve(LEASE)?;
+        }
+        let sequence = state.records.start;
+        state.records.start += 1;
+        Ok(sequence)
+    }
+
+    pub(crate) fn enrollment_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        let Some(state) = self.enrollment.as_mut() else {
+            return Ok(());
+        };
+        if self.signer.remaining() < LOW_WATER {
+            self.signer = ControlSender::with_sequence_range(state.journal.reserve(LEASE)?)?;
+        }
+        let expired = state.members.expire(wall, now);
+        for peer in expired {
+            self.revoke_member(peer, wall, now);
+            if peer == self.id() {
+                self.sessions.clear();
+                self.preferred.clear();
+                self.handshakes.clear();
+                self.hop_preferred.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only after Cookie and signature-rate admission, before allocating the Noise state.
+    pub(crate) fn decode_member_envelope(
+        &mut self,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<(Envelope, bool)> {
+        let Some(state) = self.enrollment.as_ref() else {
+            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+        };
+        let frame = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
+        if frame.header.message_type != 1 {
+            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+        }
+        let payload = Payload::decode(frame.header.message_type, frame.payload)?;
+        let Payload::Signal {
+            mode: Mode::NeighborAuth,
+            step: 1,
+            ticket: Some(encoded),
+            ..
+        } = payload
+        else {
+            return Ok((Envelope::decode(bytes, &self.trust, wall)?, false));
+        };
+        let ticket = Ticket::decode(&encoded)?;
+        ticket.verify(self.trust.network, &state.roots, wall)?;
+        if ticket.claims.revoked || &ticket.claims.subject != frame.origin_public {
+            return Err(Error::Invalid("TICKET_SUBJECT_MISMATCH"));
+        }
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        if let Some(prior) = state.members.ticket(&id)
+            && (prior.claims.revision > ticket.claims.revision
+                || (prior.claims.revision == ticket.claims.revision && prior != &ticket))
+        {
+            return Err(Error::Invalid("TICKET_REPLAY_OR_CONFLICT"));
+        }
+        // The temporary public-key allowlist is not committed until proof-of-possession succeeds.
+        let mut staged = self.trust.clone();
+        staged.add(
+            ticket.claims.subject,
+            ticket.claims.relay,
+            ticket.claims.data,
+        );
+        let envelope = Envelope::decode(bytes, &staged, wall)?;
+        let prior = self.trust.members.contains_key(&id);
+        let changed = self.admit_member_ticket(ticket, wall, now)?;
+        self.enrollment
+            .as_ref()
+            .expect("present")
+            .members
+            .get(&id, wall, now)?;
+        Ok((envelope, changed && prior))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_core::control::Payload;
+    use mesh_core::membership::TicketClaims;
+    const WALL: u64 = 1000;
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let n = u64::from_be_bytes(mesh_core::random().unwrap());
+            let path =
+                std::env::temp_dir().join(format!("bee-m5-enroll-{}-{n:x}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn grant(root: &Identity, subject: [u8; 32], revision: u64, expires: u64) -> Ticket {
+        Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject,
+                revision,
+                not_before: WALL,
+                expires,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            root,
+        )
+        .unwrap()
+    }
+    fn node(root: &Identity, identity: Identity, ticket: Ticket, path: PathBuf) -> Node {
+        Node::bind_member(
+            identity,
+            Config {
+                ticket,
+                authorities: vec![root.public()],
+                sequence_file: path,
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            NetScope::LoopbackLab,
+            Limits::default(),
+            WALL,
+            0,
+        )
+        .unwrap()
+    }
+    fn pair(root: &Identity, temp: &Temp, expires: u64) -> (Vec<Node>, Ticket) {
+        let a = Identity::generate().unwrap();
+        let r = Identity::generate().unwrap();
+        let at = grant(root, a.public(), 1, expires);
+        let rt = grant(root, r.public(), 1, WALL + 60);
+        (
+            vec![
+                node(root, a, at, temp.0.join("a")),
+                node(root, r, rt.clone(), temp.0.join("r")),
+            ],
+            rt,
+        )
+    }
+    fn pump(nodes: &mut [Node], now: u64) {
+        for _ in 0..64 {
+            for node in nodes.iter_mut() {
+                node.poll(WALL + now / 1000, now).unwrap();
+            }
+        }
+    }
+    fn seed(nodes: &mut [Node], ticket: Ticket) -> NodeId {
+        let addr = nodes[1].addresses().unwrap();
+        nodes[0].add_bootstrap(ticket, addr, WALL, 0).unwrap()
+    }
+    #[test]
+    fn an_unknown_subject_joins_from_ticket_and_bootstrap_only_after_cookie_and_noise() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        assert!(nodes[1].trust.member(&a).is_err());
+        assert_eq!(nodes[1].member_count(), Some(1));
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        assert_eq!(nodes[1].stats.cookie_retries_sent, 1);
+        assert_eq!(nodes[1].stats.signature_checks, 0);
+        assert_eq!(nodes[1].stats.noise_started, 0);
+        assert_eq!(nodes[1].member_count(), Some(1));
+        pump(&mut nodes, 0);
+        assert!(nodes[1].trust.member(&a).is_ok());
+        assert_eq!(nodes[1].member_count(), Some(2));
+        assert!(nodes[0].neighbor_epoch(r).is_some());
+        assert!(nodes[1].neighbor_epoch(a).is_some());
+        nodes[0].begin_session(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        // Manual Path here validates the join seam only; it is not the M5 auto-Path Gate.
+        let path = nodes[0].install(vec![a, r], 30, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        let mut packet = vec![0; 24];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
+        nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+        pump(&mut nodes, 0);
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
+    #[test]
+    fn wrong_authority_or_subject_and_mutated_rights_never_commit_membership() {
+        for mutation in 0..3 {
+            let root = Identity::generate().unwrap();
+            let temp = Temp::new();
+            let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+            let a = nodes[0].id();
+            let r = seed(&mut nodes, rt);
+            let current = nodes[0].enrollment.as_ref().unwrap().own.clone();
+            let bad = match mutation {
+                0 => Ticket::sign(current.claims.clone(), &Identity::generate().unwrap()).unwrap(),
+                1 => grant(&root, Identity::generate().unwrap().public(), 1, WALL + 60),
+                _ => {
+                    let mut changed = current;
+                    changed.claims.relay = false;
+                    changed
+                }
+            };
+            nodes[0].enrollment.as_mut().unwrap().own = bad;
+            nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+            pump(&mut nodes, 0);
+            assert!(nodes[1].trust.member(&a).is_err());
+            assert_eq!(nodes[1].member_count(), Some(1));
+            assert_eq!(nodes[1].stats.noise_started, 0);
+            assert_eq!(nodes[1].resources().neighbors, 0);
+        }
+    }
+    #[test]
+    fn a_valid_public_ticket_does_not_replace_signature_proof_of_possession() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        nodes[1].poll(WALL, 0).unwrap();
+        nodes[0].poll(WALL, 0).unwrap();
+        let mut buffer = [0; 1200];
+        let (n, source) = nodes[1].sockets[0].recv_from(&mut buffer).unwrap();
+        let frame = mesh_wire::envelope::SignedFrame::decode(&buffer[..n], 1200).unwrap();
+        assert!(
+            matches!(Payload::decode(1,frame.payload).unwrap(),Payload::Signal{cookie,ticket:Some(_),..} if cookie!=[0;16])
+        );
+        buffer[n - 1] ^= 1;
+        assert!(
+            nodes[1]
+                .datagram(source, &mut buffer[..n], WALL, 0, true)
+                .is_err()
+        );
+        assert!(nodes[1].trust.member(&a).is_err());
+        assert_eq!(nodes[1].member_count(), Some(1));
+        assert_eq!(nodes[1].stats.noise_started, 0);
+    }
+    #[test]
+    fn expiry_is_applied_before_next_batch_and_clears_old_business_state() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        nodes[0].begin_session(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        assert_eq!(nodes[0].session_count(), 1);
+        pump(&mut nodes, 19_999);
+        assert!(nodes[1].trust.member(&a).is_ok());
+        pump(&mut nodes, 20_000);
+        assert!(nodes[1].trust.member(&a).is_err());
+        assert_eq!(nodes[0].session_count(), 0);
+        assert_eq!(nodes[1].session_count(), 0);
+        assert!(nodes[0].preferred.is_empty());
+        assert!(nodes[0].hop_preferred.is_empty());
+        assert!(
+            nodes[1]
+                .neighbors
+                .get(&a)
+                .is_none_or(|peer| peer.validated.is_empty())
+        );
+    }
+    #[test]
+    fn record_and_control_reservations_survive_a_fresh_node_context_without_reuse() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let identity = Identity::generate().unwrap();
+        let ticket = grant(&root, identity.public(), 1, WALL + 60);
+        let id = identity.id();
+        let path = temp.0.join("sequence");
+        let mut first = node(&root, identity, ticket.clone(), path.clone());
+        let prior = first.next_record_sequence().unwrap();
+        let Node {
+            identity,
+            enrollment,
+            ..
+        } = first;
+        drop(enrollment);
+        let mut second = node(&root, identity, ticket, path);
+        assert_eq!(second.id(), id);
+        assert!(second.next_record_sequence().unwrap() > prior);
+        assert_eq!(second.session_count(), 0);
+        assert_eq!(second.resources().paths, 0);
+        // This is a fresh local context, not a claim of physical process restart/rejoin.
+    }
+    #[test]
+    fn a_new_authority_revision_on_a_known_tuple_does_not_keep_the_old_roles() {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 60);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        assert!(nodes[1].trust.member(&a).unwrap().data);
+        let mut claims = nodes[0].enrollment.as_ref().unwrap().own.claims.clone();
+        claims.revision = 2;
+        claims.data = false;
+        let replacement = Ticket::sign(claims, &root).unwrap();
+        nodes[0].admit_member_ticket(replacement, WALL, 1).unwrap();
+        nodes[0].begin_neighbor(r, WALL, 1).unwrap();
+        pump(&mut nodes, 1);
+        assert!(!nodes[1].trust.member(&a).unwrap().data);
+        assert_eq!(
+            nodes[1]
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .members
+                .ticket(&a)
+                .unwrap()
+                .claims
+                .revision,
+            2
+        );
+        assert!(
+            nodes[0].neighbor_epoch(r).is_some(),
+            "client={:?} server={:?}",
+            nodes[0].stats,
+            nodes[1].stats
+        );
+        assert!(matches!(
+            nodes[0].begin_session(r, WALL, 2),
+            Err(Error::Invalid("DATA_DENIED"))
+        ));
+    }
+}

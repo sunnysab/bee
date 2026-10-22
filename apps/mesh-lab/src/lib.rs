@@ -28,6 +28,8 @@ mod admission_tests;
 mod audit_tests;
 #[cfg(test)]
 mod egress_tests;
+#[cfg(target_os = "linux")]
+pub mod enrollment;
 pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
@@ -260,6 +262,8 @@ pub struct Resources {
 }
 
 pub struct Node {
+    #[cfg(target_os = "linux")]
+    enrollment: Option<enrollment::Enrollment>,
     identity: Identity,
     trust: Trust,
     limits: Limits,
@@ -393,6 +397,8 @@ impl Node {
             sockets.push(socket);
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            enrollment: None,
             identity,
             trust,
             admission: Admission::new(&limits),
@@ -1587,11 +1593,22 @@ impl Node {
             }
             target.socket = socket;
         }
+        #[cfg(target_os = "linux")]
+        let ticket = if mode == Mode::NeighborAuth {
+            self.enrollment
+                .as_ref()
+                .map(|state| state.own.encode())
+                .transpose()?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ticket: Option<Vec<u8>> = None;
         let packet = self.sign_packet(
             next,
             peer,
             &Payload::Signal {
-                ticket: None,
+                ticket,
                 mode,
                 id,
                 step: 1,
@@ -2038,6 +2055,8 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.enrollment_tick(wall, now)?;
         self.rotate_cookies(now)?;
         self.admission.prune(now);
         self.policy.live_neighbors = self.live(now);
@@ -2434,7 +2453,17 @@ impl Node {
                     return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
                 }
                 self.stats.signature_checks += 1;
-                let envelope = Envelope::decode(bytes, &self.trust, wall)?;
+                #[cfg(target_os = "linux")]
+                let (envelope, retired_membership) =
+                    self.decode_member_envelope(bytes, wall, now)?;
+                #[cfg(not(target_os = "linux"))]
+                let (envelope, retired_membership) =
+                    (Envelope::decode(bytes, &self.trust, wall)?, false);
+                // The old validated tuple admitted this exact signed introduction before its
+                // new Authority revision retired the old context. Rebuild, never reuse, it.
+                if retired_membership && validated && known == Some(envelope.origin) {
+                    initial = true;
+                }
                 let peer = if initial {
                     if known.is_some_and(|peer| peer != envelope.origin) {
                         return Err(Error::Invalid("WRONG_DIRECT_ORIGIN"));

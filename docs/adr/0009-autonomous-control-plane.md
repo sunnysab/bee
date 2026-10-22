@@ -56,7 +56,7 @@ Link Payload：`NeighborID[32] | BootID[16] | PeerBootID[16] | NeighborNoiseHash
 
 计划新增MCTL消息0x12 `AUTONOMY_RECORD`（单个公共对象，u16长度+object+原有扩展长度；仅允许M5R1记录或MTK1 Authority Ticket魔数），定向发送给已认证直接邻居，外层签名者必须等于实际ingress；内部Record再按原Origin验签/授权。外层不是成员授权器。独立MTK1对象用于Authority撤销/续期：不要求被撤销者自己签一条Node Record，任何已认证成员可传播，但只有Ticket的固定Authority签名与revision决定授权；同revision不续期。Node Record的自签与Relay字段仍不能代替Ticket。洪泛/反熵队列最多64个记录、去重、有界转发次数和每秒额度，禁止ACK风暴与无限扇出。
 
-计划注册关键TLV0x8006，SIGNAL1可携带本机Ticket，先完成原无状态Cookie，再验证Authority Ticket和该Subject的原始外层签名，之后才提交Trust/Noise状态。Ticket缺失时保留M4静态Trust路径；未知关键项失败关闭，不修改Noise prologue/Split。单独收到Node Record不授权；可携带的Ticket仍必须独立通过Authority检查，不能以Record的自签替代。
+计划注册关键TLV0x8006，SIGNAL1可携带本机Ticket，先完成原无状态Cookie，再验证Authority Ticket和该Subject的原始外层签名，之后才提交Trust/Noise状态。已验证tuple上的新Authority revision会先退休旧认证上下文；该条已通过原tuple准入、Authority及Subject签名校验的SIGNAL1在同一事务中按初始Neighbor流程重建，不能因退休动作误判为未验证，也不能给其它消息或未验证来源加票据旁路。Ticket缺失时保留M4静态Trust路径；未知关键项失败关闭，不修改Noise prologue/Split。单独收到Node Record不授权；可携带的Ticket仍必须独立通过Authority检查，不能以Record的自签替代。
 
 记录Sequence必须跨相同身份重启单调。集成前实现与NodeID/NetworkID绑定的本地序号journal，使用进程级文件锁和先持久化预留区间再签发，崩溃可烧号不可重用；CONTROL持久身份的发送序号也不能悄悄重置。没有可靠journal或身份恢复条件时只能报告受控重启组件，不声称物理进程重启验收。BootID只区分运行实例，不能用随机boot逃逸旧Sequence/撤销水位。
 
