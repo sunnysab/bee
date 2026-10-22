@@ -514,6 +514,11 @@ mod tests {
             "a valid Path is not an unexpired membership lease"
         );
         assert_eq!(nodes[0].stats.sent_data, sent);
+        let binding = nodes[0].paths.route(path, 20).unwrap();
+        let probe = nodes[0].sessions[&(binding.peer, binding.epoch)]
+            .encrypt(&packet, binding.label, 8, 20)
+            .unwrap();
+        assert_eq!(mesh_wire::DataHeader::decode(&probe).unwrap().counter, 0);
     }
     #[test]
     fn replaying_the_same_authority_ticket_does_not_undo_a_local_revocation() {
