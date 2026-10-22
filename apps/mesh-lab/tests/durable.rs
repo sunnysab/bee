@@ -261,6 +261,8 @@ fn durable_process_actor() {
         }
         if send
             && n.mesh_paths(peer, now).len() >= minimum_paths
+            && n.mesh_controller_resources()
+                .is_some_and(|resources| resources.ready_paths >= minimum_paths)
             && await_path.is_none_or(|old| !n.mesh_paths(peer, now).contains(&old))
             && await_epoch.is_none_or(|old| n.session_epoch(peer) != Some(old))
         {
