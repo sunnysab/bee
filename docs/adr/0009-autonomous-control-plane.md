@@ -8,6 +8,8 @@ M4正式结项，不因后续尚缺物理机/生产PKI/长期压力而撤销PASS
 
 历史审计：ADR-0001的控制/Path所有权、0003的STUN“观测不授权”、0004的READY视图、0006/0008的预算与安全接线继续有效。现有agent笔记只覆盖E4/重绑定/实验，不含自治成员授权或链路数据库；部分重叠只互链，不重写历史。
 
+> 时间单位统一：所有API的`wall`为UNIX秒，`now`为本地单调毫秒；把剩余有效期转换到deadline时必须乘1000，不能混用。
+
 ## 授权：离线Authority Ticket，不是中心控制服务器
 
 NetworkID与一组最多4个本地固定Authority Ed25519公钥来自受信配置；Authority可以离线签Ticket，不要求运行服务。Bootstrap是普通可替换Mesh成员，只提供入口/公开材料；其离线不撤销已建立Mesh。收到Gossip不能自行获得成员、DATA或Relay权限。
@@ -21,13 +23,13 @@ MTK1[4] | NetworkID[32] | IssuerPublic[32] | SubjectPublic[32]
 
 签名输入为 `"mesh-membership-v1\0" || 前125B`。Flags bit0=Relay、bit1=DATA、bit2=Revoked，其余拒绝；撤销时两个权限位必须0。Revision非0，`NotBefore <= wall < Expires`，有效区间最多3600秒；Issuer必须在本地Authority集合，Subject导出NodeID，不能拿Endpoint充身份。所有长短/尾字节/错网/未知位/签名/权限不一致均拒绝。
 
-每网络最多128个成员+撤销高水位槽。相同revision只允许相同Ticket幂等且不续期限；更低revision拒绝，同revision不同内容拒绝。过期/撤销不抹掉高水位，不靠驱逐活槽重置授权。表满失败关闭。只有经Authority与签名持有者校验后才同步既有Trust角色；撤销立即调用既有Node撤权，并使对应拓扑/候选/Path失效。
+每网络最多128个有效成员、总共最多256个成员/撤销/过期高水位槽。相同revision只允许相同Ticket幂等且不续期限；更低revision拒绝，同revision不同内容拒绝；更高revision且Authority签名有效的新grant可明确重新授权，旧撤销不能覆盖新grant。重新授权必须退休旧认证上下文，不得复活旧Path。过期/撤销不抹掉高水位，不靠驱逐活槽重置授权。表满失败关闭。只有经Authority与签名持有者校验后才同步既有Trust角色；撤销立即调用既有Node撤权，并使对应拓扑/候选/Path失效。
 
 ## 身份、Endpoint Hint与候选
 
 NodeID=现有Ed25519域分离哈希，与NAT地址/端口分离。Endpoint Hint仅为有界待探测地址，不是活邻接；不得直接写Hop key、Session、validated或Label。MVP自动拨号只用UDP；TLS/WSS可用性不从一个Hint推断，已有M4 TLS安全机制不放宽。
 
-Hint固定22B：`Family:u8(4/6) | Transport:u8(1=UDP,2=TLS) | Port:u16 | Address[16] | Priority:u16`。IPv4地址前12B必须0；IPv6 mapped别名不用于绕过族/范围限制。端口非0，拒绝unspecified/multicast/broadcast/本机自身tuple，按现有NetScope限制loopback或owned私网/ULA，ControlledPublic继续关闭。每Node最多4个去重Hint。
+Hint固定22B：`Family:u8(4/6) | Transport:u8(1=UDP,2=TLS) | Port:u16 | Address[16] | Priority:u16`。IPv4地址前12B必须0；IPv6 mapped别名不用于绕过族/范围限制。端口非0，拒绝unspecified/multicast/broadcast/本机自身tuple，按现有NetScope限制loopback或owned私网/ULA，ControlledPublic继续关闭。每Node最多4个按(address, transport)去重Hint，priority不是新探测身份，不能靠更换priority重复获得信用。
 
 候选最多128个peer×4，按signed Node Record sequence替换；重复不能续期/重置探测信用。全局最多8次自动尝试/秒、每peer至少2秒冷却、每Hint每版本最多3次，不因网络错误无限发包。所有成功都必须走现有Cookie→Neighbor Noise→双方READY/可达确认，随后才产生本地已验证Link声明。真实STUN/PROBE_ACK观测可以进入自己的Hint，不授予对方身份或可达性。候选更新不重置业务Session/Counter。
 
@@ -52,7 +54,7 @@ Link Payload：`NeighborID[32] | BootID[16] | PeerBootID[16] | NeighborNoiseHash
 
 ## CONTROL承载、引导与防重放持久性
 
-计划新增MCTL消息0x12 `AUTONOMY_RECORD`（单个记录，u16长度+record+原有扩展长度），定向发送给已认证直接邻居，外层签名者必须等于实际ingress；内部Record再按原Origin验签/授权。外层不是成员授权器。洪泛/反熵队列最多64个记录、去重、有界转发次数和每秒额度，禁止ACK风暴与无限扇出。
+计划新增MCTL消息0x12 `AUTONOMY_RECORD`（单个公共对象，u16长度+object+原有扩展长度；仅允许M5R1记录或MTK1 Authority Ticket魔数），定向发送给已认证直接邻居，外层签名者必须等于实际ingress；内部Record再按原Origin验签/授权。外层不是成员授权器。独立MTK1对象用于Authority撤销/续期：不要求被撤销者自己签一条Node Record，任何已认证成员可传播，但只有Ticket的固定Authority签名与revision决定授权；同revision不续期。Node Record的自签与Relay字段仍不能代替Ticket。洪泛/反熵队列最多64个记录、去重、有界转发次数和每秒额度，禁止ACK风暴与无限扇出。
 
 计划注册关键TLV0x8006，SIGNAL1可携带本机Ticket，先完成原无状态Cookie，再验证Authority Ticket和该Subject的原始外层签名，之后才提交Trust/Noise状态。Ticket缺失时保留M4静态Trust路径；未知关键项失败关闭，不修改Noise prologue/Split。单独收到Node Record不授权；可携带的Ticket仍必须独立通过Authority检查，不能以Record的自签替代。
 

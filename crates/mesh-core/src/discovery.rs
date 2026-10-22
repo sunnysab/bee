@@ -1,0 +1,848 @@
+//! Bounded endpoint hints and the local dial candidate directory.
+//!
+//! A hint is only a *pending probe address*: it never grants identity, reachability,
+//! a Hop key, a Session, or a validated Link. Identity comes from `membership`, and
+//! every successful probe still has to pass the existing Cookie/Noise/READY gates.
+use crate::membership::Members;
+use crate::transport::{NetScope, TransportKind};
+use crate::{Error, NodeId, Result};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Longest hint validity the ADR allows.
+const TTL_MAX: u64 = 30;
+/// At most 128 candidate peers with at most 4 hints each.
+const MAX_PEERS: usize = 128;
+const MAX_HINTS: usize = 4;
+/// At most 3 automatic attempts per hint per signed version.
+const HINT_ATTEMPTS: u8 = 3;
+/// At least 2000 ms between two automatic attempts towards the same peer.
+const PEER_COOLDOWN: u64 = 2_000;
+/// At most 8 automatic attempts per 1000 ms across all peers.
+const RATE_BURST: usize = 8;
+const RATE_WINDOW: u64 = 1_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointHint {
+    pub address: SocketAddr,
+    pub transport: TransportKind,
+    pub priority: u16,
+}
+
+impl EndpointHint {
+    fn family(&self) -> u8 {
+        if self.address.is_ipv6() { 6 } else { 4 }
+    }
+
+    fn transport_code(&self) -> u8 {
+        match self.transport {
+            TransportKind::Udp4 | TransportKind::Udp6 => 1,
+            TransportKind::TcpTls4 | TransportKind::TcpTls6 => 2,
+        }
+    }
+
+    /// Rejects anything that is not a unicast, family-consistent probe target.
+    fn validate(&self) -> Result<()> {
+        if self.address.port() == 0 {
+            return Err(Error::Invalid("HINT_ZERO_PORT"));
+        }
+        if self.address.ip().is_unspecified() || self.address.ip().is_multicast() {
+            return Err(Error::Invalid("HINT_BAD_ADDRESS"));
+        }
+        match self.address.ip() {
+            IpAddr::V4(ip) => {
+                if ip.is_broadcast() {
+                    return Err(Error::Invalid("HINT_BAD_ADDRESS"));
+                }
+                if !matches!(self.transport, TransportKind::Udp4 | TransportKind::TcpTls4) {
+                    return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
+                }
+            }
+            IpAddr::V6(ip) => {
+                // A mapped alias would let a v4 address be checked as v6 and slip past
+                // the family-specific scope rules.
+                if ip.to_ipv4_mapped().is_some() {
+                    return Err(Error::Invalid("HINT_MAPPED_ADDRESS"));
+                }
+                if !matches!(self.transport, TransportKind::Udp6 | TransportKind::TcpTls6) {
+                    return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<[u8; 22]> {
+        self.validate()?;
+        let mut out = [0u8; 22];
+        out[0] = self.family();
+        out[1] = self.transport_code();
+        out[2..4].copy_from_slice(&self.address.port().to_be_bytes());
+        out[20..22].copy_from_slice(&self.priority.to_be_bytes());
+        match self.address.ip() {
+            // The leading 12 bytes of an IPv4 entry stay zero.
+            IpAddr::V4(ip) => out[16..20].copy_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => out[4..20].copy_from_slice(&ip.octets()),
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 22 {
+            return Err(Error::Invalid("BAD_HINT_LENGTH"));
+        }
+        let transport = match (bytes[0], bytes[1]) {
+            (4, 1) => TransportKind::Udp4,
+            (4, 2) => TransportKind::TcpTls4,
+            (6, 1) => TransportKind::Udp6,
+            (6, 2) => TransportKind::TcpTls6,
+            (4 | 6, _) => return Err(Error::Invalid("BAD_HINT_TRANSPORT")),
+            _ => return Err(Error::Invalid("BAD_HINT_FAMILY")),
+        };
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let ip = match transport {
+            TransportKind::Udp4 | TransportKind::TcpTls4 => {
+                if bytes[4..16].iter().any(|byte| *byte != 0) {
+                    return Err(Error::Invalid("BAD_HINT_ADDRESS_PADDING"));
+                }
+                IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]))
+            }
+            TransportKind::Udp6 | TransportKind::TcpTls6 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&bytes[4..20]);
+                IpAddr::V6(Ipv6Addr::from(octets))
+            }
+        };
+        let hint = Self {
+            address: SocketAddr::new(ip, port),
+            transport,
+            priority: u16::from_be_bytes([bytes[20], bytes[21]]),
+        };
+        hint.validate()?;
+        Ok(hint)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HintUpdate {
+    pub peer: NodeId,
+    pub sequence: u64,
+    pub expires: u64,
+    pub hints: Vec<EndpointHint>,
+}
+
+struct Peer {
+    sequence: u64,
+    /// Signed expiry in wall-clock seconds; a replay must match it exactly.
+    expires: u64,
+    /// Remaining validity converted to a local monotonic-millisecond deadline
+    /// (exclusive).
+    deadline: u64,
+    hints: Vec<EndpointHint>,
+    /// Attempts per stored hint; only a new signed version resets them.
+    counts: Vec<u8>,
+    /// Monotonic time of the last automatic attempt, `None` if never attempted.
+    last_attempt: Option<u64>,
+}
+
+/// Best pending dial target during one `next_attempt` scan.
+struct Probe {
+    priority: u16,
+    address: SocketAddr,
+    peer: NodeId,
+    hint: usize,
+}
+
+pub struct Directory {
+    scope: NetScope,
+    peers: BTreeMap<NodeId, Peer>,
+    /// Monotonic clock floor in milliseconds, so a rollback cannot earn credit.
+    clock: u64,
+    /// Timestamps (monotonic ms) of the recent attempts inside the rate window.
+    attempts: VecDeque<u64>,
+}
+
+impl Directory {
+    pub fn new(scope: NetScope) -> Result<Self> {
+        scope.ensure_lab()?;
+        Ok(Self {
+            scope,
+            peers: BTreeMap::new(),
+            clock: 0,
+            attempts: VecDeque::new(),
+        })
+    }
+
+    /// All times here are local monotonic **milliseconds**; the signed `expires` stays
+    /// UNIX seconds and is converted to a remaining monotonic deadline on arrival.
+    /// `members` must hold `update.peer` as a *currently* valid member; a hint never
+    /// creates membership, and an expired or revoked member cannot add hints.
+    /// Returns `true` only when the stored version actually changed.
+    pub fn update(
+        &mut self,
+        update: HintUpdate,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        members.get(&update.peer, wall, now)?;
+        if update.sequence == 0 {
+            return Err(Error::Invalid("ZERO_SEQUENCE"));
+        }
+        if update.expires <= wall {
+            return Err(Error::Invalid("HINT_EXPIRED"));
+        }
+        let remaining = update.expires - wall;
+        if remaining > TTL_MAX {
+            return Err(Error::Invalid("HINT_TTL_TOO_LONG"));
+        }
+        if update.hints.len() > MAX_HINTS {
+            return Err(Error::Invalid("TOO_MANY_HINTS"));
+        }
+        let now = now.max(self.clock);
+        self.clock = now;
+        let mut hints: Vec<EndpointHint> = Vec::with_capacity(update.hints.len());
+        for hint in update.hints {
+            if !self.scope.permits_address(hint.address.ip()) {
+                return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
+            }
+            hint.validate()?;
+            if !hints
+                .iter()
+                .any(|known| known.address == hint.address && known.transport == hint.transport)
+            {
+                hints.push(hint);
+            }
+        }
+        let deadline = now.saturating_add(remaining.saturating_mul(1000));
+        let counts = vec![0; hints.len()];
+        if let Some(peer) = self.peers.get_mut(&update.peer) {
+            match update.sequence.cmp(&peer.sequence) {
+                Ordering::Less => return Err(Error::Invalid("STALE_SEQUENCE")),
+                Ordering::Equal => {
+                    if peer.expires != update.expires || peer.hints != hints {
+                        return Err(Error::Invalid("SEQUENCE_CONFLICT"));
+                    }
+                    // Idempotent replay: deadline and attempt credit stay untouched.
+                    return Ok(false);
+                }
+                Ordering::Greater => {
+                    // A new signed version replaces the hint list and its per-hint
+                    // credit; the peer cooldown keeps running across versions.
+                    peer.sequence = update.sequence;
+                    peer.expires = update.expires;
+                    peer.deadline = deadline;
+                    peer.hints = hints;
+                    peer.counts = counts;
+                    return Ok(true);
+                }
+            }
+        }
+        if self.peers.len() >= MAX_PEERS {
+            return Err(Error::Invalid("DIRECTORY_FULL"));
+        }
+        self.peers.insert(
+            update.peer,
+            Peer {
+                sequence: update.sequence,
+                expires: update.expires,
+                deadline,
+                hints,
+                counts,
+                last_attempt: None,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Next UDP probe target, honouring the per-hint, per-peer and global budgets.
+    /// TLS hints are cached but never dialed from here.
+    pub fn next_attempt(&mut self, now: u64) -> Option<(NodeId, SocketAddr)> {
+        let now = now.max(self.clock);
+        self.clock = now;
+        while let Some(front) = self.attempts.front() {
+            if now.saturating_sub(*front) < RATE_WINDOW {
+                break;
+            }
+            self.attempts.pop_front();
+        }
+        if self.attempts.len() >= RATE_BURST {
+            return None;
+        }
+        let mut best: Option<Probe> = None;
+        for (id, peer) in &self.peers {
+            if now >= peer.deadline {
+                continue;
+            }
+            if let Some(last) = peer.last_attempt
+                && now < last.saturating_add(PEER_COOLDOWN)
+            {
+                continue;
+            }
+            for (index, hint) in peer.hints.iter().enumerate() {
+                if peer.counts[index] >= HINT_ATTEMPTS
+                    || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                {
+                    continue;
+                }
+                let better = match &best {
+                    Some(probe) => (hint.priority, hint.address) < (probe.priority, probe.address),
+                    None => true,
+                };
+                if better {
+                    best = Some(Probe {
+                        priority: hint.priority,
+                        address: hint.address,
+                        peer: *id,
+                        hint: index,
+                    });
+                }
+            }
+        }
+        let probe = best?;
+        let peer = self
+            .peers
+            .get_mut(&probe.peer)
+            .expect("peer iterated above");
+        peer.last_attempt = Some(now);
+        peer.counts[probe.hint] += 1;
+        self.attempts.push_back(now);
+        Some((probe.peer, probe.address))
+    }
+
+    pub fn remove(&mut self, peer: &NodeId) {
+        self.peers.remove(peer);
+    }
+
+    /// Drops entries whose remaining validity ran out; returns the dropped peers.
+    /// The durable sequence/revocation floor lives in `membership`/`topology`, not here.
+    pub fn expire(&mut self, now: u64) -> Vec<NodeId> {
+        let now = now.max(self.clock);
+        self.clock = now;
+        let dead: Vec<NodeId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| now >= peer.deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &dead {
+            self.peers.remove(id);
+        }
+        dead
+    }
+
+    /// Occupied slots as `(peers, hints)`.
+    pub fn resources(&self) -> (usize, usize) {
+        (
+            self.peers.len(),
+            self.peers.values().map(|peer| peer.hints.len()).sum(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NetworkId;
+    use crate::identity::{Identity, node_id};
+    use crate::membership::{Ticket, TicketClaims};
+
+    const NET: NetworkId = [3; 32];
+
+    fn root() -> Identity {
+        Identity::fixture([1; 32], [1; 32], [2; 32])
+    }
+
+    fn ticket(subject: [u8; 32]) -> Ticket {
+        Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject,
+                revision: 1,
+                not_before: 1000,
+                expires: 1060,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root(),
+        )
+        .unwrap()
+    }
+
+    /// Members table holding exactly one valid member between wall 1000..1060.
+    fn join(subject: [u8; 32]) -> (Members, NodeId) {
+        let mut members = Members::new(NET, vec![root().public()]).unwrap();
+        assert!(members.apply(ticket(subject), 1000, 0).unwrap());
+        (members, node_id(&subject))
+    }
+
+    fn hint(address: &str, transport: TransportKind, priority: u16) -> EndpointHint {
+        EndpointHint {
+            address: address.parse().unwrap(),
+            transport,
+            priority,
+        }
+    }
+
+    fn update(peer: NodeId, sequence: u64, hints: Vec<EndpointHint>) -> HintUpdate {
+        HintUpdate {
+            peer,
+            sequence,
+            expires: 1030,
+            hints,
+        }
+    }
+
+    #[test]
+    fn hint_encoding_is_fixed_22_bytes_at_frozen_offsets() {
+        let v4 = hint("127.0.0.1:9000", TransportKind::Udp4, 7);
+        let bytes = v4.encode().unwrap();
+        assert_eq!(bytes.len(), 22);
+        assert_eq!(bytes[0], 4);
+        assert_eq!(bytes[1], 1);
+        assert_eq!(&bytes[2..4], &9000u16.to_be_bytes());
+        assert_eq!(&bytes[4..16], &[0u8; 12]);
+        assert_eq!(&bytes[16..20], &[127, 0, 0, 1]);
+        assert_eq!(&bytes[20..22], &7u16.to_be_bytes());
+        assert_eq!(EndpointHint::decode(&bytes).unwrap(), v4);
+
+        let v6 = hint("[fd00::1]:443", TransportKind::TcpTls6, 1);
+        let bytes = v6.encode().unwrap();
+        assert_eq!(bytes[0], 6);
+        assert_eq!(bytes[1], 2);
+        assert_eq!(EndpointHint::decode(&bytes).unwrap(), v6);
+
+        let tls = hint("10.0.0.2:443", TransportKind::TcpTls4, 0);
+        assert_eq!(tls.encode().unwrap()[1], 2);
+    }
+
+    #[test]
+    fn hint_rejects_bad_length_family_transport_and_addresses() {
+        let good = hint("127.0.0.1:9000", TransportKind::Udp4, 1)
+            .encode()
+            .unwrap();
+        assert!(matches!(
+            EndpointHint::decode(&good[..21]),
+            Err(Error::Invalid("BAD_HINT_LENGTH"))
+        ));
+        let mut long = good.to_vec();
+        long.push(0);
+        assert!(matches!(
+            EndpointHint::decode(&long),
+            Err(Error::Invalid("BAD_HINT_LENGTH"))
+        ));
+        let mut family = good;
+        family[0] = 5;
+        assert!(matches!(
+            EndpointHint::decode(&family),
+            Err(Error::Invalid("BAD_HINT_FAMILY"))
+        ));
+        let mut transport = good;
+        transport[1] = 3;
+        assert!(matches!(
+            EndpointHint::decode(&transport),
+            Err(Error::Invalid("BAD_HINT_TRANSPORT"))
+        ));
+        let mut padding = good;
+        padding[4] = 1;
+        assert!(matches!(
+            EndpointHint::decode(&padding),
+            Err(Error::Invalid("BAD_HINT_ADDRESS_PADDING"))
+        ));
+        let mut port = good;
+        port[2..4].copy_from_slice(&0u16.to_be_bytes());
+        assert!(matches!(
+            EndpointHint::decode(&port),
+            Err(Error::Invalid("HINT_ZERO_PORT"))
+        ));
+
+        for (address, transport) in [
+            ("0.0.0.0:1", TransportKind::Udp4),
+            ("239.1.1.1:1", TransportKind::Udp4),
+            ("255.255.255.255:1", TransportKind::Udp4),
+            ("[::]:1", TransportKind::Udp6),
+            ("[ff02::1]:1", TransportKind::Udp6),
+        ] {
+            assert!(
+                hint(address, transport, 1).encode().is_err(),
+                "{address} accepted"
+            );
+        }
+        // A mapped alias must not smuggle a v4 address in as v6.
+        assert!(matches!(
+            hint("[::ffff:127.0.0.1]:1", TransportKind::Udp6, 1).encode(),
+            Err(Error::Invalid("HINT_MAPPED_ADDRESS"))
+        ));
+        assert!(matches!(
+            hint("127.0.0.1:1", TransportKind::Udp6, 1).encode(),
+            Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"))
+        ));
+        assert!(matches!(
+            hint("[fd00::1]:1", TransportKind::Udp4, 1).encode(),
+            Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"))
+        ));
+    }
+
+    #[test]
+    fn directory_requires_current_membership_and_bounded_updates() {
+        let (members, peer) = join([9; 32]);
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let ok = update(
+            peer,
+            1,
+            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
+        );
+        assert!(directory.update(ok, &members, 1000, 0).unwrap());
+        assert_eq!(directory.resources(), (1, 1));
+
+        // Not a member at all.
+        assert!(matches!(
+            directory.update(update([8; 32], 1, vec![]), &members, 1000, 0),
+            Err(Error::Invalid("NOT_AUTHORIZED"))
+        ));
+        // The peer's ticket expired, so it may no longer publish hints.
+        assert!(members.get(&peer, 1060, 0).is_err());
+        assert!(matches!(
+            directory.update(update(peer, 2, vec![]), &members, 1060, 0),
+            Err(Error::Invalid("NOT_AUTHORIZED"))
+        ));
+        // Zero sequence, already expired, and too long a validity window.
+        let mut zero = update(peer, 2, vec![]);
+        zero.sequence = 0;
+        assert!(matches!(
+            directory.update(zero, &members, 1000, 0),
+            Err(Error::Invalid("ZERO_SEQUENCE"))
+        ));
+        let mut expired = update(peer, 2, vec![]);
+        expired.expires = 1000;
+        assert!(matches!(
+            directory.update(expired, &members, 1000, 0),
+            Err(Error::Invalid("HINT_EXPIRED"))
+        ));
+        let mut too_long = update(peer, 2, vec![]);
+        too_long.expires = 1000 + TTL_MAX + 1;
+        assert!(matches!(
+            directory.update(too_long, &members, 1000, 0),
+            Err(Error::Invalid("HINT_TTL_TOO_LONG"))
+        ));
+        // Five hints, an out-of-scope address, a port-0 hint, a wrong transport family.
+        let five: Vec<EndpointHint> = (1..=5)
+            .map(|port| hint(&format!("127.0.0.1:{port}"), TransportKind::Udp4, 1))
+            .collect();
+        assert!(matches!(
+            directory.update(update(peer, 2, five), &members, 1000, 0),
+            Err(Error::Invalid("TOO_MANY_HINTS"))
+        ));
+        assert!(matches!(
+            directory.update(
+                update(peer, 2, vec![hint("8.8.8.8:1", TransportKind::Udp4, 1)]),
+                &members,
+                1000,
+                0
+            ),
+            Err(Error::Invalid("HINT_OUT_OF_SCOPE"))
+        ));
+        assert!(matches!(
+            directory.update(
+                update(peer, 2, vec![hint("127.0.0.1:0", TransportKind::Udp4, 1)]),
+                &members,
+                1000,
+                0
+            ),
+            Err(Error::Invalid("HINT_ZERO_PORT"))
+        ));
+        // Duplicates are collapsed, keeping the first occurrence.
+        assert!(
+            directory
+                .update(
+                    update(
+                        peer,
+                        2,
+                        vec![
+                            hint("127.0.0.1:1", TransportKind::Udp4, 9),
+                            hint("127.0.0.1:1", TransportKind::Udp4, 9),
+                            hint("127.0.0.1:2", TransportKind::Udp4, 1),
+                        ]
+                    ),
+                    &members,
+                    1000,
+                    0
+                )
+                .unwrap()
+        );
+        assert_eq!(directory.resources(), (1, 2));
+        // Controlled-public stays closed.
+        assert!(matches!(
+            Directory::new(NetScope::ControlledPublic),
+            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
+        ));
+    }
+
+    #[test]
+    fn duplicate_sequence_neither_extends_nor_resets_credit() {
+        let (members, peer) = join([9; 32]);
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let first = update(
+            peer,
+            5,
+            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
+        );
+        assert!(directory.update(first.clone(), &members, 1000, 0).unwrap());
+
+        // An already expired version and a stale version are refused before storing.
+        let mut expired = first.clone();
+        expired.sequence = 6;
+        expired.expires = 1000;
+        assert!(matches!(
+            directory.update(expired, &members, 1000, 0),
+            Err(Error::Invalid("HINT_EXPIRED"))
+        ));
+        let stale = update(
+            peer,
+            4,
+            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
+        );
+        assert!(matches!(
+            directory.update(stale, &members, 1000, 0),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        let mut conflicting = first.clone();
+        conflicting.expires = 1029;
+        assert!(matches!(
+            directory.update(conflicting, &members, 1000, 0),
+            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+        ));
+
+        // Three attempts for the only hint, at least 2000 ms apart.
+        for at in [0, 2_000, 4_000] {
+            assert!(directory.next_attempt(at).is_some());
+        }
+        assert!(directory.next_attempt(6_000).is_none());
+
+        // Replaying the same version later keeps both the deadline (0 + 30_000 ms)
+        // and the attempt credit.
+        assert!(!directory.update(first, &members, 1000, 12_000).unwrap());
+        assert!(directory.next_attempt(12_000).is_none());
+        assert!(directory.expire(29_999).is_empty());
+        assert_eq!(directory.expire(30_000), vec![peer]);
+        assert_eq!(directory.resources(), (0, 0));
+    }
+
+    #[test]
+    fn a_new_version_resets_the_hint_budget_but_not_the_peer_cooldown() {
+        let (members, peer) = join([9; 32]);
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let v1 = update(
+            peer,
+            1,
+            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
+        );
+        assert!(directory.update(v1, &members, 1000, 0).unwrap());
+        for at in [0, 2_000, 4_000] {
+            assert!(directory.next_attempt(at).is_some());
+        }
+        // Exhausted for v1 and still inside the peer cooldown.
+        assert!(directory.next_attempt(5_000).is_none());
+        let v2 = update(
+            peer,
+            2,
+            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
+        );
+        assert!(directory.update(v2, &members, 1000, 5_000).unwrap());
+        // The budget is fresh, so only the 2000 ms cooldown holds the attempt back.
+        assert!(directory.next_attempt(5_999).is_none());
+        assert_eq!(
+            directory.next_attempt(6_000),
+            Some((peer, "127.0.0.1:9000".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn attempts_are_rate_limited_per_peer_and_globally() {
+        let mut members = Members::new(NET, vec![root().public()]).unwrap();
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        // One peer with two hints: hints are dialed in priority order, the 2000 ms
+        // peer cooldown bounds the rate on its own, and each hint gets 3 attempts.
+        let mut subject = [0u8; 32];
+        subject[1] = 1;
+        assert!(members.apply(ticket(subject), 1000, 0).unwrap());
+        let peer = node_id(&subject);
+        assert!(
+            directory
+                .update(
+                    update(
+                        peer,
+                        1,
+                        vec![
+                            hint("127.0.0.1:9000", TransportKind::Udp4, 1),
+                            hint("127.0.0.1:9001", TransportKind::Udp4, 5),
+                        ]
+                    ),
+                    &members,
+                    1000,
+                    0
+                )
+                .unwrap()
+        );
+        let lower: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let higher: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        for at in [0, 2_000, 4_000] {
+            assert_eq!(directory.next_attempt(at), Some((peer, lower)));
+        }
+        assert!(directory.next_attempt(5_000).is_none());
+        assert_eq!(directory.next_attempt(6_000), Some((peer, higher)));
+        for at in [8_000, 10_000] {
+            assert_eq!(directory.next_attempt(at), Some((peer, higher)));
+        }
+        // Both hints are exhausted for this signed version.
+        assert!(directory.next_attempt(12_000).is_none());
+
+        // Fresh peers at 20_000 ms: the global budget is 8 attempts per 1000 ms, not
+        // 8 per millisecond, so the next try is still refused one ms later.
+        for index in 2..12u8 {
+            let mut subject = [0u8; 32];
+            subject[1] = index;
+            assert!(members.apply(ticket(subject), 1000, 20_000).unwrap());
+            let extra = node_id(&subject);
+            assert!(
+                directory
+                    .update(
+                        update(
+                            extra,
+                            1,
+                            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]
+                        ),
+                        &members,
+                        1000,
+                        20_000
+                    )
+                    .unwrap()
+            );
+        }
+        for expected in 0..RATE_BURST {
+            assert!(
+                directory.next_attempt(20_000).is_some(),
+                "attempt {expected}"
+            );
+        }
+        assert!(directory.next_attempt(20_000).is_none());
+        assert!(directory.next_attempt(20_001).is_none());
+        assert!(directory.next_attempt(20_999).is_none());
+        // A monotonic rollback earns no credit: the clock floor keeps the window full.
+        assert!(directory.next_attempt(0).is_none());
+        assert!(directory.next_attempt(21_000).is_some());
+    }
+
+    #[test]
+    fn directory_is_capped_at_128_peers() {
+        let mut members = Members::new(NET, vec![root().public()]).unwrap();
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let mut subject = [0u8; 32];
+        for index in 0..MAX_PEERS as u8 {
+            subject[0] = index;
+            subject[1] = 1;
+            assert!(members.apply(ticket(subject), 1000, 0).unwrap());
+            assert!(
+                directory
+                    .update(
+                        update(
+                            node_id(&subject),
+                            1,
+                            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]
+                        ),
+                        &members,
+                        1000,
+                        0
+                    )
+                    .unwrap()
+            );
+        }
+        assert_eq!(directory.resources(), (MAX_PEERS, MAX_PEERS));
+
+        // The old tickets are stale on the wall clock but the directory entries are
+        // still cached, so a fresh member cannot enlarge the bounded candidate table.
+        subject[1] = 2;
+        let fresh = Ticket::sign(
+            TicketClaims {
+                network: NET,
+                subject,
+                revision: 1,
+                not_before: 1060,
+                expires: 1080,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &root(),
+        )
+        .unwrap();
+        assert!(members.apply(fresh, 1060, 30_000).unwrap());
+        let fresh = node_id(&subject);
+        let probe = |sequence: u64, hints: Vec<EndpointHint>| HintUpdate {
+            peer: fresh,
+            sequence,
+            // 20 s validity: exactly 20_000 ms of monotonic deadline.
+            expires: 1080,
+            hints,
+        };
+        assert!(matches!(
+            directory.update(probe(1, vec![]), &members, 1060, 29_999),
+            Err(Error::Invalid("DIRECTORY_FULL"))
+        ));
+
+        // Expiry first drops the stale entries, then a freed slot accepts the peer.
+        assert_eq!(directory.expire(30_000).len(), MAX_PEERS);
+        assert_eq!(directory.resources(), (0, 0));
+        assert!(
+            directory
+                .update(
+                    probe(
+                        1,
+                        vec![
+                            hint("127.0.0.1:443", TransportKind::TcpTls4, 0),
+                            hint("127.0.0.1:9000", TransportKind::Udp4, 1),
+                        ]
+                    ),
+                    &members,
+                    1060,
+                    30_000
+                )
+                .unwrap()
+        );
+        assert_eq!(directory.resources(), (1, 2));
+        // A 20 s deadline is 20_000 ms: still valid at 49_999 ms, gone at 50_000 ms.
+        // Cached TLS hints are never dialed; the UDP hint still is.
+        assert_eq!(
+            directory.next_attempt(49_999),
+            Some((fresh, "127.0.0.1:9000".parse().unwrap()))
+        );
+        assert_eq!(directory.expire(50_000), vec![fresh]);
+    }
+
+    #[test]
+    fn tls_only_hints_are_cached_but_never_dialed() {
+        let (members, peer) = join([9; 32]);
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        assert!(
+            directory
+                .update(
+                    update(
+                        peer,
+                        1,
+                        vec![hint("127.0.0.1:443", TransportKind::TcpTls4, 0)]
+                    ),
+                    &members,
+                    1000,
+                    0
+                )
+                .unwrap()
+        );
+        assert_eq!(directory.resources(), (1, 1));
+        assert!(directory.next_attempt(0).is_none());
+        assert!(directory.next_attempt(29_999).is_none());
+        directory.remove(&peer);
+        assert_eq!(directory.resources(), (0, 0));
+    }
+}

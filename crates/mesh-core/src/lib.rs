@@ -1,10 +1,12 @@
 //! Controlled, allowlisted E4 protocol core; not a public relay or a full VPN.
 pub mod control;
 pub mod cookie;
+pub mod discovery;
 pub mod fragment;
 pub mod hop;
 pub mod identity;
 pub mod label;
+pub mod membership;
 pub mod packetizer;
 mod replay;
 pub mod session;
