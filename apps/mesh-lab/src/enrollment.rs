@@ -58,7 +58,7 @@ impl Node {
             journal.is_pristine(),
             journal.was_created(),
         )?;
-        for row in authorization.entries() {
+        for row in authorization.entries()? {
             row.ticket
                 .verify(network, &config.authorities, row.ticket.claims.not_before)?;
         }
@@ -69,7 +69,7 @@ impl Node {
         }
         authorization.remember(config.ticket.clone(), true, true, false)?;
         let mut members = Members::new(network, config.authorities.clone())?;
-        for row in authorization.entries().filter(|row| row.member) {
+        for row in authorization.entries()?.filter(|row| row.member) {
             members.restore_floor(row.ticket.clone(), row.proven, row.denied, wall, now)?;
         }
         members.get(&identity.id(), wall, now)?;
@@ -83,7 +83,7 @@ impl Node {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
         let mut autonomy = crate::autonomy::State::new(network, scope)?;
-        for row in authorization.entries().filter(|row| row.cached) {
+        for row in authorization.entries()?.filter(|row| row.cached) {
             autonomy.restore_authority(row.ticket.clone())?;
         }
         node.signer = ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
@@ -121,13 +121,15 @@ impl Node {
         if addresses.iter().any(|address| own.contains(address)) {
             return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
         }
+        // An operator-pinned identity is trusted host input, never proof of a live Neighbor.
         self.admit_member_ticket(ticket, wall, now)?;
         self.add_peer(id, addresses.clone())?;
         self.seed_bootstrap(id, addresses, wall, now)?;
         Ok(id)
     }
 
-    /// The authority decides roles. A role/revision change retires the prior authenticated epoch.
+    /// Trusted host admission (including explicit bootstrap pins); network callers must first
+    /// verify subject possession. Roles come from Authority; revisions retire old contexts.
     pub fn admit_member_ticket(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<bool> {
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         let prior = self.trust.members.contains_key(&id);
@@ -224,7 +226,7 @@ impl Node {
             let version = state.members.ticket(&peer).map(|t| t.claims.revision);
             let same = state
                 .authorization
-                .entries()
+                .entries()?
                 .find(|r| mesh_core::identity::node_id(&r.ticket.claims.subject) == peer)
                 .is_some_and(|r| Some(r.ticket.claims.revision) == version);
             if same {

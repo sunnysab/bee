@@ -4,7 +4,7 @@
 
 采用。此组件独立于 Node，父集成负责注册模块、验证 Authority 签名、连接接收路径与重启恢复流程。本决策补齐 MSQ1 出站序号日志不能覆盖的接收授权 revision、过期和本地撤权水位。
 
-只保存已由宿主验证的公开 Ticket 及授权状态标志，不保存私钥、业务密钥、Session、Label、Counter，也不恢复活邻接。epoch 与 boot 在启动时重建；重启后可从经Authority重新验签且proven的行恢复身份公钥授权，但不能把持久Ticket/proven直接当活跃连接；所有邻接、业务Session与Path仍必须重新Cookie/Noise/READY。pending行只恢复floor，须新的Subject证明才授予角色。
+只保存已由宿主验证的公开 Ticket 及授权状态标志，不保存私钥、业务密钥、Session、Label、Counter，也不恢复活邻接。epoch 与 boot 在启动时重建；重启后可从经Authority重新验签且proven的行恢复身份公钥授权，但不能把持久Ticket/proven直接当活跃连接；所有邻接、业务Session与Path仍必须重新Cookie/Noise/READY。pending行只恢复floor，须新的Subject证明才授予角色。proven还包含显式operator配置的Bootstrap公钥授权这一可信宿主例外；它不是远程可下发的准入配置，不证明活邻接，后续通信依旧必须Cookie/Noise。
 
 ## 文件格式
 
@@ -22,7 +22,7 @@
 
 ## 接口契约与状态转换
 
-`Store::open` 绑定网络和本地 owner。`entries` 提供持久提交后的快照条目，`resources(&self)` 返回占用的 subject 数，`ensure_healthy` 检查实例是否仍可用于授权。
+`Store::open` 绑定网络和本地 owner。`entries` 用Result提供持久提交后的快照条目，`resources(&self)` 返回占用的 subject 数，`ensure_healthy` 检查实例是否仍可用于授权。
 
 `check_ticket` 只检查低 revision 和同 revision 异文，不代替签名、Authority、网络或时效校验。`remember` 的调用者必须事先完成签名和信任根验证；组件另做 Ticket 结构与网络校验。
 
@@ -33,7 +33,7 @@
 - `expire(wall)` 将 expires <= wall 的所有条目标为 denied，不删除任何水位。
 - `pending_proof` 仅对相同 Ticket、尚未 proven、未 denied 且未 revoked 的条目成立。`denied` 按当前 revision 判断。
 
-提交期间的编码、generation 耗尽、写入或同步失败会 poison 实例；不发布候选状态、不回退重试，后续有 Result 的授权操作拒绝。poison 后 `entries` 为空、`denied` 为 true、`pending_proof` 为 false，宿主应终止使用并报告错误。输入验证、revision 冲突和容量拒绝不改变已提交状态，也不 poison 健康实例。
+提交期间的编码、generation 耗尽、写入或同步失败会 poison 实例；不发布候选状态、不回退重试，后续有 Result 的授权操作拒绝。poison 后 `entries` 返回错误而不是空表、`denied` 为 true、`pending_proof` 为 false，宿主应终止使用并报告错误。输入验证、revision 冲突和容量拒绝不改变已提交状态，也不 poison 健康实例。
 
 ## 文件与状态配对策略
 
@@ -68,3 +68,5 @@ Node将接收文件固定为sequence文件名追加`.auth`，不使用替换exte
 接收统一入口先check durable floor、cache floor与Authority/Subject证明；先在临时Members验证配额/时效，再sync持久状态，之后才提交Trust/角色。Authority独立grant先持久化pending floor再退休旧权限，不把缓存当Subject证明。显式本地撤权和已观察到期保存denied；内部版本/Boot退休不伪造成本地永久deny。旧成员revision到期时仅deny相同revision的持久行，不能误伤已经缓存的新pending授权。
 
 授权store写入失败使实例poison：下一次poll在收包前返回错误，公共发送/会话/建路入口的租约检查也先ensure_healthy，不继续使用缓存Trust。失败的持久操作不能当作已接受授权/已持久撤销；宿主必须处理错误，不用旧slot兜底。全部接收状态、解码临时表及snapshot额外保守预留1MiB，durable_floors纳入资源计数。恶意磁盘回滚、任意未来时钟和管理员删除所有配对文件仍不在本威胁模型内。
+
+单调期限在新进程中按当前可信wall与票面Expires重锚；不承诺不同进程本地Instant数值可比较，也不突破票面Expires。相同票在同一进程内的apply/PoP提升不续原deadline，已经写入denied的到期或撤权在重开后也不恢复。长期墙钟恶意回拨/磁盘回滚不由这项本地双slot完整性机制解决。

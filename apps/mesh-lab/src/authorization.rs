@@ -210,8 +210,9 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.values().filter(|_| !self.poisoned)
+    pub(crate) fn entries(&self) -> Result<impl Iterator<Item = &Entry>> {
+        self.ensure_healthy()?;
+        Ok(self.entries.values())
     }
 
     /// Only revision/equivocation checks; signature and context validation belong to remember/caller.
@@ -418,7 +419,7 @@ mod tests {
         let next = ticket(1, 2);
         store.remember(next.clone(), false, true, false).unwrap();
         assert!(!store.denied(&next));
-        let entry = store.entries().next().unwrap();
+        let entry = store.entries().unwrap().next().unwrap();
         assert!(entry.member && entry.cached && entry.proven);
         drop(store);
         let mut store = temp.open();
@@ -512,7 +513,7 @@ mod tests {
         drop(store);
         let mut store = temp.open();
         assert_eq!(store.resources(), CAPACITY);
-        assert!(store.entries().all(|entry| entry.denied));
+        assert!(store.entries().unwrap().all(|entry| entry.denied));
         assert!(store.remember(ticket(999, 1), true, false, false).is_err());
         store.remember(ticket(0, 2), true, true, false).unwrap();
     }
@@ -525,6 +526,7 @@ mod tests {
         assert!(store.remember(ticket(1, 1), true, false, false).is_err());
         assert!(store.entries.is_empty());
         assert!(store.ensure_healthy().is_err());
+        assert!(store.entries().is_err());
         assert!(store.check_ticket(&ticket(1, 1)).is_err());
         assert!(store.deny([9; 32]).is_err());
         assert!(store.expire(100).is_err());
