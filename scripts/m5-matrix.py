@@ -21,15 +21,19 @@ ROUNDS = 10
 TOTAL = 1100
 RUN_DEADLINE = float('inf')
 WORK_JUMP = False
+SSH_CONTROL = None
 # The operator authorized this route; keep the destination's original work host-key pin.
 WORK_PROXY = ('ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=no '
               '-oForwardAgent=no -oConnectTimeout=5 -W 100.118.36.111:22 root@192.168.2.200')
 
 
 def with_work_jump(argv, target):
+    options = []
+    if SSH_CONTROL is not None:
+        options += ['-oControlMaster=auto', '-oControlPersist=30', '-oControlPath=' + SSH_CONTROL + '/%C']
     if WORK_JUMP and target == 'work':
-        return [argv[0], '-oProxyCommand=' + WORK_PROXY, '-oForwardAgent=no', *argv[1:]]
-    return argv
+        options += ['-oProxyCommand=' + WORK_PROXY, '-oForwardAgent=no']
+    return [argv[0], *options, *argv[1:]]
 
 
 def ssh_argv(target, script):
@@ -191,7 +195,7 @@ def application(sessions, family, evidence, via_relay=False):
 
 
 def run(args):
-    global RUN_DEADLINE
+    global RUN_DEADLINE, SSH_CONTROL
     result = {'scope': 'three_physical_host_tun_recovery_component', 'status': 'BLOCKED', 'executed': False,
               'physical_mesh_gate': 'NOT_TESTED', 'full_m5_status': 'BLOCKED', 'mesh_protocol_tested': False,
               'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False,
@@ -216,6 +220,9 @@ def run(args):
     stops = []
     deadline = RUN_DEADLINE = time.monotonic() + TOTAL
     previous = {sig: signal.signal(sig, BASE._interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    transport = tempfile.TemporaryDirectory(prefix='bee-m5-ssh-control-')
+    SSH_CONTROL = transport.name
+    result['ssh_connection_reuse'] = True
     try:
         for role in BASE.ROLES:
             host = hosts[role]
@@ -374,6 +381,14 @@ def run(args):
                     result['cleanup'][host['role']]['directory_removed'] = True
             except (BASE.Stage, ValueError, OSError) as error:
                 result['reason'].append('RECOVERY_CLEANUP:' + str(error)[:256])
+        for host in hosts.values():
+            try:
+                argv = ssh_argv(host['ssh_target'], 'true')[:-2] + ['-O', 'exit', host['ssh_target']]
+                BASE.run_command(argv, 'close-owned-ssh-control', time.monotonic() + 5, 1)
+            except BASE.Stage:
+                pass  # No master may have been established; ControlPersist bounds any lost owner to 30s idle.
+        transport.cleanup()
+        SSH_CONTROL = None
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if result['reason']:
@@ -382,7 +397,8 @@ def run(args):
 
 
 def self_test():
-    global WORK_JUMP
+    global WORK_JUMP, SSH_CONTROL
+    prior_control = SSH_CONTROL
     prior_jump = WORK_JUMP
     original = BASE.spawn
     def forbidden(*_args, **_kwargs):
@@ -397,6 +413,10 @@ def self_test():
         assert all(not word.startswith('-oProxyCommand=') for word in ssh_argv('sab@archlinux30', 'true'))
         WORK_JUMP = False
         assert all(not word.startswith('-oProxyCommand=') for word in ssh_argv('work', 'true'))
+        SSH_CONTROL = '/tmp/owned-selftest-control'
+        assert '-oControlPath=/tmp/owned-selftest-control/%C' in ssh_argv('work', 'true')
+        assert '-oControlPersist=30' in scp_argv('work', '/tmp/public', '/tmp/owned/public')
+        SSH_CONTROL = prior_control
 
         assert time.monotonic() < until(1) <= time.monotonic() + 1
         data = {'operator_physical_attestation': True, 'owned_business_namespace_allowed': True, 'owned_nft_fault_allowed': True,
@@ -441,6 +461,7 @@ def self_test():
     finally:
         BASE.spawn = original
         WORK_JUMP = prior_jump
+        SSH_CONTROL = prior_control
 
 
 def main():
