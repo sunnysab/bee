@@ -739,6 +739,7 @@ mod control_v02_tests {
         assert!(nodes[0].session_epoch(peer).is_none());
         assert!(nodes[1].session_epoch(nodes[0].id()).is_none());
         let bad = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: peer,
             recipient: nodes[0].id(),
@@ -786,6 +787,7 @@ mod control_v02_tests {
             );
         }
         let ready = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: peer,
             recipient: nodes[0].id(),
@@ -830,6 +832,7 @@ mod control_v02_tests {
         second.id = 2;
         second.transport = 2;
         let envelope = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: source,
             recipient: target,
@@ -856,6 +859,7 @@ mod control_v02_tests {
         let target = nodes[1].id();
         let address = nodes[0].addresses().unwrap()[0];
         let request = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: source,
             recipient: target,
@@ -909,6 +913,7 @@ mod neighbor_tests {
         assert!(nodes[0].neighbor_epoch(b).is_none() && nodes[1].neighbor_epoch(a).is_none());
         assert_eq!(nodes[0].session_count() + nodes[1].session_count(), 0);
         let wrong_mode = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: b,
             recipient: a,
@@ -956,6 +961,7 @@ mod neighbor_tests {
         let b = nodes[2].id();
         assert!(nodes[0].begin_neighbor(b, WALL, 0).is_err());
         let envelope = Envelope {
+            issued: 0,
             id: [8; 16],
             origin: a,
             recipient: b,

@@ -1314,6 +1314,7 @@ impl Node {
         now: u64,
         target: Option<Endpoint>,
     ) -> Result<Datagram> {
+        self.paths.observe_time(wall, now / 1000);
         self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
@@ -1326,6 +1327,9 @@ impl Node {
             self.signer
                 .encode(&self.identity, self.trust.network, recipient, payload, wall)?;
         let id = bytes[9..25].try_into().expect("encoded header");
+        let signed = mesh_wire::envelope::SignedFrame::decode(&bytes, UDP_MAX)?;
+        self.paths
+            .observe_sent(payload, signed.issued, signed.expires);
         if matches!(payload, Payload::Commit { .. } | Payload::Refresh { .. }) {
             self.paths.sent(payload, id, now / 1000)?;
         }
@@ -1790,6 +1794,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
+        self.paths.observe_time(wall, now / 1000);
         if hops.first() != Some(&self.id()) {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
@@ -1978,6 +1983,7 @@ impl Node {
         Ok(frames)
     }
     pub fn release(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
+        self.paths.observe_time(wall, now / 1000);
         let effects = self.paths.release(path, now / 1000)?;
         self.source_paths.remove(&path);
         self.effects(effects, None, wall, now)?;
@@ -1987,6 +1993,7 @@ impl Node {
         self.inbox.pop_front()
     }
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
+        self.paths.observe_time(wall, now / 1000);
         self.tls.retain(|_, (owner, _)| *owner != peer);
         self.policy.live_neighbors.remove(&peer);
         self.hop_preferred.remove(&peer);
@@ -2055,6 +2062,7 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         self.enrollment_tick(wall, now)?;
         self.rotate_cookies(now)?;
@@ -3159,6 +3167,9 @@ impl Node {
         };
         let effects = self.paths.tick(now / 1000, &access);
         let _ = self.effects(effects, None, wall, now);
+        for retired in self.paths.reap_retired(wall, now / 1000) {
+            self.source_paths.remove(&retired);
+        }
         let dead: Vec<_> = self
             .handshakes
             .iter()

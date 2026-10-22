@@ -64,6 +64,8 @@ impl Node {
             journal,
             records,
         });
+        node.paths.enable_churn_policy(64)?;
+        node.paths.observe_time(wall, now / 1000);
         node.memory_bound = bound;
         Ok(node)
     }

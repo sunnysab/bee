@@ -12,13 +12,13 @@ M4明确保留Path tombstone直到重启，表上限1024、满时失败关闭；
 
 - 每个source（REQUEST里经签名验证的source，等于hops[0]）最多64个Path槽，计入Pending/Active/Draining/Dead；新槽先受总1024上限和source额度约束，不驱逐已ACTIVE。source不能用别人的NodeID绕额度，原origin/ACL验证仍在分配前执行。
 - 只回收Dead或Draining的Path控制元数据。首次退休时锚定**本地单调秒**与**本地协议wall秒**，两域至少各经过1440秒：300+300+600+120+120。时间回拨不能提前越过门槛。
-- 还须超过该Path所有已接收/本机已签CONTROL的最大expires，并且本地Label槽不再引用该Path。收到验签通过且语义接受的控制后才更新expires水位；不能用无关成员的非法消息无限续水位。
+- 还须超过该Path退休前及导致首次退休时所有已接受/本机已签CONTROL的最大expires（退休后的幂等通知不得延长保留期限），并且本地Label槽不再引用该Path。收到验签通过且语义接受的控制后才更新expires水位；不能用无关成员的非法消息无限续水位。
 - 双时钟门槛不是把wall用于租约：正常租约/安装超时仍只用原单调秒。wall仅是“旧签名窗口已经结束”的额外GC条件，墙钟停住/回拨时宁可暂不回收，不打开旧RPC复活窗口。
 - 1440秒覆盖现有CONTROL时间模型和最长滞留/Label寿命，不承诺防御已授权私钥持有者伪造任意未来签发时间；此类成员也能新签等价请求，仍受source额度和当前ACL/Epoch/每跳认证约束。M5 Controller必须沿用随机新PathID，不能为省状态重用旧ID。
 - 回收前必须把该事务所有已接受REQUEST的最大Issued纳入有界的每source时间水位（最多256个source；水位无槽时不回收）。回收后只拒绝该source针对未知PathID且Issued不超过水位的新REQUEST；不以全局Sequence水位拒绝乱序RPC，已存在事务的其它RPC不受影响。这样即使之后wall回拨，已接受的旧REQUEST仍不能重新分配槽；新REQUEST在健康时钟下已晚于至少1440秒，不会误伤正常乱序。
 - 每次回收返回已删除ID，Node同步删除source_paths的对应索引，避免Path表有界但外围索引无界。Node内存预算仍按原最大1024记录保守预留。
 
-策略和时钟须由本地宿主显式传入。新Installer API启用时要求表为空；原RPC乱序不引入全局Sequence拒绝，不改成员/拓扑floor，不缩短Label隔离期，不原地替换Hop/E2E密钥。
+策略和时钟须由本地宿主显式传入。新Installer API启用时要求表为空；原RPC乱序不引入全局Sequence拒绝，不改成员/拓扑floor，不缩短Label隔离期；kill按保存的numeric Label操作前必须核对binding的PathID/generation，避免旧Draining元数据误撤销已复用给另一个Path的槽，不原地替换Hop/E2E密钥。
 
 ## 拒绝方案
 

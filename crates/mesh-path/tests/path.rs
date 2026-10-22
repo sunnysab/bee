@@ -166,6 +166,7 @@ impl Sim {
             let payload = payload.expect("new effect carries a payload");
             let id = self.next_id();
             let env = Envelope {
+                issued: 0,
                 id,
                 origin: self.ids[from],
                 recipient,
@@ -316,6 +317,7 @@ fn wrong_ingress_is_rejected() {
     sim.chain(&[0, 1, 2]);
     let original = sim.request(&[0, 1, 2], pid(6), 1, 60);
     let env = Envelope {
+        issued: 0,
         id: pid(0xaa),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -338,6 +340,7 @@ fn stale_generation_never_replaces_a_live_transaction() {
     sim.run(&[0, 1, 2], pid(7), 60, 0);
     let r = sim.request(&[0, 1, 2], pid(7), 2, 60);
     let env = Envelope {
+        issued: 0,
         id: pid(0xbb),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -350,6 +353,7 @@ fn stale_generation_never_replaces_a_live_transaction() {
     let err = sim.try_handle(1, &env, ingress, 0).unwrap_err();
     assert!(matches!(err, mesh_core::Error::Invalid("IMMUTABLE_PATH")));
     let commit = Envelope {
+        issued: 0,
         id: pid(0xbc),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -389,6 +393,7 @@ fn missing_endpoint_session_epoch_is_rejected() {
     sim.epochs[0].insert((sim.ids[2], EPOCH));
     let r = sim.request(&[0, 1, 2], pid(10), 1, 60);
     let env = Envelope {
+        issued: 0,
         id: pid(0xcc),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -444,6 +449,7 @@ fn pending_labels_do_not_accept_data() {
     sim.chain(&[0, 1, 2]);
     let r = sim.request(&[0, 1, 2], pid(14), 1, 60);
     let env = Envelope {
+        issued: 0,
         id: pid(0xdd),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -528,6 +534,7 @@ fn stale_ready_does_not_extend_a_refresh() {
     sim.chain(&[0, 1]);
     sim.run(&[0, 1], pid(17), 30, 0);
     let stale = Envelope {
+        issued: 0,
         id: pid(0xee),
         origin: sim.ids[1],
         recipient: sim.ids[0],
@@ -579,6 +586,7 @@ fn late_commit_after_release_does_not_resurrect() {
     let effects = sim.inst[0].release(pid(19), 0).unwrap();
     sim.deliver(0, effects, None, 0);
     let commit = Envelope {
+        issued: 0,
         id: pid(0xf0),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -686,6 +694,7 @@ fn same_path_id_is_immutable_across_epoch_and_lease() {
     let mut changed = base.clone();
     changed.lease = 30;
     let env = Envelope {
+        issued: 0,
         id: pid(0xf1),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -708,6 +717,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
     sim.set_member(1, false, true);
 
     let commit = Envelope {
+        issued: 0,
         id: pid(0xf2),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -724,6 +734,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
     assert!(matches!(err, mesh_core::Error::Invalid("NOT_AUTHORIZED")));
 
     let offer = Envelope {
+        issued: 0,
         id: pid(0xf3),
         origin: sim.ids[2],
         recipient: sim.ids[1],
@@ -747,6 +758,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
 
     // Teardown still works: a source RELEASE drains despite the revoked ACL.
     let release = Envelope {
+        issued: 0,
         id: pid(0xf4),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -773,6 +785,7 @@ fn revoked_session_epoch_between_ticks_blocks_commit() {
     sim.run(&[0, 1], pid(25), 60, 0);
     sim.epochs[1].clear();
     let commit = Envelope {
+        issued: 0,
         id: pid(0xf6),
         origin: sim.ids[0],
         recipient: sim.ids[1],
@@ -797,6 +810,7 @@ fn neighbor_loss_between_ticks_blocks_refresh() {
     let b = sim.ids[2];
     sim.neighbors[1].remove(&b);
     let refresh = Envelope {
+        issued: 0,
         id: pid(0xf7),
         origin: sim.ids[0],
         recipient: sim.ids[2],
@@ -821,6 +835,7 @@ fn unrelated_actor_cannot_abort_a_path() {
     sim.run(&[0, 1, 2, 3], pid(27), 60, 0);
 
     let foreign = Envelope {
+        issued: 0,
         id: pid(0xf8),
         origin: [0x55; 32],
         recipient: sim.ids[2],
@@ -897,6 +912,7 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
 
     // A repeated OFFER at t=5 must not create a second COMMIT with a fresh id.
     let duplicate = Envelope {
+        issued: 0,
         id: pid(0xd1),
         origin: sim.ids[1],
         recipient: sim.ids[0],
@@ -926,6 +942,7 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
     // 0 + 60 rather than 5 + 60.
     sim.inst[0].sent(&payload, commit_id, 5).unwrap();
     let ready = Envelope {
+        issued: 0,
         id: pid(0xd2),
         origin: sim.ids[2],
         recipient: sim.ids[0],
@@ -1019,6 +1036,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     let request = sim.request(&[0, 1], pid(40), 1, 60);
     sim.try_start(0, request, 0).unwrap();
     let mut offer = Envelope {
+        issued: 0,
         id: pid(0xc0),
         origin: peer,
         recipient: sim.ids[0],
@@ -1061,6 +1079,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     ));
     sim.neighbors[0].insert(peer, IngressMode::HopAuth { epoch: [8; 16] });
     let ready = Envelope {
+        issued: 0,
         id: pid(0xc2),
         origin: peer,
         recipient: sim.ids[0],

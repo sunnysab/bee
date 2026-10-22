@@ -91,6 +91,20 @@ struct Path {
     refresh_at: u64,
     /// Source only: signed request id -> (sent instant, requested lease).
     pending: BTreeMap<PathId, (u64, u16)>,
+    retired: Option<(u64, u64)>,
+    request_issued: Option<u64>,
+    signature_until: u64,
+}
+
+const RETENTION_SECS: u64 = 1440;
+const MAX_REPLAY_SOURCES: usize = 256;
+
+struct ChurnPolicy {
+    source_limit: usize,
+    wall: u64,
+    mono: u64,
+    clock_ready: bool,
+    floors: BTreeMap<NodeId, u64>,
 }
 
 pub struct Installer {
@@ -98,6 +112,7 @@ pub struct Installer {
     network: NetworkId,
     pub labels: Labels,
     paths: BTreeMap<PathId, Path>,
+    churn: Option<ChurnPolicy>,
 }
 
 impl Installer {
@@ -107,7 +122,119 @@ impl Installer {
             network,
             labels: Labels::default(),
             paths: BTreeMap::new(),
+            churn: None,
         }
+    }
+
+    /// Opt-in M5 policy; legacy M4 tombstones and wire/state transitions remain unchanged.
+    pub fn enable_churn_policy(&mut self, source_limit: usize) -> Result<()> {
+        if !self.paths.is_empty()
+            || self.churn.is_some()
+            || !(1..=MAX_PATHS / 2).contains(&source_limit)
+        {
+            return Err(Error::Invalid("BAD_PATH_CHURN_POLICY"));
+        }
+        self.churn = Some(ChurnPolicy {
+            source_limit,
+            wall: 0,
+            mono: 0,
+            clock_ready: false,
+            floors: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Trusted host clocks: wall seconds and the Installer's existing monotonic seconds.
+    pub fn observe_time(&mut self, wall: u64, now_secs: u64) {
+        if let Some(policy) = &mut self.churn {
+            policy.wall = wall;
+            policy.mono = policy.mono.max(now_secs);
+            policy.clock_ready = true;
+        }
+    }
+
+    pub fn observe_sent(&mut self, payload: &Payload, issued: u64, expires: u64) {
+        if payload
+            .path()
+            .and_then(|(id, _)| self.paths.get(&id))
+            .is_some_and(|path| path.retired.is_none())
+        {
+            self.remember_control(payload, issued, expires);
+        }
+    }
+
+    fn remember_control(&mut self, payload: &Payload, issued: u64, expires: u64) {
+        if self.churn.is_none() {
+            return;
+        }
+        if let Some((id, generation)) = payload.path()
+            && let Some(path) = self.paths.get_mut(&id)
+            && path.generation == generation
+        {
+            path.signature_until = path.signature_until.max(expires);
+            if matches!(payload, Payload::Request(_)) {
+                path.request_issued =
+                    Some(path.request_issued.map_or(issued, |old| old.max(issued)));
+            }
+        }
+    }
+
+    fn retirement(&self, now: u64) -> Option<(u64, u64)> {
+        self.churn
+            .as_ref()
+            .filter(|policy| policy.clock_ready)
+            .map(|policy| {
+                (
+                    now.max(policy.mono).saturating_add(RETENTION_SECS),
+                    policy.wall.saturating_add(RETENTION_SECS),
+                )
+            })
+    }
+
+    /// Reclaims only metadata after both clocks, signed windows and local Label references retire.
+    pub fn reap_retired(&mut self, wall: u64, now_secs: u64) -> Vec<PathId> {
+        self.observe_time(wall, now_secs);
+        let Some(policy) = &mut self.churn else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for (id, path) in &self.paths {
+            if !matches!(path.phase, Phase::Dead | Phase::Draining) {
+                continue;
+            }
+            let Some((mono_after, wall_after)) = path.retired else {
+                continue;
+            };
+            let Some(issued) = path.request_issued else {
+                continue;
+            };
+            if policy.mono < mono_after || wall < wall_after || wall < path.signature_until {
+                continue;
+            }
+            if path.index > 0
+                && path.label.is_some_and(|label| {
+                    self.labels
+                        .get(label)
+                        .is_ok_and(|binding| binding.path == *id)
+                })
+            {
+                continue;
+            }
+            let source = path.hops[0];
+            if !policy.floors.contains_key(&source) && policy.floors.len() >= MAX_REPLAY_SOURCES {
+                continue;
+            }
+            policy
+                .floors
+                .entry(source)
+                .and_modify(|floor| *floor = (*floor).max(issued))
+                .or_insert(issued);
+            removed.push(*id);
+        }
+        for id in &removed {
+            self.paths.remove(id);
+        }
+        removed
     }
 
     /// Source-side request. Installs the transaction and returns the REQUEST to sign.
@@ -122,6 +249,19 @@ impl Installer {
             return Err(Error::Invalid("NOT_SOURCE"));
         }
         self.validate_chain(&r, 0, access)?;
+        if let Some(policy) = &self.churn {
+            if !policy.clock_ready {
+                return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+            }
+            if !self.paths.contains_key(&r.path)
+                && policy
+                    .floors
+                    .get(&r.source)
+                    .is_some_and(|floor| policy.wall <= *floor)
+            {
+                return Err(Error::Invalid("STALE_PATH_REQUEST"));
+            }
+        }
         if let Some(p) = self.paths.get(&r.path) {
             if p.generation == r.generation
                 && p.hops == r.hops
@@ -134,7 +274,7 @@ impl Installer {
             }
             return Err(Error::Invalid("IMMUTABLE_PATH"));
         }
-        self.reserve_slot()?;
+        self.reserve_slot(r.source)?;
         self.paths.insert(
             r.path,
             Path {
@@ -154,6 +294,9 @@ impl Installer {
                 deadline: 0,
                 refresh_at: 0,
                 pending: BTreeMap::new(),
+                retired: None,
+                request_issued: None,
+                signature_until: 0,
             },
         );
         Ok(vec![Effect::New {
@@ -172,7 +315,12 @@ impl Installer {
         access: &Access,
     ) -> Result<Vec<Effect>> {
         self.access_ok(access)?;
-        match &e.payload {
+        let was_retired = e
+            .payload
+            .path()
+            .and_then(|(id, _)| self.paths.get(&id))
+            .is_some_and(|path| path.retired.is_some());
+        let effects = match &e.payload {
             Payload::Request(r) => self.on_request(r, e, ingress, now, access),
             Payload::Offer { .. } => self.on_offer(e, ingress, now, access),
             Payload::Commit { .. } => self.on_commit(e, ingress, now, access),
@@ -182,7 +330,11 @@ impl Installer {
             Payload::Release { .. } => self.on_release(e, ingress, now),
             Payload::Abort { .. } => self.on_abort(e, ingress, now),
             _ => Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE")),
+        }?;
+        if !was_retired {
+            self.remember_control(&e.payload, e.issued, e.expires);
         }
+        Ok(effects)
     }
 
     /// Record the id the runtime assigned to a source-signed COMMIT/REFRESH so a
@@ -239,7 +391,7 @@ impl Installer {
 
     /// Source-initiated graceful teardown; downstream labels drain, never revoke.
     /// `_now` is part of the runtime contract but a source owns no inbound label.
-    pub fn release(&mut self, path: PathId, _now: u64) -> Result<Vec<Effect>> {
+    pub fn release(&mut self, path: PathId, now: u64) -> Result<Vec<Effect>> {
         let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
         if p.index != 0 {
             return Err(Error::Invalid("NOT_SOURCE"));
@@ -251,8 +403,10 @@ impl Installer {
         }
         let hops = p.hops.clone();
         let generation = p.generation;
+        let retired = self.retirement(now);
         let p = self.paths.get_mut(&path).expect("checked");
         p.phase = Phase::Draining;
+        p.retired = p.retired.or(retired);
         p.deadline = 0;
         p.refresh_at = 0;
         p.pending.clear();
@@ -387,6 +541,16 @@ impl Installer {
             return Err(Error::Invalid("SOURCE_REFLECTED"));
         }
         self.validate_chain(r, index, access)?;
+        if !self.paths.contains_key(&r.path)
+            && self.churn.as_ref().is_some_and(|policy| {
+                policy
+                    .floors
+                    .get(&r.source)
+                    .is_some_and(|floor| e.issued <= *floor)
+            })
+        {
+            return Err(Error::Invalid("STALE_PATH_REQUEST"));
+        }
         if ingress != r.hops[index - 1] {
             return Err(Error::Invalid("BAD_INGRESS"));
         }
@@ -408,7 +572,7 @@ impl Installer {
                 }]),
             };
         }
-        self.reserve_slot()?;
+        self.reserve_slot(r.source)?;
         let label = if index + 1 == r.hops.len() {
             let action = Action::Deliver {
                 peer: r.source,
@@ -444,6 +608,9 @@ impl Installer {
                 deadline: 0,
                 refresh_at: 0,
                 pending: BTreeMap::new(),
+                retired: None,
+                request_issued: None,
+                signature_until: 0,
             },
         );
         match label {
@@ -858,7 +1025,10 @@ impl Installer {
         }
         let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
         self.labels.release(label, now)?;
-        self.paths.get_mut(path).expect("checked").phase = Phase::Draining;
+        let retired = self.retirement(now);
+        let path_state = self.paths.get_mut(path).expect("checked");
+        path_state.phase = Phase::Draining;
+        path_state.retired = path_state.retired.or(retired);
         if pindex + 1 == n {
             Ok(Vec::new())
         } else {
@@ -921,16 +1091,22 @@ impl Installer {
     }
 
     fn kill(&mut self, path: PathId, now: u64) {
+        let retired = self.retirement(now);
         let Some(p) = self.paths.get_mut(&path) else {
             return;
         };
         p.phase = Phase::Dead;
+        p.retired = p.retired.or(retired);
         p.deadline = 0;
         p.refresh_at = 0;
         p.pending.clear();
         // Only index > 0 owns an inbound label; a source's `label` belongs to the first hop.
         if p.index > 0
             && let Some(label) = p.label
+            && self
+                .labels
+                .get(label)
+                .is_ok_and(|binding| binding.path == path && binding.generation == p.generation)
         {
             let _ = self.labels.revoke(label, now);
         }
@@ -1071,7 +1247,17 @@ impl Installer {
     }
 
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
-    fn reserve_slot(&mut self) -> Result<()> {
+    fn reserve_slot(&mut self, source: NodeId) -> Result<()> {
+        if let Some(policy) = &self.churn
+            && self
+                .paths
+                .values()
+                .filter(|path| path.hops.first() == Some(&source))
+                .count()
+                >= policy.source_limit
+        {
+            return Err(Error::Invalid("SOURCE_PATH_LIMIT"));
+        }
         if self.paths.len() >= MAX_PATHS {
             return Err(Error::Invalid("RESOURCE_LIMITED"));
         }
@@ -1176,3 +1362,246 @@ fn interval(lease: u16) -> u64 {
 }
 
 pub mod manager;
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use mesh_core::{control::Envelope, identity::Identity};
+    struct Fixture {
+        source: NodeId,
+        target: NodeId,
+        trust: Trust,
+        neighbors: BTreeMap<NodeId, IngressMode>,
+        epochs: BTreeSet<(NodeId, EpochId)>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let a = Identity::generate().unwrap();
+            let b = Identity::generate().unwrap();
+            let mut trust = Trust::new([9; 32]);
+            trust.add(a.public(), true, true);
+            trust.add(b.public(), true, true);
+            Self {
+                source: a.id(),
+                target: b.id(),
+                trust,
+                neighbors: BTreeMap::from([
+                    (a.id(), IngressMode::TrustedLab),
+                    (b.id(), IngressMode::TrustedLab),
+                ]),
+                epochs: BTreeSet::from([(a.id(), [7; 16]), (b.id(), [7; 16])]),
+            }
+        }
+        fn access(&self) -> Access<'_> {
+            Access {
+                trust: &self.trust,
+                neighbors: &self.neighbors,
+                epochs: &self.epochs,
+            }
+        }
+        fn request(&self, id: u8) -> Request {
+            Request {
+                path: [id; 16],
+                generation: 1,
+                epoch: [7; 16],
+                source: self.source,
+                target: self.target,
+                hops: vec![self.source, self.target],
+                lease: 600,
+                policy_hint: 0,
+                frame_budget: 1200,
+            }
+        }
+        fn envelope(&self, r: Request, issued: u64) -> Envelope {
+            Envelope {
+                id: r.path,
+                origin: self.source,
+                recipient: self.target,
+                sequence: 10,
+                issued,
+                expires: issued + 300,
+                hop_limit: 8,
+                payload: Payload::Request(r),
+            }
+        }
+        fn receiver(&self) -> Installer {
+            let mut i = Installer::new(self.target, self.trust.network);
+            i.enable_churn_policy(2).unwrap();
+            i.observe_time(100, 0);
+            i
+        }
+    }
+    fn retired(f: &Fixture) -> Installer {
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.invalidate(f.source, 0);
+        i
+    }
+    #[test]
+    fn source_quota_keeps_another_source_and_active_slots_available() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        for id in [1, 2] {
+            i.handle(&f.envelope(f.request(id), 100), f.source, 0, &f.access())
+                .unwrap();
+        }
+        assert!(matches!(
+            i.handle(&f.envelope(f.request(3), 100), f.source, 0, &f.access()),
+            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+        ));
+        assert!(i.reserve_slot([4; 32]).is_ok());
+        assert_eq!(i.path_count(), 2);
+        for p in i.paths.values_mut() {
+            p.phase = Phase::Active;
+        }
+        assert!(i.reap_retired(10_000, 10_000).is_empty());
+        assert_eq!(i.path_count(), 2);
+    }
+    #[test]
+    fn gc_waits_for_both_clocks_and_never_frees_a_referenced_label() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        assert!(i.reap_retired(1540, 1439).is_empty());
+        assert!(i.reap_retired(1539, 1440).is_empty());
+        assert!(i.reap_retired(100, 1).is_empty());
+        // Reaching both clocks is insufficient while the old Label still exists.
+        assert!(i.reap_retired(1540, 1440).is_empty());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+    }
+    #[test]
+    fn signed_expiry_is_an_additional_not_a_replacement_gc_guard() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.observe_sent(
+            &Payload::Abort {
+                path: [1; 16],
+                generation: 1,
+                reason: 1,
+            },
+            1600,
+            1900,
+        );
+        i.invalidate(f.source, 0);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // A fresh no-op on a retired transaction cannot pin its tombstone indefinitely.
+        let mut noop = f.envelope(f.request(1), 2000);
+        noop.payload = Payload::Abort {
+            path: [1; 16],
+            generation: 1,
+            reason: 1,
+        };
+        i.handle(&noop, f.source, 1440, &f.access()).unwrap();
+        i.observe_sent(&noop.payload, 2000, 2300);
+        assert!(i.reap_retired(1899, 1440).is_empty());
+        assert_eq!(i.reap_retired(1900, 1440), vec![[1; 16]]);
+    }
+
+    #[test]
+    fn old_request_cannot_reallocate_after_gc_even_when_wall_moves_back() {
+        let f = Fixture::new();
+        let old = f.envelope(f.request(1), 100);
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        i.observe_time(100, 1441);
+        assert!(matches!(
+            i.handle(&old, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+        assert_eq!(i.path_count(), 0);
+        // Lower RPC sequence is not a global replay rule; a fresh request time is accepted.
+        let mut fresh = f.envelope(f.request(2), 101);
+        fresh.sequence = 1;
+        assert!(i.handle(&fresh, f.source, 1441, &f.access()).is_ok());
+        assert_eq!(i.path_count(), 1);
+    }
+    #[test]
+    fn source_draining_metadata_is_collectable_and_legacy_mode_is_unchanged() {
+        let f = Fixture::new();
+        let mut source = Installer::new(f.source, f.trust.network);
+        source.enable_churn_policy(2).unwrap();
+        source.observe_time(100, 0);
+        source.start(f.request(1), 0, &f.access()).unwrap();
+        source.observe_sent(&Payload::Request(f.request(1)), 100, 160);
+        source.release([1; 16], 0).unwrap();
+        assert_eq!(source.reap_retired(1540, 1440), vec![[1; 16]]);
+        let mut legacy = Installer::new(f.target, f.trust.network);
+        legacy
+            .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        legacy.invalidate(f.source, 0);
+        legacy.labels.reap(100_000);
+        legacy.labels.reap(100_000);
+        assert!(legacy.reap_retired(100_000, 100_000).is_empty());
+        assert_eq!(legacy.path_count(), 1);
+    }
+    #[test]
+    fn replay_floor_capacity_prevents_gc_instead_of_forgetting_history() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for byte in 0..=255u8 {
+            i.churn.as_mut().unwrap().floors.insert([byte; 32], 1);
+        }
+        assert!(i.reap_retired(1540, 1440).is_empty());
+        assert_eq!(i.path_count(), 1);
+    }
+    #[test]
+    fn a_late_abort_for_draining_metadata_cannot_revoke_a_reused_numeric_label() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        let label = i.paths[&[1; 16]].label.unwrap();
+        i.labels.activate(label, [1; 16], 1, 0).unwrap();
+        i.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
+        let mut release = f.envelope(f.request(1), 100);
+        release.payload = Payload::Release {
+            path: [1; 16],
+            generation: 1,
+        };
+        i.handle(&release, f.source, 0, &f.access()).unwrap();
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // Equivalent to the allocator wrapping after old isolation has completed.
+        i.labels = Labels::with_start(label);
+        let reused = i
+            .labels
+            .allocate(Binding::pending(
+                f.trust.network,
+                [9; 16],
+                1,
+                f.source,
+                Action::Deliver {
+                    peer: f.source,
+                    epoch: [7; 16],
+                },
+                IngressMode::TrustedLab,
+                2000,
+            ))
+            .unwrap();
+        assert_eq!(reused, label);
+        i.labels.activate(reused, [9; 16], 1, 0).unwrap();
+        let mut abort = f.envelope(f.request(1), 101);
+        abort.payload = Payload::Abort {
+            path: [1; 16],
+            generation: 1,
+            reason: 1,
+        };
+        i.handle(&abort, f.source, 1440, &f.access()).unwrap();
+        assert_eq!(i.labels.get(reused).unwrap().path, [9; 16]);
+        assert_eq!(
+            i.labels.get(reused).unwrap().state,
+            mesh_core::label::State::Active
+        );
+    }
+}
