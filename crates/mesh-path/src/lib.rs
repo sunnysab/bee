@@ -295,7 +295,7 @@ impl Installer {
                 refresh_at: 0,
                 pending: BTreeMap::new(),
                 retired: None,
-                request_issued: None,
+                request_issued: self.churn.as_ref().map(|policy| policy.wall),
                 signature_until: 0,
             },
         );
@@ -1533,6 +1533,11 @@ mod retention_tests {
         source.observe_sent(&Payload::Request(f.request(1)), 100, 160);
         source.release([1; 16], 0).unwrap();
         assert_eq!(source.reap_retired(1540, 1440), vec![[1; 16]]);
+        // A failed unsigned source attempt must not leak an uncollectable quota slot.
+        source.observe_time(200, 1500);
+        source.start(f.request(2), 1500, &f.access()).unwrap();
+        source.release([2; 16], 1500).unwrap();
+        assert_eq!(source.reap_retired(1640, 2940), vec![[2; 16]]);
         let mut legacy = Installer::new(f.target, f.trust.network);
         legacy
             .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
