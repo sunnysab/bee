@@ -110,4 +110,4 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 
 [阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件PASS和完整Mesh Gate。已实现Authority Ticket与Cookie/签名持有者证明后的Bootstrap入网、持久序号租约、签名拓扑和双向Link库、有界主备规划器，以及M5 opt-in的Path源配额/防重放安全退休；默认M4模式保留。组件检查点与独立静态补审通过，不代表自治完成。
 
-运行时Gossip、Peer Exchange/自动拨号、自动Path控制器、自治恢复和完整M5 Gate尚未闭环。三物理机验收缺目标与授权，保持BLOCKED；[预检工具](docs/m5-physical.md)默认不连接任何机器，namespace不能替代物理机。公网两个许可仍false，未进入M6。
+运行时Gossip/反熵、UDP自动发现与自动Path控制器已接通，并通过本地实际UDP集成；新socket/Boot的本地重入网也已验证。当前在做runtime增量独立审查；真实进程恢复、持久接收水位、真实10轮NAT/Relay故障与完整M5 Gate尚未闭环。三物理机验收缺目标与授权，保持BLOCKED；[预检工具](docs/m5-physical.md)默认不连接任何机器，namespace不能替代物理机。公网两个许可仍false，未进入M6。
