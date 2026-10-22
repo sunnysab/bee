@@ -230,10 +230,7 @@ def run(args):
     SSH_CONTROL = transport.name
     result['ssh_connection_reuse'] = True
     try:
-        for role in BASE.ROLES:
-            result['active_stage'] = 'ssh-readiness:' + role
-            if command(hosts[role], 'printf M5_SSH_READY', 30) != b'M5_SSH_READY':
-                raise ValueError('SSH_READINESS')
+        # Establish and acknowledge all owned directories before any identity or binary upload.
         for role in BASE.ROLES:
             host = hosts[role]
             directory = host['directory'] = f'/tmp/bee-m5-physical-{nonce}-{role}'
@@ -241,6 +238,9 @@ def run(args):
             result['active_stage'] = 'mkdir:' + role
             command(host, BASE.setup_script(directory))
             host['owned'] = True
+        for role in BASE.ROLES:
+            host = hosts[role]
+            directory = host['directory']
             files = [(args.binary, Path(args.binary).name), *uploads[role]]
             files += [(str(Path(__file__).with_name(name)), name) for name in ('m5-ssh.py', 'm5-business.py', 'm5-lease.py')]
             for local, name in files:
