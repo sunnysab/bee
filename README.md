@@ -110,6 +110,6 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 
 [阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件、本地安全Gate和物理验收。已实现Authority Ticket、可信Bootstrap、运行时Gossip/反熵、真实双向Link、自动双栈发现与认证、Planner→Noise→Installer/READY/PathManager自动主备、持久身份/接收授权floor和进程恢复，默认M4模式保留。
 
-本地已实际执行发送进程崩溃十轮，以及四真实进程/四独立namespace/内核IPv4 NAT下Relay故障十轮；自动恢复不靠手工Overlay路由或Label，主备共用业务Epoch/Counter，Relay无业务Session。483普通测试、全部7个ignored、14安全场景及5×20k ASan fuzz通过，最后NAT/双栈增量独立审查尚待返回；不能将此前组件PASS代签最终Gate。
+本地已实际执行发送进程崩溃十轮，以及四真实进程/四独立namespace/内核IPv4 NAT下Relay故障十轮；自动恢复不靠手工Overlay路由或Label，主备共用业务Epoch/Counter，Relay无业务Session。483普通测试、全部7个ignored、14安全场景及5×20k ASan fuzz通过；最后NAT/双栈热点及完整Gate/Actor代码补审已收口，P0/P1=0。本地功能/安全验收为PASS，见[验收汇总](docs/evidence/m5-local-gate/acceptance.json)，不等于完整物理Mesh或公网许可。
 
 三物理机仍缺目标与授权，整体BLOCKED；[物理预检](docs/m5-physical.md)默认不连接机器，namespace不能替代物理机。IPv6 NAT及大图/长期性能也未由本地结果外推。公网两个许可仍false，未进入M6。
