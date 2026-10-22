@@ -227,7 +227,7 @@ impl Node {
             .members
             .ticket(&id)
             .is_none_or(|t| t.claims.revision < ticket.claims.revision);
-        if ticket.claims.revoked && id != self.id() && self.gossip_peers(now).contains(&id) {
+        if changed && id != self.id() && self.gossip_peers(now).contains(&id) {
             // Best effort before closing the subject's transport; safety never depends on delivery.
             let _ = self.send_new(
                 id,
@@ -368,6 +368,7 @@ impl Node {
         if targets.is_empty() {
             return;
         }
+        let own = self.id();
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };
@@ -388,7 +389,16 @@ impl Node {
         }
         if s.queue.len() >= QUEUE {
             s.queue_dropped += 1;
-            return;
+            let local = |key: &Key| matches!(key,Key::Node(id)|Key::Link(id,_,_) if *id==own);
+            if local(&key) {
+                if let Some(i) = s.queue.iter().position(|f| !local(&f.key)) {
+                    s.queue.remove(i);
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
         }
         s.queue.push_back(Flood {
             key,
@@ -458,7 +468,7 @@ impl Node {
                     priority: 0,
                 })
                 .collect();
-            self.publish_record(
+            let published = self.publish_record(
                 Body::Node {
                     noise_static,
                     boot,
@@ -469,14 +479,21 @@ impl Node {
                 },
                 wall,
                 now,
-            )?;
+            );
+            if let Err(error) = published {
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
             self.enrollment
                 .as_mut()
                 .expect("present")
                 .autonomy
                 .next_publish = now.saturating_add(REFRESH);
         }
-        self.publish_links(refresh, wall, now)?;
+        if let Err(error) = self.publish_links(refresh, wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         self.discover_peers(wall, now);
         let e = self.enrollment.as_mut().expect("present");
         if now >= e.autonomy.next_entropy {
@@ -611,6 +628,17 @@ impl Node {
     fn discover_peers(&mut self, wall: u64, now: u64) {
         let mut excluded = self.live(now);
         excluded.insert(self.id());
+        excluded.extend(self.trust.members.keys().copied().filter(|peer| {
+            self.check_member_lease(*peer, now, false).is_err()
+                || (self.id() > *peer
+                    && !self
+                        .enrollment
+                        .as_ref()
+                        .expect("enabled")
+                        .autonomy
+                        .bootstrap
+                        .contains(peer))
+        }));
         excluded.extend(
             self.handshakes
                 .values()
@@ -674,15 +702,15 @@ fn record_key(record: &Record) -> Key {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Limits, enrollment::Config};
     use mesh_core::{identity::Identity, membership::TicketClaims};
     use std::path::PathBuf;
     const WALL: u64 = 1000;
-    struct Lab {
-        nodes: Vec<Node>,
-        root: Identity,
+    pub(crate) struct Lab {
+        pub(crate) nodes: Vec<Node>,
+        pub(crate) root: Identity,
         dir: PathBuf,
     }
     impl Drop for Lab {
@@ -692,7 +720,10 @@ mod tests {
         }
     }
     impl Lab {
-        fn new(count: usize) -> Self {
+        pub(crate) fn new(count: usize) -> Self {
+            Self::with_relay_data(count, true)
+        }
+        pub(crate) fn with_relay_data(count: usize, relay_data: bool) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
             let dir =
@@ -701,7 +732,12 @@ mod tests {
             let mut nodes = Vec::new();
             for i in 0..count {
                 let identity = Identity::generate().unwrap();
-                let ticket = grant(&root, identity.public(), 1, false);
+                let mut ticket = grant(&root, identity.public(), 1, false);
+                if i == 0 && !relay_data {
+                    let mut claims = ticket.claims;
+                    claims.data = false;
+                    ticket = Ticket::sign(claims, &root).unwrap();
+                }
                 nodes.push(
                     Node::bind_member(
                         identity,
@@ -727,7 +763,7 @@ mod tests {
             }
             Self { nodes, root, dir }
         }
-        fn pump(&mut self, start: u64, end: u64) {
+        pub(crate) fn pump(&mut self, start: u64, end: u64) {
             for now in (start..=end).step_by(25) {
                 for _ in 0..4 {
                     for n in &mut self.nodes {
@@ -988,5 +1024,66 @@ mod tests {
             lab.nodes[1].control_at(&e, peer, endpoint, &[], WALL + 1, 1500),
             Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"))
         ));
+    }
+    #[test]
+    fn cached_revision_five_prevents_intermediate_revision_three_from_rolling_back_authority() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 2000);
+        let subject = lab.nodes[2].id();
+        let old = lab.nodes[2].enrollment.as_ref().unwrap().own.clone();
+        let mut claims = old.claims.clone();
+        claims.revision = 5;
+        claims.relay = false;
+        let latest = Ticket::sign(claims.clone(), &lab.root).unwrap();
+        lab.nodes[0]
+            .publish_member_ticket(latest, WALL + 2, 2000)
+            .unwrap();
+        claims.revision = 3;
+        claims.relay = true;
+        let intermediate = Ticket::sign(claims, &lab.root).unwrap();
+        assert!(matches!(
+            lab.nodes[0].admit_member_ticket(intermediate.clone(), WALL + 2, 2000),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+        let record = Record::sign(
+            Body::Node {
+                noise_static: [3; 32],
+                boot: [4; 16],
+                features: 0,
+                relay: true,
+                ticket: intermediate.encode().unwrap(),
+                endpoints: vec![],
+            },
+            &lab.nodes[2].identity,
+            [7; 32],
+            100_000,
+            WALL + 2,
+            WALL + 22,
+        )
+        .unwrap();
+        let ingress = lab.nodes[1].id();
+        assert!(matches!(
+            lab.nodes[0].receive_autonomy(ingress, &record.encode().unwrap(), WALL + 2, 2000),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+        assert!(lab.nodes[0].trust.member(&subject).is_err());
+        assert_eq!(
+            lab.nodes[0]
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .members
+                .ticket(&subject)
+                .unwrap()
+                .claims
+                .revision,
+            1
+        );
+        assert_eq!(
+            lab.nodes[0].enrollment.as_ref().unwrap().autonomy.tickets[&subject]
+                .claims
+                .revision,
+            5
+        );
     }
 }

@@ -109,3 +109,11 @@ M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后�
 每10秒重新签发本机Node及实际Link（TTL不超过30秒及本机授权剩余期）；本机Link只从当前hop_preferred、NeighborSession.hash、已验证实际UDP/TLS tuple与对端当前BootID产生。最多16个本地Link逻辑槽；Down同样签名，远端图只能使用双方当前确认。新的已签BootID先退休旧Peer认证/业务上下文，不将新Hint当可达证据。Directory排除已ready/在建Peer而不消耗拨号信用，自动拨号仍只用UDP；确定性NodeID发起规则避免双发Noise冲突，trusted Bootstrap初始配置另有一次有界探测预算。
 
 额外保守预留4MiB：128 Node槽×2KiB、2048 Link槽×1KiB、512 hint×256B、64队列×(1KiB对象+64目标×64B)及临时图/scratch；原Members/Journal的256KiB另计。Node.resources增加实际成员/Authority缓存/Node与Link槽/目录/队列/累计发送计数；这是协议状态预算，不是进程RSS保证。物理机与全M5资源/安全Gate仍未通过。
+
+## 自动Path控制接线（M5-03/04）
+
+应用通过connect_mesh/send_mesh指定需要通信的目标身份（不是全量成员/路由/Label），每Node最多32个业务目标，每目标最多2个在建/有效Path。控制器200ms步进，可信双向图给出有界控制next-hop（中间节点必须Relay，最多7边），不让Relay-only节点伪装DATA端点；业务规划仍使用原Planner的DATA/Relay策略。真实E2E Noise互认后才调用Installer.install，PathManager仅接受从Node.path_transport读取的当前ACTIVE/Hop Epoch/实际tuple READY视图。Installer原tick负责续租，不新造租约协议。
+
+选择策略的图cost通过Manager独立prioritize参数表达，不伪装成测得RTT；没有实测质量时rtt/loss为0占位，不对外声称0延迟/0丢包。原质量滞回和200ms流迁移冷却保留，默认priority=0不影响M4。保留仍有效的已装路径，不为每次远端cost抖动重新建路；新增备用与当前路径内部Relay必须不重叠。无隐式重试已加密/部分发送的业务帧，失败可在下一次应用发送选择另一路。
+
+M5的本地邻接故障只使本地相邻段所用Path失效，不把“失去到B的直连”误作“撤销B身份”而杀死经R到B的备用。成员撤权仍使所有包含该身份的Path失效。默认M4 mark_down的旧行为不变。Hop Epoch更换必须退休绑定旧Hop Epoch的受管Path，不能让其阻挡新建。E2E换钥调度只读取原REKEY_SECS/PACKETS边界，reserve仍是唯一Counter裁决者，旧路径/Session不复制、Counter不归零。新增Controller/Manager/flow/临时规划预留1MiB，实际计数可查询。

@@ -28,6 +28,8 @@ mod admission_tests;
 mod audit_tests;
 #[cfg(target_os = "linux")]
 pub mod autonomy;
+#[cfg(target_os = "linux")]
+pub mod controller;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(target_os = "linux")]
@@ -2021,7 +2023,15 @@ impl Node {
                 *until = 0;
             }
         }
-        for effect in self.paths.invalidate(peer, now / 1000) {
+        #[cfg(target_os = "linux")]
+        let effects = if self.enrollment.is_some() {
+            self.paths.invalidate_neighbor(peer, now / 1000)
+        } else {
+            self.paths.invalidate(peer, now / 1000)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let effects = self.paths.invalidate(peer, now / 1000);
+        for effect in effects {
             if self.effects(vec![effect], None, wall, now).is_err() {
                 self.stats.control_errors += 1;
             }
@@ -2081,6 +2091,14 @@ impl Node {
         }
         self.preferred.remove(&peer);
         self.mark_down(peer, wall, now);
+        #[cfg(target_os = "linux")]
+        if self.enrollment.is_some() {
+            for effect in self.paths.invalidate(peer, now / 1000) {
+                if self.effects(vec![effect], None, wall, now).is_err() {
+                    self.stats.control_errors += 1;
+                }
+            }
+        }
     }
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
@@ -2142,6 +2160,11 @@ impl Node {
         self.maintain(wall, now)?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.autonomy_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.controller_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }

@@ -10,7 +10,8 @@ use mesh_core::{
 };
 use std::{net::SocketAddr, ops::Range, path::PathBuf};
 
-const MEMORY_BOUND: usize = (256 << 10) + crate::autonomy::MEMORY_BOUND;
+const MEMORY_BOUND: usize =
+    (256 << 10) + crate::autonomy::MEMORY_BOUND + crate::controller::MEMORY_BOUND;
 const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
 
@@ -27,6 +28,7 @@ pub(crate) struct Enrollment {
     records: Range<u64>,
     wall: u64,
     pub(crate) autonomy: crate::autonomy::State,
+    pub(crate) controller: crate::controller::State,
 }
 
 impl Node {
@@ -67,6 +69,7 @@ impl Node {
             records,
             wall,
             autonomy: crate::autonomy::State::new(network, scope)?,
+            controller: crate::controller::State::new(network, scope)?,
         });
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);

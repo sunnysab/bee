@@ -84,6 +84,7 @@ struct Binding {
 pub struct Manager {
     network: NetworkId,
     paths: BTreeMap<PathId, ReadyPath>,
+    priorities: BTreeMap<PathId, u64>,
     flows: BTreeMap<FlowKey, Binding>,
     cooling: BTreeMap<PathId, u64>,
 }
@@ -95,6 +96,7 @@ impl Manager {
         Ok(Self {
             network,
             paths: BTreeMap::new(),
+            priorities: BTreeMap::new(),
             flows: BTreeMap::new(),
             cooling: BTreeMap::new(),
         })
@@ -136,6 +138,15 @@ impl Manager {
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
         self.paths.insert(view.path, view);
+        Ok(())
+    }
+
+    /// Optional local route-policy rank, separate from measured RTT/loss; lower is preferred.
+    pub fn prioritize(&mut self, path: PathId, priority: u64) -> Result<()> {
+        if !self.paths.contains_key(&path) {
+            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+        }
+        self.priorities.insert(path, priority);
         Ok(())
     }
 
@@ -183,11 +194,11 @@ impl Manager {
                     .is_some_and(|view| self.usable(view, peer, epoch, now))
                 && (b.path == best
                     // Hysteresis: a challenger must be clearly cheaper to move a flow.
-                    || !self
+                    || !(self.priority(best) < self.priority(b.path) || (self.priority(best) == self.priority(b.path) && self
                         .paths
                         .get(&best)
                         .zip(self.paths.get(&b.path))
-                        .is_some_and(|(challenger, current)| better(challenger, current))
+                        .is_some_and(|(challenger, current)| better(challenger, current))))
                     // Quality moves are rate limited too, or flapping RTTs oscillate.
                     || now < b.since.saturating_add(COOLDOWN_MS))
         });
@@ -253,11 +264,15 @@ impl Manager {
                 .count()
     }
 
+    fn priority(&self, path: PathId) -> u64 {
+        self.priorities.get(&path).copied().unwrap_or(0)
+    }
+
     fn best(&self, peer: NodeId, epoch: EpochId, now: u64) -> Result<PathId> {
         self.paths
             .values()
             .filter(|view| self.usable(view, peer, epoch, now))
-            .min_by_key(|view| (cost(view), view.path))
+            .min_by_key(|view| (self.priority(view.path), cost(view), view.path))
             .map(|view| view.path)
             .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
     }
@@ -272,6 +287,8 @@ impl Manager {
 
     fn reap(&mut self, now: u64) {
         self.paths.retain(|_, view| view.expires_at > now);
+        self.priorities
+            .retain(|path, _| self.paths.contains_key(path));
         self.cooling.retain(|_, until| *until > now);
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
@@ -794,5 +811,22 @@ mod tests {
             Err(Error::Invalid("IMMUTABLE_PATH"))
         ));
         assert!(!m.invalidate([5; 16], 0));
+    }
+    #[test]
+    fn local_policy_priority_is_separate_from_rtt_and_keeps_the_existing_move_cooldown() {
+        let mut m = Manager::new(NET, NetScope::LoopbackLab).unwrap();
+        m.ready(view(0, TransportKind::Udp4, 0), 0).unwrap();
+        m.prioritize(path_id(0), 3).unwrap();
+        assert_eq!(m.select(PEER, flow(42), EPOCH, 0).unwrap().path, path_id(0));
+        m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
+        m.prioritize(path_id(1), 1).unwrap();
+        assert_eq!(
+            m.select(PEER, flow(42), EPOCH, 199).unwrap().path,
+            path_id(0)
+        );
+        assert_eq!(
+            m.select(PEER, flow(42), EPOCH, 200).unwrap().path,
+            path_id(1)
+        );
     }
 }

@@ -340,6 +340,12 @@ impl Session {
         Ok(())
     }
 
+    /// Read-only scheduling hint; `reserve` remains the authoritative nonce/age boundary.
+    pub fn needs_rekey(&self, now: u64) -> bool {
+        now.saturating_sub(self.born) >= REKEY_SECS
+            || self.counter.load(Ordering::Relaxed) >= REKEY_PACKETS
+    }
+
     fn reserve(&self, count: u64, now: u64) -> Result<u64> {
         if now.saturating_sub(self.born) >= REKEY_SECS {
             return Err(Error::Invalid("REKEY_REQUIRED"));
@@ -930,5 +936,20 @@ mod fragmentation_tests {
                 .collect::<std::collections::BTreeSet<_>>()
         });
         assert_eq!(counters, (0..32).collect());
+    }
+    #[test]
+    fn rekey_query_is_read_only_and_matches_the_existing_age_and_counter_boundaries() {
+        let (a, _) = tests::pair();
+        assert!(!a.needs_rekey(0));
+        assert!(a.needs_rekey(REKEY_SECS));
+        a.counter.store(REKEY_PACKETS - 1, Ordering::Relaxed);
+        assert!(!a.needs_rekey(0));
+        assert_eq!(a.counter.load(Ordering::Relaxed), REKEY_PACKETS - 1);
+        a.counter.store(REKEY_PACKETS, Ordering::Relaxed);
+        assert!(a.needs_rekey(0));
+        assert!(matches!(
+            a.encrypt(&tests::ip(), 1, 8, 0),
+            Err(Error::Invalid("REKEY_REQUIRED"))
+        ));
     }
 }

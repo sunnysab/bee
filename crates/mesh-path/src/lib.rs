@@ -62,7 +62,7 @@ pub struct Outbound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+pub enum Phase {
     Pending,
     Active,
     Draining,
@@ -499,6 +499,25 @@ impl Installer {
                 }
                 Phase::Draining | Phase::Dead => {}
             }
+        }
+        effects
+    }
+
+    /// A transport loss only invalidates paths using that peer as this node's adjacent hop.
+    pub fn invalidate_neighbor(&mut self, peer: NodeId, now: u64) -> Vec<Effect> {
+        let affected: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| {
+                p.phase != Phase::Dead
+                    && (p.index.checked_sub(1).and_then(|i| p.hops.get(i)) == Some(&peer)
+                        || p.hops.get(p.index + 1) == Some(&peer))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut effects = Vec::new();
+        for id in affected {
+            effects.extend(self.abort_path(id, now, REASON_REVOKED));
         }
         effects
     }
@@ -1228,6 +1247,11 @@ impl Installer {
     /// Includes tombstones; runtime admission must not recycle protocol state to evade a budget.
     pub fn path_count(&self) -> usize {
         self.paths.len()
+    }
+
+    /// Local transaction state for the controller; not a wire admission or READY proof.
+    pub fn phase(&self, path: PathId) -> Option<Phase> {
+        self.paths.get(&path).map(|p| p.phase)
     }
 
     pub fn contains_path(&self, path: PathId) -> bool {

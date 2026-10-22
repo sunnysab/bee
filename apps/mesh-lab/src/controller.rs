@@ -1,0 +1,494 @@
+//! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
+use crate::Node;
+use mesh_core::{
+    EpochId, Error, NodeId, PathId, Result, session::Mode, topology::GraphSnapshot,
+    transport::NetScope,
+};
+use mesh_path::{
+    Phase,
+    manager::{FlowKey, Manager, ReadyPath, Selected},
+    routing::Planner,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub(crate) const MEMORY_BOUND: usize = 1 << 20;
+const MAX_TARGETS: usize = 32;
+const LEASE: u16 = 60;
+struct Managed {
+    id: PathId,
+    hops: Vec<NodeId>,
+    epoch: EpochId,
+    cost: u64,
+}
+struct Target {
+    paths: Vec<Managed>,
+    next_attempt: u64,
+    rekey_from: Option<EpochId>,
+}
+pub(crate) struct State {
+    targets: BTreeMap<NodeId, Target>,
+    manager: Manager,
+    routes: BTreeMap<NodeId, NodeId>,
+    next_tick: u64,
+}
+impl State {
+    pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
+        Ok(Self {
+            targets: BTreeMap::new(),
+            manager: Manager::new(network, scope)?,
+            routes: BTreeMap::new(),
+            next_tick: 0,
+        })
+    }
+}
+#[derive(Debug)]
+pub struct Resources {
+    pub targets: usize,
+    pub managed_paths: usize,
+    pub ready_paths: usize,
+    pub flows: usize,
+}
+impl Node {
+    /// Expresses application demand for an identity, not a route/Label or membership grant.
+    pub fn connect_mesh(&mut self, peer: NodeId) -> Result<()> {
+        if peer == self.id() || peer == [0; 32] {
+            return Err(Error::Invalid("BAD_ENDPOINT"));
+        }
+        let state = &mut self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .controller;
+        if state.targets.contains_key(&peer) {
+            return Ok(());
+        }
+        if state.targets.len() >= MAX_TARGETS {
+            return Err(Error::Invalid("TARGET_RESOURCE_LIMITED"));
+        }
+        state.targets.insert(
+            peer,
+            Target {
+                paths: Vec::new(),
+                next_attempt: 0,
+                rekey_from: None,
+            },
+        );
+        Ok(())
+    }
+    /// Withdraws application demand; existing crypto contexts are never copied or reset.
+    pub fn disconnect_mesh(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        let e = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        let Some(target) = e.controller.targets.remove(&peer) else {
+            return Ok(());
+        };
+        for path in target.paths {
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .manager
+                .invalidate(path.id, now);
+            let _ = self.release(path.id, wall, now);
+        }
+        Ok(())
+    }
+    pub fn mesh_controller_resources(&self) -> Option<Resources> {
+        let s = &self.enrollment.as_ref()?.controller;
+        Some(Resources {
+            targets: s.targets.len(),
+            managed_paths: s.targets.values().map(|t| t.paths.len()).sum(),
+            ready_paths: s.manager.path_count(),
+            flows: s.manager.flow_count(),
+        })
+    }
+    pub fn mesh_paths(&self, peer: NodeId, now: u64) -> Vec<PathId> {
+        self.enrollment
+            .as_ref()
+            .and_then(|e| e.controller.targets.get(&peer))
+            .map(|t| {
+                t.paths
+                    .iter()
+                    .filter(|p| self.is_active(p.id, now))
+                    .map(|p| p.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Sends once; a failed/partial encryption is never retried invisibly on another path.
+    pub fn send_mesh(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        packet: &[u8],
+        ttl: u8,
+        now: u64,
+    ) -> Result<Selected> {
+        self.connect_mesh(peer)?;
+        self.check_member_lease(peer, now, true)?;
+        let epoch = self
+            .session_epoch(peer)
+            .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
+        let stale: Vec<_> = self
+            .enrollment
+            .as_ref()
+            .expect("enabled")
+            .controller
+            .targets[&peer]
+            .paths
+            .iter()
+            .filter(|p| {
+                self.path_transport(p.id, false, now)
+                    .or_else(|_| self.path_transport(p.id, true, now))
+                    .is_err()
+            })
+            .map(|p| p.id)
+            .collect();
+        for id in stale {
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .manager
+                .invalidate(id, now);
+        }
+        let selected = self
+            .enrollment
+            .as_mut()
+            .expect("enabled")
+            .controller
+            .manager
+            .select(peer, flow, epoch, now)?;
+        let result = self.send_packet(
+            selected.path,
+            packet,
+            ttl,
+            Some(matches!(
+                selected.kind,
+                mesh_core::transport::TransportKind::Udp6
+                    | mesh_core::transport::TransportKind::TcpTls6
+            )),
+            now,
+        );
+        if let Err(error) = result {
+            let state = &mut self.enrollment.as_mut().expect("enabled").controller;
+            state.manager.invalidate(selected.path, now);
+            if matches!(error, Error::Invalid("REKEY_REQUIRED")) {
+                state.targets.get_mut(&peer).expect("intent").rekey_from = Some(epoch);
+            }
+            return Err(error);
+        }
+        Ok(selected)
+    }
+    pub(crate) fn controller_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        let Some(e) = self.enrollment.as_mut() else {
+            return Ok(());
+        };
+        e.controller.manager.tick(now);
+        if now < e.controller.next_tick {
+            return Ok(());
+        }
+        e.controller.next_tick = now.saturating_add(200);
+        let graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        self.control_routes(&graph, now);
+        let targets: Vec<_> = self
+            .enrollment
+            .as_ref()
+            .expect("enabled")
+            .controller
+            .targets
+            .keys()
+            .copied()
+            .collect();
+        for peer in targets {
+            // Taking one bounded intent avoids borrowing Node while driving its existing state machines.
+            let mut target = self
+                .enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .targets
+                .remove(&peer)
+                .expect("listed");
+            let result = self.reconcile(peer, &mut target, &graph, wall, now);
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .targets
+                .insert(peer, target);
+            if let Err(error) = result {
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
+        }
+        Ok(())
+    }
+    fn control_routes(&mut self, graph: &GraphSnapshot, now: u64) {
+        let own = self.id();
+        let mut routes = BTreeMap::new();
+        let mut seen = BTreeSet::from([own]);
+        let mut queue = VecDeque::from([(own, own, 0)]);
+        while let Some((at, first, depth)) = queue.pop_front() {
+            if depth >= 7 || (at != own && !graph.nodes.get(&at).is_some_and(|n| n.relay)) {
+                continue;
+            }
+            for link in &graph.links {
+                let next = if link.a == at {
+                    link.b
+                } else if link.b == at {
+                    link.a
+                } else {
+                    continue;
+                };
+                if !graph.nodes.contains_key(&next) || seen.contains(&next) {
+                    continue;
+                }
+                let first = if at == own { next } else { first };
+                if !self.links(now).contains_key(&first) {
+                    continue;
+                }
+                seen.insert(next);
+                routes.insert(next, first);
+                queue.push_back((next, first, depth + 1));
+            }
+        }
+        let prior =
+            std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.routes);
+        for (peer, next) in prior {
+            if self.routes.get(&peer) == Some(&next) {
+                self.routes.remove(&peer);
+            }
+        }
+        for (peer, next) in &routes {
+            let _ = self.set_route(*peer, *next);
+        }
+        self.enrollment.as_mut().expect("enabled").controller.routes = routes;
+    }
+    fn reconcile(
+        &mut self,
+        peer: NodeId,
+        target: &mut Target,
+        graph: &GraphSnapshot,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let epoch = self.session_epoch(peer);
+        target.paths.retain(|p| {
+            let keep = self.check_member_lease(peer, now, true).is_ok()
+                && epoch == Some(p.epoch)
+                && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
+                && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,mesh_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
+                && edges_present(&p.hops, graph);
+            if !keep {
+                self.enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .manager
+                    .invalidate(p.id, now);
+                if matches!(self.paths.phase(p.id), Some(Phase::Active | Phase::Pending)) {
+                    let _ = self.release(p.id, wall, now);
+                }
+            }
+            keep
+        });
+        if self.check_member_lease(peer, now, true).is_err() {
+            return Ok(());
+        }
+        let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer)?;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let rekey = epoch.is_some_and(|ep| {
+            target.rekey_from == Some(ep)
+                || self
+                    .sessions
+                    .get(&(peer, ep))
+                    .is_some_and(|s| s.needs_rekey(now / 1000))
+        });
+        if epoch.is_none() || rekey {
+            if now >= target.next_attempt
+                && !self
+                    .handshakes
+                    .values()
+                    .any(|h| h.peer == peer && h.mode == Mode::EndToEnd)
+            {
+                target.next_attempt = now.saturating_add(2000);
+                self.set_route(peer, plans[0].hops[1])?;
+                self.begin_session(peer, wall, now)?;
+            }
+            return Ok(());
+        }
+        let epoch = epoch.expect("checked");
+        target.rekey_from = None;
+        for p in &target.paths {
+            if let Ok(view) = self
+                .path_transport(p.id, false, now)
+                .or_else(|_| self.path_transport(p.id, true, now))
+            {
+                let manager = &mut self
+                    .enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .manager;
+                manager.ready(
+                    ReadyPath {
+                        path: p.id,
+                        peer,
+                        epoch,
+                        network: self.trust.network,
+                        transport: view.socket as u64 + 1,
+                        kind: view.kind,
+                        next_hop: view.next_hop,
+                        validated_at: now,
+                        expires_at: view.expires_at,
+                        rtt_us: 0,
+                        loss_ppm: 0,
+                    },
+                    now,
+                )?;
+                manager.prioritize(p.id, p.cost)?;
+            } else {
+                self.enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .manager
+                    .withdraw(p.id);
+            }
+        }
+        if now < target.next_attempt {
+            return Ok(());
+        }
+        for plan in plans {
+            if target.paths.len() >= 2 {
+                break;
+            }
+            if target.paths.iter().any(|p| {
+                p.hops == plan.hops
+                    || p.hops[1..p.hops.len() - 1]
+                        .iter()
+                        .any(|relay| plan.hops[1..plan.hops.len() - 1].contains(relay))
+            }) || !self.links(now).contains_key(&plan.hops[1])
+            {
+                continue;
+            }
+            target.next_attempt = now.saturating_add(2000);
+            let path = self.install(plan.hops.clone(), LEASE, wall, now)?;
+            target.paths.push(Managed {
+                id: path,
+                hops: plan.hops,
+                epoch,
+                cost: plan.cost,
+            });
+        }
+        Ok(())
+    }
+}
+fn edges_present(hops: &[NodeId], graph: &GraphSnapshot) -> bool {
+    hops.windows(2).all(|pair| {
+        graph
+            .links
+            .iter()
+            .any(|l| (l.a == pair[0] && l.b == pair[1]) || (l.b == pair[0] && l.a == pair[1]))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autonomy::tests::Lab;
+    const WALL: u64 = 1000;
+    fn packet() -> Vec<u8> {
+        let mut p = vec![0; 24];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&24u16.to_be_bytes());
+        p
+    }
+    fn flow() -> FlowKey {
+        FlowKey {
+            source: "10.0.0.1".parse().unwrap(),
+            destination: "10.0.0.2".parse().unwrap(),
+            source_port: 42,
+            destination_port: 80,
+            protocol: 17,
+        }
+    }
+    #[test]
+    fn application_demand_drives_real_noise_and_primary_standby_install_without_route_injection() {
+        let mut lab = Lab::with_relay_data(3, false);
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        let r = lab.nodes[0].id();
+        lab.nodes[1].connect_mesh(b).unwrap();
+        lab.nodes[2].connect_mesh(a).unwrap();
+        lab.pump(0, 10_000);
+        for (index, peer) in [(1, b), (2, a)] {
+            let n = &lab.nodes[index];
+            let paths = n.mesh_paths(peer, 10_000);
+            assert_eq!(
+                paths.len(),
+                2,
+                "controller={:?} stats={:?}",
+                n.mesh_controller_resources(),
+                n.stats
+            );
+            let views: Vec<_> = paths
+                .iter()
+                .map(|id| n.path_transport(*id, false, 10_000).unwrap())
+                .collect();
+            assert!(views.iter().any(|v| v.next_hop == peer));
+            assert!(views.iter().any(|v| v.next_hop == r));
+            assert_eq!(views[0].epoch, views[1].epoch);
+        }
+        assert_eq!(
+            lab.nodes[0].session_count(),
+            0,
+            "relay has no E2E business keys"
+        );
+        let selected = lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 10_000)
+            .unwrap();
+        assert_eq!(
+            selected.next_hop, b,
+            "policy priority prefers the direct route"
+        );
+        lab.pump(10_025, 10_200);
+        let got = lab.nodes[2].receive_ip().unwrap();
+        assert_eq!(got.packet, packet());
+        let epoch = got.epoch;
+        let source_epoch = lab.nodes[1].session_epoch(b).unwrap();
+        assert_eq!(epoch, source_epoch);
+        // A local direct-link loss must not revoke the target identity or the relayed standby.
+        lab.nodes[1].mark_down(b, WALL + 10, 10_200);
+        let standby = lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 10_200)
+            .unwrap();
+        assert_eq!(standby.next_hop, r);
+        lab.pump(10_225, 10_400);
+        assert_eq!(lab.nodes[2].receive_ip().unwrap().epoch, epoch);
+        assert_eq!(lab.nodes[1].session_epoch(b), Some(source_epoch));
+        assert!(lab.nodes[0].stats.forwarded > 0);
+    }
+    #[test]
+    fn unknown_intents_are_bounded_and_do_not_grant_membership_or_allocate_paths() {
+        let mut lab = Lab::new(1);
+        let n = &mut lab.nodes[0];
+        for byte in 1..=32 {
+            n.connect_mesh([byte; 32]).unwrap();
+        }
+        assert!(matches!(
+            n.connect_mesh([33; 32]),
+            Err(Error::Invalid("TARGET_RESOURCE_LIMITED"))
+        ));
+        for now in [0, 200, 400] {
+            n.poll(WALL, now).unwrap();
+        }
+        assert_eq!(n.member_count(), Some(1));
+        assert_eq!(n.resources().paths, 0);
+        assert_eq!(n.session_count(), 0);
+    }
+}
