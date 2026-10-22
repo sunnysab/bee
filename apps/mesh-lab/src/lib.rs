@@ -32,6 +32,8 @@ pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
 #[cfg(target_os = "linux")]
+pub mod journal;
+#[cfg(target_os = "linux")]
 pub mod l3;
 #[cfg(all(test, target_os = "linux"))]
 mod mtu_tests;

@@ -58,6 +58,14 @@ Link Payload：`NeighborID[32] | BootID[16] | PeerBootID[16] | NeighborNoiseHash
 
 记录Sequence必须跨相同身份重启单调。集成前实现与NodeID/NetworkID绑定的本地序号journal，使用进程级文件锁和先持久化预留区间再签发，崩溃可烧号不可重用；CONTROL持久身份的发送序号也不能悄悄重置。没有可靠journal或身份恢复条件时只能报告受控重启组件，不声称物理进程重启验收。BootID只区分运行实例，不能用随机boot逃逸旧Sequence/撤销水位。
 
+### 本地序号journal格式与租约接口
+
+Linux宿主组件`apps/mesh-lab/src/journal.rs`使用固定164B文件：`MSQ1[4] | NetworkID[32] | NodeID[32] | Slot[48] | Slot[48]`。每slot为`Generation:u64 | NextReserved:u64 | SHA256[32]`，校验域`mesh-sequence-journal-v1\0`覆盖固定前缀和两个整数。双slot都必须有效且世代相邻；任一撕裂/校验错误都失败关闭，不悄悄选择旧slot回退。初始化两个有效哨兵(1,1)/(0,1)，每次写非当前slot并sync_all后才返回独占范围，文件不增长。
+
+宿主须提供可信自有目录，file以0600创建、O_NOFOLLOW、检查owner/权限、非阻塞独占文件锁，首次创建还sync父目录；不存储/导出私钥。无可靠文件锁、I/O失败、零/过大预留、溢出、错网/错Node均拒绝；故障后该实例poison，不自动重置。恶意磁盘回滚和管理员篡改不在此本地文件完整性承诺内。
+
+`ControlSender::with_sequence_range(start..end)`只消费宿主已持久化的独占租约，范围耗尽即SEQUENCE_EXHAUSTED，不自动换回内存序号；默认构造仍保留M4临时身份行为。CONTROL与record可预留互不重叠的范围，未用号码允许烧掉，不得重用。runtime接入、身份恢复与真实进程重启仍需后续Gate，单独journal单测不能代替M5-05。
+
 ## 规划与Path控制
 
 Planner只接受已授权/已确认图：端点DATA授权、中间跳Relay授权，路径最多8个Node。先最小cost直连/多跳，再计算避开主路径内部Relay的备用路径；直连备用要排除主边而非空排除集。保留首跳可用IPv4/IPv6集合，不能为规划复制E2E Session/Counter。

@@ -20,13 +20,32 @@ pub struct Envelope {
 pub struct ControlSender {
     // shortcut: sequence is in-memory for ephemeral lab identities; persist it before reusing durable identities.
     next: u64,
+    end: u64,
 }
 impl Default for ControlSender {
     fn default() -> Self {
-        Self { next: 1 }
+        Self {
+            next: 1,
+            end: u64::MAX,
+        }
     }
 }
 impl ControlSender {
+    /// An exclusive durable reservation supplied by the host; gaps are safe, reuse is not.
+    pub fn with_sequence_range(range: std::ops::Range<u64>) -> Result<Self> {
+        if range.start == 0 || range.start >= range.end {
+            return Err(Error::Invalid("BAD_SEQUENCE_RESERVATION"));
+        }
+        Ok(Self {
+            next: range.start,
+            end: range.end,
+        })
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.end.saturating_sub(self.next)
+    }
+
     pub fn encode(
         &mut self,
         identity: &Identity,
@@ -35,6 +54,9 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
+        if self.next >= self.end {
+            return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
+        }
         let id = random::<16>()?;
         let sequence = self.next;
         self.next = self
@@ -400,5 +422,48 @@ mod binding_signature_tests {
         let epoch = frame.len() - 64 - 16;
         frame[epoch] ^= 1;
         assert!(Envelope::decode(&frame, &trust, 100).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sequence_range_tests {
+    use super::*;
+    #[test]
+    fn a_reserved_range_is_monotonic_and_never_wraps_or_refills_itself() {
+        let identity = Identity::generate().unwrap();
+        let mut trust = Trust::new([1; 32]);
+        trust.add(identity.public(), true, true);
+        let payload = Payload::Commit {
+            path: [3; 16],
+            generation: 1,
+        };
+        let mut sender = ControlSender::with_sequence_range(10..12).unwrap();
+        for sequence in [10, 11] {
+            let frame = sender
+                .encode(&identity, trust.network, [2; 32], &payload, 100)
+                .unwrap();
+            assert_eq!(
+                Envelope::decode(&frame, &trust, 100).unwrap().sequence,
+                sequence
+            );
+        }
+        assert_eq!(sender.remaining(), 0);
+        assert!(matches!(
+            sender.encode(&identity, trust.network, [2; 32], &payload, 100),
+            Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+        ));
+        assert!(ControlSender::with_sequence_range(0..1).is_err());
+        assert!(ControlSender::with_sequence_range(1..1).is_err());
+        let mut exhausted = ControlSender::with_sequence_range((u64::MAX - 1)..u64::MAX).unwrap();
+        assert!(
+            exhausted
+                .encode(&identity, trust.network, [2; 32], &payload, 100)
+                .is_ok()
+        );
+        assert!(
+            exhausted
+                .encode(&identity, trust.network, [2; 32], &payload, 100)
+                .is_err()
+        );
     }
 }
