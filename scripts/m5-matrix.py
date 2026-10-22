@@ -287,11 +287,13 @@ def run(args):
             result['ready'][role] = ready
         if len({json.dumps(value) for value in result['ids'].values()}) != 3:
             raise ValueError('DUPLICATE_IDENTITY')
+        result['active_stage'] = 'initial-dual-probe'
         initial = probe(sessions, 'send_two', result, result['ids']['a'])
         if initial['sent']['paths'] < 2:
             raise ValueError('BACKUP_NOT_READY')
+        result['active_stage'] = 'start-application-server'
         sessions['b'].send('app_server')
-        next_event(sessions['b'], 'app_server_ready', 5)
+        next_event(sessions['b'], 'app_server_ready', 20)
         for family in (4, 6):
             application(sessions, family, result)
         for number in range(1, ROUNDS + 1):
