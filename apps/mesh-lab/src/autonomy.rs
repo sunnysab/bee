@@ -310,25 +310,13 @@ impl Node {
         {
             return Ok(());
         }
-        if let Body::Node {
-            ticket,
-            boot,
-            endpoints,
-            ..
-        } = &record.body
-        {
+        if let Body::Node { ticket, boot, .. } = &record.body {
             let ticket = Ticket::decode(ticket)?;
             if ticket.claims.subject != record.public {
                 return Err(Error::Invalid("TICKET_SUBJECT_MISMATCH"));
             }
-            // Bad scopes/self aliases cannot turn signed public hints into local dial targets.
-            let own = self.addresses()?;
-            if endpoints
-                .iter()
-                .any(|h| own.contains(&h.address) || !self.scope.permits_address(h.address.ip()))
-            {
-                return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
-            }
+            // Signed Node facts stay valid when another NAT uses the same private tuple.
+            // Scope/self aliases are filtered only from the local dial directory below.
             let s = &self.enrollment.as_ref().expect("enabled").autonomy;
             let old_boot = s.topology.known_boot(&id);
             let old_hop = s.observed_hops.get(&id).copied();
@@ -344,6 +332,7 @@ impl Node {
             }
         }
         let observed_hop = self.neighbor_epoch(id);
+        let own = self.addresses()?;
         let e = self
             .enrollment
             .as_mut()
@@ -372,7 +361,13 @@ impl Node {
                     peer: id,
                     sequence: record.sequence,
                     expires: record.expires,
-                    hints: endpoints.clone(),
+                    hints: endpoints
+                        .iter()
+                        .filter(|h| {
+                            !own.contains(&h.address) && self.scope.permits_address(h.address.ip())
+                        })
+                        .cloned()
+                        .collect(),
                 },
                 &e.members,
                 wall,
@@ -1265,5 +1260,54 @@ pub(crate) mod tests {
         assert!(reopened.admit_member_ticket(latest, WALL + 1, 2).unwrap());
         assert!(!reopened.trust.member(&peer).unwrap().relay);
         assert!(reopened.neighbor_epoch(peer).is_none());
+    }
+    #[test]
+    fn colliding_private_tuple_is_not_identity_and_never_becomes_a_local_dial_target() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let ingress = lab.nodes[1].id();
+        let stranger = Identity::generate().unwrap();
+        let ticket = grant(&lab.root, stranger.public(), 1, false);
+        let own = lab.nodes[0].addresses().unwrap()[0];
+        let record = Record::sign(
+            Body::Node {
+                noise_static: [3; 32],
+                boot: [4; 16],
+                features: 0,
+                relay: true,
+                ticket: ticket.encode().unwrap(),
+                endpoints: vec![EndpointHint {
+                    address: own,
+                    transport: TransportKind::Udp4,
+                    priority: 0,
+                }],
+            },
+            &stranger,
+            [7; 32],
+            1,
+            WALL + 1,
+            WALL + 21,
+        )
+        .unwrap();
+        lab.nodes[0]
+            .receive_autonomy(ingress, &record.encode().unwrap(), WALL + 1, 1000)
+            .unwrap();
+        assert!(
+            lab.nodes[0]
+                .mesh_topology(WALL + 1, 1000)
+                .unwrap()
+                .nodes
+                .contains_key(&stranger.id())
+        );
+        assert!(lab.nodes[0].neighbor_epoch(stranger.id()).is_none());
+        let exclude = BTreeSet::from([lab.nodes[0].id(), ingress]);
+        let next = lab.nodes[0]
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .directory
+            .next_attempt_excluding(1000, &exclude);
+        assert!(next.is_none());
     }
 }

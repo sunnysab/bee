@@ -117,3 +117,6 @@ M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后�
 选择策略的图cost通过Manager独立prioritize参数表达，不伪装成测得RTT；没有实测质量时rtt/loss为0占位，不对外声称0延迟/0丢包。原质量滞回和200ms流迁移冷却保留，默认priority=0不影响M4。保留仍有效的已装路径，不为每次远端cost抖动重新建路；新增备用与当前路径内部Relay必须不重叠。无隐式重试已加密/部分发送的业务帧，失败可在下一次应用发送选择另一路。
 
 M5的本地邻接故障只使本地相邻段所用Path失效，不把“失去到B的直连”误作“撤销B身份”而杀死经R到B的备用。成员撤权仍使所有包含该身份的Path失效。默认M4 mark_down的旧行为不变。Hop Epoch更换必须退休绑定旧Hop Epoch的受管Path，不能让其阻挡新建。E2E换钥调度只读取原REKEY_SECS/PACKETS边界，reserve仍是唯一Counter裁决者，旧路径/Session不复制、Counter不归零。新增Controller/Manager/flow/临时规划预留1MiB，实际计数可查询。
+
+
+NAT下不同身份可以有相同私有IP:Port。接收已签Node Record时，不能因其中一个Hint等于本机tuple就丢弃该身份/Boot事实；原始签名对象保持不变，仅在写入本地Directory时过滤self alias与超出NetScope的Hint，不产生拨号信用或活邻接。这不放宽签名/Authority/版本/Graph双向Link门禁。
