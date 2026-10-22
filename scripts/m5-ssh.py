@@ -426,7 +426,8 @@ def actor_script(host):
         'printf', "'%s\\n'", '"$$"', '>',
         shlex.quote(remote_dir + '/actor.pid'), '&&',
         'exec', 'env', '-u', 'MESH_M5_FIXTURE_DIR', '-u', 'MESH_M5_NETNS_PENDING',
-        '-u', 'MESH_M5_NAT_CELL', '-u', 'MESH_DURABLE_BOOTSTRAP', *environment,
+        '-u', 'MESH_M5_NAT_CELL', '-u', 'MESH_DURABLE_BOOTSTRAP',
+        '-u', 'MESH_M5_PHYSICAL_TEST', '-u', 'MESH_M5_BUSINESS_PID', '-u', 'MESH_M5_BUSINESS_INODE', *environment,
         shlex.quote(host['_remote_binary']),
         '--exact', 'durable_process_actor', '--nocapture', '--test-threads=1'])
 
@@ -1230,7 +1231,8 @@ def self_checks():
             assert forbidden not in script, (forbidden, script)
     actor = scripts[0]
     words = shlex.split(actor)
-    for name in ('MESH_M5_FIXTURE_DIR', 'MESH_M5_NETNS_PENDING', 'MESH_M5_NAT_CELL', 'MESH_DURABLE_BOOTSTRAP'):
+    for name in ('MESH_M5_FIXTURE_DIR', 'MESH_M5_NETNS_PENDING', 'MESH_M5_NAT_CELL', 'MESH_DURABLE_BOOTSTRAP',
+                 'MESH_M5_PHYSICAL_TEST', 'MESH_M5_BUSINESS_PID', 'MESH_M5_BUSINESS_INODE'):
         assert any(words[i:i + 2] == ['-u', name] for i in range(len(words) - 1))
         assert not any(word.startswith(name + '=') for word in words)
     for required in ('MESH_DURABLE_CHILD=b', 'MESH_DURABLE_DIR=/tmp/bee-m5-ssh-',

@@ -70,6 +70,43 @@ impl Tun {
         })
     }
 
+    /// Opens a nonpersistent TUN in a verified live sibling owned by this harness's parent.
+    /// The caller must keep that child alive and configure routes only in its namespace.
+    pub fn open_in_owned_namespace(pid: u32, inode: u64, name: &str) -> Result<Self> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        check_name(name)?;
+        let uid_map = fs::read_to_string("/proc/self/uid_map")?;
+        if uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
+            return Err(Error::Invalid("OWNED_USER_NAMESPACE_REQUIRED"));
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        // SAFETY: getppid has no arguments or memory safety requirements.
+        let parent = unsafe { libc::getppid() }.to_string();
+        if !status
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["PPid:", &parent])
+            || std::fs::read_to_string(format!("/proc/{pid}/uid_map"))? != uid_map
+        {
+            return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
+        }
+        let ns = File::open(format!("/proc/{pid}/ns/net"))?;
+        if ns.metadata()?.ino() != inode
+            || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
+        {
+            return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
+        }
+        let name = name.to_owned();
+        std::thread::spawn(move || {
+            // SAFETY: only this new thread enters the verified owned namespace and exits after opening its fd.
+            if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Tun::open(&name)?)
+        })
+        .join()
+        .map_err(|_| Error::Invalid("TUN_THREAD_FAILED"))?
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

@@ -209,6 +209,8 @@ pub struct Stats {
 pub struct Received {
     /// Index of the actual receiving UDP socket, not inferred from the inner packet.
     pub socket: usize,
+    /// Authenticated immediate Neighbor of the final datagram (last fragment if reassembled).
+    pub ingress: NodeId,
     pub peer: NodeId,
     pub epoch: EpochId,
     pub packet: Vec<u8>,
@@ -2563,6 +2565,7 @@ impl Node {
                         };
                         self.inbox.push_back(Received {
                             socket: socket_index,
+                            ingress: peer,
                             peer: source,
                             epoch,
                             packet,

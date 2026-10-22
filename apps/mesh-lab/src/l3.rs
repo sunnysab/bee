@@ -7,20 +7,13 @@ use mesh_core::{
 };
 use serde_json::json;
 use std::{
-    fs::File,
     io::{BufRead, Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::MetadataExt,
     sync::mpsc,
     time::{Duration, Instant},
 };
 const WALL: u64 = 1_800_000_000;
 
 fn isolated_tun(side: &str) -> Result<Tun> {
-    let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
-    if uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
-        return Err(Error::Invalid("OWNED_USER_NAMESPACE_REQUIRED"));
-    }
     let pid: u32 = std::env::var(format!("MESH_L3_{side}_PID"))
         .ok()
         .and_then(|s| s.parse().ok())
@@ -29,31 +22,7 @@ fn isolated_tun(side: &str) -> Result<Tun> {
         .ok()
         .and_then(|s| s.parse().ok())
         .ok_or(Error::Invalid("TUN_NAMESPACE_REQUIRED"))?;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-    // SAFETY: getppid has no arguments or memory safety requirements.
-    let parent = unsafe { libc::getppid() }.to_string();
-    if !status
-        .lines()
-        .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["PPid:", &parent])
-        || std::fs::read_to_string(format!("/proc/{pid}/uid_map"))? != uid_map
-    {
-        return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
-    }
-    let ns = File::open(format!("/proc/{pid}/ns/net"))?;
-    if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
-    {
-        return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
-    }
-    std::thread::spawn(move || {
-        // SAFETY: ns owns a verified netns descriptor. Only this new thread changes namespace;
-        // it exits after creating the nonpersistent TUN and returns its owned fd to the parent.
-        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(Tun::open("mesh0")?)
-    })
-    .join()
-    .map_err(|_| Error::Invalid("TUN_THREAD_FAILED"))?
+    Tun::open_in_owned_namespace(pid, inode, "mesh0")
 }
 
 fn pump(nodes: &mut [Node], start: Instant) -> Result<()> {

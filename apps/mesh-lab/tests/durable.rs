@@ -15,6 +15,9 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[path = "support/business.rs"]
+mod business;
+
 fn wall() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,6 +129,12 @@ fn durable_process_actor() {
         assert_eq!(command_line(&mut input).unwrap().trim(), "network_ready");
     }
     let start = Instant::now();
+    let physical = std::env::var("MESH_M5_PHYSICAL_TEST").as_deref() == Ok("1");
+    let mut bridge = if physical && role != "r1" {
+        Some(business::Bridge::open(&role).unwrap())
+    } else {
+        None
+    };
     let peer_role = if role == "a" { "b" } else { "a" };
     let own = ticket(&dir, &role);
     let other = ticket(&dir, peer_role);
@@ -178,21 +187,24 @@ fn durable_process_actor() {
         )
         .unwrap();
     }
-    if role == "b" {
+    if role == "b" || (physical && role == "a") {
         n.connect_mesh(peer).unwrap();
     }
     n.poll(wall(), 0).unwrap();
     let sequence = n.next_record_sequence().unwrap();
     emit(
-        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence}),
+        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence,"boot":n.mesh_topology(wall(),0).and_then(|g|g.nodes.get(&n.id()).map(|v|v.boot)),"physical":physical,"tun":bridge.as_ref().map(business::Bridge::status)}),
     );
     let (tx, rx) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(std::io::stdin());
         while let Some(line) = command_line(&mut reader) {
             if tx.send(line).is_err() {
-                break;
+                return;
             }
+        }
+        if physical {
+            let _ = tx.send("stop\n".into());
         }
     });
     let mut send = false;
@@ -202,7 +214,7 @@ fn durable_process_actor() {
     let mut await_path = None;
     let mut last_path = None;
     let mut completed_probes = 0u32;
-    while start.elapsed() < Duration::from_secs(240) {
+    while start.elapsed() < Duration::from_secs(if physical { 1200 } else { 240 }) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
         while let Ok(cmd) = rx.try_recv() {
@@ -222,7 +234,7 @@ fn durable_process_actor() {
                     let graph = n.mesh_topology(wall(), now).unwrap();
                     emit(json!({"event":"status","sessions":n.session_count(),
                     "paths":n.mesh_paths(peer,now).len(),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
-                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors}));
+                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"tun":bridge.as_ref().map(business::Bridge::status),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer))}));
                 }
                 "recover" => {
                     await_epoch = n.session_epoch(peer);
@@ -271,7 +283,7 @@ fn durable_process_actor() {
                     last_path = Some(selected.path);
                     completed_probes = probe;
                     emit(
-                        json!({"event":"sent","epoch":selected.epoch,"next_hop":selected.next_hop,"paths":n.mesh_paths(peer,now).len(),"probe":probe}),
+                        json!({"event":"sent","epoch":selected.epoch,"path":selected.path,"next_hop":selected.next_hop,"paths":n.mesh_paths(peer,now).len(),"probe":probe}),
                     );
                     send = false;
                 }
@@ -280,10 +292,25 @@ fn durable_process_actor() {
                 Err(error) => panic!("business send failed: {error}"),
             }
         }
+        if let Some(tun) = bridge.as_mut() {
+            tun.ingress(&mut n, peer, now).unwrap();
+        }
         while let Some(received) = n.receive_ip() {
-            emit(
-                json!({"event":"received","epoch":received.epoch,"peer":received.peer,"probe":actor_probe(&received.packet)}),
-            );
+            if physical && actor_probe(&received.packet).is_none() {
+                assert_eq!(
+                    received.peer, peer,
+                    "only the configured business identity may enter TUN"
+                );
+                bridge
+                    .as_mut()
+                    .expect("Relay never delivers business IP")
+                    .deliver(received.ingress, &received.packet)
+                    .unwrap();
+            } else {
+                emit(
+                    json!({"event":"received","epoch":received.epoch,"peer":received.peer,"ingress":received.ingress,"probe":actor_probe(&received.packet)}),
+                );
+            }
         }
         if attempt.is_some_and(|until| now >= until) {
             emit(
@@ -826,6 +853,13 @@ fn public_probe_numbers_correlate_actual_actor_delivery_without_logging_payload(
         let got = receiver.next("received");
         assert_eq!(sent["probe"], probe);
         assert_eq!(got["probe"], probe);
+        assert_eq!(
+            got["ingress"],
+            json!(mesh_core::identity::node_id(
+                &ticket(&temp.0, "b").claims.subject
+            ))
+        );
+
         assert_eq!(sent["epoch"], got["epoch"]);
         if let Some(prior) = epoch {
             assert_eq!(sent["epoch"], prior);
