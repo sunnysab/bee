@@ -1,6 +1,6 @@
 # ADR-0016：M5 双向初始 E2E Noise 的确定性消解
 
-状态：真实失败与本地红绿回归已核验，限定代码补审进行中；物理重启验收仍失败，不能代记 PASS。M4 正式结项不重开。
+状态：真实失败与本地红绿回归已核验，限定代码补审PASS_COMPONENT、P0/P1=0；物理重启验收仍失败，不能代记 PASS。M4 正式结项不重开。
 
 ## 问题与事实
 
@@ -30,3 +30,5 @@
 父先加确定性交叉 begin_session 单测：修复前两个 Epoch 不等红灯，修复后单 Epoch 且各 1 Session 绿灯；另验证已有 responder/split 标记不被删除。本地三进程/双 TUN/带抖动最小重启诊断由红转绿，全部 mesh-lab lib 193 普通测试通过（6 ignored 本轮未执行，不混同历史 Gate 实跑），workspace clippy all-targets -D warnings 通过。
 
 原物理第 3 轮失败、无抖动成功诊断和带抖动失败/修复后成功均保存；受影响物理重启十轮须补审通过后在修复源码重新执行，不能覆盖旧失败。已完成的物理黑洞十轮不会为本补审/文档重复运行；其输入/crypto ABI 未改，证据仍绑定原源码范围。
+
+补审保留P2：新的不同HandshakeID在旧responder尚未完成/过期前会BUSY，这是不取消responder的原保护取舍，最多原HALF_OPEN_TTL/维护窗口，不是永久互等。same-id重传沿原response cache。所谓“step2已consume却expected_epoch仍None可被取消”的中间状态对网络不可观察：SIGNAL2/3在同一处理函数finish后立即设置expected_epoch再返回，没有跨事件loop暴露窗口。父不为该推测放宽split/responder保护。
