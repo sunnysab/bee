@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Install and wait-for-READY budget in local monotonic seconds.
 pub const INSTALL_TIMEOUT: u64 = 10;
+pub mod routing;
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
