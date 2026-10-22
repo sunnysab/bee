@@ -66,7 +66,7 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 - 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
 - 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片和TCP/TLS实验组件，[M4稳定化必要Gate现已全部PASS](docs/m4-stabilization.md)，原停工与失败证据保留；尚无产品级自动拓扑/Gossip、WSS、动态PMTUD、DNS/服务/联邦或单流聚合。
 - 默认UDP预算仍1200B；隔离M4组件已验证1280B IPv6 inner在underlay1280下通过端到端分片传输，稳定化后的完整受控M4验收已通过，仍非公网许可。
-- 路径表保留有界 tombstone 防迟到状态复活；本轮长时间大量创建路径到达上限会明确失败，而非静默重用。持续运行/压测前需要有证据的 tombstone 清理策略。
+- 默认M4路径表保留有界tombstone，满时明确失败而非静默重用；M5 opt-in已按ADR0010加入源配额、双钟/签名窗口/Label引用与replay floor门禁的退休策略，不能借此缩短Label隔离。
 - 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
 
 每次提交前执行 fmt、check、clippy 和相关测试；依赖大版本升级须重跑所有加密与 wire vectors。
@@ -106,8 +106,10 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 稳定化修复保留了已有数据链路：实际出口MTU绑定socket/remote，缺邻接仍NO_NEIGHBOR，TLS替换显式区分wall/monotonic；新源码G-S1、376普通测试、全部6个ignored、4×20k ASan/fuzz、真实十轮与独立静态复核均通过。复跑完整门禁和限制见[M4稳定化说明](docs/m4-stabilization.md)。该次M4稳定化不包含M5，两个公网许可仍false。后续M5已进入组件阶段，见下节。
 
 
-## M5 自治组网：进行中
+## M5 自治组网：本地验证已推进，完整验收仍阻塞
 
-[阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件PASS和完整Mesh Gate。已实现Authority Ticket与Cookie/签名持有者证明后的Bootstrap入网、持久序号租约、签名拓扑和双向Link库、有界主备规划器，以及M5 opt-in的Path源配额/防重放安全退休；默认M4模式保留。组件检查点与独立静态补审通过，不代表自治完成。
+[阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件、本地安全Gate和物理验收。已实现Authority Ticket、可信Bootstrap、运行时Gossip/反熵、真实双向Link、自动双栈发现与认证、Planner→Noise→Installer/READY/PathManager自动主备、持久身份/接收授权floor和进程恢复，默认M4模式保留。
 
-运行时Gossip/反熵、UDP自动发现与自动Path控制器已接通，并通过本地实际UDP集成；新socket/Boot的本地重入网也已验证。当前在做runtime增量独立审查；真实进程恢复、持久接收水位、真实10轮NAT/Relay故障与完整M5 Gate尚未闭环。三物理机验收缺目标与授权，保持BLOCKED；[预检工具](docs/m5-physical.md)默认不连接任何机器，namespace不能替代物理机。公网两个许可仍false，未进入M6。
+本地已实际执行发送进程崩溃十轮，以及四真实进程/四独立namespace/内核IPv4 NAT下Relay故障十轮；自动恢复不靠手工Overlay路由或Label，主备共用业务Epoch/Counter，Relay无业务Session。483普通测试、全部7个ignored、14安全场景及5×20k ASan fuzz通过，最后NAT/双栈增量独立审查尚待返回；不能将此前组件PASS代签最终Gate。
+
+三物理机仍缺目标与授权，整体BLOCKED；[物理预检](docs/m5-physical.md)默认不连接机器，namespace不能替代物理机。IPv6 NAT及大图/长期性能也未由本地结果外推。公网两个许可仍false，未进入M6。
