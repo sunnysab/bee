@@ -28,9 +28,9 @@ WORK_PROXY = ('ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oUpdateHostKeys=
 
 
 def with_work_jump(argv, target):
-    options = []
+    options = ['-oForwardAgent=no', '-oConnectTimeout=15', '-oServerAliveInterval=5', '-oServerAliveCountMax=2']
     if SSH_CONTROL is not None:
-        options += ['-oControlMaster=auto', '-oControlPersist=30', '-oControlPath=' + SSH_CONTROL + '/%C']
+        options += ['-oControlMaster=auto', '-oControlPersist=1200', '-oControlPath=' + SSH_CONTROL + '/%C']
     if WORK_JUMP and target == 'work':
         options += ['-oProxyCommand=' + WORK_PROXY, '-oForwardAgent=no']
     return [argv[0], *options, *argv[1:]]
@@ -50,7 +50,7 @@ def until(seconds):
     return min(RUN_DEADLINE, time.monotonic() + seconds)
 
 
-def command(host, script, seconds=10):
+def command(host, script, seconds=30):
     return BASE.run_command(ssh_argv(host['ssh_target'], script), host['role'], until(seconds), 2)[0]
 
 
@@ -231,6 +231,10 @@ def run(args):
     result['ssh_connection_reuse'] = True
     try:
         for role in BASE.ROLES:
+            result['active_stage'] = 'ssh-readiness:' + role
+            if command(hosts[role], 'printf M5_SSH_READY', 30) != b'M5_SSH_READY':
+                raise ValueError('SSH_READINESS')
+        for role in BASE.ROLES:
             host = hosts[role]
             directory = host['directory'] = f'/tmp/bee-m5-physical-{nonce}-{role}'
             result['hosts'].append({'role': role, 'ssh_target': host['ssh_target'], 'directory': directory, 'bind': host['bind']})
@@ -396,7 +400,7 @@ def run(args):
                 argv = ssh_argv(host['ssh_target'], 'true')[:-2] + ['-O', 'exit', host['ssh_target']]
                 BASE.run_command(argv, 'close-owned-ssh-control', time.monotonic() + 5, 1)
             except BASE.Stage:
-                pass  # No master may have been established; ControlPersist bounds any lost owner to 30s idle.
+                pass  # No master may have been established; ControlPersist bounds a lost local owner to the same finite test lifetime.
         transport.cleanup()
         SSH_CONTROL = None
         for sig, handler in previous.items():
@@ -425,7 +429,7 @@ def self_test():
         assert all(not word.startswith('-oProxyCommand=') for word in ssh_argv('work', 'true'))
         SSH_CONTROL = '/tmp/owned-selftest-control'
         assert '-oControlPath=/tmp/owned-selftest-control/%C' in ssh_argv('work', 'true')
-        assert '-oControlPersist=30' in scp_argv('work', '/tmp/public', '/tmp/owned/public')
+        assert '-oControlPersist=1200' in scp_argv('work', '/tmp/public', '/tmp/owned/public')
         SSH_CONTROL = prior_control
 
         assert time.monotonic() < until(1) <= time.monotonic() + 1
