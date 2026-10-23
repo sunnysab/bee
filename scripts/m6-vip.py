@@ -373,7 +373,7 @@ def wait_until(check, description, timeout=15):
 
 
 class Actor:
-    def __init__(self, args, directory, name):
+    def __init__(self, args, directory, name, pass_fds=()):
         self.name = name
         self.lines = queue.Queue(64)
         self.output = []
@@ -384,6 +384,7 @@ class Actor:
             stdout=subprocess.PIPE,
             stderr=self.stderr,
             text=True,
+            pass_fds=pass_fds,
             bufsize=1,
         )
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -521,7 +522,7 @@ def finish_cleanup(actors, fixture, work, output, report):
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def execute(binary, output, ipv6=False):
+def execute(binary, output, ipv6=False, scenario=None):
     if Path('/proc/self/uid_map').read_text().split() == ['0', '0', '4294967295']:
         raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -588,6 +589,8 @@ def execute(binary, output, ipv6=False):
                 'duration_seconds': DEADLINE,
                 'bootstraps': [],
             }
+            if scenario is not None:
+                config['exposure_enabled'] = index == 0
             if index:
                 config['bootstraps'] = [
                     {
@@ -714,169 +717,195 @@ def execute(binary, output, ipv6=False):
 
         candidates = wait_until(two_candidates, 'two signed instance candidates')
         report['cases']['signed_registry'] = candidates
-        checked(
-            ns_command(
-                keepers[0],
-                'ip',
-                *(['-6'] if ipv6 else []),
-                'address',
-                'add',
-                service[vip_key] + ('/128' if ipv6 else '/32'),
-                'dev',
-                'lo',
-                *(['nodad'] if ipv6 else []),
+        if scenario is not None:
+            scenario(
+                {
+                    'running': running,
+                    'keepers': keepers,
+                    'public': public,
+                    'actors': actors,
+                    'output': output,
+                    'work': work,
+                    'report': report,
+                    'binary': binary,
+                }
             )
-        )
-        report['cases']['vip_listener'] = running[0].command(
-            {'op': 'proxy', 'service': sid, 'ipv6': ipv6}, 'proxy'
-        )
-
-        def proxy_status():
-            return running[0].command(
-                {'op': 'proxy_status', 'service': sid}, 'proxy_status'
-            )
-
-        def spawn_case(name):
-            actor = Actor(
+        else:
+            checked(
                 ns_command(
                     keepers[0],
-                    sys.executable,
-                    '-B',
-                    script,
-                    '--case',
-                    name,
-                    service[vip_key],
-                    str(service['port']),
+                    'ip',
+                    *(['-6'] if ipv6 else []),
+                    'address',
+                    'add',
+                    service[vip_key] + ('/128' if ipv6 else '/32'),
+                    'dev',
+                    'lo',
+                    *(['nodad'] if ipv6 else []),
+                )
+            )
+            report['cases']['vip_listener'] = running[0].command(
+                {'op': 'proxy', 'service': sid, 'ipv6': ipv6}, 'proxy'
+            )
+
+            def proxy_status():
+                return running[0].command(
+                    {'op': 'proxy_status', 'service': sid}, 'proxy_status'
+                )
+
+            def spawn_case(name):
+                actor = Actor(
+                    ns_command(
+                        keepers[0],
+                        sys.executable,
+                        '-B',
+                        script,
+                        '--case',
+                        name,
+                        service[vip_key],
+                        str(service['port']),
+                    ),
+                    output,
+                    'client-' + name,
+                )
+                actors.append(actor)
+                return actor
+
+            probe_start = time.monotonic()
+            wait_until(
+                lambda: (
+                    time.monotonic() - probe_start >= 3
+                    and proxy_status()['healthy'] == 2
                 ),
-                output,
-                'client-' + name,
+                'both real local TCP probes settled',
             )
-            actors.append(actor)
-            return actor
-
-        probe_start = time.monotonic()
-        wait_until(
-            lambda: (
-                time.monotonic() - probe_start >= 3 and proxy_status()['healthy'] == 2
-            ),
-            'both real local TCP probes settled',
-        )
-        long_started = time.monotonic()
-        long = spawn_case('long')
-        opened = long.wait('long_open')
-        report['cases']['long_open'] = opened
-        short = json.loads(
-            checked(
-                ns_command(
-                    keepers[0],
-                    sys.executable,
-                    '-B',
-                    script,
-                    '--client',
-                    service[vip_key],
-                    str(service['port']),
-                    '20',
-                    '4096',
+            long_started = time.monotonic()
+            long = spawn_case('long')
+            opened = long.wait('long_open')
+            report['cases']['long_open'] = opened
+            short = json.loads(
+                checked(
+                    ns_command(
+                        keepers[0],
+                        sys.executable,
+                        '-B',
+                        script,
+                        '--client',
+                        service[vip_key],
+                        str(service['port']),
+                        '20',
+                        '4096',
+                    )
                 )
             )
-        )
-        report['cases']['vip20'] = short
-        report['cases']['after_vip20'] = proxy_status()
-        require(
-            len(short) == 20
-            and {row['backend'] for row in short} == {'backend-1', 'backend-2'},
-            'VIP20_BACKEND_COVERAGE',
-        )
-        require(
-            all(short[i]['backend'] != short[i + 1]['backend'] for i in range(19)),
-            'VIP20_ROUND_ROBIN',
-        )
-        report['cases']['vip20'] = short
-        wait_until(
-            lambda: time.monotonic() - long_started >= 2.5,
-            'long connection spans control lease renewals',
-        )
-        report['cases']['long_done'] = long.command({'finish': True}, 'long_done')
-        require(
-            report['cases']['long_done']['backend'] == opened['backend'],
-            'LONG_BACKEND_CHANGED',
-        )
-        wait_until(
-            lambda: proxy_status()['active'] == 0, 'completed connections drained'
-        )
-        report['cases']['large_file_fin'] = json.loads(
-            checked(
-                ns_command(
-                    keepers[0],
-                    sys.executable,
-                    '-B',
-                    script,
-                    '--client',
-                    service[vip_key],
-                    str(service['port']),
-                    '1',
-                    str(4 * 1024 * 1024),
+            report['cases']['vip20'] = short
+            report['cases']['after_vip20'] = proxy_status()
+            require(
+                len(short) == 20
+                and {row['backend'] for row in short} == {'backend-1', 'backend-2'},
+                'VIP20_BACKEND_COVERAGE',
+            )
+            require(
+                all(short[i]['backend'] != short[i + 1]['backend'] for i in range(19)),
+                'VIP20_ROUND_ROBIN',
+            )
+            report['cases']['vip20'] = short
+            wait_until(
+                lambda: time.monotonic() - long_started >= 2.5,
+                'long connection spans control lease renewals',
+            )
+            report['cases']['long_done'] = long.command({'finish': True}, 'long_done')
+            require(
+                report['cases']['long_done']['backend'] == opened['backend'],
+                'LONG_BACKEND_CHANGED',
+            )
+            wait_until(
+                lambda: proxy_status()['active'] == 0, 'completed connections drained'
+            )
+            report['cases']['large_file_fin'] = json.loads(
+                checked(
+                    ns_command(
+                        keepers[0],
+                        sys.executable,
+                        '-B',
+                        script,
+                        '--client',
+                        service[vip_key],
+                        str(service['port']),
+                        '1',
+                        str(4 * 1024 * 1024),
+                    )
                 )
             )
-        )
-        backpressure = spawn_case('backpressure')
-        report['cases']['backpressure'] = backpressure.wait('backpressure', timeout=45)
-        wait_until(
-            lambda: proxy_status()['active'] == 0, 'backpressure connection drained'
-        )
-        idle = spawn_case('idle')
-        report['cases']['idle'] = idle.wait('idle_closed', timeout=40)
-        wait_until(lambda: proxy_status()['active'] == 0, 'idle connection drained')
-        rst = spawn_case('rst')
-        report['cases']['rst'] = rst.wait('rst_sent')
-        wait_until(lambda: proxy_status()['active'] == 0, 'RST reclaimed')
-        limited = spawn_case('resources')
-        report['cases']['limit'] = limited.wait('limit_reached')
-        wait_until(
-            lambda: proxy_status()['active'] == 16, '16 accepted connections accounted'
-        )
-        report['cases']['at_limit'] = proxy_status()
-        require(report['cases']['at_limit']['active'] == 16, 'LIMIT_ACTIVE_MISMATCH')
-        limited.command({'close': True}, 'limit_closed')
-        wait_until(lambda: proxy_status()['active'] == 0, 'limit connections drained')
-        fault = spawn_case('fault')
-        opened_fault = fault.wait('long_open')
-        report['cases']['before_fault'] = opened_fault
-        killed = next(
-            actor for actor in actors if actor.name == opened_fault['backend']
-        )
-        killed.process.terminate()
-        killed.process.wait(timeout=5)
-        report['cases']['existing_fault'] = fault.command(
-            {'finish': True}, 'fault_observed'
-        )
-        wait_until(lambda: proxy_status()['healthy'] == 1, 'failed backend excluded')
-        wait_until(lambda: proxy_status()['active'] == 0, 'fault connection reclaimed')
-        after = json.loads(
-            checked(
-                ns_command(
-                    keepers[0],
-                    sys.executable,
-                    '-B',
-                    script,
-                    '--client',
-                    service[vip_key],
-                    str(service['port']),
-                    '5',
-                    '4096',
+            backpressure = spawn_case('backpressure')
+            report['cases']['backpressure'] = backpressure.wait(
+                'backpressure', timeout=45
+            )
+            wait_until(
+                lambda: proxy_status()['active'] == 0, 'backpressure connection drained'
+            )
+            idle = spawn_case('idle')
+            report['cases']['idle'] = idle.wait('idle_closed', timeout=40)
+            wait_until(lambda: proxy_status()['active'] == 0, 'idle connection drained')
+            rst = spawn_case('rst')
+            report['cases']['rst'] = rst.wait('rst_sent')
+            wait_until(lambda: proxy_status()['active'] == 0, 'RST reclaimed')
+            limited = spawn_case('resources')
+            report['cases']['limit'] = limited.wait('limit_reached')
+            wait_until(
+                lambda: proxy_status()['active'] == 16,
+                '16 accepted connections accounted',
+            )
+            report['cases']['at_limit'] = proxy_status()
+            require(
+                report['cases']['at_limit']['active'] == 16, 'LIMIT_ACTIVE_MISMATCH'
+            )
+            limited.command({'close': True}, 'limit_closed')
+            wait_until(
+                lambda: proxy_status()['active'] == 0, 'limit connections drained'
+            )
+            fault = spawn_case('fault')
+            opened_fault = fault.wait('long_open')
+            report['cases']['before_fault'] = opened_fault
+            killed = next(
+                actor for actor in actors if actor.name == opened_fault['backend']
+            )
+            killed.process.terminate()
+            killed.process.wait(timeout=5)
+            report['cases']['existing_fault'] = fault.command(
+                {'finish': True}, 'fault_observed'
+            )
+            wait_until(
+                lambda: proxy_status()['healthy'] == 1, 'failed backend excluded'
+            )
+            wait_until(
+                lambda: proxy_status()['active'] == 0, 'fault connection reclaimed'
+            )
+            after = json.loads(
+                checked(
+                    ns_command(
+                        keepers[0],
+                        sys.executable,
+                        '-B',
+                        script,
+                        '--client',
+                        service[vip_key],
+                        str(service['port']),
+                        '5',
+                        '4096',
+                    )
                 )
             )
-        )
-        require(
-            all(row['backend'] != opened_fault['backend'] for row in after),
-            'FAILED_BACKEND_REUSED',
-        )
-        report['cases']['new_after_fault'] = after
-        wait_until(
-            lambda: proxy_status()['active'] == 0,
-            'final application connections drained',
-        )
-        report['cases']['proxy_final'] = proxy_status()
+            require(
+                all(row['backend'] != opened_fault['backend'] for row in after),
+                'FAILED_BACKEND_REUSED',
+            )
+            report['cases']['new_after_fault'] = after
+            wait_until(
+                lambda: proxy_status()['active'] == 0,
+                'final application connections drained',
+            )
+            report['cases']['proxy_final'] = proxy_status()
 
         report['members'] = [
             {
@@ -887,7 +916,11 @@ def execute(binary, output, ipv6=False):
             for member in members
         ]
         report['namespace_inodes'] = [keeper['inode'] for keeper in keepers]
-        report['status'] = 'PASS_VIP_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+        report['status'] = (
+            'PASS_EXPOSURE_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+            if scenario is not None
+            else 'PASS_VIP_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+        )
     except KeyboardInterrupt as error:
         report['status'] = 'FAIL_INTERRUPTED'
         report['reason'] = str(error)
