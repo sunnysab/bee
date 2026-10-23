@@ -3,6 +3,7 @@ pub mod control;
 pub mod cookie;
 pub mod envelope;
 pub mod fragment;
+pub mod guest;
 pub mod stun;
 
 pub const HEADER_LEN: usize = 12;

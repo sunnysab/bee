@@ -1,0 +1,728 @@
+//! Pure per-capability leaf filtering; callers own collision checks and durable byte charging.
+//! TCP sequence validation belongs to the kernel, not this bounded tuple guard.
+use super::{channel::VerifiedGuestContext, grant::Capability};
+use crate::{Error, Result, session::validate_ip};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const IDLE_MS: u64 = 30_000;
+const MAX_FLOWS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    Guest,
+    Member,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    guest4: Ipv4Addr,
+    member4: Ipv4Addr,
+    guest6: Ipv6Addr,
+    member6: Ipv6Addr,
+    port: u16,
+    direction: u8,
+}
+impl Mapping {
+    /// The owner must reject collisions against all active mappings before installing routes.
+    pub fn new(ctx: &VerifiedGuestContext) -> Result<Self> {
+        let cap = ctx.capability();
+        if ctx.cap_index() >= 4
+            || cap.port == 0
+            || cap.action != 1
+            || cap.member != ctx.member_id()
+            || !matches!((cap.resource_kind, cap.direction), (1, 2) | (2, 3))
+        {
+            return Err(Error::Invalid("GUEST_LEAF_CAP"));
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"mesh-guest-leaf-v1\0");
+        hash.update(&ctx.network_id());
+        hash.update(&ctx.grant_id());
+        hash.update(&[ctx.cap_index() as u8]);
+        hash.update(&ctx.guest_id());
+        hash.update(&ctx.member_id());
+        let digest = hash.finalize();
+        let bytes = digest.as_bytes();
+        let low = u32::from_be_bytes([0, bytes[29], bytes[30], bytes[31]]) & 0x000f_fffe;
+        let guest4 = Ipv4Addr::from(0x0af0_0000 | low);
+        let member4 = Ipv4Addr::from(0x0af0_0000 | low | 1);
+        let mut v6 = [0; 16];
+        v6[..4].copy_from_slice(&[0xfd, 0x42, 0, 7]);
+        v6[8..].copy_from_slice(&bytes[24..]);
+        v6[15] &= 0xfe;
+        let guest6 = Ipv6Addr::from(v6);
+        v6[15] |= 1;
+        Ok(Self {
+            guest4,
+            member4,
+            guest6,
+            member6: Ipv6Addr::from(v6),
+            port: cap.port,
+            direction: cap.direction,
+        })
+    }
+    pub fn guest4(&self) -> Ipv4Addr {
+        self.guest4
+    }
+    pub fn member4(&self) -> Ipv4Addr {
+        self.member4
+    }
+    pub fn guest6(&self) -> Ipv6Addr {
+        self.guest6
+    }
+    pub fn member6(&self) -> Ipv6Addr {
+        self.member6
+    }
+    pub fn target_port(&self) -> u16 {
+        self.port
+    }
+    pub fn direction(&self) -> u8 {
+        self.direction
+    }
+
+    fn pair(&self, v6: bool, sender: Endpoint) -> (IpAddr, IpAddr) {
+        let (guest, member) = if v6 {
+            (self.guest6.into(), self.member6.into())
+        } else {
+            (self.guest4.into(), self.member4.into())
+        };
+        match sender {
+            Endpoint::Guest => (guest, member),
+            Endpoint::Member => (member, guest),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    network: [u8; 32],
+    grant: [u8; 32],
+    index: usize,
+    guest: [u8; 32],
+    member: [u8; 32],
+    cap: Capability,
+}
+impl Binding {
+    fn new(ctx: &VerifiedGuestContext) -> Self {
+        Self {
+            network: ctx.network_id(),
+            grant: ctx.grant_id(),
+            index: ctx.cap_index(),
+            guest: ctx.guest_id(),
+            member: ctx.member_id(),
+            cap: ctx.capability(),
+        }
+    }
+}
+
+// IP family and endpoint-normalized ports identify the tuple; addresses and TCP are fixed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Tuple {
+    v6: bool,
+    guest_port: u16,
+    member_port: u16,
+}
+#[derive(Clone, Copy)]
+struct Flow {
+    tuple: Tuple,
+    last: u64,
+    fin_guest: bool,
+    fin_member: bool,
+}
+impl Flow {
+    fn live(&self, now: u64) -> bool {
+        now.saturating_sub(self.last) < IDLE_MS
+    }
+}
+
+pub struct Guard {
+    binding: Binding,
+    mapping: Mapping,
+    flows: [Option<Flow>; MAX_FLOWS],
+}
+impl Guard {
+    pub fn new(ctx: &VerifiedGuestContext) -> Result<Self> {
+        quota(ctx)?;
+        Ok(Self {
+            binding: Binding::new(ctx),
+            mapping: Mapping::new(ctx)?,
+            flows: [None; MAX_FLOWS],
+        })
+    }
+    pub fn active(&self) -> usize {
+        self.flows.iter().flatten().count()
+    }
+    pub fn expire(&mut self, now_ms: u64) {
+        for slot in &mut self.flows {
+            if slot.is_some_and(|flow| !flow.live(now_ms)) {
+                *slot = None;
+            }
+        }
+    }
+    /// Returns true only when this valid packet allocates a new authorized flow.
+    /// Charge the durable ledger before delivery; retire the cap if charging fails.
+    pub fn check(
+        &mut self,
+        packet: &[u8],
+        sender: Endpoint,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<bool> {
+        ctx.leaf_check(wall, now_ms)?;
+        if self.binding != Binding::new(ctx) {
+            return Err(Error::Invalid("GUEST_LEAF_BINDING"));
+        }
+        let limit = quota(ctx)?;
+        let (source, destination, source_port, destination_port, flags) = tcp(packet)?;
+        let v6 = source.is_ipv6();
+        if (source, destination) != self.mapping.pair(v6, sender) {
+            return Err(Error::Invalid("GUEST_LEAF_ADDRESS"));
+        }
+        let (guest_port, member_port) = match sender {
+            Endpoint::Guest => (source_port, destination_port),
+            Endpoint::Member => (destination_port, source_port),
+        };
+        let tuple = Tuple {
+            v6,
+            guest_port,
+            member_port,
+        };
+        let existing = self
+            .flows
+            .iter()
+            .position(|slot| slot.is_some_and(|flow| flow.live(now_ms) && flow.tuple == tuple));
+        let new = existing.is_none();
+        if new {
+            let initiator = match self.mapping.direction {
+                2 => Endpoint::Guest,
+                _ => Endpoint::Member,
+            };
+            if sender != initiator || destination_port != self.mapping.port || flags & 0x17 != 0x02
+            {
+                return Err(Error::Invalid("GUEST_LEAF_NEW_SYN_REQUIRED"));
+            }
+            let active = self
+                .flows
+                .iter()
+                .flatten()
+                .filter(|flow| flow.live(now_ms))
+                .count();
+            if active >= limit {
+                return Err(Error::Invalid("GUEST_LEAF_QUOTA"));
+            }
+        }
+        // No mutation, including expiry, until all rejection paths have passed.
+        self.expire(now_ms);
+        let index = existing.unwrap_or_else(|| {
+            self.flows
+                .iter()
+                .position(Option::is_none)
+                .expect("bounded quota checked")
+        });
+        let mut flow = self.flows[index].unwrap_or(Flow {
+            tuple,
+            last: now_ms,
+            fin_guest: false,
+            fin_member: false,
+        });
+        flow.last = flow.last.max(now_ms);
+        if flags & 1 != 0 {
+            match sender {
+                Endpoint::Guest => flow.fin_guest = true,
+                Endpoint::Member => flow.fin_member = true,
+            }
+        }
+        self.flows[index] = if flags & 4 != 0 || (flow.fin_guest && flow.fin_member) {
+            None
+        } else {
+            Some(flow)
+        };
+        Ok(new)
+    }
+}
+fn quota(ctx: &VerifiedGuestContext) -> Result<usize> {
+    let quota = usize::from(ctx.connection_share());
+    if !(1..=MAX_FLOWS).contains(&quota) {
+        return Err(Error::Invalid("GUEST_LEAF_QUOTA"));
+    }
+    Ok(quota)
+}
+
+fn tcp(packet: &[u8]) -> Result<(IpAddr, IpAddr, u16, u16, u8)> {
+    validate_ip(packet)?;
+    let (source, destination, offset) = if packet[0] >> 4 == 4 {
+        if packet[0] & 15 != 5
+            || packet[9] != 6
+            || u16::from_be_bytes([packet[6], packet[7]]) & 0xbfff != 0
+        {
+            return Err(Error::Invalid("GUEST_LEAF_TCP_ONLY"));
+        }
+        (
+            Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).expect("validated IP")).into(),
+            Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).expect("validated IP")).into(),
+            20,
+        )
+    } else {
+        if packet[6] != 6 {
+            return Err(Error::Invalid("GUEST_LEAF_TCP_ONLY"));
+        }
+        (
+            Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).expect("validated IP")).into(),
+            Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).expect("validated IP")).into(),
+            40,
+        )
+    };
+    let tcp = &packet[offset..];
+    if tcp.len() < 20 {
+        return Err(Error::Invalid("GUEST_LEAF_TCP_HEADER"));
+    }
+    let length = usize::from(tcp[12] >> 4) * 4;
+    if length < 20 || length > tcp.len() {
+        return Err(Error::Invalid("GUEST_LEAF_TCP_HEADER"));
+    }
+    let ports = tcp[..4].as_chunks::<2>().0;
+    let source_port = u16::from_be_bytes(ports[0]);
+    let destination_port = u16::from_be_bytes(ports[1]);
+    if source_port == 0 || destination_port == 0 {
+        return Err(Error::Invalid("GUEST_LEAF_TCP_PORT"));
+    }
+    Ok((source, destination, source_port, destination_port, tcp[13]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        NetworkId,
+        identity::Identity,
+        membership::{Members, Ticket, TicketClaims},
+        service::{
+            Claims, Kind, Record,
+            channel::GuestVerifier,
+            grant::{Consent, Grant, guest_id, guest_service_id},
+            guest::State as GuestState,
+            policy::{Effect, Event, Key, State as PolicyState},
+        },
+    };
+    const NET: NetworkId = [0x59; 32];
+    const WALL: u64 = 1_700_000_000;
+    const LOCAL: [u8; 16] = [9; 16];
+
+    struct Lab {
+        members: Members,
+        policy: PolicyState,
+        state: GuestState,
+        grant: [u8; 32],
+    }
+    fn signed(who: &Identity, kind: Kind, sequence: u64, body: Vec<u8>) -> Record {
+        Record::signed(
+            who,
+            Claims {
+                kind,
+                network: NET,
+                issuer_revision: if kind == Kind::GuestConsent { 0 } else { 1 },
+                sequence,
+                issued: WALL,
+                not_before: WALL,
+                expires: WALL + 60,
+            },
+            body,
+        )
+        .unwrap()
+    }
+    impl Lab {
+        fn new() -> Self {
+            let root = Identity::generate().unwrap();
+            let owner = Identity::generate().unwrap();
+            let guest = Identity::generate().unwrap();
+            let mut members = Members::new(NET, vec![root.public()]).unwrap();
+            members
+                .apply(
+                    Ticket::sign(
+                        TicketClaims {
+                            network: NET,
+                            subject: owner.public(),
+                            revision: 1,
+                            not_before: WALL,
+                            expires: WALL + 60,
+                            relay: true,
+                            data: true,
+                            revoked: false,
+                        },
+                        &root,
+                    )
+                    .unwrap(),
+                    WALL,
+                    0,
+                )
+                .unwrap();
+            let mut policy = PolicyState::new(NET).unwrap();
+            let epoch = signed(
+                &owner,
+                Kind::Policy,
+                1,
+                Event {
+                    key: Key::guest_epoch(),
+                    effect: Effect::Allow,
+                    parents: vec![],
+                }
+                .encode_body()
+                .unwrap(),
+            );
+            policy.accept(epoch.clone(), &members, WALL, 0).unwrap();
+            let id = guest_id(NET, &guest.public());
+            let mut caps = Vec::new();
+            for direction in [2, 3] {
+                let resource_kind = direction - 1;
+                let resource = if direction == 2 {
+                    [2; 16]
+                } else {
+                    guest_service_id(NET, &id, &LOCAL)
+                };
+                let head = signed(
+                    &owner,
+                    Kind::Policy,
+                    u64::from(direction),
+                    Event {
+                        key: Key {
+                            resource_kind,
+                            resource,
+                            subject_kind: if direction == 2 { 2 } else { 1 },
+                            subject: if direction == 2 { id } else { owner.id() },
+                            action: 1,
+                            direction,
+                        },
+                        effect: Effect::Allow,
+                        parents: vec![],
+                    }
+                    .encode_body()
+                    .unwrap(),
+                );
+                policy.accept(head.clone(), &members, WALL, 0).unwrap();
+                caps.push(Capability {
+                    resource_kind,
+                    resource,
+                    member: owner.id(),
+                    port: 443,
+                    action: 1,
+                    direction,
+                    policy_head: head.id().unwrap(),
+                });
+            }
+            let record = signed(
+                &owner,
+                Kind::GuestGrant,
+                4,
+                Grant {
+                    guest_public: guest.public(),
+                    guest_id: id,
+                    nonce: [3; 16],
+                    guest_epoch: epoch.id().unwrap(),
+                    connection_limit: 4,
+                    rate: 1000,
+                    byte_budget: 10000,
+                    capabilities: caps,
+                }
+                .encode_body(NET)
+                .unwrap(),
+            );
+            let grant = record.id().unwrap();
+            let mut state = GuestState::new(NET).unwrap();
+            state.accept(record, &members, WALL, 0).unwrap();
+            let consent = signed(
+                &guest,
+                Kind::GuestConsent,
+                1,
+                Consent {
+                    grant,
+                    local_service: LOCAL,
+                    member: owner.id(),
+                    port: 443,
+                    revision: 1,
+                    mapping_nonce: [7; 16],
+                }
+                .encode_body()
+                .unwrap(),
+            );
+            state.accept(consent, &members, WALL, 0).unwrap();
+            Self {
+                members,
+                policy,
+                state,
+                grant,
+            }
+        }
+        fn context(&mut self, index: usize, now: u64) -> VerifiedGuestContext {
+            GuestVerifier::new(&mut self.state, &self.members, &mut self.policy)
+                .authorize(self.grant, index, Some(LOCAL), WALL, now)
+                .unwrap()
+        }
+    }
+    fn packet(
+        m: Mapping,
+        v6: bool,
+        sender: Endpoint,
+        sport: u16,
+        dport: u16,
+        flags: u8,
+    ) -> Vec<u8> {
+        let (source, destination) = m.pair(v6, sender);
+        let offset = if v6 { 40 } else { 20 };
+        let mut p = vec![0; offset + 20];
+        match (source, destination) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => {
+                p[0] = 0x45;
+                p[2..4].copy_from_slice(&40u16.to_be_bytes());
+                p[9] = 6;
+                p[12..16].copy_from_slice(&s.octets());
+                p[16..20].copy_from_slice(&d.octets());
+            }
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                p[0] = 0x60;
+                p[4..6].copy_from_slice(&20u16.to_be_bytes());
+                p[6] = 6;
+                p[8..24].copy_from_slice(&s.octets());
+                p[24..40].copy_from_slice(&d.octets());
+            }
+            _ => unreachable!(),
+        }
+        p[offset..offset + 2].copy_from_slice(&sport.to_be_bytes());
+        p[offset + 2..offset + 4].copy_from_slice(&dport.to_be_bytes());
+        p[offset + 12] = 0x50;
+        p[offset + 13] = flags;
+        p
+    }
+    #[test]
+    fn deterministic_mapping_matches_domain_and_low_bits() {
+        let mut lab = Lab::new();
+        let ctx = lab.context(0, 0);
+        let m = Mapping::new(&ctx).unwrap();
+        assert_eq!(m, Mapping::new(&lab.context(0, 1)).unwrap());
+        let mut input = b"mesh-guest-leaf-v1\0".to_vec();
+        input.extend(NET);
+        input.extend(ctx.grant_id());
+        input.push(0);
+        input.extend(ctx.guest_id());
+        input.extend(ctx.member_id());
+        let digest = blake3::hash(&input);
+        let h = digest.as_bytes();
+        assert_eq!(
+            m.guest4().octets(),
+            [10, 240 | (h[29] & 15), h[30], h[31] & 254]
+        );
+        assert_eq!(u32::from(m.member4()), u32::from(m.guest4()) | 1);
+        assert_eq!(&m.guest6().octets()[..8], &[0xfd, 0x42, 0, 7, 0, 0, 0, 0]);
+        assert_eq!(&m.guest6().octets()[8..15], &h[24..31]);
+        assert_eq!(m.guest6().octets()[15], h[31] & 254);
+        assert_eq!(u128::from(m.member6()), u128::from(m.guest6()) | 1);
+        assert_eq!((m.target_port(), m.direction()), (443, 2));
+        assert_ne!(m, Mapping::new(&lab.context(1, 0)).unwrap());
+    }
+    #[test]
+    fn both_directions_families_reply_and_retransmitted_syn() {
+        let mut lab = Lab::new();
+        for index in 0..2 {
+            let ctx = lab.context(index, 0);
+            let m = Mapping::new(&ctx).unwrap();
+            let (initiator, responder) = if index == 0 {
+                (Endpoint::Guest, Endpoint::Member)
+            } else {
+                (Endpoint::Member, Endpoint::Guest)
+            };
+            for v6 in [false, true] {
+                let mut guard = Guard::new(&ctx).unwrap();
+                let syn = packet(m, v6, initiator, 1234, 443, 2);
+                let reply = packet(m, v6, responder, 443, 1234, 0x12);
+                assert!(guard.check(&reply, responder, &ctx, WALL, 0).is_err());
+                let reverse_syn = packet(m, v6, responder, 1234, 443, 2);
+                assert!(guard.check(&reverse_syn, responder, &ctx, WALL, 0).is_err());
+                assert!(guard.check(&syn, responder, &ctx, WALL, 0).is_err());
+                for flags in [0, 0x10, 0x12, 3, 6] {
+                    let p = packet(m, v6, initiator, 1234, 443, flags);
+                    assert!(guard.check(&p, initiator, &ctx, WALL, 0).is_err());
+                }
+                assert_eq!(guard.active(), 0);
+                assert!(guard.check(&syn, initiator, &ctx, WALL, 0).unwrap());
+                assert!(!guard.check(&syn, initiator, &ctx, WALL, 1).unwrap());
+                assert!(!guard.check(&reply, responder, &ctx, WALL, 2).unwrap());
+                let ack = packet(m, v6, initiator, 1234, 443, 0x10);
+                assert!(!guard.check(&ack, initiator, &ctx, WALL, 3).unwrap());
+                let injected = packet(m, v6, responder, 443, 1235, 0x10);
+                assert!(guard.check(&injected, responder, &ctx, WALL, 3).is_err());
+                assert_eq!(guard.active(), 1);
+            }
+        }
+    }
+    #[test]
+    fn malformed_headers_addresses_and_ports_never_allocate() {
+        let mut lab = Lab::new();
+        let ctx = lab.context(0, 0);
+        let m = Mapping::new(&ctx).unwrap();
+        let mut guard = Guard::new(&ctx).unwrap();
+        for v6 in [false, true] {
+            let good = packet(m, v6, Endpoint::Guest, 1234, 443, 2);
+            for n in 0..good.len() {
+                assert!(
+                    guard
+                        .check(&good[..n], Endpoint::Guest, &ctx, WALL, 0)
+                        .is_err()
+                );
+            }
+            let offset = if v6 { 40 } else { 20 };
+            let mut mutations = vec![(offset + 12, 0x40), (offset + 12, 0xf0)];
+            if v6 {
+                mutations.extend([(6, 0), (6, 17), (6, 44), (5, 19), (8, 0), (24, 0)]);
+            } else {
+                mutations.extend([
+                    (0, 0x46),
+                    (6, 0x80),
+                    (6, 0x20),
+                    (7, 1),
+                    (9, 17),
+                    (3, 39),
+                    (12, 11),
+                    (16, 11),
+                ]);
+            }
+            for (index, value) in mutations {
+                let mut bad = good.clone();
+                bad[index] = value;
+                assert!(guard.check(&bad, Endpoint::Guest, &ctx, WALL, 0).is_err());
+                assert_eq!(guard.active(), 0);
+            }
+            for (sport, dport) in [(0, 443), (1234, 0), (1234, 444)] {
+                let bad = packet(m, v6, Endpoint::Guest, sport, dport, 2);
+                assert!(guard.check(&bad, Endpoint::Guest, &ctx, WALL, 0).is_err());
+            }
+            let mut trailing = good.clone();
+            trailing.push(0);
+            assert!(
+                guard
+                    .check(&trailing, Endpoint::Guest, &ctx, WALL, 0)
+                    .is_err()
+            );
+        }
+        let mut df = packet(m, false, Endpoint::Guest, 1234, 443, 2);
+        df[6] = 0x40;
+        assert!(guard.check(&df, Endpoint::Guest, &ctx, WALL, 0).unwrap());
+        assert_eq!(guard.active(), 1);
+    }
+    #[test]
+    fn families_are_distinct_and_valid_traffic_refreshes_idle() {
+        let mut lab = Lab::new();
+        let ctx = lab.context(0, 0);
+        let m = Mapping::new(&ctx).unwrap();
+        let mut guard = Guard::new(&ctx).unwrap();
+        for v6 in [false, true] {
+            let syn = packet(m, v6, Endpoint::Guest, 1234, 443, 2);
+            assert!(guard.check(&syn, Endpoint::Guest, &ctx, WALL, 0).unwrap());
+        }
+        assert_eq!(guard.active(), 2);
+        let fresh = lab.context(0, 29_999);
+        let ack = packet(m, true, Endpoint::Member, 443, 1234, 0x10);
+        assert!(
+            !guard
+                .check(&ack, Endpoint::Member, &fresh, WALL, 29_999)
+                .unwrap()
+        );
+        guard.expire(30_000);
+        assert_eq!(guard.active(), 1);
+        guard.expire(59_998);
+        assert_eq!(guard.active(), 1);
+        guard.expire(59_999);
+        assert_eq!(guard.active(), 0);
+    }
+    #[test]
+    fn quota_fin_rst_idle_expiry_and_binding() {
+        let mut lab = Lab::new();
+        let ctx = lab.context(0, 0);
+        assert_eq!(ctx.connection_share(), 2);
+        let m = Mapping::new(&ctx).unwrap();
+        let mut guard = Guard::new(&ctx).unwrap();
+        let syn = |port| packet(m, false, Endpoint::Guest, port, 443, 2);
+        for port in [1234, 1235] {
+            assert!(
+                guard
+                    .check(&syn(port), Endpoint::Guest, &ctx, WALL, 0)
+                    .unwrap()
+            );
+        }
+        assert!(
+            guard
+                .check(&syn(1236), Endpoint::Guest, &ctx, WALL, 1)
+                .is_err()
+        );
+        assert_eq!(guard.active(), 2);
+        let fin = packet(m, false, Endpoint::Guest, 1234, 443, 0x11);
+        guard.check(&fin, Endpoint::Guest, &ctx, WALL, 1).unwrap();
+        guard.check(&fin, Endpoint::Guest, &ctx, WALL, 2).unwrap();
+        assert_eq!(guard.active(), 2);
+        let fin = packet(m, false, Endpoint::Member, 443, 1234, 0x11);
+        guard.check(&fin, Endpoint::Member, &ctx, WALL, 3).unwrap();
+        assert_eq!(guard.active(), 1);
+        let rst = packet(m, false, Endpoint::Member, 443, 1235, 4);
+        guard.check(&rst, Endpoint::Member, &ctx, WALL, 4).unwrap();
+        assert_eq!(guard.active(), 0);
+        assert!(guard.check(&rst, Endpoint::Member, &ctx, WALL, 4).is_err());
+        guard
+            .check(&syn(1234), Endpoint::Guest, &ctx, WALL, 5)
+            .unwrap();
+        let crosscap = lab.context(1, 5);
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &crosscap, WALL, 5)
+                .is_err()
+        );
+        let foreign = Lab::new().context(0, 5);
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &foreign, WALL, 5)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &ctx, WALL, 500)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &ctx, WALL + 60, 6)
+                .is_err()
+        );
+        let future = lab.context(0, 100);
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &future, WALL, 99)
+                .is_err()
+        );
+        assert_eq!(guard.active(), 1);
+        let fresh = lab.context(0, 30_005);
+        let invalid = packet(m, false, Endpoint::Guest, 1234, 444, 2);
+        assert!(
+            guard
+                .check(&invalid, Endpoint::Guest, &fresh, WALL, 30_005)
+                .is_err()
+        );
+        assert_eq!(
+            guard.active(),
+            1,
+            "invalid frames must not even expire state"
+        );
+        let ack = packet(m, false, Endpoint::Member, 443, 1234, 0x10);
+        assert!(
+            guard
+                .check(&ack, Endpoint::Member, &fresh, WALL, 30_005)
+                .is_err()
+        );
+        assert!(
+            guard
+                .check(&syn(1234), Endpoint::Guest, &fresh, WALL, 30_005)
+                .unwrap()
+        );
+        guard.expire(60_004);
+        assert_eq!(guard.active(), 1);
+        guard.expire(60_005);
+        assert_eq!(guard.active(), 0);
+    }
+}

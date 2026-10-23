@@ -61,6 +61,30 @@ pub struct VerifiedGuestContext {
     expires: u64,
 }
 impl VerifiedGuestContext {
+    pub fn network_id(&self) -> NetworkId {
+        self.binding.network
+    }
+    pub fn grant_id(&self) -> [u8; 32] {
+        self.binding.grant
+    }
+    pub fn cap_index(&self) -> usize {
+        self.binding.index
+    }
+    pub(super) fn leaf_check(&self, wall: u64, now_ms: u64) -> Result<()> {
+        self.check(self.binding, wall, now_ms)
+    }
+
+    pub fn consent_id(&self) -> Option<[u8; 32]> {
+        self.binding.consent
+    }
+
+    pub fn guest_public(&self) -> [u8; 32] {
+        self.binding.guest_public
+    }
+    pub fn member_public(&self) -> [u8; 32] {
+        self.member_public
+    }
+
     pub fn guest_id(&self) -> [u8; 32] {
         self.guest
     }
@@ -243,6 +267,7 @@ fn share(total: u64, count: u64, index: usize) -> u64 {
 
 /// Holds only Guest-scoped crypto. Constructors do not prove possession.
 pub struct GuestHandshake {
+    peer: NodeId,
     inner: Handshake,
     trust: Trust,
     binding: Binding,
@@ -292,6 +317,7 @@ impl GuestHandshake {
             Handshake::new(local, &trust, peer, initiator, path, wall)?
         };
         Ok(Self {
+            peer,
             inner,
             trust,
             binding: ctx.binding,
@@ -331,6 +357,7 @@ impl GuestHandshake {
     ) -> Result<GuestNeighborSession> {
         ctx.check(self.binding, wall, now_ms)?;
         Ok(GuestNeighborSession {
+            peer: self.peer,
             inner: self.inner.finish_neighbor()?,
             binding: self.binding,
         })
@@ -346,6 +373,10 @@ impl GuestSession {
     pub fn epoch(&self) -> EpochId {
         self.inner.epoch
     }
+    pub fn hash(&self) -> [u8; 32] {
+        self.inner.hash
+    }
+
     pub fn encrypt(
         &self,
         packet: &[u8],
@@ -382,10 +413,39 @@ fn check_frame(frame: &[u8]) -> Result<()> {
 }
 
 pub struct GuestNeighborSession {
+    peer: NodeId,
     inner: NeighborSession,
     binding: Binding,
 }
 impl GuestNeighborSession {
+    /// Installs only a matching Deliver binding; the immutable hop key never leaves this adapter.
+    pub fn authenticate_label(
+        &self,
+        labels: &mut crate::label::Labels,
+        label: u16,
+        epoch: EpochId,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        ctx.check(self.binding, wall, now_ms)?;
+        let binding = labels.get(label)?;
+        if binding.network != self.binding.network
+            || binding.ingress != self.peer
+            || binding.action
+                != (crate::label::Action::Deliver {
+                    peer: self.peer,
+                    epoch,
+                })
+            || binding.mode
+                != (mesh_wire::control::IngressMode::HopAuth {
+                    epoch: self.epoch(),
+                })
+        {
+            return Err(Error::Invalid("GUEST_LABEL_BINDING"));
+        }
+        labels.authenticate(label, self.inner.receive.clone())
+    }
     pub fn epoch(&self) -> EpochId {
         self.inner.send.epoch()
     }
@@ -639,6 +699,24 @@ mod tests {
         let nr = r.finish_neighbor(&ctx, WALL, 0).unwrap();
         assert_eq!(ni.epoch(), nr.epoch());
         assert_eq!(ni.hash(), nr.hash());
+        let mut labels = crate::label::Labels::default();
+        let label = labels
+            .allocate(crate::label::Binding::pending(
+                NET,
+                [3; 16],
+                1,
+                node_id(&lab.guest.public()),
+                crate::label::Action::Deliver {
+                    peer: node_id(&lab.guest.public()),
+                    epoch: receiver.epoch(),
+                },
+                mesh_wire::control::IngressMode::HopAuth { epoch: nr.epoch() },
+                10,
+            ))
+            .unwrap();
+        nr.authenticate_label(&mut labels, label, receiver.epoch(), &ctx, WALL, 0)
+            .unwrap();
+        labels.activate(label, [3; 16], 1, 0).unwrap();
         let mut ingress = nr.ingress(9, [3; 16], 1, &ctx, WALL, 0).unwrap();
         let frame = sender.encrypt(&packet(), 9, &ctx, WALL, 0).unwrap();
         let mut bad = frame.clone();

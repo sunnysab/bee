@@ -1443,3 +1443,129 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             .is_err()
     );
 }
+
+#[test]
+fn guest_consent_is_never_accepted_from_ordinary_member_gossip() {
+    let mut lab = enabled();
+    let guest = Identity::generate().unwrap();
+    let member = lab.nodes[1].id();
+    let ingress = lab.nodes[0].id();
+    let consent = mesh_core::service::grant::Consent {
+        grant: [1; 32],
+        local_service: [2; 16],
+        member,
+        port: 2222,
+        revision: 1,
+        mapping_nonce: [3; 16],
+    };
+    let r = Record::signed(
+        &guest,
+        Claims {
+            kind: Kind::GuestConsent,
+            network: lab.nodes[1].trust.network,
+            issuer_revision: 0,
+            sequence: 1,
+            issued: WALL + 2,
+            not_before: WALL + 2,
+            expires: WALL + 30,
+        },
+        consent.encode_body().unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        lab.nodes[1].receive_service_record(ingress, &r.encode().unwrap(), None, WALL + 2, 2000),
+        Err(Error::Invalid("GUEST_CONSENT_NOT_GOSSIP"))
+    ));
+}
+
+#[test]
+fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
+    use mesh_core::control::{Payload, SessionMode};
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    lab.nodes[1]
+        .enable_service_plane(&lab.dir.join("guest-cookie"), true, WALL + 1, 1000)
+        .unwrap();
+    let guest = Identity::generate().unwrap();
+    let target = lab.nodes[1].id();
+    let network = lab.nodes[1].trust.network;
+    let peer = "127.0.0.1:47823".parse().unwrap();
+    let mut opaque = vec![0; 176];
+    opaque[..4].copy_from_slice(b"M6R1");
+    let admission = mesh_wire::guest::Admission {
+        grant: opaque,
+        grant_id: [7; 32],
+        cap_index: 0,
+        consent: None,
+    };
+    let initial = Payload::Signal {
+        mode: SessionMode::NeighborAuth,
+        id: [4; 16],
+        step: 1,
+        cookie: [0; 16],
+        noise: vec![9; 32],
+        ticket: None,
+    };
+    let frame = mesh_core::service::guest_control::encode(
+        &guest,
+        network,
+        target,
+        &initial,
+        Some(&admission),
+        WALL + 1,
+        ([5; 16], 1),
+    )
+    .unwrap();
+    let members = lab.nodes[1].member_count();
+    let noise = lab.nodes[1].stats.noise_started;
+    let retry = match lab.nodes[1]
+        .guest_initial(peer, &frame, WALL + 1, 1000)
+        .unwrap()
+    {
+        super::guest_admission::Initial::Retry(bytes) => {
+            mesh_wire::cookie::Retry::decode(&bytes).unwrap()
+        }
+        _ => panic!("unverified initial admitted"),
+    };
+    assert!(
+        lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot()
+            .is_empty()
+    );
+    assert_eq!(lab.nodes[1].member_count(), members);
+    assert_eq!(lab.nodes[1].stats.noise_started, noise);
+    let mut second = initial;
+    if let Payload::Signal { cookie, .. } = &mut second {
+        *cookie = retry.cookie;
+    }
+    let frame = mesh_core::service::guest_control::encode(
+        &guest,
+        network,
+        target,
+        &second,
+        Some(&admission),
+        WALL + 1,
+        ([6; 16], 2),
+    )
+    .unwrap();
+    assert!(
+        lab.nodes[1]
+            .guest_initial(peer, &frame, WALL + 1, 1000)
+            .is_err()
+    );
+    assert!(
+        lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot()
+            .is_empty()
+    );
+    assert_eq!(lab.nodes[1].member_count(), members);
+    assert_eq!(lab.nodes[1].stats.noise_started, noise);
+}

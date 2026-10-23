@@ -9,6 +9,9 @@ pub mod channel;
 pub mod exposure;
 pub mod grant;
 pub mod guest;
+pub mod guest_control;
+pub mod leaf;
+pub mod link;
 pub mod policy;
 pub mod registry;
 

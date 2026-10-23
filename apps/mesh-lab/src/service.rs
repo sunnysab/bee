@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod exposure;
 pub mod fixture;
 mod guest;
+pub mod guest_admission;
 pub mod proxy;
 mod registry;
 pub mod runtime;
@@ -611,6 +612,9 @@ impl Node {
         self.check_member_lease(ingress, now, false)?;
         let peers = self.service_peers(wall, now);
         let r = Record::decode(bytes)?;
+        if r.claims.kind == Kind::GuestConsent {
+            return Err(Error::Invalid("GUEST_CONSENT_NOT_GOSSIP"));
+        }
         let id = r.id()?;
         let ticket = proof.map(Ticket::decode).transpose()?;
         let e = self
@@ -673,6 +677,9 @@ impl Node {
                     continue;
                 };
                 let r = &f.row.record;
+                if r.claims.kind == Kind::GuestConsent {
+                    continue;
+                }
                 let current = !f.row.expired
                     && (r.claims.kind == Kind::GuestConsent
                         || self
