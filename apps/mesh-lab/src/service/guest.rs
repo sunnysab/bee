@@ -1,4 +1,6 @@
 //! Member-issued Guest metadata. This module opens no Guest sessions or TCP mappings.
+#[cfg(test)]
+mod budget;
 use super::*;
 use mesh_core::service::grant::{Capability, Grant, Revocation};
 impl Plane {
