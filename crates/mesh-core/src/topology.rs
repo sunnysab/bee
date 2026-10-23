@@ -763,6 +763,18 @@ impl Topology {
         }
     }
 
+    /// Capabilities from a live signed Node fact; never membership or path permission.
+    pub fn node_features(&self, id: &NodeId, wall: u64, now: u64) -> Option<u64> {
+        let slot = self.nodes.get(id)?;
+        if !slot.live(wall, now) {
+            return None;
+        }
+        match &slot.record.as_ref()?.body {
+            Body::Node { features, .. } => Some(*features),
+            _ => None,
+        }
+    }
+
     pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
         let mut out = Vec::new();
         for slot in self.nodes.values() {

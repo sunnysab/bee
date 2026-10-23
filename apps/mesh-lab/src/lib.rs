@@ -49,6 +49,8 @@ pub mod l3;
 mod mtu_tests;
 #[cfg(test)]
 mod neighbor_tests;
+#[cfg(target_os = "linux")]
+pub mod service;
 #[cfg(test)]
 mod stabilization_tests;
 pub mod stream;
@@ -277,6 +279,8 @@ pub struct Resources {
 pub struct Node {
     #[cfg(target_os = "linux")]
     enrollment: Option<enrollment::Enrollment>,
+    #[cfg(target_os = "linux")]
+    service_plane: Option<service::Plane>,
     identity: Identity,
     trust: Trust,
     limits: Limits,
@@ -412,6 +416,8 @@ impl Node {
         Ok(Self {
             #[cfg(target_os = "linux")]
             enrollment: None,
+            #[cfg(target_os = "linux")]
+            service_plane: None,
             identity,
             trust,
             admission: Admission::new(&limits),
@@ -2180,6 +2186,11 @@ impl Node {
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         self.enrollment_tick(wall, now)?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.service_advance(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
         self.policy.live_neighbors = self.live(now);
@@ -2232,6 +2243,11 @@ impl Node {
             }
         }
         self.maintain(wall, now)?;
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.service_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.autonomy_tick(wall, now) {
             self.stats.control_errors += 1;
@@ -2594,7 +2610,11 @@ impl Node {
                 let (envelope, retired_membership) =
                     (Envelope::decode(bytes, &self.trust, wall)?, false);
                 // Registering the codec must not activate M6 handling or transit by itself.
-                if matches!(envelope.payload, Payload::ServiceObject { .. }) {
+                #[cfg(target_os = "linux")]
+                let service_enabled = self.service_plane.is_some();
+                #[cfg(not(target_os = "linux"))]
+                let service_enabled = false;
+                if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
                     return Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"));
                 }
                 // The old validated tuple admitted this exact signed introduction before its
@@ -2624,7 +2644,10 @@ impl Node {
                 {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
-                let autonomy = matches!(envelope.payload, Payload::Autonomy { .. });
+                let autonomy = matches!(
+                    envelope.payload,
+                    Payload::Autonomy { .. } | Payload::ServiceObject { .. }
+                );
                 if autonomy
                     && (envelope.origin != peer
                         || envelope.recipient != self.id()
@@ -2860,6 +2883,31 @@ impl Node {
                 #[cfg(test)]
                 autonomy::boundary_tests::observe_record(record, &result);
                 result?;
+                Ok(Vec::new())
+            }
+            #[cfg(target_os = "linux")]
+            Payload::ServiceObject {
+                record,
+                historical_ticket,
+            } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self.neighbors.get(&ingress).is_some_and(|n| {
+                        n.validated
+                            .get(&(endpoint.socket, endpoint.address))
+                            .is_some_and(|until| *until > now)
+                    })
+                    || !self.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("M6_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_service_record(
+                    ingress,
+                    record,
+                    historical_ticket.as_deref(),
+                    wall,
+                    now,
+                )?;
                 Ok(Vec::new())
             }
             Payload::Ack { id, .. } => {

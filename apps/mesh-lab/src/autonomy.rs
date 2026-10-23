@@ -59,6 +59,9 @@ pub(crate) struct State {
     queue_dropped: u64,
 }
 impl State {
+    pub(crate) fn request_refresh(&mut self) {
+        self.next_publish = 0;
+    }
     pub(crate) fn restore_authority(&mut self, ticket: Ticket) -> Result<()> {
         self.check_ticket(&ticket)?;
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
@@ -479,6 +482,11 @@ impl Node {
         Ok(())
     }
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        let features = if self.service_plane.is_some() {
+            crate::service::FEATURE
+        } else {
+            0
+        };
         let Some(e) = self.enrollment.as_mut() else {
             return Ok(());
         };
@@ -519,7 +527,7 @@ impl Node {
                 Body::Node {
                     noise_static,
                     boot,
-                    features: 0,
+                    features,
                     relay,
                     ticket,
                     endpoints,
@@ -826,7 +834,18 @@ pub(crate) mod tests {
         pub(crate) fn dual(count: usize) -> Self {
             Self::with_families(count, true, true)
         }
+        pub(crate) fn with_limits(count: usize, relay_data: bool, limits: Limits) -> Self {
+            Self::with_families_and_limits(count, relay_data, false, limits)
+        }
         fn with_families(count: usize, relay_data: bool, dual: bool) -> Self {
+            Self::with_families_and_limits(count, relay_data, dual, Limits::default())
+        }
+        fn with_families_and_limits(
+            count: usize,
+            relay_data: bool,
+            dual: bool,
+            limits: Limits,
+        ) -> Self {
             let addresses = if dual {
                 vec!["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]
             } else {
@@ -856,7 +875,7 @@ pub(crate) mod tests {
                         },
                         &addresses,
                         NetScope::LoopbackLab,
-                        Limits::default(),
+                        limits.clone(),
                         WALL,
                         0,
                     )
