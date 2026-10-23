@@ -1,0 +1,357 @@
+//! Foreground member runtime: existing host transport plus owned business namespace/TUN.
+use super::{
+    bridge::{Bridge, node_ips},
+    *,
+};
+use crate::{Limits, enrollment::Config as Enrollment, identity, tun::Tun};
+use mesh_core::{identity::Identity, membership::Ticket};
+use serde_json::{Value, json};
+use std::{
+    fs::OpenOptions,
+    io::{BufRead, Read, Write},
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+const MAX_JSON: usize = 64 * 1024;
+fn bad() -> Error {
+    Error::Invalid("BAD_M6_CONFIG_OR_COMMAND")
+}
+fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v.get(k).and_then(Value::as_str).ok_or_else(bad)
+}
+fn number(v: &Value, k: &str) -> Result<u64> {
+    v.get(k).and_then(Value::as_u64).ok_or_else(bad)
+}
+fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
+    let o = v.as_object().ok_or_else(bad)?;
+    if o.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(bad());
+    }
+    Ok(())
+}
+fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
+    if v.len() != N * 2
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(bad());
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let m = f.metadata()?;
+    // SAFETY: geteuid only returns this process's effective uid.
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.permissions().mode() & 0o077 != 0
+        || m.len() > max as u64
+    {
+        return Err(Error::Invalid("UNSAFE_M6_CONFIG_FILE"));
+    }
+    let mut b = Vec::new();
+    Read::by_ref(&mut f)
+        .take(max as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > max {
+        return Err(bad());
+    }
+    Ok(b)
+}
+fn wall() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| bad())?
+        .as_secs())
+}
+fn emit(value: Value) -> Result<()> {
+    println!("{value}");
+    std::io::stdout().flush()?;
+    Ok(())
+}
+fn body(v: &Value) -> Result<Vec<u8>> {
+    let h = text(v, "body")?;
+    if h.len() > 1250
+        || h.len() % 2 != 0
+        || !h
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(bad());
+    }
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| bad()))
+        .collect()
+}
+
+struct ManagedProxy {
+    family6: bool,
+    proxy: super::tcp::Proxy,
+    plan: super::proxy::Plan,
+}
+fn maintain_proxies(
+    node: &mut Node,
+    proxies: &mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+    wall: u64,
+    now: u64,
+) {
+    for (service, managed) in proxies {
+        match node.service_proxy_plan(*service, managed.family6, wall, now) {
+            Ok(plan) if !plan.backends.is_empty() => {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if plan == managed.plan {
+                    if managed.proxy.renew(deadline).is_err() {
+                        let _ = managed.proxy.authorize(plan.backends.clone(), deadline);
+                    }
+                } else {
+                    let _ = managed.proxy.authorize(plan.backends.clone(), deadline);
+                    managed.plan = plan;
+                }
+            }
+            _ => managed.proxy.disable(),
+        }
+    }
+}
+
+pub fn run(config_path: &Path) -> Result<()> {
+    let cfg: Value =
+        serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
+    keys(
+        &cfg,
+        &[
+            "identity_file",
+            "ticket_file",
+            "roots",
+            "state_dir",
+            "bind",
+            "scope",
+            "bootstraps",
+            "business_pid",
+            "business_inode",
+            "initialize",
+            "duration_seconds",
+        ],
+    )?;
+    let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
+    let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
+    let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
+    if roots.is_empty() || roots.len() > 4 {
+        return Err(bad());
+    }
+    let roots = roots
+        .iter()
+        .map(|v| decode::<32>(v.as_str().ok_or_else(bad)?))
+        .collect::<Result<Vec<_>>>()?;
+    let binds = cfg.get("bind").and_then(Value::as_array).ok_or_else(bad)?;
+    if binds.is_empty() || binds.len() > 4 {
+        return Err(bad());
+    }
+    let binds = binds
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(bad)?
+                .parse::<SocketAddr>()
+                .map_err(|_| bad())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let scope = match text(&cfg, "scope")? {
+        "loopback" => crate::NetScope::LoopbackLab,
+        "isolated" => crate::NetScope::IsolatedLab,
+        _ => return Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
+    };
+    let initialize = cfg
+        .get("initialize")
+        .and_then(Value::as_bool)
+        .ok_or_else(bad)?;
+    let duration = number(&cfg, "duration_seconds")?;
+    if !(1..=900).contains(&duration) {
+        return Err(bad());
+    }
+    let directory = PathBuf::from(text(&cfg, "state_dir")?);
+    if !directory.is_absolute() {
+        return Err(bad());
+    }
+    let initial = wall()?;
+    let defaults = Limits::default();
+    let limits = Limits {
+        memory_bytes: defaults.memory_bytes + MEMORY_BOUND,
+        ..defaults
+    };
+    let mut node = Node::bind_member(
+        identity,
+        Enrollment {
+            ticket,
+            authorities: roots,
+            sequence_file: directory.join("member.sequence"),
+        },
+        &binds,
+        scope,
+        limits,
+        initial,
+        0,
+    )?;
+    node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
+    let bootstraps = cfg
+        .get("bootstraps")
+        .and_then(Value::as_array)
+        .ok_or_else(bad)?;
+    if bootstraps.len() > 4 {
+        return Err(bad());
+    }
+    for b in bootstraps {
+        keys(b, &["ticket_file", "endpoints"])?;
+        let t = Ticket::decode(&protected(Path::new(text(b, "ticket_file")?), 189)?)?;
+        let endpoints = b
+            .get("endpoints")
+            .and_then(Value::as_array)
+            .ok_or_else(bad)?;
+        if endpoints.is_empty() || endpoints.len() > 4 {
+            return Err(bad());
+        }
+        let endpoints = endpoints
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(bad)?
+                    .parse::<SocketAddr>()
+                    .map_err(|_| bad())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        node.add_bootstrap(t, endpoints, initial, 0)?;
+    }
+    let pid = u32::try_from(number(&cfg, "business_pid")?).map_err(|_| bad())?;
+    let inode = number(&cfg, "business_inode")?;
+    let tun = Tun::open_in_owned_namespace(pid, inode, "m6tun0")?;
+    let mut bridge = Bridge::new(tun);
+    let addresses = node.addresses()?;
+    let ips = node_ips(node.id());
+    emit(
+        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","public_deployment_allowed":false}),
+    )?;
+    let (tx, rx) = mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        loop {
+            let mut b = Vec::new();
+            match input
+                .by_ref()
+                .take(MAX_JSON as u64 + 1)
+                .read_until(b'\n', &mut b)
+            {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) if b.len() > MAX_JSON => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(Some(b)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let start = Instant::now();
+    let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
+    let mut next_proxy_refresh = 0;
+    let mut stop = false;
+    while !stop && start.elapsed() < Duration::from_secs(duration) {
+        let now = start.elapsed().as_millis() as u64;
+        let wall = wall()?;
+        node.poll(wall, now)?;
+        bridge.pump(&mut node, now)?;
+        if now >= next_proxy_refresh {
+            maintain_proxies(&mut node, &mut proxies, wall, now);
+            next_proxy_refresh = now.saturating_add(100);
+        }
+
+        for _ in 0..16 {
+            let bytes = match rx.try_recv() {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    stop = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => {
+                    stop = true;
+                    break;
+                }
+            };
+            let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
+                let op=text(&v,"op")?;match op {
+                    "status"=>{keys(&v,&["op"])?;Ok(json!({"event":"status","members":node.trust.members.len(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent}}))},
+                    "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
+                    "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
+                    "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
+                    "candidates"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let list=node.service_candidates(service,wall,now)?;Ok(json!({"event":"candidates","items":list.iter().map(|c|json!({"node":hex(&c.target),"port":c.port,"definition":hex(&c.definition),"instance":hex(&c.instance)})).collect::<Vec<_>>()}))},
+                    "proxy"=>{
+                        keys(&v,&["op","service","ipv6"])?;
+                        let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
+                        if proxies.len()>=16 || proxies.contains_key(&service){return Err(Error::Invalid("M6_PROXY_RESOURCE_OR_DUPLICATE"));}
+                        let plan=node.service_proxy_plan(service,family6,wall,now)?;
+                        if proxies.values().any(|p|p.plan.listen==plan.listen){return Err(Error::Invalid("VIP_CONFLICT"));}
+                        let listen=plan.listen;
+                        let proxy=crate::tun::in_owned_namespace(pid,inode,move || {
+                            let listener=TcpListener::bind(listen)?;
+                            Ok(super::tcp::Proxy::start(listener,super::tcp::Limits::default())?)
+                        })?;
+                        if !plan.backends.is_empty(){proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2))?;}
+                        proxies.insert(service,ManagedProxy {family6,proxy,plan});
+                        Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
+                    }
+                    "proxy_status"=>{
+                        keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
+                        let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
+                        Ok(json!({"event":"proxy_status","active":s.active,"bytes":s.bytes,"accepted":s.accepted,"rejected":s.rejected,"selections":s.backend_selections,"healthy":s.healthy_backends,"backends":s.backends.iter().map(|b|json!({"addr":b.addr,"healthy":b.healthy,"selected":b.selected})).collect::<Vec<_>>()}))
+                    }
+                    "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
+                    _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
+                }
+            });
+            match command {
+                Ok(value) => emit(value)?,
+                Err(error) => emit(json!({"event":"command_error","reason":error.to_string()}))?,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    emit(
+        json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent}}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixed_ids_commands_and_body_sizes_are_bounded() {
+        assert!(decode::<16>(&"ab".repeat(16)).is_ok());
+        for h in ["AB".repeat(16), "ff".repeat(17), "zz".repeat(16)] {
+            assert!(decode::<16>(&h).is_err());
+        }
+        assert!(keys(&json!({"op":"status","extra":1}), &["op"]).is_err());
+        assert!(body(&json!({"body":"f"})).is_err());
+        assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
+    }
+}

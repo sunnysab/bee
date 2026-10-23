@@ -31,6 +31,32 @@ fn main() -> std::process::ExitCode {
     if structured {
         args.remove(0);
     }
+    #[cfg(target_os = "linux")]
+    if let [mode, directory, count] = args.as_slice()
+        && mode == "fixture"
+    {
+        return match count.parse::<usize>().ok().and_then(|count| {
+            mesh_lab::service::fixture::create(std::path::Path::new(directory), count).ok()
+        }) {
+            Some(()) => std::process::ExitCode::SUCCESS,
+            None => {
+                eprintln!("M6_FIXTURE_FAILED");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, config] = args.as_slice()
+        && mode == "member"
+    {
+        return match mesh_lab::service::runtime::run(std::path::Path::new(config)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("M6_MEMBER_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let name = match args.as_slice() {
         [] => "all",
         [name] => name.as_str(),

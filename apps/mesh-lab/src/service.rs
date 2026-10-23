@@ -1,7 +1,12 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
+pub mod bridge;
+pub mod fixture;
 mod guest;
+pub mod proxy;
 mod registry;
+pub mod runtime;
 mod store;
+pub mod tcp;
 use crate::{Bucket, Node, journal::Journal};
 use mesh_core::{
     Error, NodeId, Result,

@@ -73,38 +73,9 @@ impl Tun {
     /// Opens a nonpersistent TUN in a verified live sibling owned by this harness's parent.
     /// The caller must keep that child alive and configure routes only in its namespace.
     pub fn open_in_owned_namespace(pid: u32, inode: u64, name: &str) -> Result<Self> {
-        use std::{fs, os::unix::fs::MetadataExt};
         check_name(name)?;
-        let uid_map = fs::read_to_string("/proc/self/uid_map")?;
-        if uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
-            return Err(Error::Invalid("OWNED_USER_NAMESPACE_REQUIRED"));
-        }
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
-        // SAFETY: getppid has no arguments or memory safety requirements.
-        let parent = unsafe { libc::getppid() }.to_string();
-        if !status
-            .lines()
-            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["PPid:", &parent])
-            || std::fs::read_to_string(format!("/proc/{pid}/uid_map"))? != uid_map
-        {
-            return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
-        }
-        let ns = File::open(format!("/proc/{pid}/ns/net"))?;
-        if ns.metadata()?.ino() != inode
-            || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
-        {
-            return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
-        }
         let name = name.to_owned();
-        std::thread::spawn(move || {
-            // SAFETY: only this new thread enters the verified owned namespace and exits after opening its fd.
-            if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(Tun::open(&name)?)
-        })
-        .join()
-        .map_err(|_| Error::Invalid("TUN_THREAD_FAILED"))?
+        in_owned_namespace(pid, inode, move || Ok(Tun::open(&name)?))
     }
 
     pub fn name(&self) -> &str {
@@ -142,6 +113,44 @@ impl Tun {
             }
         }
     }
+}
+
+/// Executes local setup on a new thread in an exact verified sibling-owned netns.
+/// The caller must keep its owned keeper alive; this never moves the calling thread.
+pub fn in_owned_namespace<T: Send + 'static>(
+    pid: u32,
+    inode: u64,
+    action: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let uid_map = fs::read_to_string("/proc/self/uid_map")?;
+    if uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
+        return Err(Error::Invalid("OWNED_USER_NAMESPACE_REQUIRED"));
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    // SAFETY: getppid has no arguments or memory safety requirements.
+    let parent = unsafe { libc::getppid() }.to_string();
+    if !status
+        .lines()
+        .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["PPid:", &parent])
+        || std::fs::read_to_string(format!("/proc/{pid}/uid_map"))? != uid_map
+    {
+        return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
+    }
+    let ns = File::open(format!("/proc/{pid}/ns/net"))?;
+    if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
+    {
+        return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
+    }
+    std::thread::spawn(move || {
+        // SAFETY: a new thread enters only the verified, caller-owned namespace and then exits.
+        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        action()
+    })
+    .join()
+    .map_err(|_| Error::Invalid("OWNED_NAMESPACE_THREAD_FAILED"))?
 }
 
 /// Entry validation shared by both directions: the same complete IPv4/IPv6 packet rules the
@@ -229,6 +238,24 @@ mod tests {
         packet[4..6].copy_from_slice(&payload.to_be_bytes());
         packet.truncate(len);
         packet
+    }
+
+    #[test]
+    fn owned_namespace_action_cannot_run_in_the_host_or_on_an_unverified_inode() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = called.clone();
+        assert!(
+            in_owned_namespace(std::process::id(), 0, move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!called.load(Ordering::SeqCst));
     }
 
     #[test]
