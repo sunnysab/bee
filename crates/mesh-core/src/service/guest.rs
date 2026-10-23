@@ -95,6 +95,23 @@ impl State {
             Grant::decode_body(&e.fact.record.body, self.network)?,
         ))
     }
+    pub(super) fn channel_descriptor(&self, id: Id) -> Result<(Record, Grant, u64)> {
+        let (entry, grant) = self.grant(id)?;
+        Ok((entry.fact.record, grant, entry.deadline))
+    }
+    pub(super) fn channel_consent_record(&self, consent: &Consent) -> Result<(Record, u64)> {
+        self.facts
+            .values()
+            .find(|entry| {
+                entry.fact.record.claims.kind == Kind::GuestConsent
+                    && !entry.fact.expired
+                    && Consent::decode_body(&entry.fact.record.body)
+                        .is_ok_and(|body| body == *consent)
+            })
+            .map(|entry| (entry.fact.record.clone(), entry.deadline))
+            .ok_or(Error::Invalid("GUEST_LOCAL_CONSENT_REQUIRED"))
+    }
+
     fn member_base(&self, id: Id, e: &Entry, g: &Grant, m: &Members) -> Result<()> {
         if self.unavailable {
             return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));

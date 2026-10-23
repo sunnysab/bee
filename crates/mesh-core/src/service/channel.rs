@@ -1,0 +1,763 @@
+//! Opaque Guest-only Noise and DATA adapters, never ordinary membership credentials.
+//!
+//! Callers must remint authorization before every operation. A snapshot lasts at most
+//! 500ms and cannot observe revocations learned after it was minted. Only a completed
+//! Noise exchange proves possession; metadata alone does not. The Member leaf must
+//! enforce IP/TCP capability tuples before TUN delivery, forbid transit, and charge
+//! bytes against its durable ledger. Labels belong to the parent's shared allocator.
+//!
+//! ```compile_fail
+//! use mesh_core::{identity::Identity, session::Handshake,
+//!     service::channel::VerifiedGuestContext};
+//! fn ordinary(local: &Identity, ctx: &VerifiedGuestContext) {
+//!     let _ = Handshake::new(local, ctx, [1; 32], true, [1; 16], 1);
+//! }
+//! ```
+//! ```compile_fail
+//! use mesh_core::service::channel::GuestSession;
+//! fn escape(session: GuestSession) { let _ = session.into_raw_session(); }
+//! ```
+//! ```compile_fail
+//! use mesh_core::service::channel::VerifiedGuestContext;
+//! fn escape(ctx: VerifiedGuestContext) { let _ = ctx.into_trust(); }
+//! ```
+use super::{
+    Record,
+    grant::{Capability, guest_id},
+    guest::State as GuestState,
+    policy::State as PolicyState,
+};
+use crate::{
+    EpochId, Error, NetworkId, NodeId, PathId, Result,
+    hop::IngressAuth,
+    identity::{Identity, Trust, node_id},
+    membership::Members,
+    session::{self, Handshake, NeighborSession, Session},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    network: NetworkId,
+    grant: [u8; 32],
+    index: usize,
+    guest_public: [u8; 32],
+    member: NodeId,
+    consent: Option<[u8; 32]>,
+}
+
+/// Finite authorization facts, not proof of possession or a FullMember admission.
+/// Intentionally not Clone and never exposes the private certificate projection.
+pub struct VerifiedGuestContext {
+    binding: Binding,
+    guest: [u8; 32],
+    member_public: [u8; 32],
+    cap: Capability,
+    connections: u16,
+    rate: u32,
+    bytes: u64,
+    minted: u64,
+    wall: u64,
+    deadline: u64,
+    expires: u64,
+}
+impl VerifiedGuestContext {
+    pub fn guest_id(&self) -> [u8; 32] {
+        self.guest
+    }
+    pub fn member_id(&self) -> NodeId {
+        self.binding.member
+    }
+    pub fn capability(&self) -> Capability {
+        self.cap
+    }
+    pub fn connection_share(&self) -> u16 {
+        self.connections
+    }
+    pub fn rate_share(&self) -> u32 {
+        self.rate
+    }
+    pub fn byte_share(&self) -> u64 {
+        self.bytes
+    }
+
+    fn check(&self, binding: Binding, wall: u64, now_ms: u64) -> Result<()> {
+        if self.binding != binding {
+            return Err(Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH"));
+        }
+        if now_ms < self.minted
+            || now_ms >= self.deadline
+            || wall < self.wall
+            || wall >= self.expires
+        {
+            return Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"));
+        }
+        Ok(())
+    }
+    fn projection(&self) -> Trust {
+        let mut trust = Trust::new(self.binding.network);
+        // Crypto compatibility only: this private two-party view is not membership.
+        trust.add(self.binding.guest_public, false, true);
+        trust.add(self.member_public, false, true);
+        trust
+    }
+}
+
+/// Borrows current state rather than copying full authorization tables per packet.
+pub struct GuestVerifier<'a> {
+    state: &'a mut GuestState,
+    members: &'a Members,
+    policy: &'a mut PolicyState,
+}
+impl<'a> GuestVerifier<'a> {
+    pub fn new(
+        state: &'a mut GuestState,
+        members: &'a Members,
+        policy: &'a mut PolicyState,
+    ) -> Self {
+        Self {
+            state,
+            members,
+            policy,
+        }
+    }
+    pub fn authorize(
+        &mut self,
+        grant: [u8; 32],
+        index: usize,
+        local_service: Option<[u8; 16]>,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<VerifiedGuestContext> {
+        let cap = self
+            .state
+            .capability(grant, index, self.members, self.policy, wall, now_ms)?;
+        let (record, descriptor, grant_deadline) = self.state.channel_descriptor(grant)?;
+        let network = record.claims.network;
+        let mut deadline = now_ms.saturating_add(500).min(grant_deadline);
+        let mut expires = record.claims.expires;
+        self.bound_record(&record, wall, now_ms, &mut deadline, &mut expires)?;
+        let member = self.members.get(&cap.member, wall, now_ms)?;
+        if member.network != network || !member.data {
+            return Err(Error::Invalid("GUEST_CAP_MEMBER_NOT_DATA"));
+        }
+        deadline = deadline.min(
+            self.members
+                .channel_deadline(&cap.member)
+                .ok_or(Error::Invalid("GUEST_MEMBER_DEADLINE_MISSING"))?,
+        );
+        expires = expires.min(member.expires);
+        for head in [descriptor.guest_epoch, cap.policy_head] {
+            let policy_record = self
+                .policy
+                .channel_record(head)
+                .ok_or(Error::Invalid("GUEST_POLICY_RECORD_MISSING"))?;
+            if policy_record.claims.network != network {
+                return Err(Error::Invalid("GUEST_POLICY_NETWORK_MISMATCH"));
+            }
+            deadline = deadline.min(
+                self.policy
+                    .channel_deadline(&head)
+                    .ok_or(Error::Invalid("GUEST_POLICY_DEADLINE_MISSING"))?,
+            );
+            self.bound_record(policy_record, wall, now_ms, &mut deadline, &mut expires)?;
+        }
+        let consent = if cap.direction == 3 {
+            let local = local_service.ok_or(Error::Invalid("GUEST_LOCAL_SERVICE_REQUIRED"))?;
+            let consent = self.state.consent(
+                (grant, index),
+                local,
+                self.members,
+                self.policy,
+                wall,
+                now_ms,
+            )?;
+            let (r, consent_deadline) = self.state.channel_consent_record(&consent)?;
+            r.check_time(wall)?;
+            deadline = deadline.min(consent_deadline);
+            expires = expires.min(r.claims.expires);
+            Some(r.id()?)
+        } else {
+            None
+        };
+        deadline =
+            deadline.min(now_ms.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)));
+        let count = descriptor.capabilities.len() as u64;
+        let connections = share(u64::from(descriptor.connection_limit), count, index) as u16;
+        let rate = share(u64::from(descriptor.rate), count, index) as u32;
+        let bytes = share(descriptor.byte_budget, count, index);
+        if connections == 0 || rate == 0 || bytes == 0 {
+            return Err(Error::Invalid("GUEST_ZERO_CAP_SHARE"));
+        }
+        let context = VerifiedGuestContext {
+            binding: Binding {
+                network,
+                grant,
+                index,
+                guest_public: descriptor.guest_public,
+                member: cap.member,
+                consent,
+            },
+            guest: guest_id(network, &descriptor.guest_public),
+            member_public: member.subject,
+            cap,
+            connections,
+            rate,
+            bytes,
+            minted: now_ms,
+            wall,
+            deadline,
+            expires,
+        };
+        context.check(context.binding, wall, now_ms)?;
+        Ok(context)
+    }
+    fn bound_record(
+        &self,
+        r: &Record,
+        wall: u64,
+        now: u64,
+        deadline: &mut u64,
+        expires: &mut u64,
+    ) -> Result<()> {
+        r.check_time(wall)?;
+        let id = node_id(&r.origin);
+        let issuer = self.members.get(&id, wall, now)?;
+        if issuer.network != r.claims.network
+            || issuer.subject != r.origin
+            || issuer.revision != r.claims.issuer_revision
+        {
+            return Err(Error::Invalid("GUEST_ISSUER_NOT_CURRENT"));
+        }
+        *deadline = (*deadline).min(
+            self.members
+                .channel_deadline(&id)
+                .ok_or(Error::Invalid("GUEST_MEMBER_DEADLINE_MISSING"))?,
+        );
+        *expires = (*expires).min(issuer.expires).min(r.claims.expires);
+        Ok(())
+    }
+}
+fn share(total: u64, count: u64, index: usize) -> u64 {
+    total / count + u64::from((index as u64) < total % count)
+}
+
+/// Holds only Guest-scoped crypto. Constructors do not prove possession.
+pub struct GuestHandshake {
+    inner: Handshake,
+    trust: Trust,
+    binding: Binding,
+}
+impl GuestHandshake {
+    pub fn new(
+        local: &Identity,
+        ctx: &VerifiedGuestContext,
+        is_initiator: bool,
+        path: PathId,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Self::build(local, ctx, is_initiator, path, wall, now_ms, false)
+    }
+    pub fn new_neighbor(
+        local: &Identity,
+        ctx: &VerifiedGuestContext,
+        is_initiator: bool,
+        path: PathId,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Self::build(local, ctx, is_initiator, path, wall, now_ms, true)
+    }
+    fn build(
+        local: &Identity,
+        ctx: &VerifiedGuestContext,
+        initiator: bool,
+        path: PathId,
+        wall: u64,
+        now_ms: u64,
+        neighbor: bool,
+    ) -> Result<Self> {
+        ctx.check(ctx.binding, wall, now_ms)?;
+        let peer = if local.public() == ctx.binding.guest_public {
+            ctx.binding.member
+        } else if local.public() == ctx.member_public {
+            node_id(&ctx.binding.guest_public)
+        } else {
+            return Err(Error::Invalid("GUEST_LOCAL_IDENTITY_MISMATCH"));
+        };
+        let trust = ctx.projection();
+        let inner = if neighbor {
+            Handshake::new_neighbor(local, &trust, peer, initiator, path, wall)?
+        } else {
+            Handshake::new(local, &trust, peer, initiator, path, wall)?
+        };
+        Ok(Self {
+            inner,
+            trust,
+            binding: ctx.binding,
+        })
+    }
+    pub fn write(&mut self, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<Vec<u8>> {
+        ctx.check(self.binding, wall, now_ms)?;
+        self.inner.write()
+    }
+    pub fn read(
+        &mut self,
+        message: &[u8],
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<()> {
+        ctx.check(self.binding, wall, now_ms)?;
+        self.inner.read(message, &self.trust, wall)
+    }
+    pub fn finish(
+        self,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<GuestSession> {
+        ctx.check(self.binding, wall, now_ms)?;
+        Ok(GuestSession {
+            inner: self.inner.finish(now_ms / 1000)?,
+            binding: self.binding,
+        })
+    }
+    pub fn finish_neighbor(
+        self,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<GuestNeighborSession> {
+        ctx.check(self.binding, wall, now_ms)?;
+        Ok(GuestNeighborSession {
+            inner: self.inner.finish_neighbor()?,
+            binding: self.binding,
+        })
+    }
+}
+
+/// Whole type-1 IP DATA only. Durable byte charging is deliberately not session state.
+pub struct GuestSession {
+    inner: Session,
+    binding: Binding,
+}
+impl GuestSession {
+    pub fn epoch(&self) -> EpochId {
+        self.inner.epoch
+    }
+    pub fn encrypt(
+        &self,
+        packet: &[u8],
+        label: u16,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<Vec<u8>> {
+        ctx.check(self.binding, wall, now_ms)?;
+        session::validate_ip(packet)?;
+        if packet.len() > 1200 - 44 {
+            return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
+        }
+        self.inner.encrypt(packet, label, 1, now_ms / 1000)
+    }
+    pub fn decrypt(
+        &mut self,
+        frame: &[u8],
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<Vec<u8>> {
+        ctx.check(self.binding, wall, now_ms)?;
+        check_frame(frame)?;
+        self.inner.decrypt(frame)
+    }
+}
+fn check_frame(frame: &[u8]) -> Result<()> {
+    let header = mesh_wire::DataHeader::decode(frame)?;
+    if frame[0] != mesh_wire::DATA_PREFIX || header.ttl != 1 || frame.len() > 1200 - 16 {
+        return Err(Error::Invalid("GUEST_NON_LEAF_FRAME"));
+    }
+    Ok(())
+}
+
+pub struct GuestNeighborSession {
+    inner: NeighborSession,
+    binding: Binding,
+}
+impl GuestNeighborSession {
+    pub fn epoch(&self) -> EpochId {
+        self.inner.send.epoch()
+    }
+    pub fn hash(&self) -> [u8; 32] {
+        self.inner.hash
+    }
+    pub fn tag(
+        &self,
+        path: PathId,
+        generation: u32,
+        frame: &[u8],
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<[u8; 16]> {
+        ctx.check(self.binding, wall, now_ms)?;
+        check_frame(frame)?;
+        self.inner.send.tag(path, generation, frame)
+    }
+    pub fn ingress(
+        &self,
+        label: u16,
+        path: PathId,
+        generation: u32,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<GuestIngress> {
+        ctx.check(self.binding, wall, now_ms)?;
+        Ok(GuestIngress {
+            inner: IngressAuth::new(label, path, generation, self.inner.receive.clone(), 4096)?,
+            binding: self.binding,
+        })
+    }
+}
+
+pub struct GuestIngress {
+    inner: IngressAuth,
+    binding: Binding,
+}
+impl GuestIngress {
+    /// Returns the DATA length without HopTag, retaining the original replay window.
+    pub fn verify(
+        &mut self,
+        wire: &[u8],
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<usize> {
+        ctx.check(self.binding, wall, now_ms)?;
+        if !(44..=1200).contains(&wire.len()) {
+            return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
+        }
+        check_frame(&wire[..wire.len() - 16])?;
+        self.inner.verify(wire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        membership::{Ticket, TicketClaims},
+        service::{
+            Claims, Kind,
+            grant::{Grant, Revocation},
+            policy::{Effect, Event, Key},
+        },
+    };
+    const NET: NetworkId = [0x59; 32];
+    const WALL: u64 = 1_700_000_000;
+    struct Lab {
+        owner: Identity,
+        guest: Identity,
+        members: Members,
+        policy: PolicyState,
+        state: GuestState,
+        grant: [u8; 32],
+        head: Record,
+    }
+    fn signed(
+        owner: &Identity,
+        network: NetworkId,
+        kind: Kind,
+        sequence: u64,
+        body: Vec<u8>,
+    ) -> Record {
+        Record::signed(
+            owner,
+            Claims {
+                kind,
+                network,
+                issuer_revision: 1,
+                sequence,
+                issued: WALL,
+                not_before: WALL,
+                expires: WALL + 60,
+            },
+            body,
+        )
+        .unwrap()
+    }
+    impl Lab {
+        fn new(network: NetworkId) -> Self {
+            let root = Identity::generate().unwrap();
+            let owner = Identity::generate().unwrap();
+            let guest = Identity::generate().unwrap();
+            let mut members = Members::new(network, vec![root.public()]).unwrap();
+            members
+                .apply(
+                    Ticket::sign(
+                        TicketClaims {
+                            network,
+                            subject: owner.public(),
+                            revision: 1,
+                            not_before: WALL,
+                            expires: WALL + 60,
+                            relay: true,
+                            data: true,
+                            revoked: false,
+                        },
+                        &root,
+                    )
+                    .unwrap(),
+                    WALL,
+                    0,
+                )
+                .unwrap();
+            let mut policy = PolicyState::new(network).unwrap();
+            let epoch = signed(
+                &owner,
+                network,
+                Kind::Policy,
+                1,
+                Event {
+                    key: Key::guest_epoch(),
+                    effect: Effect::Allow,
+                    parents: vec![],
+                }
+                .encode_body()
+                .unwrap(),
+            );
+            let head = signed(
+                &owner,
+                network,
+                Kind::Policy,
+                2,
+                Event {
+                    key: Key {
+                        resource_kind: 1,
+                        resource: [2; 16],
+                        subject_kind: 2,
+                        subject: guest_id(network, &guest.public()),
+                        action: 1,
+                        direction: 2,
+                    },
+                    effect: Effect::Allow,
+                    parents: vec![],
+                }
+                .encode_body()
+                .unwrap(),
+            );
+            policy.accept(epoch.clone(), &members, WALL, 0).unwrap();
+            policy.accept(head.clone(), &members, WALL, 0).unwrap();
+            let grant = Grant {
+                guest_public: guest.public(),
+                guest_id: guest_id(network, &guest.public()),
+                nonce: [3; 16],
+                guest_epoch: epoch.id().unwrap(),
+                connection_limit: 4,
+                rate: 1000,
+                byte_budget: 10000,
+                capabilities: vec![Capability {
+                    resource_kind: 1,
+                    resource: [2; 16],
+                    member: owner.id(),
+                    port: 443,
+                    action: 1,
+                    direction: 2,
+                    policy_head: head.id().unwrap(),
+                }],
+            };
+            let record = signed(
+                &owner,
+                network,
+                Kind::GuestGrant,
+                3,
+                grant.encode_body(network).unwrap(),
+            );
+            let grant = record.id().unwrap();
+            let mut state = GuestState::new(network).unwrap();
+            state.accept(record, &members, WALL, 0).unwrap();
+            Self {
+                owner,
+                guest,
+                members,
+                policy,
+                state,
+                grant,
+                head,
+            }
+        }
+        fn context(&mut self, now: u64) -> Result<VerifiedGuestContext> {
+            GuestVerifier::new(&mut self.state, &self.members, &mut self.policy)
+                .authorize(self.grant, 0, None, WALL, now)
+        }
+        fn exchange(
+            &self,
+            ctx: &VerifiedGuestContext,
+            neighbor: bool,
+            path: PathId,
+        ) -> (GuestHandshake, GuestHandshake) {
+            let make = if neighbor {
+                GuestHandshake::new_neighbor
+            } else {
+                GuestHandshake::new
+            };
+            let mut i = make(&self.guest, ctx, true, path, WALL, 0).unwrap();
+            let mut r = make(&self.owner, ctx, false, path, WALL, 0).unwrap();
+            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
+                .unwrap();
+            i.read(&r.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
+                .unwrap();
+            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
+                .unwrap();
+            (i, r)
+        }
+    }
+    fn packet() -> Vec<u8> {
+        let mut packet = vec![0; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet
+    }
+    #[test]
+    fn real_noise_both_modes_tamper_and_replay() {
+        let mut lab = Lab::new(NET);
+        let ctx = lab.context(0).unwrap();
+        assert_eq!(ctx.guest_id(), guest_id(NET, &lab.guest.public()));
+        assert_eq!(ctx.member_id(), lab.owner.id());
+        assert_eq!(
+            (ctx.connection_share(), ctx.rate_share(), ctx.byte_share()),
+            (4, 1000, 10000)
+        );
+        let (i, r) = lab.exchange(&ctx, false, [1; 16]);
+        let sender = i.finish(&ctx, WALL, 0).unwrap();
+        let mut receiver = r.finish(&ctx, WALL, 0).unwrap();
+        assert_eq!(sender.epoch(), receiver.epoch());
+        let (i, r) = lab.exchange(&ctx, true, [2; 16]);
+        let ni = i.finish_neighbor(&ctx, WALL, 0).unwrap();
+        let nr = r.finish_neighbor(&ctx, WALL, 0).unwrap();
+        assert_eq!(ni.epoch(), nr.epoch());
+        assert_eq!(ni.hash(), nr.hash());
+        let mut ingress = nr.ingress(9, [3; 16], 1, &ctx, WALL, 0).unwrap();
+        let frame = sender.encrypt(&packet(), 9, &ctx, WALL, 0).unwrap();
+        let mut bad = frame.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(receiver.decrypt(&bad, &ctx, WALL, 0).is_err());
+        let mut wire = frame.clone();
+        wire.extend(ni.tag([3; 16], 1, &frame, &ctx, WALL, 0).unwrap());
+        let mut bad = wire.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(ingress.verify(&bad, &ctx, WALL, 0).is_err());
+        assert_eq!(ingress.verify(&wire, &ctx, WALL, 0).unwrap(), frame.len());
+        assert!(ingress.verify(&wire, &ctx, WALL, 0).is_err());
+        assert_eq!(receiver.decrypt(&frame, &ctx, WALL, 0).unwrap(), packet());
+        assert!(receiver.decrypt(&frame, &ctx, WALL, 0).is_err());
+        assert!(sender.encrypt(&[], 9, &ctx, WALL, 0).is_err());
+        let mut big = vec![0; 1157];
+        big[0] = 0x45;
+        big[2..4].copy_from_slice(&1157u16.to_be_bytes());
+        assert!(sender.encrypt(&big, 9, &ctx, WALL, 0).is_err());
+        assert!(sender.encrypt(&packet(), 9, &ctx, WALL, 500).is_err());
+        assert!(ingress.verify(&wire, &ctx, WALL, 500).is_err());
+        let fresh = lab.context(500).unwrap();
+        assert!(sender.encrypt(&packet(), 9, &fresh, WALL, 500).is_ok());
+    }
+    #[test]
+    fn metadata_is_not_pop_wrong_identity_path_and_mode_fail() {
+        let mut lab = Lab::new(NET);
+        let ctx = lab.context(0).unwrap();
+        let stranger = Identity::generate().unwrap();
+        assert!(GuestHandshake::new(&stranger, &ctx, true, [1; 16], WALL, 0).is_err());
+        assert!(
+            GuestHandshake::new(&lab.guest, &ctx, true, [1; 16], WALL, 0)
+                .unwrap()
+                .finish(&ctx, WALL, 0)
+                .is_err()
+        );
+        assert!(
+            GuestHandshake::new_neighbor(&lab.guest, &ctx, true, [1; 16], WALL, 0)
+                .unwrap()
+                .finish_neighbor(&ctx, WALL, 0)
+                .is_err()
+        );
+        let (i, _) = lab.exchange(&ctx, false, [4; 16]);
+        assert!(i.finish_neighbor(&ctx, WALL, 0).is_err());
+        let (i, _) = lab.exchange(&ctx, true, [5; 16]);
+        assert!(i.finish(&ctx, WALL, 0).is_err());
+        let mut i = GuestHandshake::new(&lab.guest, &ctx, true, [6; 16], WALL, 0).unwrap();
+        let mut r = GuestHandshake::new(&lab.owner, &ctx, false, [7; 16], WALL, 0).unwrap();
+        let first = i.write(&ctx, WALL, 0).unwrap();
+        if r.read(&first, &ctx, WALL, 0).is_ok() {
+            assert!(
+                i.read(&r.write(&ctx, WALL, 0).unwrap(), &ctx, WALL, 0)
+                    .is_err()
+            );
+        }
+        assert!(i.write(&ctx, WALL, 500).is_err());
+    }
+    #[test]
+    fn binding_network_revocation_and_monotonic_expiry() {
+        let mut lab = Lab::new(NET);
+        let ctx = lab.context(0).unwrap();
+        let mut hs = GuestHandshake::new(&lab.guest, &ctx, true, [1; 16], WALL, 0).unwrap();
+        let mut other = Lab::new(NET);
+        assert!(hs.write(&other.context(0).unwrap(), WALL, 0).is_err());
+        let mut foreign = Lab::new([0x60; 32]);
+        assert!(hs.write(&foreign.context(0).unwrap(), WALL, 0).is_err());
+        assert!(hs.write(&ctx, WALL + 60, 0).is_err());
+        let bounded = lab.context(59_900).unwrap();
+        assert_eq!(bounded.deadline, 60_000);
+        assert!(bounded.check(bounded.binding, WALL, 60_000).is_err());
+        assert!(lab.context(60_000).is_err());
+        let mut lab = Lab::new(NET);
+        let revoke = signed(
+            &lab.owner,
+            NET,
+            Kind::Revocation,
+            4,
+            Revocation {
+                target_kind: 1,
+                target: lab.grant,
+            }
+            .encode_body()
+            .unwrap(),
+        );
+        lab.state.accept(revoke, &lab.members, WALL, 0).unwrap();
+        assert!(lab.context(0).is_err());
+        let mut lab = Lab::new(NET);
+        let event = Event {
+            key: Event::decode_body(&lab.head.body).unwrap().key,
+            effect: Effect::Revoke,
+            parents: vec![lab.head.id().unwrap()],
+        };
+        lab.policy
+            .accept(
+                signed(
+                    &lab.owner,
+                    NET,
+                    Kind::Policy,
+                    4,
+                    event.encode_body().unwrap(),
+                ),
+                &lab.members,
+                WALL,
+                0,
+            )
+            .unwrap();
+        assert!(lab.context(0).is_err());
+    }
+    #[test]
+    fn deterministic_shares_never_raise_zero_or_exceed_total() {
+        for count in 1..=4 {
+            for total in 0..20 {
+                let parts: Vec<_> = (0..count)
+                    .map(|i| share(total, count, i as usize))
+                    .collect();
+                assert_eq!(parts.iter().sum::<u64>(), total);
+                assert!(parts.windows(2).all(|p| p[0] >= p[1] && p[0] - p[1] <= 1));
+            }
+        }
+        assert_eq!(share(1, 4, 3), 0);
+    }
+}

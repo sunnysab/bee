@@ -5,6 +5,7 @@
 //! semantics, or the meaning of the body, and never return an "authorized" result.
 //! Replay floors, issuer revision anchoring, revocation tombstones and renewal belong
 //! to the M6 store, not to this codec. Typed body validation belongs to the M6-01 policy/registry layer.
+pub mod channel;
 pub mod exposure;
 pub mod grant;
 pub mod guest;

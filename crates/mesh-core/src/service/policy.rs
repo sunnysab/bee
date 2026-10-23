@@ -194,6 +194,13 @@ impl State {
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }
+    pub(super) fn channel_record(&self, id: Id) -> Option<&Record> {
+        self.entries.get(&id).map(|entry| &entry.fact.record)
+    }
+    pub(super) fn channel_deadline(&self, id: &Id) -> Option<u64> {
+        self.entries.get(id).map(|entry| entry.deadline)
+    }
+
     pub fn snapshot(&self) -> Vec<Snapshot> {
         self.entries.values().map(|e| e.fact.clone()).collect()
     }
