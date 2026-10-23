@@ -682,9 +682,30 @@ impl Topology {
                 .get(&origin)
                 .is_some_and(|prior| prior.boot != boot || prior.revision != grant.revision)
             {
-                // A new run or authorization must obtain fresh bilateral Link confirmations.
+                let new_revision = self.nodes[&origin].revision != grant.revision;
                 for ((owner, neighbor, _), slot) in &mut self.links {
-                    if *owner == origin || *neighbor == origin {
+                    if *owner != origin && *neighbor != origin {
+                        continue;
+                    }
+                    // Reordering must not discard confirmations already bound to this new boot.
+                    let matching = slot
+                        .record
+                        .as_ref()
+                        .is_some_and(|record| match &record.body {
+                            Body::Link {
+                                boot: local,
+                                peer_boot,
+                                ..
+                            } => {
+                                if *owner == origin {
+                                    *local == boot
+                                } else {
+                                    *peer_boot == boot
+                                }
+                            }
+                            _ => false,
+                        });
+                    if new_revision || !matching {
                         slot.record = None;
                     }
                 }
@@ -1596,5 +1617,37 @@ mod tests {
         assert!(!topology.admit(first, grant(a, 2), WALL, NOW).unwrap());
         assert!(!topology.admit(second, grant(b, 1), WALL, NOW).unwrap());
         assert!(topology.graph(WALL, NOW, current).links.is_empty());
+    }
+    #[test]
+    fn future_boot_links_arriving_before_the_node_survive_without_replaying_retired_payloads() {
+        let (mut topology, a, b) = pair(1020);
+        let old_a = link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 1, 1, 1020);
+        let old_b = link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 1, 1, 1020);
+        topology
+            .admit(old_a.clone(), grant(a, 1), WALL, NOW)
+            .unwrap();
+        topology
+            .admit(old_b.clone(), grant(b, 1), WALL, NOW)
+            .unwrap();
+        let next_a = link_record(a, b, TransportKind::Udp4, (a, 9), 4, true, 1, 2, 1020);
+        let next_b = link_record(b, a, TransportKind::Udp4, (9, a), 4, true, 1, 2, 1020);
+        topology.admit(next_a, grant(a, 1), WALL, NOW).unwrap();
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+        topology.admit(next_b, grant(b, 1), WALL, NOW).unwrap();
+        assert!(topology.graph(WALL, NOW, all_authorized).links.is_empty());
+        topology
+            .admit(node_record(b, 2, 9, 1020), grant(b, 1), WALL, NOW)
+            .unwrap();
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
+        assert!(matches!(
+            topology.admit(old_a, grant(a, 1), WALL, NOW),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        assert!(matches!(
+            topology.admit(old_b, grant(b, 1), WALL, NOW),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
+        assert_eq!(topology.resources(), (2, 2));
     }
 }
