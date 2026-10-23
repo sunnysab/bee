@@ -8,6 +8,7 @@
 pub mod grant;
 pub mod guest;
 pub mod policy;
+pub mod registry;
 
 use crate::identity::Identity;
 use crate::{Error, NetworkId, Result};

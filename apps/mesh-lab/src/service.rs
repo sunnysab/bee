@@ -1,5 +1,6 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
 mod guest;
+mod registry;
 mod store;
 use crate::{Bucket, Node, journal::Journal};
 use mesh_core::{
@@ -27,8 +28,11 @@ struct Flood {
     targets: VecDeque<NodeId>,
 }
 pub(crate) struct Plane {
+    owner: NodeId,
     policy: policy::State,
     guests: mesh_core::service::guest::State,
+    registry: mesh_core::service::registry::Registry,
+    local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
     store: store::Store,
     journal: Journal,
     sequence: Range<u64>,
@@ -88,6 +92,10 @@ impl Plane {
         let store = store::Store::open(&state, network, owner, roots.clone(), initialize)?;
         let mut snapshots = Vec::new();
         let mut guest_rows = Vec::new();
+        let mut registry_rows = mesh_core::service::registry::Snapshot {
+            unavailable: store.unavailable()?,
+            ..Default::default()
+        };
         for row in store.rows()? {
             if row.record.claims.kind == Kind::Policy {
                 snapshots.push(policy::Snapshot {
@@ -99,6 +107,27 @@ impl Plane {
                     expired: row.expired,
                     historical: row.historical,
                 });
+            } else if matches!(
+                row.record.claims.kind,
+                Kind::ServiceDefinition | Kind::ServiceInstance
+            ) || (row.record.claims.kind == Kind::Revocation
+                && mesh_core::service::grant::Revocation::decode_body(&row.record.body)?
+                    .target_kind
+                    >= 5)
+            {
+                let fact = mesh_core::service::registry::Fact {
+                    record: row.record.clone(),
+                    ticket: row
+                        .ticket
+                        .clone()
+                        .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?,
+                    expired: row.expired,
+                };
+                match row.record.claims.kind {
+                    Kind::ServiceDefinition => registry_rows.definitions.push(fact),
+                    Kind::ServiceInstance => registry_rows.instances.push(fact),
+                    _ => registry_rows.revocations.push(fact),
+                }
             } else if matches!(
                 row.record.claims.kind,
                 Kind::GuestGrant | Kind::Revocation | Kind::GuestConsent
@@ -122,9 +151,19 @@ impl Plane {
             wall,
             now,
         )?;
+        let registry = mesh_core::service::registry::Registry::restore(
+            network,
+            members,
+            registry_rows,
+            wall,
+            now,
+        )?;
         Ok(Self {
+            owner,
             policy,
             guests,
+            registry,
+            local_instances: Default::default(),
             store,
             journal,
             sequence: 0..0,
@@ -145,6 +184,14 @@ impl Plane {
         policy: policy::State,
         guests: mesh_core::service::guest::State,
     ) -> Result<()> {
+        self.persist_components(policy, guests, self.registry.clone())
+    }
+    fn persist_components(
+        &mut self,
+        policy: policy::State,
+        guests: mesh_core::service::guest::State,
+        registry: mesh_core::service::registry::Registry,
+    ) -> Result<()> {
         let mut rows: Vec<_> = policy
             .snapshot()
             .into_iter()
@@ -161,10 +208,26 @@ impl Plane {
             expired: f.expired,
             historical: false,
         }));
-        self.store
-            .commit(&rows, policy.unavailable() || guests.unavailable())?;
+        let r = registry.snapshot();
+        rows.extend(
+            r.definitions
+                .into_iter()
+                .chain(r.instances)
+                .chain(r.revocations)
+                .map(|f| store::Row {
+                    record: f.record,
+                    ticket: Some(f.ticket),
+                    expired: f.expired,
+                    historical: false,
+                }),
+        );
+        self.store.commit(
+            &rows,
+            policy.unavailable() || guests.unavailable() || registry.unavailable(),
+        )?;
         self.policy = policy;
         self.guests = guests;
+        self.registry = registry;
         Ok(())
     }
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -176,12 +239,17 @@ impl Plane {
         next.tick(wall, now);
         let mut guests = self.guests.clone();
         guests.tick(wall, now);
-        if next.snapshot() != self.policy.snapshot() || guests.snapshot() != self.guests.snapshot()
+        let mut registry = self.registry.clone();
+        registry.tick(wall, now);
+        if next.snapshot() != self.policy.snapshot()
+            || guests.snapshot() != self.guests.snapshot()
+            || registry.snapshot() != self.registry.snapshot()
         {
-            self.persist_all(next, guests)?;
+            self.persist_components(next, guests, registry)?;
         } else {
             self.policy = next;
             self.guests = guests;
+            self.registry = registry;
         }
         Ok(())
     }
@@ -200,6 +268,14 @@ impl Plane {
         if r.claims.kind != Kind::Policy {
             if ticket.is_some() {
                 return Err(Error::Invalid("M6_HISTORICAL_CONTEXT"));
+            }
+            if matches!(
+                r.claims.kind,
+                Kind::ServiceDefinition | Kind::ServiceInstance
+            ) || (r.claims.kind == Kind::Revocation
+                && mesh_core::service::grant::Revocation::decode_body(&r.body)?.target_kind >= 5)
+            {
+                return self.accept_registry(r, members, wall, now);
             }
             return self.accept_guest(r, members, wall, now);
         }
@@ -376,6 +452,7 @@ impl Plane {
             policy_events: self.policy.len(),
             unavailable: self.policy.unavailable()
                 || self.guests.unavailable()
+                || self.registry.unavailable()
                 || self.store.unavailable().unwrap_or(true),
             healthy: self.store.ensure_healthy().is_ok(),
             queued: self.queue.len(),
@@ -543,6 +620,7 @@ impl Node {
             .as_ref()
             .expect("enabled requires enrollment");
         p.refresh_negatives(&self.identity, &e.members, &peers, wall, now)?;
+        p.refresh_instances(&self.identity, &e.members, &peers, wall, now)?;
         if now >= p.next_entropy {
             p.next_entropy = now.saturating_add(200);
             let rows = p.store.rows()?;

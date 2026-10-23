@@ -1,0 +1,1199 @@
+use super::*;
+use crate::identity::Identity;
+use crate::membership::TicketClaims;
+use crate::service::Claims;
+
+const NET: NetworkId = [0x5a; 32];
+const OTHER_NET: NetworkId = [0x5b; 32];
+const WALL: u64 = 1_800_000_000;
+
+fn fixture(name: &str) -> Record {
+    for line in include_str!("../../../tests/data/m6-objects.txt").lines() {
+        let mut fields = line.split(' ');
+        if fields.next() != Some(name) {
+            continue;
+        }
+        let _id = fields.next().expect("fixture id");
+        let hex = fields.next().expect("fixture bytes");
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        return Record::decode(&bytes).unwrap();
+    }
+    panic!("missing fixture {name}");
+}
+
+fn assert_invalid<T>(result: Result<T>, code: &str) {
+    assert!(
+        matches!(&result, Err(Error::Invalid(msg)) if *msg == code),
+        "expected {code}"
+    );
+}
+
+fn signed(who: &Identity, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
+    Record::signed(
+        who,
+        Claims {
+            kind,
+            network: NET,
+            issuer_revision: 1,
+            sequence,
+            issued: WALL,
+            not_before: WALL,
+            expires,
+        },
+        body,
+    )
+    .unwrap()
+}
+
+fn ticket(root: &Identity, who: &Identity, revision: u64, data: bool) -> Ticket {
+    Ticket::sign(
+        TicketClaims {
+            network: NET,
+            subject: who.public(),
+            revision,
+            not_before: WALL,
+            expires: WALL + 3600,
+            relay: true,
+            data,
+            revoked: false,
+        },
+        root,
+    )
+    .unwrap()
+}
+
+fn revoked_ticket(root: &Identity, who: &Identity, revision: u64) -> Ticket {
+    Ticket::sign(
+        TicketClaims {
+            network: NET,
+            subject: who.public(),
+            revision,
+            not_before: WALL,
+            expires: WALL + 3600,
+            relay: false,
+            data: false,
+            revoked: true,
+        },
+        root,
+    )
+    .unwrap()
+}
+
+fn membership(root: &Identity, entries: &[(&Identity, bool, u64)]) -> Members {
+    let mut members = Members::new(NET, vec![root.public()]).unwrap();
+    for (who, data, revision) in entries {
+        members
+            .apply(ticket(root, who, *revision, *data), WALL, 0)
+            .unwrap();
+    }
+    members
+}
+
+struct Lab {
+    root: Identity,
+    owner: Identity,
+    a: Identity,
+    b: Identity,
+    c: Identity,
+    members: Members,
+}
+
+fn lab() -> Lab {
+    let root = Identity::fixture([0x91; 32], [1; 32], [2; 32]);
+    let owner = Identity::fixture([0xa1; 32], [1; 32], [2; 32]);
+    let a = Identity::fixture([0xa2; 32], [1; 32], [2; 32]);
+    let b = Identity::fixture([0xa3; 32], [1; 32], [2; 32]);
+    let c = Identity::fixture([0xa4; 32], [1; 32], [2; 32]);
+    let members = membership(
+        &root,
+        &[
+            (&owner, false, 1),
+            (&a, true, 1),
+            (&b, true, 1),
+            (&c, true, 1),
+        ],
+    );
+    Lab {
+        root,
+        owner,
+        a,
+        b,
+        c,
+        members,
+    }
+}
+
+fn delegate(who: &Identity, port: u16) -> Delegate {
+    Delegate {
+        node: who.id(),
+        port,
+    }
+}
+
+fn make_definition(
+    owner: &Identity,
+    namespace: [u8; 16],
+    virtual_port: u16,
+    delegates: &[Delegate],
+    sequence: u64,
+    expires: u64,
+) -> Record {
+    let mut delegates = delegates.to_vec();
+    delegates.sort();
+    let body = Definition {
+        service: service_id(NET, &owner.public(), &namespace),
+        namespace,
+        virtual_port,
+        delegates,
+    }
+    .encode_body()
+    .unwrap();
+    signed(owner, Kind::ServiceDefinition, sequence, expires, body)
+}
+
+fn instance(
+    publisher: &Identity,
+    service: [u8; 16],
+    instance_id: [u8; 16],
+    definition: &Record,
+    port: u16,
+    sequence: u64,
+    expires: u64,
+) -> Record {
+    let body = Instance {
+        service,
+        id: instance_id,
+        definition: definition.id().unwrap(),
+        target: publisher.id(),
+        target_port: port,
+        weight: 1,
+    }
+    .encode_body()
+    .unwrap();
+    signed(publisher, Kind::ServiceInstance, sequence, expires, body)
+}
+
+fn revocation(who: &Identity, target_kind: u8, target: [u8; 32], sequence: u64) -> Record {
+    let body = super::super::grant::Revocation {
+        target_kind,
+        target,
+    }
+    .encode_body()
+    .unwrap();
+    signed(who, Kind::Revocation, sequence, WALL + 60, body)
+}
+
+fn service(lab: &Lab) -> ([u8; 16], Record) {
+    let record = make_definition(
+        &lab.owner,
+        [1; 16],
+        1,
+        &[delegate(&lab.a, 8080), delegate(&lab.b, 8080)],
+        1,
+        WALL + 100,
+    );
+    let service = Definition::decode_body(&record.body).unwrap().service;
+    (service, record)
+}
+
+#[test]
+fn pinned_definition_and_instance_vectors_round_trip() {
+    let definition_record = fixture("definition");
+    assert_eq!(definition_record.claims.kind, Kind::ServiceDefinition);
+    let definition = Definition::decode_body(&definition_record.body).unwrap();
+    assert_eq!(definition.encode_body().unwrap(), definition_record.body);
+    assert_eq!(
+        definition_record.body.len(),
+        DEFINITION_PREFIX + DELEGATE_LEN
+    );
+    assert_eq!(&definition_record.body[0..16], &definition.service);
+    assert_eq!(&definition_record.body[16..32], &definition.namespace);
+    assert_eq!(&definition_record.body[32..34], &443u16.to_be_bytes());
+    assert_eq!(definition_record.body[34], 1);
+    assert_eq!(definition.delegates.len(), 1);
+    // Publisher NodeIDs are derived from the signing public key, not copied raw.
+    assert_eq!(
+        definition.delegates[0].node,
+        node_id(&definition_record.origin)
+    );
+    assert_eq!(definition.delegates[0].port, 8080);
+    // Self-certifying ServiceID under the frozen network and signing owner.
+    assert_eq!(
+        definition.service,
+        service_id(NET, &definition_record.origin, &definition.namespace)
+    );
+
+    let instance_record = fixture("instance");
+    assert_eq!(instance_record.claims.kind, Kind::ServiceInstance);
+    let instance = Instance::decode_body(&instance_record.body).unwrap();
+    assert_eq!(instance.encode_body().unwrap(), instance_record.body);
+    assert_eq!(instance_record.body.len(), INSTANCE_LEN);
+    assert_eq!(&instance_record.body[0..16], &instance.service);
+    assert_eq!(&instance_record.body[16..32], &instance.id);
+    assert_eq!(&instance_record.body[32..64], &instance.definition);
+    assert_eq!(&instance_record.body[64..96], &instance.target);
+    assert_eq!(&instance_record.body[96..98], &8080u16.to_be_bytes());
+    assert_eq!(&instance_record.body[98..100], &1u16.to_be_bytes());
+    assert_eq!(instance.definition, definition_record.id().unwrap());
+    assert_eq!(instance.service, definition.service);
+    assert_eq!(instance.target, node_id(&instance_record.origin));
+    assert_eq!(instance.target, definition.delegates[0].node);
+    assert_eq!(instance.target_port, definition.delegates[0].port);
+}
+
+#[test]
+fn definition_body_rejects_length_count_order_ports_and_duplicates() {
+    let lab = lab();
+    let good = make_definition(
+        &lab.owner,
+        [2; 16],
+        9,
+        &[delegate(&lab.a, 8080), delegate(&lab.b, 8081)],
+        1,
+        WALL + 100,
+    )
+    .body;
+    for len in 0..good.len() {
+        assert_invalid(
+            Definition::decode_body(&good[..len]),
+            "BAD_DEFINITION_LENGTH",
+        );
+    }
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert_invalid(Definition::decode_body(&trailing), "BAD_DEFINITION_LENGTH");
+    for count in [0u8, 9, 255] {
+        let mut bad = good.clone();
+        bad[34] = count;
+        assert_invalid(Definition::decode_body(&bad), "BAD_DEFINITION_LENGTH");
+    }
+    let mut zero = good.clone();
+    zero[32..34].fill(0);
+    assert_invalid(Definition::decode_body(&zero), "BAD_VIRTUAL_PORT");
+    let mut zero_port = good.clone();
+    zero_port[DEFINITION_PREFIX + 32..DEFINITION_PREFIX + 34].fill(0);
+    assert_invalid(Definition::decode_body(&zero_port), "BAD_DELEGATE_PORT");
+
+    // Strict tuple order over (NodeID, port); duplicates are not unique.
+    let swapped = make_definition(
+        &lab.owner,
+        [2; 16],
+        9,
+        &[delegate(&lab.b, 8081), delegate(&lab.a, 8080)],
+        1,
+        WALL + 100,
+    );
+    let mut swapped = swapped.body;
+    let (first, second) = (DEFINITION_PREFIX, DEFINITION_PREFIX + DELEGATE_LEN);
+    let left: Vec<u8> = swapped[first..second].to_vec();
+    let right: Vec<u8> = swapped[second..].to_vec();
+    swapped[first..second].copy_from_slice(&right);
+    swapped[second..].copy_from_slice(&left);
+    assert_invalid(Definition::decode_body(&swapped), "BAD_DELEGATE_ORDER");
+    let mut duplicate = good.clone();
+    let first_delegate = duplicate[first..second].to_vec();
+    duplicate[second..DEFINITION_PREFIX + 2 * DELEGATE_LEN].copy_from_slice(&first_delegate);
+    assert_invalid(Definition::decode_body(&duplicate), "BAD_DELEGATE_ORDER");
+
+    let mut encoded = Definition::decode_body(&good).unwrap();
+    encoded.delegates.clear();
+    assert_invalid(encoded.encode_body(), "BAD_DEFINITION_COUNT");
+    let mut encoded = Definition::decode_body(&good).unwrap();
+    encoded.delegates.swap(0, 1);
+    assert_invalid(encoded.encode_body(), "BAD_DELEGATE_ORDER");
+}
+
+#[test]
+fn instance_body_rejects_length_zero_ids_and_weight() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let good = instance(&lab.a, service, [3; 16], &definition, 8080, 1, WALL + 30).body;
+    for len in 0..good.len() {
+        assert_invalid(Instance::decode_body(&good[..len]), "BAD_INSTANCE_LENGTH");
+    }
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert_invalid(Instance::decode_body(&trailing), "BAD_INSTANCE_LENGTH");
+    for (range, code) in [
+        (0..16, "ZERO_SERVICE_ID"),
+        (16..32, "ZERO_INSTANCE_ID"),
+        (32..64, "ZERO_DEFINITION_ID"),
+        (64..96, "ZERO_TARGET_NODE"),
+    ] {
+        let mut bad = good.clone();
+        bad[range].fill(0);
+        assert_invalid(Instance::decode_body(&bad), code);
+    }
+    let mut zero_port = good.clone();
+    zero_port[96..98].fill(0);
+    assert_invalid(Instance::decode_body(&zero_port), "BAD_TARGET_PORT");
+    for weight in [0u16, 2, u16::MAX] {
+        let mut bad = good.clone();
+        bad[98..100].copy_from_slice(&weight.to_be_bytes());
+        assert_invalid(Instance::decode_body(&bad), "BAD_INSTANCE_WEIGHT");
+    }
+}
+
+#[test]
+fn vips_use_only_the_service_id_tail() {
+    let service = [0xab; 16];
+    assert_eq!(vip4(&service), Ipv4Addr::new(198, 18, 0xab, 0xab));
+    assert_eq!(
+        vip6(&service).octets(),
+        [
+            0xfd, 0x6e, 0x6d, 0x36, 0, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xab, 0xab, 0xab
+        ]
+    );
+    let mut other = service;
+    other[0] ^= 0xff;
+    assert_eq!(vip4(&service), vip4(&other));
+    assert_eq!(vip6(&service), vip6(&other));
+    other[15] ^= 1;
+    assert_ne!(vip4(&service), vip4(&other));
+    assert_ne!(vip6(&service), vip6(&other));
+}
+
+#[test]
+fn two_data_backends_on_one_service_are_candidates() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let first = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30);
+    let second = instance(&lab.b, service, [2; 16], &definition, 8080, 1, WALL + 30);
+    registry
+        .accept(first.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(second.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let mut candidates: Vec<_> = registry
+        .candidates(&service, &lab.members, WALL, 0)
+        .into_iter()
+        .map(|candidate| (candidate.target, candidate.instance))
+        .collect();
+    candidates.sort();
+    let mut expected = vec![
+        (lab.a.id(), first.id().unwrap()),
+        (lab.b.id(), second.id().unwrap()),
+    ];
+    expected.sort();
+    assert_eq!(candidates, expected);
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .iter()
+            .all(|candidate| candidate.definition == definition.id().unwrap()
+                && candidate.port == 8080)
+    );
+    // Unknown services select nothing rather than falling back elsewhere.
+    assert!(
+        registry
+            .candidates(&[0xee; 16], &lab.members, WALL, 0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn forged_wrong_network_and_owner_mismatch_are_rejected() {
+    let lab = lab();
+    let (_, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+
+    let mut forged = definition.clone();
+    forged.signature[0] ^= 1;
+    assert_invalid(
+        registry.accept(forged, &lab.members, WALL, 0),
+        "BAD_SIGNATURE",
+    );
+
+    let body = Definition::decode_body(&definition.body).unwrap();
+    let wrong_network = Record::signed(
+        &lab.owner,
+        Claims {
+            kind: Kind::ServiceDefinition,
+            network: OTHER_NET,
+            issuer_revision: 1,
+            sequence: 1,
+            issued: WALL,
+            not_before: WALL,
+            expires: WALL + 100,
+        },
+        body.encode_body().unwrap(),
+    )
+    .unwrap();
+    assert_invalid(
+        registry.accept(wrong_network, &lab.members, WALL, 0),
+        "BAD_NETWORK",
+    );
+
+    // A different member cannot have its body relabelled into the owner's ServiceID.
+    let body = Definition {
+        service: body.service,
+        namespace: body.namespace,
+        virtual_port: body.virtual_port,
+        delegates: body.delegates,
+    }
+    .encode_body()
+    .unwrap();
+    let non_owner = signed(&lab.c, Kind::ServiceDefinition, 1, WALL + 100, body);
+    assert_invalid(
+        registry.accept(non_owner, &lab.members, WALL, 0),
+        "BAD_SERVICE_ID",
+    );
+}
+
+#[test]
+fn delegates_targets_ports_data_and_definition_hash_must_match() {
+    let lab = lab();
+    let definition = make_definition(
+        &lab.owner,
+        [3; 16],
+        1,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 100,
+    );
+    let service = Definition::decode_body(&definition.body).unwrap().service;
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+
+    // b is a full member but is not a delegate for this service.
+    assert_invalid(
+        registry.accept(
+            instance(&lab.b, service, [1; 16], &definition, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "INSTANCE_NOT_DELEGATED",
+    );
+    // a is delegated, but only for port 8080.
+    assert_invalid(
+        registry.accept(
+            instance(&lab.a, service, [1; 16], &definition, 9090, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "INSTANCE_NOT_DELEGATED",
+    );
+    // A publisher cannot point its rights at another member's backend.
+    let body = Instance {
+        service,
+        id: [1; 16],
+        definition: definition.id().unwrap(),
+        target: lab.c.id(),
+        target_port: 8080,
+        weight: 1,
+    }
+    .encode_body()
+    .unwrap();
+    let wrong_target = signed(&lab.a, Kind::ServiceInstance, 1, WALL + 30, body);
+    assert_invalid(
+        registry.accept(wrong_target, &lab.members, WALL, 0),
+        "INSTANCE_TARGET_MISMATCH",
+    );
+
+    // DATA=false members may own a Definition but may not publish an Instance.
+    let muted = membership(&lab.root, &[(&lab.owner, false, 1), (&lab.a, false, 1)]);
+    let muted_definition = make_definition(
+        &lab.owner,
+        [4; 16],
+        1,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 100,
+    );
+    let muted_service = Definition::decode_body(&muted_definition.body)
+        .unwrap()
+        .service;
+    let mut muted_registry = Registry::new(NET).unwrap();
+    muted_registry
+        .accept(muted_definition.clone(), &muted, WALL, 0)
+        .unwrap();
+    assert_invalid(
+        muted_registry.accept(
+            instance(
+                &lab.a,
+                muted_service,
+                [1; 16],
+                &muted_definition,
+                8080,
+                1,
+                WALL + 30,
+            ),
+            &muted,
+            WALL,
+            0,
+        ),
+        "PUBLISHER_NOT_DATA",
+    );
+}
+
+#[test]
+fn definition_update_makes_old_instances_unselectable() {
+    let lab = lab();
+    let (service, first) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(first.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let old_instance = instance(&lab.a, service, [1; 16], &first, 8080, 1, WALL + 30);
+    registry
+        .accept(old_instance.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    // A new owner signature is a new DefinitionObjectID even with identical fields.
+    let updated = make_definition(
+        &lab.owner,
+        [1; 16],
+        1,
+        &[delegate(&lab.a, 8080), delegate(&lab.b, 8080)],
+        2,
+        WALL + 100,
+    );
+    registry
+        .accept(updated.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    // A new Instance must explicitly reference the new Definition.
+    assert_invalid(
+        registry.accept(
+            instance(&lab.a, service, [2; 16], &first, 8080, 2, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "INSTANCE_DEFINITION_STALE",
+    );
+    let republished = instance(&lab.a, service, [2; 16], &updated, 8080, 2, WALL + 30);
+    registry.accept(republished, &lab.members, WALL, 0).unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+}
+
+#[test]
+fn replay_and_wall_rollback_never_extend_or_revive_deadlines() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let record = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 10);
+    assert_eq!(
+        registry
+            .accept(record.clone(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Inserted
+    );
+    // A replay far later does not extend the 10 s monotonic deadline.
+    assert_eq!(
+        registry
+            .accept(record.clone(), &lab.members, WALL, 5_000)
+            .unwrap(),
+        Apply::Duplicate
+    );
+    assert_eq!(
+        registry
+            .candidates(&service, &lab.members, WALL, 9_999)
+            .len(),
+        1
+    );
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 10_000)
+            .is_empty()
+    );
+    // Expiry keeps the floor, so an expired object stays a non-extending duplicate.
+    assert_eq!(
+        registry
+            .accept(record.clone(), &lab.members, WALL, 10_000)
+            .unwrap(),
+        Apply::Duplicate
+    );
+
+    // Observing the wall-clock expiry marks the fact expired permanently.
+    let snapshot = {
+        let mut fresh = Registry::new(NET).unwrap();
+        fresh
+            .accept(definition.clone(), &lab.members, WALL, 0)
+            .unwrap();
+        fresh.accept(record.clone(), &lab.members, WALL, 0).unwrap();
+        assert!(
+            fresh
+                .candidates(&service, &lab.members, WALL + 10, 0)
+                .is_empty()
+        );
+        fresh.snapshot()
+    };
+    assert!(snapshot.instances.iter().all(|fact| fact.expired));
+    let mut restored = Registry::restore(NET, &lab.members, snapshot, WALL, 0).unwrap();
+    assert!(Registry::restore(NET, &lab.members, restored.snapshot(), WALL, 0).is_ok());
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn member_revision_revocation_and_expiry_remove_candidates() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(
+            instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    // A current owner revocation (DATA=false is fine) invalidates the whole service.
+    let mut revoked = lab.members.clone();
+    revoked
+        .apply(revoked_ticket(&lab.root, &lab.owner, 2), WALL, 10)
+        .unwrap();
+    assert!(registry.candidates(&service, &revoked, WALL, 0).is_empty());
+
+    // The publisher changing revision is also rechecked on selection.
+    let mut publisher_revoked = lab.members.clone();
+    publisher_revoked
+        .apply(revoked_ticket(&lab.root, &lab.a, 2), WALL, 10)
+        .unwrap();
+    assert!(
+        registry
+            .candidates(&service, &publisher_revoked, WALL, 0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn same_sequence_conflict_survives_restore_and_higher_sequence_recovers() {
+    let lab = lab();
+    let first = make_definition(
+        &lab.owner,
+        [5; 16],
+        1,
+        &[delegate(&lab.a, 8080)],
+        5,
+        WALL + 100,
+    );
+    let service = Definition::decode_body(&first.body).unwrap().service;
+    let second = make_definition(
+        &lab.owner,
+        [5; 16],
+        2,
+        &[delegate(&lab.a, 8080)],
+        5,
+        WALL + 100,
+    );
+    let third = make_definition(
+        &lab.owner,
+        [5; 16],
+        3,
+        &[delegate(&lab.a, 8080)],
+        5,
+        WALL + 100,
+    );
+    let mut registry = Registry::new(NET).unwrap();
+    assert_eq!(
+        registry.accept(first, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        registry.accept(second, &lab.members, WALL, 0).unwrap(),
+        Apply::Conflict
+    );
+    assert_eq!(
+        registry.accept(third, &lab.members, WALL, 0).unwrap(),
+        Apply::Conflict
+    );
+    // A lower owner sequence can never move the floor backwards.
+    let stale = make_definition(
+        &lab.owner,
+        [5; 16],
+        9,
+        &[delegate(&lab.a, 8080)],
+        4,
+        WALL + 100,
+    );
+    assert_invalid(
+        registry.accept(stale, &lab.members, WALL, 0),
+        "STALE_SEQUENCE",
+    );
+    let snapshot = registry.snapshot();
+    assert_eq!(snapshot.definitions.len(), 2);
+    let mut ids: Vec<[u8; 32]> = snapshot
+        .definitions
+        .iter()
+        .map(|fact| fact.record.id().unwrap())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+
+    let mut reversed = snapshot.clone();
+    reversed.definitions.reverse();
+    let mut rebuilt = Registry::restore(NET, &lab.members, reversed, WALL, 0).unwrap();
+    assert!(
+        rebuilt
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    assert_eq!(rebuilt.snapshot().definitions.len(), 2);
+
+    // A strictly higher owner sequence is the explicit recovery path.
+    let recovered = make_definition(
+        &lab.owner,
+        [5; 16],
+        4,
+        &[delegate(&lab.a, 8080)],
+        6,
+        WALL + 100,
+    );
+    assert_eq!(
+        rebuilt
+            .accept(recovered.clone(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(rebuilt.snapshot().definitions.len(), 1);
+    rebuilt
+        .accept(
+            instance(&lab.a, service, [1; 16], &recovered, 8080, 6, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    assert_eq!(rebuilt.candidates(&service, &lab.members, WALL, 0).len(), 1);
+}
+
+#[test]
+fn instance_conflict_is_local_to_its_key_and_recovers_by_higher_sequence() {
+    let lab = lab();
+    let definition = make_definition(
+        &lab.owner,
+        [6; 16],
+        1,
+        &[delegate(&lab.a, 8080), delegate(&lab.a, 8081)],
+        1,
+        WALL + 100,
+    );
+    let service = Definition::decode_body(&definition.body).unwrap().service;
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let first = instance(&lab.a, service, [7; 16], &definition, 8080, 1, WALL + 30);
+    let second = instance(&lab.a, service, [7; 16], &definition, 8081, 1, WALL + 30);
+    assert_eq!(
+        registry.accept(first, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        registry.accept(second, &lab.members, WALL, 0).unwrap(),
+        Apply::Conflict
+    );
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    let mut restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+
+    let mut recovered = registry;
+    let third = instance(&lab.a, service, [7; 16], &definition, 8080, 2, WALL + 30);
+    assert_eq!(
+        recovered.accept(third, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        recovered.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+    // A different logical key has its own sequence floor.
+    let other = instance(&lab.a, service, [8; 16], &definition, 8081, 1, WALL + 30);
+    assert_eq!(
+        recovered.accept(other, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        recovered.candidates(&service, &lab.members, WALL, 0).len(),
+        2
+    );
+}
+
+#[test]
+fn restore_requires_the_historical_root_and_rechecks_current_membership() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let record = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30);
+    registry
+        .accept(record.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let snapshot = registry.snapshot();
+
+    // Tampering with the stored public ticket breaks the historical root proof.
+    let mut forged = snapshot.clone();
+    forged.definitions[0].ticket.claims.revision = 9;
+    assert_invalid(
+        Registry::restore(NET, &lab.members, forged, WALL, 0),
+        "BAD_SIGNATURE",
+    );
+
+    // Restore only reinstates facts. The old revision is not current, so selection
+    // stays closed until the owner re-signs under the new membership revision.
+    let rotated = membership(&lab.root, &[(&lab.owner, false, 2), (&lab.a, true, 2)]);
+    let restored = Registry::restore(NET, &lab.members, snapshot.clone(), WALL, 0).unwrap();
+    assert_eq!(restored.definition_count(), 1);
+    assert_eq!(restored.instance_count(), 1);
+    let mut restored = restored;
+    assert!(restored.candidates(&service, &rotated, WALL, 0).is_empty());
+    // The stale record itself is still rejected as current input.
+    assert_invalid(
+        restored.accept(record, &rotated, WALL, 0),
+        "REGISTRY_ISSUER_NOT_CURRENT",
+    );
+}
+
+#[test]
+fn capacity_never_evicts_existing_definitions_or_instances() {
+    let lab = lab();
+    let mut registry = Registry::new(NET).unwrap();
+    let mut first = None;
+    for index in 1..=MAX_DEFINITIONS {
+        let mut namespace = [0u8; 16];
+        namespace[0] = index as u8;
+        let record = make_definition(
+            &lab.owner,
+            namespace,
+            1,
+            &[delegate(&lab.a, 8080)],
+            1,
+            WALL + 100,
+        );
+        assert_eq!(
+            registry
+                .accept(record.clone(), &lab.members, WALL, 0)
+                .unwrap(),
+            Apply::Inserted
+        );
+        first.get_or_insert(record);
+    }
+    assert_eq!(registry.definition_count(), MAX_DEFINITIONS);
+    let mut overflow = [0u8; 16];
+    overflow[0] = 0xff;
+    assert_invalid(
+        registry.accept(
+            make_definition(
+                &lab.owner,
+                overflow,
+                1,
+                &[delegate(&lab.a, 8080)],
+                1,
+                WALL + 100,
+            ),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "DEFINITION_CAPACITY",
+    );
+    assert_eq!(
+        registry
+            .accept(first.unwrap(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Duplicate
+    );
+
+    // Per-service instance slots are capped independently of global capacity.
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let mut first = None;
+    for index in 1..=MAX_SERVICE_INSTANCES {
+        let mut id = [0u8; 16];
+        id[0] = index as u8;
+        let record = instance(&lab.a, service, id, &definition, 8080, 1, WALL + 30);
+        registry
+            .accept(record.clone(), &lab.members, WALL, 0)
+            .unwrap();
+        first.get_or_insert(record);
+    }
+    assert_eq!(registry.instance_count(), MAX_SERVICE_INSTANCES);
+    assert_invalid(
+        registry.accept(
+            instance(&lab.a, service, [0xff; 16], &definition, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "SERVICE_INSTANCE_CAPACITY",
+    );
+    assert_eq!(
+        registry
+            .accept(first.unwrap(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Duplicate
+    );
+}
+
+#[test]
+fn revocation_requires_target_authority_and_never_resurrects_old_objects() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let record = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30);
+    registry
+        .accept(record.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let instance_id = record.id().unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    // An unknown target is rejected without a tombstone and without claiming revocation.
+    assert_invalid(
+        registry.accept(revocation(&lab.a, 5, [0xee; 32], 1), &lab.members, WALL, 0),
+        "UNKNOWN_TARGET",
+    );
+    assert!(!registry.is_revoked(5, &[0xee; 32]));
+
+    // Guest/Exposure targets are not Registry objects; kind 4 is reserved.
+    assert_invalid(
+        registry.accept(revocation(&lab.a, 1, instance_id, 2), &lab.members, WALL, 0),
+        "NOT_REGISTRY_REVOCATION",
+    );
+    let reserved = {
+        let mut body = vec![4u8];
+        body.extend_from_slice(&instance_id);
+        signed(&lab.a, Kind::Revocation, 3, WALL + 60, body)
+    };
+    assert_invalid(
+        registry.accept(reserved, &lab.members, WALL, 0),
+        "BAD_REVOCATION_KIND",
+    );
+
+    // A full member/admin that is neither publisher nor owner cannot revoke.
+    assert_invalid(
+        registry.accept(revocation(&lab.c, 5, instance_id, 4), &lab.members, WALL, 0),
+        "UNAUTHORIZED_REVOCATION",
+    );
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    let by_publisher = revocation(&lab.a, 5, instance_id, 5);
+    assert_eq!(
+        registry
+            .accept(by_publisher.clone(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Revocation
+    );
+    assert!(registry.is_revoked(5, &instance_id));
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    assert_eq!(
+        registry
+            .accept(by_publisher, &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Duplicate
+    );
+    // Replaying the old positive object cannot revive it.
+    assert_invalid(registry.accept(record, &lab.members, WALL, 0), "REVOKED");
+    // A fresh InstanceID is a new explicit publication under the same delegate.
+    let fresh = instance(&lab.a, service, [2; 16], &definition, 8080, 2, WALL + 30);
+    registry.accept(fresh, &lab.members, WALL, 0).unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+}
+
+#[test]
+fn only_the_owner_can_revoke_a_definition() {
+    let lab = lab();
+    let first = make_definition(
+        &lab.owner,
+        [8; 16],
+        1,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 100,
+    );
+    let first_service = Definition::decode_body(&first.body).unwrap().service;
+    let second = make_definition(
+        &lab.owner,
+        [9; 16],
+        1,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 100,
+    );
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(first.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(second.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(
+            instance(&lab.a, first_service, [1; 16], &first, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .candidates(&first_service, &lab.members, WALL, 0)
+            .len(),
+        1
+    );
+
+    assert_invalid(
+        registry.accept(
+            revocation(&lab.c, 6, second.id().unwrap(), 1),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "UNAUTHORIZED_REVOCATION",
+    );
+    assert!(!registry.is_revoked(6, &second.id().unwrap()));
+
+    registry
+        .accept(
+            revocation(&lab.owner, 6, first.id().unwrap(), 2),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    assert!(registry.is_revoked(6, &first.id().unwrap()));
+    assert!(
+        registry
+            .candidates(&first_service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    // The old Instance now references a revoked Definition.
+    assert_invalid(
+        registry.accept(
+            instance(&lab.a, first_service, [2; 16], &first, 8080, 2, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        ),
+        "REVOKED",
+    );
+}
+#[test]
+fn a_valid_revoke_at_capacity_disables_selection_and_survives_restore() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    for n in 1..=MAX_TOMBSTONES {
+        let r = instance(
+            &lab.a,
+            service,
+            [1; 16],
+            &definition,
+            8080,
+            (n as u64) * 2,
+            WALL + 30,
+        );
+        let id = r.id().unwrap();
+        registry.accept(r, &lab.members, WALL, 0).unwrap();
+        registry
+            .accept(
+                revocation(&lab.a, 5, id, (n as u64) * 2 + 1),
+                &lab.members,
+                WALL,
+                0,
+            )
+            .unwrap();
+    }
+    let r = instance(&lab.a, service, [1; 16], &definition, 8080, 3000, WALL + 30);
+    let id = r.id().unwrap();
+    registry.accept(r, &lab.members, WALL, 0).unwrap();
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
+    );
+    assert_eq!(
+        registry
+            .accept(revocation(&lab.a, 5, id, 3001), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::CapacityDenied
+    );
+    assert!(registry.unavailable());
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    let mut restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
+    assert!(restored.unavailable());
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+}

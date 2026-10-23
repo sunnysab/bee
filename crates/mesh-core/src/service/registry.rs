@@ -1,0 +1,939 @@
+//! Bounded ServiceDefinition/ServiceInstance bodies and the pure M6 Registry state
+//! (ADR M6, section 4).
+//!
+//! What this module is: exact body codecs, deterministic ServiceID/VIP derivation, and
+//! bounded accepted-fact state with per-key sequence floors, same-sequence conflicts,
+//! revocations and snapshot/restore of public facts.
+//!
+//! What this module is not: it does not probe backends, pick by health or load, bind
+//! VIPs, touch TCP, Gossip, the filesystem, ACLs or M6 store durability. A candidate
+//! list is not a health verdict and grants no business permission; the caller must
+//! still check Policy/Path and the live connection. `decode_body` validates bytes only,
+//! never membership, ownership or authority.
+use super::{Kind, Record};
+use crate::identity::node_id;
+use crate::membership::{Members, Ticket};
+use crate::{Error, NetworkId, NodeId, Result};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+const SERVICE_ID_DOMAIN: &[u8] = b"mesh-service-id-v1\0";
+const DEFINITION_PREFIX: usize = 35;
+const DELEGATE_LEN: usize = 34;
+const MAX_DELEGATES: usize = 8;
+const INSTANCE_LEN: usize = 100;
+const INSTANCE_WEIGHT: u16 = 1;
+
+pub const MAX_DEFINITIONS: usize = 64;
+pub const MAX_INSTANCES: usize = 256;
+pub const MAX_SERVICE_INSTANCES: usize = 16;
+pub const MAX_TOMBSTONES: usize = 1024;
+
+fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
+    bytes[start..start + N].try_into().expect("width checked")
+}
+
+fn non_zero<const N: usize>(field: &[u8; N], code: &'static str) -> Result<()> {
+    if field.iter().all(|byte| *byte == 0) {
+        return Err(Error::Invalid(code));
+    }
+    Ok(())
+}
+
+/// ServiceID: BLAKE3(`mesh-service-id-v1\0` || NetworkID || OwnerPublic || NamespaceKey),
+/// first 16 bytes. Self-certifying: no receive order or ACL grants the name.
+pub fn service_id(network: NetworkId, owner_public: &[u8; 32], namespace: &[u8; 16]) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(SERVICE_ID_DOMAIN);
+    hash.update(&network);
+    hash.update(owner_public);
+    hash.update(namespace);
+    array(hash.finalize().as_bytes(), 0)
+}
+
+/// One canonical Definition delegate: a publisher internal NodeID plus its backend port.
+/// Field order matches the wire tuple so the derived `Ord` is byte order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Delegate {
+    pub node: NodeId,
+    pub port: u16,
+}
+
+/// ServiceDefinition body: SID16 | NamespaceKey16 | VirtualPort2 | Count1 |
+/// (PublisherNodeID32, TargetPort2)*1..8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub service: [u8; 16],
+    pub namespace: [u8; 16],
+    pub virtual_port: u16,
+    pub delegates: Vec<Delegate>,
+}
+
+impl Definition {
+    /// Encodes and checks count, ports, strict ordering and uniqueness. It cannot check
+    /// that `service` belongs to the signing owner: only the signed record supplies that.
+    pub fn encode_body(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(DEFINITION_PREFIX + DELEGATE_LEN * self.delegates.len());
+        out.extend_from_slice(&self.service);
+        out.extend_from_slice(&self.namespace);
+        out.extend_from_slice(&self.virtual_port.to_be_bytes());
+        out.push(self.delegates.len() as u8);
+        for delegate in &self.delegates {
+            out.extend_from_slice(&delegate.node);
+            out.extend_from_slice(&delegate.port.to_be_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Exact structure only: length/count, non-zero ports, strict tuple order.
+    pub fn decode_body(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < DEFINITION_PREFIX {
+            return Err(Error::Invalid("BAD_DEFINITION_LENGTH"));
+        }
+        let count = usize::from(bytes[34]);
+        if !(1..=MAX_DELEGATES).contains(&count)
+            || bytes.len() != DEFINITION_PREFIX + DELEGATE_LEN * count
+        {
+            return Err(Error::Invalid("BAD_DEFINITION_LENGTH"));
+        }
+        let definition = Self {
+            service: array(bytes, 0),
+            namespace: array(bytes, 16),
+            virtual_port: u16::from_be_bytes(array(bytes, 32)),
+            delegates: bytes[DEFINITION_PREFIX..]
+                .as_chunks::<DELEGATE_LEN>()
+                .0
+                .iter()
+                .map(|chunk| Delegate {
+                    node: array(chunk, 0),
+                    port: u16::from_be_bytes(array(chunk, 32)),
+                })
+                .collect(),
+        };
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    fn validate(&self) -> Result<()> {
+        non_zero(&self.service, "ZERO_SERVICE_ID")?;
+        for delegate in &self.delegates {
+            non_zero(&delegate.node, "ZERO_DELEGATE_NODE")?;
+        }
+        if !(1..=MAX_DELEGATES).contains(&self.delegates.len()) {
+            return Err(Error::Invalid("BAD_DEFINITION_COUNT"));
+        }
+        if self.virtual_port == 0 {
+            return Err(Error::Invalid("BAD_VIRTUAL_PORT"));
+        }
+        if self.delegates.iter().any(|delegate| delegate.port == 0) {
+            return Err(Error::Invalid("BAD_DELEGATE_PORT"));
+        }
+        if self.delegates.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::Invalid("BAD_DELEGATE_ORDER"));
+        }
+        Ok(())
+    }
+}
+
+/// ServiceInstance body, exactly 100 bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub service: [u8; 16],
+    pub id: [u8; 16],
+    pub definition: [u8; 32],
+    pub target: NodeId,
+    pub target_port: u16,
+    pub weight: u16,
+}
+
+impl Instance {
+    /// Encodes and checks non-zero IDs/port and the v1 fixed weight of one.
+    pub fn encode_body(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(INSTANCE_LEN);
+        out.extend_from_slice(&self.service);
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.definition);
+        out.extend_from_slice(&self.target);
+        out.extend_from_slice(&self.target_port.to_be_bytes());
+        out.extend_from_slice(&self.weight.to_be_bytes());
+        Ok(out)
+    }
+
+    /// Exact 100-byte structure only. No signature, definition, delegate or member check.
+    pub fn decode_body(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != INSTANCE_LEN {
+            return Err(Error::Invalid("BAD_INSTANCE_LENGTH"));
+        }
+        let instance = Self {
+            service: array(bytes, 0),
+            id: array(bytes, 16),
+            definition: array(bytes, 32),
+            target: array(bytes, 64),
+            target_port: u16::from_be_bytes(array(bytes, 96)),
+            weight: u16::from_be_bytes(array(bytes, 98)),
+        };
+        instance.validate()?;
+        Ok(instance)
+    }
+
+    fn validate(&self) -> Result<()> {
+        non_zero(&self.service, "ZERO_SERVICE_ID")?;
+        non_zero(&self.id, "ZERO_INSTANCE_ID")?;
+        non_zero(&self.definition, "ZERO_DEFINITION_ID")?;
+        non_zero(&self.target, "ZERO_TARGET_NODE")?;
+        if self.target_port == 0 {
+            return Err(Error::Invalid("BAD_TARGET_PORT"));
+        }
+        // v1 has no weighted balancing; claiming another weight is rejected, not ignored.
+        if self.weight != INSTANCE_WEIGHT {
+            return Err(Error::Invalid("BAD_INSTANCE_WEIGHT"));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic IPv4 VIP: 198.18.0.0/16 plus the low 16 bits of the ServiceID.
+/// Collision detection and actual binding belong to the caller's VIP manager; this
+/// function allocates and binds nothing.
+pub fn vip4(service: &[u8; 16]) -> Ipv4Addr {
+    Ipv4Addr::new(198, 18, service[14], service[15])
+}
+
+/// Deterministic IPv6 VIP: fd6e:6d36::/96 plus the low 32 bits of the ServiceID.
+/// Same caller-owned collision/binding rules as `vip4`.
+pub fn vip6(service: &[u8; 16]) -> Ipv6Addr {
+    let mut octets = [0u8; 16];
+    octets[..4].copy_from_slice(&[0xfd, 0x6e, 0x6d, 0x36]);
+    octets[12..].copy_from_slice(&service[12..]);
+    Ipv6Addr::from(octets)
+}
+
+/// Local monotonic deadline for a signed object, in milliseconds. Registry kinds are
+/// never permanent, so `u64::MAX` encodes the already-expired case.
+fn deadline(record: &Record, wall: u64, now: u64) -> u64 {
+    if wall >= record.claims.expires {
+        now
+    } else {
+        now.saturating_add(
+            record
+                .claims
+                .expires
+                .saturating_sub(wall)
+                .saturating_mul(1000),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct Stored<B> {
+    id: [u8; 32],
+    record: Record,
+    ticket: Ticket,
+    body: B,
+}
+
+/// One logical key: a sequence floor plus its canonical fact and, at most, one other
+/// same-sequence proof. No third proof is retained, so the two smallest IDs win.
+#[derive(Clone)]
+struct Slot<B> {
+    floor: u64,
+    facts: Vec<Stored<B>>,
+    deadline: u64,
+    expired: bool,
+}
+
+impl<B: Clone> Slot<B> {
+    fn new() -> Self {
+        Self {
+            floor: 0,
+            facts: Vec::new(),
+            deadline: 0,
+            expired: false,
+        }
+    }
+
+    fn conflict(&self) -> bool {
+        self.facts.len() > 1
+    }
+
+    fn insert(&mut self, fact: Stored<B>, wall: u64, now: u64, expired: bool) -> Result<Apply> {
+        let sequence = fact.record.claims.sequence;
+        match sequence.cmp(&self.floor) {
+            std::cmp::Ordering::Less => Err(Error::Invalid("STALE_SEQUENCE")),
+            std::cmp::Ordering::Equal => {
+                if self.facts.iter().any(|known| known.id == fact.id) {
+                    // Idempotent replay: never extend the original deadline.
+                    return Ok(Apply::Duplicate);
+                }
+                self.facts.push(fact);
+                self.facts.sort_by_key(|known| known.id);
+                self.facts.truncate(2);
+                self.expired |= expired;
+                Ok(Apply::Conflict)
+            }
+            std::cmp::Ordering::Greater => {
+                self.floor = sequence;
+                self.deadline = deadline(&fact.record, wall, now);
+                self.expired = expired || wall >= fact.record.claims.expires;
+                self.facts.clear();
+                self.facts.push(fact);
+                Ok(Apply::Inserted)
+            }
+        }
+    }
+
+    fn tick(&mut self, wall: u64, now: u64) {
+        if now >= self.deadline
+            || self
+                .facts
+                .iter()
+                .any(|fact| wall >= fact.record.claims.expires)
+        {
+            self.expired = true;
+        }
+    }
+}
+
+/// One public accepted fact. `ticket` is the original public membership proof, retained
+/// so restore can verify the historical root without reinstating any permission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fact {
+    pub record: Record,
+    pub ticket: Ticket,
+    pub expired: bool,
+}
+
+/// Complete public snapshot of Registry facts. Rows come from a protected local store,
+/// never from a network interface; they authorize no member, session, path or VIP.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub unavailable: bool,
+    pub definitions: Vec<Fact>,
+    pub instances: Vec<Fact>,
+    pub revocations: Vec<Fact>,
+}
+
+/// Result of accepting one record. `Conflict` keeps both same-sequence proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Apply {
+    Inserted,
+    Duplicate,
+    Conflict,
+    Revocation,
+    CapacityDenied,
+}
+
+/// A selectable instance candidate. It is neither a health report nor a permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub definition: [u8; 32],
+    pub instance: [u8; 32],
+    pub target: NodeId,
+    pub port: u16,
+    /// The Definition's virtual port; the caller owns listener/VIP binding.
+    pub virtual_port: u16,
+}
+
+#[derive(Clone)]
+struct Tombstone {
+    record: Record,
+    ticket: Ticket,
+}
+
+type InstanceKey = ([u8; 16], NodeId, [u8; 16]);
+type TombstoneKey = (u8, [u8; 32]);
+
+/// Pure, bounded Registry state. Nothing is evicted to make room for a new key; expired
+/// and revoked facts keep their sequence floors and tombstones. Capacity errors fail
+/// closed and leave the existing state untouched.
+#[derive(Clone)]
+pub struct Registry {
+    unavailable: bool,
+    network: NetworkId,
+    clock: u64,
+    definitions: BTreeMap<[u8; 16], Slot<Definition>>,
+    instances: BTreeMap<InstanceKey, Slot<Instance>>,
+    revoked: BTreeMap<TombstoneKey, Tombstone>,
+}
+
+impl Registry {
+    pub fn new(network: NetworkId) -> Result<Self> {
+        if network == [0; 32] {
+            return Err(Error::Invalid("ZERO_NETWORK"));
+        }
+        Ok(Self {
+            unavailable: false,
+            network,
+            clock: 0,
+            definitions: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            revoked: BTreeMap::new(),
+        })
+    }
+
+    pub fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+
+    pub fn definition_count(&self) -> usize {
+        self.definitions.len()
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.revoked.len()
+    }
+
+    pub fn is_revoked(&self, target_kind: u8, target: &[u8; 32]) -> bool {
+        self.revoked.contains_key(&(target_kind, *target))
+    }
+
+    /// Advances the monotonic floor and records observed expiry. A later wall/monotonic
+    /// rollback cannot clear the `expired` flag.
+    pub fn tick(&mut self, wall: u64, now: u64) {
+        self.clock = self.clock.max(now);
+        for slot in self.definitions.values_mut() {
+            slot.tick(wall, self.clock);
+        }
+        for slot in self.instances.values_mut() {
+            slot.tick(wall, self.clock);
+        }
+    }
+
+    fn current(
+        record: &Record,
+        members: &Members,
+        network: NetworkId,
+        wall: u64,
+        now: u64,
+        require_data: bool,
+    ) -> bool {
+        record.check_time(wall).is_ok()
+            && members
+                .get(&node_id(&record.origin), wall, now)
+                .is_ok_and(|claim| {
+                    claim.network == network
+                        && claim.subject == record.origin
+                        && claim.revision == record.claims.issuer_revision
+                        && (!require_data || claim.data)
+                })
+    }
+
+    fn proof_current(
+        network: NetworkId,
+        record: &Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+        require_data: bool,
+    ) -> Result<Ticket> {
+        record.verify_signature(network)?;
+        record.check_time(wall)?;
+        let member = members
+            .get(&node_id(&record.origin), wall, now)
+            .map_err(|_| Error::Invalid("REGISTRY_ISSUER_NOT_CURRENT"))?;
+        if member.network != network
+            || member.subject != record.origin
+            || member.revision != record.claims.issuer_revision
+        {
+            return Err(Error::Invalid("REGISTRY_ISSUER_NOT_CURRENT"));
+        }
+        if require_data && !member.data {
+            return Err(Error::Invalid("PUBLISHER_NOT_DATA"));
+        }
+        let ticket = members
+            .ticket(&node_id(&record.origin))
+            .ok_or(Error::Invalid("REGISTRY_MEMBER_PROOF_REQUIRED"))?
+            .clone();
+        if record.claims.issued < ticket.claims.not_before
+            || record.claims.issued >= ticket.claims.expires
+        {
+            return Err(Error::Invalid("ISSUED_OUTSIDE_MEMBERSHIP"));
+        }
+        Ok(ticket)
+    }
+
+    /// Accepts one signed Definition, Instance or Registry Revocation. Signature, network,
+    /// current member revision, ticket window and object time are always required; body
+    /// semantics and authority are checked per kind. Unknown revocation targets return
+    /// `UNKNOWN_TARGET` before any tombstone or capacity slot is consumed.
+    pub fn accept(
+        &mut self,
+        record: Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Apply> {
+        if self.unavailable {
+            return Err(Error::Invalid("REGISTRY_UNAVAILABLE"));
+        }
+        let now = now.max(self.clock);
+        self.clock = now;
+        self.tick(wall, now);
+        match record.claims.kind {
+            Kind::ServiceDefinition => self.accept_definition(record, members, wall, now),
+            Kind::ServiceInstance => self.accept_instance(record, members, wall, now),
+            Kind::Revocation => self.accept_revocation(record, members, wall, now),
+            _ => Err(Error::Invalid("NOT_REGISTRY_OBJECT")),
+        }
+    }
+
+    fn accept_definition(
+        &mut self,
+        record: Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Apply> {
+        let body = Definition::decode_body(&record.body)?;
+        if service_id(self.network, &record.origin, &body.namespace) != body.service {
+            return Err(Error::Invalid("BAD_SERVICE_ID"));
+        }
+        let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
+        let id = record.id()?;
+        if self.is_revoked(6, &id) {
+            return Err(Error::Invalid("REVOKED"));
+        }
+        self.put_definition(
+            Stored {
+                id,
+                record,
+                ticket,
+                body,
+            },
+            wall,
+            now,
+            false,
+        )
+    }
+
+    fn accept_instance(
+        &mut self,
+        record: Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Apply> {
+        let body = Instance::decode_body(&record.body)?;
+        if body.target != node_id(&record.origin) {
+            return Err(Error::Invalid("INSTANCE_TARGET_MISMATCH"));
+        }
+        let ticket = Self::proof_current(self.network, &record, members, wall, now, true)?;
+        let (definition_id, delegated) = {
+            let slot = self
+                .definitions
+                .get(&body.service)
+                .ok_or(Error::Invalid("INSTANCE_DEFINITION_UNKNOWN"))?;
+            if slot.conflict() || slot.expired || now >= slot.deadline {
+                return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
+            }
+            let definition = &slot.facts[0];
+            if !Self::current(&definition.record, members, self.network, wall, now, false) {
+                return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
+            }
+            if definition.id != body.definition {
+                return Err(Error::Invalid("INSTANCE_DEFINITION_STALE"));
+            }
+            let delegated = definition.body.delegates.contains(&Delegate {
+                node: body.target,
+                port: body.target_port,
+            });
+            (definition.id, delegated)
+        };
+        if !delegated {
+            return Err(Error::Invalid("INSTANCE_NOT_DELEGATED"));
+        }
+        let id = record.id()?;
+        if self.is_revoked(5, &id) || self.is_revoked(6, &definition_id) {
+            return Err(Error::Invalid("REVOKED"));
+        }
+        let key = (body.service, body.target, body.id);
+        self.put_instance(
+            key,
+            Stored {
+                id,
+                record,
+                ticket,
+                body,
+            },
+            wall,
+            now,
+            false,
+        )
+    }
+
+    fn accept_revocation(
+        &mut self,
+        record: Record,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Apply> {
+        let revocation = super::grant::Revocation::decode_body(&record.body)?;
+        // Kinds 1..=3 belong to the Guest/Exposure registry; kind 4 is reserved.
+        if !matches!(revocation.target_kind, 5 | 6) {
+            return Err(Error::Invalid("NOT_REGISTRY_REVOCATION"));
+        }
+        let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
+        let target = revocation.target;
+
+        match revocation.target_kind {
+            5 => {
+                let mut publisher = None;
+                let mut service = None;
+                for slot in self.instances.values() {
+                    for fact in &slot.facts {
+                        if fact.id == target {
+                            publisher = Some(fact.record.origin);
+                            service = Some(fact.body.service);
+                        }
+                    }
+                }
+                let publisher = publisher.ok_or(Error::Invalid("UNKNOWN_TARGET"))?;
+                let owner = service
+                    .and_then(|service| self.definitions.get(&service))
+                    .map(|slot| slot.facts[0].record.origin);
+                if record.origin != publisher && owner != Some(record.origin) {
+                    return Err(Error::Invalid("UNAUTHORIZED_REVOCATION"));
+                }
+            }
+            6 => {
+                let mut owner = None;
+                for slot in self.definitions.values() {
+                    for fact in &slot.facts {
+                        if fact.id == target {
+                            owner = Some(fact.record.origin);
+                        }
+                    }
+                }
+                let owner = owner.ok_or(Error::Invalid("UNKNOWN_TARGET"))?;
+                if record.origin != owner {
+                    return Err(Error::Invalid("UNAUTHORIZED_REVOCATION"));
+                }
+            }
+            _ => return Err(Error::Invalid("NOT_REGISTRY_REVOCATION")),
+        }
+
+        let key = (revocation.target_kind, target);
+        if self.revoked.contains_key(&key) {
+            return Ok(Apply::Duplicate);
+        }
+        if self.revoked.len() >= MAX_TOMBSTONES {
+            self.unavailable = true;
+            return Ok(Apply::CapacityDenied);
+        }
+        self.revoked.insert(key, Tombstone { record, ticket });
+        Ok(Apply::Revocation)
+    }
+
+    fn put_definition(
+        &mut self,
+        fact: Stored<Definition>,
+        wall: u64,
+        now: u64,
+        expired: bool,
+    ) -> Result<Apply> {
+        if let Some(slot) = self.definitions.get_mut(&fact.body.service) {
+            return slot.insert(fact, wall, now, expired);
+        }
+        if self.definitions.len() >= MAX_DEFINITIONS {
+            return Err(Error::Invalid("DEFINITION_CAPACITY"));
+        }
+        let mut slot = Slot::new();
+        let apply = slot.insert(fact, wall, now, expired)?;
+        self.definitions.insert(slot.facts[0].body.service, slot);
+        Ok(apply)
+    }
+
+    fn put_instance(
+        &mut self,
+        key: InstanceKey,
+        fact: Stored<Instance>,
+        wall: u64,
+        now: u64,
+        expired: bool,
+    ) -> Result<Apply> {
+        if let Some(slot) = self.instances.get_mut(&key) {
+            return slot.insert(fact, wall, now, expired);
+        }
+        if self.instances.len() >= MAX_INSTANCES {
+            return Err(Error::Invalid("INSTANCE_CAPACITY"));
+        }
+        if self
+            .instances
+            .keys()
+            .filter(|existing| existing.0 == key.0)
+            .count()
+            >= MAX_SERVICE_INSTANCES
+        {
+            return Err(Error::Invalid("SERVICE_INSTANCE_CAPACITY"));
+        }
+        let mut slot = Slot::new();
+        let apply = slot.insert(fact, wall, now, expired)?;
+        self.instances.insert(key, slot);
+        Ok(apply)
+    }
+
+    /// A live, conflict-free signed definition; this is discovery, not connection permission.
+    pub fn definition(
+        &mut self,
+        service: &[u8; 16],
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Option<([u8; 32], Definition)> {
+        self.tick(wall, now);
+        if self.unavailable {
+            return None;
+        }
+        let slot = self.definitions.get(service)?;
+        if slot.conflict() || slot.expired || now.max(self.clock) >= slot.deadline {
+            return None;
+        }
+        let fact = &slot.facts[0];
+        if self.is_revoked(6, &fact.id)
+            || !Self::current(
+                &fact.record,
+                members,
+                self.network,
+                wall,
+                now.max(self.clock),
+                false,
+            )
+        {
+            return None;
+        }
+        Some((fact.id, fact.body.clone()))
+    }
+
+    /// Deterministic candidate list for a ServiceID. It excludes conflicts, stale
+    /// Definition hashes, revoked targets, expired deadlines and signers that are no
+    /// longer current (or are no longer DATA publishers). It does not probe health,
+    /// balance load, bind a VIP or authorize business traffic.
+    pub fn candidates(
+        &mut self,
+        service: &[u8; 16],
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Vec<Candidate> {
+        let now = now.max(self.clock);
+        self.clock = now;
+        self.tick(wall, now);
+
+        if self.unavailable {
+            return Vec::new();
+        }
+        let Some(definition) = self.definitions.get(service) else {
+            return Vec::new();
+        };
+        if definition.conflict() || definition.expired || now >= definition.deadline {
+            return Vec::new();
+        }
+        let definition = &definition.facts[0];
+        if wall >= definition.record.claims.expires
+            || !Self::current(&definition.record, members, self.network, wall, now, false)
+            || self.is_revoked(6, &definition.id)
+        {
+            return Vec::new();
+        }
+
+        let mut candidates = Vec::new();
+        for (key, slot) in &self.instances {
+            if key.0 != *service || slot.conflict() || slot.expired || now >= slot.deadline {
+                continue;
+            }
+            let fact = &slot.facts[0];
+            if wall >= fact.record.claims.expires
+                || fact.body.definition != definition.id
+                || self.is_revoked(5, &fact.id)
+                || !Self::current(&fact.record, members, self.network, wall, now, true)
+                || !definition.body.delegates.contains(&Delegate {
+                    node: fact.body.target,
+                    port: fact.body.target_port,
+                })
+            {
+                continue;
+            }
+            candidates.push(Candidate {
+                definition: definition.id,
+                instance: fact.id,
+                target: fact.body.target,
+                port: fact.body.target_port,
+                virtual_port: definition.body.virtual_port,
+            });
+        }
+        candidates
+    }
+
+    /// Public facts, including both same-sequence conflict proofs and observed expiry.
+    pub fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot {
+            unavailable: self.unavailable,
+            ..Snapshot::default()
+        };
+        for slot in self.definitions.values() {
+            for fact in &slot.facts {
+                snapshot.definitions.push(Fact {
+                    record: fact.record.clone(),
+                    ticket: fact.ticket.clone(),
+                    expired: slot.expired,
+                });
+            }
+        }
+        for slot in self.instances.values() {
+            for fact in &slot.facts {
+                snapshot.instances.push(Fact {
+                    record: fact.record.clone(),
+                    ticket: fact.ticket.clone(),
+                    expired: slot.expired,
+                });
+            }
+        }
+        for tombstone in self.revoked.values() {
+            snapshot.revocations.push(Fact {
+                record: tombstone.record.clone(),
+                ticket: tombstone.ticket.clone(),
+                expired: false,
+            });
+        }
+        snapshot
+    }
+
+    fn restore_proof(
+        network: NetworkId,
+        members: &Members,
+        record: &Record,
+        ticket: &Ticket,
+    ) -> Result<()> {
+        record.verify_signature(network)?;
+        members.verify_historical_ticket(ticket, record.claims.issued)?;
+        if ticket.claims.network != network
+            || ticket.claims.subject != record.origin
+            || ticket.claims.revision != record.claims.issuer_revision
+            || ticket.claims.revoked
+        {
+            return Err(Error::Invalid("BAD_REGISTRY_RESTORE_PROOF"));
+        }
+        Ok(())
+    }
+
+    /// Restores public rows from a protected local store. Every row is re-checked against
+    /// the fixed Authority roots through `Members::verify_historical_ticket`; current
+    /// membership is deliberately NOT restored and is re-evaluated by acceptance and
+    /// selection. Positive facts do not grant Members/Noise/Path, and negative tombstones
+    /// grant no authority. Revocation targets need not still exist (a newer object may
+    /// have replaced them); their historical proof and negative fact are retained.
+    pub fn restore(
+        network: NetworkId,
+        members: &Members,
+        snapshot: Snapshot,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        let mut registry = Self::new(network)?;
+        registry.clock = now;
+        registry.unavailable = snapshot.unavailable;
+        if snapshot.definitions.len() > 2 * MAX_DEFINITIONS
+            || snapshot.instances.len() > 2 * MAX_INSTANCES
+            || snapshot.revocations.len() > MAX_TOMBSTONES
+        {
+            return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+        }
+
+        for fact in snapshot.definitions {
+            let Fact {
+                record,
+                ticket,
+                expired,
+            } = fact;
+            Self::restore_proof(network, members, &record, &ticket)?;
+            if record.claims.kind != Kind::ServiceDefinition {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+            let body = Definition::decode_body(&record.body)?;
+            if service_id(network, &record.origin, &body.namespace) != body.service {
+                return Err(Error::Invalid("BAD_SERVICE_ID"));
+            }
+            let id = record.id()?;
+            if registry
+                .definitions
+                .get(&body.service)
+                .is_some_and(|slot| slot.floor != record.claims.sequence)
+            {
+                // A protected snapshot holds one sequence per logical key; mixing them
+                // would silently move a floor down.
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE_FLOOR"));
+            }
+            let stored = Stored {
+                id,
+                record,
+                ticket,
+                body,
+            };
+            if registry.put_definition(stored, wall, now, expired)? == Apply::Duplicate {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+        }
+
+        for fact in snapshot.instances {
+            let Fact {
+                record,
+                ticket,
+                expired,
+            } = fact;
+            Self::restore_proof(network, members, &record, &ticket)?;
+            if record.claims.kind != Kind::ServiceInstance {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+            let body = Instance::decode_body(&record.body)?;
+            if body.target != node_id(&record.origin) {
+                return Err(Error::Invalid("INSTANCE_TARGET_MISMATCH"));
+            }
+            let id = record.id()?;
+            let key = (body.service, body.target, body.id);
+            if registry
+                .instances
+                .get(&key)
+                .is_some_and(|slot| slot.floor != record.claims.sequence)
+            {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE_FLOOR"));
+            }
+            let stored = Stored {
+                id,
+                record,
+                ticket,
+                body,
+            };
+            if registry.put_instance(key, stored, wall, now, expired)? == Apply::Duplicate {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+        }
+
+        for fact in snapshot.revocations {
+            let Fact { record, ticket, .. } = fact;
+            Self::restore_proof(network, members, &record, &ticket)?;
+            if record.claims.kind != Kind::Revocation {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+            let revocation = super::grant::Revocation::decode_body(&record.body)?;
+            if !matches!(revocation.target_kind, 5 | 6) {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+            let key = (revocation.target_kind, revocation.target);
+            if registry.revoked.contains_key(&key) {
+                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            }
+            registry.revoked.insert(key, Tombstone { record, ticket });
+        }
+        Ok(registry)
+    }
+}
+
+#[cfg(test)]
+mod tests;

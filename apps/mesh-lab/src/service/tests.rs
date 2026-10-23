@@ -715,3 +715,282 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
         );
     }
 }
+
+#[test]
+fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
+    use mesh_core::service::registry::{Definition, Delegate, Instance, service_id};
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    for i in 0..3 {
+        lab.nodes[i]
+            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .unwrap();
+    }
+    lab.pump(1000, 2000);
+    let net = lab.nodes[0].trust.network;
+    let namespace = [0x79; 16];
+    let service = service_id(net, &lab.nodes[0].identity.public(), &namespace);
+    let mut delegates = vec![
+        Delegate {
+            node: lab.nodes[1].id(),
+            port: 8080,
+        },
+        Delegate {
+            node: lab.nodes[2].id(),
+            port: 8080,
+        },
+    ];
+    delegates.sort();
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 443,
+                delegates,
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    for i in 1..3 {
+        let target = lab.nodes[i].id();
+        lab.nodes[i]
+            .publish_service_instance(
+                Instance {
+                    service,
+                    id: [i as u8; 16],
+                    definition,
+                    target,
+                    target_port: 8080,
+                    weight: 1,
+                },
+                WALL + 2,
+                2500,
+            )
+            .unwrap();
+    }
+    lab.pump(2500, 5000);
+    for node in &mut lab.nodes {
+        assert_eq!(
+            node.service_candidates(service, WALL + 5, 5000)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // Stop one explicit publication intent: leases expire, not an inferred global health verdict.
+    lab.nodes[1]
+        .stop_service_publication(service, [1; 16])
+        .unwrap();
+    lab.pump(5000, 40_000);
+    let survivor = lab.nodes[2].id();
+    for node in &mut lab.nodes {
+        let c = node.service_candidates(service, WALL + 40, 40_000).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].target, survivor);
+    }
+    drop(lab.nodes.remove(0));
+    let target = lab.nodes[0].id();
+    lab.nodes[0]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [1; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 40,
+            40_000,
+        )
+        .unwrap();
+    lab.pump(40_000, 45_000);
+    for node in &mut lab.nodes {
+        assert_eq!(
+            node.service_candidates(service, WALL + 45, 45_000)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    drop(lab.nodes[0].service_plane.take());
+    let e = lab.nodes[0].enrollment.as_ref().unwrap();
+    let plane = Plane::open(
+        &lab.dir.join("m6-1"),
+        &e.members,
+        lab.nodes[0].id(),
+        e.roots.clone(),
+        false,
+        WALL + 45,
+        45_000,
+    )
+    .unwrap();
+    lab.nodes[0].service_plane = Some(plane);
+    assert_eq!(
+        lab.nodes[0]
+            .service_candidates(service, WALL + 45, 45_000)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        lab.nodes[0]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .local_instances
+            .is_empty()
+    );
+}
+
+#[test]
+fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
+    use mesh_core::service::registry::{Definition, Delegate, Instance, service_id};
+    let mut lab = enabled();
+    let network = lab.nodes[0].trust.network;
+    let namespace = [0x63; 16];
+    let service = service_id(network, &lab.nodes[0].identity.public(), &namespace);
+    let target = lab.nodes[1].id();
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 443,
+                delegates: vec![Delegate {
+                    node: target,
+                    port: 8080,
+                }],
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    let instance = lab.nodes[1]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [1; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    lab.pump(2500, 3500);
+    lab.nodes[0]
+        .withdraw_service_object(5, instance, WALL + 3, 3500)
+        .unwrap();
+    lab.pump(3500, 25_000);
+    for node in &mut lab.nodes {
+        assert!(
+            node.service_candidates(service, WALL + 25, 25_000)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .local_instances
+            .is_empty()
+    );
+}
+
+#[test]
+fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagation() {
+    use mesh_core::service::registry::{Definition, Delegate, Instance, service_id};
+    let mut lab = enabled();
+    let namespace = [0x64; 16];
+    let service = service_id(
+        lab.nodes[0].trust.network,
+        &lab.nodes[0].identity.public(),
+        &namespace,
+    );
+    let target = lab.nodes[1].id();
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 443,
+                delegates: vec![Delegate {
+                    node: target,
+                    port: 8080,
+                }],
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    lab.nodes[1]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [1; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    lab.pump(2500, 3500);
+    let owner = lab.nodes[0].id();
+    lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 443,
+                delegates: vec![Delegate {
+                    node: owner,
+                    port: 8080,
+                }],
+            },
+            WALL + 600,
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.pump(3500, 15_000);
+    assert!(
+        lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .local_instances
+            .is_empty()
+    );
+    for node in &mut lab.nodes {
+        assert!(
+            node.service_candidates(service, WALL + 15, 15_000)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        lab.nodes[1]
+            .stats
+            .drop_reasons
+            .get("INSTANCE_NOT_DELEGATED")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+}
