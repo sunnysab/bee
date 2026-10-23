@@ -20,6 +20,11 @@ pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 pub const AUTONOMY_RECORD_MAX: usize = 800;
 pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
 pub const MEMBERSHIP_TICKET_LEN: usize = 189;
+/// M6 opaque signed objects; cryptographic and role checks belong to the receiver.
+pub const SERVICE_OBJECT_MIN: usize = 176;
+pub const SERVICE_OBJECT_MAX: usize = 800;
+pub const SERVICE_PAYLOAD_MAX: usize = 989;
+pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -138,6 +143,11 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
+    /// Carries untrusted M6R1 bytes, never evidence of membership or permission.
+    ServiceObject {
+        record: Vec<u8>,
+        historical_ticket: Option<Vec<u8>>,
+    },
     Autonomy {
         record: Vec<u8>,
     },
@@ -250,6 +260,7 @@ pub enum Payload {
 impl Payload {
     pub fn code(&self) -> u8 {
         match self {
+            Self::ServiceObject { .. } => 0x13,
             Self::Autonomy { .. } => 0x12,
             Self::Signal { .. } => 0x01,
             Self::SessionReady { .. } => 0x02,
@@ -277,7 +288,8 @@ impl Payload {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
             self,
-            Self::Autonomy { .. }
+            Self::ServiceObject { .. }
+                | Self::Autonomy { .. }
                 | Self::Ack { .. }
                 | Self::ProbeAck { .. }
                 | Self::NodeAnnounce { .. }
@@ -314,6 +326,18 @@ impl Payload {
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
+            Self::ServiceObject {
+                record,
+                historical_ticket,
+            } => {
+                b.extend(u16_len(record.len())?.to_be_bytes());
+                b.extend(record);
+                if let Some(ticket) = historical_ticket {
+                    tlv.extend(HISTORICAL_MEMBERSHIP_TLV.to_be_bytes());
+                    tlv.extend((MEMBERSHIP_TICKET_LEN as u16).to_be_bytes());
+                    tlv.extend(ticket);
+                }
+            }
             Self::Autonomy { record } => {
                 b.extend(u16_len(record.len())?.to_be_bytes());
                 b.extend(record);
@@ -542,6 +566,9 @@ impl Payload {
         }
         b.extend(u16_len(tlv.len())?.to_be_bytes());
         b.extend_from_slice(&tlv);
+        if matches!(self, Self::ServiceObject { .. }) && b.len() > SERVICE_PAYLOAD_MAX {
+            return Err(invalid("service payload budget"));
+        }
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
         }
@@ -552,8 +579,21 @@ impl Payload {
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
         }
+        if code == 0x13 && b.len() > SERVICE_PAYLOAD_MAX {
+            return Err(invalid("service payload budget"));
+        }
         let mut c = Cursor(b);
         let mut payload = match code {
+            0x13 => {
+                let len = c.u16()? as usize;
+                if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&len) {
+                    return Err(invalid("service object length"));
+                }
+                Self::ServiceObject {
+                    record: c.take(len)?.to_vec(),
+                    historical_ticket: None,
+                }
+            }
             0x01 => {
                 let id = c.array()?;
                 let step = c.u8()?;
@@ -764,6 +804,23 @@ impl Payload {
     /// Encode-side semantics; `decode` runs the same checks on what it parsed.
     fn check(&self) -> Result<(), ControlError> {
         match self {
+            Self::ServiceObject {
+                record,
+                historical_ticket,
+            } => {
+                if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&record.len())
+                    || !record.starts_with(b"M6R1")
+                {
+                    return Err(invalid("service object length or magic"));
+                }
+                if let Some(ticket) = historical_ticket
+                    && (record[4] != 1
+                        || ticket.len() != MEMBERSHIP_TICKET_LEN
+                        || !ticket.starts_with(b"MTK1"))
+                {
+                    return Err(invalid("historical membership proof context or length"));
+                }
+            }
             Self::Signal {
                 mode,
                 step,
@@ -1020,6 +1077,24 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         let value = &rest[4..4 + len];
         rest = &rest[4 + len..];
         match (ty, &mut *payload) {
+            (
+                HISTORICAL_MEMBERSHIP_TLV,
+                Payload::ServiceObject {
+                    historical_ticket, ..
+                },
+            ) => {
+                if value.len() != MEMBERSHIP_TICKET_LEN {
+                    return Err(ControlError::Extensions(
+                        "historical membership proof length",
+                    ));
+                }
+                *historical_ticket = Some(value.to_vec());
+            }
+            (HISTORICAL_MEMBERSHIP_TLV, _) => {
+                return Err(ControlError::Extensions(
+                    "historical proof only allowed on service object",
+                ));
+            }
             (REQUEST_ID_TLV, Payload::Ready { request_id, .. }) => {
                 *request_id = value
                     .try_into()

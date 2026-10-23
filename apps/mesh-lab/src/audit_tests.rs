@@ -315,3 +315,60 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
     assert_eq!(client.handshakes[&hid].cookie_retries, 0);
     assert!(client.neighbors[&server.id()].validated.is_empty());
 }
+
+#[test]
+fn m6_codec_registration_does_not_enable_service_admission_or_transit() {
+    use mesh_core::service::{Claims, Kind, Record};
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    let source = nodes[0].addresses().unwrap()[0];
+    let record = Record::signed(
+        &nodes[0].identity,
+        Claims {
+            kind: Kind::Policy,
+            network: nodes[0].trust.network,
+            issuer_revision: 1,
+            sequence: 1,
+            issued: WALL,
+            not_before: WALL,
+            expires: WALL + 30,
+        },
+        vec![1],
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let payload = Payload::ServiceObject {
+        record,
+        historical_ticket: None,
+    };
+    let snapshot = |node: &Node| {
+        (
+            node.trust.members.len(),
+            node.handshakes.len(),
+            node.sessions.len(),
+            node.paths.path_count(),
+            node.paths.labels.occupied(),
+            node.pending.len(),
+            node.responses.len(),
+        )
+    };
+    let before = snapshot(&nodes[1]);
+    let routes = nodes[1].routes.clone();
+    for recipient in [nodes[1].id(), nodes[2].id()] {
+        let mut frame = ControlSender::default()
+            .encode(
+                &nodes[0].identity,
+                nodes[0].trust.network,
+                recipient,
+                &payload,
+                WALL,
+            )
+            .unwrap();
+        assert!(matches!(
+            nodes[1].datagram(source, &mut frame, WALL, 0, true),
+            Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"))
+        ));
+        assert_eq!(snapshot(&nodes[1]), before);
+        assert_eq!(nodes[1].routes, routes);
+    }
+}

@@ -9,6 +9,7 @@ pub mod label;
 pub mod membership;
 pub mod packetizer;
 mod replay;
+pub mod service;
 pub mod session;
 pub mod topology;
 pub mod transport;

@@ -27,8 +27,19 @@ fn candidate(id: u32) -> Candidate {
     }
 }
 
+fn service_object(size: usize) -> Vec<u8> {
+    let mut record = vec![0; size];
+    record[..4].copy_from_slice(b"M6R1");
+    record[4] = 1;
+    record
+}
+
 fn samples() -> Vec<Payload> {
     vec![
+        Payload::ServiceObject {
+            record: service_object(SERVICE_OBJECT_MIN),
+            historical_ticket: None,
+        },
         Payload::Signal {
             ticket: None,
             mode: mesh_wire::control::SessionMode::EndToEnd,
@@ -140,10 +151,10 @@ fn samples() -> Vec<Payload> {
 }
 
 #[test]
-fn all_eighteen_codes() {
+fn all_nineteen_codes() {
     let expected = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12,
+        0x10, 0x11, 0x12, 0x13,
     ];
     let mut codes: Vec<u8> = samples().iter().map(Payload::code).collect();
     codes.sort_unstable();
@@ -153,7 +164,7 @@ fn all_eighteen_codes() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x13, 0x14, 0xff] {
+    for code in [0x00, 0x14, 0x15, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
             Err(ControlError::UnknownCode(code))
@@ -971,7 +982,8 @@ fn helpers() {
             p.needs_ack(),
             !matches!(
                 p,
-                Payload::Autonomy { .. }
+                Payload::ServiceObject { .. }
+                    | Payload::Autonomy { .. }
                     | Payload::Ack { .. }
                     | Payload::ProbeAck { .. }
                     | Payload::NodeAnnounce { .. }
@@ -1310,4 +1322,115 @@ fn m5_membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
     let mut short = bytes;
     short.pop();
     assert!(Payload::decode(1, &short).is_err());
+}
+
+#[test]
+fn service_objects_are_bounded_opaque_bytes_not_member_admission() {
+    let record = service_object(SERVICE_OBJECT_MAX);
+    let p = Payload::ServiceObject {
+        record: record.clone(),
+        historical_ticket: None,
+    };
+    let bytes = p.encode().unwrap();
+    assert_eq!(bytes.len(), record.len() + 4);
+    assert_eq!(&bytes[..2], &(SERVICE_OBJECT_MAX as u16).to_be_bytes());
+    assert_eq!(&bytes[2..2 + record.len()], record);
+    assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+    assert_eq!(Payload::decode(0x13, &bytes).unwrap(), p);
+    assert!(!p.needs_ack());
+    // These are deliberately not valid signatures: this layer cannot authorize them.
+    for size in [0, SERVICE_OBJECT_MIN - 1, SERVICE_OBJECT_MAX + 1] {
+        let mut raw = vec![0; size];
+        if size >= 4 {
+            raw[..4].copy_from_slice(b"M6R1");
+        }
+        assert!(
+            Payload::ServiceObject {
+                record: raw,
+                historical_ticket: None
+            }
+            .encode()
+            .is_err()
+        );
+    }
+    let mut wrong = service_object(SERVICE_OBJECT_MIN);
+    wrong[0] ^= 1;
+    assert!(
+        Payload::ServiceObject {
+            record: wrong,
+            historical_ticket: None
+        }
+        .encode()
+        .is_err()
+    );
+    let mut too_big = bytes.clone();
+    too_big.resize(SERVICE_PAYLOAD_MAX + 1, 0);
+    assert!(Payload::decode(0x13, &too_big).is_err());
+}
+
+#[test]
+fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
+    let mut ticket = vec![0; MEMBERSHIP_TICKET_LEN];
+    ticket[..4].copy_from_slice(b"MTK1");
+    let p = Payload::ServiceObject {
+        record: service_object(741),
+        historical_ticket: Some(ticket.clone()),
+    };
+    let bytes = p.encode().unwrap();
+    assert_eq!(bytes.len(), 938);
+    assert_eq!(Payload::decode(0x13, &bytes).unwrap(), p);
+    let mut wrong_kind = bytes.clone();
+    wrong_kind[6] = 2;
+    assert!(Payload::decode(0x13, &wrong_kind).is_err());
+    let mut wrong_magic = bytes.clone();
+    wrong_magic[749] ^= 1;
+    assert!(Payload::decode(0x13, &wrong_magic).is_err());
+    for n in 0..bytes.len() {
+        assert!(Payload::decode(0x13, &bytes[..n]).is_err());
+    }
+    let mut duplicate = bytes.clone();
+    let ext = duplicate[743..745].to_vec();
+    assert_eq!(ext, 193u16.to_be_bytes());
+    duplicate[743..745].copy_from_slice(&386u16.to_be_bytes());
+    duplicate.extend_from_slice(&bytes[745..]);
+    assert!(Payload::decode(0x13, &duplicate).is_err());
+    let mut non_policy = service_object(SERVICE_OBJECT_MIN);
+    non_policy[4] = 2;
+    assert!(
+        Payload::ServiceObject {
+            record: non_policy,
+            historical_ticket: Some(ticket.clone())
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(
+        Payload::ServiceObject {
+            record: service_object(800),
+            historical_ticket: Some(ticket.clone())
+        }
+        .encode()
+        .is_err()
+    );
+    for n in [188, 190] {
+        assert!(
+            Payload::ServiceObject {
+                record: service_object(176),
+                historical_ticket: Some(vec![0; n])
+            }
+            .encode()
+            .is_err()
+        );
+    }
+    let mut ack = Payload::Ack {
+        id: [1; 16],
+        stage: 0,
+    }
+    .encode()
+    .unwrap();
+    ack[17..19].copy_from_slice(&193u16.to_be_bytes());
+    ack.extend(HISTORICAL_MEMBERSHIP_TLV.to_be_bytes());
+    ack.extend(189u16.to_be_bytes());
+    ack.extend(ticket);
+    assert!(Payload::decode(0x0f, &ack).is_err());
 }

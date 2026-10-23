@@ -2593,6 +2593,10 @@ impl Node {
                 #[cfg(not(target_os = "linux"))]
                 let (envelope, retired_membership) =
                     (Envelope::decode(bytes, &self.trust, wall)?, false);
+                // Registering the codec must not activate M6 handling or transit by itself.
+                if matches!(envelope.payload, Payload::ServiceObject { .. }) {
+                    return Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"));
+                }
                 // The old validated tuple admitted this exact signed introduction before its
                 // new Authority revision retired the old context. Rebuild, never reuse, it.
                 if retired_membership && validated && known == Some(envelope.origin) {
