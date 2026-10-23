@@ -301,3 +301,417 @@ fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
     assert!(lab.nodes[0].service_policy(key(), WALL + 6, 6200).is_err());
     assert!(!lab.nodes[0].service_resources().unwrap().healthy);
 }
+
+#[test]
+fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
+    use mesh_core::service::grant::{Capability, Grant, Revocation, guest_id, guest_service_id};
+    let mut lab = enabled();
+    let guest = Identity::generate().unwrap();
+    let net = lab.nodes[0].trust.network;
+    let gid = guest_id(net, &guest.public());
+    let member = lab.nodes[1].id();
+    let service = [0x69; 16];
+    let local = [0x73; 16];
+    let epoch = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: Key::guest_epoch(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    let forward_key = Key {
+        resource_kind: 1,
+        resource: service,
+        subject_kind: 2,
+        subject: gid,
+        action: 1,
+        direction: 2,
+    };
+    let reverse_key = Key {
+        resource_kind: 2,
+        resource: guest_service_id(net, &gid, &local),
+        subject_kind: 1,
+        subject: member,
+        action: 1,
+        direction: 3,
+    };
+    let forward = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: forward_key,
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    let reverse = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: reverse_key,
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    let mut capabilities = vec![
+        Capability {
+            resource_kind: 1,
+            resource: service,
+            member,
+            port: 8080,
+            action: 1,
+            direction: 2,
+            policy_head: forward,
+        },
+        Capability {
+            resource_kind: 2,
+            resource: reverse_key.resource,
+            member,
+            port: 2222,
+            action: 1,
+            direction: 3,
+            policy_head: reverse,
+        },
+    ];
+    capabilities.sort();
+    let grant = Grant {
+        guest_public: guest.public(),
+        guest_id: gid,
+        nonce: [0x77; 16],
+        guest_epoch: epoch,
+        connection_limit: 4,
+        rate: 1_048_576,
+        byte_budget: 67_108_864,
+        capabilities,
+    };
+    let id = lab.nodes[0]
+        .publish_guest_grant(grant.clone(), WALL + 900, WALL + 2, 2000)
+        .unwrap();
+    lab.pump(2000, 3500);
+    for node in &mut lab.nodes {
+        assert!(node.guest_capability(id, 0, WALL + 3, 3500).is_ok());
+        assert!(node.guest_capability(id, 1, WALL + 3, 3500).is_ok());
+        assert!(!node.trust.members.contains_key(&guest.id()));
+    }
+    // A different FullMember, not the Grant issuer, may revoke it.
+    lab.nodes[1]
+        .publish_guest_revocation(
+            Revocation {
+                target_kind: 1,
+                target: id,
+            },
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.pump(3500, 4500);
+    for node in &mut lab.nodes {
+        assert!(node.guest_capability(id, 0, WALL + 4, 4500).is_err());
+    }
+    drop(lab.nodes[1].service_plane.take());
+    let e = lab.nodes[1].enrollment.as_ref().unwrap();
+    let fresh = Plane::open(
+        &lab.dir.join("m6-1"),
+        &e.members,
+        lab.nodes[1].id(),
+        e.roots.clone(),
+        false,
+        WALL + 4,
+        4500,
+    )
+    .unwrap();
+    lab.nodes[1].service_plane = Some(fresh);
+    assert!(
+        lab.nodes[1]
+            .guest_capability(id, 0, WALL + 4, 4500)
+            .is_err()
+    );
+    let mut renewed = grant;
+    renewed.nonce = [0x78; 16];
+    let id2 = lab.nodes[0]
+        .publish_guest_grant(renewed, WALL + 900, WALL + 4, 4500)
+        .unwrap();
+    lab.pump(4500, 5500);
+    lab.nodes[1]
+        .publish_policy(
+            Event {
+                key: forward_key,
+                effect: Effect::Revoke,
+                parents: vec![forward],
+            },
+            u64::MAX,
+            WALL + 5,
+            5500,
+        )
+        .unwrap();
+    lab.pump(5500, 6500);
+    for node in &mut lab.nodes {
+        assert!(node.guest_capability(id2, 0, WALL + 6, 6500).is_err());
+        assert!(node.guest_capability(id2, 1, WALL + 6, 6500).is_ok());
+    }
+}
+
+#[test]
+fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
+    use mesh_core::{membership::Ticket, service::grant::Revocation};
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    for i in 0..2 {
+        lab.nodes[i]
+            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .unwrap();
+    }
+    lab.pump(1000, 2000);
+    let target = [0x81; 32];
+    lab.nodes[1]
+        .publish_guest_revocation(
+            Revocation {
+                target_kind: 1,
+                target,
+            },
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 3000);
+    let original_issuer = lab.nodes[1].id();
+    assert!(
+        lab.nodes[0]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot()
+            .iter()
+            .any(|r| r.record.claims.kind == Kind::Revocation)
+    );
+    let mut claims = lab.nodes[1].enrollment.as_ref().unwrap().own.claims.clone();
+    claims.revision += 1;
+    claims.revoked = true;
+    claims.relay = false;
+    claims.data = false;
+    let revoked = Ticket::sign(claims, &lab.root).unwrap();
+    lab.nodes[0]
+        .publish_member_ticket(revoked, WALL + 3, 3000)
+        .unwrap();
+    drop(lab.nodes.remove(1));
+    lab.pump(3000, 4500);
+    lab.nodes[1]
+        .enable_service_plane(&lab.dir.join("m6-late"), true, WALL + 4, 4500)
+        .unwrap();
+    lab.pump(4500, 7500);
+    let witness = lab.nodes[0].identity.public();
+    let late = &lab.nodes[1];
+    assert!(
+        late.enrollment
+            .as_ref()
+            .unwrap()
+            .members
+            .get(&original_issuer, WALL + 7, 7500)
+            .is_err()
+    );
+    assert!(
+        late.service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot()
+            .iter()
+            .any(|r| r.record.origin == witness
+                && r.record.claims.kind == Kind::Revocation
+                && Revocation::decode_body(&r.record.body)
+                    .is_ok_and(|v| v.target_kind == 1 && v.target == target))
+    );
+}
+
+#[test]
+fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
+    use mesh_core::service::grant::{Grant, guest_id};
+    let mut lab = enabled();
+    let guest = Identity::generate().unwrap();
+    let net = lab.nodes[0].trust.network;
+    let empty = Grant {
+        guest_public: guest.public(),
+        guest_id: guest_id(net, &guest.public()),
+        nonce: [1; 16],
+        guest_epoch: [1; 32],
+        connection_limit: 1,
+        rate: 1,
+        byte_budget: 1,
+        capabilities: vec![],
+    };
+    let before = lab.nodes[0]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .rows()
+        .unwrap()
+        .len();
+    assert!(matches!(
+        lab.nodes[0].publish_guest_grant(empty, WALL + 60, WALL + 2, 2000),
+        Err(Error::Invalid("BAD_GRANT_COUNT"))
+    ));
+    assert_eq!(
+        lab.nodes[0]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .store
+            .rows()
+            .unwrap()
+            .len(),
+        before
+    );
+}
+#[test]
+fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_policy_overflow() {
+    let mut lab = enabled();
+    let p = lab.nodes[0].service_plane.as_mut().unwrap();
+    let rows = p.store.rows().unwrap().to_vec();
+    p.store.commit(&rows, true).unwrap();
+    assert!(lab.nodes[0].service_resources().unwrap().unavailable);
+    assert!(matches!(
+        lab.nodes[0].policy_frontier(key(), WALL + 2, 2000),
+        Err(Error::Invalid("M6_STATE_UNAVAILABLE"))
+    ));
+    assert!(lab.nodes[0].service_policy(key(), WALL + 2, 2000).is_err());
+}
+#[test]
+fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
+    let mut lab = enabled();
+    lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            WALL + 3,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 4500);
+    for node in &mut lab.nodes {
+        assert_eq!(
+            node.service_policy(key(), WALL + 4, 4500).unwrap(),
+            Decision::Denied
+        );
+    }
+    let p = lab.nodes[0].service_plane.as_ref().unwrap();
+    let heads = p.policy.frontier(
+        key(),
+        &lab.nodes[0].enrollment.as_ref().unwrap().members,
+        WALL + 4,
+        4500,
+    );
+    assert!(
+        p.store
+            .rows()
+            .unwrap()
+            .iter()
+            .any(|r| heads.contains(&r.record.id().unwrap())
+                && Event::decode_body(&r.record.body).is_ok_and(|e| e.effect == Effect::Deny)
+                && r.record.claims.expires == u64::MAX)
+    );
+}
+
+#[test]
+fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_merge() {
+    let mut lab = enabled();
+    let a = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.nodes[1]
+        .publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Revoke,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 3500);
+    for n in &mut lab.nodes {
+        assert_eq!(
+            n.service_policy(key(), WALL + 3, 3500).unwrap(),
+            Decision::Denied
+        );
+        assert_eq!(n.policy_frontier(key(), WALL + 3, 3500).unwrap().len(), 2);
+    }
+    let old = lab.nodes[0]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .rows()
+        .unwrap()
+        .iter()
+        .find(|r| r.record.id().unwrap() == a)
+        .unwrap()
+        .record
+        .encode()
+        .unwrap();
+    let peer = lab.nodes[1].id();
+    lab.nodes[0]
+        .send_new(
+            peer,
+            peer,
+            &mesh_core::control::Payload::ServiceObject {
+                record: old,
+                historical_ticket: None,
+            },
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.pump(3500, 3750);
+    assert_eq!(
+        lab.nodes[1].service_policy(key(), WALL + 3, 3750).unwrap(),
+        Decision::Denied
+    );
+    let parents = lab.nodes[0].policy_frontier(key(), WALL + 3, 3750).unwrap();
+    let merged = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Allow,
+                parents,
+            },
+            u64::MAX,
+            WALL + 3,
+            3750,
+        )
+        .unwrap();
+    lab.pump(3750, 4750);
+    for n in &mut lab.nodes {
+        assert_eq!(
+            n.service_policy(key(), WALL + 4, 4750).unwrap(),
+            Decision::Allow(merged)
+        );
+    }
+}

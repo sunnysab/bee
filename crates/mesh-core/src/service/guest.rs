@@ -1,0 +1,789 @@
+//! Guest capability facts, not a session or a FullMember admission path.
+//! Positive checks still require the session layer's held-key proof and Guest-local mapping.
+use super::{
+    Kind, Record,
+    grant::{Capability, Consent, Grant, Revocation, guest_service_id},
+    policy::{Apply, Decision, Key, State as Policy},
+};
+use crate::{
+    Error, NetworkId, Result,
+    identity::node_id,
+    membership::{Members, Ticket},
+};
+use std::collections::BTreeMap;
+const MAX_GRANTS: usize = 256;
+const MAX_REVOKES: usize = 1024;
+const MAX_CONSENTS: usize = 1024;
+pub type Id = [u8; 32];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub record: Record,
+    pub ticket: Option<Ticket>,
+    pub expired: bool,
+}
+#[derive(Clone)]
+struct Entry {
+    fact: Snapshot,
+    deadline: u64,
+}
+#[derive(Clone)]
+pub struct State {
+    network: NetworkId,
+    facts: BTreeMap<Id, Entry>,
+    clock: u64,
+    wall: u64,
+    unavailable: bool,
+}
+impl State {
+    pub fn new(network: NetworkId) -> Result<Self> {
+        if network == [0; 32] {
+            return Err(Error::Invalid("ZERO_NETWORK"));
+        }
+        Ok(Self {
+            network,
+            facts: BTreeMap::new(),
+            clock: 0,
+            wall: 0,
+            unavailable: false,
+        })
+    }
+    pub fn snapshot(&self) -> Vec<Snapshot> {
+        self.facts.values().map(|e| e.fact.clone()).collect()
+    }
+    pub fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+    pub fn tick(&mut self, wall: u64, now: u64) {
+        self.wall = self.wall.max(wall);
+        self.clock = self.clock.max(now);
+        for e in self.facts.values_mut() {
+            if self.wall >= e.fact.record.claims.expires || self.clock >= e.deadline {
+                e.fact.expired = true;
+            }
+        }
+    }
+    fn current(r: &Record, m: &Members, wall: u64, now: u64) -> bool {
+        m.get(&node_id(&r.origin), wall, now).is_ok_and(|c| {
+            c.network == r.claims.network
+                && c.subject == r.origin
+                && c.revision == r.claims.issuer_revision
+                && r.claims.issued >= c.not_before
+                && r.claims.issued < c.expires
+        })
+    }
+    fn revoked(&self, kind: u8, target: Id) -> bool {
+        self.facts
+            .values()
+            .filter(|e| e.fact.record.claims.kind == Kind::Revocation)
+            .any(|e| {
+                Revocation::decode_body(&e.fact.record.body)
+                    .is_ok_and(|r| r.target_kind == kind && r.target == target)
+            })
+    }
+    pub fn exposure_retired(&self, id: [u8; 16]) -> bool {
+        let mut target = [0; 32];
+        target[..16].copy_from_slice(&id);
+        self.unavailable || self.revoked(3, target)
+    }
+    fn grant(&self, id: Id) -> Result<(Entry, Grant)> {
+        let e = self.facts.get(&id).ok_or(Error::Invalid("GRANT_UNKNOWN"))?;
+        if e.fact.record.claims.kind != Kind::GuestGrant {
+            return Err(Error::Invalid("NOT_GUEST_GRANT"));
+        }
+        Ok((
+            e.clone(),
+            Grant::decode_body(&e.fact.record.body, self.network)?,
+        ))
+    }
+    fn member_base(&self, id: Id, e: &Entry, g: &Grant, m: &Members) -> Result<()> {
+        if self.unavailable {
+            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+        }
+        if e.fact.expired || e.fact.record.check_time(self.wall).is_err() {
+            return Err(Error::Invalid("GRANT_EXPIRED"));
+        }
+        if !Self::current(&e.fact.record, m, self.wall, self.clock) {
+            return Err(Error::Invalid("GRANT_ISSUER_NOT_CURRENT"));
+        }
+        if m.ticket(&node_id(&g.guest_public)).is_some() {
+            return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
+        }
+        if self.revoked(1, id) || self.revoked(2, g.guest_id) {
+            return Err(Error::Invalid("GRANT_REVOKED"));
+        }
+        Ok(())
+    }
+    fn epoch(&self, g: &Grant, m: &Members, p: &mut Policy) -> Result<()> {
+        if p.authorize(Key::guest_epoch(), m, self.wall, self.clock)
+            != Decision::Allow(g.guest_epoch)
+        {
+            return Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"));
+        }
+        Ok(())
+    }
+    /// Admits signed facts only. A stored Grant does not prove the guest holds its private key.
+    pub fn accept(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
+        self.tick(wall, now);
+        r.verify_signature(self.network)?;
+        r.check_time(self.wall)?;
+        let ticket = if r.claims.kind == Kind::GuestConsent {
+            None
+        } else {
+            if !Self::current(&r, m, self.wall, self.clock) {
+                return Err(Error::Invalid("GUEST_ISSUER_NOT_CURRENT_MEMBER"));
+            }
+            Some(
+                m.ticket(&node_id(&r.origin))
+                    .ok_or(Error::Invalid("GUEST_MEMBER_PROOF_REQUIRED"))?
+                    .clone(),
+            )
+        };
+        match r.claims.kind {
+            Kind::GuestGrant => {
+                let g = Grant::decode_body(&r.body, self.network)?;
+                if m.ticket(&node_id(&g.guest_public)).is_some() {
+                    return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
+                }
+            }
+            Kind::Revocation => {
+                let revoke = Revocation::decode_body(&r.body)?;
+                if !matches!(revoke.target_kind, 1..=3) {
+                    return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                }
+            }
+            Kind::GuestConsent => {
+                let c = Consent::decode_body(&r.body)?;
+                let (e, g) = self.grant(c.grant)?;
+                self.member_base(c.grant, &e, &g, m)?;
+                Self::consent_scope(&r, &c, &e, &g, self.network)?;
+            }
+            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+        }
+        self.insert(Snapshot {
+            record: r,
+            ticket,
+            expired: false,
+        })
+    }
+    fn consent_scope(
+        r: &Record,
+        c: &Consent,
+        grant: &Entry,
+        g: &Grant,
+        network: NetworkId,
+    ) -> Result<()> {
+        if r.origin != g.guest_public
+            || r.claims.expires > grant.fact.record.claims.expires
+            || r.claims.not_before < grant.fact.record.claims.not_before
+        {
+            return Err(Error::Invalid("CONSENT_BINDING_MISMATCH"));
+        }
+        let resource = guest_service_id(network, &g.guest_id, &c.local_service);
+        if !g.capabilities.iter().any(|cap| {
+            cap.direction == 3
+                && cap.resource == resource
+                && cap.member == c.member
+                && cap.port == c.port
+        }) {
+            return Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"));
+        }
+        Ok(())
+    }
+    fn same_consent(left: &Consent, right: &Consent) -> bool {
+        left.grant == right.grant
+            && left.local_service == right.local_service
+            && left.member == right.member
+    }
+    fn insert(&mut self, mut fact: Snapshot) -> Result<Apply> {
+        if self.unavailable {
+            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+        }
+        let id = fact.record.id()?;
+        if self.facts.contains_key(&id) {
+            return Ok(Apply::Duplicate);
+        }
+        let kind = fact.record.claims.kind;
+        let mut replaced = None;
+        if kind == Kind::GuestConsent {
+            let c = Consent::decode_body(&fact.record.body)?;
+            for (old_id, entry) in self
+                .facts
+                .iter()
+                .filter(|(_, e)| e.fact.record.claims.kind == kind)
+            {
+                let old = Consent::decode_body(&entry.fact.record.body)?;
+                if Self::same_consent(&c, &old) {
+                    if c.revision <= old.revision {
+                        return Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"));
+                    }
+                    if fact.record.claims.sequence <= entry.fact.record.claims.sequence {
+                        return Err(Error::Invalid("CONSENT_SEQUENCE_REGRESSION"));
+                    }
+                    replaced = Some(*old_id);
+                    break;
+                }
+            }
+        }
+        let count = self
+            .facts
+            .values()
+            .filter(|e| e.fact.record.claims.kind == kind)
+            .count();
+        let cap = match kind {
+            Kind::GuestGrant => MAX_GRANTS,
+            Kind::Revocation => MAX_REVOKES,
+            Kind::GuestConsent => MAX_CONSENTS,
+            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+        };
+        if replaced.is_none() && count >= cap {
+            self.unavailable = true;
+            return Ok(Apply::CapacityDenied);
+        }
+        let deadline = self.clock.saturating_add(
+            fact.record
+                .claims
+                .expires
+                .saturating_sub(self.wall)
+                .saturating_mul(1000),
+        );
+        fact.expired |= self.wall >= fact.record.claims.expires || self.clock >= deadline;
+        if let Some(old) = replaced {
+            self.facts.remove(&old);
+        }
+        self.facts.insert(id, Entry { fact, deadline });
+        Ok(Apply::Inserted)
+    }
+    /// ACL/capability check only; caller must bind its verified peer and actual TCP tuple to the result.
+    pub fn capability(
+        &mut self,
+        id: Id,
+        index: usize,
+        m: &Members,
+        p: &mut Policy,
+        wall: u64,
+        now: u64,
+    ) -> Result<Capability> {
+        self.tick(wall, now);
+        let (e, g) = self.grant(id)?;
+        self.member_base(id, &e, &g, m)?;
+        self.epoch(&g, m, p)?;
+        let mut live = 0;
+        for (other_id, entry) in self
+            .facts
+            .iter()
+            .filter(|(_, e)| e.fact.record.claims.kind == Kind::GuestGrant)
+        {
+            let other = Grant::decode_body(&entry.fact.record.body, self.network)?;
+            if other.guest_id == g.guest_id
+                && self.member_base(*other_id, entry, &other, m).is_ok()
+                && self.epoch(&other, m, p).is_ok()
+            {
+                live += 1;
+            }
+        }
+        if live != 1 {
+            return Err(Error::Invalid("GUEST_GRANT_CONFLICT"));
+        }
+        let cap = *g
+            .capabilities
+            .get(index)
+            .ok_or(Error::Invalid("BAD_CAP_INDEX"))?;
+        if !m
+            .get(&cap.member, self.wall, self.clock)
+            .is_ok_and(|c| c.data)
+        {
+            return Err(Error::Invalid("GUEST_CAP_MEMBER_NOT_DATA"));
+        }
+        let key = Key {
+            resource_kind: cap.resource_kind,
+            resource: cap.resource,
+            subject_kind: if cap.direction == 2 { 2 } else { 1 },
+            subject: if cap.direction == 2 {
+                g.guest_id
+            } else {
+                cap.member
+            },
+            action: cap.action,
+            direction: cap.direction,
+        };
+        if p.authorize(key, m, self.wall, self.clock) != Decision::Allow(cap.policy_head) {
+            return Err(Error::Invalid("GUEST_CAP_POLICY_NOT_CURRENT"));
+        }
+        Ok(cap)
+    }
+    /// Also requires a genuine Guest-signed consent. Local mapping and transport PoP remain mandatory.
+    pub fn consent(
+        &mut self,
+        (id, index): (Id, usize),
+        local: [u8; 16],
+        m: &Members,
+        p: &mut Policy,
+        wall: u64,
+        now: u64,
+    ) -> Result<Consent> {
+        let cap = self.capability(id, index, m, p, wall, now)?;
+        if cap.direction != 3 {
+            return Err(Error::Invalid("CONSENT_DIRECTION"));
+        }
+        let grant = self.grant(id)?.1;
+        if guest_service_id(self.network, &grant.guest_id, &local) != cap.resource {
+            return Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"));
+        }
+
+        for e in self
+            .facts
+            .values()
+            .filter(|e| e.fact.record.claims.kind == Kind::GuestConsent && !e.fact.expired)
+        {
+            let c = Consent::decode_body(&e.fact.record.body)?;
+            if c.grant == id
+                && c.local_service == local
+                && c.member == cap.member
+                && c.port == cap.port
+                && e.fact.record.check_time(self.wall).is_ok()
+            {
+                return Ok(c);
+            }
+        }
+        Err(Error::Invalid("GUEST_LOCAL_CONSENT_REQUIRED"))
+    }
+    /// Trusted local snapshots only; rebuilds denial floors, not active guest sessions.
+    pub fn restore(
+        network: NetworkId,
+        rows: Vec<Snapshot>,
+        unavailable: bool,
+        m: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        let mut s = Self::new(network)?;
+        s.tick(wall, now);
+        for pass in [false, true] {
+            for row in rows
+                .iter()
+                .filter(|r| (r.record.claims.kind == Kind::GuestConsent) == pass)
+            {
+                let r = &row.record;
+                r.verify_signature(network)?;
+                if pass {
+                    if row.ticket.is_some() {
+                        return Err(Error::Invalid("CONSENT_HAS_MEMBER_TICKET"));
+                    }
+                    let c = Consent::decode_body(&r.body)?;
+                    let (e, g) = s.grant(c.grant)?;
+                    Self::consent_scope(r, &c, &e, &g, network)?;
+                } else {
+                    let ticket = row
+                        .ticket
+                        .as_ref()
+                        .ok_or(Error::Invalid("GUEST_MEMBER_PROOF_REQUIRED"))?;
+                    m.verify_historical_ticket(ticket, r.claims.issued)?;
+                    if ticket.claims.network != network
+                        || ticket.claims.subject != r.origin
+                        || ticket.claims.revision != r.claims.issuer_revision
+                        || ticket.claims.revoked
+                    {
+                        return Err(Error::Invalid("BAD_GUEST_MEMBER_PROOF"));
+                    }
+                    match r.claims.kind {
+                        Kind::GuestGrant => {
+                            Grant::decode_body(&r.body, network)?;
+                        }
+                        Kind::Revocation => {
+                            let v = Revocation::decode_body(&r.body)?;
+                            if !matches!(v.target_kind, 1..=3) {
+                                return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                            }
+                        }
+                        _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+                    }
+                }
+                if matches!(
+                    s.insert(row.clone())?,
+                    Apply::Duplicate | Apply::CapacityDenied
+                ) {
+                    return Err(Error::Invalid("BAD_GUEST_RESTORE"));
+                }
+            }
+        }
+        s.unavailable = unavailable;
+        Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        identity::Identity,
+        membership::TicketClaims,
+        service::{
+            Claims,
+            policy::{Effect, Event},
+        },
+    };
+    const NET: NetworkId = [0x5a; 32];
+    const WALL: u64 = 1_700_000_000;
+    fn fixture(name: &str) -> Record {
+        let line = include_str!("../../tests/data/m6-objects.txt")
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap();
+        let hex = line.split_whitespace().nth(2).unwrap();
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        Record::decode(&bytes).unwrap()
+    }
+    fn lab() -> (Identity, Identity, Members, Policy, State, Id) {
+        let root = Identity::generate().unwrap();
+        let owner = Identity::fixture([0x42; 32], [1; 32], [2; 32]);
+        let guest = Identity::fixture([0x43; 32], [3; 32], [4; 32]);
+        let mut m = Members::new(NET, vec![root.public()]).unwrap();
+        m.apply(
+            Ticket::sign(
+                TicketClaims {
+                    network: NET,
+                    subject: owner.public(),
+                    revision: 7,
+                    not_before: WALL - 1,
+                    expires: WALL + 3599,
+                    relay: true,
+                    data: true,
+                    revoked: false,
+                },
+                &root,
+            )
+            .unwrap(),
+            WALL,
+            0,
+        )
+        .unwrap();
+        let mut p = Policy::new(NET).unwrap();
+        for name in ["epoch", "guest_to_member", "member_to_guest"] {
+            p.accept(fixture(name), &m, WALL, 0).unwrap();
+        }
+        let mut s = State::new(NET).unwrap();
+        let grant = fixture("grant");
+        let id = grant.id().unwrap();
+        s.accept(grant, &m, WALL, 0).unwrap();
+        (owner, guest, m, p, s, id)
+    }
+    fn revoke(owner: &Identity, seq: u64, kind: u8, id: Id) -> Record {
+        Record::signed(
+            owner,
+            Claims {
+                kind: Kind::Revocation,
+                network: NET,
+                issuer_revision: 7,
+                sequence: seq,
+                issued: WALL,
+                not_before: WALL,
+                expires: u64::MAX,
+            },
+            Revocation {
+                target_kind: kind,
+                target: id,
+            }
+            .encode_body()
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn both_directions_require_independent_policy_and_guest_signature() {
+        let (owner, guest, m, mut p, mut s, id) = lab();
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_ok());
+        assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL, 0).is_err());
+        let consent = fixture("consent");
+        let bad = Record::signed(&owner, consent.claims.clone(), consent.body.clone()).unwrap();
+        assert!(s.accept(bad, &m, WALL, 0).is_err());
+        s.accept(consent, &m, WALL, 0).unwrap();
+        assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL, 0).is_ok());
+        let old = fixture("guest_to_member");
+        let mut event = Event::decode_body(&old.body).unwrap();
+        event.effect = Effect::Revoke;
+        event.parents = vec![old.id().unwrap()];
+        let r = Record::signed(
+            &owner,
+            Claims {
+                sequence: 30,
+                ..old.claims
+            },
+            event.encode_body().unwrap(),
+        )
+        .unwrap();
+        p.accept(r, &m, WALL, 0).unwrap();
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+        assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL, 0).is_ok());
+        assert_ne!(owner.public(), guest.public());
+    }
+    #[test]
+    fn grant_revocation_expiry_and_snapshot_do_not_resurrect() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        s.accept(revoke(&owner, 31, 1, id), &m, WALL, 0).unwrap();
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+        let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
+        assert!(restored.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+        let (_, _, m, mut p, mut s, id) = lab();
+        s.tick(WALL + 900, 900_000);
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+        let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
+        assert!(restored.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+    }
+    #[test]
+    fn emergency_epoch_and_guest_retirement_require_new_credentials() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let epoch = fixture("epoch");
+        let mut e = Event::decode_body(&epoch.body).unwrap();
+        e.effect = Effect::Revoke;
+        e.parents = vec![epoch.id().unwrap()];
+        p.accept(
+            Record::signed(
+                &owner,
+                Claims {
+                    sequence: 32,
+                    ..epoch.claims
+                },
+                e.encode_body().unwrap(),
+            )
+            .unwrap(),
+            &m,
+            WALL,
+            0,
+        )
+        .unwrap();
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let (_, g) = s.grant(id).unwrap();
+        s.accept(revoke(&owner, 33, 2, g.guest_id), &m, WALL, 0)
+            .unwrap();
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+    }
+    #[test]
+    fn unknown_guest_cannot_issue_grants_and_consent_revision_cannot_replay() {
+        let (_, guest, m, _, mut s, _) = lab();
+        let r = fixture("grant");
+        let fake = Record::signed(&guest, r.claims, r.body).unwrap();
+        assert!(s.accept(fake, &m, WALL, 0).is_err());
+        let first = fixture("consent");
+        s.accept(first.clone(), &m, WALL, 0).unwrap();
+        let mut c = Consent::decode_body(&first.body).unwrap();
+        c.revision = 2;
+        c.mapping_nonce = [0xbb; 16];
+        let next = Record::signed(
+            &guest,
+            Claims {
+                sequence: 2,
+                ..first.claims.clone()
+            },
+            c.encode_body().unwrap(),
+        )
+        .unwrap();
+        s.accept(next, &m, WALL, 0).unwrap();
+        assert!(s.accept(first, &m, WALL, 0).is_err());
+    }
+    #[test]
+    fn changing_allow_epoch_does_not_accept_an_ancestor_binding() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let old = fixture("epoch");
+        let mut body = Event::decode_body(&old.body).unwrap();
+        body.parents = vec![old.id().unwrap()];
+        p.accept(
+            Record::signed(
+                &owner,
+                Claims {
+                    sequence: 36,
+                    ..old.claims
+                },
+                body.encode_body().unwrap(),
+            )
+            .unwrap(),
+            &m,
+            WALL,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            s.capability(id, 0, &m, &mut p, WALL, 0),
+            Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"))
+        ));
+    }
+    #[test]
+    fn concurrent_grants_for_one_key_fail_closed_until_explicit_retirement() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let old = fixture("grant");
+        let mut body = Grant::decode_body(&old.body, NET).unwrap();
+        body.nonce = [0xdd; 16];
+        let fresh = Record::signed(
+            &owner,
+            Claims {
+                sequence: 37,
+                ..old.claims
+            },
+            body.encode_body(NET).unwrap(),
+        )
+        .unwrap();
+        let new = fresh.id().unwrap();
+        s.accept(fresh, &m, WALL, 0).unwrap();
+        assert!(matches!(
+            s.capability(id, 0, &m, &mut p, WALL, 0),
+            Err(Error::Invalid("GUEST_GRANT_CONFLICT"))
+        ));
+        s.accept(revoke(&owner, 38, 1, id), &m, WALL, 0).unwrap();
+        assert!(s.capability(new, 0, &m, &mut p, WALL, 0).is_ok());
+    }
+    #[test]
+    fn member_key_reuse_and_unlisted_consent_ports_are_rejected() {
+        let (owner, guest, m, _, mut s, _) = lab();
+        let old = fixture("grant");
+        let mut body = Grant::decode_body(&old.body, NET).unwrap();
+        body.guest_public = owner.public();
+        body.guest_id = super::super::grant::guest_id(NET, &body.guest_public);
+        let bad = Record::signed(
+            &owner,
+            Claims {
+                sequence: 39,
+                ..old.claims
+            },
+            body.encode_body(NET).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            s.accept(bad, &m, WALL, 0),
+            Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"))
+        ));
+        let c = fixture("consent");
+        let mut body = Consent::decode_body(&c.body).unwrap();
+        body.port = 22;
+        let bad = Record::signed(&guest, c.claims, body.encode_body().unwrap()).unwrap();
+        assert!(matches!(
+            s.accept(bad, &m, WALL, 0),
+            Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"))
+        ));
+    }
+    #[test]
+    fn consent_expiry_does_not_disable_the_independent_forward_direction() {
+        let (_, guest, m, mut p, mut s, id) = lab();
+        let c = fixture("consent");
+        let r = Record::signed(
+            &guest,
+            Claims {
+                expires: WALL + 100,
+                ..c.claims
+            },
+            c.body,
+        )
+        .unwrap();
+        s.accept(r, &m, WALL, 0).unwrap();
+        assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL, 0).is_ok());
+        s.tick(WALL + 100, 100_000);
+        assert!(
+            s.consent((id, 1), [0x21; 16], &m, &mut p, WALL + 100, 100_000)
+                .is_err()
+        );
+        assert!(s.capability(id, 0, &m, &mut p, WALL + 100, 100_000).is_ok());
+    }
+    #[test]
+    fn consent_cannot_mix_an_allowed_cap_with_another_local_resource() {
+        let (owner, guest, m, mut p, mut s, old_id) = lab();
+        s.accept(revoke(&owner, 50, 1, old_id), &m, WALL, 0)
+            .unwrap();
+        let mut g = Grant::decode_body(&fixture("grant").body, NET).unwrap();
+        let first = g.capabilities[1];
+        let local2 = [0x22; 16];
+        let resource2 = guest_service_id(NET, &g.guest_id, &local2);
+        let policy1 = fixture("member_to_guest");
+        let mut event = Event::decode_body(&policy1.body).unwrap();
+        event.key.resource = resource2;
+        event.parents.clear();
+        let policy2 = Record::signed(
+            &owner,
+            Claims {
+                sequence: 51,
+                ..policy1.claims.clone()
+            },
+            event.encode_body().unwrap(),
+        )
+        .unwrap();
+        let second = Capability {
+            resource: resource2,
+            policy_head: policy2.id().unwrap(),
+            ..first
+        };
+        p.accept(policy2, &m, WALL, 0).unwrap();
+        g.capabilities = vec![first, second];
+        g.capabilities.sort();
+        let original = fixture("grant");
+        let grant = Record::signed(
+            &owner,
+            Claims {
+                sequence: 52,
+                ..original.claims
+            },
+            g.encode_body(NET).unwrap(),
+        )
+        .unwrap();
+        let id = grant.id().unwrap();
+        s.accept(grant, &m, WALL, 0).unwrap();
+        let c = fixture("consent");
+        let mut body = Consent::decode_body(&c.body).unwrap();
+        body.grant = id;
+        s.accept(
+            Record::signed(&guest, c.claims, body.encode_body().unwrap()).unwrap(),
+            &m,
+            WALL,
+            0,
+        )
+        .unwrap();
+        let mut event = Event::decode_body(&policy1.body).unwrap();
+        event.effect = Effect::Revoke;
+        event.parents = vec![policy1.id().unwrap()];
+        p.accept(
+            Record::signed(
+                &owner,
+                Claims {
+                    sequence: 53,
+                    ..policy1.claims
+                },
+                event.encode_body().unwrap(),
+            )
+            .unwrap(),
+            &m,
+            WALL,
+            0,
+        )
+        .unwrap();
+        let index = g
+            .capabilities
+            .iter()
+            .position(|cap| cap.resource == resource2)
+            .unwrap();
+        assert!(s.capability(id, index, &m, &mut p, WALL, 0).is_ok());
+        assert!(matches!(
+            s.consent((id, index), [0x21; 16], &m, &mut p, WALL, 0),
+            Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"))
+        ));
+    }
+    #[test]
+    fn unavailable_state_treats_even_an_unsaved_exposure_as_retired() {
+        let (owner, _, m, _, mut s, _) = lab();
+        for n in 1..=MAX_REVOKES {
+            let mut target = [0; 32];
+            target[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            s.accept(revoke(&owner, 100 + n as u64, 3, target), &m, WALL, 0)
+                .unwrap();
+        }
+        let exposure = [0xee; 16];
+        let mut target = [0; 32];
+        target[..16].copy_from_slice(&exposure);
+        assert_eq!(
+            s.accept(revoke(&owner, 2000, 3, target), &m, WALL, 0)
+                .unwrap(),
+            Apply::CapacityDenied
+        );
+        assert!(s.exposure_retired(exposure));
+        assert!(s.unavailable());
+    }
+}

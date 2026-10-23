@@ -1,4 +1,5 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
+mod guest;
 mod store;
 use crate::{Bucket, Node, journal::Journal};
 use mesh_core::{
@@ -27,6 +28,7 @@ struct Flood {
 }
 pub(crate) struct Plane {
     policy: policy::State,
+    guests: mesh_core::service::guest::State,
     store: store::Store,
     journal: Journal,
     sequence: Range<u64>,
@@ -35,6 +37,7 @@ pub(crate) struct Plane {
     output: Bucket,
     cursor: usize,
     next_entropy: u64,
+    next_negative_refresh: u64,
     sent: u64,
 }
 #[derive(Clone, Debug)]
@@ -84,24 +87,44 @@ impl Plane {
         }
         let store = store::Store::open(&state, network, owner, roots.clone(), initialize)?;
         let mut snapshots = Vec::new();
+        let mut guest_rows = Vec::new();
         for row in store.rows()? {
-            if row.record.claims.kind != Kind::Policy {
+            if row.record.claims.kind == Kind::Policy {
+                snapshots.push(policy::Snapshot {
+                    record: row.record.clone(),
+                    ticket: row
+                        .ticket
+                        .clone()
+                        .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?,
+                    expired: row.expired,
+                    historical: row.historical,
+                });
+            } else if matches!(
+                row.record.claims.kind,
+                Kind::GuestGrant | Kind::Revocation | Kind::GuestConsent
+            ) {
+                guest_rows.push(mesh_core::service::guest::Snapshot {
+                    record: row.record.clone(),
+                    ticket: row.ticket.clone(),
+                    expired: row.expired,
+                });
+            } else {
                 return Err(Error::Invalid("M6_STATE_KIND_NOT_ENABLED"));
             }
-            snapshots.push(policy::Snapshot {
-                record: row.record.clone(),
-                ticket: row
-                    .ticket
-                    .clone()
-                    .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?,
-                expired: row.expired,
-                historical: row.historical,
-            });
         }
         let policy =
             policy::State::restore(network, snapshots, store.unavailable()?, members, wall, now)?;
+        let guests = mesh_core::service::guest::State::restore(
+            network,
+            guest_rows,
+            store.unavailable()?,
+            members,
+            wall,
+            now,
+        )?;
         Ok(Self {
             policy,
+            guests,
             store,
             journal,
             sequence: 0..0,
@@ -110,11 +133,19 @@ impl Plane {
             output: Bucket::new(32, 32),
             cursor: 0,
             next_entropy: 0,
+            next_negative_refresh: 0,
             sent: 0,
         })
     }
     fn persist(&mut self, candidate: policy::State) -> Result<()> {
-        let rows: Vec<_> = candidate
+        self.persist_all(candidate, self.guests.clone())
+    }
+    fn persist_all(
+        &mut self,
+        policy: policy::State,
+        guests: mesh_core::service::guest::State,
+    ) -> Result<()> {
+        let mut rows: Vec<_> = policy
             .snapshot()
             .into_iter()
             .map(|f| store::Row {
@@ -124,18 +155,33 @@ impl Plane {
                 historical: f.historical,
             })
             .collect();
-        self.store.commit(&rows, candidate.unavailable())?;
-        self.policy = candidate;
+        rows.extend(guests.snapshot().into_iter().map(|f| store::Row {
+            record: f.record,
+            ticket: f.ticket,
+            expired: f.expired,
+            historical: false,
+        }));
+        self.store
+            .commit(&rows, policy.unavailable() || guests.unavailable())?;
+        self.policy = policy;
+        self.guests = guests;
         Ok(())
     }
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
         self.store.ensure_healthy()?;
+        if self.store.unavailable()? {
+            return Err(Error::Invalid("M6_STATE_UNAVAILABLE"));
+        }
         let mut next = self.policy.clone();
         next.tick(wall, now);
-        if next.snapshot() != self.policy.snapshot() {
-            self.persist(next)?;
+        let mut guests = self.guests.clone();
+        guests.tick(wall, now);
+        if next.snapshot() != self.policy.snapshot() || guests.snapshot() != self.guests.snapshot()
+        {
+            self.persist_all(next, guests)?;
         } else {
             self.policy = next;
+            self.guests = guests;
         }
         Ok(())
     }
@@ -151,6 +197,12 @@ impl Plane {
         if !self.input.take(1, now) {
             return Err(Error::Invalid("M6_RECORD_RATE_LIMITED"));
         }
+        if r.claims.kind != Kind::Policy {
+            if ticket.is_some() {
+                return Err(Error::Invalid("M6_HISTORICAL_CONTEXT"));
+            }
+            return self.accept_guest(r, members, wall, now);
+        }
         let mut candidate = self.policy.clone();
         let result = if let Some(ticket) = ticket {
             candidate.accept_historical(r, ticket, members, wall, now)?
@@ -165,6 +217,37 @@ impl Plane {
         }
         Ok(result)
     }
+    fn make_record(
+        &mut self,
+        identity: &Identity,
+        members: &Members,
+        (kind, body): (Kind, Vec<u8>),
+        expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<Record> {
+        let member = members.get(&identity.id(), wall, now)?;
+        if self.sequence.is_empty() {
+            self.sequence = self.journal.reserve(64)?;
+        }
+        let sequence = self
+            .sequence
+            .next()
+            .ok_or(Error::Invalid("M6_SEQUENCE_EXHAUSTED"))?;
+        Record::signed(
+            identity,
+            Claims {
+                kind,
+                network: member.network,
+                issuer_revision: member.revision,
+                sequence,
+                issued: wall,
+                not_before: wall,
+                expires,
+            },
+            body,
+        )
+    }
     fn sign(
         &mut self,
         identity: &Identity,
@@ -174,27 +257,13 @@ impl Plane {
         wall: u64,
         now: u64,
     ) -> Result<Record> {
-        let body = event.encode_body()?;
-        let member = members.get(&identity.id(), wall, now)?;
-        if self.sequence.is_empty() {
-            self.sequence = self.journal.reserve(64)?;
-        }
-        let sequence = self
-            .sequence
-            .next()
-            .ok_or(Error::Invalid("M6_SEQUENCE_EXHAUSTED"))?;
-        let r = Record::signed(
+        let r = self.make_record(
             identity,
-            Claims {
-                kind: Kind::Policy,
-                network: member.network,
-                issuer_revision: member.revision,
-                sequence,
-                issued: wall,
-                not_before: wall,
-                expires,
-            },
-            body,
+            members,
+            (Kind::Policy, event.encode_body()?),
+            expires,
+            wall,
+            now,
         )?;
         self.accept(r.clone(), None, members, wall, now)?;
         Ok(r)
@@ -224,10 +293,90 @@ impl Plane {
         }
         Ok(())
     }
+    fn current_member_record(r: &Record, members: &Members, wall: u64, now: u64) -> bool {
+        r.check_time(wall).is_ok()
+            && members.get(&node_id(&r.origin), wall, now).is_ok_and(|m| {
+                m.network == r.claims.network
+                    && m.subject == r.origin
+                    && m.revision == r.claims.issuer_revision
+                    && r.claims.issued >= m.not_before
+                    && r.claims.issued < m.expires
+            })
+    }
+    fn refresh_negatives(
+        &mut self,
+        identity: &Identity,
+        members: &Members,
+        peers: &[NodeId],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if now < self.next_negative_refresh {
+            return Ok(());
+        }
+        self.next_negative_refresh = now.saturating_add(1000);
+        let rows = self.store.rows()?;
+        let mut replacement = None;
+        for row in rows.iter().filter(|r| r.record.claims.kind == Kind::Policy) {
+            let event = Event::decode_body(&row.record.body)?;
+            if event.effect == policy::Effect::Allow {
+                continue;
+            }
+            let heads = self.policy.frontier(event.key, members, wall, now);
+            if !heads.contains(&row.record.id()?) {
+                continue;
+            }
+            let fresh = heads.iter().any(|head| {
+                rows.iter().any(|r| {
+                    r.record.id().is_ok_and(|id| id == *head)
+                        && Event::decode_body(&r.record.body)
+                            .is_ok_and(|e| e.effect != policy::Effect::Allow)
+                        && Self::current_member_record(&r.record, members, wall, now)
+                })
+            });
+            if !fresh {
+                replacement = Some((
+                    Kind::Policy,
+                    Event {
+                        key: event.key,
+                        effect: event.effect,
+                        parents: heads.into_iter().take(16).collect(),
+                    }
+                    .encode_body()?,
+                ));
+                break;
+            }
+        }
+        if replacement.is_none() {
+            for row in rows.iter().filter(|r| {
+                r.record.claims.kind == Kind::Revocation
+                    && mesh_core::service::grant::Revocation::decode_body(&r.record.body)
+                        .is_ok_and(|v| matches!(v.target_kind, 1..=3))
+            }) {
+                let fresh = rows.iter().any(|r| {
+                    r.record.claims.kind == Kind::Revocation
+                        && r.record.body == row.record.body
+                        && Self::current_member_record(&r.record, members, wall, now)
+                });
+                if !fresh {
+                    replacement = Some((Kind::Revocation, row.record.body.clone()));
+                    break;
+                }
+            }
+        }
+        if let Some(object) = replacement {
+            let r = self.make_record(identity, members, object, u64::MAX, wall, now)?;
+            self.accept(r.clone(), None, members, wall, now)?;
+            self.enqueue(r.id()?, peers, None)?;
+        }
+        Ok(())
+    }
     fn resources(&self) -> Resources {
         Resources {
             policy_events: self.policy.len(),
-            unavailable: self.policy.unavailable(),
+            unavailable: self.policy.unavailable()
+                || self.guests.unavailable()
+                || self.store.unavailable().unwrap_or(true),
             healthy: self.store.ensure_healthy().is_ok(),
             queued: self.queue.len(),
             sent: self.sent,
@@ -342,6 +491,9 @@ impl Node {
             .as_ref()
             .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
         p.store.ensure_healthy()?;
+        if p.store.unavailable()? {
+            return Err(Error::Invalid("M6_STATE_UNAVAILABLE"));
+        }
         Ok(p.policy.frontier(key, &e.members, wall, now))
     }
     pub(crate) fn receive_service_record(
@@ -378,11 +530,19 @@ impl Node {
         Ok(())
     }
     pub(crate) fn service_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        if self.service_plane.is_none() {
+            return Ok(());
+        }
         let peers = self.service_peers(wall, now);
         let Some(p) = self.service_plane.as_mut() else {
             return Ok(());
         };
         p.advance(wall, now)?;
+        let e = self
+            .enrollment
+            .as_ref()
+            .expect("enabled requires enrollment");
+        p.refresh_negatives(&self.identity, &e.members, &peers, wall, now)?;
         if now >= p.next_entropy {
             p.next_entropy = now.saturating_add(200);
             let rows = p.store.rows()?;
@@ -408,17 +568,23 @@ impl Node {
                     continue;
                 };
                 let r = &f.row.record;
-                let current = self
-                    .enrollment
-                    .as_ref()
-                    .expect("enabled requires enrollment")
-                    .members
-                    .get(&node_id(&r.origin), wall, now)
-                    .is_ok_and(|m| m.revision == r.claims.issuer_revision)
-                    && r.check_time(wall).is_ok();
+                let current = r.claims.kind == Kind::GuestConsent
+                    || self
+                        .enrollment
+                        .as_ref()
+                        .expect("enabled requires enrollment")
+                        .members
+                        .get(&node_id(&r.origin), wall, now)
+                        .is_ok_and(|m| m.revision == r.claims.issuer_revision)
+                        && r.check_time(wall).is_ok();
+                if !current && r.claims.kind != Kind::Policy {
+                    continue;
+                }
                 let payload = mesh_core::control::Payload::ServiceObject {
                     record: r.encode()?,
-                    historical_ticket: if f.row.historical || !current {
+                    historical_ticket: if r.claims.kind == Kind::Policy
+                        && (f.row.historical || !current)
+                    {
                         Some(
                             f.row
                                 .ticket
