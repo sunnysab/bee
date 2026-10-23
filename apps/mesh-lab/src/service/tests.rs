@@ -1225,3 +1225,221 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .unwrap()
     );
 }
+
+#[test]
+fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_restart() {
+    use mesh_core::service::{
+        exposure::Lease,
+        grant::Revocation,
+        registry::{Definition, Delegate, Instance, service_id},
+    };
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    for i in 0..3 {
+        lab.nodes[i]
+            .enable_service_plane(
+                &lab.dir.join(format!("m6-exposure-{i}")),
+                true,
+                WALL + 1,
+                1000,
+            )
+            .unwrap();
+    }
+    lab.pump(1000, 2000);
+    let target = lab.nodes[2].id();
+    let issuer = lab.nodes[0].id();
+    let namespace = [0x68; 16];
+    let service = service_id(
+        lab.nodes[0].trust.network,
+        &lab.nodes[0].identity.public(),
+        &namespace,
+    );
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 8443,
+                delegates: vec![Delegate {
+                    node: target,
+                    port: 8080,
+                }],
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    lab.nodes[2]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [2; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    lab.pump(2500, 3000);
+    let mut lease = Lease {
+        id: [0x61; 16],
+        service,
+        listen: "127.0.0.1:47822".parse().unwrap(),
+        sources: vec![],
+        connection_limit: 2,
+        rate: 65536,
+        policy_head: [9; 32],
+        public_bind: false,
+    };
+    lab.nodes[0]
+        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 3, 3000)
+        .unwrap();
+    lab.pump(3000, 3500);
+    assert!(
+        lab.nodes[1]
+            .exposure_plan(lease.id, WALL + 3, 3500)
+            .is_err()
+    );
+    let external = Key {
+        resource_kind: 1,
+        resource: service,
+        subject_kind: 5,
+        subject: [0; 32],
+        action: 1,
+        direction: 4,
+    };
+    let head = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: external,
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.pump(3500, 4000);
+    lease.policy_head = head;
+    let object = lab.nodes[0]
+        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 4, 4000)
+        .unwrap();
+    lab.pump(4000, 4500);
+    let plan = lab.nodes[1]
+        .exposure_plan(lease.id, WALL + 4, 4500)
+        .unwrap();
+    assert_eq!(plan.object, object);
+    assert_eq!(plan.backends.len(), 1);
+    let mut revoked = [0; 32];
+    revoked[..16].copy_from_slice(&lease.id);
+    lab.nodes[2]
+        .publish_guest_revocation(
+            Revocation {
+                target_kind: 3,
+                target: revoked,
+            },
+            WALL + 4,
+            4500,
+        )
+        .unwrap();
+    lab.pump(4500, 5000);
+    assert!(
+        lab.nodes[1]
+            .exposure_plan(lease.id, WALL + 5, 5000)
+            .is_err()
+    );
+    let node = &mut lab.nodes[1];
+    drop(node.service_plane.take());
+    let e = node.enrollment.as_ref().unwrap();
+    node.service_plane = Some(
+        Plane::open(
+            &lab.dir.join("m6-exposure-1"),
+            &e.members,
+            node.id(),
+            e.roots.clone(),
+            false,
+            WALL + 5,
+            5000,
+        )
+        .unwrap(),
+    );
+    assert!(node.exposure_plan(lease.id, WALL + 5, 5000).is_err());
+    lease.id = [0x62; 16];
+    lab.nodes[0]
+        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 5, 5000)
+        .unwrap();
+    lab.pump(5000, 5500);
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 5, 5500).is_ok());
+    let management = Key {
+        resource_kind: 3,
+        resource: lease.id,
+        subject_kind: 1,
+        subject: issuer,
+        action: 2,
+        direction: 4,
+    };
+    let denied = lab.nodes[2]
+        .publish_policy(
+            Event {
+                key: management,
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 5,
+            5500,
+        )
+        .unwrap();
+    lab.pump(5500, 6000);
+    assert!(
+        lab.nodes[1]
+            .exposure_plan(lease.id, WALL + 6, 6000)
+            .is_err()
+    );
+    lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: management,
+                effect: Effect::Allow,
+                parents: vec![denied],
+            },
+            u64::MAX,
+            WALL + 6,
+            6000,
+        )
+        .unwrap();
+    lab.pump(6000, 6500);
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 6, 6500).is_ok());
+    let receive = Key {
+        resource_kind: 1,
+        resource: service,
+        subject_kind: 1,
+        subject: target,
+        action: 3,
+        direction: 4,
+    };
+    lab.nodes[2]
+        .publish_policy(
+            Event {
+                key: receive,
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 6,
+            6500,
+        )
+        .unwrap();
+    lab.pump(6500, 7000);
+    assert!(
+        lab.nodes[1]
+            .exposure_plan(lease.id, WALL + 7, 7000)
+            .is_err()
+    );
+}

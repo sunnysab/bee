@@ -59,6 +59,7 @@ pub struct Limits {
     pub connect_timeout: Duration,
     pub idle_timeout: Duration,
     pub buffer_bytes: usize,
+    pub sources: Vec<mesh_core::service::exposure::Source>,
 }
 
 impl Default for Limits {
@@ -69,12 +70,16 @@ impl Default for Limits {
             connect_timeout: Duration::from_secs(3),
             idle_timeout: Duration::from_secs(30),
             buffer_bytes: MAX_BUFFER,
+            sources: Vec::new(),
         }
     }
 }
 
 impl Limits {
     fn validate(&self) -> io::Result<()> {
+        if self.sources.len() > 4 || self.sources.iter().any(|source| source.validate().is_err()) {
+            return Err(invalid("sources must be at most four canonical CIDRs"));
+        }
         if !(1..=16).contains(&self.max_connections) {
             return Err(invalid("max_connections must be in 1..=16"));
         }
@@ -411,12 +416,13 @@ impl Inner {
         }
     }
 
-    fn stop(&self) {
-        if self.stop.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
         self.deactivate();
         self.shutdown_live(None);
+    }
+    fn stop(&self) {
+        self.cancel();
         if let Some(handle) = lock(&self.acceptor).take() {
             handle.join().ok();
         }
@@ -572,6 +578,11 @@ impl Proxy {
         self.0.deactivate();
     }
 
+    /// Stops admission and wakes all sockets without waiting for joins. Drop completes reclamation.
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
     pub fn stats(&self) -> Stats {
         let backends: Vec<BackendStats> = lock(&self.0.gate)
             .as_ref()
@@ -609,7 +620,18 @@ impl Drop for Proxy {
 fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
     while !inner.stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((client, _)) => {
+            Ok((client, address)) => {
+                if !inner.limits.sources.is_empty()
+                    && !inner
+                        .limits
+                        .sources
+                        .iter()
+                        .any(|source| source.matches(address.ip()))
+                {
+                    inner.rejected.fetch_add(1, Ordering::Relaxed);
+                    client.shutdown(Shutdown::Both).ok();
+                    continue;
+                }
                 // Disabled/expired means refuse immediately; do not leave a backlog
                 // that could be served under a later authorization.
                 if inner.stop.load(Ordering::SeqCst) || inner.session().is_none() {
@@ -1557,5 +1579,35 @@ mod tests {
         let mut reply = [0; 2];
         server.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"ok");
+    }
+    #[test]
+    fn actual_tcp_source_is_filtered_before_backend_selection() {
+        let backend = listening();
+        let target = backend.local_addr().unwrap();
+        echo(backend);
+        let listener = listening();
+        let front = listener.local_addr().unwrap();
+        let limits = Limits {
+            sources: vec![mesh_core::service::exposure::Source {
+                ip: "127.0.0.2".parse().unwrap(),
+                prefix: 32,
+            }],
+            ..Limits::default()
+        };
+        let proxy = Proxy::start(listener, limits).unwrap();
+        proxy
+            .authorize(vec![target], Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let mut denied = connect(front);
+        let mut b = [0; 1];
+        assert!(matches!(denied.read(&mut b), Ok(0) | Err(_)));
+        assert_eq!(proxy.stats().backend_selections, 0);
+        assert!(proxy.stats().rejected >= 1);
+        proxy.cancel();
+        assert!(
+            proxy
+                .authorize(vec![target], Instant::now() + Duration::from_secs(2))
+                .is_err()
+        );
     }
 }

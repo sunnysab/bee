@@ -1,5 +1,6 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
 pub mod bridge;
+pub mod exposure;
 pub mod fixture;
 mod guest;
 pub mod proxy;
@@ -37,6 +38,7 @@ pub(crate) struct Plane {
     policy: policy::State,
     guests: mesh_core::service::guest::State,
     registry: mesh_core::service::registry::Registry,
+    exposures: exposure::Table,
     local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
     store: store::Store,
     journal: Journal,
@@ -97,6 +99,7 @@ impl Plane {
         let store = store::Store::open(&state, network, owner, roots.clone(), initialize)?;
         let mut snapshots = Vec::new();
         let mut guest_rows = Vec::new();
+        let mut exposure_rows = Vec::new();
         let mut registry_rows = mesh_core::service::registry::Snapshot {
             unavailable: store.unavailable()?,
             ..Default::default()
@@ -133,6 +136,8 @@ impl Plane {
                     Kind::ServiceInstance => registry_rows.instances.push(fact),
                     _ => registry_rows.revocations.push(fact),
                 }
+            } else if row.record.claims.kind == Kind::ExposureLease {
+                exposure_rows.push(row.clone());
             } else if matches!(
                 row.record.claims.kind,
                 Kind::GuestGrant | Kind::Revocation | Kind::GuestConsent
@@ -163,11 +168,13 @@ impl Plane {
             wall,
             now,
         )?;
+        let exposures = exposure::Table::restore(network, exposure_rows, members, wall, now)?;
         Ok(Self {
             owner,
             policy,
             guests,
             registry,
+            exposures,
             local_instances: Default::default(),
             store,
             journal,
@@ -189,13 +196,19 @@ impl Plane {
         policy: policy::State,
         guests: mesh_core::service::guest::State,
     ) -> Result<()> {
-        self.persist_components(policy, guests, self.registry.clone())
+        self.persist_components(
+            policy,
+            guests,
+            self.registry.clone(),
+            self.exposures.clone(),
+        )
     }
     fn persist_components(
         &mut self,
         policy: policy::State,
         guests: mesh_core::service::guest::State,
         registry: mesh_core::service::registry::Registry,
+        exposures: exposure::Table,
     ) -> Result<()> {
         let mut rows: Vec<_> = policy
             .snapshot()
@@ -226,6 +239,7 @@ impl Plane {
                     historical: false,
                 }),
         );
+        rows.extend(exposures.snapshot());
         self.store.commit(
             &rows,
             policy.unavailable() || guests.unavailable() || registry.unavailable(),
@@ -233,6 +247,7 @@ impl Plane {
         self.policy = policy;
         self.guests = guests;
         self.registry = registry;
+        self.exposures = exposures;
         Ok(())
     }
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -246,15 +261,19 @@ impl Plane {
         guests.tick(wall, now);
         let mut registry = self.registry.clone();
         registry.tick(wall, now);
+        let mut exposures = self.exposures.clone();
+        exposures.tick(wall, now);
         if next.snapshot() != self.policy.snapshot()
             || guests.snapshot() != self.guests.snapshot()
             || registry.snapshot() != self.registry.snapshot()
+            || exposures.snapshot() != self.exposures.snapshot()
         {
-            self.persist_components(next, guests, registry)?;
+            self.persist_components(next, guests, registry, exposures)?;
         } else {
             self.policy = next;
             self.guests = guests;
             self.registry = registry;
+            self.exposures = exposures;
         }
         Ok(())
     }
@@ -281,6 +300,9 @@ impl Plane {
                 && mesh_core::service::grant::Revocation::decode_body(&r.body)?.target_kind >= 5)
             {
                 return self.accept_registry(r, members, wall, now);
+            }
+            if r.claims.kind == Kind::ExposureLease {
+                return self.accept_exposure(r, members, wall, now);
             }
             return self.accept_guest(r, members, wall, now);
         }

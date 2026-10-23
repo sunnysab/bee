@@ -135,6 +135,59 @@ fn maintain_proxies(
     }
 }
 
+struct ManagedExposure {
+    proxy: super::tcp::Proxy,
+    plan: super::exposure::Plan,
+}
+fn exposure_deadline(plan: &super::exposure::Plan, now: u64) -> Result<Instant> {
+    let expiry = UNIX_EPOCH
+        .checked_add(Duration::from_secs(plan.expires))
+        .ok_or_else(bad)?;
+    let left = expiry
+        .duration_since(SystemTime::now())
+        .map_err(|_| Error::Invalid("EXPOSURE_EXPIRED"))?;
+    Ok(Instant::now()
+        + left
+            .min(Duration::from_millis(500))
+            .min(Duration::from_millis(plan.deadline.saturating_sub(now))))
+}
+fn maintain_exposures(
+    node: &mut Node,
+    entries: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+    wall: u64,
+    now: u64,
+) {
+    let old = std::mem::take(entries);
+    let mut retired = Vec::new();
+    for (id, mut entry) in old {
+        let valid = (|| -> Result<()> {
+            let plan = node.exposure_plan(id, wall, now)?;
+            if plan.object != entry.plan.object || plan.lease != entry.plan.lease {
+                return Err(Error::Invalid("EXPOSURE_VERSION_CHANGED"));
+            }
+            let deadline = exposure_deadline(&plan, now)?;
+            if plan.backends == entry.plan.backends {
+                entry
+                    .proxy
+                    .renew(deadline)
+                    .or_else(|_| entry.proxy.authorize(plan.backends.clone(), deadline))?;
+            } else {
+                entry.proxy.authorize(plan.backends.clone(), deadline)?;
+            }
+            entry.plan = plan;
+            Ok(())
+        })();
+        if valid.is_ok() {
+            entries.insert(id, entry);
+        } else {
+            entry.proxy.cancel();
+            retired.push(entry);
+        }
+    }
+    // All invalid listeners are signalled before any potentially blocking thread join.
+    drop(retired);
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
@@ -152,8 +205,14 @@ pub fn run(config_path: &Path) -> Result<()> {
             "business_inode",
             "initialize",
             "duration_seconds",
+            "exposure_enabled",
         ],
     )?;
+    let exposure_enabled = match cfg.get("exposure_enabled") {
+        None => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        _ => return Err(bad()),
+    };
     let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
     let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
@@ -280,6 +339,7 @@ pub fn run(config_path: &Path) -> Result<()> {
     });
     let start = Instant::now();
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
+    let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut next_proxy_refresh = 0;
     let mut stop = false;
     while !stop && start.elapsed() < Duration::from_secs(duration) {
@@ -289,6 +349,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         bridge.pump(&mut node, wall, now)?;
         if now >= next_proxy_refresh {
             maintain_proxies(&mut node, &mut proxies, wall, now);
+            maintain_exposures(&mut node, &mut exposures, wall, now);
             next_proxy_refresh = now.saturating_add(100);
         }
 
@@ -333,6 +394,26 @@ pub fn run(config_path: &Path) -> Result<()> {
                         let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
                         Ok(json!({"event":"proxy_status","active":s.active,"bytes":s.bytes,"accepted":s.accepted,"rejected":s.rejected,"selections":s.backend_selections,"healthy":s.healthy_backends,"backends":s.backends.iter().map(|b|json!({"addr":b.addr,"healthy":b.healthy,"selected":b.selected})).collect::<Vec<_>>()}))
                     }
+                    "exposure_lease"=>{keys(&v,&["op","body","expires"])?;let lease=mesh_core::service::exposure::Lease::decode_body(&body(&v)?)?;let id=node.publish_exposure_lease(lease,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"exposure_lease","id":hex(&id)}))}
+                    "withdraw"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.withdraw_service_object(kind,decode::<32>(text(&v,"target")?)?,wall,now)?;Ok(json!({"event":"withdrawn","id":hex(&id)}))}
+                    "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.publish_guest_revocation(mesh_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
+                    "expose"=>{
+                        keys(&v,&["op","exposure"])?;
+                        if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
+                        let id=decode::<16>(text(&v,"exposure")?)?;
+                        if exposures.len()>=16 || exposures.contains_key(&id){return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));}
+                        let plan=node.exposure_plan(id,wall,now)?;
+                        if !plan.lease.listen.ip().is_loopback(){return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));}
+                        if exposures.values().any(|e|e.plan.lease.listen==plan.lease.listen){return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));}
+                        let listener=TcpListener::bind(plan.lease.listen)?;
+                        let limits=super::tcp::Limits {max_connections:usize::from(plan.lease.connection_limit),bytes_per_second:u64::from(plan.lease.rate),sources:plan.lease.sources.clone(),..super::tcp::Limits::default()};
+                        let proxy=crate::tun::in_owned_namespace(pid,inode,move ||Ok(super::tcp::Proxy::start(listener,limits)?))?;
+                        proxy.authorize(plan.backends.clone(),exposure_deadline(&plan,now)?)?;
+                        let listen=plan.lease.listen;exposures.insert(id,ManagedExposure {proxy,plan});
+                        Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
+                    }
+                    "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
+                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;removed.proxy.cancel();drop(removed);Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
                     _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
                 }
@@ -344,6 +425,10 @@ pub fn run(config_path: &Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    for entry in exposures.values() {
+        entry.proxy.cancel();
+    }
+    drop(exposures);
     emit(
         json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )

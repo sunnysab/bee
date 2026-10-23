@@ -42,7 +42,12 @@ impl Plane {
         let mut candidate = self.registry.clone();
         let result = candidate.accept(r, m, wall, now)?;
         if result != registry::Apply::Duplicate {
-            self.persist_components(self.policy.clone(), self.guests.clone(), candidate)?;
+            self.persist_components(
+                self.policy.clone(),
+                self.guests.clone(),
+                candidate,
+                self.exposures.clone(),
+            )?;
         }
         if !matches!(result, registry::Apply::CapacityDenied) {
             for key in cancel {
