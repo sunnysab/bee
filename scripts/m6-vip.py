@@ -1,0 +1,1068 @@
+#!/usr/bin/env python3
+"""Owned-user/netns M6 kernel TCP coordinator; default performs no experiment."""
+
+import argparse
+import ast
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import queue
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+MAX_LINE = 64 * 1024
+DEADLINE = 180
+COMMAND_LOG = None
+
+
+def require(condition, code):
+    if not condition:
+        raise RuntimeError(code)
+
+
+def checked(args, **kwargs):
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            args, check=False, capture_output=True, text=True, timeout=45, **kwargs
+        )
+    except subprocess.TimeoutExpired as error:
+        if COMMAND_LOG is not None:
+            row = {
+                'argv': args,
+                'elapsed_seconds': time.monotonic() - started,
+                'timeout': True,
+            }
+            for key, value in [('stdout', error.stdout), ('stderr', error.stderr)]:
+                if isinstance(value, bytes):
+                    row[key + '_base64'] = base64.b64encode(value).decode('ascii')
+                else:
+                    row[key] = value
+            with COMMAND_LOG.open('a') as log:
+                log.write(json.dumps(row) + '\n')
+        raise
+    if COMMAND_LOG is not None:
+        with COMMAND_LOG.open('a') as log:
+            log.write(
+                json.dumps(
+                    {
+                        'argv': args,
+                        'elapsed_seconds': time.monotonic() - started,
+                        'exit': completed.returncode,
+                        'stdout': completed.stdout,
+                        'stderr': completed.stderr,
+                    }
+                )
+                + '\n'
+            )
+    if completed.returncode:
+        raise RuntimeError(
+            f'OWNED_COMMAND_EXIT:{completed.returncode}:{completed.stderr[:2048]}'
+        )
+    return completed.stdout
+
+
+def owned_child(address=None, port=None):
+    if Path('/proc/self/uid_map').read_text().split() == [
+        '0',
+        '0',
+        '4294967295',
+    ] or os.readlink('/proc/self/ns/net') == os.readlink(
+        f'/proc/{os.getppid()}/ns/net'
+    ):
+        raise RuntimeError('OWNED_BUSINESS_NAMESPACE_REQUIRED')
+    if address is not None:
+        ip = ipaddress.ip_address(address)
+        if port not in (8080, 8443) or not any(
+            ip in ipaddress.ip_network(prefix)
+            for prefix in (
+                '172.29.0.0/16',
+                '198.18.0.0/16',
+                'fd42:6::/64',
+                'fd6e:6d36::/96',
+            )
+            if ip.version == ipaddress.ip_network(prefix).version
+        ):
+            raise RuntimeError('FIXED_TEST_ADDRESS_OR_PORT_REQUIRED')
+
+
+def hold():
+    print(
+        json.dumps({'pid': os.getpid(), 'inode': os.stat('/proc/self/ns/net').st_ino}),
+        flush=True,
+    )
+    ready, _, _ = select.select([sys.stdin], [], [], DEADLINE)
+    if ready:
+        sys.stdin.readline()
+
+
+def backend(address, port, label):
+    listener = socket.socket(
+        socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM
+    )
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((address, port))
+    listener.listen(16)
+    listener.settimeout(0.2)
+    print(json.dumps({'event': 'backend_ready'}), flush=True)
+    until = time.monotonic() + DEADLINE
+    workers = []
+
+    def serve(client):
+        with client:
+            client.settimeout(90)
+            digest = hashlib.sha256()
+            total = 0
+            try:
+                client.sendall(label.encode().ljust(16, b' '))
+                while True:
+                    part = client.recv(16384)
+                    if not part:
+                        break
+                    if total == 0 and part[0] == 33:
+                        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                        paused = time.monotonic()
+                        print(
+                            json.dumps({'event': 'stall_started', 'backend': label}),
+                            flush=True,
+                        )
+                        threading.Event().wait(3)
+                        print(
+                            json.dumps(
+                                {
+                                    'event': 'stall_finished',
+                                    'backend': label,
+                                    'elapsed_seconds': time.monotonic() - paused,
+                                }
+                            ),
+                            flush=True,
+                        )
+                    total += len(part)
+                    if total > 16 * 1024 * 1024:
+                        return
+                    digest.update(part)
+                client.sendall(digest.digest() + total.to_bytes(8, 'big'))
+            except OSError:
+                return
+
+    try:
+        while time.monotonic() < until:
+            try:
+                client, _ = listener.accept()
+            except TimeoutError:
+                continue
+            workers = [worker for worker in workers if worker.is_alive()]
+            if len(workers) >= 16:
+                client.close()
+                continue
+            worker = threading.Thread(target=serve, args=(client,), daemon=True)
+            worker.start()
+            workers.append(worker)
+    finally:
+        listener.close()
+
+
+def receive(stream, count):
+    data = b''
+    while len(data) < count:
+        part = stream.recv(count - len(data))
+        if not part:
+            break
+        data += part
+    return data
+
+
+def verify(received, data):
+    if (
+        len(received) != 56
+        or received[16:48] != hashlib.sha256(data).digest()
+        or int.from_bytes(received[48:], 'big') != len(data)
+    ):
+        raise RuntimeError('TCP_DIGEST_OR_FIN_MISMATCH')
+    return {
+        'backend': received[:16].decode().strip(),
+        'bytes': len(data),
+        'sha256': hashlib.sha256(data).hexdigest(),
+    }
+
+
+def client(address, port, rounds, length):
+    results = []
+    for number in range(rounds):
+        data = bytes([number % 251]) * length
+        with socket.create_connection((address, port), timeout=15) as stream:
+            stream.settimeout(60)
+            stream.sendall(data)
+            stream.shutdown(socket.SHUT_WR)
+            results.append(verify(receive(stream, 56), data))
+            require(stream.recv(1) == b'', 'BACKEND_FIN_NOT_PROPAGATED')
+    print(json.dumps(results), flush=True)
+
+
+def exercise(name, address, port):
+    if name in ('long', 'fault'):
+        with socket.create_connection((address, port), timeout=15) as stream:
+            stream.settimeout(3 if name == 'fault' else 15)
+            label = receive(stream, 16)
+            if len(label) != 16:
+                raise RuntimeError('LONG_BACKEND_LABEL_MISSING')
+            first = b'a' * 131072
+            second = b'b' * 131072
+            stream.sendall(first)
+            print(
+                json.dumps({'event': 'long_open', 'backend': label.decode().strip()}),
+                flush=True,
+            )
+            ready, _, _ = select.select([sys.stdin], [], [], 20)
+            if not ready:
+                raise RuntimeError('LONG_CONTROL_DEADLINE')
+            sys.stdin.readline()
+            try:
+                stream.sendall(second)
+                stream.shutdown(socket.SHUT_WR)
+                reply = label + receive(stream, 40)
+                if name == 'fault':
+                    if len(reply) == 56:
+                        raise RuntimeError('FAILED_BACKEND_DID_NOT_FAIL')
+                    print(
+                        json.dumps(
+                            {'event': 'fault_observed', 'detail': 'incomplete_reply'}
+                        ),
+                        flush=True,
+                    )
+                else:
+                    result = verify(reply, first + second)
+                    require(stream.recv(1) == b'', 'LONG_BACKEND_FIN_NOT_PROPAGATED')
+                    print(json.dumps({'event': 'long_done', **result}), flush=True)
+            except TimeoutError as error:
+                raise RuntimeError('FAULT_CONNECTION_DID_NOT_CLOSE') from error
+            except (
+                ConnectionResetError,
+                BrokenPipeError,
+                ConnectionAbortedError,
+            ) as error:
+                if name != 'fault':
+                    raise
+                print(
+                    json.dumps({'event': 'fault_observed', 'errno': error.errno}),
+                    flush=True,
+                )
+    elif name == 'rst':
+        with socket.create_connection((address, port), timeout=5) as stream:
+            if len(receive(stream, 16)) != 16:
+                raise RuntimeError('RST_NEVER_REACHED_BACKEND')
+            stream.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)
+            )
+        print(json.dumps({'event': 'rst_sent'}), flush=True)
+    elif name == 'resources':
+        streams = []
+        try:
+            for _ in range(16):
+                stream = socket.create_connection((address, port), timeout=5)
+                streams.append(stream)
+                stream.settimeout(5)
+                if len(receive(stream, 16)) != 16:
+                    raise RuntimeError('LIMIT_REJECTED_BELOW_BUDGET')
+            with socket.create_connection((address, port), timeout=5) as extra:
+                extra.settimeout(2)
+                try:
+                    reply = extra.recv(16)
+                except (ConnectionResetError, BrokenPipeError):
+                    reply = b''
+                if reply:
+                    raise RuntimeError('LIMIT_EXCEEDED')
+            print(
+                json.dumps(
+                    {'event': 'limit_reached', 'held': 16, 'extra_rejected': True}
+                ),
+                flush=True,
+            )
+            ready, _, _ = select.select([sys.stdin], [], [], 15)
+            if not ready:
+                raise RuntimeError('LIMIT_CONTROL_DEADLINE')
+            sys.stdin.readline()
+        finally:
+            for stream in streams:
+                stream.close()
+        print(json.dumps({'event': 'limit_closed'}), flush=True)
+    elif name == 'idle':
+        with socket.create_connection((address, port), timeout=5) as stream:
+            stream.settimeout(35)
+            require(len(receive(stream, 16)) == 16, 'IDLE_BACKEND_UNREACHED')
+            started = time.monotonic()
+            require(stream.recv(1) == b'', 'IDLE_UNEXPECTED_DATA')
+            elapsed = time.monotonic() - started
+            require(25 <= elapsed < 35, 'IDLE_DEADLINE_MISMATCH')
+        print(
+            json.dumps({'event': 'idle_closed', 'elapsed_seconds': elapsed}), flush=True
+        )
+    elif name == 'backpressure':
+        data = b'!' * (4 * 1024 * 1024)
+        with socket.create_connection((address, port), timeout=5) as stream:
+            stream.settimeout(40)
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            started = time.monotonic()
+            stream.sendall(data)
+            elapsed = time.monotonic() - started
+            stream.shutdown(socket.SHUT_WR)
+            result = verify(receive(stream, 56), data)
+            require(stream.recv(1) == b'', 'BACKPRESSURE_FIN_MISSING')
+            require(elapsed >= 2, 'BACKPRESSURE_NOT_OBSERVED')
+        print(
+            json.dumps({'event': 'backpressure', 'send_seconds': elapsed, **result}),
+            flush=True,
+        )
+    elif name == 'denied':
+        try:
+            with socket.create_connection((address, port), timeout=3) as stream:
+                stream.settimeout(3)
+                reply = stream.recv(16)
+                if reply:
+                    raise RuntimeError('DENIED_SERVICE_FORWARDED')
+        except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+            pass
+        print(json.dumps({'event': 'denied'}), flush=True)
+    else:
+        raise RuntimeError('UNKNOWN_EXERCISE')
+
+
+def definition_body(service, members):
+    delegates = sorted(
+        bytes.fromhex(member['node']) + struct.pack('>H', 8080)
+        for member in members[1:]
+    )
+    return (
+        bytes.fromhex(service['id'])
+        + bytes.fromhex(service['namespace'])
+        + struct.pack('>HB', service['port'], len(delegates))
+        + b''.join(delegates)
+    )
+
+
+def instance_body(service, member, index, definition):
+    return (
+        bytes.fromhex(service['id'])
+        + bytes([index]) * 16
+        + bytes.fromhex(definition)
+        + bytes.fromhex(member['node'])
+        + struct.pack('>HH', 8080, 1)
+    )
+
+
+def wait_until(check, description, timeout=15):
+    until = time.monotonic() + timeout
+    while True:
+        result = check()
+        if result:
+            return result
+        if time.monotonic() >= until:
+            raise RuntimeError('CONDITION_DEADLINE:' + description)
+        threading.Event().wait(0.1)
+
+
+class Actor:
+    def __init__(self, args, directory, name):
+        self.name = name
+        self.lines = queue.Queue(64)
+        self.output = []
+        self.stderr = (directory / (name + '.stderr.log')).open('w')
+        self.process = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.stderr,
+            text=True,
+            bufsize=1,
+        )
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        try:
+            total = 0
+            while True:
+                line = self.process.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                total += len(line)
+                if len(line) > MAX_LINE or total > 256 * 1024:
+                    break
+                self.output.append(line)
+                try:
+                    self.lines.put(line, timeout=0.5)
+                except queue.Full:
+                    break
+        finally:
+            try:
+                self.lines.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def wait(self, event=None, timeout=20):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            line = self.lines.get(timeout=max(0.01, until - time.monotonic()))
+            if line is None:
+                raise RuntimeError('OWNED_CHILD_EXITED')
+            row = json.loads(line)
+            if row.get('event') == 'command_error':
+                raise RuntimeError('MEMBER_COMMAND:' + row['reason'])
+            if event is None or row.get('event') == event:
+                return row
+        raise RuntimeError('OWNED_CHILD_DEADLINE')
+
+    def command(self, command, event):
+        self.process.stdin.write(json.dumps(command) + '\n')
+        self.process.stdin.flush()
+        return self.wait(event)
+
+    def stop(self):
+        try:
+            if self.process.poll() is None:
+                try:
+                    self.process.stdin.close()
+                    self.process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=3)
+        finally:
+            self.reader.join(timeout=2)
+            self.stderr.close()
+            if not self.reader.is_alive():
+                self.process.stdout.close()
+        require(not self.reader.is_alive(), 'CHILD_READER_NOT_STOPPED')
+        return self.process.returncode
+
+
+def cleanup(actors, fixture, work, output, report):
+    errors = []
+    for actor in reversed(actors):
+        entry = {'owned_pid': actor.process.pid, 'exit': None}
+        try:
+            entry['exit'] = actor.stop()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            entry['error'] = str(error)
+            errors.append(f'pid{actor.process.pid}:{error}')
+        report['cleanup'].append(entry)
+    for index in range(3):
+        try:
+            (fixture / f'node{index}.id').unlink(missing_ok=True)
+        except OSError as error:
+            errors.append(f'private_role{index}:{error}')
+    for index, actor in enumerate(actors):
+        try:
+            (output / f'child-{index}.stdout.log').write_text(''.join(actor.output))
+        except OSError as error:
+            errors.append(f'log{index}:{error}')
+    report['private_role_ids_retired'] = not any(
+        (fixture / f'node{i}.id').exists() for i in range(3)
+    )
+    report['work_directory'] = str(work)
+    try:
+        shutil.rmtree(work)
+    except OSError as error:
+        errors.append(f'work_cleanup:{error}')
+    report['work_directory_removed'] = not work.exists()
+    report['owned_pids_absent'] = all(
+        not Path(f'/proc/{actor.process.pid}').exists() for actor in actors
+    )
+    report['cleanup_errors'] = errors
+    if errors or not all(
+        report[k]
+        for k in [
+            'private_role_ids_retired',
+            'work_directory_removed',
+            'owned_pids_absent',
+        ]
+    ):
+        report['status'] = 'FAIL_CLEANUP'
+    (output / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+
+
+def ns_command(keeper, *args):
+    return ['nsenter', f'--net=/proc/{keeper["pid"]}/ns/net', '--', *args]
+
+
+def finish_cleanup(actors, fixture, work, output, report):
+    watched = {signal.SIGTERM, signal.SIGINT, signal.SIGALRM}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    previous = {number: signal.getsignal(number) for number in watched}
+
+    def record_signal(number, frame):
+        report['cleanup_signal_count'] = report.get('cleanup_signal_count', 0) + 1
+        report['status'] = 'FAIL_INTERRUPTED'
+
+    for number in watched:
+        signal.signal(number, record_signal)
+    signal.alarm(0)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    try:
+        cleanup(actors, fixture, work, output, report)
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def execute(binary, output, ipv6=False):
+    if Path('/proc/self/uid_map').read_text().split() == ['0', '0', '4294967295']:
+        raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
+    output.mkdir(mode=0o700, parents=False, exist_ok=False)
+    global COMMAND_LOG
+    COMMAND_LOG = output / 'commands.jsonl'
+    report = {
+        'scope': 'local owned kernel TCP component, not physical/native acceptance',
+        'status': 'FAIL',
+        'public_deployment_allowed': False,
+        'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+        'cases': {},
+        'cleanup': [],
+    }
+    actors = []
+    work = Path(tempfile.mkdtemp(prefix='bee-m6-kernel-'))
+    fixture = work / 'fixture'
+    script = str(Path(__file__).resolve())
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt(f'bounded experiment signal {signum}')
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGALRM, interrupted)
+    signal.alarm(DEADLINE)
+    try:
+        checked([str(binary), 'fixture', str(fixture), '3'])
+        public = json.loads((fixture / 'public.json').read_text())
+        members = public['members']
+        address_key = 'ipv6' if ipv6 else 'ipv4'
+        vip_key = 'vip6' if ipv6 else 'vip4'
+        require(
+            all(
+                len({m[key] for m in members}) == len(members)
+                for key in ['ipv4', 'ipv6']
+            ),
+            'NODE_ADDRESS_COLLISION',
+        )
+        report['inner_family'] = 6 if ipv6 else 4
+
+        keepers = []
+        running = []
+        root_ready = None
+        for index, member in enumerate(members):
+            keeper = Actor(
+                ['unshare', '--net', '--', sys.executable, '-B', script, '--hold'],
+                output,
+                f'keeper-{index}',
+            )
+            actors.append(keeper)
+            info = keeper.wait()
+            keepers.append(info)
+            directory = work / f'state-{index}'
+            directory.mkdir(mode=0o700)
+            config = {
+                'identity_file': member['identity_file'],
+                'ticket_file': member['ticket_file'],
+                'roots': public['roots'],
+                'state_dir': str(directory),
+                'bind': [f'127.0.0.1:{(47817, 47819, 47821)[index]}'],
+                'scope': 'loopback',
+                'business_pid': info['pid'],
+                'business_inode': info['inode'],
+                'initialize': True,
+                'duration_seconds': DEADLINE,
+                'bootstraps': [],
+            }
+            if index:
+                config['bootstraps'] = [
+                    {
+                        'ticket_file': members[0]['ticket_file'],
+                        'endpoints': root_ready['bind'],
+                    }
+                ]
+            path = work / f'config-{index}.json'
+            path.write_text(json.dumps(config))
+            path.chmod(0o600)
+            member_actor = Actor(
+                [str(binary), 'member', str(path)], output, f'member-{index}'
+            )
+            actors.append(member_actor)
+            ready = member_actor.wait('ready')
+            if not index:
+                root_ready = ready
+            running.append(member_actor)
+            for command in (
+                ['link', 'set', 'lo', 'up'],
+                ['address', 'add', member['ipv4'] + '/32', 'dev', 'm6tun0'],
+                [
+                    '-6',
+                    'address',
+                    'add',
+                    member['ipv6'] + '/128',
+                    'dev',
+                    'm6tun0',
+                    'nodad',
+                ],
+                ['link', 'set', 'm6tun0', 'up'],
+            ):
+                checked(ns_command(info, 'ip', *command))
+            for peer in members:
+                if peer['node'] != member['node']:
+                    checked(
+                        ns_command(
+                            info,
+                            'ip',
+                            'route',
+                            'add',
+                            peer['ipv4'] + '/32',
+                            'dev',
+                            'm6tun0',
+                            'advmss',
+                            '1096',
+                        )
+                    )
+                    checked(
+                        ns_command(
+                            info,
+                            'ip',
+                            '-6',
+                            'route',
+                            'add',
+                            peer['ipv6'] + '/128',
+                            'dev',
+                            'm6tun0',
+                            'advmss',
+                            '1096',
+                        )
+                    )
+        for keeper in keepers:
+            checked(ns_command(keeper, 'ip', '-j', 'route', 'show'))
+            checked(ns_command(keeper, 'ip', '-6', '-j', 'route', 'show'))
+        for index in (1, 2):
+            actor = Actor(
+                ns_command(
+                    keepers[index],
+                    sys.executable,
+                    '-B',
+                    script,
+                    '--backend',
+                    members[index][address_key],
+                    '8080',
+                    f'backend-{index}',
+                ),
+                output,
+                f'backend-{index}',
+            )
+            actors.append(actor)
+            actor.wait('backend_ready')
+        # Establish genuine kernel TCP via the existing TUN/E2E/Path, not a localhost substitute.
+        raw = checked(
+            ns_command(
+                keepers[0],
+                sys.executable,
+                '-B',
+                script,
+                '--client',
+                members[1][address_key],
+                '8080',
+                '1',
+                '65536',
+            )
+        )
+        report['cases']['node_ip_tcp'] = json.loads(raw)
+        service = public['service']
+        sid = service['id']
+        body = definition_body(service, members)
+        definition = running[0].command(
+            {'op': 'definition', 'body': body.hex(), 'expires': int(time.time()) + 150},
+            'definition',
+        )['id']
+        for index in (1, 2):
+            state = work / f'state-{index}' / 'service' / 'm6.state'
+            wait_until(
+                lambda state=state: body in state.read_bytes(),
+                'signed definition gossip',
+            )
+            running[index].command(
+                {
+                    'op': 'instance',
+                    'body': instance_body(
+                        service, members[index], index, definition
+                    ).hex(),
+                },
+                'instance',
+            )
+
+        def two_candidates():
+            row = running[0].command({'op': 'candidates', 'service': sid}, 'candidates')
+            return row if len(row['items']) == 2 else None
+
+        candidates = wait_until(two_candidates, 'two signed instance candidates')
+        report['cases']['signed_registry'] = candidates
+        checked(
+            ns_command(
+                keepers[0],
+                'ip',
+                *(['-6'] if ipv6 else []),
+                'address',
+                'add',
+                service[vip_key] + ('/128' if ipv6 else '/32'),
+                'dev',
+                'lo',
+                *(['nodad'] if ipv6 else []),
+            )
+        )
+        report['cases']['vip_listener'] = running[0].command(
+            {'op': 'proxy', 'service': sid, 'ipv6': ipv6}, 'proxy'
+        )
+
+        def proxy_status():
+            return running[0].command(
+                {'op': 'proxy_status', 'service': sid}, 'proxy_status'
+            )
+
+        def spawn_case(name):
+            actor = Actor(
+                ns_command(
+                    keepers[0],
+                    sys.executable,
+                    '-B',
+                    script,
+                    '--case',
+                    name,
+                    service[vip_key],
+                    str(service['port']),
+                ),
+                output,
+                'client-' + name,
+            )
+            actors.append(actor)
+            return actor
+
+        probe_start = time.monotonic()
+        wait_until(
+            lambda: (
+                time.monotonic() - probe_start >= 3 and proxy_status()['healthy'] == 2
+            ),
+            'both real local TCP probes settled',
+        )
+        long_started = time.monotonic()
+        long = spawn_case('long')
+        opened = long.wait('long_open')
+        report['cases']['long_open'] = opened
+        short = json.loads(
+            checked(
+                ns_command(
+                    keepers[0],
+                    sys.executable,
+                    '-B',
+                    script,
+                    '--client',
+                    service[vip_key],
+                    str(service['port']),
+                    '20',
+                    '4096',
+                )
+            )
+        )
+        report['cases']['vip20'] = short
+        report['cases']['after_vip20'] = proxy_status()
+        require(
+            len(short) == 20
+            and {row['backend'] for row in short} == {'backend-1', 'backend-2'},
+            'VIP20_BACKEND_COVERAGE',
+        )
+        require(
+            all(short[i]['backend'] != short[i + 1]['backend'] for i in range(19)),
+            'VIP20_ROUND_ROBIN',
+        )
+        report['cases']['vip20'] = short
+        wait_until(
+            lambda: time.monotonic() - long_started >= 2.5,
+            'long connection spans control lease renewals',
+        )
+        report['cases']['long_done'] = long.command({'finish': True}, 'long_done')
+        require(
+            report['cases']['long_done']['backend'] == opened['backend'],
+            'LONG_BACKEND_CHANGED',
+        )
+        wait_until(
+            lambda: proxy_status()['active'] == 0, 'completed connections drained'
+        )
+        report['cases']['large_file_fin'] = json.loads(
+            checked(
+                ns_command(
+                    keepers[0],
+                    sys.executable,
+                    '-B',
+                    script,
+                    '--client',
+                    service[vip_key],
+                    str(service['port']),
+                    '1',
+                    str(4 * 1024 * 1024),
+                )
+            )
+        )
+        backpressure = spawn_case('backpressure')
+        report['cases']['backpressure'] = backpressure.wait('backpressure', timeout=45)
+        wait_until(
+            lambda: proxy_status()['active'] == 0, 'backpressure connection drained'
+        )
+        idle = spawn_case('idle')
+        report['cases']['idle'] = idle.wait('idle_closed', timeout=40)
+        wait_until(lambda: proxy_status()['active'] == 0, 'idle connection drained')
+        rst = spawn_case('rst')
+        report['cases']['rst'] = rst.wait('rst_sent')
+        wait_until(lambda: proxy_status()['active'] == 0, 'RST reclaimed')
+        limited = spawn_case('resources')
+        report['cases']['limit'] = limited.wait('limit_reached')
+        wait_until(
+            lambda: proxy_status()['active'] == 16, '16 accepted connections accounted'
+        )
+        report['cases']['at_limit'] = proxy_status()
+        require(report['cases']['at_limit']['active'] == 16, 'LIMIT_ACTIVE_MISMATCH')
+        limited.command({'close': True}, 'limit_closed')
+        wait_until(lambda: proxy_status()['active'] == 0, 'limit connections drained')
+        fault = spawn_case('fault')
+        opened_fault = fault.wait('long_open')
+        report['cases']['before_fault'] = opened_fault
+        killed = next(
+            actor for actor in actors if actor.name == opened_fault['backend']
+        )
+        killed.process.terminate()
+        killed.process.wait(timeout=5)
+        report['cases']['existing_fault'] = fault.command(
+            {'finish': True}, 'fault_observed'
+        )
+        wait_until(lambda: proxy_status()['healthy'] == 1, 'failed backend excluded')
+        wait_until(lambda: proxy_status()['active'] == 0, 'fault connection reclaimed')
+        after = json.loads(
+            checked(
+                ns_command(
+                    keepers[0],
+                    sys.executable,
+                    '-B',
+                    script,
+                    '--client',
+                    service[vip_key],
+                    str(service['port']),
+                    '5',
+                    '4096',
+                )
+            )
+        )
+        require(
+            all(row['backend'] != opened_fault['backend'] for row in after),
+            'FAILED_BACKEND_REUSED',
+        )
+        report['cases']['new_after_fault'] = after
+        wait_until(
+            lambda: proxy_status()['active'] == 0,
+            'final application connections drained',
+        )
+        report['cases']['proxy_final'] = proxy_status()
+
+        report['members'] = [
+            {
+                key: value
+                for key, value in member.items()
+                if key not in ('identity_file', 'ticket_file')
+            }
+            for member in members
+        ]
+        report['namespace_inodes'] = [keeper['inode'] for keeper in keepers]
+        report['status'] = 'PASS_VIP_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+    except KeyboardInterrupt as error:
+        report['status'] = 'FAIL_INTERRUPTED'
+        report['reason'] = str(error)
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        AssertionError,
+        queue.Empty,
+        subprocess.SubprocessError,
+    ) as error:
+        report['reason'] = type(error).__name__ + ':' + str(error)
+    finally:
+        finish_cleanup(actors, fixture, work, output, report)
+    print(
+        json.dumps(
+            {
+                'status': report['status'],
+                'result': str(output / 'result.json'),
+                'reason': report.get('reason'),
+            }
+        )
+    )
+    return 0 if report['status'].startswith('PASS_') else 1
+
+
+def self_test():
+    service = {'id': '01' * 16, 'namespace': '02' * 16, 'port': 8443}
+    members = [{'node': '03' * 32}, {'node': '05' * 32}, {'node': '04' * 32}]
+    body = definition_body(service, members)
+    assert (
+        len(body) == 103 and body[34] == 2 and body[35:67] == bytes.fromhex('04' * 32)
+    )
+    assert len(instance_body(service, members[1], 1, '06' * 32)) == 100
+    data = b'fin'
+    reply = (
+        b'backend-1'.ljust(16, b' ')
+        + hashlib.sha256(data).digest()
+        + len(data).to_bytes(8, 'big')
+    )
+    assert verify(reply, data)['backend'] == 'backend-1'
+    try:
+        verify(reply, b'tampered')
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('digest mutation accepted')
+    assert ns_command({'pid': 123}, 'ip', '-j', 'address') == [
+        'nsenter',
+        '--net=/proc/123/ns/net',
+        '--',
+        'ip',
+        '-j',
+        'address',
+    ]
+    source = ast.parse(Path(__file__).read_text())
+    limit = next(
+        n.lineno
+        for n in source.body
+        if isinstance(n, ast.FunctionDef) and n.name == 'self_test'
+    )
+    require(
+        not any(
+            isinstance(n, ast.Assert) and n.lineno < limit for n in ast.walk(source)
+        ),
+        'RUNTIME_ASSERT_CAN_BE_OPTIMIZED_AWAY',
+    )
+    with tempfile.TemporaryDirectory(prefix='bee-m6-cleanup-self-') as directory:
+        parent = Path(directory)
+        work = parent / 'work'
+        fixture = work / 'fixture'
+        fixture.mkdir(parents=True)
+        output = parent / 'output'
+        output.mkdir()
+        (fixture / 'node0.id').write_text('not-a-real-key')
+        called = []
+
+        class Fake:
+            pid = -1
+            output = ()
+
+            def __init__(self, fail):
+                self.process = self
+                self.fail = fail
+
+            def stop(self):
+                called.append(self.fail)
+                if self.fail:
+                    raise RuntimeError('simulated cleanup error')
+                return 0
+
+        report = {'status': 'PASS_TEST', 'cleanup': []}
+        cleanup([Fake(False), Fake(True)], fixture, work, output, report)
+        require(
+            called == [True, False]
+            and report['status'] == 'FAIL_CLEANUP'
+            and not work.exists(),
+            'CLEANUP_DID_NOT_CONTINUE_AFTER_ERROR',
+        )
+    with tempfile.TemporaryDirectory(prefix='bee-m6-signal-self-') as directory:
+        parent = Path(directory)
+        work = parent / 'work'
+        fixture = work / 'fixture'
+        fixture.mkdir(parents=True)
+        output = parent / 'output'
+        output.mkdir()
+        called = []
+
+        class SignalFake(Fake):
+            def stop(self):
+                if self.fail:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                called.append(self.fail)
+                return 0
+
+        report = {'status': 'PASS_TEST', 'cleanup': []}
+        previous = signal.getsignal(signal.SIGTERM)
+        finish_cleanup(
+            [SignalFake(False), SignalFake(True)], fixture, work, output, report
+        )
+        require(
+            called == [True, False]
+            and report['cleanup_signal_count'] == 1
+            and not work.exists()
+            and report['status'] == 'FAIL_INTERRUPTED',
+            'SIGNAL_INTERRUPTED_CLEANUP',
+        )
+        require(
+            signal.getsignal(signal.SIGTERM) == previous, 'SIGNAL_HANDLER_NOT_RESTORED'
+        )
+    print('SELF_TEST PASS')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--hold', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--backend', nargs=3, help=argparse.SUPPRESS)
+    parser.add_argument('--client', nargs=4, help=argparse.SUPPRESS)
+    parser.add_argument('--case', nargs=3, help=argparse.SUPPRESS)
+    parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--ipv6', action='store_true')
+    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if args.hold:
+        owned_child()
+        hold()
+        return 0
+    if args.backend:
+        owned_child(args.backend[0], int(args.backend[1]))
+        backend(args.backend[0], int(args.backend[1]), args.backend[2])
+        return 0
+    if args.case:
+        owned_child(args.case[1], int(args.case[2]))
+        exercise(args.case[0], args.case[1], int(args.case[2]))
+        return 0
+    if args.client:
+        owned_child(args.client[0], int(args.client[1]))
+        if (
+            not 1 <= int(args.client[2]) <= 20
+            or not 0 < int(args.client[3]) <= 8 * 1024 * 1024
+        ):
+            raise RuntimeError('CLIENT_BUDGET')
+        client(args.client[0], *map(int, args.client[1:]))
+        return 0
+    if not args.execute or not args.binary or not args.output:
+        parser.error('explicit --execute, --binary and new --output required')
+    if not args.binary.is_absolute() or not args.output.is_absolute():
+        parser.error('binary and output must be absolute')
+    return execute(args.binary, args.output, args.ipv6)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
