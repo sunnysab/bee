@@ -26,6 +26,13 @@ DIRECTORY = re.compile(r'/tmp/bee-m5-physical-[0-9a-f]{16}-(?:a|b|r1)')
 HARD_DEADLINE = 1200
 
 
+def boundary_command(command):
+    if command.startswith('watch_record '):
+        return re.fullmatch('watch_record [0-9a-f]{64}', command) is not None
+    return (command in ('boundary_status', 'quiet', 'loud', 'revoke_relay', 'floor_relay', 'try_send', 'record_receipt')
+            or command.startswith(('record ', 'edge ', 'inject_batch ', 'self_links ')))
+
+
 def emit(value):
     print('M5_ACTOR ' + json.dumps(value, separators=(',', ':')), flush=True)
 
@@ -361,8 +368,7 @@ def coordinator(args):
                 if command in ('send', 'send_two', 'send_after_loss', 'status', 'recover', 'revoke', 'floor', 'attempt'):
                     actor.send(command)
                     continue
-                if (command in ('boundary_status', 'quiet', 'loud', 'revoke_relay', 'floor_relay', 'try_send')
-                        or command.startswith(('record ', 'edge ', 'inject_batch ', 'self_links '))):
+                if boundary_command(command):
                     actor.send(command)
                     continue
                 words = command.split()

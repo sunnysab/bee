@@ -304,7 +304,7 @@ def restart_component(sessions, result):
         raise ValueError('TEN_RESTART_ROUNDS_OR_RELAY_STATE')
 
 
-def run(args):
+def run(args, component=None):
     global RUN_DEADLINE, SSH_CONTROL
     result = {'scope': 'three_physical_host_tun_recovery_component', 'status': 'BLOCKED', 'executed': False,
               'physical_mesh_gate': 'NOT_TESTED', 'full_m5_status': 'BLOCKED', 'mesh_protocol_tested': False,
@@ -326,13 +326,15 @@ def run(args):
     result['suite'] = suite
     if suite == 'restart':
         result['scope'] = 'three_physical_host_same_identity_process_restart_component'
+    elif suite == 'boundaries':
+        result['scope'] = 'three_physical_host_signed_authority_boundary_component'
     nonce = secrets.token_hex(8)
     digest = BASE.sha256_file(args.binary)
     result.update(executed=True, binary_sha256=digest, inventory=args.inventory, work_jump=WORK_JUMP)
     hosts = {h['role']: h for h in config['hosts']}
     sessions, leases, threads = {}, {}, []
     stops = []
-    deadline = RUN_DEADLINE = time.monotonic() + TOTAL
+    deadline = RUN_DEADLINE = min(RUN_DEADLINE, time.monotonic() + TOTAL)
     previous = {sig: signal.signal(sig, BASE._interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     transport = tempfile.TemporaryDirectory(prefix='bee-m5-ssh-control-')
     SSH_CONTROL = transport.name
@@ -351,6 +353,11 @@ def run(args):
             directory = host['directory']
             files = [(args.binary, Path(args.binary).name), *uploads[role]]
             files += [(str(Path(__file__).with_name(name)), name) for name in ('m5-ssh.py', 'm5-business.py', 'm5-lease.py')]
+            if suite == 'boundaries':
+                public_ticket = str(Path(args.fixture) / 'r1.revoked.ticket')
+                if BASE.check_fixture_file(public_ticket, 'r1.revoked.ticket') is not None:
+                    raise ValueError('RELAY_REVOCATION_FIXTURE')
+                files.append((public_ticket, 'r1.revoked.ticket'))
             for local, name in files:
                 result['active_stage'] = 'upload:' + role + '/' + name
                 argv = scp_argv(host['ssh_target'], local, directory + '/' + name)
@@ -366,13 +373,14 @@ def run(args):
                 if actual != BASE.sha256_file(local):
                     raise ValueError('UPLOADED_FILE_SHA_MISMATCH:' + role + ':' + name)
         result['prepared'] = True
-        if suite == 'recovery':
+        if suite in ('recovery', 'boundaries'):
             for role in ('a', 'b'):
-                result['active_stage'] = 'rollback-drill:' + role
-                drill = {'host': hosts[role]['ssh_target'], 'table': 'bee_m5_' + secrets.token_hex(8), 'status': 'FAIL'}
-                result['rollback_drills'].append(drill)
-                drill.update(rollback_drill(hosts[role], drill['table'], hosts['a'], hosts['b']))
-                drill['status'] = 'PASS'
+                if suite == 'recovery':
+                    result['active_stage'] = 'rollback-drill:' + role
+                    drill = {'host': hosts[role]['ssh_target'], 'table': 'bee_m5_' + secrets.token_hex(8), 'status': 'FAIL'}
+                    result['rollback_drills'].append(drill)
+                    drill.update(rollback_drill(hosts[role], drill['table'], hosts['a'], hosts['b']))
+                    drill['status'] = 'PASS'
                 lease, ready = guard(hosts[role], 'bee_m5_' + nonce, hosts['a'], hosts['b'])
                 leases[role] = lease
                 result.setdefault('leases', {})[role] = ready
@@ -400,12 +408,14 @@ def run(args):
             result['ready'][role] = ready
         if len({json.dumps(value) for value in result['ids'].values()}) != 3:
             raise ValueError('DUPLICATE_IDENTITY')
-        if suite == 'restart':
+        if component is not None:
+            component(sessions, leases, hosts, result)
+        elif suite == 'restart':
             restart_component(sessions, result)
         else:
             recovery_component(sessions, leases, result, deadline)
         result['status'] = 'PASS_COMPONENT'
-    except (ValueError, OSError, BASE.Stage, BASE.Interrupted) as error:
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, AssertionError, subprocess.TimeoutExpired, OSError, BASE.Stage, BASE.Interrupted) as error:
         result['reason'].append(str(error)[:512])
         if getattr(error, 'stderr_tail', ''):
             result['diagnostic_stderr'] = error.stderr_tail

@@ -11,7 +11,9 @@ use mesh_core::{
     transport::TransportKind,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     fs,
     io::BufReader,
     path::Path,
@@ -20,6 +22,30 @@ use std::{
 };
 #[path = "../tests/support/catalog.rs"]
 mod catalog;
+
+#[derive(Default)]
+struct RecordWatch {
+    digest: Option<[u8; 32]>,
+    outcome: Option<String>,
+}
+thread_local! {
+    static RECORD_WATCH: RefCell<RecordWatch> = RefCell::default();
+}
+
+// Observe only after the original receiver returns; never influence its decision.
+pub(crate) fn observe_record(bytes: &[u8], result: &Result<()>) {
+    RECORD_WATCH.with_borrow_mut(|watch| {
+        if watch.digest.is_some()
+            && watch.outcome.is_none()
+            && watch.digest == Some(Sha256::digest(bytes).into())
+        {
+            watch.outcome = Some(match result {
+                Ok(()) => "OK".into(),
+                Err(error) => error.to_string(),
+            });
+        }
+    });
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -67,6 +93,24 @@ pub(crate) fn command(
 ) -> bool {
     let words: Vec<_> = command.split_whitespace().collect();
     match words.as_slice() {
+        ["watch_record", digest] => {
+            let digest: [u8; 32] = unhex(digest, 32).unwrap().try_into().unwrap();
+            RECORD_WATCH.with_borrow_mut(|watch| {
+                *watch = RecordWatch {
+                    digest: Some(digest),
+                    outcome: None,
+                };
+            });
+            emit(json!({"event":"record_watch","digest":hex(&digest)}));
+        }
+        ["record_receipt"] => {
+            RECORD_WATCH.with_borrow(|watch| {
+                emit(
+                    json!({"event":"record_receipt","digest":watch.digest.as_ref().map(|d|hex(d)),
+                    "received":watch.outcome.is_some(),"outcome":watch.outcome}),
+                );
+            });
+        }
         ["boundary_status"] => {
             let e = n.enrollment.as_ref().unwrap();
             let resources = n.autonomy_resources().unwrap();
@@ -309,4 +353,31 @@ pub(crate) fn factory(dir: &Path) {
         emit(json!({"event":"signed_batch","path":path,"count":count}));
     }
     panic!("local test authority deadline exceeded");
+}
+
+#[test]
+fn observation_is_exact_bounded_and_reset_before_each_object() {
+    let digest = Sha256::digest(b"watched").into();
+    RECORD_WATCH.with_borrow_mut(|watch| {
+        *watch = RecordWatch {
+            digest: Some(digest),
+            outcome: None,
+        };
+    });
+    observe_record(b"other", &Ok(()));
+    RECORD_WATCH.with_borrow(|watch| assert!(watch.outcome.is_none()));
+    observe_record(b"watched", &Err(Error::Invalid("SEQUENCE_CONFLICT")));
+    observe_record(b"watched", &Ok(()));
+    RECORD_WATCH
+        .with_borrow(|watch| assert_eq!(watch.outcome.as_deref(), Some("SEQUENCE_CONFLICT")));
+    RECORD_WATCH.with_borrow_mut(|watch| {
+        *watch = RecordWatch {
+            digest: Some(digest),
+            outcome: None,
+        };
+    });
+    RECORD_WATCH.with_borrow(|watch| assert!(watch.outcome.is_none()));
+    observe_record(b"watched", &Ok(()));
+    RECORD_WATCH.with_borrow(|watch| assert_eq!(watch.outcome.as_deref(), Some("OK")));
+    RECORD_WATCH.with_borrow_mut(|watch| *watch = RecordWatch::default());
 }

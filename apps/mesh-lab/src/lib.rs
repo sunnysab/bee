@@ -2852,7 +2852,10 @@ impl Node {
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
-                self.receive_autonomy(ingress, record, wall, now)?;
+                let result = self.receive_autonomy(ingress, record, wall, now);
+                #[cfg(test)]
+                autonomy::boundary_tests::observe_record(record, &result);
+                result?;
                 Ok(Vec::new())
             }
             Payload::Ack { id, .. } => {
