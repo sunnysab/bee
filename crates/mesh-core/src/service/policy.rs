@@ -169,6 +169,7 @@ pub struct State {
     network: NetworkId,
     entries: BTreeMap<Id, Entry>,
     clock: u64,
+    wall: u64,
     unavailable: bool,
 }
 impl State {
@@ -180,6 +181,7 @@ impl State {
             network,
             entries: BTreeMap::new(),
             clock: 0,
+            wall: 0,
             unavailable: false,
         })
     }
@@ -208,6 +210,8 @@ impl State {
             m.network == r.claims.network
                 && m.subject == r.origin
                 && m.revision == r.claims.issuer_revision
+                && r.claims.issued >= m.not_before
+                && r.claims.issued < m.expires
         })
     }
     fn deadline(r: &Record, wall: u64, now: u64) -> u64 {
@@ -219,6 +223,8 @@ impl State {
     }
     pub fn tick(&mut self, wall: u64, now: u64) {
         self.clock = self.clock.max(now);
+        self.wall = self.wall.max(wall);
+        let wall = self.wall;
         for entry in self.entries.values_mut() {
             if wall >= entry.fact.record.claims.expires || self.clock >= entry.deadline {
                 entry.fact.expired = true;
@@ -228,17 +234,18 @@ impl State {
     /// Signature plus currently active M5 membership; a Guest signing identical fields fails here.
     pub fn accept(&mut self, r: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         self.tick(wall, now);
+        let wall = self.wall;
         let event = self.parse(&r)?;
         r.check_time(wall)?;
-        if !Self::current(&r, members, wall, now.max(self.clock)) {
-            return Err(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"));
-        }
         let ticket = members
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Invalid("POLICY_MEMBER_PROOF_REQUIRED"))?
+            .ok_or(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"))?
             .clone();
         if r.claims.issued < ticket.claims.not_before || r.claims.issued >= ticket.claims.expires {
             return Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"));
+        }
+        if !Self::current(&r, members, wall, now.max(self.clock)) {
+            return Err(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"));
         }
         self.insert(
             Snapshot {
@@ -257,16 +264,20 @@ impl State {
         &mut self,
         r: Record,
         ticket: Ticket,
-        authorities: &[[u8; 32]],
         members: &Members,
         wall: u64,
         now: u64,
     ) -> Result<Apply> {
         let event = self.parse(&r)?;
-        Self::proof(&r, &ticket, self.network, authorities)?;
+        self.tick(wall, now);
+        let wall = self.wall;
+        Self::proof(&r, &ticket, members)?;
         let id = r.id()?;
         if !self.entries.contains_key(&id) && !self.wanted(id, members, wall, now.max(self.clock)) {
             return Err(Error::Invalid("HISTORICAL_PARENT_NOT_REQUESTED"));
+        }
+        if Self::current(&r, members, wall, self.clock) && r.check_time(wall).is_ok() {
+            return self.accept(r, members, wall, self.clock);
         }
         self.insert(
             Snapshot {
@@ -280,14 +291,10 @@ impl State {
             now,
         )
     }
-    fn proof(
-        r: &Record,
-        ticket: &Ticket,
-        network: NetworkId,
-        authorities: &[[u8; 32]],
-    ) -> Result<()> {
-        ticket.verify(network, authorities, r.claims.issued)?;
-        if ticket.claims.subject != r.origin
+    fn proof(r: &Record, ticket: &Ticket, members: &Members) -> Result<()> {
+        members.verify_historical_ticket(ticket, r.claims.issued)?;
+        if ticket.claims.network != r.claims.network
+            || ticket.claims.subject != r.origin
             || ticket.claims.revision != r.claims.issuer_revision
             || ticket.claims.revoked
         {
@@ -306,13 +313,6 @@ impl State {
             } else {
                 Err(Error::Invalid("POLICY_ID_CONFLICT"))
             };
-        }
-        if event.parents.iter().any(|p| {
-            self.entries
-                .get(p)
-                .is_some_and(|e| e.event.key != event.key)
-        }) {
-            return Err(Error::Invalid("POLICY_PARENT_KEY_MISMATCH"));
         }
         if self.entries.len() >= MAX_EVENTS
             || self
@@ -369,16 +369,25 @@ impl State {
         }
         false
     }
-    pub fn frontier(&self, key: Key) -> Vec<Id> {
+    pub fn frontier(&self, key: Key, members: &Members, wall: u64, now: u64) -> Vec<Id> {
+        let wall = wall.max(self.wall);
+        let now = now.max(self.clock);
         let referenced: BTreeSet<_> = self
             .entries
             .values()
-            .filter(|e| e.event.key == key)
+            .filter(|e| {
+                e.event.key == key
+                    && (e.event.effect != Effect::Allow
+                        || (!e.fact.expired
+                            && now < e.deadline
+                            && e.fact.record.check_time(wall).is_ok()
+                            && Self::current(&e.fact.record, members, wall, now)))
+            })
             .flat_map(|e| e.event.parents.iter().copied())
             .collect();
         self.entries
             .iter()
-            .filter(|(id, e)| e.event.key == key && !e.fact.historical && !referenced.contains(*id))
+            .filter(|(id, e)| e.event.key == key && !referenced.contains(*id))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -418,7 +427,7 @@ impl State {
             return Decision::Denied;
         }
 
-        let heads = self.frontier(key);
+        let heads = self.frontier(key, members, self.wall, self.clock);
         if heads.is_empty() {
             return if self.entries.values().any(|e| e.event.key == key) {
                 Decision::Unresolved
@@ -431,6 +440,9 @@ impl State {
             .any(|id| self.entries[id].event.effect != Effect::Allow)
         {
             return Decision::Denied;
+        }
+        if heads.iter().all(|id| self.entries[id].fact.expired) {
+            return Decision::Expired;
         }
         if heads.len() != 1 {
             return Decision::Conflict;
@@ -449,8 +461,11 @@ impl State {
         if head.fact.expired {
             return Decision::Expired;
         }
-        if !Self::current(r, members, wall, self.clock) {
+        if !Self::current(r, members, self.wall, self.clock) {
             return Decision::IssuerInvalid;
+        }
+        if r.check_time(self.wall).is_err() {
+            return Decision::Unresolved;
         }
         self.complete(id, key)
     }
@@ -489,7 +504,7 @@ impl State {
         network: NetworkId,
         rows: Vec<Snapshot>,
         unavailable: bool,
-        authorities: &[[u8; 32]],
+        members: &Members,
         wall: u64,
         now: u64,
     ) -> Result<Self> {
@@ -499,7 +514,7 @@ impl State {
         }
         for row in rows {
             let event = state.parse(&row.record)?;
-            Self::proof(&row.record, &row.ticket, network, authorities)?;
+            Self::proof(&row.record, &row.ticket, members)?;
             if matches!(
                 state.insert(row, event, wall, now)?,
                 Apply::Duplicate | Apply::CapacityDenied
@@ -507,18 +522,9 @@ impl State {
                 return Err(Error::Invalid("BAD_POLICY_RESTORE"));
             }
         }
-        // A missing parent remains unresolved; a known cross-key parent is never a valid DAG edge.
-        if state.entries.values().any(|e| {
-            e.event.parents.iter().any(|p| {
-                state
-                    .entries
-                    .get(p)
-                    .is_some_and(|parent| parent.event.key != e.event.key)
-            })
-        }) {
-            return Err(Error::Invalid("POLICY_PARENT_KEY_MISMATCH"));
-        }
+        // Unknown/cross-key dependencies stay fail-closed at evaluation, independent of arrival order.
         state.unavailable = unavailable;
+        state.tick(wall, now);
         Ok(state)
     }
 }
@@ -625,12 +631,15 @@ mod tests {
         for r in [&deny, &allow, &base] {
             right.accept(r.clone(), &m, WALL, 0).unwrap();
         }
-        assert_eq!(left.frontier(key()), right.frontier(key()));
+        assert_eq!(
+            left.frontier(key(), &m, WALL, 1),
+            right.frontier(key(), &m, WALL, 1)
+        );
         assert_eq!(left.decision(key(), &m, WALL, 0), Decision::Denied);
         assert_eq!(right.decision(key(), &m, WALL, 0), Decision::Denied);
         left.accept(base.clone(), &m, WALL + 1, 1000).unwrap();
         assert_eq!(left.decision(key(), &m, WALL + 1, 1000), Decision::Denied);
-        let merged = event(&a[0], 3, Effect::Allow, left.frontier(key()));
+        let merged = event(&a[0], 3, Effect::Allow, left.frontier(key(), &m, WALL, 1));
         left.accept(merged.clone(), &m, WALL, 0).unwrap();
         right.accept(merged.clone(), &m, WALL, 0).unwrap();
         assert_eq!(
@@ -675,20 +684,13 @@ mod tests {
         let mut remote = State::new(NET).unwrap();
         assert!(
             remote
-                .accept_historical(
-                    old.clone(),
-                    old_ticket.clone(),
-                    &[root.public()],
-                    &m,
-                    WALL,
-                    1
-                )
+                .accept_historical(old.clone(), old_ticket.clone(), &m, WALL, 1)
                 .is_err()
         );
         remote.accept(child.clone(), &m, WALL, 1).unwrap();
         assert_eq!(remote.decision(key(), &m, WALL, 1), Decision::Unresolved);
         remote
-            .accept_historical(old, old_ticket, &[root.public()], &m, WALL, 1)
+            .accept_historical(old, old_ticket, &m, WALL, 1)
             .unwrap();
         assert_eq!(
             remote.decision(key(), &m, WALL, 1),
@@ -698,7 +700,7 @@ mod tests {
     }
     #[test]
     fn restart_keeps_denied_and_expired_heads_and_duplicate_does_not_renew() {
-        let (root, a, m) = lab();
+        let (_root, a, m) = lab();
         let mut s = State::new(NET).unwrap();
         let r = event(&a[0], 1, Effect::Allow, vec![]);
         s.accept(r.clone(), &m, WALL, 0).unwrap();
@@ -707,15 +709,13 @@ mod tests {
             Apply::Duplicate
         );
         s.tick(WALL + 60, 60_000);
-        let mut restored =
-            State::restore(NET, s.snapshot(), false, &[root.public()], WALL, 0).unwrap();
+        let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
         assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Expired);
         let deny = event(&a[1], 1, Effect::Deny, vec![r.id().unwrap()]);
         let mut s = State::new(NET).unwrap();
         s.accept(r, &m, WALL, 0).unwrap();
         s.accept(deny, &m, WALL, 0).unwrap();
-        let mut restored =
-            State::restore(NET, s.snapshot(), false, &[root.public()], WALL, 0).unwrap();
+        let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
         assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Denied);
     }
     #[test]
@@ -730,7 +730,7 @@ mod tests {
             Apply::Conflict
         );
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Conflict);
-        let merge = event(&a[1], 1, Effect::Allow, s.frontier(key()));
+        let merge = event(&a[1], 1, Effect::Allow, s.frontier(key(), &m, WALL, 1));
         s.accept(merge.clone(), &m, WALL, 0).unwrap();
         assert_eq!(
             s.decision(key(), &m, WALL, 0),
@@ -807,26 +807,12 @@ mod tests {
         s.accept(child, &m, WALL, 0).unwrap();
         let count = s.len();
         assert!(
-            s.accept_historical(
-                parent.clone(),
-                ticket(&root, &a[1], 1, false),
-                &[root.public()],
-                &m,
-                WALL,
-                0
-            )
-            .is_err()
+            s.accept_historical(parent.clone(), ticket(&root, &a[1], 1, false), &m, WALL, 0)
+                .is_err()
         );
         assert!(
-            s.accept_historical(
-                parent,
-                ticket(&root, &a[0], 2, false),
-                &[root.public()],
-                &m,
-                WALL,
-                0
-            )
-            .is_err()
+            s.accept_historical(parent, ticket(&root, &a[0], 2, false), &m, WALL, 0)
+                .is_err()
         );
         assert_eq!(s.len(), count);
         let mut invalid = key();
@@ -906,5 +892,164 @@ mod tests {
             Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"))
         ));
         assert!(s.is_empty());
+    }
+    #[test]
+    fn historical_allow_dependency_must_not_hide_an_active_deny() {
+        let (root, a, mut m) = lab();
+        m.apply(ticket(&root, &a[2], 1, false), WALL, 0).unwrap();
+        let proof = m.ticket(&a[0].id()).unwrap().clone();
+        let deny = event(&a[1], 1, Effect::Deny, vec![]);
+        let hidden = event(&a[0], 2, Effect::Allow, vec![deny.id().unwrap()]);
+        let waiting = event(&a[2], 1, Effect::Allow, vec![hidden.id().unwrap()]);
+        let mut s = State::new(NET).unwrap();
+        s.accept(deny.clone(), &m, WALL, 0).unwrap();
+        s.accept(waiting, &m, WALL, 0).unwrap();
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
+        m.apply(ticket(&root, &a[0], 2, true), WALL, 1).unwrap();
+        s.accept_historical(hidden, proof, &m, WALL, 1).unwrap();
+        assert_eq!(s.decision(key(), &m, WALL, 1), Decision::Denied);
+        assert!(s.frontier(key(), &m, WALL, 1).contains(&deny.id().unwrap()));
+    }
+    #[test]
+    fn historical_arrival_order_converges_and_only_a_fresh_merge_clears_deny() {
+        let (root, a, mut m) = lab();
+        m.apply(ticket(&root, &a[2], 1, false), WALL, 0).unwrap();
+        let proof = m.ticket(&a[0].id()).unwrap().clone();
+        let deny = event(&a[1], 1, Effect::Deny, vec![]);
+        let old = event(&a[0], 2, Effect::Allow, vec![deny.id().unwrap()]);
+        let waiting = event(&a[2], 1, Effect::Allow, vec![old.id().unwrap()]);
+        let mut early = State::new(NET).unwrap();
+        let mut late = early.clone();
+        for r in [&deny, &waiting] {
+            early.accept(r.clone(), &m, WALL, 0).unwrap();
+            late.accept(r.clone(), &m, WALL, 0).unwrap();
+        }
+        early.accept(old.clone(), &m, WALL, 0).unwrap();
+        m.apply(ticket(&root, &a[0], 2, true), WALL, 1).unwrap();
+        late.accept_historical(old.clone(), proof, &m, WALL, 1)
+            .unwrap();
+        assert_eq!(
+            early.frontier(key(), &m, WALL, 1),
+            late.frontier(key(), &m, WALL, 1)
+        );
+        assert_eq!(early.decision(key(), &m, WALL, 1), Decision::Denied);
+        assert_eq!(late.decision(key(), &m, WALL, 1), Decision::Denied);
+        let merged = event(&a[2], 2, Effect::Allow, early.frontier(key(), &m, WALL, 1));
+        for s in [&mut early, &mut late] {
+            s.accept(merged.clone(), &m, WALL, 1).unwrap();
+            assert_eq!(
+                s.decision(key(), &m, WALL, 1),
+                Decision::Allow(merged.id().unwrap())
+            );
+            assert!(s.accept(old.clone(), &m, WALL, 1).is_err());
+        }
+    }
+    #[test]
+    fn historical_proof_uses_membership_roots_not_a_second_authority_set() {
+        let (_, a, m) = lab();
+        let forged_root = Identity::generate().unwrap();
+        let parent = event(&a[0], 1, Effect::Allow, vec![]);
+        let child = event(&a[1], 1, Effect::Allow, vec![parent.id().unwrap()]);
+        let mut s = State::new(NET).unwrap();
+        s.accept(child, &m, WALL, 0).unwrap();
+        let forged = ticket(&forged_root, &a[0], 1, false);
+        let before = s.len();
+        assert!(s.accept_historical(parent, forged, &m, WALL, 0).is_err());
+        assert_eq!(s.len(), before);
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Unresolved);
+    }
+    #[test]
+    fn later_m5_admission_reclassifies_history_without_clearing_provenance() {
+        let (root, a, mut early_members) = lab();
+        early_members
+            .apply(ticket(&root, &a[2], 1, false), WALL, 0)
+            .unwrap();
+        let mut late_members = Members::new(NET, vec![root.public()]).unwrap();
+        for who in [&a[1], &a[2]] {
+            late_members
+                .apply(ticket(&root, who, 1, false), WALL, 0)
+                .unwrap();
+        }
+        let deny = event(&a[1], 1, Effect::Deny, vec![]);
+        let x = event(&a[0], 2, Effect::Allow, vec![deny.id().unwrap()]);
+        let v = event(&a[2], 1, Effect::Allow, vec![x.id().unwrap()]);
+        let mut early = State::new(NET).unwrap();
+        let mut late = early.clone();
+        for r in [&deny, &v] {
+            early.accept(r.clone(), &early_members, WALL, 0).unwrap();
+            late.accept(r.clone(), &late_members, WALL, 0).unwrap();
+        }
+        early.accept(x.clone(), &early_members, WALL, 0).unwrap();
+        late.accept_historical(
+            x.clone(),
+            ticket(&root, &a[0], 1, false),
+            &late_members,
+            WALL,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            late.decision(key(), &late_members, WALL, 0),
+            Decision::Denied
+        );
+        late_members
+            .apply(ticket(&root, &a[0], 1, false), WALL, 0)
+            .unwrap();
+        assert_eq!(
+            early.frontier(key(), &early_members, WALL, 0),
+            late.frontier(key(), &late_members, WALL, 0)
+        );
+        assert_eq!(
+            early.decision(key(), &early_members, WALL, 0),
+            late.decision(key(), &late_members, WALL, 0)
+        );
+        assert_eq!(
+            late.decision(key(), &late_members, WALL, 0),
+            Decision::Allow(v.id().unwrap())
+        );
+        assert_eq!(
+            late.accept(x.clone(), &late_members, WALL, 0).unwrap(),
+            Apply::Duplicate
+        );
+        assert!(
+            late.snapshot()
+                .iter()
+                .find(|r| r.record.id().unwrap() == x.id().unwrap())
+                .unwrap()
+                .historical
+        );
+        let mut restored =
+            State::restore(NET, late.snapshot(), false, &late_members, WALL, 0).unwrap();
+        assert_eq!(
+            restored.decision(key(), &late_members, WALL, 0),
+            Decision::Allow(v.id().unwrap())
+        );
+    }
+    #[test]
+    fn cross_key_dependency_is_local_conflict_not_arrival_order_or_restart_poison() {
+        let (_, a, m) = lab();
+        let x = event(&a[0], 1, Effect::Allow, vec![]);
+        let mut e = event(&a[1], 1, Effect::Allow, vec![x.id().unwrap()]);
+        let mut body = Event::decode_body(&e.body).unwrap();
+        body.key.resource = [2; 16];
+        let other = body.key;
+        e = Record::signed(&a[1], e.claims, body.encode_body().unwrap()).unwrap();
+        for order in [[&e, &x], [&x, &e]] {
+            let mut s = State::new(NET).unwrap();
+            for r in order {
+                s.accept(r.clone(), &m, WALL, 0).unwrap();
+            }
+            assert_eq!(
+                s.decision(key(), &m, WALL, 0),
+                Decision::Allow(x.id().unwrap())
+            );
+            assert_eq!(s.decision(other, &m, WALL, 0), Decision::Conflict);
+            let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
+            assert_eq!(
+                restored.decision(key(), &m, WALL, 0),
+                Decision::Allow(x.id().unwrap())
+            );
+            assert_eq!(restored.decision(other, &m, WALL, 0), Decision::Conflict);
+        }
     }
 }

@@ -369,6 +369,11 @@ impl Members {
         Ok(&entry.ticket.claims)
     }
 
+    /// Verifies public historical evidence against this registry's fixed roots, without admission.
+    pub fn verify_historical_ticket(&self, ticket: &Ticket, issued: u64) -> Result<()> {
+        ticket.verify(self.network, &self.authorities, issued)
+    }
+
     /// Stored ticket including expired or revoked ones, for revision floors.
     pub fn ticket(&self, id: &NodeId) -> Option<&Ticket> {
         self.entries.get(id).map(|entry| &entry.ticket)
