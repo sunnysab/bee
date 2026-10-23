@@ -356,6 +356,15 @@ mod tests {
 
     #[test]
     fn wire_layout_offsets_and_bounds_are_frozen() {
+        assert_eq!(MIN_RECORD, mesh_wire::control::SERVICE_OBJECT_MIN);
+        assert_eq!(MAX_RECORD, mesh_wire::control::SERVICE_OBJECT_MAX);
+        assert_eq!(
+            mesh_wire::envelope::UDP_MAX,
+            mesh_wire::envelope::HEADER_LEN
+                + mesh_wire::envelope::BODY_MIN
+                + mesh_wire::control::SERVICE_PAYLOAD_MAX
+        );
+
         let record =
             Record::signed(&issuer(), claims(Kind::ServiceDefinition), vec![0xab; 4]).unwrap();
         let bytes = record.encode().unwrap();

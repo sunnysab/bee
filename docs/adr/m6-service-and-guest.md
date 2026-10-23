@@ -1,8 +1,8 @@
 # ADR M6：平权策略、服务、TCP VIP 与受限 Guest
 
-Status: proposed
+Status: implemented
 
-本篇冻结候选接口，须经独立审查与向量验证后才转为采用；不代表M6任何功能或真实网络Gate已通过。依据用户修订版v0.2及已确认目标。M4/M5归档不改写；[裸探针解释更正](../evidence/m6-00/interpretation-correction.md)是当前网络诊断结论。
+本篇接口已通过独立审查与字节/签名向量验证并冻结；仅通用codec与默认关闭注册接缝已实现，不代表M6业务功能或真实网络Gate已通过。依据用户修订版v0.2及已确认目标。M4/M5归档不改写；[裸探针解释更正](../evidence/m6-00/interpretation-correction.md)是当前网络诊断结论。
 
 ## Problem
 
@@ -10,7 +10,7 @@ M5已有身份/成员撤销、Gossip、邻接、E2E Noise和Path，但没有服�
 
 历史审计：ADR0009/0012继续约束成员身份、序号、持久floor；0010/0011/0014/0015/0016继续约束Path、认证重入、健康、双栈和握手竞态。现有control-payload/Noise笔记部分重叠，保留原决定，不改写其理由。新M6对象不扩写旧M5R1 kind、不重新解释0x10/0x12、不改变MSQ1/MSF1布局。
 
-## Proposal
+## Decision
 
 ### 1. 主体、权力和信任边界
 
@@ -52,7 +52,7 @@ PolicyKey固定52B：`ResourceKind:u8 | ResourceID[16] | SubjectKind:u8 | Subjec
 
 根为无父事件。Frontier是已知未被其它有效事件因果覆盖的头集合。有效ALLOW必须祖先完整、签发者当前有效、未过期，且该key的frontier只有一个经验证头；多个并发头即POLICY_CONFLICT并拒绝。任何适用DENY/REVOKE优先，即使其祖先尚待获取也立即阻断；未知父的ALLOW只暂存、不授权。不相交key独立合并。新有效FullMember可签署引用所有已知frontier的合并ALLOW显式恢复；超过16头时分批合并，未覆盖的头继续使访问拒绝。收到未覆盖的旧分支会重新冲突/拒绝，而不是静默挑宽松分支。
 
-当前头执行当前成员revision/时效检查；祖先只做签名、网络、原受理或历史成员证明和DAG结构检查，不要求祖先签发者现在仍有效，否则续期后无法合并旧头。历史父对象不能独立作为新授权/负向头：只接受当前有效子事件明确引用且本地尚缺的ObjectID，校验同PolicyKey和原issuer签名，并用附带原MTK1证明其IssuerMembershipRevision及Issued落在原票据窗口；这个证明不准入M5成员。只有作为该子事件祖先解析，不给过期/已撤销主体新增操作权。已在本地受理的祖先随store保存原公开票据/provenance，不依赖当前M5缓存仍持有旧版本。缺父/伪父/跨key/循环/超预算均不授权；当前子事件在完整验证前仍pending。
+当前头执行当前成员revision/时效检查；祖先只做签名、网络、原受理或历史成员证明和DAG结构检查，不要求祖先签发者现在仍有效，否则续期后无法合并旧头。历史父对象不能独立作为新授权/负向头：只接受当前有效子事件明确引用且本地尚缺的ObjectID，校验同PolicyKey和原issuer签名，并要求原MTK1的network相同、claims.subject==OriginEdPublic（subject是公钥，不是NodeID）、claims.revision==IssuerMembershipRevision且!revoked，按固定Authority集合验签并验证Issued落在原票据窗口；这个证明不准入M5成员。只有作为该子事件祖先解析，不给过期/已撤销主体新增操作权。已在本地受理的祖先随store保存原公开票据/provenance，不依赖当前M5缓存仍持有旧版本。缺父/伪父/跨key/循环/超预算均不授权；当前子事件在完整验证前仍pending。
 
 一旦头到期或签发者失效，保留其事件/floor，不回落祖先ALLOW；有旧允许被当前撤销覆盖时，重放旧字节仍是祖先，不成为新头。允许显式新合并授权，但不得将旧签名自动重新提升为新事件。分区下未知撤销不能瞬时生效；每次新连接和续租重验当前可知策略，短期Guest/Exposure限制未知撤销窗口。
 
@@ -91,7 +91,7 @@ ServiceInstance Body：`ServiceID[16] | InstanceID[16] | DefinitionObjectID[32] 
 
 GuestGrant Body：`GuestPublic[32] | GuestID[32] | Nonce[16] | GuestEpoch[32] | ConnectionLimit:u16 | RateBytesPerSecond:u32 | ByteBudget:u64 | Flags:u8 | CapabilityCount:u8 | Capabilities[]`。
 
-GuestID字段必须与NetworkID/GuestPublic派生值逐字节相等，否则整对象拒收；查找、配额和撤销全部使用派生值，不信任自报别名。Flags必须0，明确无admin/full-membership/gossip/transit权限。ConnectionLimit 1..16，Rate非零，ByteBudget非零；CapabilityCount必须1..=4，且ConnectionLimit>=CapabilityCount，否则结构拒绝；Body长度必须恰为128+85*count（213..468B），先验证count再分配/除法。按完整字节排序/唯一。每条85B：`ResourceKind:u8 | ResourceID[16] | MemberID[32] | TargetPort:u16 | Action:u8 | Direction:u8 | PolicyHead[32]`。只允许具体Service/GuestLocalService、具体成员和端口。每条分别引用当前已解决策略头，避免撤销一个方向误取消另一方向。GuestEpoch必须**等于**固定NetworkScope/AllGuests/ISSUE_GUEST_GRANT/administration key的当前唯一有效头ObjectID，不接受仅是祖先；每条capability的PolicyHead也必须**等于**该精确key的当前唯一有效头，不能只判祖先。换头使相应绑定失效，须新签；单条capability换头不取消其它未换头方向。紧急撤销后新epoch不复活旧Grant，须新签。GrantID即ObjectID，Grant+当前ACL两者必须允许。Grant的基础有效性只检查签名/网络/issuer revision/时间/epoch/整Grant撤销；逐cap的PolicyHead匹配在使用该cap时检查，不因另一条cap失效把整个Grant判无效。
+GuestID字段必须与NetworkID/GuestPublic派生值逐字节相等，否则整对象拒收；查找、配额和撤销全部使用派生值，不信任自报别名。Flags必须0，明确无admin/full-membership/gossip/transit权限。ConnectionLimit 1..16，Rate非零，ByteBudget非零；CapabilityCount必须1..=4，且ConnectionLimit>=CapabilityCount，否则结构拒绝；Body长度必须恰为128+85*count（213..468B），先验证count再分配/除法。按完整字节排序/唯一。每条85B：`ResourceKind:u8 | ResourceID[16] | MemberID[32] | TargetPort:u16 | Action:u8 | Direction:u8 | PolicyHead[32]`。只允许具体Service/GuestLocalService、具体成员和端口。每条分别引用当前已解决策略头，避免撤销一个方向误取消另一方向。GuestEpoch必须**等于**固定NetworkScope/AllGuests/ISSUE_GUEST_GRANT/administration key的当前唯一有效ALLOW头ObjectID，不接受仅是祖先；每条capability的PolicyHead也必须**等于**该精确key的当前唯一有效头，不能只判祖先。换头使相应绑定失效，须新签；单条capability换头不取消其它未换头方向。紧急撤销后新epoch不复活旧Grant，须新签。GrantID即ObjectID，Grant+当前ACL两者必须允许。Grant的基础有效性只检查签名/网络/issuer revision/时间/epoch/整Grant撤销；逐cap的PolicyHead匹配在使用该cap时检查，不因另一条cap失效把整个Grant判无效。
 
 Revocation Body：`TargetKind:u8 | TargetObjectOrPrincipalID[32]`。TargetKind：1 GrantID、2 GuestID、3 ExposureID（前16B为ID、后16B零）、4保留且拒绝（紧急AllGuests撤销使用固定网络epoch PolicyKey上的Policy REVOKE）、5 ServiceInstanceObjectID、6 ServiceDefinitionObjectID。1..3由任一有效FullMember签署；5须目标publisher或Owner；6须Owner。Policy事件本身不按ObjectID删除，使用同key的Policy REVOKE/合并覆盖，防止删头回落旧允许。撤销tombstone不驱逐；重新授权需新对象，不能删除tombstone重放旧字节。GuestID整主体撤销使该临时GuestID永久退役，重新加入须新临时公钥/GuestID和新Grant；ExposureID撤销也须新ID重新创建。紧急AllGuests撤销是该固定epoch PolicyKey上的Policy REVOKE，恢复需有效FullMember引用撤销头合并ALLOW，产生不同的新epoch与新Grant，不能清标记恢复旧会话。
 
@@ -162,12 +162,19 @@ N01/N05/N06不足只能BLOCKED，原始FAIL保留；全量适用M4/M5/G-S0/G-S1�
 - 仅localhost Forwarder无需VIP资源管理，但无法交付真实VIP；选择测试owned namespace的真实地址，避免污染宿主。
 - 裸探针预先成功和Tailnet Underlay都易于得到绿色连通，却分别排除了穿透目标和违反原生要求；选择真实Mesh路径验证，保持失败证据。
 
-## Acceptance criteria
+## Verification
 
 M6-00：本篇所有新增对象/权限/状态/预算有明确接口，wire/signature与关键布局Golden Vectors、未知版本/长度/签名/域/类型负例通过，独立审查P0/P1清零后冻结。Codec PASS不等于权限/Guest/服务实现。
 
 M6-01～05：按A01～A16逐项验证，包括两管理员、未知/Guest同字段拒绝、并发头顺序无关、旧允许重放、重启floor、发布委托、20连接RR、故障新连、字节摘要/FIN/RST/背压、唯一Service Exposure、双向独立撤销和Consent。M6-06：N01～N09、资源/性能数据、独立安全审查、原始命令/日志与执行source/binary/helper hash对应，最终聚合负测和清理。未实施/未测不能用此ADR宣称PASS。
 
-## Risks
+## Consequences
 
 任何适用DENY均保留到有效合并显式覆盖，恶意但仍有效的FullMember可造成拒绝服务，这是全员管理员信任模型的可用性代价。因果事件与tombstone不GC使长期运行达到固定容量时会拒绝；VIP派生也可能碰撞，拒绝后须新NamespaceKey/ServiceID而非隐式改址，不保证64个任意ServiceID都可同时映射。上述均为v1明确限制，后续须以持久checkpoint及抗重放证明单独迁移。受限Guest集成触及认证与Path共享接缝，需要父独占这些文件、独立权限提升审查，不能因组件易写而绕过。公网可达入口/上游条件尚未由裸探针确定，后续实际Mesh与路径观测裁决；授权不等于自然保证任意网络可穿透。没有生产PKI、恶意磁盘回滚或已入侵FullMember隔离承诺。
+
+
+## M6-00 实际冻结证据
+
+独立收口FREEZE_READY，P0/P1=0，见[报告](../evidence/m6-00/independent-review-closure.md)。[通用对象/承载与默认关闭候选](../evidence/m6-00/codec-candidate.json)执行core lib130、wire51、mesh-lab lib195普通通过（6 ignored本轮未执行），格式/check/Clippy/Ruff通过，10份实际签名Golden Vector另经OpenSSL验证。业务Policy/Registry/Guest和原生Mesh Gate尚未通过，不能从codec推导其PASS。
+
+0x13默认关闭在原外层验签/额度之后、replay/响应/转发之前，不产生M6正向状态；重复报文仍受签名/邻居预算限制。未来显式开启必须先恢复M6持久seq/floor/Policy状态并按对象时效/revision/冲突重验，不能将此前未受理帧当已授权，也不能仅靠外层replay防旧权限复活。0x8008与0x8006是不同的枚举字段/分发支路，historical_ticket不能进入admit_member_ticket。
