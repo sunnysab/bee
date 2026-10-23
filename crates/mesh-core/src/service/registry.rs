@@ -28,6 +28,7 @@ pub const MAX_DEFINITIONS: usize = 64;
 pub const MAX_INSTANCES: usize = 256;
 pub const MAX_SERVICE_INSTANCES: usize = 16;
 pub const MAX_TOMBSTONES: usize = 1024;
+pub const MAX_ENDPOINT_BINDINGS: usize = 512;
 
 fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
     bytes[start..start + N].try_into().expect("width checked")
@@ -342,6 +343,13 @@ struct Tombstone {
     ticket: Ticket,
 }
 
+#[derive(Clone)]
+struct EndpointBinding {
+    fact: Stored<Instance>,
+    deadline: u64,
+    expired: bool,
+}
+
 type InstanceKey = ([u8; 16], NodeId, [u8; 16]);
 type TombstoneKey = (u8, [u8; 32]);
 
@@ -356,6 +364,7 @@ pub struct Registry {
     definitions: BTreeMap<[u8; 16], Slot<Definition>>,
     instances: BTreeMap<InstanceKey, Slot<Instance>>,
     revoked: BTreeMap<TombstoneKey, Tombstone>,
+    bindings: BTreeMap<(NodeId, u16, [u8; 16]), EndpointBinding>,
 }
 
 impl Registry {
@@ -370,11 +379,29 @@ impl Registry {
             definitions: BTreeMap::new(),
             instances: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         })
     }
 
     pub fn unavailable(&self) -> bool {
         self.unavailable
+    }
+
+    /// Retained service bindings for an endpoint, including expired/revoked facts.
+    /// This is a restriction index, never a live candidate or permission verdict.
+    pub fn endpoint_services(&self, target: NodeId, port: u16) -> Vec<[u8; 16]> {
+        self.bindings
+            .keys()
+            .filter(|(node, bound_port, _)| *node == target && *bound_port == port)
+            .map(|(_, _, service)| *service)
+            .collect()
+    }
+
+    /// Highest-sequence retained objects, not historical endpoint restrictions or a health verdict.
+    pub fn instance_frontier_contains(&self, id: [u8; 32]) -> bool {
+        self.instances
+            .values()
+            .any(|slot| slot.facts.iter().any(|fact| fact.id == id))
     }
 
     pub fn definition_count(&self) -> usize {
@@ -402,6 +429,10 @@ impl Registry {
         }
         for slot in self.instances.values_mut() {
             slot.tick(wall, self.clock);
+        }
+        for binding in self.bindings.values_mut() {
+            binding.expired |=
+                wall >= binding.fact.record.claims.expires || self.clock >= binding.deadline;
         }
     }
 
@@ -658,25 +689,46 @@ impl Registry {
         now: u64,
         expired: bool,
     ) -> Result<Apply> {
-        if let Some(slot) = self.instances.get_mut(&key) {
-            return slot.insert(fact, wall, now, expired);
+        if let Some(slot) = self.instances.get(&key) {
+            if fact.record.claims.sequence < slot.floor {
+                return Err(Error::Invalid("STALE_SEQUENCE"));
+            }
+        } else {
+            if self.instances.len() >= MAX_INSTANCES {
+                return Err(Error::Invalid("INSTANCE_CAPACITY"));
+            }
+            if self
+                .instances
+                .keys()
+                .filter(|existing| existing.0 == key.0)
+                .count()
+                >= MAX_SERVICE_INSTANCES
+            {
+                return Err(Error::Invalid("SERVICE_INSTANCE_CAPACITY"));
+            }
         }
-        if self.instances.len() >= MAX_INSTANCES {
-            return Err(Error::Invalid("INSTANCE_CAPACITY"));
+        let binding = (fact.body.target, fact.body.target_port, fact.body.service);
+        if !self.bindings.contains_key(&binding) && self.bindings.len() >= MAX_ENDPOINT_BINDINGS {
+            self.unavailable = true;
+            return Ok(Apply::CapacityDenied);
         }
-        if self
-            .instances
-            .keys()
-            .filter(|existing| existing.0 == key.0)
-            .count()
-            >= MAX_SERVICE_INSTANCES
-        {
-            return Err(Error::Invalid("SERVICE_INSTANCE_CAPACITY"));
-        }
-        let mut slot = Slot::new();
-        let apply = slot.insert(fact, wall, now, expired)?;
-        self.instances.insert(key, slot);
-        Ok(apply)
+        let witness = EndpointBinding {
+            deadline: deadline(&fact.record, wall, now),
+            expired: expired || wall >= fact.record.claims.expires,
+            fact: fact.clone(),
+        };
+        self.bindings
+            .entry(binding)
+            .and_modify(|known| {
+                if fact.id < known.fact.id {
+                    *known = witness.clone();
+                }
+            })
+            .or_insert(witness);
+        self.instances
+            .entry(key)
+            .or_insert_with(Slot::new)
+            .insert(fact, wall, now, expired)
     }
 
     /// A live, conflict-free signed definition; this is discovery, not connection permission.
@@ -795,6 +847,20 @@ impl Registry {
                 });
             }
         }
+        let current: std::collections::BTreeSet<_> = self
+            .instances
+            .values()
+            .flat_map(|slot| slot.facts.iter().map(|fact| fact.id))
+            .collect();
+        for witness in self.bindings.values() {
+            if !current.contains(&witness.fact.id) {
+                snapshot.instances.push(Fact {
+                    record: witness.fact.record.clone(),
+                    ticket: witness.fact.ticket.clone(),
+                    expired: witness.expired,
+                });
+            }
+        }
         for tombstone in self.revoked.values() {
             snapshot.revocations.push(Fact {
                 record: tombstone.record.clone(),
@@ -840,7 +906,7 @@ impl Registry {
         registry.clock = now;
         registry.unavailable = snapshot.unavailable;
         if snapshot.definitions.len() > 2 * MAX_DEFINITIONS
-            || snapshot.instances.len() > 2 * MAX_INSTANCES
+            || snapshot.instances.len() > 2 * MAX_INSTANCES + MAX_ENDPOINT_BINDINGS
             || snapshot.revocations.len() > MAX_TOMBSTONES
         {
             return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
@@ -881,7 +947,9 @@ impl Registry {
             }
         }
 
-        for fact in snapshot.instances {
+        let mut instances = snapshot.instances;
+        instances.sort_by_key(|fact| (fact.record.claims.sequence, fact.record.origin));
+        for fact in instances {
             let Fact {
                 record,
                 ticket,
@@ -897,21 +965,16 @@ impl Registry {
             }
             let id = record.id()?;
             let key = (body.service, body.target, body.id);
-            if registry
-                .instances
-                .get(&key)
-                .is_some_and(|slot| slot.floor != record.claims.sequence)
-            {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE_FLOOR"));
-            }
             let stored = Stored {
                 id,
                 record,
                 ticket,
                 body,
             };
-            if registry.put_instance(key, stored, wall, now, expired)? == Apply::Duplicate {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+            match registry.put_instance(key, stored, wall, now, expired)? {
+                Apply::Duplicate => return Err(Error::Invalid("BAD_REGISTRY_RESTORE")),
+                Apply::CapacityDenied => return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY")),
+                _ => {}
             }
         }
 

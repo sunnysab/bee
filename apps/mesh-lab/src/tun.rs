@@ -137,6 +137,13 @@ pub fn in_owned_namespace<T: Send + 'static>(
     {
         return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
     }
+    if File::open(format!("/proc/{pid}/ns/user"))?
+        .metadata()?
+        .ino()
+        != File::open("/proc/self/ns/user")?.metadata()?.ino()
+    {
+        return Err(Error::Invalid("TUN_USER_NAMESPACE_MISMATCH"));
+    }
     let ns = File::open(format!("/proc/{pid}/ns/net"))?;
     if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
     {

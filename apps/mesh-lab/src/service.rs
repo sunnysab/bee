@@ -651,15 +651,19 @@ impl Node {
                     continue;
                 };
                 let r = &f.row.record;
-                let current = r.claims.kind == Kind::GuestConsent
-                    || self
-                        .enrollment
-                        .as_ref()
-                        .expect("enabled requires enrollment")
-                        .members
-                        .get(&node_id(&r.origin), wall, now)
-                        .is_ok_and(|m| m.revision == r.claims.issuer_revision)
-                        && r.check_time(wall).is_ok();
+                let current = !f.row.expired
+                    && (r.claims.kind == Kind::GuestConsent
+                        || self
+                            .enrollment
+                            .as_ref()
+                            .expect("enabled requires enrollment")
+                            .members
+                            .get(&node_id(&r.origin), wall, now)
+                            .is_ok_and(|m| m.revision == r.claims.issuer_revision)
+                            && r.check_time(wall).is_ok());
+                let current = current
+                    && (r.claims.kind != Kind::ServiceInstance
+                        || p.registry.instance_frontier_contains(r.id()?));
                 if !current && r.claims.kind != Kind::Policy {
                     continue;
                 }

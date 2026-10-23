@@ -8,6 +8,53 @@ pub struct Plan {
     pub policy_head: Option<[u8; 32]>,
 }
 impl Node {
+    /// Enforces retained local Service port restrictions at the authenticated member leaf.
+    pub fn service_tcp_allowed(
+        &mut self,
+        peer: NodeId,
+        port: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        self.check_member_lease(peer, now, true)?;
+        let own = self.id();
+        let e = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+        let p = self
+            .service_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+        p.advance(wall, now)?;
+        for service in p.registry.endpoint_services(own, port) {
+            if !p
+                .registry
+                .candidates(&service, &e.members, wall, now)
+                .iter()
+                .any(|c| c.target == own && c.port == port)
+            {
+                return Ok(false);
+            }
+            for (subject, action) in [(peer, 1), (own, 3)] {
+                let key = Key {
+                    resource_kind: 1,
+                    resource: service,
+                    subject_kind: 1,
+                    subject,
+                    action,
+                    direction: 1,
+                };
+                if !matches!(
+                    p.policy.authorize(key, &e.members, wall, now),
+                    Decision::Absent | Decision::Allow(_)
+                ) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
     pub fn service_proxy_plan(
         &mut self,
         service: [u8; 16],
@@ -49,6 +96,21 @@ impl Node {
         let mut members = std::collections::BTreeMap::new();
         let mut backends = Vec::new();
         for candidate in p.registry.candidates(&service, &e.members, wall, now) {
+            let receive = Key {
+                resource_kind: 1,
+                resource: service,
+                subject_kind: 1,
+                subject: candidate.target,
+                action: 3,
+                direction: 1,
+            };
+            if !matches!(
+                p.policy.authorize(receive, &e.members, wall, now),
+                Decision::Absent | Decision::Allow(_)
+            ) {
+                continue;
+            }
+
             let pair = super::bridge::node_ips(candidate.target);
             let address = if ipv6 { pair.1 } else { pair.0 };
             if address == vip

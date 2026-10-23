@@ -104,6 +104,21 @@ struct ManagedProxy {
     proxy: super::tcp::Proxy,
     plan: super::proxy::Plan,
 }
+impl ManagedProxy {
+    fn apply(&mut self, plan: super::proxy::Plan, deadline: Instant) {
+        let outcome = if plan == self.plan {
+            self.proxy
+                .renew(deadline)
+                .or_else(|_| self.proxy.authorize(plan.backends.clone(), deadline))
+        } else {
+            self.proxy.authorize(plan.backends.clone(), deadline)
+        };
+        match outcome {
+            Ok(()) => self.plan = plan,
+            Err(_) => self.proxy.disable(),
+        }
+    }
+}
 fn maintain_proxies(
     node: &mut Node,
     proxies: &mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
@@ -113,15 +128,7 @@ fn maintain_proxies(
     for (service, managed) in proxies {
         match node.service_proxy_plan(*service, managed.family6, wall, now) {
             Ok(plan) if !plan.backends.is_empty() => {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                if plan == managed.plan {
-                    if managed.proxy.renew(deadline).is_err() {
-                        let _ = managed.proxy.authorize(plan.backends.clone(), deadline);
-                    }
-                } else {
-                    let _ = managed.proxy.authorize(plan.backends.clone(), deadline);
-                    managed.plan = plan;
-                }
+                managed.apply(plan, Instant::now() + Duration::from_secs(2));
             }
             _ => managed.proxy.disable(),
         }
@@ -279,7 +286,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         let now = start.elapsed().as_millis() as u64;
         let wall = wall()?;
         node.poll(wall, now)?;
-        bridge.pump(&mut node, now)?;
+        bridge.pump(&mut node, wall, now)?;
         if now >= next_proxy_refresh {
             maintain_proxies(&mut node, &mut proxies, wall, now);
             next_proxy_refresh = now.saturating_add(100);
@@ -300,7 +307,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             };
             let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
                 let op=text(&v,"op")?;match op {
-                    "status"=>{keys(&v,&["op"])?;Ok(json!({"event":"status","members":node.trust.members.len(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent}}))},
+                    "status"=>{keys(&v,&["op"])?;Ok(json!({"event":"status","members":node.trust.members.len(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}))},
                     "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
                     "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
                     "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
@@ -320,6 +327,7 @@ pub fn run(config_path: &Path) -> Result<()> {
                         proxies.insert(service,ManagedProxy {family6,proxy,plan});
                         Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
                     }
+                    "stop_proxy"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let removed=proxies.remove(&service).ok_or_else(bad)?;drop(removed);Ok(json!({"event":"proxy_stopped","service":hex(&service)}))}
                     "proxy_status"=>{
                         keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
                         let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
@@ -337,7 +345,7 @@ pub fn run(config_path: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
     emit(
-        json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent}}),
+        json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )
 }
 
@@ -353,5 +361,35 @@ mod tests {
         assert!(keys(&json!({"op":"status","extra":1}), &["op"]).is_err());
         assert!(body(&json!({"body":"f"})).is_err());
         assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
+    }
+    #[test]
+    fn rejected_reauthorization_cannot_renew_the_old_backend_table() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default())
+            .unwrap();
+        let backend = "127.0.0.1:23456".parse().unwrap();
+        let plan = super::super::proxy::Plan {
+            listen: "198.18.1.1:8443".parse().unwrap(),
+            backends: vec![backend],
+            policy_head: None,
+        };
+        proxy
+            .authorize(
+                plan.backends.clone(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let mut managed = ManagedProxy {
+            family6: false,
+            proxy,
+            plan: plan.clone(),
+        };
+        let mut rejected = plan.clone();
+        rejected.backends = vec!["0.0.0.0:23456".parse().unwrap()];
+        managed.apply(rejected.clone(), Instant::now() + Duration::from_secs(2));
+        assert_eq!(managed.plan, plan);
+        assert!(managed.proxy.stats().backends.is_empty());
+        managed.apply(rejected, Instant::now() + Duration::from_secs(2));
+        assert!(managed.proxy.stats().backends.is_empty());
     }
 }

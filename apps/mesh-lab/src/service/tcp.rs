@@ -12,12 +12,33 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static PROBES: AtomicUsize = AtomicUsize::new(0);
+static PROBE_RATE: LazyLock<Mutex<(Instant, crate::Bucket)>> =
+    LazyLock::new(|| Mutex::new((Instant::now(), crate::Bucket::new(16, 16))));
+struct Permit(&'static AtomicUsize);
+impl Permit {
+    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then(|| n + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 const MAX_BACKENDS: usize = 16;
 const MAX_BUFFER: usize = 16 * 1024;
@@ -54,8 +75,8 @@ impl Default for Limits {
 
 impl Limits {
     fn validate(&self) -> io::Result<()> {
-        if !(1..=64).contains(&self.max_connections) {
-            return Err(invalid("max_connections must be in 1..=64"));
+        if !(1..=16).contains(&self.max_connections) {
+            return Err(invalid("max_connections must be in 1..=16"));
         }
         if self.bytes_per_second == 0 {
             return Err(invalid("bytes_per_second must be non-zero"));
@@ -218,22 +239,21 @@ impl Inner {
     }
 
     fn session(&self) -> Option<Arc<Session>> {
-        let session = lock(&self.gate).clone()?;
-        if Instant::now() >= session.deadline() {
-            self.expire(session.generation);
-            None
-        } else {
-            Some(session)
-        }
+        self.expire_current();
+        lock(&self.gate)
+            .as_ref()
+            .filter(|session| {
+                !self.stop.load(Ordering::SeqCst) && Instant::now() < session.deadline()
+            })
+            .cloned()
     }
 
     fn expire(&self, generation: u64) {
         let removed = {
             let mut gate = lock(&self.gate);
-            if gate
-                .as_ref()
-                .is_some_and(|session| session.generation == generation)
-            {
+            if gate.as_ref().is_some_and(|session| {
+                session.generation == generation && Instant::now() >= session.deadline()
+            }) {
                 gate.take();
                 true
             } else {
@@ -242,21 +262,23 @@ impl Inner {
         };
         if removed {
             self.generation.fetch_add(1, Ordering::SeqCst);
-            self.shutdown_live(None);
+            self.shutdown_live(Some(generation));
         }
     }
 
     fn deactivate(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = lock(&self.gate).take();
-        self.shutdown_live(None);
+        let old = lock(&self.gate).take();
+        if let Some(old) = old {
+            self.shutdown_live(Some(old.generation));
+        }
     }
 
-    fn shutdown_live(&self, keep: Option<u64>) {
+    fn shutdown_live(&self, generation: Option<u64>) {
         let mut clients = Vec::new();
         let mut backends = Vec::new();
         for live in lock(&self.live).values() {
-            if keep == Some(live.generation) {
+            if generation.is_some_and(|expected| expected != live.generation) {
                 continue;
             }
             if let Ok(client) = live.client.try_clone() {
@@ -283,23 +305,21 @@ impl Inner {
         let _ = lock(&self.live).remove(&id);
     }
 
-    fn reserve(&self) -> bool {
-        let max = self.limits.max_connections;
-        let mut current = self.slots.load(Ordering::SeqCst);
-        loop {
-            if current >= max {
-                return false;
-            }
-            match self.slots.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
+    fn reserve(self: &Arc<Self>) -> Option<Slot> {
+        self.reap();
+        if lock(&self.connections).len() >= self.limits.max_connections {
+            return None;
         }
+        let global = Permit::take(&CONNECTIONS, 64)?;
+        self.slots
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.limits.max_connections).then(|| n + 1)
+            })
+            .ok()?;
+        Some(Slot {
+            inner: self.clone(),
+            _global: global,
+        })
     }
 
     fn reap(&self) {
@@ -353,6 +373,17 @@ impl Inner {
             if budget.is_zero() {
                 return;
             }
+            let Some(_probe) = Permit::take(&PROBES, 4) else {
+                return;
+            };
+            let allowed = {
+                let mut rate = lock(&PROBE_RATE);
+                let now = rate.0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                rate.1.take(1, now)
+            };
+            if !allowed {
+                return;
+            }
             let backend = &session.backends[(start + offset) % session.backends.len()];
             match TcpStream::connect_timeout(&backend.addr, budget) {
                 Ok(stream) => {
@@ -385,6 +416,7 @@ impl Inner {
             return;
         }
         self.deactivate();
+        self.shutdown_live(None);
         if let Some(handle) = lock(&self.acceptor).take() {
             handle.join().ok();
         }
@@ -511,25 +543,26 @@ impl Proxy {
         // Install the new gate first, then drop sockets opened under any older
         // authorization. Workers still holding the old session see the generation
         // mismatch and tear themselves down.
-        *lock(&self.0.gate) = Some(session);
-        self.0.shutdown_live(Some(generation));
+        let old = lock(&self.0.gate).replace(session);
+        if let Some(old) = old {
+            self.0.shutdown_live(Some(old.generation));
+        }
         Ok(())
     }
 
     /// Renews the same local authorization without changing endpoints or migrating live connections.
     /// The caller must revalidate its unchanged policy; an expired gate cannot be revived here.
     pub fn renew(&self, deadline: Instant) -> io::Result<()> {
-        let session = lock(&self.0.gate)
-            .clone()
+        let gate = lock(&self.0.gate);
+        let session = gate
+            .as_ref()
             .ok_or_else(|| invalid("proxy not authorized"))?;
+        let mut current = lock(&session.deadline);
         let now = Instant::now();
-        if deadline <= now || session.deadline() <= now || !self.0.usable(&session) {
+        if self.0.stop.load(Ordering::SeqCst) || deadline <= now || *current <= now {
             return Err(invalid("authorization expired"));
         }
-        *lock(&session.deadline) = deadline;
-        if !self.0.usable(&session) {
-            return Err(invalid("authorization changed"));
-        }
+        *current = deadline;
         Ok(())
     }
 
@@ -586,12 +619,11 @@ fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                 }
                 inner.accepted.fetch_add(1, Ordering::Relaxed);
                 client.set_nonblocking(false).ok();
-                if !inner.reserve() {
+                let Some(slot) = inner.reserve() else {
                     inner.rejected.fetch_add(1, Ordering::Relaxed);
                     client.shutdown(Shutdown::Both).ok();
                     continue;
-                }
-                let slot = Slot(inner.clone());
+                };
                 let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
                 let worker_inner = inner.clone();
                 match thread::Builder::new()
@@ -630,11 +662,14 @@ fn probe_loop(inner: Arc<Inner>) {
     }
 }
 
-struct Slot(Arc<Inner>);
+struct Slot {
+    inner: Arc<Inner>,
+    _global: Permit,
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.slots.fetch_sub(1, Ordering::SeqCst);
+        self.inner.slots.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -776,6 +811,7 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
         }) {
         Ok(handle) => pumps.push(handle),
         Err(_) => {
+            fatal.store(true, Ordering::SeqCst);
             inner.reject(id, &client, Some(&backend));
             if let Some(handle) = pumps.pop() {
                 handle.join().ok();
@@ -1080,6 +1116,26 @@ mod tests {
             ..Limits::default()
         };
         assert!(Proxy::start(listening(), bad).is_err());
+        assert!(
+            Proxy::start(
+                listening(),
+                Limits {
+                    bytes_per_second: 0,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Proxy::start(
+                listening(),
+                Limits {
+                    max_connections: 17,
+                    ..Limits::default()
+                }
+            )
+            .is_err()
+        );
 
         let front = listening();
         let front_addr = front.local_addr().unwrap();
@@ -1125,7 +1181,7 @@ mod tests {
         let front = listening();
         let front_addr = front.local_addr().unwrap();
         let limits = Limits {
-            max_connections: 64,
+            max_connections: 16,
             ..Limits::default()
         };
         let proxy = Proxy::start(front, limits).unwrap();
@@ -1143,6 +1199,8 @@ mod tests {
             client.read_exact(&mut reply).unwrap();
             assert!(reply[0] == 1 || reply[0] == 2);
             assert_eq!(reply[1], b'x');
+            drop(client);
+            eventually_idle(&proxy);
         }
         for _ in 0..40 {
             if proxy.stats().backend_selections == 20 {
@@ -1412,5 +1470,92 @@ mod tests {
                 .renew(Instant::now() + Duration::from_secs(3))
                 .is_err()
         );
+    }
+    #[test]
+    #[ignore = "uses process-global quota exclusively; run alone with --test-threads=1"]
+    fn process_connection_and_probe_quotas_are_shared_and_released() {
+        let proxies: Vec<_> = (0..5)
+            .map(|_| Proxy::start(listening(), Limits::default()).unwrap())
+            .collect();
+        let mut slots = Vec::new();
+        for proxy in &proxies[..4] {
+            for _ in 0..16 {
+                slots.push(proxy.0.reserve().unwrap());
+            }
+            assert!(proxy.0.reserve().is_none());
+        }
+        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 64);
+        assert!(proxies[4].0.reserve().is_none());
+        drop(slots.pop());
+        let replacement = proxies[4].0.reserve().unwrap();
+        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 64);
+        drop(replacement);
+        drop(slots);
+        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 0);
+        let probes: Vec<_> = (0..4).map(|_| Permit::take(&PROBES, 4).unwrap()).collect();
+        assert!(Permit::take(&PROBES, 4).is_none());
+        drop(probes);
+        assert_eq!(PROBES.load(Ordering::SeqCst), 0);
+        assert!(
+            Limits {
+                max_connections: 17,
+                ..Limits::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    #[test]
+    fn stale_expiry_cannot_remove_a_renewed_gate() {
+        let proxy = Proxy::start(listening(), Limits::default()).unwrap();
+        proxy
+            .authorize(
+                vec!["127.0.0.1:23456".parse().unwrap()],
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let session = proxy.0.session().unwrap();
+        let generation = session.generation;
+        proxy
+            .renew(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        // Simulate a delayed expiry job that selected this generation before renewal.
+        proxy.0.expire(generation);
+        assert!(proxy.0.usable(&session));
+        *lock(&session.deadline) = Instant::now() - Duration::from_millis(1);
+        proxy.0.expire(generation);
+        assert!(proxy.0.session().is_none());
+    }
+    #[test]
+    fn old_generation_cleanup_does_not_close_new_generation_sockets() {
+        let proxy = Proxy::start(listening(), Limits::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        proxy
+            .authorize(vec!["127.0.0.1:23456".parse().unwrap()], deadline)
+            .unwrap();
+        let old = proxy.0.session().unwrap().generation;
+        proxy
+            .authorize(vec!["127.0.0.1:23456".parse().unwrap()], deadline)
+            .unwrap();
+        let current = proxy.0.session().unwrap().generation;
+        let pair = listening();
+        let mut client = connect(pair.local_addr().unwrap());
+        let (mut server, _) = pair.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        lock(&proxy.0.live).insert(
+            123,
+            Live {
+                client: server.try_clone().unwrap(),
+                backend: None,
+                generation: current,
+            },
+        );
+        proxy.0.shutdown_live(Some(old));
+        client.write_all(b"ok").unwrap();
+        let mut reply = [0; 2];
+        server.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ok");
     }
 }

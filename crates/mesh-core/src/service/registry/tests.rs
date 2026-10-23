@@ -1197,3 +1197,186 @@ fn a_valid_revoke_at_capacity_disables_selection_and_survives_restore() {
             .is_empty()
     );
 }
+
+#[test]
+fn endpoint_restriction_index_retains_expired_and_revoked_bindings() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let record = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30);
+    registry
+        .accept(record.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), vec![service]);
+    assert!(registry.endpoint_services(lab.b.id(), 8080).is_empty());
+    assert!(registry.endpoint_services(lab.a.id(), 22).is_empty());
+    let alias = make_definition(
+        &lab.owner,
+        [0x7e; 16],
+        8443,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 600,
+    );
+    let alias_service = Definition::decode_body(&alias.body).unwrap().service;
+    registry
+        .accept(alias.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(
+            instance(&lab.a, alias_service, [2; 16], &alias, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    let mut bindings = vec![service, alias_service];
+    bindings.sort();
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), bindings);
+    registry
+        .accept(
+            revocation(&lab.owner, 5, record.id().unwrap(), 1),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    registry.tick(WALL + 31, 31_000);
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL + 31, 31_000)
+            .is_empty()
+    );
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), bindings);
+}
+
+#[test]
+fn updated_instance_keeps_old_port_restriction_after_restore() {
+    let lab = lab();
+    let definition = make_definition(
+        &lab.owner,
+        [0x7d; 16],
+        8443,
+        &[delegate(&lab.a, 8080), delegate(&lab.a, 8081)],
+        1,
+        WALL + 600,
+    );
+    let service = Definition::decode_body(&definition.body).unwrap().service;
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    registry
+        .accept(
+            instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    registry.tick(WALL + 31, 31_000);
+    let updated = Record::signed(
+        &lab.a,
+        Claims {
+            kind: Kind::ServiceInstance,
+            network: NET,
+            issuer_revision: 1,
+            sequence: 2,
+            issued: WALL + 31,
+            not_before: WALL + 31,
+            expires: WALL + 61,
+        },
+        Instance {
+            service,
+            id: [1; 16],
+            definition: definition.id().unwrap(),
+            target: lab.a.id(),
+            target_port: 8081,
+            weight: 1,
+        }
+        .encode_body()
+        .unwrap(),
+    )
+    .unwrap();
+    registry
+        .accept(updated, &lab.members, WALL + 31, 31_000)
+        .unwrap();
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), vec![service]);
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8081), vec![service]);
+    let snapshot = registry.snapshot();
+    let mut restored =
+        Registry::restore(NET, &lab.members, snapshot.clone(), WALL + 31, 31_000).unwrap();
+    assert_eq!(restored.endpoint_services(lab.a.id(), 8080), vec![service]);
+    let candidates = restored.candidates(&service, &lab.members, WALL + 31, 31_000);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].port, 8081);
+    assert_eq!(restored.snapshot(), snapshot);
+}
+
+#[test]
+fn endpoint_binding_capacity_fails_closed_and_survives_restore() {
+    let lab = lab();
+    let mut registry = Registry::new(NET).unwrap();
+    for i in 1..=64 {
+        let delegates: Vec<_> = (0..8).map(|j| delegate(&lab.a, 10000 + j)).collect();
+        let definition = make_definition(&lab.owner, [i; 16], 8443, &delegates, 1, WALL + 600);
+        let service = Definition::decode_body(&definition.body).unwrap().service;
+        registry
+            .accept(definition.clone(), &lab.members, WALL, 0)
+            .unwrap();
+        for j in 0..8 {
+            registry
+                .accept(
+                    instance(
+                        &lab.a,
+                        service,
+                        [1; 16],
+                        &definition,
+                        10000 + j,
+                        u64::from(j) + 1,
+                        WALL + 30,
+                    ),
+                    &lab.members,
+                    WALL,
+                    0,
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(registry.bindings.len(), MAX_ENDPOINT_BINDINGS);
+    let definition = make_definition(
+        &lab.owner,
+        [1; 16],
+        8443,
+        &[delegate(&lab.a, 20000)],
+        2,
+        WALL + 600,
+    );
+    let service = Definition::decode_body(&definition.body).unwrap().service;
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    assert_eq!(
+        registry
+            .accept(
+                instance(&lab.a, service, [1; 16], &definition, 20000, 9, WALL + 30),
+                &lab.members,
+                WALL,
+                0
+            )
+            .unwrap(),
+        Apply::CapacityDenied
+    );
+    assert!(registry.unavailable());
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    let restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
+    assert!(restored.unavailable());
+    assert_eq!(restored.bindings.len(), MAX_ENDPOINT_BINDINGS);
+}

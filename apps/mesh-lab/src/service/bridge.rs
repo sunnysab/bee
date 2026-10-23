@@ -85,16 +85,16 @@ impl Bridge {
         }
     }
     /// Configuration/addresses/routes stay with the owned namespace harness, not this bridge.
-    pub fn pump(&mut self, node: &mut Node, now: u64) -> Result<()> {
+    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         let local = node_ips(node.id());
-        let mut addresses = BTreeMap::new();
+        let mut addresses = BTreeMap::from([(local.0, node.id()), (local.1, node.id())]);
         for (id, member) in &node.trust.members {
             if !member.data || node.check_member_lease(*id, now, true).is_err() {
                 continue;
             }
             let pair = node_ips(*id);
             for ip in [pair.0, pair.1] {
-                if addresses.insert(ip, *id).is_some() {
+                if addresses.insert(ip, *id).is_some_and(|old| old != *id) {
                     return Err(Error::Invalid("M6_NODE_IP_CONFLICT"));
                 }
             }
@@ -125,10 +125,12 @@ impl Bridge {
                 continue;
             }
             node.connect_mesh(peer)?;
-            if node.send_mesh(peer, flow, &packet, 8, now).is_ok() {
-                self.stats.sent += 1;
-            } else {
-                self.stats.dropped += 1;
+            match node.send_mesh(peer, flow, &packet, 8, now) {
+                Ok(_) => self.stats.sent += 1,
+                Err(error) => {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
             }
         }
         for _ in 0..32 {
@@ -146,6 +148,13 @@ impl Bridge {
             if node.check_member_lease(received.peer, now, true).is_err()
                 || (flow.source != peer.0 && flow.source != peer.1)
                 || (flow.destination != local.0 && flow.destination != local.1)
+            {
+                self.stats.dropped += 1;
+                continue;
+            }
+            if !node
+                .service_tcp_allowed(received.peer, flow.destination_port, wall, now)
+                .unwrap_or(false)
             {
                 self.stats.dropped += 1;
                 continue;

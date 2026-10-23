@@ -994,3 +994,234 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         0
     );
 }
+
+#[test]
+fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports() {
+    use mesh_core::service::registry::{Definition, Delegate, Instance, service_id};
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    for i in 0..3 {
+        lab.nodes[i]
+            .enable_service_plane(&lab.dir.join(format!("m6-rx-{i}")), true, WALL + 1, 1000)
+            .unwrap();
+    }
+    lab.pump(1000, 2000);
+    let (source, target) = (lab.nodes[1].id(), lab.nodes[2].id());
+    let namespace = [0x7b; 16];
+    let service = service_id(
+        lab.nodes[0].trust.network,
+        &lab.nodes[0].identity.public(),
+        &namespace,
+    );
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 8443,
+                delegates: vec![
+                    Delegate {
+                        node: target,
+                        port: 8080,
+                    },
+                    Delegate {
+                        node: target,
+                        port: 8081,
+                    },
+                ],
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    lab.nodes[2]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [2; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    lab.pump(2500, 3000);
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 3, 3000)
+            .unwrap()
+    );
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 22, WALL + 3, 3000)
+            .unwrap()
+    );
+    assert_eq!(
+        lab.nodes[1]
+            .service_proxy_plan(service, false, WALL + 3, 3000)
+            .unwrap()
+            .backends
+            .len(),
+        1
+    );
+    let receive = Key {
+        resource_kind: 1,
+        resource: service,
+        subject_kind: 1,
+        subject: target,
+        action: 3,
+        direction: 1,
+    };
+    let deny = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: receive,
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 3,
+            3000,
+        )
+        .unwrap();
+    lab.pump(3000, 3500);
+    assert!(
+        !lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 3, 3500)
+            .unwrap()
+    );
+    assert!(
+        lab.nodes[1]
+            .service_proxy_plan(service, false, WALL + 3, 3500)
+            .unwrap()
+            .backends
+            .is_empty()
+    );
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 22, WALL + 3, 3500)
+            .unwrap()
+    );
+    lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: receive,
+                effect: Effect::Allow,
+                parents: vec![deny],
+            },
+            u64::MAX,
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.pump(3500, 4000);
+    let connect = Key {
+        subject: source,
+        action: 1,
+        ..receive
+    };
+    let deny = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: connect,
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 4,
+            4000,
+        )
+        .unwrap();
+    lab.pump(4000, 4500);
+    assert!(
+        !lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 4, 4500)
+            .unwrap()
+    );
+    lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: connect,
+                effect: Effect::Allow,
+                parents: vec![deny],
+            },
+            u64::MAX,
+            WALL + 4,
+            4500,
+        )
+        .unwrap();
+    lab.pump(4500, 5000);
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 5, 5000)
+            .unwrap()
+    );
+    lab.nodes[2]
+        .stop_service_publication(service, [2; 16])
+        .unwrap();
+    lab.pump(5000, 40_000);
+    assert!(
+        !lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 40, 40_000)
+            .unwrap()
+    );
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 22, WALL + 40, 40_000)
+            .unwrap()
+    );
+    lab.nodes[2]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [2; 16],
+                definition,
+                target,
+                target_port: 8081,
+                weight: 1,
+            },
+            WALL + 40,
+            40_000,
+        )
+        .unwrap();
+    lab.pump(40_000, 41_000);
+    assert!(
+        !lab.nodes[2]
+            .service_tcp_allowed(source, 8080, WALL + 41, 41_000)
+            .unwrap()
+    );
+    assert!(
+        lab.nodes[2]
+            .service_tcp_allowed(source, 8081, WALL + 41, 41_000)
+            .unwrap()
+    );
+    let node = &mut lab.nodes[2];
+    drop(node.service_plane.take());
+    let enrollment = node.enrollment.as_ref().unwrap();
+    node.service_plane = Some(
+        Plane::open(
+            &lab.dir.join("m6-rx-2"),
+            &enrollment.members,
+            node.id(),
+            enrollment.roots.clone(),
+            false,
+            WALL + 41,
+            41_000,
+        )
+        .unwrap(),
+    );
+    assert!(
+        !node
+            .service_tcp_allowed(source, 8080, WALL + 41, 41_000)
+            .unwrap()
+    );
+    assert!(
+        node.service_tcp_allowed(source, 8081, WALL + 41, 41_000)
+            .unwrap()
+    );
+}
