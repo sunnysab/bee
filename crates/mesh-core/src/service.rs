@@ -5,6 +5,9 @@
 //! semantics, or the meaning of the body, and never return an "authorized" result.
 //! Replay floors, issuer revision anchoring, revocation tombstones and renewal belong
 //! to the M6 store, not to this codec. Typed body validation belongs to the M6-01 policy/registry layer.
+pub mod grant;
+pub mod policy;
+
 use crate::identity::Identity;
 use crate::{Error, NetworkId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
