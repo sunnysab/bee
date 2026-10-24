@@ -101,6 +101,21 @@ fn device_name(name: &str) -> Result<CString> {
 }
 
 fn check_device(fd: RawFd, name: &CString, expected_index: u32) -> Result<()> {
+    let (actual, length, index) = observe_device(fd, name)?;
+    require(
+        actual.get(..length) == Some(name.as_bytes_with_nul()),
+        "NATIVE_SOCKET_DEVICE",
+    )?;
+    require(index == expected_index, "NATIVE_SOCKET_DEVICE_INDEX")
+}
+
+fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], usize, u32)> {
+    #[cfg(test)]
+    if let Some((name, index)) = socket_test::device(fd) {
+        let mut actual = [0; libc::IFNAMSIZ];
+        actual[..name.len()].copy_from_slice(&name);
+        return Ok((actual, name.len(), index));
+    }
     let mut actual = [0u8; libc::IFNAMSIZ];
     let mut length = actual.len() as libc::socklen_t;
     // SAFETY: actual and length are writable and describe the entire output buffer.
@@ -126,7 +141,7 @@ fn check_device(fd: RawFd, name: &CString, expected_index: u32) -> Result<()> {
     if index == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    require(index == expected_index, "NATIVE_SOCKET_DEVICE_INDEX")
+    Ok((actual, length as usize, index))
 }
 
 fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
@@ -184,6 +199,8 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
     let result = (|| {
         permit.check()?;
         let local = socket.local_addr()?;
+        #[cfg(test)]
+        let local = socket_test::local(socket).unwrap_or(local);
         let interface = interface(permit, local)?;
         check_device(
             socket.as_raw_fd(),
@@ -225,6 +242,10 @@ pub(crate) fn send_udp(
     }
     permit.core().charge_bytes(bytes.len())?;
     charge_control(permit, bytes)?;
+    #[cfg(test)]
+    if let Some(result) = socket_test::send(socket, bytes) {
+        return result;
+    }
     Ok(socket.send_to(bytes, remote)?)
 }
 
@@ -234,12 +255,195 @@ pub(crate) fn recv_udp(
     buffer: &mut [u8],
 ) -> Result<(usize, SocketAddr)> {
     let local = check_udp_socket(permit, socket)?;
-    let (n, remote) = socket.recv_from(buffer)?;
+    #[cfg(test)]
+    let received = socket_test::recv(socket, buffer);
+    #[cfg(not(test))]
+    let received: Option<Result<(usize, SocketAddr)>> = None;
+    let (n, remote) = match received {
+        Some(result) => result?,
+        None => socket.recv_from(buffer)?,
+    };
     permit.core().charge_bytes(n)?;
     permit.core().check_accept(Protocol::Udp, local, remote)?;
     permit.core().check_endpoint(Protocol::Udp, remote)?;
     charge_control(permit, &buffer[..n])?;
     Ok((n, remote))
+}
+
+#[cfg(test)]
+pub(crate) mod socket_test {
+    use super::*;
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        Name,
+        Index,
+        EmptyReadback,
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Io {
+        pub(crate) sendto: usize,
+        pub(crate) recvfrom: usize,
+    }
+    struct Entry {
+        identity: (u64, u64),
+        local: SocketAddr,
+    }
+    pub(crate) struct State {
+        entries: Vec<Entry>,
+        pub(crate) fault: Option<Fault>,
+        pub(crate) consumed: usize,
+        pub(crate) injection_attempts: usize,
+        pub(crate) observations: usize,
+        pub(crate) io: Io,
+        pub(crate) queue: VecDeque<(Vec<u8>, SocketAddr)>,
+    }
+    thread_local! {
+        static ACTIVE: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn identity(fd: RawFd) -> (u64, u64) {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: stat points to writable storage and fstat does not retain it.
+        assert_eq!(unsafe { libc::fstat(fd, stat.as_mut_ptr()) }, 0);
+        // SAFETY: successful fstat initialized the entire structure.
+        let stat = unsafe { stat.assume_init() };
+        (stat.st_dev, stat.st_ino)
+    }
+    fn matches(state: &State, fd: RawFd) -> bool {
+        let identity = identity(fd);
+        state.entries.iter().any(|entry| entry.identity == identity)
+    }
+    pub(crate) fn with<T>(
+        identities: Vec<(u64, u64)>,
+        local: SocketAddr,
+        operation: impl FnOnce(Rc<RefCell<State>>) -> T,
+    ) -> T {
+        let state = Rc::new(RefCell::new(State {
+            entries: identities
+                .into_iter()
+                .map(|identity| Entry { identity, local })
+                .collect(),
+            fault: None,
+            consumed: 0,
+            injection_attempts: 0,
+            observations: 0,
+            io: Io::default(),
+            queue: VecDeque::new(),
+        }));
+        ACTIVE.with(|active| assert!(active.borrow_mut().replace(state.clone()).is_none()));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACTIVE.with(|active| {
+                    active.borrow_mut().take();
+                });
+            }
+        }
+        let _reset = Reset;
+        operation(state)
+    }
+    impl State {
+        pub(crate) fn inject(&mut self, fault: Fault) {
+            self.injection_attempts += 1;
+            if let Some(current) = self.fault {
+                assert_eq!(
+                    current, fault,
+                    "repeated injection must preserve the original fault"
+                );
+                return;
+            }
+            self.fault = Some(fault);
+            self.io = Io::default();
+        }
+    }
+    #[test]
+    fn repeated_injection_preserves_fault_phase_io_and_consumption() {
+        with(Vec::new(), "192.0.2.1:49001".parse().unwrap(), |state| {
+            let mut state = state.borrow_mut();
+            state.inject(Fault::Index);
+            state.io = Io {
+                sendto: 1,
+                recvfrom: 2,
+            };
+            state.consumed = 3;
+            state.inject(Fault::Index);
+            assert_eq!(
+                state.io,
+                Io {
+                    sendto: 1,
+                    recvfrom: 2
+                }
+            );
+            assert_eq!(state.consumed, 3);
+            assert_eq!(state.injection_attempts, 2);
+        });
+    }
+    pub(super) fn local(socket: &UdpSocket) -> Option<SocketAddr> {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let state = active.as_ref()?.borrow();
+            let identity = identity(socket.as_raw_fd());
+            state
+                .entries
+                .iter()
+                .find(|entry| entry.identity == identity)
+                .map(|entry| entry.local)
+        })
+    }
+    pub(super) fn device(fd: RawFd) -> Option<(Vec<u8>, u32)> {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let mut state = active.as_ref()?.borrow_mut();
+            if !matches(&state, fd) {
+                return None;
+            }
+            state.observations += 1;
+            let mut name = b"unit-native\0".to_vec();
+            let mut index = 2;
+            if let Some(fault) = state.fault {
+                state.consumed += 1;
+                match fault {
+                    Fault::Name => name = b"other-device\0".to_vec(),
+                    Fault::Index => index += 1,
+                    Fault::EmptyReadback => name.clear(),
+                }
+            }
+            Some((name, index))
+        })
+    }
+    pub(super) fn send(socket: &UdpSocket, bytes: &[u8]) -> Option<Result<usize>> {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let mut state = active.as_ref()?.borrow_mut();
+            if !matches(&state, socket.as_raw_fd()) {
+                return None;
+            }
+            state.io.sendto += 1;
+            Some(Ok(bytes.len()))
+        })
+    }
+    pub(super) fn recv(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+    ) -> Option<Result<(usize, SocketAddr)>> {
+        ACTIVE.with(|active| {
+            let active = active.borrow();
+            let mut state = active.as_ref()?.borrow_mut();
+            if !matches(&state, socket.as_raw_fd()) {
+                return None;
+            }
+            state.io.recvfrom += 1;
+            Some(match state.queue.pop_front() {
+                Some((bytes, remote)) => {
+                    assert!(bytes.len() <= buffer.len());
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                    Ok((bytes.len(), remote))
+                }
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock).into()),
+            })
+        })
+    }
 }
 
 #[cfg(test)]

@@ -172,11 +172,9 @@ impl Labels {
     /// Invalidating authorization stops DATA immediately, without freeing its slot.
     pub fn revoke(&mut self, label: u16, now: u64) -> Result<()> {
         self.release(label, now)?;
-        self.slots[label as usize]
-            .as_mut()
-            .expect("checked")
-            .binding
-            .lease_until = now;
+        let slot = self.slots[label as usize].as_mut().expect("checked");
+        slot.binding.lease_until = now;
+        slot.auth = None;
         Ok(())
     }
     pub fn reap(&mut self, now: u64) {
@@ -479,6 +477,60 @@ mod tests {
         frame.extend([0x55; 16]);
         frame.extend(key.tag([3; 16], 1, &frame).unwrap());
         (labels, key, frame)
+    }
+
+    #[test]
+    fn revoked_label_drops_auth_without_reusing_its_slot_or_replay_owner() {
+        let (mut labels, key, frame) = hop_label();
+        let weak = Arc::downgrade(&key);
+        let policy = RelayPolicy {
+            allow_relay: true,
+            live_neighbors: [[4; 32]].into(),
+        };
+        let ingress = Ingress {
+            network: [1; 32],
+            peer: [2; 32],
+            require_hop_auth: true,
+        };
+        labels.release(100, 0).unwrap();
+        labels
+            .receive(ingress, &mut frame.clone(), 0, &policy)
+            .unwrap();
+        assert!(
+            labels.slots[100].as_ref().unwrap().auth.is_some(),
+            "graceful drain retains its replay owner"
+        );
+        labels.revoke(100, 1).unwrap();
+        assert!(
+            labels.slots[100].as_ref().unwrap().auth.is_none(),
+            "revocation must drop key and replay allocations"
+        );
+        let retired = labels.get(100).unwrap();
+        assert_eq!(
+            (
+                retired.path,
+                retired.generation,
+                retired.state,
+                retired.lease_until
+            ),
+            ([3; 16], 1, State::Draining, 1)
+        );
+        assert_eq!(labels.occupied(), 1);
+        assert!(labels.activate(100, [3; 16], 1, 1).is_err());
+        assert!(labels.refresh(100, 60, 1).is_err());
+        assert!(labels.authenticate(100, Arc::clone(&key)).is_err());
+        assert!(
+            labels
+                .receive(ingress, &mut frame.clone(), 1, &policy)
+                .is_err()
+        );
+        labels.revoke(100, 1).unwrap();
+        drop(key);
+        assert!(
+            weak.upgrade().is_none(),
+            "retired label must not retain a HopKey"
+        );
+        assert_ne!(labels.allocate(binding()).unwrap(), 100);
     }
 
     #[test]

@@ -1,0 +1,836 @@
+//! Gate A: real loopback protocol state followed by explicitly synthetic OS/device facts.
+//! The memory syscall boundary is not physical I/O or a kernel device-unbind experiment.
+use super::*;
+use crate::native::socket_test::{self, Fault, Io, State};
+use serde_json::{Value, json};
+use std::{cell::RefCell, os::fd::AsRawFd, rc::Rc, time::Instant};
+
+struct Fixture {
+    nodes: Vec<Node>,
+    paths: [PathId; 3],
+    request: Vec<u8>,
+    ready: Vec<u8>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut nodes = experiment::setup_hop(4, &[(0, 1), (1, 3), (0, 2), (2, 3)], false).unwrap();
+        experiment::session(&mut nodes, 0, 3, 0).unwrap();
+        let hops = [0, 1, 3].map(|i| nodes[i].id()).to_vec();
+        let first = nodes[0].install(hops, 60, experiment::WALL, 0).unwrap();
+        assert!(!nodes[0].is_active(first, 0));
+        let request = nodes[0]
+            .pending
+            .values()
+            .find_map(|p| {
+                let e =
+                    Envelope::decode(&p.packet.bytes, &nodes[0].trust, experiment::WALL).ok()?;
+                matches!(e.payload, Payload::Request(ref r) if r.path == first)
+                    .then(|| p.packet.bytes.clone())
+            })
+            .expect("real signed PATH_REQUEST");
+        experiment::pump(&mut nodes, 0).unwrap();
+        assert!(nodes[0].is_active(first, 0));
+        let ready = nodes[3]
+            .responses
+            .values()
+            .flat_map(|cached| &cached.output)
+            .find_map(|p| {
+                let e = Envelope::decode(&p.bytes, &nodes[0].trust, experiment::WALL).ok()?;
+                matches!(e.payload, Payload::Ready { path, .. } if path == first)
+                    .then(|| p.bytes.clone())
+            })
+            .expect("real signed PATH_READY");
+        let second = experiment::path(&mut nodes, &[0, 2, 3], 0).unwrap();
+        let reverse = experiment::path(&mut nodes, &[3, 1, 0], 0).unwrap();
+        let packet = experiment::ipv4(b"real authenticated inbox before synthetic OS attachment");
+        nodes[3].send_ip(reverse, &packet, 2, None, 0).unwrap();
+        experiment::pump(&mut nodes, 0).unwrap();
+        assert_eq!(nodes[0].inbox.front().unwrap().packet, packet);
+        for node in &nodes {
+            assert!(node.paths.active_count() > 0);
+            assert!(
+                node.paths
+                    .labels
+                    .bindings()
+                    .any(|(_, b)| b.state == LabelState::Active)
+            );
+            assert!(!node.hop_keys.is_empty());
+            assert!(node.handshakes.is_empty());
+        }
+        assert!(!nodes[0].sessions.is_empty() && !nodes[3].sessions.is_empty());
+        assert!(
+            nodes[1].sessions.is_empty(),
+            "transit must not own E2E keys"
+        );
+        Self {
+            nodes,
+            paths: [first, second, reverse],
+            request,
+            ready,
+        }
+    }
+}
+
+fn snapshot(node: &Node) -> Value {
+    let r = node.resources();
+    json!({
+        "native_some": node.native.is_some(), "sockets": node.sockets.len(),
+        "neighbors": r.neighbors, "ready_neighbors": node.hop_preferred.len(),
+        "active_paths": node.paths.active_count(), "path_tombstones_and_live": r.paths,
+        "live_labels": node.paths.labels.bindings().filter(|(_, b)|
+            b.state == LabelState::Active && b.lease_until > 0).count(),
+        "retained_label_slots": r.labels, "sessions": r.sessions, "hop_epochs": r.hop_epochs,
+        "pending": r.pending, "responses": r.responses, "inbox": r.inbox,
+        "retained_packet_bytes": r.retained_packet_bytes,
+        "reassembly_groups": r.reassembly_groups, "reassembly_reserved_bytes": r.reassembly_reserved_bytes,
+        "label_limiters": r.label_limiters,
+        "controller": node.mesh_controller_resources().map(|c| json!({
+            "targets": c.targets, "managed_paths": c.managed_paths, "ready_paths": c.ready_paths,
+        })),
+    })
+}
+
+// Only the synthetic tuple observations change here. Noise keys, paths, Labels and replay stay real.
+fn synthetic<T>(
+    node: &mut Node,
+    publics: &[[u8; 32]],
+    operation: impl FnOnce(&mut Node, Rc<RefCell<State>>) -> T,
+) -> T {
+    let hop_keys: Vec<_> = node
+        .hop_keys
+        .values()
+        .flat_map(|session| [&session.send, &session.receive])
+        .map(std::sync::Arc::downgrade)
+        .collect();
+    assert!(!hop_keys.is_empty());
+    permit::tests::with_synthetic_native(node, publics, |node| {
+        for (index, public) in publics.iter().enumerate() {
+            let peer = mesh_core::identity::node_id(public);
+            let remote: SocketAddr = format!("192.0.2.{}:49000", index + 3).parse().unwrap();
+            if let Some(neighbor) = node.neighbors.get_mut(&peer) {
+                let until = *neighbor.validated.values().max().expect("real READY tuple");
+                neighbor.configured = BTreeSet::from([remote]);
+                neighbor.endpoints = BTreeMap::from([(remote, until)]);
+                neighbor.validated = BTreeMap::from([((0, remote), until)]);
+                neighbor.mtus.clear();
+            }
+            for pending in node.pending.values_mut().filter(|p| p.packet.next == peer) {
+                pending.packet.address = remote;
+            }
+        }
+        let identities = node
+            .sockets
+            .iter()
+            .map(|s| socket_test::identity(s.as_raw_fd()))
+            .collect();
+        let mut observer = std::rc::Weak::new();
+        let result = socket_test::with(identities, "192.0.2.1:49001".parse().unwrap(), |state| {
+            observer = Rc::downgrade(&state);
+            assert!(node.native.as_ref().unwrap().check().is_ok());
+            for socket in &node.sockets {
+                assert!(native::check_udp_socket(node.native.as_ref().unwrap(), socket).is_ok());
+            }
+            operation(node, state)
+        });
+        assert!(
+            observer.upgrade().is_none(),
+            "observer, memory syscall queue and spy must be dropped"
+        );
+        assert!(
+            hop_keys.iter().all(|key| key.upgrade().is_none()),
+            "no retired Label may retain a Neighbor HopKey"
+        );
+        result
+    })
+}
+
+fn pending_refresh(node: &mut Node, path: PathId, wall: u64, now: u64) {
+    let route = node.paths.route(path, now / 1000).unwrap();
+    node.sign_packet(
+        route.next,
+        route.peer,
+        &Payload::Refresh {
+            path,
+            generation: route.generation,
+            lease: 60,
+        },
+        wall,
+        now,
+        None,
+    )
+    .unwrap();
+    assert!(!node.pending.is_empty());
+}
+
+fn positive(node: &mut Node, state: &Rc<RefCell<State>>, path: PathId, now: u64) -> Vec<u8> {
+    let route = node.paths.route(path, now / 1000).unwrap();
+    let frame = node
+        .send_ip(
+            path,
+            &experiment::ipv4(b"memory syscall positive control"),
+            2,
+            None,
+            now,
+        )
+        .unwrap();
+    let remote = node.endpoint(route.next, now, None).unwrap();
+    state.borrow_mut().queue.push_back((frame.clone(), remote));
+    let mut buffer = [0; 2048];
+    let result =
+        native::recv_udp(node.native.as_ref().unwrap(), &node.sockets[0], &mut buffer).unwrap();
+    assert_eq!(result, (frame.len(), remote));
+    assert_eq!(&buffer[..result.0], frame.as_slice());
+    assert!(state.borrow().io.sendto > 0 && state.borrow().io.recvfrom > 0);
+    assert_eq!(state.borrow().consumed, 0);
+    assert!(
+        node.native
+            .as_ref()
+            .unwrap()
+            .core()
+            .remaining()
+            .unwrap()
+            .as_secs()
+            > 0
+    );
+    frame
+}
+
+fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u64) {
+    assert!(node.native.is_some(), "never fall back to Lab");
+    assert!(matches!(
+        node.native.as_ref().unwrap().check(),
+        Err(Error::Invalid("NATIVE_CLOSED"))
+    ));
+    assert_eq!(node.native_depth, 0);
+    assert!(node.sockets.is_empty() && node.tls.is_empty());
+    assert!(node.enrollment.is_none() && node.service_plane.is_none());
+    assert!(node.pending.is_empty() && node.responses.is_empty());
+    assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
+    assert!(node.preferred.is_empty() && node.hop_preferred.is_empty());
+    assert!(node.neighbors.is_empty() && node.routes.is_empty());
+    assert!(node.handshakes.is_empty() && node.challenges.is_empty());
+    assert!(node.inbox.is_empty() && node.source_paths.is_empty());
+    assert_eq!(node.resources().retained_packet_bytes, 0);
+    assert_eq!(node.resources().reassembly_groups, 0);
+    assert_eq!(node.resources().reassembly_reserved_bytes, 0);
+    assert!(node.label_rates.is_empty());
+    assert_eq!(node.paths.active_count(), 0);
+    assert!(
+        node.paths.path_count() > 0,
+        "bounded anti-replay tombstones must remain"
+    );
+    for path in paths {
+        if node.paths.contains_path(*path) {
+            assert_eq!(node.paths.phase(*path), Some(mesh_path::Phase::Dead));
+            assert!(node.paths.route(*path, now / 1000).is_err());
+        }
+        assert!(!node.is_active(*path, now));
+        assert!(node.path_transport(*path, false, now).is_err());
+    }
+    let labels: Vec<_> = node
+        .paths
+        .labels
+        .bindings()
+        .map(|(label, binding)| (label, binding.clone()))
+        .collect();
+    for (label, binding) in labels {
+        assert_ne!(binding.state, LabelState::Active);
+        assert!(binding.lease_until <= now / 1000);
+        assert!(label != 0);
+        assert!(
+            node.paths
+                .labels
+                .refresh(label, u64::MAX, now / 1000)
+                .is_err()
+        );
+        assert!(
+            node.paths
+                .labels
+                .activate(label, binding.path, binding.generation, now / 1000)
+                .is_err()
+        );
+    }
+    for (fd, identity) in fds {
+        match std::fs::read_link(format!("/proc/self/fd/{fd}")) {
+            Ok(target) => {
+                assert_ne!(
+                    target,
+                    std::path::PathBuf::from(format!("socket:[{}]", identity.1))
+                );
+                assert_ne!(
+                    socket_test::identity(*fd),
+                    *identity,
+                    "a reused FD must not own the retired socket inode"
+                );
+            }
+            Err(_) => {
+                // SAFETY: F_GETFD has no pointer/third argument; the former descriptor is closed.
+                assert_eq!(unsafe { libc::fcntl(*fd, libc::F_GETFD) }, -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EBADF)
+                );
+            }
+        }
+    }
+    assert!(node.poll(experiment::WALL, now).is_err());
+}
+fn fds(node: &Node) -> Vec<(i32, (u64, u64))> {
+    node.sockets
+        .iter()
+        .map(|s| (s.as_raw_fd(), socket_test::identity(s.as_raw_fd())))
+        .collect()
+}
+fn evidence(
+    case: &str,
+    before: Value,
+    control: Io,
+    state: &State,
+    after: Value,
+    decision: &str,
+) -> Value {
+    assert!(
+        state.consumed > 0,
+        "fault must be consumed, not an unrelated rejection"
+    );
+    assert_eq!(state.io, Io::default(), "no syscall boundary after fault");
+    json!({
+        "case_id": case, "before": before,
+        "injection": {"source": "private_owned_socket_synthetic_device_observation", "fault": format!("{:?}", state.fault), "consumed": state.consumed,
+            "attempts": state.injection_attempts,
+            "observations": state.observations, "permit_tuple_member_deadline_budget_valid": true},
+        "decision": decision, "rejection_code": "NATIVE_CLOSED",
+        "io": {"boundary": "memory_syscall_spy_not_physical_io", "control_sendto": control.sendto,
+            "control_recvfrom": control.recvfrom, "fault_sendto": state.io.sendto, "fault_recvfrom": state.io.recvfrom,
+            "fault_tls_flush": 0, "tls_present": false},
+        "after": after,
+        "cleanup": {"owned_fd_inode_gone": true, "sdk_packet_queues_reclaimed": true,
+            "synchronous_poll_no_async_tasks": true, "label_quarantine_and_path_tombstones_retained": true},
+    })
+}
+fn emit(mut evidence: Value, start: Instant) {
+    assert!(
+        start.elapsed().as_secs_f64() < 5.0,
+        "case exceeded five-second budget"
+    );
+    evidence["cleanup"]["observer_and_spy_dropped"] = json!(true);
+    evidence["cleanup"]["hop_keys_reclaimed"] = json!(true);
+    evidence["cleanup"]["elapsed_ms"] = json!(start.elapsed().as_millis());
+    println!("DEVICE_FAULT_EVIDENCE{}", evidence);
+}
+
+#[test]
+fn a01_ready_device_loss_retires_ready_paths() {
+    let start = Instant::now();
+    let mut f = Fixture::new();
+    let publics = [
+        f.nodes[1].identity.public(),
+        f.nodes[2].identity.public(),
+        f.nodes[3].identity.public(),
+    ];
+    let paths = f.paths;
+    let node = &mut f.nodes[0];
+    pending_refresh(node, paths[0], experiment::WALL, 0);
+    let before = snapshot(node);
+    let fds = fds(node);
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["active_paths"].as_u64().unwrap() > 0);
+        assert!(node.path_transport(paths[0], false, 0).is_ok());
+        assert!(node.path_transport(paths[1], false, 0).is_ok());
+        positive(node, &state, paths[0], 0);
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        let shared = node.native.as_ref().unwrap().clone();
+        state.borrow_mut().inject(Fault::EmptyReadback);
+        assert!(node.poll(experiment::WALL, 0).is_err());
+        assert!(shared.check().is_err());
+        retired(node, &fds, &paths, 0);
+        evidence(
+            "A01",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "poll_rejected_ready_device_loss",
+        )
+    });
+    emit(record, start);
+}
+
+#[test]
+fn a02_send_fails_before_sendto_and_closes_shared_permit() {
+    let start = Instant::now();
+    let mut f = Fixture::new();
+    let publics = [
+        f.nodes[1].identity.public(),
+        f.nodes[2].identity.public(),
+        f.nodes[3].identity.public(),
+    ];
+    let paths = f.paths;
+    let node = &mut f.nodes[0];
+    pending_refresh(node, paths[0], experiment::WALL, 0);
+    let before = snapshot(node);
+    let fds = fds(node);
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["active_paths"].as_u64().unwrap() > 0);
+        positive(node, &state, paths[0], 0);
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        let shared = node.native.as_ref().unwrap().clone();
+        state.borrow_mut().inject(Fault::Name);
+        let error = node
+            .send_ip(paths[0], &experiment::ipv4(b"denied"), 2, None, 0)
+            .unwrap_err();
+        assert!(matches!(error, Error::Invalid("NATIVE_CLOSED")));
+        assert!(shared.check().is_err());
+        retired(node, &fds, &paths, 0);
+        evidence(
+            "A02",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "send_rejected_before_sendto",
+        )
+    });
+    emit(record, start);
+}
+
+#[test]
+fn a03_cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
+    let start = Instant::now();
+    let mut f = Fixture::new();
+    let paths = f.paths;
+    let publics = [
+        f.nodes[1].identity.public(),
+        f.nodes[2].identity.public(),
+        f.nodes[3].identity.public(),
+    ];
+    // Keep a genuine partial reassembly and a second encrypted fragment in the kernel queue.
+    let fragments = f.nodes[3]
+        .send_packet(paths[2], &experiment::ipv4(&[7; 1500]), 2, None, 0)
+        .unwrap();
+    assert!(fragments.len() > 1);
+    f.nodes[1].poll(experiment::WALL, 0).unwrap();
+    let node = &mut f.nodes[0];
+    let mut peek = [0; 2048];
+    let (first_len, remote) = node.recv_udp_checked(0, &mut peek).unwrap();
+    node.datagram_at(0, remote, &mut peek[..first_len], experiment::WALL, 0, true)
+        .unwrap();
+    assert!(node.resources().reassembly_groups > 0);
+    assert!(node.resources().reassembly_reserved_bytes > 0);
+    assert!(!node.label_rates.is_empty());
+    let (queued, _) = node.sockets[0].peek_from(&mut peek).unwrap();
+    assert!(queued > 0);
+    assert_eq!(classify(&peek[..queued]), FrameKind::Data);
+    assert!(!node.inbox.is_empty());
+    pending_refresh(node, paths[0], experiment::WALL, 0);
+    let before = snapshot(node);
+    let bound = node.addresses().unwrap()[0];
+    let fds = fds(node);
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["inbox"].as_u64().unwrap() > 0);
+        assert!(before["reassembly_groups"].as_u64().unwrap() > 0);
+        assert!(before["label_limiters"].as_u64().unwrap() > 0);
+        let frame = positive(node, &state, paths[0], 0);
+        let remote = node
+            .endpoint(node.paths.route(paths[0], 0).unwrap().next, 0, None)
+            .unwrap();
+        state.borrow_mut().queue.push_back((frame, remote));
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        state.borrow_mut().inject(Fault::Index);
+        assert!(
+            node.receive_ip().is_none(),
+            "cached receive must check device before pop"
+        );
+        assert!(
+            !state.borrow().queue.is_empty(),
+            "recvfrom must not consume the spy queue"
+        );
+        retired(node, &fds, &paths, 0);
+        evidence(
+            "A03",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "cached_receive_denied_before_pop_or_recvfrom",
+        )
+    });
+    let replacement = UdpSocket::bind(bound).unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    assert_eq!(
+        replacement.recv_from(&mut peek).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    drop(replacement);
+    emit(record, start);
+}
+
+#[test]
+fn a04_transit_installer_and_inbound_labels_retire_without_network_abort() {
+    let start = Instant::now();
+    let mut f = Fixture::new();
+    let paths = f.paths;
+    let publics = [f.nodes[0].identity.public(), f.nodes[3].identity.public()];
+    let node = &mut f.nodes[1];
+    assert!(node.sessions.is_empty());
+    assert!(node.paths.labels.bindings().count() >= 2);
+    // A real signed probe with an ACK/retry obligation, not an invented empty transaction.
+    let peer = fds(node);
+    let next = mesh_core::identity::node_id(&publics[0]);
+    node.sign_packet(
+        next,
+        next,
+        &Payload::Probe {
+            id: [41; 16],
+            path: [0; 16],
+            challenge: [42; 16],
+            candidate: 0,
+        },
+        experiment::WALL,
+        0,
+        None,
+    )
+    .unwrap();
+    assert!(!node.pending.is_empty());
+    let before = snapshot(node);
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["live_labels"].as_u64().unwrap() >= 2);
+        let permit = node.native.as_ref().unwrap();
+        let remote = node.endpoint(next, 0, None).unwrap();
+        // Reuse a real signed frame only as bytes at the syscall boundary; no physical send.
+        let bytes = node.pending.values().next().unwrap().packet.bytes.clone();
+        native::send_udp(permit, &node.sockets[0], Some(next), remote, &bytes).unwrap();
+        state.borrow_mut().queue.push_back((bytes, remote));
+        native::recv_udp(permit, &node.sockets[0], &mut [0; 2048]).unwrap();
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        state.borrow_mut().inject(Fault::EmptyReadback);
+        assert!(node.poll(experiment::WALL, 0).is_err());
+        retired(node, &peer, &paths, 0);
+        assert!(
+            node.paths.labels.bindings().count() >= 2,
+            "quarantine slots must remain bounded and occupied"
+        );
+        evidence(
+            "A04",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "transit_all_paths_and_labels_revoked_without_abort_io",
+        )
+    });
+    emit(record, start);
+}
+
+#[test]
+fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
+    let start = Instant::now();
+    let mut f = Fixture::new();
+    let paths = f.paths;
+    let old_ready = Envelope::decode(&f.ready, &f.nodes[0].trust, experiment::WALL).unwrap();
+    let old_request = Envelope::decode(&f.request, &f.nodes[0].trust, experiment::WALL).unwrap();
+    let mut changed_generation = old_ready.payload.clone();
+    if let Payload::Ready { generation, .. } = &mut changed_generation {
+        *generation += 1;
+    }
+    let target = &mut f.nodes[3];
+    let newer_ready_bytes = target
+        .signer
+        .encode(
+            &target.identity,
+            target.trust.network,
+            old_ready.recipient,
+            &changed_generation,
+            experiment::WALL,
+        )
+        .unwrap();
+    let newer_ready =
+        Envelope::decode(&newer_ready_bytes, &target.trust, experiment::WALL).unwrap();
+    let publics = [
+        f.nodes[1].identity.public(),
+        f.nodes[2].identity.public(),
+        f.nodes[3].identity.public(),
+    ];
+    let node = &mut f.nodes[0];
+    pending_refresh(node, paths[0], experiment::WALL, 0);
+    let before = snapshot(node);
+    let descriptors = fds(node);
+    let links = node.links(0);
+    let epochs = node.epochs();
+    let trust = node.trust.clone();
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["active_paths"].as_u64().unwrap() > 0);
+        positive(node, &state, paths[0], 0);
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        state.borrow_mut().inject(Fault::Name);
+        assert!(node.poll(experiment::WALL, 0).is_err());
+        retired(node, &descriptors, &paths, 0);
+        let access = Access {
+            trust: &trust,
+            neighbors: &links,
+            epochs: &epochs,
+        };
+        assert!(
+            node.paths
+                .handle(
+                    &old_ready,
+                    links
+                        .keys()
+                        .copied()
+                        .find(|p| *p == mesh_core::identity::node_id(&publics[0]))
+                        .unwrap(),
+                    0,
+                    &access
+                )
+                .is_err()
+        );
+        assert!(
+            !node
+                .replay
+                .check(&old_ready, &f.ready, experiment::WALL)
+                .unwrap(),
+            "device retirement must retain control replay"
+        );
+        assert!(
+            node.paths
+                .handle(
+                    &newer_ready,
+                    mesh_core::identity::node_id(&publics[0]),
+                    0,
+                    &access
+                )
+                .is_err()
+        );
+        if let Payload::Request(request) = old_request.payload.clone() {
+            let count = node.paths.path_count();
+            assert!(
+                node.paths
+                    .start(request.clone(), 0, &access)
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut newer = request;
+            newer.generation += 1;
+            assert!(node.paths.start(newer, 0, &access).is_err());
+            assert_eq!(node.paths.path_count(), count);
+        } else {
+            panic!("expected captured PATH_REQUEST");
+        }
+        // Durable sequence reservations may reopen, but are never a transport capability.
+        let dir = std::env::temp_dir().join(format!("mesh-gate-a05-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let file = dir.join("sequence");
+        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
+        let burned = journal.reserve(32).unwrap();
+        drop(journal);
+        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
+        let fresh = journal.reserve(32).unwrap();
+        assert_eq!(fresh.start, burned.end);
+        node.signer = ControlSender::with_sequence_range(fresh).unwrap();
+        assert!(
+            node.send_ip(paths[0], &experiment::ipv4(b"late"), 2, None, 0)
+                .is_err()
+        );
+        assert!(
+            node.install(vec![node.id(), old_ready.origin], 60, experiment::WALL, 0)
+                .is_err()
+        );
+        retired(node, &descriptors, &paths, 0);
+        evidence(
+            "A05",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "late_protocol_and_fresh_journal_reservations_do_not_restore_capability",
+        )
+    });
+    emit(record, start);
+}
+
+#[test]
+fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
+    let start = Instant::now();
+    let mut lab = autonomy::tests::Lab::with_relay_data(3, false);
+    let a = lab.nodes[1].id();
+    let b = lab.nodes[2].id();
+    lab.nodes[1].connect_mesh(b).unwrap();
+    lab.nodes[2].connect_mesh(a).unwrap();
+    // Stop protocol setup at the required READY state, not after unrelated gossip churn.
+    let mut ready_at = None;
+    for now in (0..=10_000).step_by(200) {
+        for _ in 0..4 {
+            for node in &mut lab.nodes {
+                node.poll(1000 + now / 1000, now).unwrap();
+            }
+        }
+        if lab.nodes[1].mesh_paths(b, now).len() == 2
+            && lab.nodes[2].mesh_paths(a, now).len() == 2
+            && lab.nodes[1]
+                .paths
+                .labels
+                .bindings()
+                .any(|(_, binding)| binding.state == LabelState::Active)
+        {
+            ready_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        ready_at.is_some(),
+        "real managed primary/standby setup must converge"
+    );
+    let publics = [
+        lab.nodes[0].identity.public(),
+        lab.nodes[2].identity.public(),
+    ];
+    let node = &mut lab.nodes[1];
+    let paths = node.mesh_paths(b, 10_000);
+    assert_eq!(paths.len(), 2, "real managed primary and standby READY");
+    let controller = node.mesh_controller_resources().unwrap();
+    assert_eq!(controller.managed_paths, 2);
+    assert_eq!(controller.ready_paths, 2);
+    assert!(controller.targets > 0);
+    assert!(!node.sessions.is_empty() && !node.hop_keys.is_empty());
+    assert!(
+        node.paths
+            .labels
+            .bindings()
+            .any(|(_, binding)| binding.state == LabelState::Active)
+    );
+    pending_refresh(node, paths[0], 1010, 10_000);
+    let before = snapshot(node);
+    let descriptors = fds(node);
+    let record = synthetic(node, &publics, |node, state| {
+        assert!(before["controller"]["managed_paths"].as_u64().unwrap() >= 2);
+        let first_route = node.paths.route(paths[0], 10).unwrap();
+        let second_route = node.paths.route(paths[1], 10).unwrap();
+        assert_eq!(first_route.epoch, second_route.epoch);
+        assert_ne!(
+            first_route.next, second_route.next,
+            "primary and standby must use different next hops"
+        );
+        let primary_frame = positive(node, &state, paths[0], 10_000);
+        let standby_frame = node
+            .send_ip(
+                paths[1],
+                &experiment::ipv4(b"standby memory syscall positive control"),
+                2,
+                None,
+                10_000,
+            )
+            .unwrap();
+        let primary_counter = mesh_wire::DataHeader::decode(&primary_frame)
+            .unwrap()
+            .counter;
+        let standby_counter = mesh_wire::DataHeader::decode(&standby_frame)
+            .unwrap()
+            .counter;
+        assert_eq!(
+            primary_counter.checked_add(1),
+            Some(standby_counter),
+            "paths must share one monotonic E2E counter"
+        );
+        assert_eq!(node.session_epoch(b), Some(first_route.epoch));
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        let shared = node.native.as_ref().unwrap().clone();
+        state.borrow_mut().inject(Fault::Index);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = node.native_operation(|node| {
+                assert!(node.disconnect_mesh(b, 1010, 10_000).is_err());
+                assert_eq!(node.native_depth, 1);
+                assert!(
+                    node.enrollment.is_some(),
+                    "nested metadata cleanup is deferred"
+                );
+                assert!(node.sockets.is_empty());
+                panic!("device fault outer unwind");
+            });
+        }));
+        assert_eq!(
+            unwind.unwrap_err().downcast_ref::<&str>(),
+            Some(&"device fault outer unwind")
+        );
+        retired(node, &descriptors, &paths, 10_000);
+        let consumed = state.borrow().consumed;
+        state.borrow_mut().inject(Fault::Index);
+        assert_eq!(state.borrow().io, Io::default());
+        assert_eq!(state.borrow().consumed, consumed);
+        // Node is synchronous: concurrent callers serialize ownership rather than inventing tasks.
+        let locked = std::sync::Mutex::new(&mut *node);
+        let barrier = std::sync::Barrier::new(2);
+        let paths_ref = &paths;
+        std::thread::scope(|scope| {
+            let barrier_ref = &barrier;
+            let locked_ref = &locked;
+            let shared_ref = &shared;
+            let first = scope.spawn(move || {
+                barrier_ref.wait();
+                assert!(shared_ref.check().is_err());
+                let mut node = locked_ref.lock().unwrap();
+                assert!(
+                    node.send_ip(
+                        paths_ref[0],
+                        &experiment::ipv4(b"concurrent send"),
+                        2,
+                        None,
+                        10_000
+                    )
+                    .is_err()
+                );
+            });
+            barrier.wait();
+            assert!(shared.check().is_err());
+            assert!(locked.lock().unwrap().poll(1010, 10_000).is_err());
+            first.join().unwrap();
+        });
+        assert!(
+            node.send_ip(
+                paths[1],
+                &experiment::ipv4(b"no standby escape"),
+                2,
+                None,
+                10_000
+            )
+            .is_err()
+        );
+        assert!(shared.check().is_err());
+        state.borrow_mut().inject(Fault::Index);
+        assert_eq!(state.borrow().injection_attempts, 3);
+        assert_eq!(
+            state.borrow().consumed,
+            consumed,
+            "closed capability must reject before any new device observation"
+        );
+        assert_eq!(state.borrow().io, Io::default());
+        retired(node, &descriptors, &paths, 10_000);
+        let mut record = evidence(
+            "A06",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "repeated_injection_disconnect_unwind_and_concurrent_retry_fail_closed",
+        );
+        record["io"]["primary_e2e_counter"] = json!(primary_counter);
+        record["io"]["standby_e2e_counter"] = json!(standby_counter);
+        record["io"]["shared_e2e_epoch"] = json!(true);
+        record["before"]["ready_at_ms"] = json!(ready_at.unwrap());
+        record
+    });
+    drop(lab);
+    emit(record, start);
+}

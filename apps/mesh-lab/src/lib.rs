@@ -32,6 +32,8 @@ mod authorization;
 pub mod autonomy;
 #[cfg(target_os = "linux")]
 pub mod controller;
+#[cfg(all(test, target_os = "linux"))]
+mod device_fault_tests;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(target_os = "linux")]
@@ -569,7 +571,28 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
+    fn check_native_sockets(&mut self) -> Result<()> {
+        self.check_native()?;
+        if let Some(permit) = &self.native {
+            let result = self
+                .sockets
+                .iter()
+                .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()));
+            if let Err(error) = result {
+                self.check_native()?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn clear_closed_native(&mut self) {
+        // The last observed Installer clock preserves quarantine and replay retention.
+        self.paths
+            .retire_all(self.last_maintenance.unwrap_or(0) / 1000);
+        self.label_rates.clear();
+        self.reassembler = Reassembler::default();
         self.pending.clear();
         self.responses.clear();
         self.handshakes.clear();
@@ -577,6 +600,9 @@ impl Node {
         self.hop_keys.clear();
         self.hop_preferred.clear();
         self.preferred.clear();
+        for peer in self.neighbors.keys().copied() {
+            self.rebindings.invalidate_peer(self.trust.network, peer);
+        }
         self.neighbors.clear();
         self.routes.clear();
         self.inbox.clear();
@@ -1483,6 +1509,8 @@ impl Node {
     ) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
+        self.check_native_sockets()?;
+        #[cfg(target_os = "linux")]
         self.check_member_lease(next, now, false)?;
         let address = endpoint.address;
         self.trust.member(&self.id())?;
@@ -2319,7 +2347,13 @@ impl Node {
         Ok(())
     }
     pub fn receive_ip(&mut self) -> Option<Received> {
-        self.inbox.pop_front()
+        self.native_operation(|node| {
+            #[cfg(target_os = "linux")]
+            node.check_native_sockets()?;
+            Ok(node.inbox.pop_front())
+        })
+        .ok()
+        .flatten()
     }
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.paths.observe_time(wall, now / 1000);
@@ -2460,6 +2494,8 @@ impl Node {
 
     fn poll_active(&mut self, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        self.check_native_sockets()?;
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         self.enrollment_tick(wall, now)?;

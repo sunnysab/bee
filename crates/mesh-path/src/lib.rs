@@ -537,6 +537,19 @@ impl Installer {
         effects
     }
 
+    /// Retire every local path without emitting network effects; retain replay tombstones.
+    pub fn retire_all(&mut self, now: u64) {
+        let ids: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|(_, path)| path.phase != Phase::Dead)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.kill(id, now);
+        }
+    }
+
     /// Paths in the ACTIVE phase; pending and draining paths do not count.
     pub fn active_count(&self) -> usize {
         self.paths
@@ -1485,6 +1498,36 @@ mod retention_tests {
         assert!(i.reap_retired(10_000, 10_000).is_empty());
         assert_eq!(i.path_count(), 2);
     }
+    #[test]
+    fn retire_all_preserves_generation_retention_and_replay_floors() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        let old = f.envelope(f.request(1), 100);
+        i.handle(&old, f.source, 0, &f.access()).unwrap();
+        let label = i.paths[&[1; 16]].label.unwrap();
+        i.labels.activate(label, [1; 16], 1, 0).unwrap();
+        i.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
+        i.retire_all(0);
+        assert_eq!(i.phase([1; 16]), Some(Phase::Dead));
+        assert_eq!(i.paths[&[1; 16]].generation, 1);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert_eq!(i.labels.get(label).unwrap().lease_until, 0);
+        i.retire_all(100);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert!(i.handle(&old, f.source, 100, &f.access()).is_err());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        i.retire_all(1441);
+        assert_eq!(i.churn.as_ref().unwrap().floors[&f.source], floor);
+        i.observe_time(100, 1441);
+        assert!(matches!(
+            i.handle(&old, f.source, 1441, &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+    }
+
     #[test]
     fn gc_waits_for_both_clocks_and_never_frees_a_referenced_label() {
         let f = Fixture::new();

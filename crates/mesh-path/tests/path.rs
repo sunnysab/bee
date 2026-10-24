@@ -245,6 +245,46 @@ fn assert_install(sim: &Sim, path: PathId) {
 }
 
 #[test]
+fn retire_all_keeps_tombstones_and_rejects_late_activation_at_every_hop() {
+    let mut sim = Sim::new(3);
+    sim.chain(&[0, 1, 2]);
+    for installer in &mut sim.inst {
+        installer.enable_churn_policy(4).unwrap();
+        installer.observe_time(1000, 0);
+    }
+    sim.run(&[0, 1, 2], pid(81), 60, 0);
+    sim.run(&[0, 1, 2], pid(82), 60, 0);
+    let frames = sim.frames.clone();
+    for (index, installer) in sim.inst.iter_mut().enumerate() {
+        assert_eq!(installer.active_count(), 2);
+        assert_eq!(installer.labels.occupied(), if index == 0 { 0 } else { 2 });
+        installer.retire_all(1);
+        installer.retire_all(1);
+        assert_eq!(installer.active_count(), 0);
+        assert_eq!(installer.path_count(), 2);
+        for path in [pid(81), pid(82)] {
+            assert_eq!(installer.phase(path), Some(mesh_path::Phase::Dead));
+            assert!(installer.route(path, 1).is_err());
+        }
+        for (label, binding) in installer.labels.bindings() {
+            assert_eq!(binding.state, State::Draining);
+            assert_eq!(binding.lease_until, 1);
+            assert!(label > 0);
+        }
+    }
+    for (at, ingress, envelope) in frames {
+        assert!(sim.try_handle(at, &envelope, ingress, 1).is_err());
+        assert_eq!(sim.inst[at].active_count(), 0);
+    }
+    let request = sim.request(&[0, 1, 2], pid(81), 2, 60);
+    assert!(sim.try_start(0, request, 1).is_err());
+    for installer in &mut sim.inst {
+        assert!(installer.reap_retired(1001, 1).is_empty());
+        assert_eq!(installer.path_count(), 2);
+    }
+}
+
+#[test]
 fn two_hop_install() {
     let mut sim = Sim::new(2);
     sim.chain(&[0, 1]);
