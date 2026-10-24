@@ -1,12 +1,12 @@
 # ADR M6：受限 Guest 的 crypto、持久额度与 leaf 执行
 
-Status: proposed
+Status: accepted — M6-05 owned local Guest component; native N06 remains M6-06
 
 ## Problem
 
 Grant/Consent元数据通过不等于持钥证明、真实TCP或成员身份。Guest不能被加入普通Trust/Members/Gossip/Transit；还要在掉线重连和进程重启后保持总bytes预算，不允许重建Session清零预算。
 
-## Proposal
+## Decision
 
 复用冻结的owned业务namespace/TUN、内核TCP和现有Noise/12B IP DATA/HopAuth，不造TCP栈或在DATA中塞自定义可靠流。Guest为同一Rust程序的独立模式，host transport和业务namespace分离；每cap是独立受限leaf，只有指定Member、资源、端口与方向。TCP回包只归属已允许五元组，不成为反方向新连接授权。IPv4分片/IPv6扩展头/非TCP拒绝；实际过滤在Member解密后、写TUN/建后端前，Guest本地配置再执行显式mapping/Consent。
 
@@ -28,11 +28,11 @@ leaf的Label从现有进程唯一Labels分配器取得，既有drain/quarantine�
 
 把Guest加入成员后用deny补洞会使每个普通入口都成为提权风险，拒绝。纯用户态流协议违背既有IP DATA验证且复制TCP，拒绝。每Session重置bytes会被重连绕过；每包sync会不必要地拖停数据面，使用持久预留+crash burn。对过期Grant或被撤销Consent回落旧ALLOW、删除nonce/floor或提升零份额，都不是兼容性补丁。
 
-## Acceptance criteria
+## Verification
 
 crypto类型隔离/PoP/跨网/错目标/过期/撤销/重放负例，ledger预留/重开/损坏/配额/失败注入，真实Guest两方向TCP及缺Consent/第三Member/其它端口拒绝；独立撤销/紧急/服务/expiry/disconnect/reconnect/清理。已知撤销后1000ms内关闭临时flow/path。公开运行仍须本地RealNetworkTestPermit，N06物理证据不能由本机组件代替。
 
-## Risks
+## Consequences
 
 受保护ledger不承诺抵抗已入侵本机管理员回滚；旧state不能缺文件自动重置。预留crash burn、固定账户与地址截断碰撞是明确可用性代价。普通成员与Guest的shared protocol/TUN/Label接缝由父独占改动并单独回归，不因组件审查通过宣称Guest已验收。
 
@@ -42,7 +42,7 @@ crypto类型隔离/PoP/跨网/错目标/过期/撤销/重放负例，ledger预�
 
 Member与Guest可各用专属非持久m6guest0 TUN复用现有helper/内核TCP，避免抢读Member既有m6tun0。精确远端/32、/128 route使用本端leaf preferred source及advmss1096，宿主路由不变。guard仅识别这个cap的成对地址与targetport，首次只能是授权方向的SYN（无ACK/FIN/RST）；回复必须属于既有双向五元组。状态至多connection_share，TCP RST或双向FIN退休，30秒idle回收。UDP/分片/IPv6扩展/未知tuple拒绝。预算在交付前执行，拒绝不转发；退出/吊销关闭mapping和所属flow。
 
-## 专属可靠承载与控制扩展（组件已审议，运行时尚未接线）
+## 专属可靠承载与控制扩展（本机已接线，非 loopback 仍关闭）
 
 采用显式启用的GuestHost loopback TCP47823，复用现有Framed的1472B frame上限和64队列，传输相同MCTL/Noise与完整IP DATA+HopAuth。普通UDP/Member入口仍只收原1200B并走原票据/Trust，不引入Guest分支或放宽它。Guest连接直达cap.MemberID实际endpoint；远端受控测试仍需本地permit，不作普适Relay/拓扑声明。
 
@@ -60,7 +60,7 @@ GuestConsent仅能由此Guest签名持钥专用入口受理，不从普通成员
 
 Guest-only codec、签名控制、双 Noise／READY／Deliver-only Label FSM、严格 leaf Guard 与 Node 初始 Cookie 接纳已实现并通过限定静态审查。发送路径等待 Offer／Ready 的阶段同样受原五秒截止约束；到期沿既有错误路径退休，不保留无期限半开会话。
 
-现在已接入显式启用的 loopback GuestHost、独立同二进制 Guest CLI、M6B1 运行时账本及 owned leaf。正常双向双栈内核 TCP、本地显式映射与单方向关闭已有开发组件证据；故障重传、完整拒绝／撤销／资源 Gate 尚未全部通过。这里的 proposed 状态保留到 M6-05 合同整体完成，不因组件或单元测试通过提升为 M6-05 PASS。
+现在已接入显式启用的 loopback GuestHost、独立同二进制 Guest CLI、M6B1 运行时账本及 owned leaf。正式本机正向组及十四组边界采样、全部输入锁与 fail-closed 检查器已通过 M6-05 组件签收，合并当前等价 Rust 输入的 669 项 workspace 与独立安全审查。两次历史正式失败原样保留。这里只接受 owned 本机 Guest 组件；必要 native N06、真实外部网络及完整 M6 仍未验收。
 
 ## Guest 配置与最小公开证明包（运行时接线前冻结）
 

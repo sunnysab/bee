@@ -1,8 +1,8 @@
-# M6 受限 Guest 运行时（开发阶段）
+# M6 受限 Guest 运行时（本机组件已验收，原生网络未验收）
 
 目前已实现同一 `mesh-lab` 二进制的 Member GuestHost 和独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口。业务仍是内核 TCP，经私有双 Noise／SessionReady／Deliver-only Label 和原 IP DATA／HopAuth 传输。
 
-**当前只有本机 owned namespace 开发组件证据，不是完整 M6-05、原生网络或生产许可。** 正常双向 IPv4/IPv6、摘要及 FIN、受控丢帧恢复、两次 4MiB、三秒暂停及十四组拒绝／撤销／资源边界已有开发证据；正式源码冻结与完整 Guest 组件 Gate 尚未完成。`public_deployment_allowed=false`。
+**本机 owned-kernel M6-05 组件已通过，完整 M6 与原生网络尚未通过。** 正式源码 `1a6b1a4` 的双栈正向／故障组与十四组边界组通过，合并当前同 Rust 输入的 669 项 workspace、独立安全及证据审阅、129 项输入锁、最终 checker 和 27 项主路径负测。见 [限定组件收据](evidence/m6-05/acceptance.json)。`public_deployment_allowed=false`。
 
 ## 环境与假设
 
@@ -81,15 +81,15 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 
 `scripts/m6-guest.py --self-test` 不执行网络；实验必须显式 `--execute`、绝对 binary 和全新 output，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。
 
-`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；终止序号／ACK 与事务交付修正已有单元故障注入、受控丢帧恢复、4MiB 摘要／FIN 和三秒暂停烟测；暂停耗时不能单独归因于端到端背压。十四组开发实验已覆盖双 Guest 独立配额、缺 Consent、其它端口、单方向／Grant／GuestID／紧急 epoch／服务／TTL 与旧 bundle 重连；预算首次及同账户重连均实际 abort，不把 timeout 算成功。跨网、普通成员冒充与 Consent nonce/revision 持久 floor 另有集成单元测试。合法但不在 Grant 目标内的 DATA Member 元数据端点拒绝也已补测，不将其称为内核三层路由验收。正式 Guest 组件 Gate 仍待完成。必要 native N 项也仍未通过。
+`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；终止序号／ACK 与事务交付修正已有单元故障注入、受控丢帧恢复、4MiB 摘要／FIN 和三秒暂停烟测；暂停耗时不能单独归因于端到端背压。十四组开发实验已覆盖双 Guest 独立配额、缺 Consent、其它端口、单方向／Grant／GuestID／紧急 epoch／服务／TTL 与旧 bundle 重连；预算首次及同账户重连均实际 abort，不把 timeout 算成功。跨网、普通成员冒充与 Consent nonce/revision 持久 floor 另有集成单元测试。合法但不在 Grant 目标内的 DATA Member 元数据端点拒绝也已补测，不将其称为内核三层路由验收。正式 Guest 组件 Gate 已按下表合并签收；必要 native N 项仍未通过。
 
-### A11～A15 证据映射（正式 Guest Gate 之前）
+### A11～A15 证据映射（本机组件范围）
 
-下表区分已经执行的开发／单元证据与尚未执行的正式组件验收。旧结果有各自的执行源清单和产物，不因当前文档更新而变成当前源码正式 PASS。
+下表合并正式本机采样与当前源码等价的单元／集成证据。旧开发结果保留自己的源清单和范围，不因文档更新而成为正式采样。
 
 | 项目 | 已执行的公开证据 | 仍须保持的边界 |
 |---|---|---|
-| A11：Guest→Member 的指定服务、端口与目标 | `kernel-development-5/result.json` 的双栈传输、同 cap 丢帧恢复及两次 4MiB；`boundary-development-5/result.json` 的 `04_wrong_target_port` 与正确端口正控；`data_member_outside_the_grant_cannot_be_guest_endpoint` | 第三个合法 DATA 成员的测试验证真实 Node 授权入口拒绝，尚非第三台物理机或任意三层路由实验；Noise 错身份另由 crypto 单元覆盖 |
+| A11：Guest→Member 的指定服务、端口与目标 | `formal-3/positive/result.json` 的双栈传输、同 cap 丢帧恢复及两次 4MiB；`formal-3/boundary/result.json` 的 `04_wrong_target_port` 与正确端口正控；`data_member_outside_the_grant_cannot_be_guest_endpoint` | 第三个合法 DATA 成员的测试验证真实 Node 授权入口拒绝，尚非第三台物理机或任意三层路由实验；Noise 错身份另由 crypto 单元覆盖 |
 | A12：Member→Guest 的独立 ACL、Grant 与本地同意 | 双栈反向摘要与 FIN；boundary 02 缺本地映射不生成反向能力、03 显式映射及同 journal 重启后成功；09 在有效 Consent 下反向 DENY 关闭既有连接，正向不受影响 | 缺少 Guest 映射与成员显式 DENY 是不同负例，不能把其中一个当成另一个；本地 `stop_cap` 关闭其所属路径，不推导其它方向授权 |
 | A13：独立撤销与受控终止 | 正向 DENY 后反向仍通；boundary 06／09／10／12／13／14 分别覆盖 Grant、反向 ACL、全局 epoch、TTL、GuestID 与服务撤回，持有连接实际 EOF/reset/abort；11 旧 epoch Grant 不因恢复 ALLOW 复活 | 撤销观察不接受 timeout；普通 Member NodeIP 正控、未过期新 Grant 与独立 Guest 正控用于排除预算、TTL 或整体功能关闭混淆 |
 | A14：Guest 无普通成员权限 | `granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_admit` 实际 Guest 签名的五类普通 UDP 控制注入；运行时成员数量保持三，Guest 本地管理命令拒绝；三个 compile-fail doctest | 普通准入、Trust、Gossip、路径与管理仍使用原成员边界；Guest 的私有 crypto 投影不作为 Member 身份，也不产生 Transit |
@@ -97,6 +97,8 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 
 补充安全证据：`guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reopen` 验证新 Consent revision/nonce 生效后，旧 Consent 即使置于新签名外层并带有效 Cookie，也在 protected store 重开前后拒绝。这是元数据准入／持久 floor 覆盖，不冒称完整进程重启后的内核连接重放测试。权威 M6B1 额度、Cookie 前置、HopAuth／Replay、终止 ACK／FIN、TUN WouldBlock 与队列接受后提交另有定向单元。
 
-下一次正式本机组件验收必须先冻结当前完整源码与 helper、重新绑定 release 构建、预登记全新 positive/fault 与 boundary fixture，并通过独立审查和全输入锁检查器。检查器的合成 parser 单元不创建网络，不能代替该实验。必要的原生 Underlay、独立外部 Client、Guest 双向及物理故障十轮仍属 M6-06；历史本机或 Tailnet 结果均不替代。
+本次正式本机组件验收已冻结完整源码与 helper，绑定 release 构建，并以全新 positive/fault 和 boundary fixture 执行。所有 Actor、原始命令与 stdout、业务及关闭结果、严格四条 pre/postflight 均通过，独立审查和输入锁检查器通过。131 项脚本单元负测与 27 项离线主路径负测不创建额外网络，不能代替真实采样。必要的原生 Underlay、独立外部 Client、Guest 双向及物理故障十轮仍属 M6-06；历史本机或 Tailnet 结果均不替代。
 
 首次正式本机正向采样保留于 `docs/evidence/m6-05/formal/`：业务驱动成功且独立清理全部确认，但故障 helper 因连接复位退出 1，被冻结角色检查器拒绝。boundary 组未启动，未因此升级 M6-05；原始文件及失败清单不覆盖。恢复后仅允许先修复测试 helper、独立审查，再以新冻结源码和全新 attempt 验证，不能接受 exit1 或将此次失败改为成功。
+
+第二次正式尝试因 Member2 启动 EADDRINUSE 保留为失败，历史占用者未知；受控 syscall 诊断与更严格 UDP 预检／清理前失败快照收口后，第三次新冻结源码、新 fixture 的两组采样完成组件签收。原始 raw 状态仍保留驱动独立不结项的 NOT_ACCEPTED／NOT_COMPLETE，最终限定签收以 acceptance.json 为准。
