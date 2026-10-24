@@ -6,7 +6,7 @@
 
 ## 环境与假设
 
-- Linux 支持本次用户及网络 namespace、TUN；已有 `ip`、`nsenter`、`unshare` 和 Python。无需重挂载 `/proc`，不增加宿主权限。
+- Linux 支持本次用户及网络 namespace、TUN；已有 `ip`、`ss`（支持 owned netns 的 socket destroy）、`nsenter`、`unshare` 和 Python。无需重挂载 `/proc`，不增加宿主权限。
 - Member 和业务 namespace keeper 为同一协调器创建的存活兄弟进程，处于相同 user namespace；目标 PID、netns inode 和 UID 映射会重新核验。
 - 所有配置文件为同 UID、0600、非符号链接的 JSON，最多 64KiB；路径使用绝对路径。成员身份及服务控制面必须先按现有流程初始化。
 - 当前 Guest carrier **仅 loopback TCP**。非 loopback 必须先完成独立的 RealNetworkTestPermit 设计与审查，不能用本机组件结果代替。
@@ -75,7 +75,7 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 - 至多 32 个 pending/active 载体、64 个活动 TCP tuple；单 cap 还受签名连接份额限制。承载发送队列 64 帧，明文待交付队列 32 包。
 - Cookie/CONTROL 保留原分层工作额度；Guest DATA 独立全进程 4096 帧/秒额度，不消耗普通未认证源地址预算。IP 字节的 rate／总量按 cap 保守拆分。
 - M6B1 ledger 在发送载体／交付 TUN 前持久预留，计双向 IP 字节和 TCP 控制开销；以 64KiB 块预留，重启烧掉未用 credit，不能靠重连清零。I/O poison 关闭 Guest，不使普通 M5 继续使用受损授权。
-- 关闭先撤销本实例 Label、停止 Proxy，再退役地址／路由；退出关闭非持久 TUN。实验还须独立检查 PID、namespace、listener、工作目录与宿主路由，不能只看退出码。
+- 关闭先撤销本实例 Label、停止 Proxy，在验证过的 owned namespace 内精确销毁本 cap 地址对及 service port 的内核 TCP socket，再退役地址／路由；不匹配宿主、其它 cap 或 NodeIP backend。退出关闭非持久 TUN；关闭错误上报，不能把 timeout 当受控终止。实验还须独立检查 PID、namespace、listener、工作目录与宿主路由，不能只看退出码。
 
 ## 验证范围
 

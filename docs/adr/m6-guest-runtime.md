@@ -96,3 +96,9 @@ Guest 使用每条 cap 的 Member leaf 虚拟地址和已签 TargetPort 访问�
 
 
 Guest DATA 在 Framed 64 帧总上限内只使用至多 56 个排队位置，保留八个供签名控制；已满时在 Guard／Counter／durable charge 前丢弃该本地 IP，让内核 TCP 重传，不因正常有界背压销毁整个 cap。普通 Member 的 framing 行为不改。接收侧队列未写入 TUN 的包保留并重新检查当前授权；不把应用层背压误当作授权成功或错误回退。
+
+## 撤销时的本地内核 Socket
+
+仅撤销 Label、关闭载体、删除 leaf route 并不保证本地已建立 TCP syscall 立即结束。cap 退休时，在同一已验证 owned namespace 内使用 Linux socket-destroy（`ss -K`）关闭本端 leaf → 对端 leaf 且 service port 匹配的 TCP socket：dir2 在 Member 使用 sport、Guest 使用 dport，dir3 相反。匹配覆盖该 cap 的客户端/已接受服务端 socket，不匹配 wildcard listener、其它 cap、NodeIP backend 或宿主管理连接。随后再撤地址/路由；已有 Proxy 仍先 cancel。
+
+关闭操作使用同样有界子进程并保留原始错误，失败不能作为连接已关闭证据。Member Guest 控制器失败只关闭 Guest 功能，不继续使用失效授权，也不放宽普通 M5；独立业务进程必须实际观察 EOF/reset/abort，单纯 client timeout 不算受控关闭通过。精确 owned 五元组探针已确认本机支持 socket destroy，未增加宿主权限。

@@ -25,6 +25,24 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+// Keep every unvisited/current cap owned by final cleanup when one operation fails.
+fn poll_caps<T>(
+    caps: &mut Vec<T>,
+    mut operation: impl FnMut(&mut T) -> Result<bool>,
+) -> Result<()> {
+    for _ in 0..caps.len() {
+        let mut cap = caps.remove(0);
+        match operation(&mut cap) {
+            Ok(true) => caps.push(cap),
+            Ok(false) => {}
+            Err(error) => {
+                caps.push(cap);
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND")
 }
@@ -55,14 +73,21 @@ fn env<'a>(
     }
 }
 impl Cap {
-    fn close(&mut self, env: &mut Env<'_>, wall: u64, now: u64) {
+    fn close(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         for proxy in self.proxies.values() {
             proxy.cancel();
         }
         self.proxies.clear();
         let _ = self.link.close(env, &self.ctx, wall, now);
         self.ready = false;
+        let result = self
+            .network
+            .as_mut()
+            .map(Network::abort_sockets)
+            .transpose();
         self.network.take();
+        result?;
+        Ok(())
     }
     fn drain(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         for frame in self.link.drain_outgoing(env, &self.ctx, wall, now)? {
@@ -384,23 +409,23 @@ pub fn run(path: &Path) -> Result<()> {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
-            let mut old = std::mem::take(&mut caps);
-            for mut cap in old.drain(..) {
+            poll_caps(&mut caps, |cap| {
                 match cap.poll(
                     &mut env(&identity, &mut sender, &mut labels),
                     &mut tun,
                     wall,
                     now,
                 ) {
-                    Ok(()) => caps.push(cap),
+                    Ok(()) => Ok(true),
                     Err(error) => {
-                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now);
+                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                         emit(
                             json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":error.to_string()}),
                         )?;
+                        Ok(false)
                     }
                 }
-            }
+            })?;
             for _ in 0..32 {
                 let Some(packet) = tun.read_packet()? else {
                     break;
@@ -428,14 +453,14 @@ pub fn run(path: &Path) -> Result<()> {
                         emit(
                             json!({"event":"guest_packet_rejected","index":cap.proof.index,"reason":error.to_string()}),
                         )?;
-                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now);
+                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                     }
                 }
             }
             if now >= next_proxy {
                 for cap in &mut caps {
                     if cap.proxies(pid, inode).is_err() {
-                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now);
+                        cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                     }
                 }
                 next_proxy = now.saturating_add(100);
@@ -471,7 +496,7 @@ pub fn run(path: &Path) -> Result<()> {
                                 .position(|cap| cap.proof.index == index)
                                 .ok_or_else(bad)?;
                             let mut cap = caps.remove(at);
-                            cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now);
+                            cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                             Ok(json!({"event":"guest_cap_stopped","index":index}))
                         }
                         "stop" => {
@@ -494,15 +519,44 @@ pub fn run(path: &Path) -> Result<()> {
         Ok(())
     })();
     let now = start.elapsed().as_millis() as u64;
+    let mut cleanup_error = None;
     for cap in &mut caps {
-        cap.close(
+        if let Err(error) = cap.close(
             &mut env(&identity, &mut sender, &mut labels),
             wall().unwrap_or(initial),
             now,
-        );
+        ) {
+            eprintln!("GUEST_SOCKET_CLEANUP_FAILED:{error}");
+            cleanup_error.get_or_insert(error);
+        }
     }
     result?;
+    if let Some(error) = cleanup_error {
+        return Err(error);
+    }
     emit(
         json!({"event":"guest_stopped","ordinary_member_node_created":false,"public_deployment_allowed":false}),
     )
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    #[test]
+    fn first_close_error_leaves_every_cap_for_explicit_final_cleanup() {
+        let mut caps = vec![0, 1, 2];
+        let mut closed = Vec::new();
+        let result = poll_caps(&mut caps, |cap| {
+            closed.push(*cap);
+            Err(Error::Invalid("SIMULATED_SOCKET_ABORT_FAILURE"))
+        });
+        assert!(result.is_err());
+        assert_eq!(closed, vec![0]);
+        for cap in caps {
+            closed.push(cap);
+        }
+        assert!(closed.contains(&0) && closed.contains(&1) && closed.contains(&2));
+        let guest_stopped = result.is_ok();
+        assert!(!guest_stopped);
+    }
 }

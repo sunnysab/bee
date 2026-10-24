@@ -453,12 +453,18 @@ class Actor:
         return self.process.returncode
 
 
+def requires_graceful_exit(args):
+    return isinstance(args, (list, tuple)) and len(args) >= 2 and args[1] in ('member', 'guest')
+
+
 def cleanup(actors, fixture, work, output, report):
     errors = []
     for actor in reversed(actors):
         entry = {'owned_pid': actor.process.pid, 'exit': None}
         try:
             entry['exit'] = actor.stop()
+            if requires_graceful_exit(actor.process.args) and entry['exit'] != 0:
+                raise RuntimeError(f'RUST_ROLE_UNCLEAN_EXIT:{actor.name}:{entry["exit"]}')
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             entry['error'] = str(error)
             errors.append(f'pid{actor.process.pid}:{error}')
@@ -1010,6 +1016,7 @@ def self_test():
 
             def __init__(self, fail):
                 self.process = self
+                self.args = ['fake-test-role']
                 self.fail = fail
 
             def stop(self):

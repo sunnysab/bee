@@ -2002,3 +2002,420 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     host.close(&mut lab.nodes[1], wall, now);
     link.close(&mut env, &ctx, wall, now).ok();
 }
+
+#[test]
+fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_admit() {
+    use mesh_core::control::{ControlSender, Payload, Request};
+    let (mut lab, guest, grant, _) = guest_carrier_fixture();
+    let net = lab.nodes[1].trust.network;
+    let target = lab.nodes[1].id();
+    let before = lab.nodes[1].resources();
+    let peers = lab.nodes[1].trust.members.len();
+    assert!(
+        lab.nodes[1]
+            .guest_capability(grant, 0, WALL + 3, 3500)
+            .is_ok()
+    );
+    let event = Record::signed(
+        &guest,
+        Claims {
+            kind: Kind::Policy,
+            network: net,
+            issuer_revision: 1,
+            sequence: 1,
+            issued: WALL + 3,
+            not_before: WALL + 3,
+            expires: WALL + 30,
+        },
+        Event {
+            key: key(),
+            effect: Effect::Allow,
+            parents: vec![],
+        }
+        .encode_body()
+        .unwrap(),
+    )
+    .unwrap();
+    let frames = [
+        Payload::ServiceObject {
+            record: event.encode().unwrap(),
+            historical_ticket: None,
+        },
+        Payload::Request(Request {
+            path: [0xe1; 16],
+            generation: 1,
+            epoch: [0xe2; 16],
+            source: guest.id(),
+            target,
+            hops: vec![guest.id(), target],
+            lease: 5,
+            policy_hint: 0,
+            frame_budget: 1200,
+        }),
+        Payload::NodeAnnounce {
+            noise_static: [0xe3; 32],
+            features: FEATURE,
+            relay: true,
+            ttl: 30,
+        },
+        Payload::LinkAnnounce {
+            neighbor: target,
+            link: [0xe4; 16],
+            status: 1,
+            transport: 1,
+            rtt: 1,
+            loss: 0,
+            cost: 1,
+            ttl: 30,
+        },
+        Payload::ServiceAnnounce {
+            service: [0xe5; 16],
+            instance: [0xe6; 16],
+            protocol: 1,
+            port: 8080,
+            flags: 0,
+            ttl: 30,
+        },
+    ];
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = lab.nodes[1].addresses().unwrap()[0];
+    let mut sender = ControlSender::default();
+    let dropped = lab.nodes[1].stats.dropped;
+    for payload in frames {
+        let recipient = if matches!(
+            payload,
+            Payload::NodeAnnounce { .. }
+                | Payload::LinkAnnounce { .. }
+                | Payload::ServiceAnnounce { .. }
+        ) {
+            [0; 32]
+        } else {
+            target
+        };
+        let frame = sender
+            .encode(&guest, net, recipient, &payload, WALL + 3)
+            .unwrap();
+        socket.send_to(&frame, endpoint).unwrap();
+    }
+    lab.nodes[1].poll(WALL + 3, 3500).unwrap();
+    let after = lab.nodes[1].resources();
+    assert!(lab.nodes[1].stats.dropped >= dropped + 5);
+    assert_eq!(lab.nodes[1].trust.members.len(), peers);
+    assert!(!lab.nodes[1].trust.members.contains_key(&guest.id()));
+    assert_eq!(after.handshakes, before.handshakes);
+    assert_eq!(after.sessions, before.sessions);
+    assert_eq!(after.paths, before.paths);
+    assert_eq!(after.labels, before.labels);
+    assert_eq!(after.routes, before.routes);
+    assert_eq!(after.neighbors, before.neighbors);
+    assert_eq!(
+        lab.nodes[1].service_policy(key(), WALL + 3, 3500).unwrap(),
+        Decision::Absent
+    );
+}
+
+#[test]
+fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() {
+    use mesh_core::control::Payload;
+    use mesh_core::service::{
+        grant::{Capability, Grant, guest_id},
+        registry::{Definition, Delegate, service_id},
+    };
+    let (mut lab, guest, grant, _) = guest_carrier_fixture();
+    let net = lab.nodes[1].trust.network;
+    let foreign = [0xee; 32];
+    assert_ne!(net, foreign);
+    let peer = lab.nodes[1].id();
+    let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
+    let roots = lab.nodes[0].enrollment.as_ref().unwrap().roots.clone();
+    assert!(ticket.verify(net, &roots, WALL + 3).is_ok());
+    assert!(ticket.verify(foreign, &roots, WALL + 3).is_err());
+    let before_registry = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .registry
+        .snapshot();
+    let before_guests = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .guests
+        .snapshot();
+    let before_policy = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .policy
+        .snapshot();
+    let namespace = [0xef; 16];
+    let service = service_id(foreign, &lab.nodes[0].identity.public(), &namespace);
+    let definition = Definition {
+        service,
+        namespace,
+        virtual_port: 8443,
+        delegates: vec![Delegate {
+            node: peer,
+            port: 8080,
+        }],
+    };
+    let descriptor = Grant {
+        guest_public: guest.public(),
+        guest_id: guest_id(foreign, &guest.public()),
+        nonce: [0xf1; 16],
+        guest_epoch: [0xf2; 32],
+        connection_limit: 1,
+        rate: 1024,
+        byte_budget: 4096,
+        capabilities: vec![Capability {
+            resource_kind: 1,
+            resource: service,
+            member: peer,
+            port: 8080,
+            action: 1,
+            direction: 2,
+            policy_head: [0xf3; 32],
+        }],
+    };
+    for (sequence, kind, body) in [
+        (
+            700,
+            Kind::ServiceDefinition,
+            definition.encode_body().unwrap(),
+        ),
+        (
+            701,
+            Kind::GuestGrant,
+            descriptor.encode_body(foreign).unwrap(),
+        ),
+    ] {
+        let record = Record::signed(
+            &lab.nodes[0].identity,
+            Claims {
+                kind,
+                network: foreign,
+                issuer_revision: 1,
+                sequence,
+                issued: WALL + 3,
+                not_before: WALL + 3,
+                expires: WALL + 30,
+            },
+            body,
+        )
+        .unwrap();
+        assert!(record.verify_signature(foreign).is_ok());
+        assert!(record.verify_signature(net).is_err());
+        lab.nodes[0]
+            .send_new(
+                peer,
+                peer,
+                &Payload::ServiceObject {
+                    record: record.encode().unwrap(),
+                    historical_ticket: None,
+                },
+                WALL + 3,
+                3500,
+            )
+            .unwrap();
+    }
+    lab.pump(3500, 4000);
+    let plane = lab.nodes[1].service_plane.as_ref().unwrap();
+    assert_eq!(plane.registry.snapshot(), before_registry);
+    assert_eq!(plane.guests.snapshot(), before_guests);
+    assert_eq!(plane.policy.snapshot(), before_policy);
+    assert!(
+        lab.nodes[1]
+            .guest_capability(grant, 0, WALL + 4, 4000)
+            .is_ok()
+    );
+    assert_eq!(lab.nodes[1].trust.members.len(), 3);
+}
+
+#[test]
+fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reopen() {
+    use super::guest_admission::Initial;
+    use mesh_core::control::{ControlSender, Payload, SessionMode};
+    use mesh_core::service::grant::{
+        Capability, Consent, Grant, Revocation, guest_id, guest_service_id,
+    };
+    let (mut lab, guest, old_grant, _) = guest_carrier_fixture();
+    let net = lab.nodes[1].trust.network;
+    let member = lab.nodes[1].id();
+    let local = [0x73; 16];
+    let now = 4500;
+    let wall = WALL + 4;
+    let old = lab.nodes[0]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .guests
+        .snapshot()
+        .into_iter()
+        .find(|row| row.record.id().is_ok_and(|id| id == old_grant))
+        .unwrap()
+        .record;
+    let mut descriptor = Grant::decode_body(&old.body, net).unwrap();
+    let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
+    let reverse = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: Key {
+                    resource_kind: 2,
+                    resource,
+                    subject_kind: 1,
+                    subject: member,
+                    action: 1,
+                    direction: 3,
+                },
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            WALL + 60,
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    lab.nodes[0]
+        .publish_guest_revocation(
+            Revocation {
+                target_kind: 1,
+                target: old_grant,
+            },
+            WALL + 3,
+            3500,
+        )
+        .unwrap();
+    descriptor.nonce = [0xa1; 16];
+    descriptor.capabilities.push(Capability {
+        resource_kind: 2,
+        resource,
+        member,
+        port: 8443,
+        action: 1,
+        direction: 3,
+        policy_head: reverse,
+    });
+    descriptor.capabilities.sort();
+    let grant = lab.nodes[0]
+        .publish_guest_grant(descriptor, WALL + 60, WALL + 3, 3500)
+        .unwrap();
+    lab.pump(3500, now);
+    let grant_bytes = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .guests
+        .snapshot()
+        .into_iter()
+        .find(|row| row.record.id().is_ok_and(|id| id == grant))
+        .unwrap()
+        .record
+        .encode()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = std::net::TcpStream::connect_timeout(
+        &listener.local_addr().unwrap(),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let (_server, peer) = listener.accept().unwrap();
+    let consent = |sequence, revision, nonce| {
+        Record::signed(
+            &guest,
+            Claims {
+                kind: Kind::GuestConsent,
+                network: net,
+                issuer_revision: 0,
+                sequence,
+                issued: wall,
+                not_before: wall,
+                expires: WALL + 30,
+            },
+            Consent {
+                grant,
+                local_service: local,
+                member,
+                port: 8443,
+                revision,
+                mapping_nonce: [nonce; 16],
+            }
+            .encode_body()
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let first = consent(1000, 1, 1);
+    let second = consent(1001, 2, 2);
+    let mut sender = ControlSender::default();
+    let mut frame = |record: &Record, cookie| {
+        let admission = mesh_wire::guest::Admission {
+            grant: grant_bytes.clone(),
+            grant_id: grant,
+            cap_index: 1,
+            consent: Some(record.encode().unwrap()),
+        };
+        sender
+            .encode_guest(
+                &guest,
+                net,
+                member,
+                &Payload::Signal {
+                    mode: SessionMode::NeighborAuth,
+                    id: [0xa2; 16],
+                    step: 1,
+                    cookie,
+                    noise: vec![7; 32],
+                    ticket: None,
+                },
+                Some(&admission),
+                wall,
+            )
+            .unwrap()
+    };
+    let retry = match lab.nodes[1]
+        .guest_initial(peer, &frame(&first, [0; 16]), wall, now)
+        .unwrap()
+    {
+        Initial::Retry(bytes) => mesh_wire::cookie::Retry::decode(&bytes).unwrap(),
+        Initial::Accepted(_) => panic!("Cookie must precede Consent admission"),
+    };
+    for record in [&first, &second] {
+        let Initial::Accepted(accepted) = lab.nodes[1]
+            .guest_initial(peer, &frame(record, retry.cookie), wall, now)
+            .unwrap()
+        else {
+            panic!("Validated Cookie should admit metadata")
+        };
+        assert_eq!(accepted.context.consent_id(), Some(record.id().unwrap()));
+    }
+    assert!(matches!(
+        lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
+        Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
+    ));
+    lab.nodes[1].service_plane = None;
+    let enrollment = lab.nodes[1].enrollment.as_ref().unwrap();
+    let reopened = Plane::open(
+        &lab.dir.join("m6-1"),
+        &enrollment.members,
+        lab.nodes[1].id(),
+        enrollment.roots.clone(),
+        false,
+        wall,
+        now,
+    )
+    .unwrap();
+    lab.nodes[1].service_plane = Some(reopened);
+    assert!(matches!(
+        lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
+        Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
+    ));
+    assert_eq!(
+        lab.nodes[1]
+            .guest_context(grant, 1, Some(local), wall, now)
+            .unwrap()
+            .consent_id(),
+        Some(second.id().unwrap())
+    );
+    assert_eq!(lab.nodes[1].trust.members.len(), 3);
+    assert!(!lab.nodes[1].trust.members.contains_key(&guest.id()));
+}

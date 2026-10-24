@@ -45,7 +45,18 @@ impl Member {
         self.host.poll(node, wall, now)?;
         let bindings = self.host.bindings();
         let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
-        self.networks.retain(|key, _| keys.contains(key));
+        let retired: Vec<_> = self
+            .networks
+            .keys()
+            .filter(|key| !keys.contains(key))
+            .copied()
+            .collect();
+        for key in retired {
+            if let Some(mut network) = self.networks.remove(&key) {
+                network.abort_sockets()?;
+            }
+        }
+
         for binding in &bindings {
             let key = (binding.grant, binding.index);
             if !self.networks.contains_key(&key) {
@@ -129,12 +140,23 @@ impl Member {
     pub fn status(&self) -> Value {
         json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"active_flows":self.host.total_flows(),"backpressure_drops":self.host.backpressure_drops(),"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"m6guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
     }
-    pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) {
+    pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.host.close(node, wall, now);
         for proxy in self.proxies.values() {
             proxy.cancel();
         }
         self.proxies.clear();
+        let mut cleanup_error = None;
+        for network in self.networks.values_mut() {
+            if let Err(error) = network.abort_sockets() {
+                eprintln!("GUEST_SOCKET_CLEANUP_FAILED:{error}");
+                cleanup_error.get_or_insert(error);
+            }
+        }
         self.networks.clear();
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
+        Ok(())
     }
 }

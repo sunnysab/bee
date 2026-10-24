@@ -369,7 +369,9 @@ pub fn run(config_path: &Path) -> Result<()> {
             if let Some(active) = &mut guest
                 && let Err(error) = active.pump(&mut node, wall, now)
             {
-                active.close(&mut node, wall, now);
+                if let Err(cleanup) = active.close(&mut node, wall, now) {
+                    emit(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}))?;
+                }
                 guest = None;
                 emit(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
             }
@@ -460,14 +462,17 @@ pub fn run(config_path: &Path) -> Result<()> {
         }
         Ok(())
     })();
-    if let Some(active) = &mut guest {
-        active.close(&mut node, wall()?, start.elapsed().as_millis() as u64);
-    }
+    let guest_cleanup = if let Some(active) = &mut guest {
+        active.close(&mut node, wall()?, start.elapsed().as_millis() as u64)
+    } else {
+        Ok(())
+    };
     for entry in exposures.values() {
         entry.proxy.cancel();
     }
     drop(exposures);
     result?;
+    guest_cleanup?;
     emit(
         json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )

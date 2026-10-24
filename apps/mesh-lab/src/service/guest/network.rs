@@ -75,12 +75,12 @@ fn pair_changes(v6: bool, local: &str, peer: &str) -> Vec<Change> {
     changes
 }
 
-fn command(arguments: &[String]) -> Result<()> {
+fn run(program: &'static str, arguments: &[String]) -> Result<()> {
     eprintln!(
         "GUEST_OWNED_NETWORK_COMMAND:{}",
-        serde_json::json!(arguments)
+        serde_json::json!({"program":program,"argv":arguments})
     );
-    let mut child = Command::new("ip")
+    let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -103,14 +103,84 @@ fn command(arguments: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+fn command(arguments: &[String]) -> Result<()> {
+    run("ip", arguments)
+}
+fn abort_arguments(
+    v6: bool,
+    local: String,
+    peer: String,
+    port: u16,
+    local_service: bool,
+) -> Vec<String> {
+    let (local, peer) = if v6 {
+        (format!("[{local}]"), format!("[{peer}]"))
+    } else {
+        (local, peer)
+    };
+    vec![
+        "-K".to_owned(),
+        "-n".to_owned(),
+        "-t".to_owned(),
+        if v6 { "-6".to_owned() } else { "-4".to_owned() },
+        "src".to_owned(),
+        local,
+        "dst".to_owned(),
+        peer,
+        if local_service {
+            "sport".to_owned()
+        } else {
+            "dport".to_owned()
+        },
+        "=".to_owned(),
+        format!(":{port}"),
+    ]
+}
 pub(super) struct Network {
     pid: u32,
     inode: u64,
     undos: Vec<Vec<String>>,
+    sockets: Vec<Vec<String>>,
+    aborted: bool,
 }
 impl Network {
     pub fn open(pid: u32, inode: u64, mapping: Mapping, endpoint: Endpoint) -> Result<Self> {
         let changes = plan(mapping, endpoint);
+        let local_service = matches!(
+            (endpoint, mapping.direction()),
+            (Endpoint::Member, 2) | (Endpoint::Guest, 3)
+        );
+        let (local4, peer4, local6, peer6) = match endpoint {
+            Endpoint::Guest => (
+                mapping.guest4(),
+                mapping.member4(),
+                mapping.guest6(),
+                mapping.member6(),
+            ),
+            Endpoint::Member => (
+                mapping.member4(),
+                mapping.guest4(),
+                mapping.member6(),
+                mapping.guest6(),
+            ),
+        };
+        let sockets = vec![
+            abort_arguments(
+                false,
+                local4.to_string(),
+                peer4.to_string(),
+                mapping.target_port(),
+                local_service,
+            ),
+            abort_arguments(
+                true,
+                local6.to_string(),
+                peer6.to_string(),
+                mapping.target_port(),
+                local_service,
+            ),
+        ];
+
         let undos = tun::in_owned_namespace(pid, inode, move || {
             command(&[
                 "link".to_owned(),
@@ -130,11 +200,34 @@ impl Network {
             }
             Ok(undos)
         })?;
-        Ok(Self { pid, inode, undos })
+        Ok(Self {
+            pid,
+            inode,
+            undos,
+            sockets,
+            aborted: false,
+        })
+    }
+    pub fn abort_sockets(&mut self) -> Result<()> {
+        if self.aborted {
+            return Ok(());
+        }
+        let commands = self.sockets.clone();
+        tun::in_owned_namespace(self.pid, self.inode, move || {
+            for arguments in commands {
+                run("ss", &arguments)?;
+            }
+            Ok(())
+        })?;
+        self.aborted = true;
+        Ok(())
     }
 }
 impl Drop for Network {
     fn drop(&mut self) {
+        if let Err(error) = self.abort_sockets() {
+            eprintln!("GUEST_SOCKET_CLEANUP_FAILED:{error}");
+        }
         let undos = std::mem::take(&mut self.undos);
         let _ = tun::in_owned_namespace(self.pid, self.inode, move || {
             for undo in undos.iter().rev() {
@@ -163,6 +256,58 @@ mod tests {
             assert!(changes[1].add.contains(&format!("{peer}/{width}")));
             assert!(changes[1].add.windows(2).any(|p| p == ["src", local]));
             assert!(changes[1].add.windows(2).any(|p| p == ["advmss", "1096"]));
+        }
+    }
+    #[test]
+    fn abort_filters_target_only_the_owned_pair_and_signed_service_port() {
+        for v6 in [false, true] {
+            for service in [false, true] {
+                let args = abort_arguments(
+                    v6,
+                    if v6 {
+                        "fd42:7::f61e".to_owned()
+                    } else {
+                        "10.240.1.2".to_owned()
+                    },
+                    if v6 {
+                        "fd42:7::f61f".to_owned()
+                    } else {
+                        "10.240.1.3".to_owned()
+                    },
+                    8443,
+                    service,
+                );
+                let (local, peer) = if v6 {
+                    ("[fd42:7::f61e]", "[fd42:7::f61f]")
+                } else {
+                    ("10.240.1.2", "10.240.1.3")
+                };
+                assert_eq!(&args[4..8], ["src", local, "dst", peer]);
+                assert_eq!(
+                    &args[8..],
+                    [if service { "sport" } else { "dport" }, "=", ":8443"]
+                );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg == "-a" || arg == "all" || arg == "47818")
+                );
+            }
+        }
+    }
+    #[test]
+    fn socket_filter_uses_unambiguous_ss_address_grammar() {
+        for service in [false, true] {
+            for v6 in [false, true] {
+                let (local, peer) = if v6 {
+                    ("fd42:7::f61e", "fd42:7::f61f")
+                } else {
+                    ("10.240.1.2", "10.240.1.3")
+                };
+                let args = abort_arguments(v6, local.to_owned(), peer.to_owned(), 8080, service);
+                assert_eq!(args[0], "-K");
+                run("ss", &args[1..]).unwrap();
+            }
         }
     }
 }
