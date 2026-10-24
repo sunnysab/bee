@@ -123,3 +123,11 @@ Python Actor 也属于必需原始证据：positive 为 14 个 Actor、boundary 
 修正只作用于 test-only helper：已建立 pair 的 ECONNRESET／ECONNABORTED／EPIPE／ENOTCONN 退休并关闭该 pair 的两端，清空其缓冲及队列、保留计数与有界关闭诊断，其它 pair 继续独立服务。非阻塞 would-block 保留已接收和待发送状态重试。初始连接错误、无效长度／部分帧 EOF、超时、未知系统错误和全局资源预算错误仍明确失败，不能以正常 peer reset 为借口吞掉这些问题。读写已发生的字节在 pair 退休前仍计入全局 32MiB 上限，不能因异常返回漏计。
 
 不采用“允许 helper 退出 1”或“忽略所有 OSError”：前者破坏正式角色证据，后者会掩盖资源或程序错误。生产 Guest／Noise／Label／DATA／权限不变；需原生单元回归、独立审查后在新冻结源码与新 formal attempt 验证，旧失败不覆盖。
+
+## 固定 Mesh UDP 启动资源预检与失败现场
+
+第二次正式尝试的 Member2 启动出现通用 EADDRINUSE；事后资源已清理，不能回溯当时占用者。独立受控诊断用自有 UDP 47821 占用及另一套全新身份，按实际 Member PID 的 bind-only syscall 记录验证冲突／空闲启动路径，不能当作历史 owner 的证据。
+
+当前 Guest 组件 pre/postflight 扩展为四条固定命令：IPv4 默认路由、IPv6 默认路由、限定 Guest TCP listener，以及只查询 Mesh UDP 47817／47819／47821 的 `ss -H -uanpe`。UDP 查询须覆盖所有状态而非只监听，并为空；postflight 增加严格 true 的 `mesh_udp_ports_absent`。旧三条命令的历史收据不重写，旧样本仅可在明确标注的内存合成 parser 单元中测试新格式。
+
+协调器发生异常时，在停止其它 owned Actor 之前额外采样同一精确 UDP filter，记录 self netns inode、时间及已持有 Actor PID 与原始命令结果；采样失败不掩盖原失败，也不提升为 PASS。这样避免只有清理后空端口的无归因快照。预检不是原子端口租约，不承诺消除与外部进程的竞争；不使用 SO_REUSEPORT／地址复用、不换端口、不改变宿主端口范围、不重试或终止未知进程。发生冲突仍失败并保留现场。

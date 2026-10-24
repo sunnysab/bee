@@ -532,6 +532,33 @@ def finish_cleanup(actors, fixture, work, output, report):
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
+def startup_udp_snapshot(actors):
+    """Best-effort failure evidence, not attribution of a historical bind owner."""
+    argv = ['ss', '-H', '-uanpe', '( sport = :47817 or sport = :47819 or sport = :47821 )']
+    snapshot = {'argv': argv, 'stdout': None, 'stderr': None, 'exit': None,
+                'monotonic_seconds': time.monotonic(), 'self_netns_inode': None,
+                'actors': []}
+    try:
+        snapshot['self_netns_inode'] = os.stat('/proc/self/ns/net').st_ino
+        snapshot['actors'] = [
+            {'name': actor.name, 'owned_pid': actor.process.pid,
+             'running': actor.process.poll() is None} for actor in actors]
+        completed = subprocess.run(argv, check=False, shell=False, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=2)
+        snapshot.update(stdout=completed.stdout, stderr=completed.stderr, exit=completed.returncode)
+        if completed.returncode:
+            snapshot['diagnostic_error'] = f'SS_EXIT:{completed.returncode}'
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        snapshot['diagnostic_error'] = type(error).__name__ + ':' + str(error)
+        if isinstance(error, subprocess.TimeoutExpired):
+            for key, value in [('stdout', error.stdout), ('stderr', error.stderr)]:
+                if isinstance(value, bytes):
+                    snapshot[key + '_base64'] = base64.b64encode(value).decode('ascii')
+                else:
+                    snapshot[key] = value
+    return snapshot
+
+
 def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
     if Path('/proc/self/uid_map').read_text().split() == ['0', '0', '4294967295']:
         raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
@@ -948,6 +975,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
         subprocess.SubprocessError,
     ) as error:
         report['reason'] = type(error).__name__ + ':' + str(error)
+        report['startup_udp_snapshot'] = startup_udp_snapshot(actors)
     finally:
         finish_cleanup(actors, fixture, work, output, report)
     print(
@@ -1003,6 +1031,56 @@ def self_test():
         ),
         'RUNTIME_ASSERT_CAN_BE_OPTIMIZED_AWAY',
     )
+    from unittest.mock import patch
+
+    class FakeActor:
+        def __init__(self, name, pid, code):
+            self.name, self.pid, self.code = name, pid, code
+            self.process = self
+
+        def poll(self):
+            return self.code
+
+    actors = [FakeActor('member-0', 123, None), FakeActor('member-2', 456, 1)]
+    argv = ['ss', '-H', '-uanpe', '( sport = :47817 or sport = :47819 or sport = :47821 )']
+    busy = 'UNCONN 0 0 127.0.0.1:47821 0.0.0.0:* users:(("owned",pid=123,fd=4))\n'
+    report = {'status': 'FAIL', 'reason': 'RuntimeError:OWNED_CHILD_EXITED'}
+    with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(argv, 0, busy, '')) as run:
+        before = time.monotonic()
+        report['startup_udp_snapshot'] = startup_udp_snapshot(actors)
+        snapshot = report['startup_udp_snapshot']
+        run.assert_called_once_with(argv, check=False, shell=False, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=2)
+        assert snapshot['stdout'] == busy and snapshot['stderr'] == '' and snapshot['exit'] == 0
+        assert snapshot['self_netns_inode'] == os.stat('/proc/self/ns/net').st_ino
+        assert before <= snapshot['monotonic_seconds'] <= time.monotonic()
+        assert snapshot['actors'] == [
+            {'name': 'member-0', 'owned_pid': 123, 'running': True},
+            {'name': 'member-2', 'owned_pid': 456, 'running': False}]
+    with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(argv, 1, busy, 'ss denied')):
+        snapshot = startup_udp_snapshot(actors)
+        assert snapshot['exit'] == 1 and snapshot['stdout'] == busy and snapshot['stderr'] == 'ss denied'
+        assert snapshot['diagnostic_error'] == 'SS_EXIT:1'
+    for error in (FileNotFoundError('ss unavailable'), PermissionError('ss denied'),
+                  subprocess.TimeoutExpired(argv, 2, output=b'partial busy', stderr=b'partial error')):
+        with patch.object(subprocess, 'run', side_effect=error) as run:
+            report['startup_udp_snapshot'] = startup_udp_snapshot(actors)
+            snapshot = report['startup_udp_snapshot']
+            assert snapshot['diagnostic_error'].startswith(type(error).__name__ + ':')
+            assert snapshot['exit'] is None and run.call_count == 1
+            if isinstance(error, subprocess.TimeoutExpired):
+                assert base64.b64decode(snapshot['stdout_base64']) == b'partial busy'
+                assert base64.b64decode(snapshot['stderr_base64']) == b'partial error'
+        assert report['status'] == 'FAIL' and report['reason'] == 'RuntimeError:OWNED_CHILD_EXITED'
+    execute_node = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == 'execute')
+    guarded = next(n for n in execute_node.body if isinstance(n, ast.Try))
+    snapshot_calls = [n for n in ast.walk(execute_node) if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Name) and n.func.id == 'startup_udp_snapshot']
+    assert len(snapshot_calls) == 1
+    assert snapshot_calls[0] in list(ast.walk(guarded.handlers[-1]))
+    assert guarded.handlers[-1].body[-2].targets[0].slice.value == 'reason'
+    cleanup_call = guarded.finalbody[0].value
+    assert cleanup_call.func.id == 'finish_cleanup' and snapshot_calls[0].lineno < cleanup_call.lineno
     with tempfile.TemporaryDirectory(prefix='bee-m6-cleanup-self-') as directory:
         parent = Path(directory)
         work = parent / 'work'
