@@ -19,20 +19,20 @@ const MAX_JSON: usize = 64 * 1024;
 fn bad() -> Error {
     Error::Invalid("BAD_M6_CONFIG_OR_COMMAND")
 }
-fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k).and_then(Value::as_str).ok_or_else(bad)
 }
-fn number(v: &Value, k: &str) -> Result<u64> {
+pub(super) fn number(v: &Value, k: &str) -> Result<u64> {
     v.get(k).and_then(Value::as_u64).ok_or_else(bad)
 }
-fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
+pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
     let o = v.as_object().ok_or_else(bad)?;
     if o.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(bad());
     }
     Ok(())
 }
-fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
+pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
     if v.len() != N * 2
         || !v
             .bytes()
@@ -46,10 +46,10 @@ fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
     }
     Ok(out)
 }
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -72,13 +72,13 @@ fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
-fn wall() -> Result<u64> {
+pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| bad())?
         .as_secs())
 }
-fn emit(value: Value) -> Result<()> {
+pub(super) fn emit(value: Value) -> Result<()> {
     println!("{value}");
     std::io::stdout().flush()?;
     Ok(())
@@ -97,6 +97,37 @@ fn body(v: &Value) -> Result<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| bad()))
         .collect()
+}
+
+pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
+    let (tx, rx) = mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        loop {
+            let mut b = Vec::new();
+            match input
+                .by_ref()
+                .take(MAX_JSON as u64 + 1)
+                .read_until(b'\n', &mut b)
+            {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) if b.len() > MAX_JSON => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(Some(b)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
 }
 
 struct ManagedProxy {
@@ -206,6 +237,7 @@ pub fn run(config_path: &Path) -> Result<()> {
             "initialize",
             "duration_seconds",
             "exposure_enabled",
+            "guest_bind",
         ],
     )?;
     let exposure_enabled = match cfg.get("exposure_enabled") {
@@ -305,68 +337,63 @@ pub fn run(config_path: &Path) -> Result<()> {
     let inode = number(&cfg, "business_inode")?;
     let tun = Tun::open_in_owned_namespace(pid, inode, "m6tun0")?;
     let mut bridge = Bridge::new(tun);
+    let mut guest = match cfg.get("guest_bind") {
+        None => None,
+        Some(value) => Some(super::guest::member::Member::open(
+            &node,
+            value.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?,
+            &directory.join("service/m6.guest-budget"),
+            initialize,
+            pid,
+            inode,
+        )?),
+    };
+
     let addresses = node.addresses()?;
     let ips = node_ips(node.id());
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","public_deployment_allowed":false}),
     )?;
-    let (tx, rx) = mpsc::sync_channel(16);
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut input = stdin.lock();
-        loop {
-            let mut b = Vec::new();
-            match input
-                .by_ref()
-                .take(MAX_JSON as u64 + 1)
-                .read_until(b'\n', &mut b)
-            {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(None);
-                    break;
-                }
-                Ok(_) if b.len() > MAX_JSON => {
-                    let _ = tx.send(None);
-                    break;
-                }
-                Ok(_) => {
-                    if tx.send(Some(b)).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let rx = commands();
     let start = Instant::now();
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut next_proxy_refresh = 0;
     let mut stop = false;
-    while !stop && start.elapsed() < Duration::from_secs(duration) {
-        let now = start.elapsed().as_millis() as u64;
-        let wall = wall()?;
-        node.poll(wall, now)?;
-        bridge.pump(&mut node, wall, now)?;
-        if now >= next_proxy_refresh {
-            maintain_proxies(&mut node, &mut proxies, wall, now);
-            maintain_exposures(&mut node, &mut exposures, wall, now);
-            next_proxy_refresh = now.saturating_add(100);
-        }
+    let result = (|| -> Result<()> {
+        while !stop && start.elapsed() < Duration::from_secs(duration) {
+            let now = start.elapsed().as_millis() as u64;
+            let wall = wall()?;
+            node.poll(wall, now)?;
+            bridge.pump(&mut node, wall, now)?;
+            if let Some(active) = &mut guest
+                && let Err(error) = active.pump(&mut node, wall, now)
+            {
+                active.close(&mut node, wall, now);
+                guest = None;
+                emit(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
+            }
 
-        for _ in 0..16 {
-            let bytes = match rx.try_recv() {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    stop = true;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => {
-                    stop = true;
-                    break;
-                }
-            };
-            let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
+            if now >= next_proxy_refresh {
+                maintain_proxies(&mut node, &mut proxies, wall, now);
+                maintain_exposures(&mut node, &mut exposures, wall, now);
+                next_proxy_refresh = now.saturating_add(100);
+            }
+
+            for _ in 0..16 {
+                let bytes = match rx.try_recv() {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        stop = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        stop = true;
+                        break;
+                    }
+                };
+                let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
                 let op=text(&v,"op")?;match op {
                     "status"=>{keys(&v,&["op"])?;Ok(json!({"event":"status","members":node.trust.members.len(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}))},
                     "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
@@ -394,6 +421,10 @@ pub fn run(config_path: &Path) -> Result<()> {
                         let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
                         Ok(json!({"event":"proxy_status","active":s.active,"bytes":s.bytes,"accepted":s.accepted,"rejected":s.rejected,"selections":s.backend_selections,"healthy":s.healthy_backends,"backends":s.backends.iter().map(|b|json!({"addr":b.addr,"healthy":b.healthy,"selected":b.selected})).collect::<Vec<_>>()}))
                     }
+                    "guest_resource"=>{keys(&v,&["op","guest","local_service"])?;let resource=mesh_core::service::grant::guest_service_id(node.trust.network,&decode::<32>(text(&v,"guest")?)?,&decode::<16>(text(&v,"local_service")?)?);Ok(json!({"event":"guest_resource","id":hex(&resource)}))}
+                    "guest_grant"=>{keys(&v,&["op","body","expires"])?;let grant=mesh_core::service::grant::Grant::decode_body(&body(&v)?,node.trust.network)?;let id=node.publish_guest_grant(grant,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"guest_grant","id":hex(&id)}))}
+                    "guest_bundle"=>{keys(&v,&["op","grant","index"])?;let bundle=node.guest_bundle(decode::<32>(text(&v,"grant")?)?,usize::try_from(number(&v,"index")?).map_err(|_|bad())?,wall,now)?;Ok(json!({"event":"guest_bundle","bundle":bundle}))}
+                    "guest_status"=>{keys(&v,&["op"])?;Ok(guest.as_ref().map(|g|g.status()).unwrap_or_else(||json!({"event":"guest_host_status","enabled":false,"bindings":[]})))}
                     "exposure_lease"=>{keys(&v,&["op","body","expires"])?;let lease=mesh_core::service::exposure::Lease::decode_body(&body(&v)?)?;let id=node.publish_exposure_lease(lease,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"exposure_lease","id":hex(&id)}))}
                     "withdraw"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.withdraw_service_object(kind,decode::<32>(text(&v,"target")?)?,wall,now)?;Ok(json!({"event":"withdrawn","id":hex(&id)}))}
                     "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.publish_guest_revocation(mesh_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
@@ -418,17 +449,25 @@ pub fn run(config_path: &Path) -> Result<()> {
                     _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
                 }
             });
-            match command {
-                Ok(value) => emit(value)?,
-                Err(error) => emit(json!({"event":"command_error","reason":error.to_string()}))?,
+                match command {
+                    Ok(value) => emit(value)?,
+                    Err(error) => {
+                        emit(json!({"event":"command_error","reason":error.to_string()}))?
+                    }
+                }
             }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(1));
+        Ok(())
+    })();
+    if let Some(active) = &mut guest {
+        active.close(&mut node, wall()?, start.elapsed().as_millis() as u64);
     }
     for entry in exposures.values() {
         entry.proxy.cancel();
     }
     drop(exposures);
+    result?;
     emit(
         json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )

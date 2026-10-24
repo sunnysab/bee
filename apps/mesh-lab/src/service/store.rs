@@ -71,8 +71,15 @@ fn validate_authorities(authorities: &[[u8; 32]]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CHECK_ROW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Structural, signature, ticket and role checks; returns the ObjectID.
 fn check_row(row: &Row, network: NetworkId, authorities: &[[u8; 32]]) -> Result<[u8; 32]> {
+    #[cfg(test)]
+    CHECK_ROW_CALLS.with(|calls| calls.set(calls.get() + 1));
     row.record.verify_signature(network)?;
     if row.historical && row.record.claims.kind != Kind::Policy {
         return Err(Error::Invalid("M6_STATE_HISTORICAL_KIND"));
@@ -348,12 +355,25 @@ impl Store {
         if rows.len() > CAPACITY {
             return Err(Error::Invalid("M6_STATE_FULL"));
         }
+        let verified: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|row| Ok((row.record.id()?, row)))
+            .collect::<Result<_>>()?;
         let mut keyed = Vec::with_capacity(rows.len());
         for row in rows {
-            keyed.push((
-                check_row(row, self.network, &self.authorities)?,
-                row.clone(),
-            ));
+            let id = row.record.id()?;
+            if row.historical && row.record.claims.kind != Kind::Policy {
+                return Err(Error::Invalid("M6_STATE_HISTORICAL_KIND"));
+            }
+            // Only immutable facts verified on open or a successful commit are reusable.
+            if !verified
+                .get(&id)
+                .is_some_and(|old| old.record == row.record && old.ticket == row.ticket)
+            {
+                check_row(row, self.network, &self.authorities)?;
+            }
+            keyed.push((id, row.clone()));
         }
         keyed.sort_by_key(|entry| entry.0);
         for pair in keyed.windows(2) {
@@ -512,6 +532,96 @@ mod tests {
         prefix.copy_from_slice(&bytes[..PREFIX]);
         let hash = checksum(&prefix, &bytes[start..start + SLOT - 32]);
         bytes[start + SLOT - 32..start + SLOT].copy_from_slice(&hash);
+    }
+
+    #[test]
+    fn verified_facts_skip_signatures_but_not_flags_or_changed_candidates() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let subject = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let mut policy = row(&root, &subject, Kind::Policy);
+        let mut consent = row(&root, &subject, Kind::GuestConsent);
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        CHECK_ROW_CALLS.with(|calls| calls.set(0));
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        policy.expired = true;
+        policy.historical = true;
+        consent.expired = true;
+        store
+            .commit(&[policy.clone(), consent.clone()], false)
+            .unwrap();
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 0);
+        let mut bad = consent.clone();
+        bad.historical = true;
+        assert!(matches!(
+            store.commit(&[policy.clone(), bad], false),
+            Err(Error::Invalid("M6_STATE_HISTORICAL_KIND"))
+        ));
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 0);
+        let extra = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        store
+            .commit(&[policy.clone(), consent.clone(), extra.clone()], false)
+            .unwrap();
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 1);
+        let before = std::fs::read(temp.path()).unwrap();
+        let mut changed_record = policy.clone();
+        changed_record.record.claims.sequence += 1;
+        let mut changed_ticket = policy.clone();
+        changed_ticket.ticket.as_mut().unwrap().claims.data = false;
+        assert_eq!(
+            changed_ticket.record.id().unwrap(),
+            policy.record.id().unwrap()
+        );
+        let mut new_invalid = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        new_invalid.ticket.as_mut().unwrap().claims.data = false;
+        for bad in [changed_record, changed_ticket, new_invalid] {
+            CHECK_ROW_CALLS.with(|calls| calls.set(0));
+            assert!(
+                store
+                    .commit(
+                        &[policy.clone(), consent.clone(), extra.clone(), bad],
+                        false
+                    )
+                    .is_err()
+            );
+            assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 1);
+            assert_eq!(std::fs::read(temp.path()).unwrap(), before);
+            assert!(store.ensure_healthy().is_ok());
+        }
+    }
+
+    #[test]
+    fn reopen_checks_signatures_in_both_slots_even_for_identical_facts() {
+        let temp = Temp::new();
+        let root = Identity::generate().unwrap();
+        let mut store = open(&temp, &root, true).unwrap();
+        let mut fact = row(&root, &Identity::generate().unwrap(), Kind::Policy);
+        store.commit(std::slice::from_ref(&fact), false).unwrap();
+        store.commit(std::slice::from_ref(&fact), true).unwrap();
+        drop(store);
+        CHECK_ROW_CALLS.with(|calls| calls.set(0));
+        drop(open(&temp, &root, false).unwrap());
+        assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 2);
+        let original = std::fs::read(temp.path()).unwrap();
+        fact.ticket.as_mut().unwrap().claims.data = false;
+        for slot in 0..2 {
+            let mut bad = original.clone();
+            let start = PREFIX + slot * SLOT;
+            bad[start + 11..start + 11 + ROW].copy_from_slice(&encode_row(&fact).unwrap());
+            reseal(&mut bad, slot);
+            std::fs::write(temp.path(), bad).unwrap();
+            CHECK_ROW_CALLS.with(|calls| calls.set(0));
+            assert!(matches!(
+                open(&temp, &root, false),
+                Err(Error::Invalid("M6_STATE_CORRUPT"))
+            ));
+            assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), slot + 1);
+        }
     }
 
     #[test]

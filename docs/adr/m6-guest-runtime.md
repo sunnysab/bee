@@ -60,4 +60,30 @@ GuestConsent仅能由此Guest签名持钥专用入口受理，不从普通成员
 
 Guest-only codec、签名控制、双 Noise／READY／Deliver-only Label FSM、严格 leaf Guard 与 Node 初始 Cookie 接纳已实现并通过限定静态审查。发送路径等待 Offer／Ready 的阶段同样受原五秒截止约束；到期沿既有错误路径退休，不保留无期限半开会话。
 
-这些组件没有创建 GuestHost 或 Guest CLI，M6B1 账本尚未消费运行时流量；真实双向内核 TCP、Guest 本地显式映射与断连撤销仍未验收。这里的 proposed 状态保留到实际运行时完成，不因单元测试通过提升为 M6-05 PASS。
+现在已接入显式启用的 loopback GuestHost、独立同二进制 Guest CLI、M6B1 运行时账本及 owned leaf。正常双向双栈内核 TCP、本地显式映射与单方向关闭已有开发组件证据；故障重传、完整拒绝／撤销／资源 Gate 尚未全部通过。这里的 proposed 状态保留到 M6-05 合同整体完成，不因组件或单元测试通过提升为 M6-05 PASS。
+
+## Guest 配置与最小公开证明包（运行时接线前冻结）
+
+同一二进制提供独立 `guest CONFIG` 和显式 `guest-key NETWORK FILE`。Guest 配置为 protected 0600／同 UID／no-follow 的 JSON（最多 64KiB），独立固定 `network` 和 `roots`，不能把下载的证明包自报根当信任来源。配置只含 Guest identity/sequence 路径、初始化标志、owned 业务 namespace PID/inode、最多四个 cap 的证明包与 loopback TCP endpoint、运行租期（1..900 秒），以及 dir3 的显式 local service/backend 映射。没有 dir3 本地映射不生成 Consent、不接收该方向。endpoint 只是连接提示，不替代目标 Member 的 Noise 持钥证明。
+
+公开 `m6-guest-bundle-v1` 只携带原始签名 Grant、所选 cap index、Guest epoch 与所选 PolicyHead 的必要因果祖先和对应 Member 公开 Ticket。祖先最多 64 条、Member 证明最多 32 份；超限拒绝而不是裁剪证明。snapshot 的 expired/historical 标志保留并由现有 restore 规则重新验证。Guest 不导入全网 Member/Link/Service 目录，不创建普通 Node 或自己的 Member Ticket。权威 Member 每帧仍独立检查当前 Registry、ACL、epoch、Grant 和 Consent，静态公开包不成为绕过实时撤销的授权缓存。
+
+Guest `sequence_file` 必须显式首次初始化，之后缺失拒绝；使用现有保护 Journal，控制消息和 Consent 从持久预留区间取序号。Consent revision 使用持久递增序号，nonce 随机，绑定实际 local service、Member 和端口，expiry 不超过 Grant；重启不会重签旧 revision 或重用旧 Counter/Noise。停用本地 mapping 会立即退休该 cap、关闭其本地 Proxy 和载体，不修改其它 cap。
+
+Member GuestHost 只在本地显式配置后创建 loopback TCP listener；全局至多 32 个 pending/active 载体、每次 poll 最多四次 accept、半开绝对十秒截止、全局 64 个 TCP tuple、32 个待交付 IP。Rate bucket 以 `(GrantID, cap_index)` 保留至进程退出（最多 1024 账目），断连不能重置瞬时额度；M6B1 总 bytes 仍跨进程 crash-burn。每个 cap 一个载体，私有状态有界；慢写或无效数据只退休该载体，ledger poison 停止所有 Guest 而不停止普通 M5。非 loopback 入口在 reviewed permit 实现前硬拒绝。
+
+## 内核 leaf 接线与所有权
+
+Guest 使用每条 cap 的 Member leaf 虚拟地址和已签 TargetPort 访问指定 Service；不再增加本地 VIP 前端代理，避免同一 Service 多个 cap 争抢 listener，且不影响正式成员已有 VIP 功能。Member 只对已完成两次 Noise/READY 的绑定安装地址/路由并启动 dir2 leaf→固定本机 NodeIP:TargetPort 的 raw TCP proxy；Guest 在签名授权及显式 dir3 同意后配置自身 owned 位置，但只有 Noise/READY 后才启动 dir3 leaf→同端口 loopback backend 的 proxy。位置安装本身不授予业务访问。
+
+两端只在验证过的 owned namespace 内操作专属非持久 `m6guest0`：本端 /32、/128 地址，精确远端 /32、/128 route，preferred source 为本端 leaf，advmss1096。每次成功 add 才登记相应 del；部分失败只逆序回滚已成功操作，不使用 replace、不删除触发冲突的既有条目、不碰 default/宿主接口。`ip` 子进程每条最多500ms，命令及原始错误留在角色 stderr；role/TUN 退出也由内核移除其专属地址和路由。Member 在可能阻塞的配置完成后重新采样真实时间、重新授权，再交付 TUN，不能沿用配置前快照。proxy bind/授权失败不再静默报告可用。
+
+## Guest 入站工作额度与已验证持久行
+
+新 Guest 接纳预收十二个验签单位，覆盖外层、Grant/Consent、私有 FSM 的重复绑定校验及最多新持久行的 Record/Ticket 校验。已通过受保护 store 打开或成功提交验证的旧行，在同一进程后续提交中仅当完整 Record 与 Ticket 都逐字段相等时复用签名结论；行类型/flags、重复 ID、永久保留/单调 flags 与原子双 slot 写入仍检查。更改任何 Record/Ticket 必须完整验签；每次重新打开仍完整验证两个 slot，不能把 RAM 缓存当磁盘损坏 fallback。没有落盘格式变化。
+
+已完成 Noise 的 Guest DATA 用独立全进程 4096 帧/秒（burst4096）限额后进入私有 HopAuth/Replay/E2E/leaf Guard 和签名 rate/bytes 账目；超出只丢 DATA 等待内核 TCP 重传，不能藉此耗尽普通未认证源 IP 的控制面预算。Guest CONTROL、首次 Cookie/Noise 仍走原有源/前缀/全局/验签准入；这不是放松未知 DATA、普通 Member 或 Guest 权限。
+
+## TCP 完成后的最后 ACK
+
+真实内核 TCP 开发实验发现：双向 FIN 到达后立即删除 tuple，会把内核必发的最后 ACK 当成未知新连接，导致整个 cap 被错误退休。保留最多原 16 个 tuple 槽内的短期关闭记录；其不计活跃连接额度，仅允许无 payload、无 SYN 的 ACK/FIN 重传或 RST，仍须当前 Grant/Consent 与成对地址。完成后的 payload 不获放行；新 SYN 重新验证授权方向、目标端口和额度。关闭记录不因最后 ACK 延长 30 秒期限；需要新槽时仅淘汰最旧关闭记录，不淘汰活跃流。TCP 序列号和应用交付继续由内核验证，不增加自定义 TCP 协议。

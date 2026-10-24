@@ -107,7 +107,8 @@ def hold():
         sys.stdin.readline()
 
 
-def backend(address, port, label):
+def backend(address, port, label, io_timeout=90):
+    require(0 < io_timeout <= 90, 'BACKEND_IO_DEADLINE')
     listener = socket.socket(
         socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM
     )
@@ -121,7 +122,7 @@ def backend(address, port, label):
 
     def serve(client):
         with client:
-            client.settimeout(90)
+            client.settimeout(io_timeout)
             digest = hashlib.sha256()
             total = 0
             try:
@@ -522,7 +523,7 @@ def finish_cleanup(actors, fixture, work, output, report):
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def execute(binary, output, ipv6=False, scenario=None):
+def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
     if Path('/proc/self/uid_map').read_text().split() == ['0', '0', '4294967295']:
         raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -598,6 +599,8 @@ def execute(binary, output, ipv6=False, scenario=None):
                         'endpoints': root_ready['bind'],
                     }
                 ]
+            if configure_member is not None:
+                configure_member(index, config)
             path = work / f'config-{index}.json'
             path.write_text(json.dumps(config))
             path.chmod(0o600)
@@ -917,7 +920,9 @@ def execute(binary, output, ipv6=False, scenario=None):
         ]
         report['namespace_inodes'] = [keeper['inode'] for keeper in keepers]
         report['status'] = (
-            'PASS_EXPOSURE_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+            ('PASS_GUEST_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
+             if report.get('component') == 'guest'
+             else 'PASS_EXPOSURE_DEVELOPMENT_COMPONENT_NOT_ACCEPTED')
             if scenario is not None
             else 'PASS_VIP_DEVELOPMENT_COMPONENT_NOT_ACCEPTED'
         )

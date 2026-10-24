@@ -198,6 +198,10 @@ impl Ledger {
         })
     }
 
+    pub(crate) fn healthy(&self) -> bool {
+        !self.poisoned
+    }
+
     pub(crate) fn charge(
         &mut self,
         grant: [u8; 32],

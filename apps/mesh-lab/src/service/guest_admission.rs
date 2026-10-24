@@ -144,8 +144,8 @@ impl Node {
             return Ok(Initial::Retry(retry));
         }
         self.admission.handshake(now)?;
-        // Outer signature, records and protected-store proof checks have a fixed bounded cost.
-        for _ in 0..8 {
+        // Covers the outer/Grant/Consent/FSM checks and at most the newly verified store rows.
+        for _ in 0..12 {
             self.admission.signature(now)?;
         }
         let record = Record::decode(&admission.grant)?;

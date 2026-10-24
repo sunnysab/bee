@@ -1,6 +1,11 @@
-//! Member-issued Guest metadata. This module opens no Guest sessions or TCP mappings.
-#[cfg(test)]
+//! Member-issued Guest metadata and explicitly isolated runtime components.
 mod budget;
+pub(super) mod bundle;
+pub(super) mod host;
+mod mapping;
+pub(super) mod member;
+mod network;
+pub(super) mod runtime;
 use super::*;
 use mesh_core::service::grant::{Capability, Grant, Revocation};
 impl Plane {

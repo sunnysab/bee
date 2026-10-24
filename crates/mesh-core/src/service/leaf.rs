@@ -130,6 +130,9 @@ struct Flow {
     fin_member: bool,
 }
 impl Flow {
+    fn closed(&self) -> bool {
+        self.fin_guest && self.fin_member
+    }
     fn live(&self, now: u64) -> bool {
         now.saturating_sub(self.last) < IDLE_MS
     }
@@ -150,7 +153,11 @@ impl Guard {
         })
     }
     pub fn active(&self) -> usize {
-        self.flows.iter().flatten().count()
+        self.flows
+            .iter()
+            .flatten()
+            .filter(|flow| !flow.closed())
+            .count()
     }
     pub fn expire(&mut self, now_ms: u64) {
         for slot in &mut self.flows {
@@ -174,7 +181,7 @@ impl Guard {
             return Err(Error::Invalid("GUEST_LEAF_BINDING"));
         }
         let limit = quota(ctx)?;
-        let (source, destination, source_port, destination_port, flags) = tcp(packet)?;
+        let (source, destination, source_port, destination_port, flags, payload) = tcp(packet)?;
         let v6 = source.is_ipv6();
         if (source, destination) != self.mapping.pair(v6, sender) {
             return Err(Error::Invalid("GUEST_LEAF_ADDRESS"));
@@ -192,7 +199,18 @@ impl Guard {
             .flows
             .iter()
             .position(|slot| slot.is_some_and(|flow| flow.live(now_ms) && flow.tuple == tuple));
-        let new = existing.is_none();
+        let closing =
+            existing.is_some_and(|index| self.flows[index].is_some_and(|flow| flow.closed()));
+        let new = existing.is_none() || (closing && flags & 2 != 0);
+        if closing && !new {
+            if payload != 0 || flags & 2 != 0 || flags & 0x14 == 0 {
+                return Err(Error::Invalid("GUEST_LEAF_FINISHED_FLOW"));
+            }
+            if flags & 4 != 0 {
+                self.flows[existing.expect("closing tuple")] = None;
+            }
+            return Ok(false);
+        }
         if new {
             let initiator = match self.mapping.direction {
                 2 => Endpoint::Guest,
@@ -206,7 +224,7 @@ impl Guard {
                 .flows
                 .iter()
                 .flatten()
-                .filter(|flow| flow.live(now_ms))
+                .filter(|flow| flow.live(now_ms) && !flow.closed())
                 .count();
             if active >= limit {
                 return Err(Error::Invalid("GUEST_LEAF_QUOTA"));
@@ -218,9 +236,20 @@ impl Guard {
             self.flows
                 .iter()
                 .position(Option::is_none)
-                .expect("bounded quota checked")
+                .or_else(|| {
+                    self.flows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, slot)| {
+                            slot.filter(|flow| flow.closed())
+                                .map(|flow| (index, flow.last))
+                        })
+                        .min_by_key(|(_, last)| *last)
+                        .map(|(index, _)| index)
+                })
+                .expect("bounded active quota checked")
         });
-        let mut flow = self.flows[index].unwrap_or(Flow {
+        let mut flow = self.flows[index].filter(|_| !new).unwrap_or(Flow {
             tuple,
             last: now_ms,
             fin_guest: false,
@@ -233,11 +262,7 @@ impl Guard {
                 Endpoint::Member => flow.fin_member = true,
             }
         }
-        self.flows[index] = if flags & 4 != 0 || (flow.fin_guest && flow.fin_member) {
-            None
-        } else {
-            Some(flow)
-        };
+        self.flows[index] = if flags & 4 != 0 { None } else { Some(flow) };
         Ok(new)
     }
 }
@@ -249,7 +274,7 @@ fn quota(ctx: &VerifiedGuestContext) -> Result<usize> {
     Ok(quota)
 }
 
-fn tcp(packet: &[u8]) -> Result<(IpAddr, IpAddr, u16, u16, u8)> {
+fn tcp(packet: &[u8]) -> Result<(IpAddr, IpAddr, u16, u16, u8, usize)> {
     validate_ip(packet)?;
     let (source, destination, offset) = if packet[0] >> 4 == 4 {
         if packet[0] & 15 != 5
@@ -287,7 +312,14 @@ fn tcp(packet: &[u8]) -> Result<(IpAddr, IpAddr, u16, u16, u8)> {
     if source_port == 0 || destination_port == 0 {
         return Err(Error::Invalid("GUEST_LEAF_TCP_PORT"));
     }
-    Ok((source, destination, source_port, destination_port, tcp[13]))
+    Ok((
+        source,
+        destination,
+        source_port,
+        destination_port,
+        tcp[13],
+        tcp.len() - length,
+    ))
 }
 
 #[cfg(test)]
@@ -724,5 +756,150 @@ mod tests {
         assert_eq!(guard.active(), 1);
         guard.expire(60_005);
         assert_eq!(guard.active(), 0);
+    }
+    #[test]
+    fn final_ack_after_both_fins_is_not_a_new_connection_or_a_new_permission() {
+        for v6 in [false, true] {
+            let mut lab = Lab::new();
+            let ctx = lab.context(0, 0);
+            let mapping = Mapping::new(&ctx).unwrap();
+            let mut guard = Guard::new(&ctx).unwrap();
+            let syn = packet(mapping, v6, Endpoint::Guest, 1234, 443, 2);
+            guard.check(&syn, Endpoint::Guest, &ctx, WALL, 0).unwrap();
+            guard
+                .check(
+                    &packet(mapping, v6, Endpoint::Guest, 1234, 443, 0x11),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    1,
+                )
+                .unwrap();
+            guard
+                .check(
+                    &packet(mapping, v6, Endpoint::Member, 443, 1234, 0x11),
+                    Endpoint::Member,
+                    &ctx,
+                    WALL,
+                    2,
+                )
+                .unwrap();
+            assert_eq!(guard.active(), 0);
+            let ack = packet(mapping, v6, Endpoint::Guest, 1234, 443, 0x10);
+            assert!(!guard.check(&ack, Endpoint::Guest, &ctx, WALL, 3).unwrap());
+            assert!(
+                !guard
+                    .check(
+                        &packet(mapping, v6, Endpoint::Member, 443, 1234, 0x11),
+                        Endpoint::Member,
+                        &ctx,
+                        WALL,
+                        4
+                    )
+                    .unwrap()
+            );
+            let mut data = ack.clone();
+            data.push(1);
+            if v6 {
+                data[4..6].copy_from_slice(&21u16.to_be_bytes());
+            } else {
+                data[2..4].copy_from_slice(&41u16.to_be_bytes());
+            }
+            assert!(guard.check(&data, Endpoint::Guest, &ctx, WALL, 5).is_err());
+            assert!(
+                guard
+                    .check(
+                        &packet(mapping, v6, Endpoint::Member, 443, 1234, 2),
+                        Endpoint::Member,
+                        &ctx,
+                        WALL,
+                        5
+                    )
+                    .is_err()
+            );
+            assert_eq!(guard.active(), 0);
+            guard.expire(30002);
+            let fresh = lab.context(0, 30002);
+            assert!(matches!(
+                guard.check(&ack, Endpoint::Guest, &fresh, WALL, 30002),
+                Err(Error::Invalid("GUEST_LEAF_NEW_SYN_REQUIRED"))
+            ));
+        }
+    }
+    #[test]
+    fn closing_history_is_bounded_and_never_evicts_active_connections() {
+        let mut lab = Lab::new();
+        let ctx = lab.context(0, 0);
+        let m = Mapping::new(&ctx).unwrap();
+        let mut guard = Guard::new(&ctx).unwrap();
+        for i in 0..20u16 {
+            let port = 1000 + i;
+            let at = u64::from(i) * 3;
+            let v6 = i % 2 != 0;
+            assert!(
+                guard
+                    .check(
+                        &packet(m, v6, Endpoint::Guest, port, 443, 2),
+                        Endpoint::Guest,
+                        &ctx,
+                        WALL,
+                        at
+                    )
+                    .unwrap()
+            );
+            guard
+                .check(
+                    &packet(m, v6, Endpoint::Guest, port, 443, 0x11),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    at + 1,
+                )
+                .unwrap();
+            guard
+                .check(
+                    &packet(m, v6, Endpoint::Member, 443, port, 0x11),
+                    Endpoint::Member,
+                    &ctx,
+                    WALL,
+                    at + 2,
+                )
+                .unwrap();
+            assert_eq!(guard.active(), 0);
+        }
+        assert_eq!(guard.flows.iter().flatten().count(), MAX_FLOWS);
+        for port in [2000, 2001] {
+            guard
+                .check(
+                    &packet(m, false, Endpoint::Guest, port, 443, 2),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    61,
+                )
+                .unwrap();
+        }
+        assert_eq!(guard.active(), 2);
+        assert!(
+            guard
+                .check(
+                    &packet(m, false, Endpoint::Guest, 2002, 443, 2),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    62
+                )
+                .is_err()
+        );
+        let ack = packet(m, false, Endpoint::Member, 443, 2000, 0x10);
+        assert!(!guard.check(&ack, Endpoint::Member, &ctx, WALL, 63).unwrap());
+        let closing = packet(m, true, Endpoint::Guest, 1019, 443, 0x10);
+        assert!(
+            !guard
+                .check(&closing, Endpoint::Guest, &ctx, WALL, 64)
+                .unwrap()
+        );
+        assert_eq!(guard.flows.iter().flatten().count(), MAX_FLOWS);
+        assert_eq!(guard.active(), 2);
     }
 }

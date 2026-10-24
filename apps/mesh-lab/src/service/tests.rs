@@ -1569,3 +1569,329 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     assert_eq!(lab.nodes[1].member_count(), members);
     assert_eq!(lab.nodes[1].stats.noise_started, noise);
 }
+
+fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
+    use mesh_core::service::{
+        grant::{Capability, Grant, guest_id},
+        registry::{Definition, Delegate, Instance, service_id},
+    };
+    let mut lab = configured(3);
+    lab.pump(0, 1000);
+    for i in 0..3 {
+        lab.nodes[i]
+            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .unwrap();
+    }
+    lab.pump(1000, 2000);
+    let guest = Identity::generate().unwrap();
+    let net = lab.nodes[0].trust.network;
+    let target = lab.nodes[1].id();
+    let namespace = [0x91; 16];
+    let service = service_id(net, &lab.nodes[0].identity.public(), &namespace);
+    let definition = lab.nodes[0]
+        .publish_service_definition(
+            Definition {
+                service,
+                namespace,
+                virtual_port: 8443,
+                delegates: vec![Delegate {
+                    node: target,
+                    port: 8080,
+                }],
+            },
+            WALL + 600,
+            WALL + 2,
+            2000,
+        )
+        .unwrap();
+    lab.pump(2000, 2500);
+    lab.nodes[1]
+        .publish_service_instance(
+            Instance {
+                service,
+                id: [0x92; 16],
+                definition,
+                target,
+                target_port: 8080,
+                weight: 1,
+            },
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    let epoch = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: Key::guest_epoch(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    let key = Key {
+        resource_kind: 1,
+        resource: service,
+        subject_kind: 2,
+        subject: guest_id(net, &guest.public()),
+        action: 1,
+        direction: 2,
+    };
+    let head = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key,
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    let unrelated = Key {
+        resource: [0x93; 16],
+        ..key
+    };
+    lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: unrelated,
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2500,
+        )
+        .unwrap();
+    let grant = Grant {
+        guest_public: guest.public(),
+        guest_id: guest_id(net, &guest.public()),
+        nonce: [0x94; 16],
+        guest_epoch: epoch,
+        connection_limit: 4,
+        rate: 1024 * 1024,
+        byte_budget: 1024 * 1024,
+        capabilities: vec![Capability {
+            resource_kind: 1,
+            resource: service,
+            member: target,
+            port: 8080,
+            action: 1,
+            direction: 2,
+            policy_head: head,
+        }],
+    };
+    let id = lab.nodes[0]
+        .publish_guest_grant(grant, WALL + 60, WALL + 2, 2500)
+        .unwrap();
+    lab.pump(2500, 3500);
+    (lab, guest, id, key)
+}
+#[test]
+fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
+    use super::guest::bundle::Proof;
+    let (mut lab, guest, grant, _) = guest_carrier_fixture();
+    let net = lab.nodes[1].trust.network;
+    let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
+    let bundle = lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap();
+    assert_eq!(bundle["policies"].as_array().unwrap().len(), 2);
+    assert_eq!(bundle["tickets"].as_array().unwrap().len(), 2);
+    let mut proof =
+        Proof::read(&bundle, net, roots.clone(), guest.public(), WALL + 3, 3500).unwrap();
+    assert!(proof.context(WALL + 3, 3500).is_ok());
+    assert!(
+        Proof::read(
+            &bundle,
+            net,
+            vec![Identity::generate().unwrap().public()],
+            guest.public(),
+            WALL + 3,
+            3500
+        )
+        .is_err()
+    );
+    let mut wrong = bundle.clone();
+    wrong["network"] = serde_json::json!("fe".repeat(32));
+    assert!(Proof::read(&wrong, net, roots.clone(), guest.public(), WALL + 3, 3500).is_err());
+    let mut leaking = bundle.clone();
+    let known: Vec<_> = leaking["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["record"].as_str().unwrap().to_owned())
+        .collect();
+    let extra = lab.nodes[1]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .policy
+        .snapshot()
+        .into_iter()
+        .find(|row| !known.contains(&super::runtime::hex(&row.record.encode().unwrap())))
+        .unwrap();
+    leaking["policies"].as_array_mut().unwrap().push(serde_json::json!({"record":super::runtime::hex(&extra.record.encode().unwrap()),"ticket":super::runtime::hex(&extra.ticket.encode().unwrap()),"expired":extra.expired,"historical":extra.historical}));
+    assert!(matches!(
+        Proof::read(&leaking, net, roots, guest.public(), WALL + 3, 3500),
+        Err(Error::Invalid("GUEST_UNRELATED_POLICY_DISCLOSURE"))
+    ));
+}
+#[test]
+fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revoke() {
+    use super::guest::{bundle::Proof, host::Host};
+    use mesh_core::{
+        control::ControlSender,
+        label::Labels,
+        service::{
+            grant::Revocation,
+            leaf::Mapping,
+            link::{Env, Link},
+        },
+    };
+    use std::{net::TcpStream, time::Duration};
+    let (mut lab, guest, grant, _) = guest_carrier_fixture();
+    let net = lab.nodes[1].trust.network;
+    let owner = lab.nodes[1].id();
+    let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
+    let original_members = lab.nodes[1].trust.members.len();
+    let original_sessions = lab.nodes[1].session_count();
+    let bundle = lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap();
+    let mut proof = Proof::read(&bundle, net, roots, guest.public(), WALL + 3, 3500).unwrap();
+    let ctx = proof.context(WALL + 3, 3500).unwrap();
+    let mapping = Mapping::new(&ctx).unwrap();
+    let budget = lab.dir.join("guest-carrier.bytes");
+    let mut host = Host::bind("127.0.0.1:0".parse().unwrap(), &budget, net, owner, true).unwrap();
+    let socket =
+        TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(2)).unwrap();
+    let mut io = crate::stream::Framed::guest(socket, 3500).unwrap();
+    let mut sender = ControlSender::default();
+    let mut labels = Labels::default();
+    let mut env = Env {
+        identity: &guest,
+        sender: &mut sender,
+        labels: &mut labels,
+    };
+    let mut link =
+        Link::initiate(&mut env, &ctx, proof.admission().unwrap(), WALL + 3, 3500).unwrap();
+    let mut now = 3500;
+    let mut saw_retry = false;
+    for _ in 0..300 {
+        let wall = WALL + now / 1000;
+        let ctx = proof.context(wall, now).unwrap();
+        host.poll(&mut lab.nodes[1], wall, now).unwrap();
+        for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+            io.enqueue(&frame).unwrap();
+        }
+        for frame in io.poll(now).unwrap() {
+            match mesh_wire::classify(&frame) {
+                mesh_wire::FrameKind::Cookie => {
+                    saw_retry = true;
+                    let retry = mesh_wire::cookie::Retry::decode(&frame).unwrap();
+                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now)
+                        .unwrap();
+                }
+                mesh_wire::FrameKind::Control => link
+                    .handle_control(&mut env, &ctx, &frame, wall, now)
+                    .unwrap(),
+                _ => panic!("unexpected initial frame"),
+            }
+        }
+        if link.ready(&mut env, &ctx, wall, now).unwrap() && host.bindings().len() == 1 {
+            break;
+        }
+        now += 2;
+    }
+    let wall = WALL + now / 1000;
+    let ctx = proof.context(wall, now).unwrap();
+    assert!(saw_retry);
+    assert!(link.ready(&mut env, &ctx, wall, now).unwrap());
+    assert_eq!(host.bindings().len(), 1);
+    assert_eq!(lab.nodes[1].trust.members.len(), original_members);
+    assert_eq!(lab.nodes[1].session_count(), original_sessions);
+    assert!(!lab.nodes[1].trust.members.contains_key(&guest.id()));
+    let mut syn = vec![0; 40];
+    syn[0] = 0x45;
+    syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+    syn[9] = 6;
+    syn[12..16].copy_from_slice(&mapping.guest4().octets());
+    syn[16..20].copy_from_slice(&mapping.member4().octets());
+    syn[20..22].copy_from_slice(&50000u16.to_be_bytes());
+    syn[22..24].copy_from_slice(&8080u16.to_be_bytes());
+    syn[32] = 0x50;
+    syn[33] = 2;
+    link.send_ip(&mut env, &ctx, &syn, wall, now).unwrap();
+    for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+        io.enqueue(&frame).unwrap();
+    }
+    io.poll(now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    assert_eq!(host.take_received(), Some(syn.clone()));
+    let mut reply = syn.clone();
+    reply[12..16].copy_from_slice(&mapping.member4().octets());
+    reply[16..20].copy_from_slice(&mapping.guest4().octets());
+    reply[20..22].copy_from_slice(&8080u16.to_be_bytes());
+    reply[22..24].copy_from_slice(&50000u16.to_be_bytes());
+    reply[33] = 0x12;
+    host.send_ip(&mut lab.nodes[1], &reply, wall, now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    for frame in io.poll(now).unwrap() {
+        if mesh_wire::classify(&frame) == mesh_wire::FrameKind::Data {
+            link.handle_data(&mut env, &ctx, &frame, wall, now).unwrap();
+        }
+    }
+    assert_eq!(
+        link.take_received(&mut env, &ctx, wall, now).unwrap(),
+        Some(reply)
+    );
+    assert_eq!(std::fs::metadata(&budget).unwrap().len(), 100504);
+    assert!(
+        std::fs::read(&budget).unwrap()[68..]
+            .iter()
+            .any(|byte| *byte != 0)
+    );
+    // Authenticated IP cannot consume the unrelated pre-authentication source-IP budget.
+    for _ in 0..300 {
+        link.send_ip(&mut env, &ctx, &syn, wall, now).unwrap();
+        for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+            io.enqueue(&frame).unwrap();
+        }
+        io.poll(now).unwrap();
+        host.poll(&mut lab.nodes[1], wall, now).unwrap();
+        assert_eq!(host.take_received(), Some(syn.clone()));
+    }
+    assert_eq!(host.bindings().len(), 1);
+    let limits = lab.nodes[1].limits.clone();
+    lab.nodes[1]
+        .admission
+        .packet("127.0.0.1".parse().unwrap(), now, &limits)
+        .unwrap();
+    lab.nodes[0]
+        .publish_guest_revocation(
+            Revocation {
+                target_kind: 1,
+                target: grant,
+            },
+            wall,
+            now,
+        )
+        .unwrap();
+    lab.pump(now, now + 500);
+    now += 500;
+    let wall = WALL + now / 1000;
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    assert!(host.bindings().is_empty());
+    assert_eq!(lab.nodes[1].trust.members.len(), original_members);
+    assert!(
+        lab.nodes[1]
+            .paths
+            .labels
+            .bindings()
+            .filter(|(_, b)| b.ingress == guest.id())
+            .all(|(_, b)| b.lease_until <= now / 1000)
+    );
+    host.close(&mut lab.nodes[1], wall, now);
+    link.close(&mut env, &ctx, wall, now).ok();
+}

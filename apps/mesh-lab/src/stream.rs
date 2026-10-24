@@ -174,6 +174,21 @@ impl<S: Read + Write> Framed<S> {
         Ok(frames)
     }
 }
+impl Framed<TcpStream> {
+    /// Explicit Guest-only loopback carrier; ordinary Member framing stays TLS/UDP.
+    pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
+        if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
+            return Err(error(
+                io::ErrorKind::PermissionDenied,
+                "M6_GUEST_REAL_NETWORK_PERMIT_REQUIRED",
+            ));
+        }
+        socket.set_nonblocking(true)?;
+        socket.set_nodelay(true)?;
+        Ok(Self::new(socket, now))
+    }
+}
+
 impl TlsFrames {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.socket().local_addr()

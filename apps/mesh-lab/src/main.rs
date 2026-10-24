@@ -57,6 +57,30 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    if let [mode, config] = args.as_slice()
+        && mode == "guest"
+    {
+        return match mesh_lab::service::run_guest(std::path::Path::new(config)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("M6_GUEST_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, network, path] = args.as_slice()
+        && mode == "guest-key"
+    {
+        return match mesh_lab::service::create_guest_key(network, std::path::Path::new(path)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("M6_GUEST_KEY_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let name = match args.as_slice() {
         [] => "all",
         [name] => name.as_str(),

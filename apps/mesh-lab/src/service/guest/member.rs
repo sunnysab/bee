@@ -1,0 +1,149 @@
+//! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
+use super::super::{bridge::node_ips, runtime::hex, tcp};
+use super::{host::Host, mapping, network::Network};
+use crate::{Node, tun::Tun};
+use mesh_core::{Result, service::leaf::Endpoint};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::Path,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+type Key = ([u8; 32], usize, bool);
+pub(in crate::service) struct Member {
+    host: Host,
+    tun: Tun,
+    pid: u32,
+    inode: u64,
+    proxies: BTreeMap<Key, tcp::Proxy>,
+    next: u64,
+    networks: BTreeMap<([u8; 32], usize), Network>,
+}
+impl Member {
+    pub fn open(
+        node: &Node,
+        bind: SocketAddr,
+        path: &Path,
+        initialize: bool,
+        pid: u32,
+        inode: u64,
+    ) -> Result<Self> {
+        let host = Host::bind(bind, path, node.trust.network, node.id(), initialize)?;
+        Ok(Self {
+            host,
+            tun: Tun::open_in_owned_namespace(pid, inode, "m6guest0")?,
+            pid,
+            inode,
+            proxies: BTreeMap::new(),
+            next: 0,
+            networks: BTreeMap::new(),
+        })
+    }
+    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        let started = Instant::now();
+        self.host.poll(node, wall, now)?;
+        let bindings = self.host.bindings();
+        let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
+        self.networks.retain(|key, _| keys.contains(key));
+        for binding in &bindings {
+            let key = (binding.grant, binding.index);
+            if !self.networks.contains_key(&key) {
+                self.networks.insert(
+                    key,
+                    Network::open(self.pid, self.inode, binding.mapping, Endpoint::Member)?,
+                );
+            }
+        }
+
+        // Owned netlink commands may block; never deliver using the pre-configuration snapshot.
+        let now = now.saturating_add(started.elapsed().as_millis() as u64);
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| mesh_core::Error::Invalid("CLOCK"))?
+            .as_secs();
+        self.host.poll(node, wall, now)?;
+        for _ in 0..32 {
+            let Some(packet) = self.host.take_received() else {
+                break;
+            };
+            match self.tun.write_packet(&packet) {
+                Ok(()) => {}
+                Err(mesh_core::Error::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for _ in 0..32 {
+            let Some(packet) = self.tun.read_packet()? else {
+                break;
+            };
+            let _ = self.host.send_ip(node, &packet, wall, now);
+        }
+        if now < self.next {
+            return Ok(());
+        }
+        self.next = now.saturating_add(100);
+        let bindings = self.host.bindings();
+        let mut valid = BTreeSet::new();
+        let (node4, node6) = node_ips(node.id());
+        for binding in &bindings {
+            if binding.cap.direction != 2 {
+                continue;
+            }
+            for v6 in [false, true] {
+                let key = (binding.grant, binding.index, v6);
+                valid.insert(key);
+                let (listen, backend) = if v6 {
+                    (
+                        SocketAddr::new(binding.mapping.member6().into(), binding.cap.port),
+                        SocketAddr::new(node6, binding.cap.port),
+                    )
+                } else {
+                    (
+                        SocketAddr::new(binding.mapping.member4().into(), binding.cap.port),
+                        SocketAddr::new(node4, binding.cap.port),
+                    )
+                };
+                if let Some(proxy) = self.proxies.get(&key) {
+                    if mapping::renew(proxy, backend).is_err() {
+                        proxy.cancel();
+                    }
+                } else {
+                    let proxy = mapping::proxy(
+                        self.pid,
+                        self.inode,
+                        listen,
+                        backend,
+                        binding.connections,
+                        binding.rate,
+                    )?;
+                    self.proxies.insert(key, proxy);
+                }
+            }
+        }
+        let old = std::mem::take(&mut self.proxies);
+        let mut retired = Vec::new();
+        for (key, proxy) in old {
+            if valid.contains(&key) {
+                self.proxies.insert(key, proxy);
+            } else {
+                proxy.cancel();
+                retired.push(proxy);
+            }
+        }
+        drop(retired);
+        Ok(())
+    }
+    pub fn status(&self) -> Value {
+        json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"m6guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
+    }
+    pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) {
+        self.host.close(node, wall, now);
+        for proxy in self.proxies.values() {
+            proxy.cancel();
+        }
+        self.proxies.clear();
+        self.networks.clear();
+    }
+}

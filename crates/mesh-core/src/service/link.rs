@@ -959,6 +959,20 @@ impl Link {
         self.finish(env, now_ms, result)
     }
 
+    /// Current authorized TCP tuples for the host's whole-process admission ceiling.
+    pub fn active_flows(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<usize> {
+        let result = self
+            .check(env, ctx, wall, now_ms)
+            .map(|()| self.guard.active());
+        self.finish(env, now_ms, result)
+    }
+
     /// Queue one whole type-1 IP DATA frame. The host must durably charge before transport.
     pub fn send_ip(
         &mut self,
