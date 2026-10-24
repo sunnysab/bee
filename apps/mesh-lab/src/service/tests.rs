@@ -1692,6 +1692,27 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
     (lab, guest, id, key)
 }
 #[test]
+fn data_member_outside_the_grant_cannot_be_guest_endpoint() {
+    let (mut lab, _, grant, _) = guest_carrier_fixture();
+    assert!(
+        lab.nodes[1]
+            .guest_context(grant, 0, None, WALL + 3, 3500)
+            .is_ok()
+    );
+    let node = &mut lab.nodes[2];
+    assert!(node.trust.member(&node.id()).unwrap().data);
+    assert!(node.guest_capability(grant, 0, WALL + 3, 3500).is_ok());
+    let sessions = node.session_count();
+    let labels = node.paths.labels.occupied();
+    assert!(matches!(
+        node.guest_context(grant, 0, None, WALL + 3, 3500),
+        Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"))
+    ));
+    assert_eq!(node.session_count(), sessions);
+    assert_eq!(node.paths.labels.occupied(), labels);
+}
+
+#[test]
 fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     use super::guest::bundle::Proof;
     let (mut lab, guest, grant, _) = guest_carrier_fixture();

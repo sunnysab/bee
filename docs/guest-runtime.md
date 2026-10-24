@@ -2,7 +2,7 @@
 
 目前已实现同一 `mesh-lab` 二进制的 Member GuestHost 和独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口。业务仍是内核 TCP，经私有双 Noise／SessionReady／Deliver-only Label 和原 IP DATA／HopAuth 传输。
 
-**当前只有本机 owned namespace 开发组件证据，不是完整 M6-05、原生网络或生产许可。** 正常双向 IPv4/IPv6、摘要及 FIN、单方向撤销和本地停止已实测；完整故障、拒绝与资源测试仍待完成。`public_deployment_allowed=false`。
+**当前只有本机 owned namespace 开发组件证据，不是完整 M6-05、原生网络或生产许可。** 正常双向 IPv4/IPv6、摘要及 FIN、受控丢帧恢复、两次 4MiB、三秒暂停及十四组拒绝／撤销／资源边界已有开发证据；正式源码冻结与完整 Guest 组件 Gate 尚未完成。`public_deployment_allowed=false`。
 
 ## 环境与假设
 
@@ -81,4 +81,4 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 
 `scripts/m6-guest.py --self-test` 不执行网络；实验必须显式 `--execute`、绝对 binary 和全新 output，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。
 
-`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；终止序号／ACK 与事务交付修正已有单元故障注入、受控丢帧恢复、4MiB 摘要／FIN 和三秒暂停烟测；暂停耗时不能单独归因于端到端背压。配额及多 Guest、缺 Consent／其它端口／跨网／普通成员冒充、单 Guest／紧急／服务／到期／重连等完整负面 Gate 仍待完成。必要 native N 项也仍未通过。
+`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；终止序号／ACK 与事务交付修正已有单元故障注入、受控丢帧恢复、4MiB 摘要／FIN 和三秒暂停烟测；暂停耗时不能单独归因于端到端背压。十四组开发实验已覆盖双 Guest 独立配额、缺 Consent、其它端口、单方向／Grant／GuestID／紧急 epoch／服务／TTL 与旧 bundle 重连；预算首次及同账户重连均实际 abort，不把 timeout 算成功。跨网、普通成员冒充与 Consent nonce/revision 持久 floor 另有集成单元测试。合法但不在 Grant 目标内的 DATA Member 元数据端点拒绝也已补测，不将其称为内核三层路由验收。正式 Guest 组件 Gate 仍待完成。必要 native N 项也仍未通过。

@@ -2,9 +2,11 @@
 """Bounded owned Guest negative/lifecycle development suite; NOT_COMPLETE acceptance."""
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import importlib.util
+import io
 import json
 import select
 import socket
@@ -19,16 +21,41 @@ spec.loader.exec_module(guest)
 base = guest.base
 require = base.require
 SIZE = 65536
-UNSUPPORTED = ['emergency epoch', 'service revocation', 'TTL expiry',
-               'Consent revision/nonce replay', 'physical/native acceptance', 'full M6-05 acceptance']
+UNSUPPORTED = ['Consent revision/nonce replay', 'physical/native acceptance', 'full M6-05 acceptance']
 
 
 def bounded_grant(public, identity, epoch, caps, budget=8 * 1024 * 1024):
     body = guest.grant(public, identity, epoch, caps, budget=budget)
-    require(len(caps) == 2 and len(body) == 298 and body[126:128] == b'\x00\x02'
+    require(len(caps) in (1, 2) and len(body) == 128 + 85 * len(caps)
+            and body[126:128] == bytes([0, len(caps)])
             and body[112:114] == struct.pack('>H', 8)
             and int.from_bytes(body[118:126], 'big') == budget, 'FROZEN_GRANT_LAYOUT')
-    return body[:112] + struct.pack('>H', 2) + body[114:]
+    return body[:112] + struct.pack('>H', len(caps)) + body[114:]
+
+
+def watch_close(address, port, seconds):
+    guest.child_scope(address, port)
+    require(port in (8080, 8443) and seconds in (2, 20), 'WATCH_SCOPE')
+    expected = 'backend-1' if port == 8080 else 'guest-backend'
+    with socket.create_connection((address, port), timeout=1) as stream:
+        stream.settimeout(1)
+        require(base.receive(stream, 16) == expected.encode().ljust(16, b' '),
+                'WATCH_ACTUAL_BACKEND_REQUIRED')
+        print(json.dumps({'event': 'watch_open', 'backend': expected}), flush=True)
+        stream.settimeout(seconds)
+        try:
+            require(stream.recv(1) == b'', 'WATCH_UNEXPECTED_BUSINESS_DATA')
+            outcome = 'eof'
+        except (ConnectionResetError, ConnectionAbortedError) as error:
+            outcome = type(error).__name__
+        print(json.dumps({'event': 'watch_closed', 'outcome': outcome,
+                          'wall_closed': time.time(), 'monotonic_closed': time.monotonic()}), flush=True)
+
+
+def closed_in_time(row, begun=None, expires=None):
+    if expires is not None:
+        return expires - 0.1 <= row['wall_closed'] <= expires + 1
+    return 0 <= row['monotonic_closed'] - begun <= 1
 
 
 def negative_result(data, error=None, retired=False):
@@ -121,9 +148,9 @@ def scenario(ctx):
         actors.append(actor)
         return actor
 
-    def publish(body, op='policy'):
+    def publish(body, op='policy', expires=None):
         return running[0].command({'op': op, 'body': body.hex(),
-                                   'expires': int(time.time()) + 120}, op)['id']
+                                   'expires': int(time.time()) + 120 if expires is None else expires}, op)['id']
 
     def status(name):
         row = guests[name]['actor'].command({'op': 'status'}, 'guest_status')
@@ -186,7 +213,7 @@ def scenario(ctx):
                   'capabilities': [{'bundle': b, 'endpoint': '127.0.0.1:47823'}
                                    for b in g['bundles']]}
         if mapping:
-            config['capabilities'][1].update(local_service=guest.LOCAL, backend='127.0.0.1:8443')
+            config['capabilities'][-1].update(local_service=guest.LOCAL, backend='127.0.0.1:8443')
         g['config'].write_text(json.dumps(config))
         g['config'].chmod(0o600)
 
@@ -198,12 +225,13 @@ def scenario(ctx):
                            name + '-role-' + str(serial))
         g['actor'].wait('guest_ready')
 
-    def bundle(grant_id, bodies):
+    def bundle(grant_id, bodies, count=2):
         base.wait_until(lambda: all(b in state.read_bytes() for b in bodies),
                         'Member1 has all signed policy/Grant records')
         rows = [running[1].command({'op': 'guest_bundle', 'grant': grant_id, 'index': i},
-                                  'guest_bundle')['bundle'] for i in range(2)]
-        require(all(len(b['tickets']) <= 2 and len(b['policies']) == 2 for b in rows),
+                                  'guest_bundle')['bundle'] for i in range(count)]
+        require(all((len(b['tickets']) <= 2 and len(b['policies']) == 2) if count == 2
+                    else (len(b['tickets']) == 3 and len(b['policies']) == 4) for b in rows),
                 'MINIMAL_GUEST_BUNDLE')
         return rows
 
@@ -239,9 +267,9 @@ def scenario(ctx):
         backend = spawn(base.ns_command(info, sys.executable, '-B', script, '--backend',
                                        '127.0.0.1', '8443', 'guest-backend'), name + '-backend')
         backend.wait('backend_ready')
-        guests[name] = dict(key=key, key_path=key_path, keeper=info, caps=caps,
-                            bodies=bodies, grant=grant_id, bundles=bundles,
-                            config=work / (name + '.json'))
+        guests[name] = {'key': key, 'key_path': key_path, 'keeper': info, 'caps': caps,
+                        'bodies': bodies, 'grant': grant_id, 'bundles': bundles,
+                        'config': work / (name + '.json')}
         save_config(name, True, name == 'A')
         start(name)
     require(guests['A']['key']['guest'] != guests['B']['key']['guest']
@@ -347,6 +375,136 @@ def scenario(ctx):
     ready('A', [2, 3])
     transfer('A', 2, '08_A_survives')
     ordinary()
+
+    def watch(name, direction, label, seconds=2):
+        c = cap(name, direction)
+        owner = guests[name]['keeper'] if direction == 2 else keepers[1]
+        address, port = (c['member4'], 8080) if direction == 2 else (c['guest4'], 8443)
+        actor = spawn(base.ns_command(owner, sys.executable, '-B', script, '--watch-close',
+                                       address, str(port), str(seconds)), label + '-watch')
+        cases[label + '_open'] = actor.wait('watch_open', timeout=2)
+        return actor, address, port, owner
+
+    def closed(watching, label, begun=None, expires=None):
+        row = watching[0].wait('watch_closed', timeout=21 if expires is not None else 2)
+        require(closed_in_time(row, begun, expires), 'WATCH_CLOSE_TIME_BOUND:' + label)
+        cases[label] = {'type': 'established_flow_closed', 'trigger_monotonic': begun,
+                        'expected_expires': expires, **row}
+
+    def refused_current(name, reason, remaining=()):
+        def check():
+            row = host()
+            return row if (row['last_error'] == reason
+                           and sorted(b['direction'] for b in bindings(name, row)) == sorted(remaining)
+                           and sorted(c['direction'] for c in status(name)['caps']) == sorted(remaining)) else None
+        return base.wait_until(check, name + ' current refusal ' + reason, timeout=2)
+
+    # Keep the reverse DENY; subsequent A Grants intentionally carry only its forward cap.
+    reverse_raw = guests['A']['caps'][1]
+    reverse_watch = watch('A', 3, '09_reverse')
+    deny_body = guest.policy(reverse_raw[1:17].hex(), member['node'], 3, 2,
+                             [reverse_raw[-32:].hex()])
+    begun = time.monotonic()
+    cases['09_reverse_deny'] = running[2].command(
+        {'op': 'policy', 'body': deny_body.hex(), 'expires': int(time.time()) + 120}, 'policy')
+    closed(reverse_watch, '09_reverse_closed', begun)
+    cases['09_current_policy_refusal'] = refused_current('A', 'GUEST_CAP_POLICY_NOT_CURRENT', [2])
+    require(sorted((b['guest'], b['direction']) for b in host()['bindings']) == sorted([
+        (guests['A']['key']['guest'], 2), (guests['B']['key']['guest'], 3)]), 'DIRECTION_DENY_SCOPE')
+    transfer('A', 2, '09_A_forward_survives')
+    denied(reverse_watch[3], reverse_watch[1], reverse_watch[2], '09_old_reverse_refused', retired=True)
+
+    forward_watch = watch('A', 2, '10_A_forward')
+    b_reverse_watch = watch('B', 3, '10_B_reverse')
+    epoch_revoke_body = guest.policy('00' * 16, '00' * 32, 0, 3, [epoch])
+    begun = time.monotonic()
+    epoch_revoke = running[2].command({'op': 'policy', 'body': epoch_revoke_body.hex(),
+                                      'expires': int(time.time()) + 120}, 'policy')['id']
+    cases['10_epoch_revoke'] = epoch_revoke
+    closed(forward_watch, '10_A_closed', begun)
+    closed(b_reverse_watch, '10_B_closed', begun)
+    base.wait_until(lambda: not host()['bindings'] and not status('A')['caps']
+                    and not status('B')['caps'], 'emergency clears both Guests', timeout=1)
+    cases['10_ordinary_node_ip'] = json.loads(base.checked(base.ns_command(
+        keepers[0], sys.executable, '-B', str(Path(base.__file__)), '--client',
+        member['ipv4'], '8080', '1', str(SIZE))))
+    require(cases['10_ordinary_node_ip'][0]['bytes'] == SIZE
+            and cases['10_ordinary_node_ip'][0]['backend'] == 'backend-1', 'EMERGENCY_BROKE_M5_TCP')
+    ordinary()
+
+    base.wait_until(lambda: epoch_revoke_body in issuer_state.read_bytes(), 'issuer learns emergency epoch')
+    restored_body = guest.policy('00' * 16, '00' * 32, 0, 1, [epoch_revoke])
+    new_epoch = publish(restored_body)
+    base.wait_until(lambda: restored_body in state.read_bytes(), 'restored epoch reaches Host')
+    guests['A']['actor'].stop()
+    save_config('A', False, True)
+    start('A')
+    cases['11_old_epoch_refusal'] = refused_current('A', 'GUEST_EPOCH_NOT_CURRENT')
+    require(not host()['bindings'], 'RESTORED_EPOCH_REVIVED_OLD_GRANTS')
+    denied(forward_watch[3], forward_watch[1], 8080, '11_old_bundle_refused', retired=True)
+
+    def single_grant(name, direction, ttl):
+        g = guests[name]
+        g['actor'].stop()
+        raw = g['caps'][0 if direction == 2 else 1]
+        body = bounded_grant(g['key']['public'], g['key']['guest'], new_epoch, [raw])
+        expires = int(time.time()) + ttl
+        grant_id = publish(body, 'guest_grant', expires=expires)
+        # Exactly the epoch's three causal facts and this cap's current head are necessary.
+        proofs = [epoch_body, epoch_revoke_body, restored_body,
+                  g['bodies'][1 if direction == 2 else 2], body]
+        rows = bundle(grant_id, proofs, count=1)
+        g.update(grant=grant_id, current_body=body, expires=expires)
+        save_config(name, False, direction == 3, rows)
+        start(name)
+        ready(name, [direction])
+        return expires
+
+    short_expires = single_grant('A', 2, 15)
+    transfer('A', 2, '12_short_grant_positive')
+    base.wait_until(lambda: host()['active_flows'] == 0, 'short Grant positive drains')
+    ttl_watch = watch('A', 2, '12_TTL', seconds=20)
+    require(time.time() < short_expires, 'TTL_WATCH_STARTED_TOO_LATE')
+    closed(ttl_watch, '12_TTL_closed', expires=short_expires)
+    base.wait_until(lambda: not bindings('A'), 'expired Grant binding removed', timeout=1)
+    cases['12_expires'] = short_expires
+
+    single_grant('A', 2, 60)
+    single_grant('B', 3, 60)
+    transfer('A', 2, '13_A_new_grant_positive')
+    transfer('B', 3, '13_B_new_grant_positive')
+    b_identity_watch = watch('B', 3, '13_B_identity')
+    begun = time.monotonic()
+    cases['13_guest_identity_revoked'] = running[2].command(
+        {'op': 'revoke', 'kind': 2, 'target': guests['B']['key']['guest']}, 'revoked')
+    closed(b_identity_watch, '13_B_identity_closed', begun)
+    base.wait_until(lambda: not bindings('B'), 'Guest identity bindings removed', timeout=1)
+    ready('A', [2])
+    transfer('A', 2, '13_A_identity_revoke_survivor')
+    guests['B']['actor'].stop()
+    save_config('B', False, True)
+    start('B')
+    cases['13_current_identity_refusal'] = refused_current('B', 'GRANT_REVOKED')
+    denied(b_identity_watch[3], b_identity_watch[1], 8443, '13_identity_reconnect_refused', retired=True)
+
+    definitions = {item['definition'] for item in cases['signed_registry']['items']}
+    require(len(definitions) == 1, 'REGISTRY_DEFINITION_NOT_UNIQUE')
+    definition = next(iter(definitions))
+    service_watch = watch('A', 2, '14_service')
+    require(time.time() < guests['A']['expires']
+            and guests['A']['current_body'][80:112].hex() == new_epoch, 'SERVICE_TEST_STALE_GRANT')
+    begun = time.monotonic()
+    cases['14_definition_withdrawn'] = running[0].command(
+        {'op': 'withdraw', 'kind': 6, 'target': definition}, 'withdrawn')
+    closed(service_watch, '14_service_closed', begun)
+    cases['14_current_service_refusal'] = refused_current('A', 'GUEST_SERVICE_NOT_PUBLISHED')
+    require(time.time() < guests['A']['expires'], 'SERVICE_CLOSE_CONFUSED_WITH_TTL')
+    guests['A']['actor'].stop()
+    save_config('A', False, False)
+    start('A')
+    cases['14_reconnect_service_refusal'] = refused_current('A', 'GUEST_SERVICE_NOT_PUBLISHED')
+    denied(service_watch[3], service_watch[1], 8080, '14_withdrawn_service_refused', retired=True)
+    ordinary()
     cases['scope'] = {'type': 'bounded_development', 'guests': 2, 'owned_namespaces': 5,
                       'payload_per_test': SIZE, 'connection_limit': 2, 'quota_per_cap': 1}
 
@@ -359,6 +517,49 @@ def self_test():
             and body[118:126] == struct.pack('>Q', 4096)
             and body[128:] == b''.join(sorted(caps)), 'GRANT_OFFSETS_SELF_TEST')
     p = guest.policy('01' * 16, '02' * 32, 2)
+    single = bounded_grant('06' * 32, '07' * 32, '08' * 32, caps[:1])
+    require(len(single) == 213 and single[112:114] == b'\x00\x01'
+            and single[127] == 1 and single[128:] == caps[0], 'SINGLE_GRANT_SELF_TEST')
+    restored = guest.policy('00' * 16, '00' * 32, 0, 1, ['09' * 32])
+    require(len(restored) == 86 and restored[52:54] == b'\x01\x01'
+            and restored[54:] == bytes.fromhex('09' * 32), 'EPOCH_PARENT_SELF_TEST')
+    require(closed_in_time({'monotonic_closed': 11}, begun=10)
+            and not closed_in_time({'monotonic_closed': 9}, begun=10)
+            and not closed_in_time({'monotonic_closed': 11.01}, begun=10)
+            and closed_in_time({'wall_closed': 20}, expires=20)
+            and not closed_in_time({'wall_closed': 19}, expires=20)
+            and not closed_in_time({'wall_closed': 21.01}, expires=20), 'WATCH_CLOCK_SELF_TEST')
+    class FakeStream:
+        def __init__(self, end):
+            self.end, self.first = end, True
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def settimeout(self, seconds):
+            require(seconds in (1, 2), 'WATCH_FAKE_TIMEOUT')
+        def recv(self, count):
+            if self.first:
+                self.first = False
+                return b'backend-1'.ljust(16, b' ')
+            if isinstance(self.end, Exception):
+                raise self.end
+            return self.end
+    original_connect, original_scope = socket.create_connection, guest.child_scope
+    try:
+        guest.child_scope = lambda address, port: None
+        for end in (b'', ConnectionResetError(), ConnectionAbortedError(), TimeoutError(), b'x'):
+            socket.create_connection = lambda *args, end=end, **kwargs: FakeStream(end)
+            expected_failure = isinstance(end, TimeoutError) or end == b'x'
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    watch_close('10.240.0.1', 8080, 2)
+            except (TimeoutError, RuntimeError):
+                require(expected_failure, 'WATCH_FALSE_FAILURE')
+            else:
+                require(not expected_failure, 'WATCH_TIMEOUT_OR_DATA_ACCEPTED')
+    finally:
+        socket.create_connection, guest.child_scope = original_connect, original_scope
     require(len(p) == 54 and p[50:54] == bytes([1, 2, 1, 0]), 'POLICY_SELF_TEST')
     data = b'g' * SIZE
     reply = b'backend-1'.ljust(16, b' ') + hashlib.sha256(data).digest() + struct.pack('>Q', SIZE)
@@ -388,11 +589,14 @@ def main():
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--output', type=Path)
     for flag, count in [('--reject', 2), ('--retired', 2), ('--hold', 2), ('--budget-client', 2),
-                        ('--client', 3), ('--backend', 3)]:
+                        ('--client', 3), ('--backend', 3), ('--watch-close', 3)]:
         parser.add_argument(flag, nargs=count, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return 0
+    if args.watch_close:
+        watch_close(args.watch_close[0], int(args.watch_close[1]), int(args.watch_close[2]))
         return 0
     if args.retired:
         reject(args.retired[0], int(args.retired[1]), retired=True)
