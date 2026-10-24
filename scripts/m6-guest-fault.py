@@ -97,6 +97,105 @@ def event_budget(counts, event):
     counts[key] += 1
     return True
 
+def pump_pair(p, readable, writable, now, wire, emit):
+    sides = p['sides']
+    if p['connecting']:
+        if sides[1]['sock'] not in writable:
+            return wire
+        require(sides[1]['sock'].getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0,
+                'UPSTREAM_CONNECT')
+        p['connecting'] = False
+
+    def retire(error):
+        if isinstance(error, PermissionError) or error.errno not in (
+                errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ENOTCONN):
+            raise error
+        for side in sides:
+            side['sock'].close()
+            side['buf'].clear()
+            side['queue'].clear()
+            side['input_at'] = side['output_at'] = None
+        p['live'] = False
+        emit('carrier_pair_closed', pair=p['id'], code=errno.errorcode[error.errno])
+
+    for i, s in enumerate(sides):
+        sock, dest = s['sock'], sides[1 - i]
+        if sock in readable:
+            buf = s['buf']
+            want = 2 if len(buf) < 2 else 2 + u16(buf, 0)
+            try:
+                chunk = sock.recv(want - len(buf))
+            except BlockingIOError:
+                chunk = None
+            except OSError as error:
+                retire(error)
+                return wire
+            if chunk == b'':
+                require(not buf, 'TRUNCATED_FRAME')
+                s['eof'] = True
+            elif chunk is not None:
+                wire += len(chunk)
+                require(wire <= 32 * 1024 * 1024, 'WIRE_BUDGET')
+                p['active'] = now
+                if not buf:
+                    s['input_at'] = now
+                buf.extend(chunk)
+                if len(buf) >= 2:
+                    size = u16(buf, 0)
+                    require(28 <= size <= MAX_FRAME, 'FRAME_LENGTH')
+                    if len(buf) == size + 2:
+                        frame = bytes(buf[2:])
+                        if i == 0:
+                            cap = cap_index(frame)
+                            if cap is not None:
+                                require(p['cap'] in (None, cap), 'CAP_CONFLICT')
+                                p['cap'] = cap
+                        action = decide(p, i == 0, frame, now)
+                        if action == 'arm':
+                            emit('fault_armed', pair=p['id'], targetcap=0,
+                                 heuristic='potentialACKloss', arm_at=now,
+                                 window_until=p['window_until'], drop_count=0)
+                        if action != 'drop':
+                            require(len(dest['queue']) < 64, 'QUEUE_LIMIT')
+                            if not dest['queue']:
+                                dest['output_at'] = now
+                            dest['queue'].append(bytes(buf))
+                        buf.clear()
+                        s['input_at'] = None
+        if sock in writable and s['queue']:
+            try:
+                sent = sock.send(s['queue'][0])
+            except BlockingIOError:
+                sent = None
+            except OSError as error:
+                retire(error)
+                return wire
+            if sent is not None:
+                require(sent > 0, 'WRITE_CLOSED')
+                wire += sent
+                require(wire <= 32 * 1024 * 1024, 'WIRE_BUDGET')
+                p['active'] = now
+                s['queue'][0] = s['queue'][0][sent:]
+                if not s['queue'][0]:
+                    s['queue'].popleft()
+                s['output_at'] = now if s['queue'] else None
+        if dest['eof'] and not s['queue'] and not s['shut']:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                retire(error)
+                return wire
+            else:
+                s['shut'] = True
+    if all(s['eof'] and not s['queue'] for s in sides):
+        for s in sides:
+            s['sock'].close()
+        p['live'] = False
+    return wire
+
+
 def self_test():
     def tlv(tag, value):
         return struct.pack('>HH', tag, len(value)) + value
@@ -140,6 +239,161 @@ def self_test():
     require(readable_side(side, destination), 'SELF_TEST_BACKPRESSURE_RESUME')
     side['eof'] = True
     require(not readable_side(side, destination), 'SELF_TEST_EOF_NO_READ')
+
+    class FakeSocket:
+        def __init__(self):
+            self.reads, self.writes, self.shutdowns = deque(), deque(), deque()
+            self.closed, self.sent, self.shut = False, bytearray(), False
+            self.connect_error = 0
+
+        def recv(self, size):
+            result = self.reads.popleft()
+            if isinstance(result, BaseException):
+                raise result
+            require(len(result) <= size, 'SELF_TEST_FAKE_RECV_SIZE')
+            return result
+
+        def send(self, data):
+            result = self.writes.popleft() if self.writes else len(data)
+            if isinstance(result, BaseException):
+                raise result
+            self.sent.extend(data[:result])
+            return result
+
+        def shutdown(self, how):
+            require(how == socket.SHUT_WR, 'SELF_TEST_SHUTDOWN_DIRECTION')
+            if self.shutdowns:
+                raise self.shutdowns.popleft()
+            self.shut = True
+
+        def getsockopt(self, *_):
+            return self.connect_error
+
+        def close(self):
+            self.closed = True
+
+    def fake_pair():
+        pair = new_pair()
+        pair.update(id=0, live=True, connecting=False, created=1, active=1,
+                    sides=[{'sock': FakeSocket(), 'buf': bytearray(), 'queue': deque(),
+                            'input_at': None, 'output_at': None, 'eof': False, 'shut': False}
+                           for _ in range(2)])
+        return pair
+
+    events = []
+
+    def emit(event, **fields):
+        events.append(dict(event=event, **fields))
+
+    def fails(pair, readers, writers, wire, expected):
+        try:
+            pump_pair(pair, readers, writers, 2, wire, emit)
+        except (OSError, RuntimeError) as error:
+            require(str(error) == expected, 'SELF_TEST_EXPECTED_FAILURE')
+        else:
+            raise RuntimeError('SELF_TEST_MISSING_FAILURE')
+        require(pair['live'], 'SELF_TEST_FAILURE_NOT_RETIRED')
+
+    packet = struct.pack('>H', 28) + b'\x12' * 28
+    for operation in ('recv', 'send', 'shutdown'):
+        for code in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ENOTCONN):
+            pair = fake_pair()
+            a, b = pair['sides']
+            pair.update(cap=0, arm_at=1, window_until=2.2, drops=3, candidates=4, acks_after=5)
+            a['buf'].extend(b'x')
+            b['queue'].append(packet)
+            readers, writers = [], []
+            error = OSError(code, 'test pair termination')
+            if operation == 'recv':
+                a['sock'].reads.append(error)
+                readers = [a['sock']]
+            elif operation == 'send':
+                a['queue'].append(packet)
+                a['sock'].writes.append(error)
+                writers = [a['sock']]
+            else:
+                b['eof'] = True
+                a['sock'].shutdowns.append(error)
+            wire = pump_pair(pair, readers, writers, 2, 7, emit)
+            require(wire == 7 and not pair['live'] and all(
+                s['sock'].closed and not s['buf'] and not s['queue'] for s in pair['sides']),
+                'SELF_TEST_PAIR_RETIRED')
+            require((pair['cap'], pair['arm_at'], pair['window_until'], pair['drops'],
+                     pair['candidates'], pair['acks_after'], pair['finished']) ==
+                    (0, 1, 2.2, 3, 4, 5, False), 'SELF_TEST_RETAIN_STATISTICS')
+            require(events[-1] == {'event': 'carrier_pair_closed', 'pair': 0,
+                                   'code': errno.errorcode[code]}, 'SELF_TEST_CLOSE_EVENT')
+            other = fake_pair()
+            c, d = other['sides']
+            c['sock'].reads.extend((packet[:2], packet[2:]))
+            wire = pump_pair(other, [c['sock']], [], 2, wire, emit)
+            wire = pump_pair(other, [c['sock']], [d['sock']], 2, wire, emit)
+            require(other['live'] and d['sock'].sent == packet and wire == 67,
+                    'SELF_TEST_INDEPENDENT_PAIR')
+
+    for operation in ('recv', 'send', 'shutdown'):
+        pair = fake_pair()
+        a, b = pair['sides']
+        readers, writers = [], []
+        blocked = BlockingIOError(errno.EWOULDBLOCK, 'test would block')
+        if operation == 'recv':
+            a['sock'].reads.extend((blocked, packet[:2]))
+            readers = [a['sock']]
+        elif operation == 'send':
+            a['queue'].append(packet)
+            a['output_at'] = 1
+            a['sock'].writes.append(blocked)
+            writers = [a['sock']]
+        else:
+            b['eof'] = True
+            a['sock'].shutdowns.append(blocked)
+        require(pump_pair(pair, readers, writers, 2, 7, emit) == 7 and pair['live']
+                and pair['active'] == 1 and not a['shut'] and not a['buf']
+                and not a['sock'].sent, 'SELF_TEST_WOULDBLOCK_NO_PROGRESS')
+        if operation == 'send':
+            require(list(a['queue']) == [packet] and a['output_at'] == 1,
+                    'SELF_TEST_WOULDBLOCK_QUEUE')
+        wire = pump_pair(pair, readers, writers, 3, 7, emit)
+        require(wire == 7 + (2 if operation == 'recv' else 30 if operation == 'send' else 0)
+                and (a['shut'] if operation == 'shutdown' else pair['active'] == 3),
+                'SELF_TEST_WOULDBLOCK_RETRY')
+
+    # Count successful I/O before a later operation retires the same pair.
+    for operation in ('recv', 'send'):
+        pair = fake_pair()
+        a, b = pair['sides']
+        a['queue'].append(packet)
+        if operation == 'recv':
+            a['sock'].reads.append(packet[:2])
+            a['sock'].writes.append(BrokenPipeError(errno.EPIPE, 'test send reset'))
+            readers = [a['sock']]
+            used = 2
+        else:
+            b['sock'].reads.append(ConnectionResetError(errno.ECONNRESET, 'test recv reset'))
+            readers = [b['sock']]
+            used = 30
+        start = 32 * 1024 * 1024 - used - 1
+        wire = pump_pair(pair, readers, [a['sock']], 2, start, emit)
+        require(wire == start + used and not pair['live'], 'SELF_TEST_RETIRED_WIRE_ACCOUNTING')
+        other = fake_pair()
+        other['sides'][0]['sock'].reads.append(packet[:2])
+        fails(other, [other['sides'][0]['sock']], [], wire, 'WIRE_BUDGET')
+
+    for error in (OSError(errno.EIO, 'test unknown error'),
+                  PermissionError(errno.EACCES, 'test permission denied')):
+        pair = fake_pair()
+        pair['sides'][0]['sock'].reads.append(error)
+        fails(pair, [pair['sides'][0]['sock']], [], 0, str(error))
+    pair = fake_pair()
+    pair['connecting'] = True
+    pair['sides'][1]['sock'].connect_error = errno.ECONNRESET
+    fails(pair, [], [pair['sides'][1]['sock']], 0, 'UPSTREAM_CONNECT')
+    for chunk, partial, expected in ((b'\x00\x01', b'', 'FRAME_LENGTH'),
+                                     (b'', b'\x00', 'TRUNCATED_FRAME')):
+        pair = fake_pair()
+        pair['sides'][0]['buf'].extend(partial)
+        pair['sides'][0]['sock'].reads.append(chunk)
+        fails(pair, [pair['sides'][0]['sock']], [], 0, expected)
 
 def serve():
     with open('/proc/self/uid_map', encoding='ascii') as source:
@@ -240,68 +494,7 @@ def serve():
             for p in pairs:
                 if not p['live']:
                     continue
-                sides = p['sides']
-                if p['connecting']:
-                    if sides[1]['sock'] not in writable:
-                        continue
-                    require(sides[1]['sock'].getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0,
-                            'UPSTREAM_CONNECT')
-                    p['connecting'] = False
-                for i, s in enumerate(sides):
-                    sock, dest = s['sock'], sides[1 - i]
-                    if sock in readable:
-                        buf = s['buf']
-                        want = 2 if len(buf) < 2 else 2 + u16(buf, 0)
-                        chunk = sock.recv(want - len(buf))
-                        if not chunk:
-                            require(not buf, 'TRUNCATED_FRAME')
-                            s['eof'] = True
-                        else:
-                            wire += len(chunk)
-                            require(wire <= 32 * 1024 * 1024, 'WIRE_BUDGET')
-                            p['active'] = now
-                            if not buf:
-                                s['input_at'] = now
-                            buf.extend(chunk)
-                            if len(buf) >= 2:
-                                size = u16(buf, 0)
-                                require(28 <= size <= MAX_FRAME, 'FRAME_LENGTH')
-                                if len(buf) == size + 2:
-                                    frame = bytes(buf[2:])
-                                    if i == 0:
-                                        cap = cap_index(frame)
-                                        if cap is not None:
-                                            require(p['cap'] in (None, cap), 'CAP_CONFLICT')
-                                            p['cap'] = cap
-                                    action = decide(p, i == 0, frame, now)
-                                    if action == 'arm':
-                                        emit('fault_armed', pair=p['id'], targetcap=0,
-                                             heuristic='potentialACKloss', arm_at=now,
-                                             window_until=p['window_until'], drop_count=0)
-                                    if action != 'drop':
-                                        require(len(dest['queue']) < 64, 'QUEUE_LIMIT')
-                                        if not dest['queue']:
-                                            dest['output_at'] = now
-                                        dest['queue'].append(bytes(buf))
-                                    buf.clear()
-                                    s['input_at'] = None
-                    if sock in writable and s['queue']:
-                        sent = sock.send(s['queue'][0])
-                        require(sent > 0, 'WRITE_CLOSED')
-                        wire += sent
-                        require(wire <= 32 * 1024 * 1024, 'WIRE_BUDGET')
-                        p['active'] = now
-                        s['queue'][0] = s['queue'][0][sent:]
-                        if not s['queue'][0]:
-                            s['queue'].popleft()
-                        s['output_at'] = now if s['queue'] else None
-                    if dest['eof'] and not s['queue'] and not s['shut']:
-                        sock.shutdown(socket.SHUT_WR)
-                        s['shut'] = True
-                if all(s['eof'] and not s['queue'] for s in sides):
-                    for s in sides:
-                        s['sock'].close()
-                    p['live'] = False
+                wire = pump_pair(p, readable, writable, now, wire, emit)
     finally:
         for sock in owned:
             sock.close()

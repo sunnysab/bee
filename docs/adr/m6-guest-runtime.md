@@ -114,3 +114,12 @@ preflight 复用实际三条命令数组 `{argv,stdout,stderr,exit}`，postfligh
 清理条目额外保留 Actor 的原始 `argv` 与 `stdout_log`，使离线检查器能区分必须零退出的 Rust member/guest 与允许正常 TERM 的 Python 后端；不记录配置正文或私钥。原始 checked 命令须具有完整字段与 fixture、key、受限 namespace/client/stress 等必要覆盖，不能单行 exit0 冒充命令证据。运行结果分别记录主驱动、base 驱动及故障 helper 的 SHA256，并与冻结清单核对。当前源码清单同时枚举限定源码目录内的实际文件（含未跟踪/忽略文件），防止只核验旧 Git 文件集合。预算重连须保持预期的 A 双方向及 B 反方向绑定，按 guest/grant/index/direction 精确关联，拒绝空集合通过。
 
 Python Actor 也属于必需原始证据：positive 为 14 个 Actor、boundary 为 34 个 Actor，角色按实际 script／mode／owned namespace／目标匹配，而非仅验证剩余条目都在白名单。六个关闭观察者、两次预算客户端与丢帧 helper 的 stdout 必须分别与对应 cases 关联；删 Actor 及其日志后重算输入锁也必须拒绝。解释器文件名本身不证明版本，记录由 Python 3 执行的实际路径，不因虚拟环境使用 `bin/python` 而误拒合法证据。
+
+
+## 测试承载 helper 的连接复位隔离
+
+首次正式本机 Guest 正向组业务采样及独立清理通过，但测试丢帧 helper 在连接复位时全进程退出 1，被冻结角色检查器拒绝，原失败与源码保留于 `formal/`。这是 helper 在 recv/send/shutdown 处把单 TCP pair 的终止提升为所有 pair 的失败；不据此放松退出码或把本次采样改为通过。
+
+修正只作用于 test-only helper：已建立 pair 的 ECONNRESET／ECONNABORTED／EPIPE／ENOTCONN 退休并关闭该 pair 的两端，清空其缓冲及队列、保留计数与有界关闭诊断，其它 pair 继续独立服务。非阻塞 would-block 保留已接收和待发送状态重试。初始连接错误、无效长度／部分帧 EOF、超时、未知系统错误和全局资源预算错误仍明确失败，不能以正常 peer reset 为借口吞掉这些问题。读写已发生的字节在 pair 退休前仍计入全局 32MiB 上限，不能因异常返回漏计。
+
+不采用“允许 helper 退出 1”或“忽略所有 OSError”：前者破坏正式角色证据，后者会掩盖资源或程序错误。生产 Guest／Noise／Label／DATA／权限不变；需原生单元回归、独立审查后在新冻结源码与新 formal attempt 验证，旧失败不覆盖。
