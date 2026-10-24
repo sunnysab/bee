@@ -418,6 +418,10 @@ impl NativePermit {
             state.closed = true;
         }
     }
+    /// Immutable declared metadata; observing it does not authorize an OS operation.
+    pub fn interfaces(&self) -> &[Interface] {
+        &self.inner.spec.interfaces
+    }
     pub fn network_id(&self) -> NetworkId {
         self.inner.spec.network_id
     }

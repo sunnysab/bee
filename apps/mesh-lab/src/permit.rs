@@ -515,15 +515,61 @@ fn observe(interface: &Interface) -> Result<Observed> {
     })
 }
 
+/// Opaque fixed-build host authorization, not constructible from pure core facts.
+///
+/// ```compile_fail
+/// fn forge(native: mesh_core::native::NativePermit) -> mesh_lab::permit::HostPermit {
+///     native.into()
+/// }
+/// ```
+/// ```compile_fail
+/// fn forge(native: mesh_core::native::NativePermit) -> mesh_lab::permit::HostPermit {
+///     mesh_lab::permit::HostPermit { native }
+/// }
+/// ```
+#[derive(Clone)]
+pub struct HostPermit {
+    native: NativePermit,
+}
+impl HostPermit {
+    /// Revalidates the shared lease and all declared current physical interface facts.
+    pub fn check(&self) -> Result<()> {
+        let result = (|| {
+            self.native.check()?;
+            for interface in self.native.interfaces() {
+                check_observed(interface, &observe(interface)?)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.native.close();
+        }
+        result
+    }
+    pub fn network_id(&self) -> NetworkId {
+        self.core().network_id()
+    }
+    pub fn local_node_id(&self) -> NodeId {
+        self.core().local_node_id()
+    }
+    pub fn close(&self) {
+        self.native.close();
+    }
+    /// Only trusted in-crate consumers may borrow the shared metadata/budget capability.
+    pub(crate) fn core(&self) -> &NativePermit {
+        &self.native
+    }
+}
+
 /// Load a protected local permit using only fixed build authorization and live OS facts.
-pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Result<NativePermit> {
+pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Result<HostPermit> {
     let expected = Expected::build()?;
     let authority = expected.authority(actual_network, actual_local)?;
     let spec = parse::<RawPermit>(&read_protected(path)?)?.into_spec()?;
-    let permit = NativePermit::authorize(spec.clone(), &authority)?;
-    for interface in &spec.interfaces {
-        check_observed(interface, &observe(interface)?)?;
-    }
+    let permit = HostPermit {
+        native: NativePermit::authorize(spec, &authority)?,
+    };
+    permit.check()?;
     Ok(permit)
 }
 
@@ -623,6 +669,21 @@ mod tests {
         narrowed["max_connections"] = json!(1);
         assert!(mint(&narrowed, &authority).is_ok());
     }
+    #[test]
+    fn host_facade_keeps_one_shared_core_capability() {
+        let (value, auth, local) = fixture();
+        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let permit = HostPermit {
+            native: mint(&value, &authority).unwrap(),
+        };
+        let clone = permit.clone();
+        assert_eq!(permit.network_id(), [4; 32]);
+        assert_eq!(permit.local_node_id(), local);
+        assert!(permit.core().check().is_ok());
+        permit.close();
+        assert!(clone.core().check().is_err());
+    }
+
     #[test]
     fn every_authorization_subject_is_validated() {
         let (_, auth, local) = fixture();
