@@ -1,0 +1,940 @@
+//! Pure native-test facts and shared capabilities; no sockets or OS attestation.
+//!
+//! The caller must independently establish the protected provenance of `authority`.
+//! Metadata is not a capability, and this module does not grant Mesh membership.
+use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pins {
+    pub source: [u8; 32],
+    pub review: [u8; 32],
+    pub authorization: [u8; 32],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Host {
+    Local,
+    Work,
+    Archlinux30,
+    Archlinux31,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    Local,
+    Work,
+    ArchlinuxLan,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HostBinding {
+    pub host: Host,
+    pub public_key: [u8; 32],
+    pub group: Group,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub name: String,
+    pub index: u32,
+    pub addresses: Vec<IpAddr>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Protocol {
+    Udp,
+    Tcp,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Endpoint {
+    pub host: Host,
+    pub protocol: Protocol,
+    pub address: SocketAddr,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Source {
+    pub network: IpAddr,
+    pub prefix: u8,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listener {
+    pub protocol: Protocol,
+    pub address: SocketAddr,
+    pub sources: Vec<Source>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_connections: u16,
+    pub max_bytes_per_second: u64,
+    pub control_objects_per_second: u16,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spec {
+    pub network_id: NetworkId,
+    pub local_node_id: NodeId,
+    pub pins: Pins,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub hosts: Vec<HostBinding>,
+    pub interfaces: Vec<Interface>,
+    pub allowed_endpoints: Vec<Endpoint>,
+    pub listeners: Vec<Listener>,
+    pub limits: Limits,
+    pub cleanup_id: [u8; 16],
+}
+
+fn require(ok: bool, code: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Invalid(code))
+    }
+}
+fn usable_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+    }
+}
+fn usable_socket(address: SocketAddr) -> bool {
+    usable_ip(address.ip())
+        && address.port() != 0
+        && address.port() != 47818
+        && match address {
+            SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
+            _ => true,
+        }
+}
+fn ip_bits(ip: IpAddr) -> (u128, u8) {
+    match ip {
+        IpAddr::V4(v) => (u32::from(v) as u128, 32),
+        IpAddr::V6(v) => (u128::from(v), 128),
+    }
+}
+fn mask(bits: u8, prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX >> (128 - prefix) << (bits - prefix)
+    }
+}
+impl Source {
+    fn valid(&self) -> bool {
+        let (value, bits) = ip_bits(self.network);
+        self.prefix <= bits
+            && value & mask(bits, self.prefix) == value
+            && !matches!(self.network, IpAddr::V6(v) if v.to_ipv4_mapped().is_some())
+    }
+    fn contains(&self, ip: IpAddr) -> bool {
+        let (value, bits) = ip_bits(ip);
+        let (network, own_bits) = ip_bits(self.network);
+        bits == own_bits && value & mask(bits, self.prefix) == network
+    }
+    fn subset_of(&self, parent: &Self) -> bool {
+        self.prefix >= parent.prefix && parent.contains(self.network)
+    }
+}
+fn validate(spec: &Spec) -> Result<()> {
+    require(
+        spec.network_id != [0; 32]
+            && spec.local_node_id != [0; 32]
+            && spec.pins.source != [0; 32]
+            && spec.pins.review != [0; 32]
+            && spec.pins.authorization != [0; 32]
+            && spec.cleanup_id != [0; 16],
+        "NATIVE_ZERO_ID",
+    )?;
+    require(
+        spec.expires_at
+            .checked_sub(spec.created_at)
+            .is_some_and(|v| (1..=900).contains(&v)),
+        "NATIVE_WINDOW",
+    )?;
+    require((1..=4).contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
+    let mut names = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for host in &spec.hosts {
+        let group = match host.host {
+            Host::Local => Group::Local,
+            Host::Work => Group::Work,
+            Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
+        };
+        require(
+            host.group == group
+                && host.public_key != [0; 32]
+                && names.insert(host.host)
+                && keys.insert(host.public_key),
+            "NATIVE_HOST_BINDING",
+        )?;
+    }
+    require(
+        spec.hosts
+            .iter()
+            .any(|h| node_id(&h.public_key) == spec.local_node_id),
+        "NATIVE_LOCAL_ID",
+    )?;
+    require(
+        (1..=4).contains(&spec.interfaces.len()),
+        "NATIVE_INTERFACE_COUNT",
+    )?;
+    let mut names = BTreeSet::new();
+    let mut indices = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    for iface in &spec.interfaces {
+        require(
+            !iface.name.is_empty()
+                && iface.name != "."
+                && iface.name != ".."
+                && iface.name.len() <= 15
+                && iface
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+                && !iface
+                    .name
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
+                && iface.index > 0
+                && names.insert(&iface.name)
+                && indices.insert(iface.index)
+                && (1..=16).contains(&iface.addresses.len()),
+            "NATIVE_INTERFACE",
+        )?;
+        for ip in &iface.addresses {
+            require(
+                usable_ip(*ip) && addresses.insert(*ip),
+                "NATIVE_INTERFACE_ADDRESS",
+            )?;
+        }
+    }
+    require(
+        (1..=512).contains(&spec.allowed_endpoints.len()),
+        "NATIVE_ENDPOINT_COUNT",
+    )?;
+    let mut endpoints = BTreeSet::new();
+    for endpoint in &spec.allowed_endpoints {
+        require(
+            usable_socket(endpoint.address)
+                && spec.hosts.iter().any(|h| h.host == endpoint.host)
+                && endpoints.insert(endpoint),
+            "NATIVE_ENDPOINT",
+        )?;
+    }
+    require(spec.listeners.len() <= 8, "NATIVE_LISTENER_COUNT")?;
+    let mut listeners = BTreeSet::new();
+    for listener in &spec.listeners {
+        require(
+            usable_socket(listener.address)
+                && addresses.contains(&listener.address.ip())
+                && listeners.insert((listener.protocol, listener.address))
+                && (1..=4).contains(&listener.sources.len()),
+            "NATIVE_LISTENER",
+        )?;
+        let mut sources = BTreeSet::new();
+        for source in &listener.sources {
+            require(
+                source.valid()
+                    && source.network.is_ipv4() == listener.address.is_ipv4()
+                    && sources.insert(source),
+                "NATIVE_SOURCE",
+            )?;
+        }
+    }
+    require(
+        (1..=64).contains(&spec.limits.max_connections)
+            && (1..=16_777_216).contains(&spec.limits.max_bytes_per_second)
+            && (1..=32).contains(&spec.limits.control_objects_per_second),
+        "NATIVE_LIMITS",
+    )
+}
+fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
+    require(
+        spec.network_id == authority.network_id
+            && spec.local_node_id == authority.local_node_id
+            && spec.pins == authority.pins
+            && spec.cleanup_id == authority.cleanup_id
+            && spec.created_at >= authority.created_at
+            && spec.expires_at <= authority.expires_at,
+        "NATIVE_AUTHORITY_BINDING",
+    )?;
+    require(
+        spec.hosts.iter().all(|h| authority.hosts.contains(h))
+            && spec.interfaces.iter().all(|i| {
+                authority.interfaces.iter().any(|a| {
+                    i.name == a.name
+                        && i.index == a.index
+                        && i.addresses.iter().all(|v| a.addresses.contains(v))
+                })
+            })
+            && spec
+                .allowed_endpoints
+                .iter()
+                .all(|e| authority.allowed_endpoints.contains(e))
+            && spec.listeners.iter().all(|l| {
+                authority.listeners.iter().any(|a| {
+                    l.protocol == a.protocol
+                        && l.address == a.address
+                        && l.sources
+                            .iter()
+                            .all(|s| a.sources.iter().any(|p| s.subset_of(p)))
+                })
+            })
+            && spec.limits.max_connections <= authority.limits.max_connections
+            && spec.limits.max_bytes_per_second <= authority.limits.max_bytes_per_second
+            && spec.limits.control_objects_per_second
+                <= authority.limits.control_objects_per_second,
+        "NATIVE_AUTHORITY_SUBSET",
+    )
+}
+
+/// Shared native-test capability; it grants neither membership nor socket ownership.
+#[derive(Clone)]
+pub struct NativePermit {
+    inner: Arc<Inner>,
+}
+struct Inner {
+    spec: Spec,
+    deadline: Instant,
+    state: Mutex<State>,
+}
+struct State {
+    closed: bool,
+    last_wall: Duration,
+    last_tick: Instant,
+    connections: u16,
+    bytes: u128,
+    control: u128,
+}
+const UNIT: u128 = 1_000_000_000;
+/// A shared connection reservation, released on drop and intentionally not Clone.
+pub struct ConnectionLease {
+    inner: Arc<Inner>,
+}
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.connections = state.connections.saturating_sub(1);
+        }
+    }
+}
+impl NativePermit {
+    /// `authority` must be independently established by the protected app loader.
+    pub fn authorize(spec: Spec, authority: &Spec) -> Result<Self> {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+        Self::authorize_at(spec, authority, wall, Instant::now())
+    }
+    fn authorize_at(spec: Spec, authority: &Spec, wall: Duration, tick: Instant) -> Result<Self> {
+        validate(authority)?;
+        validate(&spec)?;
+        subset(&spec, authority)?;
+        require(
+            wall >= Duration::from_secs(spec.created_at)
+                && wall < Duration::from_secs(spec.expires_at),
+            "NATIVE_TIME",
+        )?;
+        let deadline = tick
+            .checked_add(Duration::from_secs(spec.expires_at) - wall)
+            .ok_or(Error::Invalid("NATIVE_CLOCK"))?;
+        let state = State {
+            closed: false,
+            last_wall: wall,
+            last_tick: tick,
+            connections: 0,
+            bytes: u128::from(spec.limits.max_bytes_per_second) * UNIT,
+            control: u128::from(spec.limits.control_objects_per_second) * UNIT,
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                spec,
+                deadline,
+                state: Mutex::new(state),
+            }),
+        })
+    }
+    fn state(&self) -> Result<MutexGuard<'_, State>> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
+        // Sample under the shared lock so concurrent calls cannot arrive with stale clocks.
+        let wall = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(wall) => wall,
+            Err(_) => {
+                state.closed = true;
+                return Err(Error::Invalid("NATIVE_CLOCK"));
+            }
+        };
+        self.advance(state, wall, Instant::now())
+    }
+    #[cfg(test)]
+    fn state_at(&self, wall: Duration, tick: Instant) -> Result<MutexGuard<'_, State>> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
+        self.advance(state, wall, tick)
+    }
+    fn advance<'a>(
+        &self,
+        mut state: MutexGuard<'a, State>,
+        wall: Duration,
+        tick: Instant,
+    ) -> Result<MutexGuard<'a, State>> {
+        if state.closed
+            || wall < state.last_wall
+            || tick < state.last_tick
+            || wall >= Duration::from_secs(self.inner.spec.expires_at)
+            || tick >= self.inner.deadline
+        {
+            state.closed = true;
+            return Err(Error::Invalid("NATIVE_CLOSED"));
+        }
+        let elapsed = tick.duration_since(state.last_tick).as_nanos();
+        let limits = &self.inner.spec.limits;
+        state.bytes = state
+            .bytes
+            .saturating_add(elapsed.saturating_mul(u128::from(limits.max_bytes_per_second)))
+            .min(u128::from(limits.max_bytes_per_second) * UNIT);
+        state.control = state
+            .control
+            .saturating_add(elapsed.saturating_mul(u128::from(limits.control_objects_per_second)))
+            .min(u128::from(limits.control_objects_per_second) * UNIT);
+        state.last_wall = wall;
+        state.last_tick = tick;
+        Ok(state)
+    }
+    pub fn check(&self) -> Result<()> {
+        drop(self.state()?);
+        Ok(())
+    }
+    pub fn close(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.closed = true;
+        }
+    }
+    pub fn network_id(&self) -> NetworkId {
+        self.inner.spec.network_id
+    }
+    pub fn local_node_id(&self) -> NodeId {
+        self.inner.spec.local_node_id
+    }
+    pub fn cleanup_id(&self) -> [u8; 16] {
+        self.inner.spec.cleanup_id
+    }
+    pub fn remaining(&self) -> Result<Duration> {
+        let state = self.state()?;
+        Ok((self.inner.deadline - state.last_tick)
+            .min(Duration::from_secs(self.inner.spec.expires_at) - state.last_wall))
+    }
+    pub fn interface_index(&self, address: IpAddr) -> Result<u32> {
+        self.check()?;
+        self.inner
+            .spec
+            .interfaces
+            .iter()
+            .find(|i| i.addresses.contains(&address))
+            .map(|i| i.index)
+            .ok_or(Error::Invalid("NATIVE_INTERFACE_DENIED"))
+    }
+    pub fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
+        self.check()?;
+        require(
+            self.inner
+                .spec
+                .listeners
+                .iter()
+                .any(|l| l.protocol == protocol && l.address == address),
+            "NATIVE_BIND_DENIED",
+        )?;
+        self.interface_index(address.ip())
+    }
+    pub fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner.spec.allowed_endpoints.iter().any(|e| {
+                e.protocol == protocol
+                    && e.address == remote
+                    && self
+                        .inner
+                        .spec
+                        .hosts
+                        .iter()
+                        .any(|h| h.host == e.host && node_id(&h.public_key) == peer)
+            }),
+            "NATIVE_PEER_DENIED",
+        )
+    }
+    /// Source policy only; callers must still perform Cookie/Noise and peer authorization.
+    pub fn check_accept(
+        &self,
+        protocol: Protocol,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Result<u32> {
+        self.check()?;
+        require(
+            usable_socket(remote)
+                && self.inner.spec.listeners.iter().any(|l| {
+                    l.protocol == protocol
+                        && l.address == local
+                        && l.sources.iter().any(|s| s.contains(remote.ip()))
+                }),
+            "NATIVE_ACCEPT_DENIED",
+        )?;
+        self.interface_index(local.ip())
+    }
+    /// Reserves one shared slot; consumers still own and must close their OS connection.
+    pub fn acquire_connection(&self) -> Result<ConnectionLease> {
+        self.reserve_connection(self.state()?)
+    }
+    #[cfg(test)]
+    fn acquire_connection_at(&self, wall: Duration, tick: Instant) -> Result<ConnectionLease> {
+        self.reserve_connection(self.state_at(wall, tick)?)
+    }
+    fn reserve_connection(&self, mut state: MutexGuard<'_, State>) -> Result<ConnectionLease> {
+        require(
+            state.connections < self.inner.spec.limits.max_connections,
+            "NATIVE_CONNECTION_LIMIT",
+        )?;
+        state.connections += 1;
+        Ok(ConnectionLease {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+    pub fn charge_bytes(&self, amount: usize) -> Result<()> {
+        Self::deduct(self.state()?, amount, false)
+    }
+    pub fn charge_control(&self, amount: usize) -> Result<()> {
+        Self::deduct(self.state()?, amount, true)
+    }
+    #[cfg(test)]
+    fn charge_at(&self, amount: usize, control: bool, wall: Duration, tick: Instant) -> Result<()> {
+        Self::deduct(self.state_at(wall, tick)?, amount, control)
+    }
+    fn deduct(mut state: MutexGuard<'_, State>, amount: usize, control: bool) -> Result<()> {
+        let balance = if control {
+            &mut state.control
+        } else {
+            &mut state.bytes
+        };
+        let cost = (amount as u128).saturating_mul(UNIT);
+        require(cost <= *balance, "NATIVE_RATE_LIMIT")?;
+        *balance -= cost;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Spec {
+        Spec {
+            network_id: [1; 32],
+            local_node_id: node_id(&[2; 32]),
+            pins: Pins {
+                source: [3; 32],
+                review: [4; 32],
+                authorization: [5; 32],
+            },
+            created_at: 1000,
+            expires_at: 1100,
+            hosts: vec![
+                HostBinding {
+                    host: Host::Local,
+                    public_key: [2; 32],
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Archlinux30,
+                    public_key: [6; 32],
+                    group: Group::ArchlinuxLan,
+                },
+                HostBinding {
+                    host: Host::Archlinux31,
+                    public_key: [7; 32],
+                    group: Group::ArchlinuxLan,
+                },
+            ],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 2,
+                addresses: vec!["100.64.1.2".parse().unwrap()],
+            }],
+            allowed_endpoints: vec![Endpoint {
+                host: Host::Archlinux30,
+                protocol: Protocol::Udp,
+                address: "100.64.1.3:4000".parse().unwrap(),
+            }],
+            listeners: vec![Listener {
+                protocol: Protocol::Udp,
+                address: "100.64.1.2:4000".parse().unwrap(),
+                sources: vec![Source {
+                    network: "100.64.0.0".parse().unwrap(),
+                    prefix: 10,
+                }],
+            }],
+            limits: Limits {
+                max_connections: 1,
+                max_bytes_per_second: 10,
+                control_objects_per_second: 2,
+            },
+            cleanup_id: [8; 16],
+        }
+    }
+    fn mint(s: Spec, a: &Spec) -> Result<NativePermit> {
+        NativePermit::authorize_at(s, a, Duration::from_secs(1000), Instant::now())
+    }
+    #[test]
+    fn malformed_structures_and_authorities_fail() {
+        let changes: &[fn(&mut Spec)] = &[
+            |s| s.network_id = [0; 32],
+            |s| s.local_node_id = [0; 32],
+            |s| s.pins.source = [0; 32],
+            |s| s.pins.review = [0; 32],
+            |s| s.pins.authorization = [0; 32],
+            |s| s.cleanup_id = [0; 16],
+            |s| s.hosts[0].public_key = [0; 32],
+            |s| s.hosts[0].group = Group::Work,
+            |s| s.hosts[2].group = Group::Work,
+            |s| s.hosts[1].public_key = s.hosts[0].public_key,
+            |s| s.hosts.push(s.hosts[0].clone()),
+            |s| s.local_node_id = [9; 32],
+            |s| s.interfaces.clear(),
+            |s| s.interfaces[0].index = 0,
+            |s| s.interfaces[0].name = "é".into(),
+            |s| s.interfaces[0].name = ".".into(),
+            |s| s.interfaces[0].name = "..".into(),
+            |s| s.interfaces[0].name = "eth/0".into(),
+            |s| {
+                let ip = s.interfaces[0].addresses[0];
+                s.interfaces[0].addresses.push(ip);
+            },
+            |s| {
+                let mut i = s.interfaces[0].clone();
+                i.name = "eth1".into();
+                i.index = 3;
+                s.interfaces.push(i);
+            },
+            |s| s.interfaces[0].addresses[0] = "127.0.0.1".parse().unwrap(),
+            |s| s.allowed_endpoints.push(s.allowed_endpoints[0].clone()),
+            |s| s.allowed_endpoints[0].host = Host::Work,
+            |s| s.allowed_endpoints[0].address.set_port(47818),
+            |s| s.allowed_endpoints[0].address.set_port(0),
+            |s| s.listeners.push(s.listeners[0].clone()),
+            |s| {
+                let v = s.listeners[0].sources[0].clone();
+                s.listeners[0].sources.push(v);
+            },
+            |s| s.listeners[0].sources[0].network = "100.64.1.1".parse().unwrap(),
+            |s| s.listeners[0].sources[0].prefix = 33,
+            |s| {
+                s.listeners[0].sources[0] = Source {
+                    network: "2001:db8::".parse().unwrap(),
+                    prefix: 32,
+                }
+            },
+            |s| s.limits.max_connections = 0,
+            |s| s.limits.max_connections = 65,
+            |s| s.limits.max_bytes_per_second = 0,
+            |s| s.limits.max_bytes_per_second = 16_777_217,
+            |s| s.limits.control_objects_per_second = 0,
+            |s| s.limits.control_objects_per_second = 33,
+            |s| s.expires_at = s.created_at,
+            |s| s.expires_at = s.created_at + 901,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut s = fixture();
+            change(&mut s);
+            assert!(mint(s.clone(), &s).is_err(), "mutation {i}");
+            assert!(mint(fixture(), &s).is_err(), "authority {i}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:100.64.1.3",
+        ] {
+            assert!(!usable_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for (flow, scope) in [(1, 0), (0, 2)] {
+            let a = std::net::SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, flow, scope);
+            assert!(!usable_socket(SocketAddr::V6(a)));
+        }
+    }
+    #[test]
+    fn authority_identity_and_resource_subsets() {
+        let a = fixture();
+        let changes: &[fn(&mut Spec)] = &[
+            |s| s.network_id = [9; 32],
+            |s| s.cleanup_id = [9; 16],
+            |s| s.pins.source = [9; 32],
+            |s| s.pins.review = [9; 32],
+            |s| s.pins.authorization = [9; 32],
+            |s| s.hosts[1].public_key = [9; 32],
+            |s| {
+                s.hosts[0].public_key = [9; 32];
+                s.local_node_id = node_id(&[9; 32]);
+            },
+            |s| s.interfaces[0].name = "eth1".into(),
+            |s| s.interfaces[0].index = 3,
+            |s| {
+                s.interfaces[0]
+                    .addresses
+                    .push("100.64.1.5".parse().unwrap())
+            },
+            |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
+            |s| s.allowed_endpoints[0].address.set_port(4001),
+            |s| s.allowed_endpoints[0].host = Host::Archlinux31,
+            |s| s.listeners[0].protocol = Protocol::Tcp,
+            |s| s.listeners[0].address.set_port(4001),
+            |s| {
+                s.listeners[0].sources[0].network = "100.0.0.0".parse().unwrap();
+                s.listeners[0].sources[0].prefix = 8;
+            },
+            |s| {
+                s.listeners[0].sources[0] = Source {
+                    network: "2001:db8::".parse().unwrap(),
+                    prefix: 32,
+                }
+            },
+            |s| s.limits.max_connections = 2,
+            |s| s.limits.max_bytes_per_second = 11,
+            |s| s.limits.control_objects_per_second = 3,
+            |s| s.created_at = 999,
+            |s| s.expires_at = 1101,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut s = a.clone();
+            change(&mut s);
+            assert!(mint(s, &a).is_err(), "subset {i}");
+        }
+        let mut s = a.clone();
+        s.hosts.pop();
+        s.expires_at = 1050;
+        s.limits.max_bytes_per_second = 5;
+        s.listeners[0].sources[0] = Source {
+            network: "100.64.1.0".parse().unwrap(),
+            prefix: 24,
+        };
+        assert!(mint(s, &a).is_ok());
+        let mut any = a.clone();
+        any.listeners[0].sources[0] = Source {
+            network: "0.0.0.0".parse().unwrap(),
+            prefix: 0,
+        };
+        assert!(mint(a.clone(), &any).is_ok());
+        assert!(mint(any, &a).is_err());
+    }
+    #[test]
+    fn outbound_only_permit_has_no_listener_authority() {
+        let mut spec = fixture();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        spec.created_at = wall;
+        spec.expires_at = wall + 100;
+        let original = spec.clone();
+        spec.listeners.clear();
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        assert!(
+            permit
+                .check_bind(Protocol::Udp, original.listeners[0].address)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_accept(
+                    Protocol::Udp,
+                    original.listeners[0].address,
+                    original.allowed_endpoints[0].address
+                )
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_peer(
+                    Protocol::Udp,
+                    node_id(&[6; 32]),
+                    original.allowed_endpoints[0].address
+                )
+                .is_ok()
+        );
+        assert!(NativePermit::authorize(original, &spec).is_err());
+    }
+
+    #[test]
+    fn expiry_rollback_and_close_are_permanent() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        for wall in [999, 1100, 1101] {
+            assert!(
+                NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(wall), t).is_err()
+            );
+        }
+        for (wall, elapsed) in [(1100, 1), (1001, 100), (999, 0)] {
+            let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+            let c = p.clone();
+            assert!(
+                p.state_at(Duration::from_secs(wall), t + Duration::from_secs(elapsed))
+                    .is_err()
+            );
+            assert!(c.state_at(w, t).is_err());
+        }
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        drop(
+            p.state_at(w + Duration::from_secs(2), t + Duration::from_secs(1))
+                .unwrap(),
+        );
+        assert!(
+            p.state_at(w + Duration::from_secs(1), t + Duration::from_secs(2))
+                .is_err()
+        );
+        let p = mint(s.clone(), &s).unwrap();
+        let c = p.clone();
+        p.close();
+        assert!(c.check().is_err());
+    }
+    #[test]
+    fn clone_budgets_and_drop_leases() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        let c = p.clone();
+        p.charge_at(10, false, w, t).unwrap();
+        assert!(c.charge_at(1, false, w, t).is_err());
+        p.charge_at(2, true, w, t).unwrap();
+        assert!(c.charge_at(1, true, w, t).is_err());
+        let later = t + Duration::from_millis(500);
+        assert!(p.charge_at(6, false, w, later).is_err());
+        c.charge_at(5, false, w, later).unwrap();
+        c.charge_at(1, true, w, later).unwrap();
+        assert!(p.charge_at(1, true, w, later).is_err());
+        let lease = p.acquire_connection_at(w, later).unwrap();
+        assert!(c.acquire_connection_at(w, later).is_err());
+        drop(lease);
+        let _lease = c.acquire_connection_at(w, later).unwrap();
+        let later = t + Duration::from_secs(10);
+        assert!(p.charge_at(11, false, w, later).is_err());
+        p.charge_at(10, false, w, later).unwrap();
+    }
+    #[test]
+    fn cgnat_is_not_tailnet_detection_and_old_enum_stays_closed() {
+        let mut s = fixture();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        s.created_at = now;
+        s.expires_at = now + 100;
+        let p = NativePermit::authorize(s.clone(), &s).unwrap();
+        let local = s.listeners[0].address;
+        let remote = s.allowed_endpoints[0].address;
+        assert_eq!(p.check_bind(Protocol::Udp, local).unwrap(), 2);
+        assert_eq!(p.check_accept(Protocol::Udp, local, remote).unwrap(), 2);
+        assert!(
+            p.check_accept(Protocol::Udp, local, "192.168.1.1:4000".parse().unwrap())
+                .is_err()
+        );
+        assert!(p.check_bind(Protocol::Tcp, local).is_err());
+        assert!(
+            p.check_peer(Protocol::Udp, node_id(&[6; 32]), remote)
+                .is_ok()
+        );
+        assert!(
+            p.check_peer(Protocol::Udp, node_id(&[7; 32]), remote)
+                .is_err()
+        );
+        assert!(
+            p.check_peer(Protocol::Tcp, node_id(&[6; 32]), remote)
+                .is_err()
+        );
+        assert!(p.interface_index("100.64.1.4".parse().unwrap()).is_err());
+        assert_eq!(p.network_id(), s.network_id);
+        assert_eq!(p.local_node_id(), s.local_node_id);
+        assert_eq!(p.cleanup_id(), s.cleanup_id);
+        assert!(p.remaining().unwrap() <= Duration::from_secs(100));
+        p.charge_bytes(1).unwrap();
+        p.charge_control(1).unwrap();
+        let lease = p.acquire_connection().unwrap();
+        drop(lease);
+        assert!(
+            crate::transport::NetScope::ControlledPublic
+                .ensure_lab()
+                .is_err()
+        );
+        assert!(!crate::transport::NetScope::ControlledPublic.permits_address(remote.ip()));
+        p.close();
+        assert!(p.check().is_err());
+        assert!(p.remaining().is_err());
+    }
+    #[test]
+    fn concurrent_checks_sample_time_under_the_shared_lock() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut spec = fixture();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        spec.created_at = wall;
+        spec.expires_at = wall + 100;
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let permit = permit.clone();
+                let barrier = Arc::clone(&barrier);
+                let failures = Arc::clone(&failures);
+                std::thread::spawn(move || {
+                    for _ in 0..128 {
+                        barrier.wait();
+                        if permit.check().is_err() {
+                            failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(
+            failures.load(Ordering::Relaxed),
+            0,
+            "concurrent callers must not look like a clock rollback"
+        );
+    }
+
+    #[test]
+    fn poisoned_state_fails_closed() {
+        let s = fixture();
+        let p = mint(s.clone(), &s).unwrap();
+        let c = p.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = c.inner.state.lock().unwrap();
+            panic!("poison fixture");
+        })
+        .join();
+        assert!(p.check().is_err());
+        p.close();
+        assert!(p.check().is_err());
+    }
+}

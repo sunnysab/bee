@@ -7,6 +7,7 @@ pub mod hop;
 pub mod identity;
 pub mod label;
 pub mod membership;
+pub mod native;
 pub mod packetizer;
 mod replay;
 pub mod service;

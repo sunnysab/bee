@@ -50,6 +50,8 @@ mod mtu_tests;
 #[cfg(test)]
 mod neighbor_tests;
 #[cfg(target_os = "linux")]
+pub mod permit;
+#[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(test)]
 mod stabilization_tests;
