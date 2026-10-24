@@ -445,6 +445,126 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
         v["expires_at"].as_u64().ok_or("PERMIT_WINDOW")?,
     ))
 }
+// Only allowlisted self metadata is serialized; never include the status body or environment.
+fn status_field<'a>(
+    text: Option<&'a str>,
+    name: &str,
+) -> std::result::Result<&'a str, &'static str> {
+    let text = text.ok_or("PROC_STATUS_UNAVAILABLE")?;
+    let mut fields = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key == name).then_some(value.trim())
+    });
+    let value = fields.next().ok_or("FIELD_MISSING")?;
+    if fields.next().is_some() {
+        return Err("FIELD_DUPLICATE");
+    }
+    Ok(value)
+}
+fn status_metadata(text: Option<&str>) -> Value {
+    let mut out = serde_json::Map::new();
+    for name in [
+        "Uid",
+        "Gid",
+        "CapEff",
+        "CapPrm",
+        "CapInh",
+        "CapBnd",
+        "CapAmb",
+        "NoNewPrivs",
+        "Seccomp",
+    ] {
+        let parsed = status_field(text, name).and_then(|value| {
+            if name.starts_with("Cap") {
+                if value.len() != 16 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("INVALID_CAP_MASK");
+                }
+                let mask = u64::from_str_radix(value, 16).map_err(|_| "INVALID_CAP_MASK")?;
+                Ok(json!({"state":"known", "raw":value, "cap_net_raw":mask & (1 << 13) != 0}))
+            } else {
+                let parts: Vec<_> = value.split_whitespace().collect();
+                if parts.len() != if matches!(name, "Uid" | "Gid") { 4 } else { 1 }
+                    || parts
+                        .iter()
+                        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err("INVALID_STATUS_NUMBER");
+                }
+                let numbers = parts
+                    .iter()
+                    .map(|p| p.parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| "INVALID_STATUS_NUMBER")?;
+                Ok(json!({"state":"known", "values":numbers}))
+            }
+        });
+        out.insert(
+            name.into(),
+            parsed.unwrap_or_else(|error| json!({"state":"unknown", "error":error})),
+        );
+    }
+    Value::Object(out)
+}
+fn kernel_metadata() -> Value {
+    // SAFETY: utsname consists of integer arrays and zero is valid initial storage.
+    let mut name: libc::utsname = unsafe { zeroed() };
+    // SAFETY: name is writable utsname storage for the duration of uname.
+    if unsafe { libc::uname(&mut name) } != 0 {
+        return json!({"state":"unknown", "error":"UNAME_FAILED"});
+    }
+    let text = |bytes: &[libc::c_char]| {
+        let bytes: Vec<u8> = bytes
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    json!({"state":"known", "release":text(&name.release), "version":text(&name.version), "machine":text(&name.machine)})
+}
+fn self_metadata() -> Value {
+    let status = fs::read_to_string("/proc/self/status");
+    let namespace = |path| match fs::read_link(path) {
+        Ok(link) => json!({"state":"known", "link":link.to_string_lossy()}),
+        Err(_) => json!({"state":"unknown", "error":"NAMESPACE_LINK_UNAVAILABLE"}),
+    };
+    json!({"kernel":kernel_metadata(), "process":status_metadata(status.as_deref().ok()),
+        "user_namespace":namespace("/proc/self/ns/user"),
+        "net_namespace":namespace("/proc/self/ns/net"),
+        "context":"Current self metadata only; it cannot establish retired PID 421722 capabilities or recover its unrecorded errno."})
+}
+struct DeviceClearFailure {
+    return_code: i32,
+    errno: i32,
+}
+impl DeviceClearFailure {
+    fn capture(return_code: i32) -> Self {
+        // SAFETY: Linux libc exposes a valid pointer to this thread's errno; copy before diagnostics.
+        let errno = unsafe { *libc::__errno_location() };
+        Self { return_code, errno }
+    }
+    fn facts(&self, target: &SocketFact, metadata: Value) -> Value {
+        let errno_name = match self.errno {
+            libc::EPERM => "EPERM",
+            libc::EINVAL => "EINVAL",
+            libc::EBADF => "EBADF",
+            libc::EACCES => "EACCES",
+            libc::ENOTSOCK => "ENOTSOCK",
+            libc::ENODEV => "ENODEV",
+            libc::ENOPROTOOPT => "ENOPROTOOPT",
+            libc::EFAULT => "EFAULT",
+            libc::ENOMEM => "ENOMEM",
+            libc::ENOBUFS => "ENOBUFS",
+            libc::EINTR => "EINTR",
+            _ => "UNKNOWN_ERRNO",
+        };
+        json!({"return_code":self.return_code, "errno":self.errno, "errno_name":errno_name,
+            "error_description":std::io::Error::from_raw_os_error(self.errno).to_string(),
+            "target":{"owned_fd":target.fd,"inode":target.inode,"tuple":target.address.to_string(),"old_device":"eno1"},
+            "metadata":metadata,"injection_applied":false,"sdk_fail_closed_observed":false})
+    }
+}
+
 fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     let network = network(&args[2])?;
     let (first, second) = read_keys(fd)?;
@@ -572,7 +692,16 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
             0,
         )
     };
-    require(rc == 0, "DEVICE_CLEAR_DENIED")?;
+    if rc != 0 {
+        let failure = DeviceClearFailure::capture(rc);
+        let diagnostic = failure.facts(v4, self_metadata());
+        println!(
+            "{}",
+            json!({"status":"DEVICE_CLEAR_SYSCALL_FAILED", "pid":std::process::id(),
+                "wall":crate::wall().ok(), "monotonic_ms":clock.start.elapsed().as_millis(), "facts":diagnostic})
+        );
+        return Err("DEVICE_CLEAR_DENIED");
+    }
     require(device(v4.fd)?.is_empty(), "DEVICE_CLEAR_READBACK")?;
     // No logging, sleeping or packet I/O between tamper/readback and the normal SDK poll.
     let result = witness.poll(wall, mono);
@@ -637,6 +766,95 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_clear_failure_preserves_errno_without_socket_operations() {
+        let target = SocketFact {
+            fd: 5,
+            inode: 123,
+            address: ADDRESSES[0].parse().unwrap(),
+            v6only: None,
+        };
+        // SAFETY: this test reads and writes only its own thread-local errno slot.
+        let original = unsafe { *libc::__errno_location() };
+        for (errno, name) in [
+            (libc::EPERM, "EPERM"),
+            (libc::EINVAL, "EINVAL"),
+            (libc::EBADF, "EBADF"),
+        ] {
+            // SAFETY: the libc errno slot belongs to this thread and is writable.
+            unsafe { *libc::__errno_location() = errno };
+            let failure = DeviceClearFailure::capture(-1);
+            // SAFETY: simulate a later diagnostic syscall overwriting thread-local errno.
+            unsafe { *libc::__errno_location() = libc::ENOENT };
+            let facts = failure.facts(&target, json!({"process":status_metadata(None)}));
+            assert_eq!(facts["return_code"], -1);
+            assert_eq!(facts["errno"], errno);
+            assert_eq!(facts["errno_name"], name);
+            assert_eq!(
+                facts["error_description"],
+                std::io::Error::from_raw_os_error(errno).to_string()
+            );
+            assert_eq!(facts["injection_applied"], false);
+            assert_eq!(facts["sdk_fail_closed_observed"], false);
+            assert_eq!(facts["target"]["owned_fd"], 5);
+            assert_eq!(facts["target"]["inode"], 123);
+            assert_eq!(facts["target"]["old_device"], "eno1");
+        }
+        // SAFETY: restore this thread's errno without affecting other tests.
+        unsafe { *libc::__errno_location() = original };
+    }
+
+    #[test]
+    fn capability_metadata_is_strict_and_does_not_confuse_bounding_with_effective() {
+        let parsed = status_metadata(Some(
+            "Uid:\t1000 1000 1000 1000\nGid:\t1001 1001 1001 1001\nCapEff:\t0000000000000000\nCapPrm:\t0000000000002000\nCapBnd:\t0000000000002000\nNoNewPrivs:\t1\nSeccomp:\t2\n",
+        ));
+        assert_eq!(parsed["CapEff"]["cap_net_raw"], false);
+        assert_eq!(parsed["CapPrm"]["cap_net_raw"], true);
+        assert_eq!(parsed["CapBnd"]["cap_net_raw"], true);
+        assert_eq!(parsed["Uid"]["values"], json!([1000, 1000, 1000, 1000]));
+        assert_eq!(parsed["NoNewPrivs"]["values"], json!([1]));
+        assert_eq!(parsed["Seccomp"]["values"], json!([2]));
+        assert_eq!(parsed["CapAmb"]["state"], "unknown");
+        for invalid in [
+            "",
+            "2000",
+            "0x00000000002000",
+            "000000000000200g",
+            "00000000000002000",
+            "-000000000002000",
+        ] {
+            let status = format!("CapEff:\t{invalid}\n");
+            let value = status_metadata(Some(&status));
+            assert_eq!(value["CapEff"]["state"], "unknown");
+            assert!(value["CapEff"]["cap_net_raw"].is_null());
+        }
+        let duplicate =
+            status_metadata(Some("CapEff: 0000000000000000\nCapEff: 0000000000002000\n"));
+        assert_eq!(duplicate["CapEff"]["error"], "FIELD_DUPLICATE");
+        let unavailable = status_metadata(None);
+        assert_eq!(unavailable["CapEff"]["state"], "unknown");
+        assert_ne!(unavailable["CapEff"]["cap_net_raw"], false);
+    }
+
+    #[test]
+    fn diagnostic_metadata_does_not_serialize_unallowlisted_content() {
+        let metadata = status_metadata(Some(
+            "PRIVATE_KEY: private-sentinel\nENVIRONMENT: env-sentinel\nName: secret-name\nCapEff: 0000000000000000\n",
+        ));
+        let output = metadata.to_string();
+        for secret in [
+            "PRIVATE_KEY",
+            "private-sentinel",
+            "ENVIRONMENT",
+            "env-sentinel",
+            "secret-name",
+        ] {
+            assert!(!output.contains(secret));
+        }
+        assert_eq!(metadata.as_object().unwrap().len(), 9);
+    }
+
     #[test]
     fn closed_inherited_fd_is_rejected_before_ownership_transfer() {
         use std::os::fd::IntoRawFd;
