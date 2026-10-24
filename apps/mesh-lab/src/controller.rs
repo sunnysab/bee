@@ -1,8 +1,8 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
 use crate::Node;
 use mesh_core::{
-    EpochId, Error, NodeId, PathId, Result, session::Mode, topology::GraphSnapshot,
-    transport::NetScope,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
+    topology::GraphSnapshot, transport::NetScope,
 };
 use mesh_path::{
     Phase,
@@ -32,12 +32,18 @@ pub(crate) struct State {
 }
 impl State {
     pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::from_manager(Manager::new(network, scope)?))
+    }
+    pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
+        Ok(Self::from_manager(Manager::new_native(network, permit)?))
+    }
+    fn from_manager(manager: Manager) -> Self {
+        Self {
             targets: BTreeMap::new(),
-            manager: Manager::new(network, scope)?,
+            manager,
             routes: BTreeMap::new(),
             next_tick: 0,
-        })
+        }
     }
 }
 #[derive(Debug)]
@@ -50,6 +56,11 @@ pub struct Resources {
 impl Node {
     /// Expresses application demand for an identity, not a route/Label or membership grant.
     pub fn connect_mesh(&mut self, peer: NodeId) -> Result<()> {
+        self.native_operation(|node| node.connect_mesh_active(peer))
+    }
+
+    fn connect_mesh_active(&mut self, peer: NodeId) -> Result<()> {
+        self.check_native()?;
         if peer == self.id() || peer == [0; 32] {
             return Err(Error::Invalid("BAD_ENDPOINT"));
         }
@@ -76,6 +87,11 @@ impl Node {
     }
     /// Withdraws application demand; existing crypto contexts are never copied or reset.
     pub fn disconnect_mesh(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| node.disconnect_mesh_active(peer, wall, now))
+    }
+
+    fn disconnect_mesh_active(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        self.check_native()?;
         let e = self
             .enrollment
             .as_mut()
@@ -91,6 +107,7 @@ impl Node {
                 .manager
                 .invalidate(path.id, now);
             let _ = self.release(path.id, wall, now);
+            self.check_native()?;
         }
         Ok(())
     }
@@ -118,6 +135,17 @@ impl Node {
     }
     /// Sends once; a failed/partial encryption is never retried invisibly on another path.
     pub fn send_mesh(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        packet: &[u8],
+        ttl: u8,
+        now: u64,
+    ) -> Result<Selected> {
+        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now))
+    }
+
+    fn send_mesh_active(
         &mut self,
         peer: NodeId,
         flow: FlowKey,
@@ -172,6 +200,7 @@ impl Node {
             now,
         );
         if let Err(error) = result {
+            self.check_native()?;
             let state = &mut self.enrollment.as_mut().expect("enabled").controller;
             state.manager.invalidate(selected.path, now);
             if matches!(error, Error::Invalid("REKEY_REQUIRED")) {
@@ -217,6 +246,7 @@ impl Node {
                 .remove(&peer)
                 .expect("listed");
             let result = self.reconcile(peer, &mut target, &graph, &edges, wall, now);
+            self.check_native()?;
             self.enrollment
                 .as_mut()
                 .expect("enabled")
@@ -438,6 +468,141 @@ mod tests {
             protocol: 17,
         }
     }
+    #[test]
+    fn native_disconnect_releases_two_managed_paths_without_losing_outer_context() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        let public = lab.nodes[1].identity.public();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let node = &mut lab.nodes[0];
+        let first = node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0].id;
+        let second = node
+            .install(vec![node.id(), peer], LEASE, WALL + 5, 5000)
+            .unwrap();
+        assert_ne!(first, second);
+        assert!(node.source_paths.contains(&first) && node.source_paths.contains(&second));
+        let target = node
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .controller
+            .targets
+            .get_mut(&peer)
+            .unwrap();
+        let original = &target.paths[0];
+        target.paths.push(Managed {
+            id: second,
+            hops: original.hops.clone(),
+            epoch: original.epoch,
+            cost: original.cost,
+        });
+        assert_eq!(target.paths.len(), 2);
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        crate::permit::tests::with_synthetic_native(node, &[public], |node| {
+            // The public entry owns both paths; the first release rejects the local FD.
+            assert!(node.disconnect_mesh(peer, WALL + 5, 5000).is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
+    #[test]
+    fn native_reconcile_failure_does_not_reinsert_the_removed_target() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 1500);
+        let peers = [lab.nodes[1].id(), lab.nodes[2].id()];
+        let publics = [
+            lab.nodes[1].identity.public(),
+            lab.nodes[2].identity.public(),
+        ];
+        let node = &mut lab.nodes[0];
+        for peer in peers {
+            node.connect_mesh(peer).unwrap();
+        }
+        assert_eq!(node.mesh_controller_resources().unwrap().targets, 2);
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        crate::permit::tests::with_synthetic_native(node, &publics, |node| {
+            let result = node.native_operation(|node| {
+                let result = node.controller_tick(WALL + 2, 2000);
+                assert!(result.is_err());
+                let state = &node
+                    .enrollment
+                    .as_ref()
+                    .expect("deferred metadata")
+                    .controller;
+                assert_eq!(
+                    state.targets.len(),
+                    1,
+                    "failed local intent must not be reinserted"
+                );
+                assert!(
+                    node.pending.values().any(|p| {
+                        mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, 1200)
+                            .ok()
+                            .and_then(|f| {
+                                mesh_core::control::Payload::decode(
+                                    f.header.message_type,
+                                    f.payload,
+                                )
+                                .ok()
+                            })
+                            .is_some_and(|p| {
+                                matches!(
+                                    p,
+                                    mesh_core::control::Payload::Signal {
+                                        mode: Mode::EndToEnd,
+                                        step: 1,
+                                        ..
+                                    }
+                                )
+                            })
+                    }),
+                    "reconcile reached the signed E2E request send"
+                );
+                result
+            });
+            assert!(result.is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
+    #[test]
+    fn native_send_mesh_failure_unwinds_after_selection_without_resurrecting_targets() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        let public = lab.nodes[1].identity.public();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let node = &mut lab.nodes[0];
+        let selected = node.send_mesh(peer, flow(), &packet(), 8, 5000).unwrap();
+        let route = node.paths.route(selected.path, 5).unwrap();
+        let epoch = route.epoch;
+        let label = route.label;
+        assert!(node.mesh_controller_resources().unwrap().ready_paths > 0);
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let data = node.stats.sent_data;
+        crate::permit::tests::with_synthetic_native(node, &[public], |node| {
+            let result = node.native_operation(|node| {
+                let result = node.send_mesh(peer, flow(), &packet(), 8, 5000);
+                assert!(result.is_err());
+                assert!(node.enrollment.is_some(), "nested send must defer cleanup");
+                assert!(node.sockets.is_empty());
+                assert_eq!(node.stats.sent_data, data);
+                // One positive send and one rejected send consumed counters; no hidden retry.
+                let probe = node.sessions[&(peer, epoch)]
+                    .encrypt(&packet(), label, 8, 5)
+                    .unwrap();
+                assert_eq!(mesh_wire::DataHeader::decode(&probe).unwrap().counter, 2);
+                result
+            });
+            assert!(result.is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
     #[test]
     fn application_demand_drives_real_noise_and_primary_standby_install_without_route_injection() {
         let mut lab = Lab::with_relay_data(3, false);
@@ -844,5 +1009,52 @@ mod tests {
         assert_ne!(x.socket, y.socket);
         assert_eq!(x.epoch, y.epoch);
         assert_eq!(lab.nodes[0].session_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use mesh_core::transport::TransportKind;
+
+    #[test]
+    fn native_state_keeps_manager_on_shared_capability_without_io() {
+        let permit = crate::autonomy::native_tests::permit();
+        assert!(matches!(
+            State::new_native([9; 32], permit.clone()),
+            Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
+        ));
+        assert!(State::new([1; 32], NetScope::ControlledPublic).is_err());
+        assert!(State::new([1; 32], NetScope::LoopbackLab).is_ok());
+        let mut state = State::new_native([1; 32], permit.clone()).unwrap();
+        assert!(state.targets.is_empty());
+        assert!(state.routes.is_empty());
+        assert_eq!(state.next_tick, 0);
+        let view = ReadyPath {
+            path: [7; 16],
+            peer: permit.local_node_id(),
+            epoch: [8; 16],
+            network: [1; 32],
+            transport: 1,
+            kind: TransportKind::Udp4,
+            next_hop: permit.local_node_id(),
+            validated_at: 0,
+            expires_at: 1000,
+            rtt_us: 1,
+            loss_ppm: 0,
+        };
+        state.manager.ready(view, 0).unwrap();
+        assert_eq!(state.manager.path_count(), 1);
+        permit.close();
+        assert_eq!(state.manager.path_count(), 0);
+        assert_eq!(state.manager.flow_count(), 0);
+        assert!(matches!(
+            state.manager.ready(view, 0),
+            Err(Error::Invalid("NATIVE_CLOSED"))
+        ));
+        assert!(matches!(
+            State::new_native([1; 32], permit),
+            Err(Error::Invalid("NATIVE_CLOSED"))
+        ));
     }
 }

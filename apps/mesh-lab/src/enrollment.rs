@@ -1,5 +1,5 @@
 //! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
-use crate::{Limits, Node, journal::Journal};
+use crate::{Limits, Node, TransportAccess, journal::Journal, permit::HostPermit};
 use mesh_core::{
     Error, NodeId, Result,
     control::{ControlSender, Envelope, Payload, UDP_MAX},
@@ -43,6 +43,53 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Self> {
+        Self::bind_member_policy(
+            identity,
+            config,
+            addresses,
+            limits,
+            wall,
+            now,
+            TransportAccess::Lab(scope),
+        )
+    }
+
+    /// Native transport still requires the original Authority Ticket and durable admission.
+    pub fn bind_native_member(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        permit: HostPermit,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        permit.check()?;
+        if permit.network_id() != config.ticket.claims.network
+            || permit.local_node_id() != identity.id()
+        {
+            return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
+        }
+        Self::bind_member_policy(
+            identity,
+            config,
+            addresses,
+            limits,
+            wall,
+            now,
+            TransportAccess::Native(permit),
+        )
+    }
+
+    fn bind_member_policy(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        wall: u64,
+        now: u64,
+        access: TransportAccess,
+    ) -> Result<Self> {
         if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
@@ -74,7 +121,7 @@ impl Node {
         }
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
-        let mut node = Self::bind_in_scope(identity, trust, addresses, scope, limits)?;
+        let mut node = Self::bind_policy(identity, trust, addresses, true, limits, access)?;
         let bound = node
             .memory_bound
             .checked_add(MEMORY_BOUND)
@@ -82,7 +129,16 @@ impl Node {
         if bound > node.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
-        let mut autonomy = crate::autonomy::State::new(network, scope)?;
+        let mut autonomy = if let Some(permit) = &node.native {
+            crate::autonomy::State::new_native(network, permit.core().clone())?
+        } else {
+            crate::autonomy::State::new(network, node.scope)?
+        };
+        let controller = if let Some(permit) = &node.native {
+            crate::controller::State::new_native(network, permit.core().clone())?
+        } else {
+            crate::controller::State::new(network, node.scope)?
+        };
         for row in authorization.entries()?.filter(|row| row.cached) {
             autonomy.restore_authority(row.ticket.clone())?;
         }
@@ -97,7 +153,7 @@ impl Node {
             records,
             wall,
             autonomy,
-            controller: crate::controller::State::new(network, scope)?,
+            controller,
         });
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);
@@ -233,6 +289,7 @@ impl Node {
                 state.authorization.deny(peer)?;
             }
             self.retire_member(peer, wall, now);
+            self.check_native()?;
             if peer == self.id() {
                 self.sessions.clear();
                 self.preferred.clear();
@@ -375,6 +432,41 @@ mod tests {
         let addr = nodes[1].addresses().unwrap();
         nodes[0].add_bootstrap(ticket, addr, WALL, 0).unwrap()
     }
+    #[test]
+    fn simultaneous_member_expiry_keeps_metadata_owned_until_native_operation_exits() {
+        let mut lab = crate::autonomy::tests::Lab::new(3);
+        lab.pump(0, 1500);
+        let peers: Vec<_> = lab.nodes.iter().map(Node::id).collect();
+        let node = &mut lab.nodes[0];
+        assert_eq!(node.member_count(), Some(3));
+        for peer in &peers[1..] {
+            node.connect_mesh(*peer).unwrap();
+        }
+        let mut membership = node.enrollment.as_ref().unwrap().members.clone();
+        assert_eq!(membership.expire(WALL + 3600, 1500).len(), 3);
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        crate::permit::tests::with_synthetic_native(node, &[], |node| {
+            let result = node.native_operation(|node| {
+                // Simulated wall jump only: no system clock or physical interface is changed.
+                node.native.as_ref().unwrap().close();
+                let result = node.enrollment_tick(WALL + 3600, 1500);
+                assert!(result.is_err());
+                let e = node
+                    .enrollment
+                    .as_ref()
+                    .expect("expiry loop still owns metadata");
+                for peer in &peers {
+                    assert!(e.members.get(peer, WALL + 3600, 1500).is_err());
+                }
+                assert!(node.sockets.is_empty());
+                result
+            });
+            assert!(result.is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
     #[test]
     fn an_unknown_subject_joins_from_ticket_and_bootstrap_only_after_cookie_and_noise() {
         let root = Identity::generate().unwrap();

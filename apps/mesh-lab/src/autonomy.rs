@@ -1,10 +1,11 @@
 //! Signed public-object flooding over real direct Neighbors; never a Label installer.
 use crate::{Bucket, Node};
 use mesh_core::{
-    Error, NodeId, Result,
+    Error, NetworkId, NodeId, Result,
     control::Payload,
     discovery::{Directory, EndpointHint, HintUpdate},
     membership::Ticket,
+    native::NativePermit,
     session::Mode,
     topology::{Body, GraphSnapshot, Record, Topology},
     transport::{NetScope, TransportKind},
@@ -84,9 +85,19 @@ impl State {
         Ok(())
     }
     pub(crate) fn new(network: [u8; 32], scope: NetScope) -> Result<Self> {
+        Self::from_parts(Topology::new(network)?, Directory::new(scope)?)
+    }
+    pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
+        permit.check()?;
+        if permit.network_id() != network {
+            return Err(Error::Invalid("NATIVE_NETWORK_DENIED"));
+        }
+        Self::from_parts(Topology::new(network)?, Directory::new_native(permit)?)
+    }
+    fn from_parts(topology: Topology, directory: Directory) -> Result<Self> {
         Ok(Self {
-            topology: Topology::new(network)?,
-            directory: Directory::new(scope)?,
+            topology,
+            directory,
             tickets: BTreeMap::new(),
             ticket_cursor: 0,
             bootstrap: BTreeSet::new(),
@@ -374,7 +385,21 @@ impl Node {
                     hints: endpoints
                         .iter()
                         .filter(|h| {
-                            !own.contains(&h.address) && self.scope.permits_address(h.address.ip())
+                            !own.contains(&h.address) && {
+                                if let Some(permit) = &self.native {
+                                    let protocol = match h.transport {
+                                        TransportKind::Udp4 | TransportKind::Udp6 => {
+                                            mesh_core::native::Protocol::Udp
+                                        }
+                                        TransportKind::TcpTls4 | TransportKind::TcpTls6 => {
+                                            mesh_core::native::Protocol::Tcp
+                                        }
+                                    };
+                                    permit.core().check_peer(protocol, id, h.address).is_ok()
+                                } else {
+                                    self.scope.permits_address(h.address.ip())
+                                }
+                            }
                         })
                         .cloned()
                         .collect(),
@@ -549,7 +574,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        self.discover_peers(wall, now);
+        self.discover_peers(wall, now)?;
         let e = self.enrollment.as_mut().expect("present");
         if now >= e.autonomy.next_entropy {
             e.autonomy.next_entropy = now.saturating_add(100);
@@ -602,6 +627,7 @@ impl Node {
                 Ok(_) => self.enrollment.as_mut().expect("present").autonomy.sent += 1,
                 Err(_) => self.stats.control_errors += 1,
             }
+            self.check_native()?;
         }
         Ok(())
     }
@@ -680,7 +706,7 @@ impl Node {
         self.enrollment.as_mut().expect("present").autonomy.links = actual;
         Ok(())
     }
-    fn discover_peers(&mut self, wall: u64, now: u64) {
+    fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
         let mut excluded = BTreeSet::from([self.id()]);
         let validated: BTreeSet<_> = self
             .neighbors
@@ -730,6 +756,7 @@ impl Node {
                 .map(|h| h.peer),
         );
         for _ in 0..8 {
+            self.check_native()?;
             let Some((peer, address)) = self
                 .enrollment
                 .as_mut()
@@ -740,7 +767,9 @@ impl Node {
             else {
                 break;
             };
-            if self.check_member_lease(peer, now, false).is_err() {
+            if self.check_member_lease(peer, now, false).is_err()
+                || !self.peer_address_permitted(peer, address)
+            {
                 continue;
             }
             // Both ends may know the hints; deterministic initiator avoids simultaneous Noise races.
@@ -788,11 +817,14 @@ impl Node {
                     n.endpoints = BTreeMap::from([(address, 0)]);
                 }
             }
-            if self.begin_neighbor_at(peer, address, wall, now).is_ok() {
+            let initiated = self.begin_neighbor_at(peer, address, wall, now).is_ok();
+            self.check_native()?;
+            if initiated {
                 self.enrollment.as_mut().expect("present").autonomy.dials += 1;
                 excluded.insert(peer);
             }
         }
+        Ok(())
     }
 }
 fn record_key(record: &Record) -> Key {
@@ -916,6 +948,105 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn native_dial_failure_stops_discovery_without_reinserting_work() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[0].id();
+        let public = lab.nodes[0].identity.public();
+        let node = &mut lab.nodes[1];
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        crate::permit::tests::with_synthetic_native(node, &[public], |node| {
+            let permit = node.native.as_ref().unwrap().core().clone();
+            let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+            state.directory = Directory::new_native(permit).unwrap();
+            state.bootstrap.insert(peer);
+            let e = node.enrollment.as_mut().unwrap();
+            e.autonomy
+                .directory
+                .update(
+                    HintUpdate {
+                        peer,
+                        sequence: 2,
+                        expires: WALL + 30,
+                        hints: vec![EndpointHint {
+                            address: "192.0.2.3:49000".parse().unwrap(),
+                            transport: TransportKind::Udp4,
+                            priority: 0,
+                        }],
+                    },
+                    &e.members,
+                    WALL,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(e.autonomy.directory.resources(), (1, 1));
+            let dials = e.autonomy.dials;
+            let result = node.native_operation(|node| {
+                // The real handshake signs a request, then rejects the non-native local FD.
+                let result = node.discover_peers(WALL, 0);
+                assert!(result.is_err());
+                let e = node.enrollment.as_ref().expect("deferred metadata");
+                assert_eq!(e.autonomy.dials, dials);
+                assert!(!node.pending.is_empty(), "handshake reached signed send");
+                assert!(
+                    node.handshakes.is_empty(),
+                    "failed dial must not become half-open"
+                );
+                result
+            });
+            assert!(result.is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
+    #[test]
+    fn native_flood_send_failure_stops_with_remaining_targets_owned_by_outer_operation() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let public = lab.nodes[1].identity.public();
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        assert!(node.gossip_peers(1000).contains(&peer));
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let errors = node.stats.control_errors;
+        let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        state.queue.clear();
+        state.queue.push_back(Flood {
+            key: Key::Ticket(peer),
+            bytes: vec![1, 2, 3],
+            targets: VecDeque::from([peer, peer]),
+            expires: WALL + 30,
+            deadline: 30_000,
+        });
+        let before = state.sent;
+        crate::permit::tests::with_synthetic_native(node, &[public], |node| {
+            let result = node.native_operation(|node| {
+                let result = node.autonomy_tick(WALL + 1, 1000);
+                assert!(result.is_err());
+                assert_eq!(
+                    node.stats.control_errors,
+                    errors + 1,
+                    "flood send error branch"
+                );
+                let state = &node
+                    .enrollment
+                    .as_ref()
+                    .expect("deferred metadata")
+                    .autonomy;
+                assert_eq!(state.sent, before);
+                assert_eq!(state.queue.len(), 1);
+                assert_eq!(state.queue[0].targets.len(), 1, "only one send attempted");
+                result
+            });
+            assert!(result.is_err());
+        });
+        crate::permit::tests::assert_closed(node, bound, sent);
+    }
+
     #[test]
     fn bootstrap_only_nodes_discover_peers_and_confirm_real_bilateral_links_without_paths() {
         let mut lab = Lab::new(3);
@@ -1374,6 +1505,78 @@ pub(crate) mod tests {
             .directory
             .next_attempt_excluding(1000, &exclude);
         assert!(next.is_none());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod native_tests {
+    use super::*;
+    use mesh_core::native::{
+        Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Protocol, Spec,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub(crate) fn permit() -> NativePermit {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let spec = Spec {
+            network_id: [1; 32],
+            local_node_id: mesh_core::identity::node_id(&[2; 32]),
+            pins: Pins {
+                source: [3; 32],
+                review: [4; 32],
+                authorization: [5; 32],
+            },
+            created_at: wall,
+            expires_at: wall + 900,
+            hosts: vec![HostBinding {
+                host: Host::Local,
+                public_key: [2; 32],
+                group: Group::Local,
+            }],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 2,
+                addresses: vec!["192.0.2.1".parse().unwrap()],
+            }],
+            allowed_endpoints: vec![Endpoint {
+                host: Host::Local,
+                protocol: Protocol::Udp,
+                address: "192.0.2.1:4000".parse().unwrap(),
+            }],
+            listeners: vec![],
+            limits: Limits {
+                max_connections: 1,
+                max_bytes_per_second: 1024,
+                control_objects_per_second: 1,
+            },
+            cleanup_id: [6; 16],
+        };
+        NativePermit::authorize(spec.clone(), &spec).unwrap()
+    }
+
+    #[test]
+    fn native_state_checks_network_and_shared_close_without_io() {
+        let permit = permit();
+        assert!(matches!(
+            State::new_native([9; 32], permit.clone()),
+            Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
+        ));
+        assert!(State::new([1; 32], NetScope::ControlledPublic).is_err());
+        assert!(State::new([1; 32], NetScope::LoopbackLab).is_ok());
+        let mut state = State::new_native([1; 32], permit.clone()).unwrap();
+        assert_eq!(state.topology.resources(), (0, 0));
+        assert_eq!(state.directory.resources(), (0, 0));
+        assert!(state.queue.is_empty());
+        permit.close();
+        assert_eq!(state.directory.resources(), (0, 0));
+        assert!(state.directory.next_attempt(0).is_none());
+        assert!(matches!(
+            State::new_native([1; 32], permit),
+            Err(Error::Invalid("NATIVE_CLOSED"))
+        ));
     }
 }
 

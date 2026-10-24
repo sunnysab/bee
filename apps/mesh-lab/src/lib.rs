@@ -47,6 +47,8 @@ pub mod journal;
 pub mod l3;
 #[cfg(all(test, target_os = "linux"))]
 mod mtu_tests;
+#[cfg(target_os = "linux")]
+mod native;
 #[cfg(test)]
 mod neighbor_tests;
 #[cfg(target_os = "linux")]
@@ -278,6 +280,12 @@ pub struct Resources {
     pub reassembly_reserved_bytes: usize,
 }
 
+pub(crate) enum TransportAccess {
+    Lab(NetScope),
+    #[cfg(target_os = "linux")]
+    Native(permit::HostPermit),
+}
+
 pub struct Node {
     #[cfg(target_os = "linux")]
     enrollment: Option<enrollment::Enrollment>,
@@ -295,6 +303,10 @@ pub struct Node {
     tls: BTreeMap<(usize, SocketAddr), (NodeId, stream::TlsFrames)>,
     tls_only: bool,
     scope: NetScope,
+    #[cfg(target_os = "linux")]
+    native: Option<permit::HostPermit>,
+    #[cfg(target_os = "linux")]
+    native_depth: usize,
     require_hop_auth: bool,
     trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
@@ -352,7 +364,7 @@ impl Node {
             addresses,
             false,
             Limits::default(),
-            NetScope::LoopbackLab,
+            TransportAccess::Lab(NetScope::LoopbackLab),
         )
     }
     pub fn bind_with_limits(
@@ -371,7 +383,14 @@ impl Node {
         scope: NetScope,
         limits: Limits,
     ) -> Result<Self> {
-        Self::bind_policy(identity, trust, addresses, true, limits, scope)
+        Self::bind_policy(
+            identity,
+            trust,
+            addresses,
+            true,
+            limits,
+            TransportAccess::Lab(scope),
+        )
     }
     fn bind_policy(
         identity: Identity,
@@ -379,26 +398,50 @@ impl Node {
         addresses: &[SocketAddr],
         require_hop_auth: bool,
         limits: Limits,
-        scope: NetScope,
+        access: TransportAccess,
     ) -> Result<Self> {
+        let scope = match &access {
+            TransportAccess::Lab(scope) => {
+                scope.ensure_lab()?;
+                *scope
+            }
+            #[cfg(target_os = "linux")]
+            TransportAccess::Native(permit) => {
+                permit.check()?;
+                if !require_hop_auth
+                    || permit.network_id() != trust.network
+                    || permit.local_node_id() != identity.id()
+                {
+                    return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
+                }
+                NetScope::ControlledPublic
+            }
+        };
         if addresses.is_empty() || addresses.len() > 2 {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
         if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
             return Err(Error::Invalid("TRUSTED_LAB_REQUIRES_LOOPBACK"));
         }
-        scope.ensure_lab()?;
-        if addresses
-            .iter()
-            .any(|address| !scope.permits_address(address.ip()))
-        {
-            return Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"));
+        for address in addresses {
+            match &access {
+                TransportAccess::Lab(_) if !scope.permits_address(address.ip()) => {
+                    return Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"));
+                }
+                #[cfg(target_os = "linux")]
+                TransportAccess::Native(permit) => {
+                    permit
+                        .core()
+                        .check_bind(mesh_core::native::Protocol::Udp, *address)?;
+                }
+                _ => {}
+            }
         }
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut paths = Installer::new(identity.id(), trust.network);
         paths.labels = mesh_core::label::Labels::with_start(u16::from_be_bytes(random()?));
         let memory_bound = limits.validate(paths.labels.storage_bytes(), trust.members.len())?;
-        let rebindings = Rebindings::new(RebindConfig {
+        let rebind_config = RebindConfig {
             max_candidates: limits.rebind_candidates,
             max_per_peer: limits.rebind_per_peer,
             max_peers: limits.neighbors,
@@ -408,10 +451,21 @@ impl Node {
             candidate_ttl_ms: REBIND_CHALLENGE_TTL_MS,
             challenge_ttl_ms: REBIND_CHALLENGE_TTL_MS,
             cooldown_ms: RebindConfig::default().cooldown_ms,
-        })?;
+        };
+        let rebindings = match &access {
+            #[cfg(target_os = "linux")]
+            TransportAccess::Native(permit) => {
+                Rebindings::new_native(rebind_config, permit.core().clone())?
+            }
+            _ => Rebindings::new(rebind_config)?,
+        };
         let mut sockets = Vec::new();
         for address in addresses {
-            let socket = UdpSocket::bind(address)?;
+            let socket = match &access {
+                #[cfg(target_os = "linux")]
+                TransportAccess::Native(permit) => native::bind_udp(permit, *address)?,
+                _ => UdpSocket::bind(address)?,
+            };
             socket.set_nonblocking(true)?;
             sockets.push(socket);
         }
@@ -437,6 +491,13 @@ impl Node {
             tls: BTreeMap::new(),
             tls_only: false,
             scope,
+            #[cfg(target_os = "linux")]
+            native: match access {
+                TransportAccess::Native(permit) => Some(permit),
+                TransportAccess::Lab(_) => None,
+            },
+            #[cfg(target_os = "linux")]
+            native_depth: 0,
             require_hop_auth,
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -473,6 +534,126 @@ impl Node {
             stats: Stats::default(),
         })
     }
+    fn check_native(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native
+            && let Err(error) = permit.check()
+        {
+            permit.close();
+            self.sockets.clear();
+            self.tls.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn native_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        #[cfg(target_os = "linux")]
+        if self.native.is_some() {
+            self.native_depth += 1;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self)));
+            self.native_depth -= 1;
+            let permission = self.check_native();
+            if self.native_depth == 0 && permission.is_err() {
+                self.clear_closed_native();
+            }
+            return match result {
+                Ok(result) => {
+                    permission?;
+                    result
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+        }
+        operation(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_closed_native(&mut self) {
+        self.pending.clear();
+        self.responses.clear();
+        self.handshakes.clear();
+        self.sessions.clear();
+        self.hop_keys.clear();
+        self.hop_preferred.clear();
+        self.preferred.clear();
+        self.neighbors.clear();
+        self.routes.clear();
+        self.inbox.clear();
+        self.challenges.clear();
+        self.rebind_probes.clear();
+        self.rebind_tuples.clear();
+        self.rebind_selected.clear();
+        self.rebindings.expire(0);
+        self.stun = stun::Collector::new();
+        self.candidates.clear();
+        self.source_paths.clear();
+        self.policy.live_neighbors.clear();
+        self.policy.allow_relay = false;
+        self.enrollment = None;
+        self.service_plane = None;
+    }
+
+    fn peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            return permit
+                .core()
+                .check_peer(mesh_core::native::Protocol::Udp, peer, address)
+                .is_ok();
+        }
+        self.scope.permits_address(address.ip())
+    }
+
+    fn send_udp_checked(
+        &mut self,
+        index: usize,
+        peer: Option<NodeId>,
+        address: SocketAddr,
+        bytes: &[u8],
+    ) -> Result<usize> {
+        self.check_native()?;
+        let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        let result = {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native {
+                native::send_udp(permit, socket, peer, address, bytes)
+            } else {
+                socket.send_to(bytes, address).map_err(Into::into)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = peer;
+                socket.send_to(bytes, address).map_err(Into::into)
+            }
+        };
+        if result.is_err() {
+            self.check_native()?;
+        }
+        result
+    }
+
+    fn recv_udp_checked(&mut self, index: usize, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        self.check_native()?;
+        let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        let result = {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native {
+                native::recv_udp(permit, socket, buffer)
+            } else {
+                socket.recv_from(buffer).map_err(Into::into)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                socket.recv_from(buffer).map_err(Into::into)
+            }
+        };
+        if result.is_err() {
+            self.check_native()?;
+        }
+        result
+    }
+
     pub fn id(&self) -> NodeId {
         self.identity.id()
     }
@@ -484,6 +665,11 @@ impl Node {
     }
     /// Only locally configured endpoints may be probed or used as a forwarding destination.
     pub fn add_peer(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
+        self.native_operation(|node| node.add_peer_active(id, addresses))
+    }
+
+    fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
+        self.check_native()?;
         self.trust.member(&id)?;
         if id == self.id()
             || self.neighbors.len() >= self.limits.neighbors
@@ -494,7 +680,7 @@ impl Node {
         }
         for address in &addresses {
             if (!self.require_hop_auth && !address.ip().is_loopback())
-                || !self.scope.permits_address(address.ip())
+                || !self.peer_address_permitted(id, *address)
                 || address.port() == 0
                 || address.ip().is_unspecified()
                 || address.ip().is_multicast()
@@ -526,6 +712,16 @@ impl Node {
         Ok(())
     }
     pub fn set_route(&mut self, destination: NodeId, next: NodeId) -> Result<()> {
+        self.native_operation(|node| node.set_route_active(destination, next))
+    }
+
+    fn set_route_active(&mut self, destination: NodeId, next: NodeId) -> Result<()> {
+        self.check_native()?;
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            permit.core().check_identity(destination)?;
+            permit.core().check_identity(next)?;
+        }
         self.trust.member(&destination)?;
         if !self.neighbors.contains_key(&next) {
             return Err(Error::Invalid("NO_NEIGHBOR"));
@@ -792,7 +988,18 @@ impl Node {
         let observed = self.rebindings.observe(
             Observation {
                 challenge,
-                local_interface: socket,
+                local_interface: {
+                    #[cfg(target_os = "linux")]
+                    if let Some(permit) = &self.native {
+                        permit.core().interface_index(local.ip())?
+                    } else {
+                        socket
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        socket
+                    }
+                },
                 kind: if local.is_ipv6() {
                     TransportKind::Udp6
                 } else {
@@ -1274,6 +1481,7 @@ impl Node {
         bytes: &[u8],
         now: u64,
     ) -> Result<()> {
+        self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(next, now, false)?;
         let address = endpoint.address;
@@ -1318,7 +1526,7 @@ impl Node {
             if self.tls_only {
                 return Err(Error::Invalid("UDP_BLOCKED"));
             }
-            if socket.send_to(bytes, address)? != bytes.len() {
+            if self.send_udp_checked(endpoint.socket, Some(next), address, bytes)? != bytes.len() {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
             }
             self.stats.udp_sent_frames += 1;
@@ -1453,6 +1661,11 @@ impl Node {
         Ok(packets)
     }
     pub fn probe_all(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| node.probe_all_active(wall, now))
+    }
+
+    fn probe_all_active(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.check_native()?;
         let targets: Vec<_> = self
             .neighbors
             .iter()
@@ -1571,6 +1784,21 @@ impl Node {
         address: Option<SocketAddr>,
         socket: Option<usize>,
     ) -> Result<PathId> {
+        self.native_operation(|node| {
+            node.begin_handshake_at_active(peer, mode, wall, now, address, socket)
+        })
+    }
+
+    fn begin_handshake_at_active(
+        &mut self,
+        peer: NodeId,
+        mode: Mode,
+        wall: u64,
+        now: u64,
+        address: Option<SocketAddr>,
+        socket: Option<usize>,
+    ) -> Result<PathId> {
+        self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         if self.handshakes.len() >= self.limits.handshakes
@@ -1847,6 +2075,20 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
+        self.native_operation(|node| {
+            node.install_with_budget_active(hops, lease, frame_budget, wall, now)
+        })
+    }
+
+    fn install_with_budget_active(
+        &mut self,
+        hops: Vec<NodeId>,
+        lease: u16,
+        frame_budget: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<PathId> {
+        self.check_native()?;
         self.paths.observe_time(wall, now / 1000);
         if hops.first() != Some(&self.id()) {
             return Err(Error::Invalid("WRONG_SOURCE"));
@@ -1975,6 +2217,18 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<u8>> {
+        self.native_operation(|node| node.send_ip_active(path, packet, ttl, ipv6, now))
+    }
+
+    fn send_ip_active(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
@@ -2006,6 +2260,18 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
+        self.native_operation(|node| node.send_packet_active(path, packet, ttl, ipv6, now))
+    }
+
+    fn send_packet_active(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
@@ -2042,6 +2308,10 @@ impl Node {
         Ok(frames)
     }
     pub fn release(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| node.release_active(path, wall, now))
+    }
+
+    fn release_active(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
         self.paths.observe_time(wall, now / 1000);
         let effects = self.paths.release(path, now / 1000)?;
         self.source_paths.remove(&path);
@@ -2185,6 +2455,11 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| node.poll_active(wall, now))
+    }
+
+    fn poll_active(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.check_native()?;
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         self.enrollment_tick(wall, now)?;
@@ -2223,10 +2498,26 @@ impl Node {
         let mut buffer = [0u8; 65536];
         for socket_index in 0..if self.tls_only { 0 } else { self.sockets.len() } {
             for _ in 0..128 {
-                let (n, address) = match self.sockets[socket_index].recv_from(&mut buffer) {
+                let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
                     Ok(v) => v,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e.into()),
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        #[cfg(target_os = "linux")]
+                        if self.native.is_some()
+                            && matches!(
+                                &error,
+                                Error::Invalid(
+                                    "NATIVE_RATE_LIMIT"
+                                        | "NATIVE_ACCEPT_DENIED"
+                                        | "NATIVE_ENDPOINT_DENIED"
+                                )
+                            )
+                        {
+                            self.record_drop(error);
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 };
                 if self.tls.contains_key(&(socket_index, address)) {
                     self.stats.dropped += 1;
@@ -2302,6 +2593,7 @@ impl Node {
         now: u64,
         require_hop_auth: bool,
     ) -> Result<()> {
+        self.check_native()?;
         let arrival = Endpoint {
             address,
             socket: socket_index,
@@ -2345,6 +2637,20 @@ impl Node {
         if bytes.len() > limit {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            permit.core().check_accept(
+                mesh_core::native::Protocol::Udp,
+                self.sockets[socket_index].local_addr()?,
+                address,
+            )?;
+            permit
+                .core()
+                .check_endpoint(mesh_core::native::Protocol::Udp, address)?;
+        } else if !self.scope.permits_address(address.ip()) {
+            return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
+        }
+        #[cfg(not(target_os = "linux"))]
         if !self.scope.permits_address(address.ip()) {
             return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
         }
@@ -2445,7 +2751,9 @@ impl Node {
                             if self.tls_only {
                                 return Err(Error::Invalid("UDP_BLOCKED"));
                             }
-                            if self.sockets[socket_index].send_to(&retry, address)? != retry.len() {
+                            if self.send_udp_checked(socket_index, None, address, &retry)?
+                                != retry.len()
+                            {
                                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
                             }
                             self.stats.udp_sent_frames += 1;
@@ -3471,6 +3779,7 @@ impl Node {
                     .is_some_and(|t| *t > now);
             if valid {
                 let _ = self.transmit(&p.packet, now);
+                self.check_native()?;
                 self.stats.retries += 1;
             }
             p.attempt += 1;

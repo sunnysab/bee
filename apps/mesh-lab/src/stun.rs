@@ -108,7 +108,18 @@ impl Collector {
 
     /// Accepts one Binding success and records the untrusted mapping. Every failure leaves the
     /// pending transaction untouched, so a bad source, family, token or body cannot burn it.
-    fn accept(&mut self, matched: Matched, bytes: &[u8], now: u64, scope: NetScope) -> Result<()> {
+    fn accept(
+        &mut self,
+        matched: Matched,
+        bytes: &[u8],
+        now: u64,
+        scope: NetScope,
+        native: Option<&mesh_core::native::NativePermit>,
+    ) -> Result<()> {
+        if let Some(permit) = native {
+            permit.check_bind(mesh_core::native::Protocol::Udp, matched.local_addr)?;
+            permit.check_endpoint(mesh_core::native::Protocol::Udp, matched.server)?;
+        }
         let now = self.clock(now);
         let key = (matched.socket, matched.server);
         let Some(pending) = self.pending.get(&key) else {
@@ -128,7 +139,8 @@ impl Collector {
         if external.is_ipv6() != matched.local_addr.is_ipv6()
             || external.ip().is_unspecified()
             || external.ip().is_multicast()
-            || !scope.permits_address(external.ip())
+            // Native mapped addresses remain untrusted observations, never destinations.
+            || (native.is_none() && !scope.permits_address(external.ip()))
         {
             return Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"));
         }
@@ -164,6 +176,16 @@ impl Node {
         server: SocketAddr,
         now: u64,
     ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
+        self.native_operation(|node| node.begin_stun_active(socket, server, now))
+    }
+
+    fn begin_stun_active(
+        &mut self,
+        socket: usize,
+        server: SocketAddr,
+        now: u64,
+    ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
+        self.check_native()?;
         if self.tls_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
@@ -175,7 +197,21 @@ impl Node {
         if server.port() == 0
             || server.ip().is_unspecified()
             || server.ip().is_multicast()
-            || !self.scope.permits_address(server.ip())
+            || {
+                #[cfg(target_os = "linux")]
+                if let Some(permit) = &self.native {
+                    permit
+                        .core()
+                        .check_endpoint(mesh_core::native::Protocol::Udp, server)
+                        .is_err()
+                } else {
+                    !self.scope.permits_address(server.ip())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    !self.scope.permits_address(server.ip())
+                }
+            }
             || server.is_ipv6() != local.is_ipv6()
         {
             return Err(Error::Invalid("BAD_STUN_SERVER"));
@@ -219,11 +255,7 @@ impl Node {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
         }
         let request = wire_stun::binding_request(&transaction);
-        let sent = self
-            .sockets
-            .get(socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?
-            .send_to(&request, server)?;
+        let sent = self.send_udp_checked(socket, None, server, &request)?;
         if sent != request.len() {
             return Err(Error::Invalid("PARTIAL_DATAGRAM"));
         }
@@ -274,7 +306,17 @@ impl Node {
             return None;
         }
         let scope = self.scope;
-        Some(match self.stun.accept(matched, bytes, now, scope) {
+        let native = {
+            #[cfg(target_os = "linux")]
+            {
+                self.native.as_ref().map(|permit| permit.core())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        };
+        Some(match self.stun.accept(matched, bytes, now, scope, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
                 Ok(())

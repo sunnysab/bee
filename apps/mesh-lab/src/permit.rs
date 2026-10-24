@@ -438,6 +438,15 @@ fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
     )
 }
 fn observe(interface: &Interface) -> Result<Observed> {
+    #[cfg(test)]
+    if interface.name == "unit-native" && tests::SYNTHETIC_OS.get() {
+        return Ok(Observed {
+            name: interface.name.clone(),
+            index: interface.index,
+            addresses: interface.addresses.iter().copied().collect(),
+            physical: true,
+        });
+    }
     // The name is already core-validated; the stricter path rule also excludes dot components.
     require(
         !interface.name.is_empty()
@@ -574,12 +583,92 @@ pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    thread_local! {
+        pub(super) static SYNTHETIC_OS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // Synthetic OS facts only; the loopback FD never matches this permit's physical tuple.
+    pub(crate) fn with_synthetic_native<T>(
+        node: &mut crate::Node,
+        peers: &[[u8; 32]],
+        operation: impl FnOnce(&mut crate::Node) -> T,
+    ) -> T {
+        let (value, _, _) = fixture();
+        let mut spec = spec(&value).unwrap();
+        spec.network_id = node.trust.network;
+        spec.local_node_id = node.id();
+        spec.interfaces[0].name = "unit-native".into();
+        let names = [
+            Host::Local,
+            Host::Work,
+            Host::Archlinux30,
+            Host::Archlinux31,
+        ];
+        let publics: Vec<_> = std::iter::once(node.identity.public())
+            .chain(peers.iter().copied())
+            .collect();
+        assert!(publics.len() <= names.len());
+        spec.hosts = publics
+            .into_iter()
+            .zip(names)
+            .map(|(public_key, host)| HostBinding {
+                host,
+                public_key,
+                group: match host {
+                    Host::Local => Group::Local,
+                    Host::Work => Group::Work,
+                    _ => Group::ArchlinuxLan,
+                },
+            })
+            .collect();
+        spec.allowed_endpoints = spec
+            .hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| Endpoint {
+                host: host.host,
+                protocol: Protocol::Udp,
+                address: format!("192.0.2.{}:49000", index + 2).parse().unwrap(),
+            })
+            .collect();
+        let native = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        assert!(node.native.is_none());
+        node.native = Some(HostPermit { native });
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SYNTHETIC_OS.set(false);
+            }
+        }
+        SYNTHETIC_OS.with(|active| assert!(!active.replace(true)));
+        let _reset = Reset;
+        assert!(node.native.as_ref().unwrap().check().is_ok());
+        operation(node)
+    }
+
+    pub(crate) fn assert_closed(node: &mut crate::Node, bound: SocketAddr, sent: (u64, u64)) {
+        assert!(node.native.as_ref().unwrap().core().check().is_err());
+        assert_eq!(node.native_depth, 0);
+        assert!(node.sockets.is_empty() && node.tls.is_empty());
+        assert!(node.enrollment.is_none() && node.service_plane.is_none());
+        assert!(node.pending.is_empty() && node.responses.is_empty());
+        assert!(node.neighbors.is_empty() && node.routes.is_empty());
+        assert!(node.handshakes.is_empty() && node.sessions.is_empty() && node.inbox.is_empty());
+        assert_eq!(
+            (node.stats.udp_sent_frames, node.stats.tls_sent_frames),
+            sent
+        );
+        let _released_fd = std::net::UdpSocket::bind(bound).unwrap();
+        assert!(node.poll(1000, 0).is_err());
+        assert!(node.native.is_some() && node.enrollment.is_none() && node.pending.is_empty());
+    }
 
     fn encode(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -682,6 +771,93 @@ mod tests {
         assert!(permit.core().check().is_ok());
         permit.close();
         assert!(clone.core().check().is_err());
+    }
+
+    #[test]
+    fn deep_native_failure_defers_metadata_cleanup_until_operation_exit() {
+        let (value, auth, local) = fixture();
+        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let permit = HostPermit {
+            native: mint(&value, &authority).unwrap(),
+        };
+        let mut lab = crate::autonomy::tests::Lab::new(3);
+        let peer = lab.nodes[1].id();
+        let remote = lab.nodes[1].addresses().unwrap()[0];
+        let node = &mut lab.nodes[0];
+        let bound = node.addresses().unwrap()[0];
+        node.pending.clear();
+        for seed in [11, 12] {
+            node.pending.insert(
+                [seed; 16],
+                crate::Pending {
+                    packet: crate::Datagram {
+                        next: peer,
+                        address: remote,
+                        socket: 0,
+                        bytes: vec![0; 28],
+                    },
+                    next_at: 0,
+                    attempt: 0,
+                    probe: true,
+                },
+            );
+        }
+        // Private test attachment only: no native constructor or physical I/O is exercised.
+        node.native = Some(permit.clone());
+        permit.close();
+        let result = node.native_operation(|node| {
+            let result = node.maintain(1000, 0);
+            assert!(result.is_err());
+            assert!(node.sockets.is_empty());
+            assert!(
+                node.enrollment.is_some(),
+                "outer call still owns this metadata"
+            );
+            assert_eq!(node.pending.len(), 1, "local retry must not be reinserted");
+            result
+        });
+        assert!(result.is_err());
+        assert_eq!(node.native_depth, 0);
+        assert!(node.native.is_some());
+        assert!(node.enrollment.is_none() && node.service_plane.is_none());
+        assert!(node.pending.is_empty() && node.responses.is_empty());
+        assert!(node.neighbors.is_empty() && node.routes.is_empty() && node.inbox.is_empty());
+        let _freed_fd = std::net::UdpSocket::bind(bound).unwrap();
+        assert!(node.poll(1000, 0).is_err());
+        assert!(node.native.is_some() && node.pending.is_empty());
+    }
+
+    #[test]
+    fn nested_native_unwind_restores_depth_and_cleans_only_at_outer_exit() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let node = &mut lab.nodes[1];
+        let bound = node.addresses().unwrap()[0];
+        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        with_synthetic_native(node, &[], |node| {
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: Result<()> = node.native_operation(|node| {
+                    assert_eq!(node.native_depth, 1);
+                    let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _: Result<()> = node.native_operation(|node| {
+                            assert_eq!(node.native_depth, 2);
+                            node.native.as_ref().unwrap().close();
+                            assert!(node.check_native().is_err());
+                            panic!("synthetic native unwind");
+                        });
+                    }));
+                    assert!(inner.is_err());
+                    assert_eq!(node.native_depth, 1);
+                    assert!(node.enrollment.is_some() && !node.neighbors.is_empty());
+                    std::panic::resume_unwind(inner.unwrap_err());
+                });
+            }));
+            let payload = unwind.unwrap_err();
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"synthetic native unwind")
+            );
+        });
+        assert_closed(node, bound, sent);
     }
 
     #[test]

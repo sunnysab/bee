@@ -470,6 +470,18 @@ impl NativePermit {
             "NATIVE_IDENTITY_DENIED",
         )
     }
+    /// Destination allowlist only, for pre-auth replies/probes; not a peer identity proof.
+    pub fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner
+                .spec
+                .allowed_endpoints
+                .iter()
+                .any(|endpoint| endpoint.protocol == protocol && endpoint.address == remote),
+            "NATIVE_ENDPOINT_DENIED",
+        )
+    }
     pub fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check()?;
         require(
@@ -869,6 +881,12 @@ mod tests {
         assert!(p.check_bind(Protocol::Tcp, local).is_err());
         assert!(p.check_identity(node_id(&[6; 32])).is_ok());
         assert!(p.check_identity([99; 32]).is_err());
+        assert!(p.check_endpoint(Protocol::Udp, remote).is_ok());
+        assert!(p.check_endpoint(Protocol::Tcp, remote).is_err());
+        assert!(
+            p.check_endpoint(Protocol::Udp, "203.0.113.1:4000".parse().unwrap())
+                .is_err()
+        );
         assert!(
             p.check_peer(Protocol::Udp, node_id(&[6; 32]), remote)
                 .is_ok()
