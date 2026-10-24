@@ -98,3 +98,5 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 补充安全证据：`guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reopen` 验证新 Consent revision/nonce 生效后，旧 Consent 即使置于新签名外层并带有效 Cookie，也在 protected store 重开前后拒绝。这是元数据准入／持久 floor 覆盖，不冒称完整进程重启后的内核连接重放测试。权威 M6B1 额度、Cookie 前置、HopAuth／Replay、终止 ACK／FIN、TUN WouldBlock 与队列接受后提交另有定向单元。
 
 下一次正式本机组件验收必须先冻结当前完整源码与 helper、重新绑定 release 构建、预登记全新 positive/fault 与 boundary fixture，并通过独立审查和全输入锁检查器。检查器的合成 parser 单元不创建网络，不能代替该实验。必要的原生 Underlay、独立外部 Client、Guest 双向及物理故障十轮仍属 M6-06；历史本机或 Tailnet 结果均不替代。
+
+首次正式本机正向采样保留于 `docs/evidence/m6-05/formal/`：业务驱动成功且独立清理全部确认，但故障 helper 因连接复位退出 1，被冻结角色检查器拒绝。boundary 组未启动，未因此升级 M6-05；原始文件及失败清单不覆盖。恢复后仅允许先修复测试 helper、独立审查，再以新冻结源码和全新 attempt 验证，不能接受 exit1 或将此次失败改为成功。
