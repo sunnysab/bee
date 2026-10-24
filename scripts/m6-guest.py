@@ -3,9 +3,9 @@
 
 import argparse
 import contextlib
-import io
 import hashlib
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -309,6 +309,8 @@ def scenario(ctx, faults=False):
     report['guest_scope'] = 'one keyed Guest, dual-stack real kernel TCP; opaque frame loss and 4MiB stress' if faults else 'one keyed Guest, dual-stack real kernel TCP'
     report['guest_scope'] += '; not A11-A15 complete or physical/native'
     report['fault_profile'] = faults
+    if faults:
+        report['fault_driver_sha256'] = hashlib.sha256(Path(__file__).with_name('m6-guest-fault.py').read_bytes()).hexdigest()
     report['guest_key_path_for_cleanup'] = str(key_path)
 
 

@@ -459,8 +459,10 @@ def requires_graceful_exit(args):
 
 def cleanup(actors, fixture, work, output, report):
     errors = []
-    for actor in reversed(actors):
-        entry = {'owned_pid': actor.process.pid, 'exit': None}
+    for index, actor in enumerate(reversed(actors)):
+        entry = {'owned_pid': actor.process.pid, 'exit': None,
+                 'argv': actor.process.args,
+                 'stdout_log': f'child-{len(actors) - index - 1}.stdout.log'}
         try:
             entry['exit'] = actor.stop()
             if requires_graceful_exit(actor.process.args) and entry['exit'] != 0:
@@ -541,6 +543,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
         'status': 'FAIL',
         'public_deployment_allowed': False,
         'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+        'base_driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'cases': {},
         'cleanup': [],
     }
@@ -1033,6 +1036,33 @@ def self_test():
             and not work.exists(),
             'CLEANUP_DID_NOT_CONTINUE_AFTER_ERROR',
         )
+        require(
+            {row['stdout_log'] for row in report['cleanup']}
+            == {'child-0.stdout.log', 'child-1.stdout.log'}
+            and all(row['argv'] == ['fake-test-role'] for row in report['cleanup']),
+            'CLEANUP_ROLE_PROVENANCE_MISSING',
+        )
+
+        class ExitFake(Fake):
+            def __init__(self, args):
+                super().__init__(False)
+                self.name = 'exit-self-test'
+                self.args = args
+
+            def stop(self):
+                return -15
+
+        for role in ('member', 'backend'):
+            role_work = parent / (role + '-work')
+            role_fixture = role_work / 'fixture'
+            role_fixture.mkdir(parents=True)
+            role_output = parent / (role + '-output')
+            role_output.mkdir()
+            args = ['/tmp/mesh-lab', 'member', 'config'] if role == 'member' else ['python3', '-B', 'backend.py']
+            role_report = {'status': 'PASS_TEST', 'cleanup': []}
+            cleanup([ExitFake(args)], role_fixture, role_work, role_output, role_report)
+            require(role_report['status'] == ('FAIL_CLEANUP' if role == 'member' else 'PASS_TEST'),
+                    'RUST_EXIT_AND_BACKEND_TERM_CONFUSED')
     with tempfile.TemporaryDirectory(prefix='bee-m6-signal-self-') as directory:
         parent = Path(directory)
         work = parent / 'work'

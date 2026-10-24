@@ -102,3 +102,15 @@ Guest DATA 在 Framed 64 帧总上限内只使用至多 56 个排队位置，保
 仅撤销 Label、关闭载体、删除 leaf route 并不保证本地已建立 TCP syscall 立即结束。cap 退休时，在同一已验证 owned namespace 内使用 Linux socket-destroy（`ss -K`）关闭本端 leaf → 对端 leaf 且 service port 匹配的 TCP socket：dir2 在 Member 使用 sport、Guest 使用 dport，dir3 相反。匹配覆盖该 cap 的客户端/已接受服务端 socket，不匹配 wildcard listener、其它 cap、NodeIP backend 或宿主管理连接。随后再撤地址/路由；已有 Proxy 仍先 cancel。
 
 关闭操作使用同样有界子进程并保留原始错误，失败不能作为连接已关闭证据。Member Guest 控制器失败只关闭 Guest 功能，不继续使用失效授权，也不放宽普通 M5；独立业务进程必须实际观察 EOF/reset/abort，单纯 client timeout 不算受控关闭通过。精确 owned 五元组探针已确认本机支持 socket destroy，未增加宿主权限。
+
+## Guest 组件正式证据检查器
+
+`M6_05_OWNED_GUEST_COMPONENT` 仅表示本地 owned-kernel Guest 组件，不表示 native 或完整 M6。正式目录保留 `preregistration.json`（scope、source_head、完整 source_sha256、binary_sha256、qa_source_head、public_deployment_allowed=false）、两个原始运行目录 `positive/` 与 `boundary/`、对应 preflight/postflight、QA、独立 `review.json` 与原文 gzip。`inputs.json` 的 SHA256 覆盖目录内除自身外的所有普通文件；预登记自身也在锁内，不允许缩短清单逃避覆盖检查。
+
+检查器验证 Git 冻结提交和当前完整输入范围、产物、QA 的同一 Rust 输入或明确等同 Rust 树、独立 ACCEPT 且 P0/P1=0，以及逐项严格类型的 A11～A15/PoP/重放/清理证据。拒绝缺项、bool 冒充数值、NaN、错误摘要/域/作用域、延迟/超时假通过、未决审查或清理未确认。正式收据独立产生，不改原始开发驱动的 NOT_ACCEPTED/NOT_COMPLETE 文本，也不把原生 N 项变为已通过。
+
+preflight 复用实际三条命令数组 `{argv,stdout,stderr,exit}`，postflight 使用 `{checks,commands}`；两者必须精确对应 v4/v6 默认路由和限定 Guest TCP listener 查询。检查 exit 严格整数零、空 stderr/listener，比较默认路由稳定字段投影（不把 RA expires 自然递减作为改动）。不引入另一套自报 preflight checks 格式，也不接受仅自报的路由未变布尔值。
+
+清理条目额外保留 Actor 的原始 `argv` 与 `stdout_log`，使离线检查器能区分必须零退出的 Rust member/guest 与允许正常 TERM 的 Python 后端；不记录配置正文或私钥。原始 checked 命令须具有完整字段与 fixture、key、受限 namespace/client/stress 等必要覆盖，不能单行 exit0 冒充命令证据。运行结果分别记录主驱动、base 驱动及故障 helper 的 SHA256，并与冻结清单核对。当前源码清单同时枚举限定源码目录内的实际文件（含未跟踪/忽略文件），防止只核验旧 Git 文件集合。预算重连须保持预期的 A 双方向及 B 反方向绑定，按 guest/grant/index/direction 精确关联，拒绝空集合通过。
+
+Python Actor 也属于必需原始证据：positive 为 14 个 Actor、boundary 为 34 个 Actor，角色按实际 script／mode／owned namespace／目标匹配，而非仅验证剩余条目都在白名单。六个关闭观察者、两次预算客户端与丢帧 helper 的 stdout 必须分别与对应 cases 关联；删 Actor 及其日志后重算输入锁也必须拒绝。解释器文件名本身不证明版本，记录由 Python 3 执行的实际路径，不因虚拟环境使用 `bin/python` 而误拒合法证据。

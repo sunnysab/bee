@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """TEST-only opaque potentialACKloss; not a Relay, NAT, or Native claim."""
 import argparse
-from collections import deque
 import errno
 import json
 import os
@@ -11,6 +10,7 @@ import socket
 import struct
 import sys
 import time
+from collections import deque
 
 LISTEN = ('127.0.0.1', 47824)
 UPSTREAM = ('127.0.0.1', 47823)
@@ -83,8 +83,8 @@ def decide(pair, guest, frame, now):
     return 'forward'
 
 def new_pair():
-    return dict(cap=None, arm_at=None, window_until=None, drops=0,
-                candidates=0, acks_after=0, finished=False)
+    return {'cap': None, 'arm_at': None, 'window_until': None, 'drops': 0,
+            'candidates': 0, 'acks_after': 0, 'finished': False}
 
 def readable_side(side, destination):
     return not side['eof'] and len(destination['queue']) < 64
@@ -234,8 +234,8 @@ def serve():
                 p.update(id=len(pairs), live=True, connecting=result != 0,
                          created=now, active=now, sides=[])
                 for sock in (guest, member):
-                    p['sides'].append(dict(sock=sock, buf=bytearray(), queue=deque(),
-                                           input_at=None, output_at=None, eof=False, shut=False))
+                    p['sides'].append({'sock': sock, 'buf': bytearray(), 'queue': deque(),
+                                       'input_at': None, 'output_at': None, 'eof': False, 'shut': False})
                 pairs.append(p)
             for p in pairs:
                 if not p['live']:
