@@ -81,4 +81,4 @@ Guest stdin 仅接受 `status`、`stop_cap`（附 index）和 `stop`。本地停
 
 `scripts/m6-guest.py --self-test` 不执行网络；实验必须显式 `--execute`、绝对 binary 和全新 output，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。
 
-`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；尚待携带数据的 FIN 丢包重传、背压、大文件、配额及多 Guest、缺 Consent／其它端口／跨网／普通成员冒充、单 Guest／紧急／服务／到期／重连等完整 Gate。必要 native N 项也仍未通过。
+`docs/evidence/m6-05/kernel-development-3/` 保存正常双栈双向组件结果，失败启动和最后 ACK 回归分别保留在 earlier attempt。它不覆盖全部 A11～A15；终止序号／ACK 与事务交付修正已有单元故障注入、受控丢帧恢复、4MiB 摘要／FIN 和三秒暂停烟测；暂停耗时不能单独归因于端到端背压。配额及多 Guest、缺 Consent／其它端口／跨网／普通成员冒充、单 Guest／紧急／服务／到期／重连等完整负面 Gate 仍待完成。必要 native N 项也仍未通过。

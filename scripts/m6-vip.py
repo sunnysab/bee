@@ -107,7 +107,24 @@ def hold():
         sys.stdin.readline()
 
 
-def backend(address, port, label, io_timeout=90):
+def pause_receive(client, label, restore_window=False):
+    original = client.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    paused = time.monotonic()
+    print(json.dumps({'event': 'stall_started', 'backend': label,
+                      'rcvbuf_before': original,
+                      'rcvbuf_paused': client.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)}), flush=True)
+    threading.Event().wait(3)
+    if restore_window:
+        # Linux reports twice the requested receive buffer size.
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, original // 2)
+    print(json.dumps({'event': 'stall_finished', 'backend': label,
+                      'elapsed_seconds': time.monotonic() - paused,
+                      'rcvbuf_after': client.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),
+                      'window_restored': restore_window}), flush=True)
+
+
+def backend(address, port, label, io_timeout=90, restore_window=False):
     require(0 < io_timeout <= 90, 'BACKEND_IO_DEADLINE')
     listener = socket.socket(
         socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM
@@ -132,23 +149,7 @@ def backend(address, port, label, io_timeout=90):
                     if not part:
                         break
                     if total == 0 and part[0] == 33:
-                        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                        paused = time.monotonic()
-                        print(
-                            json.dumps({'event': 'stall_started', 'backend': label}),
-                            flush=True,
-                        )
-                        threading.Event().wait(3)
-                        print(
-                            json.dumps(
-                                {
-                                    'event': 'stall_finished',
-                                    'backend': label,
-                                    'elapsed_seconds': time.monotonic() - paused,
-                                }
-                            ),
-                            flush=True,
-                        )
+                        pause_receive(client, label, restore_window)
                     total += len(part)
                     if total > 16 * 1024 * 1024:
                         return

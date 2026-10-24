@@ -2,6 +2,8 @@
 """Explicit bounded Guest owned-kernel development experiment; not full M6 acceptance."""
 
 import argparse
+import contextlib
+import io
 import hashlib
 import importlib.util
 import ipaddress
@@ -42,11 +44,11 @@ def capability(resource, member, port, direction, head):
             + fixed(head, 32))
 
 
-def grant(public, guest, epoch, caps):
+def grant(public, guest, epoch, caps, budget=8 * 1024 * 1024):
     require(1 <= len(caps) <= 4 and len(set(caps)) == len(caps), 'CAP_COUNT_OR_DUPLICATE')
     return (fixed(public, 32) + fixed(guest, 32) + os.urandom(16)
             + fixed(epoch, 32)
-            + struct.pack('>HIQBB', 8, 2 * 1024 * 1024, 8 * 1024 * 1024, 0, len(caps))
+            + struct.pack('>HIQBB', 8, 2 * 1024 * 1024, budget, 0, len(caps))
             + b''.join(sorted(caps)))
 
 
@@ -59,28 +61,38 @@ def child_scope(address, port):
     ), 'FIXED_OWNED_LEAF_REQUIRED')
 
 
-def client(address, port, length):
+def client(address, port, length, stress=None):
     child_scope(address, port)
-    require(1 <= length <= 256 * 1024, 'PAYLOAD_BUDGET')
-    data = b'g' * length
-    with socket.create_connection((address, port), timeout=8) as stream:
-        stream.settimeout(8)
+    require(1 <= length <= (4 * 1024 * 1024 if stress else 256 * 1024), 'PAYLOAD_BUDGET')
+    require(stress in (None, 'large', 'stall'), 'STRESS_MODE')
+    data = (b'!' if stress == 'stall' else b'g') * length
+    started = time.monotonic()
+    io_deadline = 30 if stress else 8
+    with socket.create_connection((address, port), timeout=io_deadline) as stream:
+        stream.settimeout(io_deadline)
+        sending = time.monotonic()
         stream.sendall(data)
+        send_seconds = time.monotonic() - sending
         stream.shutdown(socket.SHUT_WR)
         result = base.verify(base.receive(stream, 56), data)
         require(stream.recv(1) == b'', 'REVERSE_FIN_REQUIRED')
+    result['elapsed_seconds'] = time.monotonic() - started
+    result['sendall_seconds'] = send_seconds
     print(json.dumps(result), flush=True)
 
 
 def backend(address, port, label):
     base.owned_child()
-    require(label in ('guest-backend', 'backend-1-v6'), 'BACKEND_ROLE')
+    require(label in ('guest-backend', 'backend-1-v6', 'backend-1-v4'), 'BACKEND_ROLE')
     if label == 'guest-backend':
         require(address == '127.0.0.1' and port == 8443, 'GUEST_LOCAL_BACKEND')
     else:
         base.owned_child(address, port)
-        require(port == 8080 and ':' in address, 'MEMBER_V6_BACKEND')
-    base.backend(address, port, label, io_timeout=8)
+        require(port == 8080 and ((':' in address) == (label == 'backend-1-v6')), 'MEMBER_BACKEND_FAMILY')
+    if label == 'backend-1-v4':
+        base.backend(address, port, label, io_timeout=30, restore_window=True)
+    else:
+        base.backend(address, port, label, io_timeout=8)
 
 
 def configure(index, config):
@@ -89,7 +101,7 @@ def configure(index, config):
         config['guest_bind'] = f'127.0.0.1:{PORT}'
 
 
-def scenario(ctx):
+def scenario(ctx, faults=False):
     running, keepers, public = ctx['running'], ctx['keepers'], ctx['public']
     output, work, actors, report = ctx['output'], ctx['work'], ctx['actors'], ctx['report']
     cases = report['cases']
@@ -119,7 +131,7 @@ def scenario(ctx):
         capability(public['service']['id'], member['node'], 8080, 2, forward),
         capability(resource, member['node'], 8443, 3, reverse),
     ]
-    body = grant(key['public'], guest, epoch, caps)
+    body = grant(key['public'], guest, epoch, caps, budget=(64 if faults else 8) * 1024 * 1024)
     grant_id = running[0].command({
         'op': 'guest_grant', 'body': body.hex(), 'expires': int(time.time()) + 120
     }, 'guest_grant')['id']
@@ -132,6 +144,16 @@ def scenario(ctx):
     }, 'guest_bundle')['bundle'] for i in range(2)]
     require(all(len(b['tickets']) <= 2 and len(b['policies']) == 2 for b in bundles),
             'GUEST_DIRECTORY_DISCLOSURE')
+    if faults:
+        original = next(a for a in actors if a.name == 'backend-1')
+        require(original.process.poll() is None, 'ORIGINAL_BACKEND_ALREADY_EXITED')
+        original.process.terminate()
+        original.process.wait(timeout=3)
+        calibrated = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', script,
+                              '--backend', member['ipv4'], '8080', 'backend-1-v4'),
+                              output, 'member-v4-calibrated-backend')
+        actors.append(calibrated)
+        cases['calibrated_backend'] = calibrated.wait('backend_ready')
     cases['minimal_bundle'] = {
         'member_proofs': [len(b['tickets']) for b in bundles],
         'policy_proofs': [len(b['policies']) for b in bundles],
@@ -154,14 +176,21 @@ def scenario(ctx):
     ), output, 'member-v6-backend')
     actors.append(v6_backend)
     v6_backend.wait('backend_ready')
+    fault_actor = None
+    endpoint_port = PORT
+    if faults:
+        endpoint_port = 47824
+        fault_actor = base.Actor([sys.executable, '-B', str(Path(__file__).with_name('m6-guest-fault.py')), '--serve'], output, 'carrier-loss')
+        actors.append(fault_actor)
+        cases['loss_helper'] = fault_actor.wait('carrier_fault_ready')
     config = {
         'identity_file': str(key_path), 'sequence_file': str(work / 'guest.sequence'),
         'network': public['network'], 'roots': public['roots'], 'initialize': True,
         'business_pid': info['pid'], 'business_inode': info['inode'],
         'duration_seconds': 120,
         'capabilities': [
-            {'bundle': bundles[0], 'endpoint': f'127.0.0.1:{PORT}'},
-            {'bundle': bundles[1], 'endpoint': f'127.0.0.1:{PORT}',
+            {'bundle': bundles[0], 'endpoint': f'127.0.0.1:{endpoint_port}'},
+            {'bundle': bundles[1], 'endpoint': f'127.0.0.1:{endpoint_port}',
              'local_service': LOCAL, 'backend': '127.0.0.1:8443'},
         ],
     }
@@ -189,6 +218,7 @@ def scenario(ctx):
     ) if (row := running[1].command({'op': 'guest_status'}, 'guest_host_status')) else None,
         'authorized Member leaf backend health')
     cases['healthy_member'] = host
+    cases['live_carrier_sockets'] = base.checked(['ss', '-H', '-tnp', '( sport = :47823 or dport = :47823 or sport = :47824 or dport = :47824 )'])
 
 
     def transfer(keeper, cap, target, port, name):
@@ -200,9 +230,37 @@ def scenario(ctx):
     forward_cap = next(c for c in status['caps'] if c['direction'] == 2)
     reverse_cap = next(c for c in status['caps'] if c['direction'] == 3)
     transfer(info, forward_cap, 'member4', 8080, 'guest_to_member_v4')
+    if faults:
+        def recovered():
+            row = fault_actor.command({'op': 'status'}, 'carrier_fault_status')
+            report['latest_fault_status'] = row
+            return row if row['drop_count'] > 0 and row['windows_finished'] == 1 and row['member_retransmission_candidates'] > 0 and row['acks_forwarded_after_window'] > 0 else None
+        cases['loss_window_recovered'] = base.wait_until(recovered, 'opaque DATA loss and kernel TCP retransmission recovery', timeout=8)
+        transfer(info, forward_cap, 'member4', 8080, 'same_cap_after_loss')
+        require(any(c['index'] == forward_cap['index'] and c['ready'] for c in actor.command({'op': 'status'}, 'guest_status')['caps']), 'LOSS_RETIRED_VALID_CAP')
+
     transfer(info, forward_cap, 'member6', 8080, 'guest_to_member_v6')
     transfer(keepers[1], reverse_cap, 'guest4', 8443, 'member_to_guest_v4')
     transfer(keepers[1], reverse_cap, 'guest6', 8443, 'member_to_guest_v6')
+    if faults:
+        for mode in ('large', 'stall'):
+            raw = base.checked(base.ns_command(info, sys.executable, '-B', script, '--stress-client', forward_cap['member4'], '8080', mode))
+            row = json.loads(raw)
+            require(row['bytes'] == 4 * 1024 * 1024, 'LARGE_FILE_SIZE')
+            require(row['elapsed_seconds'] >= (3 if mode == 'stall' else 2.5), 'RATE_OR_STALL_BOUND')
+            cases[mode + '_four_mib'] = row
+        events = [json.loads(line) for line in calibrated.output]
+        starts = [row for row in events if row.get('event') == 'stall_started']
+        finishes = [row for row in events if row.get('event') == 'stall_finished']
+        require(len(starts) == len(finishes) == 1, 'EXPLICIT_STALL_EVENTS_REQUIRED')
+        require(finishes[0]['elapsed_seconds'] >= 3 and finishes[0]['window_restored']
+                and starts[0]['rcvbuf_before'] == finishes[0]['rcvbuf_after']
+                and starts[0]['rcvbuf_paused'] <= 8192, 'BOUNDED_STALL_WINDOW_NOT_RESTORED')
+        cases['explicit_backend_stall'] = {'started': starts[0], 'finished': finishes[0]}
+        cases['guest_after_stress'] = actor.command({'op': 'status'}, 'guest_status')
+        cases['member_after_stress'] = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+        cases['loss_final'] = fault_actor.command({'op': 'status'}, 'carrier_fault_status')
+
     for keeper, name in [(info, 'guest'), (keepers[1], 'member')]:
         cases[name + '_owned_leaf_addresses'] = json.loads(base.checked(base.ns_command(
             keeper, 'ip', '-j', 'address', 'show', 'dev', 'm6guest0'
@@ -248,7 +306,9 @@ def scenario(ctx):
         cases['guest_no_acl_command'] = str(error)
     else:
         raise RuntimeError('GUEST_ADMIN_ESCALATION')
-    report['guest_scope'] = 'one keyed Guest, dual-stack real kernel TCP; not A11-A15 complete or physical/native'
+    report['guest_scope'] = 'one keyed Guest, dual-stack real kernel TCP; opaque frame loss and 4MiB stress' if faults else 'one keyed Guest, dual-stack real kernel TCP'
+    report['guest_scope'] += '; not A11-A15 complete or physical/native'
+    report['fault_profile'] = faults
     report['guest_key_path_for_cleanup'] = str(key_path)
 
 
@@ -272,6 +332,28 @@ def self_test():
         base.backend, base.owned_child = original_backend, original_guard
     require(len(calls) == 2 and all(call[1] == {'io_timeout': 8} for call in calls),
             'GUEST_BACKEND_EIGHT_SECOND_DEADLINE')
+    class FakeSocket:
+        def __init__(self):
+            self.window = 131072
+        def getsockopt(self, *args):
+            return self.window
+        def setsockopt(self, level, option, value):
+            self.window = 2 * value
+    waits = []
+    class FakeEvent:
+        def wait(self, seconds):
+            waits.append(seconds)
+    original_event = base.threading.Event
+    try:
+        base.threading.Event = FakeEvent
+        for restore in (False, True):
+            stream = FakeSocket()
+            with contextlib.redirect_stdout(io.StringIO()):
+                base.pause_receive(stream, 'self-test', restore)
+            require(stream.window == (131072 if restore else 8192), 'RECEIVE_WINDOW_RESTORE')
+    finally:
+        base.threading.Event = original_event
+    require(waits == [3, 3], 'STALL_NOT_SHORTENED')
     print('SELF_TEST PASS')
 
 
@@ -279,6 +361,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--faults', action='store_true')
+    parser.add_argument('--stress-client', nargs=3, help=argparse.SUPPRESS)
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--client', nargs=3, help=argparse.SUPPRESS)
@@ -286,6 +370,9 @@ def main():
     args = parser.parse_args()
     if args.self_test:
         self_test()
+        return 0
+    if args.stress_client:
+        client(args.stress_client[0], int(args.stress_client[1]), 4 * 1024 * 1024, args.stress_client[2])
         return 0
     if args.client:
         client(args.client[0], int(args.client[1]), int(args.client[2]))
@@ -295,7 +382,7 @@ def main():
         return 0
     if not args.execute or not args.binary or not args.output or not args.binary.is_absolute() or not args.output.is_absolute():
         parser.error('explicit --execute with absolute binary and NEW output required')
-    result = base.execute(args.binary, args.output, scenario=scenario, configure_member=configure)
+    result = base.execute(args.binary, args.output, scenario=lambda ctx: scenario(ctx, args.faults), configure_member=configure)
     report_path = args.output / 'result.json'
     report = json.loads(report_path.read_text())
     key = report.get('guest_key_path_for_cleanup')

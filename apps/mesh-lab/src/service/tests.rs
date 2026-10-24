@@ -1844,7 +1844,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     }
     assert_eq!(
         link.take_received(&mut env, &ctx, wall, now).unwrap(),
-        Some(reply)
+        Some(reply.clone())
     );
     assert_eq!(std::fs::metadata(&budget).unwrap().len(), 100504);
     assert!(
@@ -1868,6 +1868,113 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         .admission
         .packet("127.0.0.1".parse().unwrap(), now, &limits)
         .unwrap();
+    // A blocked rate/queue/TUN cannot commit an incoming FIN or lose its retransmission.
+    let mut member_fin = syn.clone();
+    member_fin[12..16].copy_from_slice(&mapping.member4().octets());
+    member_fin[16..20].copy_from_slice(&mapping.guest4().octets());
+    member_fin[20..22].copy_from_slice(&8080u16.to_be_bytes());
+    member_fin[22..24].copy_from_slice(&50000u16.to_be_bytes());
+    member_fin[33] = 0x11;
+    host.send_ip(&mut lab.nodes[1], &member_fin, wall, now)
+        .unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    for frame in io.poll(now).unwrap() {
+        if mesh_wire::classify(&frame) == mesh_wire::FrameKind::Data {
+            link.handle_data(&mut env, &ctx, &frame, wall, now).unwrap();
+        }
+    }
+    assert_eq!(
+        link.take_received(&mut env, &ctx, wall, now).unwrap(),
+        Some(member_fin)
+    );
+    let mut data_fin = syn.clone();
+    data_fin.extend([7; 20]);
+    data_fin[2..4].copy_from_slice(&60u16.to_be_bytes());
+    data_fin[24..28].copy_from_slice(&100u32.to_be_bytes());
+    data_fin[28..32].copy_from_slice(&1u32.to_be_bytes());
+    data_fin[33] = 0x11;
+    let saved = std::mem::replace(host.test_rate(grant, 0), crate::Bucket::new(0, 0));
+    assert!(link.send_ip(&mut env, &ctx, &data_fin, wall, now).unwrap());
+    for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+        io.enqueue(&frame).unwrap();
+    }
+    io.poll(now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    assert_eq!(host.take_received(), None);
+    assert_eq!(host.total_flows(), 1);
+    assert_eq!(host.bindings().len(), 1);
+    *host.test_rate(grant, 0) = saved;
+    assert!(link.send_ip(&mut env, &ctx, &data_fin, wall, now).unwrap());
+    for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+        io.enqueue(&frame).unwrap();
+    }
+    io.poll(now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    let mut queued_ack = syn.clone();
+    queued_ack[24..28].copy_from_slice(&121u32.to_be_bytes());
+    queued_ack[28..32].copy_from_slice(&1u32.to_be_bytes());
+    queued_ack[33] = 0x10;
+    for _ in 0..31 {
+        assert!(
+            link.send_ip(&mut env, &ctx, &queued_ack, wall, now)
+                .unwrap()
+        );
+        for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+            io.enqueue(&frame).unwrap();
+        }
+        io.poll(now).unwrap();
+        host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    }
+    let mut another = syn.clone();
+    another[20..22].copy_from_slice(&50001u16.to_be_bytes());
+    assert!(link.send_ip(&mut env, &ctx, &another, wall, now).unwrap());
+    for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+        io.enqueue(&frame).unwrap();
+    }
+    io.poll(now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    assert_eq!(
+        host.total_flows(),
+        1,
+        "Full delivery queue cannot commit a new tuple"
+    );
+    host.deliver(|_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into()))
+        .unwrap();
+    let mut delivered = Vec::new();
+    host.deliver(|packet| {
+        delivered.push(packet.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(delivered.len(), 32);
+    assert_eq!(delivered[0], data_fin);
+    assert!(delivered[1..].iter().all(|p| *p == queued_ack));
+    assert_eq!(host.total_flows(), 1);
+    assert!(link.send_ip(&mut env, &ctx, &another, wall, now).unwrap());
+    for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
+        io.enqueue(&frame).unwrap();
+    }
+    io.poll(now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    assert_eq!(host.take_received(), Some(another));
+    assert_eq!(host.total_flows(), 2);
+    let mut ack = reply;
+    ack[33] = 0x10;
+    ack[24..28].copy_from_slice(&1u32.to_be_bytes());
+    ack[28..32].copy_from_slice(&121u32.to_be_bytes());
+    host.send_ip(&mut lab.nodes[1], &ack, wall, now).unwrap();
+    host.poll(&mut lab.nodes[1], wall, now).unwrap();
+    for frame in io.poll(now).unwrap() {
+        if mesh_wire::classify(&frame) == mesh_wire::FrameKind::Data {
+            link.handle_data(&mut env, &ctx, &frame, wall, now).unwrap();
+        }
+    }
+    assert_eq!(
+        link.take_received(&mut env, &ctx, wall, now).unwrap(),
+        Some(ack)
+    );
+    assert_eq!(host.total_flows(), 1);
+    assert_eq!(host.bindings().len(), 1);
     lab.nodes[0]
         .publish_guest_revocation(
             Revocation {

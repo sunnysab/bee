@@ -41,6 +41,7 @@ struct Cap {
     backend: Option<SocketAddr>,
     proxies: BTreeMap<bool, tcp::Proxy>,
     network: Option<Network>,
+    backpressure_drops: u64,
 }
 fn env<'a>(
     identity: &'a Identity,
@@ -75,12 +76,35 @@ impl Cap {
         self.ready = self.link.ready(env, &self.ctx, wall, now)?;
         Ok(())
     }
+    fn deliver(
+        &mut self,
+        env: &mut Env<'_>,
+        wall: u64,
+        now: u64,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        while let Some(packet) = self.link.peek_received(env, &self.ctx, wall, now)? {
+            match write(packet) {
+                Ok(()) => {
+                    self.link.take_received(env, &self.ctx, wall, now)?;
+                }
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
     fn poll(&mut self, env: &mut Env<'_>, tun: &mut Tun, wall: u64, now: u64) -> Result<()> {
         self.refresh(env, wall, now)?;
         if !self.ready && now.saturating_sub(self.started) >= 10000 {
             return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
         }
         self.drain(env, wall, now)?;
+        if !self.deliver(env, wall, now, |packet| tun.write_packet(packet))? {
+            return Ok(());
+        }
         for frame in self.io.poll(now)? {
             match mesh_wire::classify(&frame) {
                 mesh_wire::FrameKind::Cookie => {
@@ -108,9 +132,7 @@ impl Cap {
         }
         self.ready = self.link.ready(env, &self.ctx, wall, now)?;
         // The authoritative Member ledger charged these bytes before placing them on the carrier.
-        while let Some(packet) = self.link.take_received(env, &self.ctx, wall, now)? {
-            tun.write_packet(&packet)?;
-        }
+        self.deliver(env, wall, now, |packet| tun.write_packet(packet))?;
         self.drain(env, wall, now)
     }
     fn proxies(&mut self, pid: u32, inode: u64) -> Result<()> {
@@ -344,6 +366,7 @@ pub fn run(path: &Path) -> Result<()> {
                 backend,
                 proxies: BTreeMap::new(),
                 network: Some(network),
+                backpressure_drops: 0,
             })
         })();
         match result {
@@ -386,6 +409,10 @@ pub fn run(path: &Path) -> Result<()> {
                     .iter_mut()
                     .find(|cap| cap.ready && selected(cap.mapping, &packet))
                 {
+                    if cap.io.queued_frames() >= crate::stream::GUEST_DATA_QUEUE {
+                        cap.backpressure_drops = cap.backpressure_drops.saturating_add(1);
+                        continue;
+                    }
                     let result = (|| -> Result<()> {
                         cap.refresh(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                         cap.link.send_ip(
@@ -432,7 +459,7 @@ pub fn run(path: &Path) -> Result<()> {
                         "status" => {
                             keys(&value, &["op"])?;
                             Ok(
-                                json!({"event":"guest_status","ordinary_member_node_created":false,"caps":caps.iter().map(|cap|json!({"index":cap.proof.index,"grant":hex(&cap.ctx.grant_id()),"ready":cap.ready,"direction":cap.ctx.capability().direction,"port":cap.mapping.target_port(),"guest4":cap.mapping.guest4(),"member4":cap.mapping.member4(),"guest6":cap.mapping.guest6(),"member6":cap.mapping.member6(),"proxies":cap.proxies.len(),"healthy_backends":cap.proxies.values().map(|p|p.stats().healthy_backends).sum::<usize>(),"consent":cap.ctx.consent_id().map(|id|hex(&id))})).collect::<Vec<_>>()}),
+                                json!({"event":"guest_status","ordinary_member_node_created":false,"caps":caps.iter().map(|cap|json!({"index":cap.proof.index,"grant":hex(&cap.ctx.grant_id()),"ready":cap.ready,"direction":cap.ctx.capability().direction,"port":cap.mapping.target_port(),"guest4":cap.mapping.guest4(),"member4":cap.mapping.member4(),"guest6":cap.mapping.guest6(),"member6":cap.mapping.member6(),"proxies":cap.proxies.len(),"healthy_backends":cap.proxies.values().map(|p|p.stats().healthy_backends).sum::<usize>(),"backpressure_drops":cap.backpressure_drops,"consent":cap.ctx.consent_id().map(|id|hex(&id))})).collect::<Vec<_>>()}),
                             )
                         }
                         "stop_cap" => {

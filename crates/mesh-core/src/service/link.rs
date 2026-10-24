@@ -981,13 +981,15 @@ impl Link {
         packet: &[u8],
         wall: u64,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let result = (|| {
             self.check(env, ctx, wall, now_ms)?;
             if !self.data_ready(env.labels, now_ms) || self.outgoing.len() >= OUT_MAX {
                 return Err(Error::Invalid("GUEST_LINK_DATA_NOT_READY"));
             }
-            self.guard.check(packet, self.endpoint, ctx, wall, now_ms)?;
+            if !packet_allowed(&mut self.guard, packet, self.endpoint, ctx, wall, now_ms)? {
+                return Ok(false);
+            }
             let path = self.send_path.as_ref().expect("ready path");
             let mut frame = self
                 .session
@@ -1000,7 +1002,8 @@ impl Link {
                 .expect("ready neighbor")
                 .tag(path.id, 1, &frame, ctx, wall, now_ms)?;
             frame.extend(tag);
-            self.enqueue(frame)
+            self.enqueue(frame)?;
+            Ok(true)
         })();
         self.finish(env, now_ms, result)
     }
@@ -1036,8 +1039,15 @@ impl Link {
                 Endpoint::Guest => Endpoint::Member,
                 Endpoint::Member => Endpoint::Guest,
             };
-            self.guard.check(&packet, peer, ctx, wall, now_ms)?;
-            self.received.push_back(packet);
+            // Validate a bounded ordered shadow, never commit a packet the host might drop.
+            let mut candidate = self.guard.clone();
+            for queued in &self.received {
+                packet_allowed(&mut candidate, queued, peer, ctx, wall, now_ms)?;
+            }
+            if packet_allowed(&mut candidate, &packet, peer, ctx, wall, now_ms)? {
+                self.received.push_back(packet);
+            }
+
             Ok(())
         })();
         self.finish(env, now_ms, result)
@@ -1056,7 +1066,30 @@ impl Link {
             .map(|()| self.outgoing.drain(..).collect());
         self.finish(env, now_ms, result)
     }
-    /// At most 32 whole IP packets are held. Charge durably BEFORE TUN delivery.
+    /// Returns only authenticated, currently allowed IP. A failed sink must not pop it.
+    pub fn peek_received(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<Option<&[u8]>> {
+        let result = (|| {
+            self.check(env, ctx, wall, now_ms)?;
+            let peer = self.remote_endpoint();
+            while let Some(packet) = self.received.front() {
+                let mut candidate = self.guard.clone();
+                if packet_allowed(&mut candidate, packet, peer, ctx, wall, now_ms)? {
+                    break;
+                }
+                self.received.pop_front();
+            }
+            Ok(())
+        })();
+        self.finish(env, now_ms, result)?;
+        Ok(self.received.front().map(Vec::as_slice))
+    }
+    /// Commits an accepted delivery promise only after rate, durable charge and queue capacity.
     pub fn take_received(
         &mut self,
         env: &mut Env<'_>,
@@ -1064,10 +1097,38 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<Option<Vec<u8>>> {
+        let result = (|| {
+            self.check(env, ctx, wall, now_ms)?;
+            let peer = self.remote_endpoint();
+            while let Some(packet) = self.received.front() {
+                let allowed = packet_allowed(&mut self.guard, packet, peer, ctx, wall, now_ms)?;
+                let packet = self.received.pop_front();
+                if allowed {
+                    return Ok(packet);
+                }
+            }
+            Ok(None)
+        })();
+        self.finish(env, now_ms, result)
+    }
+    /// Deliberate pre-delivery packet loss never changes the authoritative tuple state.
+    pub fn discard_received(
+        &mut self,
+        env: &mut Env<'_>,
+        ctx: &VerifiedGuestContext,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<()> {
         let result = self
             .check(env, ctx, wall, now_ms)
-            .map(|()| self.received.pop_front());
+            .map(|()| self.received.clear());
         self.finish(env, now_ms, result)
+    }
+    fn remote_endpoint(&self) -> Endpoint {
+        match self.endpoint {
+            Endpoint::Guest => Endpoint::Member,
+            Endpoint::Member => Endpoint::Guest,
+        }
     }
 
     /// Always revokes owned labels, even if this last context has expired or changed.
@@ -1087,6 +1148,23 @@ impl Link {
         });
         self.retire(env.labels, now_ms.max(self.last_ms));
         result
+    }
+}
+// Packet refusal is not an authorization fallback: it emits and delivers no IP.
+fn packet_allowed(
+    guard: &mut Guard,
+    packet: &[u8],
+    sender: Endpoint,
+    ctx: &VerifiedGuestContext,
+    wall: u64,
+    now: u64,
+) -> Result<bool> {
+    match guard.check(packet, sender, ctx, wall, now) {
+        Ok(_) => Ok(true),
+        Err(Error::Invalid(
+            "GUEST_LEAF_NEW_SYN_REQUIRED" | "GUEST_LEAF_QUOTA" | "GUEST_LEAF_FINISHED_FLOW",
+        )) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 fn new_id() -> Result<PathId> {
@@ -1385,9 +1463,33 @@ mod tests {
         );
         member.handle_data(&mut me, &ctx, &data, wall, now).unwrap();
         assert_eq!(
+            member.active_flows(&mut me, &ctx, wall, now).unwrap(),
+            0,
+            "Uncommitted incoming IP cannot allocate or retire an authoritative flow"
+        );
+        assert_eq!(
+            member.peek_received(&mut me, &ctx, wall, now).unwrap(),
+            Some(packet.as_slice())
+        );
+        member.discard_received(&mut me, &ctx, wall, now).unwrap();
+        assert_eq!(member.active_flows(&mut me, &ctx, wall, now).unwrap(), 0);
+        assert_eq!(
+            member.take_received(&mut me, &ctx, wall, now).unwrap(),
+            None
+        );
+        assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
+        let retransmission = guest
+            .drain_outgoing(&mut ge, &ctx, wall, now)
+            .unwrap()
+            .remove(0);
+        member
+            .handle_data(&mut me, &ctx, &retransmission, wall, now)
+            .unwrap();
+        assert_eq!(
             member.take_received(&mut me, &ctx, wall, now).unwrap(),
             Some(packet.clone())
         );
+        assert_eq!(member.active_flows(&mut me, &ctx, wall, now).unwrap(), 1);
         let mut reply = packet;
         for i in 0..4 {
             reply.swap(12 + i, 16 + i);

@@ -109,6 +109,7 @@ pub(crate) struct Host {
     clients: Vec<Client>,
     budget: Ledger,
     data_input: Bucket,
+    backpressure_drops: u64,
     rates: BTreeMap<Key, Rate>,
     received: VecDeque<(Key, Vec<u8>)>,
     closed: bool,
@@ -205,6 +206,7 @@ impl Host {
             clients: Vec::new(),
             budget,
             data_input: Bucket::new(4096, 4096),
+            backpressure_drops: 0,
             rates: BTreeMap::new(),
             received: VecDeque::new(),
             closed: false,
@@ -227,7 +229,7 @@ impl Host {
         self.rejected = self.rejected.saturating_add(1);
         self.last_error = Some(error.to_string().chars().take(256).collect());
     }
-    fn total_flows(&self) -> usize {
+    pub(crate) fn total_flows(&self) -> usize {
         self.clients
             .iter()
             .filter_map(|client| client.active.as_ref())
@@ -235,6 +237,9 @@ impl Host {
             .sum()
     }
 
+    pub(crate) fn backpressure_drops(&self) -> u64 {
+        self.backpressure_drops
+    }
     fn retire(&mut self, client: &mut Client, node: &mut Node, wall: u64, now: u64) {
         if let Some(active) = &mut client.active {
             active.close(node, wall, now);
@@ -377,15 +382,29 @@ impl Host {
         if self.total_flows() + active.flows > FLOWS {
             return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
         }
-        while let Some(packet) =
-            active
-                .link
-                .take_received(&mut env(node), &active.context, wall, now)?
+        while let Some(length) = active
+            .link
+            .peek_received(&mut env(node), &active.context, wall, now)?
+            .map(<[u8]>::len)
         {
-            if self.received.len() >= CLIENTS || !self.rate(active, packet.len(), now)? {
-                continue;
+            if self.received.len() >= CLIENTS || !self.rate(active, length, now)? {
+                active
+                    .link
+                    .discard_received(&mut env(node), &active.context, wall, now)?;
+                break;
             }
-            self.charge(active, packet.len())?;
+            self.charge(active, length)?;
+            let Some(packet) =
+                active
+                    .link
+                    .take_received(&mut env(node), &active.context, wall, now)?
+            else {
+                continue;
+            };
+            active.update(node, wall, now)?;
+            if self.total_flows() + active.flows > FLOWS {
+                return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+            }
             self.received.push_back((active.key(), packet));
         }
         active.drain(node, &mut client.io, wall, now)
@@ -481,12 +500,19 @@ impl Host {
         let result = (|| {
             let active = client.active.as_mut().expect("selected link");
             active.refresh(node, wall, now)?;
+            if client.io.queued_frames() >= crate::stream::GUEST_DATA_QUEUE {
+                self.backpressure_drops = self.backpressure_drops.saturating_add(1);
+                return active.drain(node, &mut client.io, wall, now);
+            }
             if !active.ready || !self.rate(active, packet.len(), now)? {
                 return Ok(());
             }
-            active
+            if !active
                 .link
-                .send_ip(&mut env(node), &active.context, packet, wall, now)?;
+                .send_ip(&mut env(node), &active.context, packet, wall, now)?
+            {
+                return active.drain(node, &mut client.io, wall, now);
+            }
             active.update(node, wall, now)?;
             if self.total_flows() + active.flows > FLOWS {
                 return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
@@ -508,6 +534,31 @@ impl Host {
         result
     }
 
+    /// The nonblocking sink must accept a whole IP before it is removed from this queue.
+    pub(crate) fn deliver(&mut self, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        for _ in 0..CLIENTS {
+            let Some((_, packet)) = self.received.front() else {
+                break;
+            };
+            match write(packet) {
+                Ok(()) => {
+                    self.received.pop_front();
+                }
+                Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn test_rate(&mut self, grant: [u8; 32], index: usize) -> &mut Bucket {
+        &mut self
+            .rates
+            .get_mut(&(grant, index))
+            .expect("test accepted account")
+            .bucket
+    }
+    #[cfg(test)]
     pub(crate) fn take_received(&mut self) -> Option<Vec<u8>> {
         self.received.pop_front().map(|(_, packet)| packet)
     }

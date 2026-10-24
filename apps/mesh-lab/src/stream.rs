@@ -13,6 +13,8 @@ use std::{
 
 pub const MAX_FRAME: usize = 1472;
 pub const MAX_QUEUE: usize = 64;
+/// Guest DATA leaves eight existing queue slots for signed control progress.
+pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
 const IDLE_MS: u64 = 15000;
 
@@ -373,5 +375,23 @@ mod tests {
     #[test]
     fn tls_rejects_wrong_server_identity_instead_of_disabling_verification() {
         assert!(lab_pair_named(0, "wrong.mesh.lab").is_err());
+    }
+}
+
+#[cfg(test)]
+mod guest_queue_tests {
+    use super::*;
+    #[test]
+    fn guest_data_ceiling_preserves_control_slots() {
+        let mut frames = Framed::new(std::io::Cursor::new(Vec::new()), 0);
+        for _ in 0..GUEST_DATA_QUEUE {
+            frames.enqueue(&[0; 28]).unwrap();
+        }
+        assert_eq!(frames.queued_frames(), 56);
+        for _ in GUEST_DATA_QUEUE..MAX_QUEUE {
+            frames.enqueue(&[0; 28]).unwrap();
+        }
+        assert_eq!(frames.queued_frames(), MAX_QUEUE);
+        assert!(frames.enqueue(&[0; 28]).is_err());
     }
 }
