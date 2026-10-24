@@ -13,7 +13,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_source(|_| {})
+    }
+
+    fn with_source(initialize: impl FnOnce(&mut Node)) -> Self {
         let mut nodes = experiment::setup_hop(4, &[(0, 1), (1, 3), (0, 2), (2, 3)], false).unwrap();
+        initialize(&mut nodes[0]);
         experiment::session(&mut nodes, 0, 3, 0).unwrap();
         let hops = [0, 1, 3].map(|i| nodes[i].id()).to_vec();
         let first = nodes[0].install(hops, 60, experiment::WALL, 0).unwrap();
@@ -528,11 +533,58 @@ fn a04_transit_installer_and_inbound_labels_retire_without_network_abort() {
 
 #[test]
 fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
     let start = Instant::now();
-    let mut f = Fixture::new();
+    let dir = std::env::temp_dir().join(format!("mesh-gate-a05-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let cleanup = Cleanup(dir.clone());
+    let file = dir.join("sequence");
+    let mut old_journal = None;
+    let mut reserved = 0..0;
+    let mut f = Fixture::with_source(|node| {
+        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
+        assert!(journal.was_created() && journal.is_pristine());
+        // Burn the earlier ephemeral Neighbor setup prefix, never reuse its control sequences.
+        let next = u64::MAX - node.signer.remaining();
+        if next > 1 {
+            assert_eq!(journal.reserve(next - 1).unwrap(), 1..next);
+        }
+        reserved = journal.reserve(1024).unwrap();
+        assert_eq!(reserved.start, next);
+        node.signer = ControlSender::with_sequence_range(reserved.clone()).unwrap();
+        old_journal = Some(journal);
+    });
     let paths = f.paths;
     let old_ready = Envelope::decode(&f.ready, &f.nodes[0].trust, experiment::WALL).unwrap();
     let old_request = Envelope::decode(&f.request, &f.nodes[0].trust, experiment::WALL).unwrap();
+    assert!(reserved.contains(&old_request.sequence));
+    let source = f.nodes[0].id();
+    let target_id = f.nodes[3].id();
+    let epoch = f.nodes[0].session_epoch(target_id).unwrap();
+    let ready_confirmation = f
+        .nodes
+        .iter()
+        .flat_map(|node| node.responses.values())
+        .flat_map(|cached| &cached.output)
+        .find_map(|packet| {
+            let envelope =
+                Envelope::decode(&packet.bytes, &f.nodes[0].trust, experiment::WALL).ok()?;
+            (envelope.origin == source
+                && matches!(envelope.payload,
+                Payload::SessionReady { epoch: ready_epoch, .. } if ready_epoch == epoch))
+            .then_some(envelope)
+        })
+        .expect("actual E2E SESSION_READY confirmation sent from the Journal reservation");
+    assert!(reserved.contains(&ready_confirmation.sequence));
+    assert!(f.nodes[0].stats.udp_sent_frames > 0);
     let mut changed_generation = old_ready.payload.clone();
     if let Payload::Ready { generation, .. } = &mut changed_generation {
         *generation += 1;
@@ -557,36 +609,89 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
     ];
     let node = &mut f.nodes[0];
     pending_refresh(node, paths[0], experiment::WALL, 0);
+    let next_used = reserved.end - node.signer.remaining();
+    assert!(next_used > old_request.sequence && next_used > ready_confirmation.sequence);
+    let old_bytes = std::fs::read(&file).unwrap();
+    let old_hash: String = Sha256::digest(&old_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let metadata = std::fs::metadata(&file).unwrap();
+    let old_identity = (metadata.dev(), metadata.ino());
     let before = snapshot(node);
     let descriptors = fds(node);
     let links = node.links(0);
     let epochs = node.epochs();
     let trust = node.trust.clone();
-    let record = synthetic(node, &publics, |node, state| {
+    let mut record = synthetic(node, &publics, |node, state| {
         assert!(before["active_paths"].as_u64().unwrap() > 0);
         positive(node, &state, paths[0], 0);
         let control = state.borrow().io;
-        let before = snapshot(node);
+        let mut before = snapshot(node);
+        before["journal"] = json!({"reserved_start": reserved.start, "reserved_end": reserved.end,
+            "path_request_sequence": old_request.sequence,
+            "session_ready_sequence": ready_confirmation.sequence,
+            "next_control_sequence": next_used, "file_sha256": old_hash,
+            "file_device": old_identity.0, "file_inode": old_identity.1,
+            "used_by_real_protocol_before_fault": true});
         state.borrow_mut().inject(Fault::Name);
         assert!(node.poll(experiment::WALL, 0).is_err());
         retired(node, &descriptors, &paths, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        let after_fault = std::fs::metadata(&file).unwrap();
+        assert_eq!((after_fault.dev(), after_fault.ino()), old_identity);
+        assert!(matches!(
+            journal::Journal::open(&file, node.trust.network, node.id()),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
+        ));
+        drop(old_journal.take().unwrap());
+        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
+        assert!(!journal.was_created() && !journal.is_pristine());
+        let reopened = std::fs::metadata(&file).unwrap();
+        assert_eq!((reopened.dev(), reopened.ino()), old_identity);
+        assert_eq!(std::fs::read(&file).unwrap(), old_bytes);
+        let fresh = journal.reserve(32).unwrap();
+        assert_eq!(fresh.start, reserved.end);
+        assert!(fresh.start > next_used);
+        // Neither the genuinely used old sender lease nor a new durable lease reopens Native.
+        for range in [reserved.clone(), fresh.clone()] {
+            node.signer = ControlSender::with_sequence_range(range).unwrap();
+            let remaining = node.signer.remaining();
+            assert!(matches!(
+                node.send_ip(paths[0], &experiment::ipv4(b"late"), 2, None, 0),
+                Err(Error::Invalid("NATIVE_CLOSED"))
+            ));
+            assert!(matches!(
+                node.install(vec![node.id(), old_ready.origin], 60, experiment::WALL, 0),
+                Err(Error::Invalid("NATIVE_CLOSED"))
+            ));
+            let mut late = f.ready.clone();
+            assert!(matches!(
+                node.datagram_at(
+                    0,
+                    "192.0.2.3:49000".parse().unwrap(),
+                    &mut late,
+                    experiment::WALL,
+                    0,
+                    true
+                ),
+                Err(Error::Invalid("NATIVE_CLOSED"))
+            ));
+            assert_eq!(
+                node.signer.remaining(),
+                remaining,
+                "rejected operations cannot consume restored control state"
+            );
+        }
         let access = Access {
             trust: &trust,
             neighbors: &links,
             epochs: &epochs,
         };
+        let first_hop = mesh_core::identity::node_id(&publics[0]);
         assert!(
             node.paths
-                .handle(
-                    &old_ready,
-                    links
-                        .keys()
-                        .copied()
-                        .find(|p| *p == mesh_core::identity::node_id(&publics[0]))
-                        .unwrap(),
-                    0,
-                    &access
-                )
+                .handle(&old_ready, first_hop, 0, &access)
                 .is_err()
         );
         assert!(
@@ -598,12 +703,7 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
         );
         assert!(
             node.paths
-                .handle(
-                    &newer_ready,
-                    mesh_core::identity::node_id(&publics[0]),
-                    0,
-                    &access
-                )
+                .handle(&newer_ready, first_hop, 0, &access)
                 .is_err()
         );
         if let Payload::Request(request) = old_request.payload.clone() {
@@ -621,42 +721,29 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
         } else {
             panic!("expected captured PATH_REQUEST");
         }
-        // Durable sequence reservations may reopen, but are never a transport capability.
-        let dir = std::env::temp_dir().join(format!("mesh-gate-a05-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let file = dir.join("sequence");
-        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
-        let burned = journal.reserve(32).unwrap();
-        drop(journal);
-        let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();
-        let fresh = journal.reserve(32).unwrap();
-        assert_eq!(fresh.start, burned.end);
-        node.signer = ControlSender::with_sequence_range(fresh).unwrap();
-        assert!(
-            node.send_ip(paths[0], &experiment::ipv4(b"late"), 2, None, 0)
-                .is_err()
-        );
-        assert!(
-            node.install(vec![node.id(), old_ready.origin], 60, experiment::WALL, 0)
-                .is_err()
-        );
         retired(node, &descriptors, &paths, 0);
-        evidence(
+        drop(journal);
+        let mut result = evidence(
             "A05",
             before,
             control,
             &state.borrow(),
             snapshot(node),
-            "late_protocol_and_fresh_journal_reservations_do_not_restore_capability",
-        )
+            "pre_fault_used_journal_reopen_and_late_control_cannot_restore_capability",
+        );
+        result["journal"] = json!({"same_file_reopened": true,
+            "pre_fault_bytes_unchanged_across_fault": true,
+            "file_sha256_before_fault": old_hash,
+            "old_range": [reserved.start, reserved.end], "next_used_before_fault": next_used,
+            "fresh_range_after_reopen": [fresh.start, fresh.end],
+            "old_and_fresh_sender_leases_rejected": true, "late_ready_rejected_after_reopen": true,
+            "no_new_control_sequence_consumed": true, "journal_handles_closed": true});
+        result
     });
+    assert!(old_journal.is_none());
+    drop(cleanup);
+    assert!(!dir.exists());
+    record["cleanup"]["old_journal_directory_removed"] = json!(true);
     emit(record, start);
 }
 
