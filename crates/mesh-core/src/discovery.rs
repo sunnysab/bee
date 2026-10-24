@@ -4,6 +4,7 @@
 //! a Hop key, a Session, or a validated Link. Identity comes from `membership`, and
 //! every successful probe still has to pass the existing Cookie/Noise/READY gates.
 use crate::membership::Members;
+use crate::native::{NativePermit, Protocol};
 use crate::transport::{NetScope, TransportKind};
 use crate::{Error, NodeId, Result};
 use std::cmp::Ordering;
@@ -39,6 +40,13 @@ impl EndpointHint {
         match self.transport {
             TransportKind::Udp4 | TransportKind::Udp6 => 1,
             TransportKind::TcpTls4 | TransportKind::TcpTls6 => 2,
+        }
+    }
+
+    fn protocol(&self) -> Protocol {
+        match self.transport {
+            TransportKind::Udp4 | TransportKind::Udp6 => Protocol::Udp,
+            TransportKind::TcpTls4 | TransportKind::TcpTls6 => Protocol::Tcp,
         }
     }
 
@@ -156,6 +164,7 @@ struct Probe {
 
 pub struct Directory {
     scope: NetScope,
+    native: Option<NativePermit>,
     peers: BTreeMap<NodeId, Peer>,
     /// Monotonic clock floor in milliseconds, so a rollback cannot earn credit.
     clock: u64,
@@ -168,10 +177,34 @@ impl Directory {
         scope.ensure_lab()?;
         Ok(Self {
             scope,
+            native: None,
             peers: BTreeMap::new(),
             clock: 0,
             attempts: VecDeque::new(),
         })
+    }
+
+    /// Explicit capability-gated directory; this does not grant membership or reachability.
+    pub fn new_native(permit: NativePermit) -> Result<Self> {
+        permit.check()?;
+        Ok(Self {
+            scope: NetScope::ControlledPublic,
+            native: Some(permit),
+            peers: BTreeMap::new(),
+            clock: 0,
+            attempts: VecDeque::new(),
+        })
+    }
+
+    fn check_native(&mut self) -> Result<()> {
+        if let Some(permit) = &self.native
+            && let Err(error) = permit.check()
+        {
+            self.peers.clear();
+            self.attempts.clear();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// All times here are local monotonic **milliseconds**; the signed `expires` stays
@@ -186,7 +219,13 @@ impl Directory {
         wall: u64,
         now: u64,
     ) -> Result<bool> {
-        members.get(&update.peer, wall, now)?;
+        self.check_native()?;
+        let claims = members.get(&update.peer, wall, now)?;
+        if let Some(permit) = &self.native
+            && claims.network != permit.network_id()
+        {
+            return Err(Error::Invalid("NATIVE_NETWORK_MISMATCH"));
+        }
         if update.sequence == 0 {
             return Err(Error::Invalid("ZERO_SEQUENCE"));
         }
@@ -204,7 +243,12 @@ impl Directory {
         self.clock = now;
         let mut hints: Vec<EndpointHint> = Vec::with_capacity(update.hints.len());
         for hint in update.hints {
-            if !self.scope.permits_address(hint.address.ip()) {
+            if let Some(permit) = &self.native {
+                if let Err(error) = permit.check_peer(hint.protocol(), update.peer, hint.address) {
+                    self.check_native()?;
+                    return Err(error);
+                }
+            } else if !self.scope.permits_address(hint.address.ip()) {
                 return Err(Error::Invalid("HINT_OUT_OF_SCOPE"));
             }
             hint.validate()?;
@@ -215,6 +259,7 @@ impl Directory {
                 hints.push(hint);
             }
         }
+        self.check_native()?;
         let deadline = now.saturating_add(remaining.saturating_mul(1000));
         let counts = vec![0; hints.len()];
         if let Some(peer) = self.peers.get_mut(&update.peer) {
@@ -278,6 +323,7 @@ impl Directory {
         excluded: &BTreeSet<NodeId>,
         validated: &BTreeSet<(NodeId, bool)>,
     ) -> Option<(NodeId, SocketAddr)> {
+        self.check_native().ok()?;
         let now = now.max(self.clock);
         self.clock = now;
         while let Some(front) = self.attempts.front() {
@@ -303,6 +349,11 @@ impl Directory {
                 if validated.contains(&(*id, hint.address.is_ipv6()))
                     || peer.counts[index] >= HINT_ATTEMPTS
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                    || self.native.as_ref().is_some_and(|permit| {
+                        permit
+                            .check_peer(hint.protocol(), *id, hint.address)
+                            .is_err()
+                    })
                 {
                     continue;
                 }
@@ -320,6 +371,7 @@ impl Directory {
                 }
             }
         }
+        self.check_native().ok()?;
         let probe = best?;
         let peer = self
             .peers
@@ -332,12 +384,17 @@ impl Directory {
     }
 
     pub fn remove(&mut self, peer: &NodeId) {
+        let _ = self.check_native();
         self.peers.remove(peer);
     }
 
     /// Drops entries whose remaining validity ran out; returns the dropped peers.
     /// The durable sequence/revocation floor lives in `membership`/`topology`, not here.
     pub fn expire(&mut self, now: u64) -> Vec<NodeId> {
+        let cached: Vec<NodeId> = self.peers.keys().copied().collect();
+        if self.check_native().is_err() {
+            return cached;
+        }
         let now = now.max(self.clock);
         self.clock = now;
         let dead: Vec<NodeId> = self
@@ -354,6 +411,13 @@ impl Directory {
 
     /// Occupied slots as `(peers, hints)`.
     pub fn resources(&self) -> (usize, usize) {
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            return (0, 0);
+        }
         (
             self.peers.len(),
             self.peers.values().map(|peer| peer.hints.len()).sum(),
@@ -412,6 +476,248 @@ mod tests {
             sequence,
             expires: 1030,
             hints,
+        }
+    }
+
+    fn native_fixture() -> (NativePermit, Members, NodeId, u64) {
+        use crate::native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Spec};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let subject = Identity::fixture([9; 32], [1; 32], [2; 32]).public();
+        let peer = node_id(&subject);
+        let spec = Spec {
+            network_id: NET,
+            local_node_id: node_id(&root().public()),
+            pins: Pins {
+                source: [1; 32],
+                review: [2; 32],
+                authorization: [3; 32],
+            },
+            created_at: wall,
+            expires_at: wall + 300,
+            hosts: vec![
+                HostBinding {
+                    host: Host::Local,
+                    public_key: root().public(),
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Work,
+                    public_key: subject,
+                    group: Group::Work,
+                },
+            ],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 2,
+                addresses: vec!["100.64.1.2".parse().unwrap()],
+            }],
+            allowed_endpoints: vec![
+                Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Udp,
+                    address: "100.64.1.3:9000".parse().unwrap(),
+                },
+                Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Udp,
+                    address: "203.0.113.3:9000".parse().unwrap(),
+                },
+                Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Tcp,
+                    address: "[2001:db8::3]:443".parse().unwrap(),
+                },
+                Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Udp,
+                    address: "[2001:db8::3]:9000".parse().unwrap(),
+                },
+            ],
+            listeners: vec![],
+            limits: Limits {
+                max_connections: 1,
+                max_bytes_per_second: 10,
+                control_objects_per_second: 2,
+            },
+            cleanup_id: [1; 16],
+        };
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        let mut members = Members::new(NET, vec![root().public()]).unwrap();
+        let mut claims = ticket(subject).claims;
+        claims.not_before = wall;
+        claims.expires = wall + 60;
+        members
+            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
+            .unwrap();
+        (permit, members, peer, wall)
+    }
+
+    fn native_update(peer: NodeId, wall: u64, hints: Vec<EndpointHint>) -> HintUpdate {
+        HintUpdate {
+            peer,
+            sequence: 1,
+            expires: wall + 30,
+            hints,
+        }
+    }
+
+    #[test]
+    fn native_directory_requires_exact_member_endpoint_and_network() {
+        let (permit, mut members, peer, wall) = native_fixture();
+        let mut directory = Directory::new_native(permit.clone()).unwrap();
+        let unknown = node_id(&[8; 32]);
+        let mut claims = ticket([8; 32]).claims;
+        claims.not_before = wall;
+        claims.expires = wall + 60;
+        members
+            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
+            .unwrap();
+        for (id, address, transport) in [
+            (unknown, "100.64.1.3:9000", TransportKind::Udp4),
+            (peer, "100.64.1.3:9000", TransportKind::TcpTls4),
+            (peer, "100.64.1.3:9001", TransportKind::Udp4),
+            (peer, "100.64.1.4:9000", TransportKind::Udp4),
+            (peer, "[2001:db8::3]:443", TransportKind::Udp6),
+        ] {
+            assert!(matches!(
+                directory.update(
+                    native_update(id, wall, vec![hint(address, transport, 0)]),
+                    &members,
+                    wall,
+                    0
+                ),
+                Err(Error::Invalid("NATIVE_PEER_DENIED"))
+            ));
+            assert_eq!(directory.resources(), (0, 0));
+            assert!(directory.next_attempt(0).is_none());
+        }
+        assert!(matches!(
+            directory.update(
+                native_update(
+                    [7; 32],
+                    wall,
+                    vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)]
+                ),
+                &members,
+                wall,
+                0
+            ),
+            Err(Error::Invalid("NOT_AUTHORIZED"))
+        ));
+        assert!(
+            directory
+                .update(
+                    native_update(
+                        peer,
+                        wall,
+                        vec![
+                            hint("100.64.1.3:9000", TransportKind::Udp4, 0),
+                            hint("100.64.1.4:9000", TransportKind::Udp4, 0),
+                        ]
+                    ),
+                    &members,
+                    wall,
+                    0
+                )
+                .is_err()
+        );
+        assert_eq!(directory.resources(), (0, 0));
+        let mut other = Members::new([4; 32], vec![root().public()]).unwrap();
+        let mut claims = members.get(&peer, wall, 0).unwrap().clone();
+        claims.network = [4; 32];
+        other
+            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
+            .unwrap();
+        assert!(matches!(
+            directory.update(native_update(peer, wall, vec![]), &other, wall, 0),
+            Err(Error::Invalid("NATIVE_NETWORK_MISMATCH"))
+        ));
+        assert_eq!(directory.resources(), (0, 0));
+        // Directory metadata operations do not spend wire-control tokens.
+        permit.charge_control(2).unwrap();
+    }
+
+    #[test]
+    fn native_directory_allows_registered_public_and_cgnat_hints_but_only_dials_udp() {
+        let (permit, members, peer, wall) = native_fixture();
+        let mut directory = Directory::new_native(permit).unwrap();
+        for (address, transport) in [
+            ("100.64.1.3:9000", TransportKind::Udp4),
+            ("203.0.113.3:9000", TransportKind::Udp4),
+            ("[2001:db8::3]:9000", TransportKind::Udp6),
+            ("[2001:db8::3]:443", TransportKind::TcpTls6),
+        ] {
+            let target = hint(address, transport, 0);
+            directory.remove(&peer);
+            assert!(
+                directory
+                    .update(
+                        native_update(peer, wall, vec![target.clone()]),
+                        &members,
+                        wall,
+                        0
+                    )
+                    .unwrap()
+            );
+            assert_eq!(directory.resources(), (1, 1));
+            let expected = if matches!(transport, TransportKind::TcpTls6) {
+                None
+            } else {
+                Some((peer, target.address))
+            };
+            assert_eq!(directory.next_attempt(0), expected);
+        }
+        assert!(matches!(
+            Directory::new(NetScope::ControlledPublic),
+            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
+        ));
+    }
+
+    #[test]
+    fn native_close_invalidates_cached_candidates_at_every_entry_point() {
+        for entry in 0..6 {
+            let (permit, members, peer, wall) = native_fixture();
+            let mut directory = Directory::new_native(permit.clone()).unwrap();
+            let update = native_update(
+                peer,
+                wall,
+                vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)],
+            );
+            directory.update(update.clone(), &members, wall, 0).unwrap();
+            assert!(directory.next_attempt(0).is_some());
+            assert_eq!(directory.attempts.len(), 1);
+            permit.close();
+            assert_eq!(directory.resources(), (0, 0));
+            match entry {
+                0 => assert!(directory.next_attempt(2000).is_none()),
+                1 => assert!(
+                    directory
+                        .next_attempt_excluding(2000, &BTreeSet::new())
+                        .is_none()
+                ),
+                2 => assert!(
+                    directory
+                        .next_family_attempt(2000, &BTreeSet::new(), &BTreeSet::new())
+                        .is_none()
+                ),
+                3 => assert_eq!(directory.expire(2000), vec![peer]),
+                4 => assert!(
+                    directory
+                        .update(update.clone(), &members, wall, 2000)
+                        .is_err()
+                ),
+                _ => directory.remove(&peer),
+            }
+            assert!(directory.peers.is_empty());
+            assert!(directory.attempts.is_empty());
+            assert!(directory.update(update, &members, wall, 2000).is_err());
+            directory.remove(&peer);
+            assert!(Directory::new_native(permit).is_err());
         }
     }
 

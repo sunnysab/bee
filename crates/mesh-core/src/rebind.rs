@@ -2,7 +2,9 @@
 //!
 //! This module never verifies a MAC, checks ACL/lease/epoch, allocates a token or writes a
 //! datagram. Only contexts that already passed the caller's read-only prechecks may be
-//! observed. It owns the bounded candidate records, the per-candidate probe credit
+//! observed. Native instances additionally recheck their shared capability against the exact
+//! registered UDP tuple; external-address metadata never grants send authority. It owns the
+//! bounded candidate records, the per-candidate probe credit
 //! (cumulative sent bytes <= 3 * cumulative authenticated DATA bytes), the per-peer-socket
 //! transport generation watermark with its cooldown, and the validated selection. Session,
 //! Counter, Label, keys and the failed-switch fallback stay with the caller. Hop keys are never
@@ -11,6 +13,7 @@
 //! Credit is per candidate because every authenticated DATA byte is credited to exactly the
 //! tuple it arrived from; summing the per-candidate inequalities therefore also bounds the whole
 //! Node by 3x its cumulative authenticated input, so no second global ledger can drift.
+use crate::native::{NativePermit, Protocol};
 use crate::transport::{
     Candidate, NeighborId, NetScope, PathChallenge, PathState, TransportKind, TransportPathId,
 };
@@ -127,10 +130,13 @@ struct Seat {
     hop_epoch: EpochId,
     cooldown_until: u64,
     active: bool,
+    /// Retained after candidate expiry so capability checks still bind the selected tuple.
+    candidate: Candidate,
 }
 
 pub struct Rebindings {
     config: Config,
+    native: Option<NativePermit>,
     candidates: BTreeMap<TransportPathId, Entry>,
     seats: BTreeMap<SeatKey, Seat>,
 }
@@ -153,9 +159,32 @@ impl Rebindings {
         }
         Ok(Self {
             config,
+            native: None,
             candidates: BTreeMap::new(),
             seats: BTreeMap::new(),
         })
+    }
+
+    /// Uses one shared, revocable capability; observation metadata never widens its endpoints.
+    pub fn new_native(config: Config, permit: NativePermit) -> Result<Self> {
+        let mut rebindings = Self::new(config)?;
+        permit.check()?;
+        rebindings.native = Some(permit);
+        Ok(rebindings)
+    }
+
+    /// Revocation only removes usable state, never generation or cooldown watermarks.
+    fn reap_unpermitted(&mut self) {
+        let Some(permit) = self.native.as_ref() else {
+            return;
+        };
+        self.candidates
+            .retain(|_, entry| check_permission(Some(permit), &entry.candidate).is_ok());
+        for seat in self.seats.values_mut() {
+            if check_permission(Some(permit), &seat.candidate).is_err() {
+                seat.active = false;
+            }
+        }
     }
 
     pub fn candidate_count(&self) -> usize {
@@ -197,11 +226,14 @@ impl Rebindings {
     /// known tuple is rejected instead of guessed: the caller must invalidate the old pending
     /// entry (or let it expire) and re-observe with a fresh id.
     pub fn observe(&mut self, obs: Observation, now: u64) -> Result<Observed> {
+        self.reap_unpermitted();
         let challenge = obs.challenge;
         if obs.received_len == 0 {
             return Err(Error::Invalid("REBIND_NO_BYTES"));
         }
-        obs.scope.ensure_lab()?;
+        if self.native.is_none() {
+            obs.scope.ensure_lab()?;
+        }
         if challenge.transport == 0
             || challenge.generation == 0
             || challenge.network == [0; 32]
@@ -228,11 +260,21 @@ impl Rebindings {
         // The scope is an address policy over the addresses we would actually use. An
         // `observed_external_addr` is only untrusted observation metadata and is never a send
         // target, so it is deliberately not checked against the scope.
-        if !obs.scope.permits_address(challenge.local_addr.ip())
-            || !obs.scope.permits_address(challenge.remote_addr.ip())
-        {
-            return Err(Error::Invalid("REBIND_SCOPE_ADDRESS"));
-        }
+        let candidate = Candidate {
+            id: challenge.transport,
+            network: challenge.network,
+            peer: challenge.peer,
+            local_interface: obs.local_interface,
+            socket: challenge.socket,
+            transport: obs.kind,
+            local_addr: challenge.local_addr,
+            remote_addr: challenge.remote_addr,
+            observed_external_addr: obs.observed_external_addr,
+            observed_at: now,
+            expires_at: now.saturating_add(self.config.candidate_ttl_ms),
+            scope: obs.scope,
+        };
+        check_permission(self.native.as_ref(), &candidate)?;
         // Reaping first keeps capacity checks on live records and bounds the ancillary table.
         self.expire(now);
         let key = (challenge.network, challenge.peer);
@@ -272,20 +314,6 @@ impl Rebindings {
             return Err(Error::Invalid("REBIND_PEER_CAPACITY"));
         }
         self.ensure_peer(key)?;
-        let candidate = Candidate {
-            id: challenge.transport,
-            network: challenge.network,
-            peer: challenge.peer,
-            local_interface: obs.local_interface,
-            socket: challenge.socket,
-            transport: obs.kind,
-            local_addr: challenge.local_addr,
-            remote_addr: challenge.remote_addr,
-            observed_external_addr: obs.observed_external_addr,
-            observed_at: now,
-            expires_at: now.saturating_add(self.config.candidate_ttl_ms),
-            scope: obs.scope,
-        };
         // The caller's probe deadline is honoured but also clamped to the local challenge bound.
         let ttl = self.config.challenge_ttl_ms;
         let challenge = PathChallenge {
@@ -311,6 +339,7 @@ impl Rebindings {
 
     pub fn pending(&self, transport: TransportPathId) -> Result<Pending> {
         let entry = self.candidates.get(&transport).ok_or_else(unknown)?;
+        check_permission(self.native.as_ref(), &entry.candidate)?;
         Ok(self.snapshot(entry))
     }
 
@@ -354,12 +383,14 @@ impl Rebindings {
                     && candidate.local_addr == local_addr
                     && candidate.remote_addr == remote_addr
             })
+            .filter(|entry| check_permission(self.native.as_ref(), &entry.candidate).is_ok())
             .map(|entry| self.snapshot(entry))
     }
 
     /// Validated selection of one peer on one local socket.
     pub fn current(&self, network: NetworkId, peer: NeighborId, socket: u32) -> Option<Current> {
         let seat = self.seats.get(&(network, peer, socket))?;
+        check_permission(self.native.as_ref(), &seat.candidate).ok()?;
         Some(Current {
             transport: seat.transport,
             generation: seat.generation,
@@ -376,6 +407,7 @@ impl Rebindings {
     ) -> impl Iterator<Item = (u32, Current)> + '_ {
         self.seats
             .range((network, peer, u32::MIN)..=(network, peer, u32::MAX))
+            .filter(|(_, seat)| check_permission(self.native.as_ref(), &seat.candidate).is_ok())
             .map(|((_, _, socket), seat)| {
                 (
                     *socket,
@@ -404,6 +436,7 @@ impl Rebindings {
         probe_len: u16,
         now: u64,
     ) -> Result<Attempt> {
+        self.reap_unpermitted();
         if probe_len == 0 {
             return Err(Error::Invalid("BAD_PROBE_LENGTH"));
         }
@@ -454,14 +487,12 @@ impl Rebindings {
     /// reinstall a retired transport. Session/Counter are untouched; the caller keeps its own
     /// fallback and may still discard this result.
     pub fn commit(&mut self, ack: &PathChallenge, now: u64) -> Result<Committed> {
+        self.reap_unpermitted();
         self.check(ack, now)?;
         let cooldown = self.config.cooldown_ms;
-        let hop_epoch = self
-            .candidates
-            .get(&ack.transport)
-            .ok_or_else(unknown)?
-            .challenge
-            .hop_epoch;
+        let entry = self.candidates.get(&ack.transport).ok_or_else(unknown)?;
+        let hop_epoch = entry.challenge.hop_epoch;
+        let candidate = entry.candidate;
         let key = seat_key_of(ack);
         if !self.seats.contains_key(&key) {
             // The per-peer bound is checked first so one peer can never reserve the global table,
@@ -484,6 +515,7 @@ impl Rebindings {
             hop_epoch,
             cooldown_until: 0,
             active: false,
+            candidate,
         });
         let previous = seat.active.then_some(seat.transport);
         seat.transport = ack.transport;
@@ -491,6 +523,7 @@ impl Rebindings {
         seat.hop_epoch = hop_epoch;
         seat.cooldown_until = now.saturating_add(cooldown);
         seat.active = true;
+        seat.candidate = candidate;
         Ok(Committed {
             transport: ack.transport,
             previous,
@@ -504,6 +537,7 @@ impl Rebindings {
     /// bounded by `max_seats()` and refuse new sockets instead of forgetting a watermark.
     pub fn expire(&mut self, now: u64) -> usize {
         let before = self.candidates.len();
+        self.reap_unpermitted();
         self.candidates
             .retain(|_, entry| now < entry.candidate.expires_at);
         let removed = before - self.candidates.len();
@@ -584,6 +618,7 @@ impl Rebindings {
 
     fn check(&self, ack: &PathChallenge, now: u64) -> Result<()> {
         let entry = self.candidates.get(&ack.transport).ok_or_else(unknown)?;
+        check_permission(self.native.as_ref(), &entry.candidate)?;
         if !same_context(&entry.challenge, ack) {
             return Err(Error::Invalid("REBIND_CONTEXT_MISMATCH"));
         }
@@ -624,6 +659,34 @@ impl Rebindings {
                 .seats
                 .keys()
                 .any(|(network, peer, _)| (*network, *peer) == key)
+    }
+}
+
+fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Result<()> {
+    if let Some(permit) = permit {
+        permit.check()?;
+        if candidate.scope != NetScope::ControlledPublic
+            || permit.network_id() != candidate.network
+            || !matches!(
+                candidate.transport,
+                TransportKind::Udp4 | TransportKind::Udp6
+            )
+        {
+            return Err(Error::Invalid("REBIND_NATIVE_CONTEXT"));
+        }
+        let interface = permit.check_bind(Protocol::Udp, candidate.local_addr)?;
+        if candidate.local_interface != interface {
+            return Err(Error::Invalid("REBIND_NATIVE_INTERFACE"));
+        }
+        permit.check_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
+    } else {
+        candidate.scope.ensure_lab()?;
+        if !candidate.scope.permits_address(candidate.local_addr.ip())
+            || !candidate.scope.permits_address(candidate.remote_addr.ip())
+        {
+            return Err(Error::Invalid("REBIND_SCOPE_ADDRESS"));
+        }
+        Ok(())
     }
 }
 
@@ -740,6 +803,219 @@ mod tests {
         let mut rebindings = Rebindings::new(Config::default()).unwrap();
         rebindings.observe(obs(challenge, received_len), 0).unwrap();
         rebindings
+    }
+
+    fn native_fixture() -> (NativePermit, Observation, Observation) {
+        use crate::identity::node_id;
+        use crate::native::{
+            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Source, Spec,
+        };
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let local4 = "100.64.1.2:4000".parse::<SocketAddr>().unwrap();
+        let remote4 = "100.64.1.3:4000".parse::<SocketAddr>().unwrap();
+        let local6 = "[2001:db8::2]:4000".parse::<SocketAddr>().unwrap();
+        let remote6 = "[2001:db8::3]:4000".parse::<SocketAddr>().unwrap();
+        let spec = Spec {
+            network_id: [0x11; 32],
+            local_node_id: node_id(&[2; 32]),
+            pins: Pins {
+                source: [3; 32],
+                review: [4; 32],
+                authorization: [5; 32],
+            },
+            created_at: wall,
+            expires_at: wall + 900,
+            hosts: vec![
+                HostBinding {
+                    host: Host::Local,
+                    public_key: [2; 32],
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Work,
+                    public_key: [6; 32],
+                    group: Group::Work,
+                },
+            ],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 7,
+                addresses: vec![local4.ip(), local6.ip()],
+            }],
+            allowed_endpoints: [remote4, remote6]
+                .into_iter()
+                .map(|address| Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Udp,
+                    address,
+                })
+                .collect(),
+            listeners: [local4, local6]
+                .into_iter()
+                .map(|address| Listener {
+                    protocol: Protocol::Udp,
+                    address,
+                    sources: vec![Source {
+                        network: if address.is_ipv4() {
+                            "100.64.0.0".parse().unwrap()
+                        } else {
+                            "2001:db8::".parse().unwrap()
+                        },
+                        prefix: if address.is_ipv4() { 10 } else { 32 },
+                    }],
+                })
+                .collect(),
+            limits: Limits {
+                max_connections: 1,
+                max_bytes_per_second: 1,
+                control_objects_per_second: 1,
+            },
+            cleanup_id: [8; 16],
+        };
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        let mut v4 = obs(challenge(1, 0x22), 1_000);
+        v4.scope = NetScope::ControlledPublic;
+        v4.local_interface = 7;
+        v4.challenge.peer = node_id(&[6; 32]);
+        v4.challenge.local_addr = local4;
+        v4.challenge.remote_addr = remote4;
+        let mut v6 = v4;
+        v6.kind = TransportKind::Udp6;
+        v6.challenge.transport += 1;
+        v6.challenge.candidate_id += 1;
+        v6.challenge.socket += 1;
+        v6.challenge.local_addr = local6;
+        v6.challenge.remote_addr = remote6;
+        (permit, v4, v6)
+    }
+
+    #[test]
+    fn native_registered_tuples_work_without_trusting_external_metadata() {
+        let (permit, mut v4, v6) = native_fixture();
+        let mut r = Rebindings::new_native(Config::default(), permit.clone()).unwrap();
+        let external = "8.8.8.8:9000".parse().unwrap();
+        v4.observed_external_addr = Some(external);
+        for observation in [v4, v6] {
+            let c = observation.challenge;
+            r.observe(observation, 0).unwrap();
+            assert!(r.observe(observation, 1).unwrap().existing);
+            r.reserve_probe(c.transport, 10, 1).unwrap();
+            r.validate(&c, 1).unwrap();
+            r.commit(&c, 1).unwrap();
+            assert!(r.current(c.network, c.peer, c.socket).unwrap().active);
+        }
+        assert_eq!(
+            r.selections(v4.challenge.network, v4.challenge.peer)
+                .count(),
+            2
+        );
+        assert_eq!(
+            r.pending(v4.challenge.transport)
+                .unwrap()
+                .candidate
+                .observed_external_addr,
+            Some(external)
+        );
+        // A MAC-authenticated observation still cannot promote metadata into send authority.
+        let mut widened = v4;
+        widened.challenge.transport += 10;
+        widened.challenge.remote_addr = external;
+        assert!(r.observe(widened, 2).is_err());
+        assert!(
+            permit
+                .check_peer(Protocol::Udp, v4.challenge.peer, external)
+                .is_err()
+        );
+        // Rebinding does not spend the shared wire/control budget.
+        permit.charge_bytes(1).unwrap();
+        permit.charge_control(1).unwrap();
+    }
+
+    #[test]
+    fn native_observations_require_exact_registered_context() {
+        let (permit, v4, v6) = native_fixture();
+        let changes: &[fn(&mut Observation)] = &[
+            |o| o.scope = NetScope::LoopbackLab,
+            |o| o.challenge.network = [0x99; 32],
+            |o| o.challenge.peer = [0x99; 32],
+            |o| o.local_interface += 1,
+            |o| o.challenge.local_addr.set_port(4001),
+            |o| o.challenge.remote_addr.set_port(4001),
+            |o| o.challenge.local_addr.set_ip("100.64.1.9".parse().unwrap()),
+            |o| {
+                o.challenge
+                    .remote_addr
+                    .set_ip("100.64.1.9".parse().unwrap())
+            },
+            |o| o.kind = TransportKind::TcpTls4,
+            |o| o.kind = TransportKind::TcpTls6,
+        ];
+        for original in [v4, v6] {
+            for change in changes {
+                let mut r = Rebindings::new_native(Config::default(), permit.clone()).unwrap();
+                let mut invalid = original;
+                change(&mut invalid);
+                assert!(r.observe(invalid, 0).is_err(), "accepted {invalid:?}");
+                assert_eq!(r.candidate_count(), 0);
+            }
+        }
+        let mut legacy = Rebindings::new(Config::default()).unwrap();
+        assert!(matches!(
+            legacy.observe(v4, 0),
+            Err(Error::Invalid("PUBLIC_TEST_GATE_CLOSED"))
+        ));
+        permit.close();
+        assert!(Rebindings::new_native(Config::default(), permit).is_err());
+    }
+
+    #[test]
+    fn native_close_denies_snapshots_and_reaps_without_forgetting_watermarks() {
+        assert!(
+            std::mem::size_of::<(SeatKey, Seat)>() + 64 <= 512,
+            "retained tuple must stay inside the Node per-seat allowance"
+        );
+        let (permit, v4, v6) = native_fixture();
+        let mut instances = Vec::new();
+        for _ in 0..4 {
+            let mut r = Rebindings::new_native(Config::default(), permit.clone()).unwrap();
+            for o in [v4, v6] {
+                r.observe(o, 0).unwrap();
+                r.reserve_probe(o.challenge.transport, 10, 0).unwrap();
+            }
+            r.commit(&v4.challenge, 0).unwrap();
+            // The active tuple must still be checked even after its candidate was reaped.
+            r.candidates.remove(&v4.challenge.transport);
+            instances.push(r);
+        }
+        permit.close();
+        for (index, mut r) in instances.into_iter().enumerate() {
+            let c = v6.challenge;
+            assert!(r.pending(c.transport).is_err());
+            assert!(
+                r.by_tuple(c.network, c.peer, c.socket, c.local_addr, c.remote_addr)
+                    .is_none()
+            );
+            assert!(r.current(c.network, c.peer, v4.challenge.socket).is_none());
+            assert_eq!(r.selections(c.network, c.peer).count(), 0);
+            assert!(r.validate(&c, 1).is_err());
+            match index {
+                0 => assert_eq!(r.expire(1), 1),
+                1 => assert!(r.observe(v6, 1).is_err()),
+                2 => assert!(r.reserve_probe(c.transport, 10, 1).is_err()),
+                _ => assert!(r.commit(&c, 1).is_err()),
+            }
+            assert!(r.candidates.is_empty());
+            assert_eq!(r.seat_count(), 1);
+            let seat = &r.seats[&seat_key_of(&v4.challenge)];
+            assert!(!seat.active);
+            assert_eq!(seat.generation, v4.challenge.generation);
+            assert_eq!(seat.cooldown_until, Config::default().cooldown_ms);
+            assert!(r.reserve_probe(c.transport, 10, 1).is_err());
+            assert!(r.commit(&c, 1).is_err());
+        }
     }
 
     #[test]

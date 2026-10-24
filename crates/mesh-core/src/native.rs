@@ -454,6 +454,18 @@ impl NativePermit {
         )?;
         self.interface_index(address.ip())
     }
+    /// Host identity allowlist only; this does not prove Noise possession or membership.
+    pub fn check_identity(&self, peer: NodeId) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner
+                .spec
+                .hosts
+                .iter()
+                .any(|host| node_id(&host.public_key) == peer),
+            "NATIVE_IDENTITY_DENIED",
+        )
+    }
     pub fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check()?;
         require(
@@ -851,6 +863,8 @@ mod tests {
                 .is_err()
         );
         assert!(p.check_bind(Protocol::Tcp, local).is_err());
+        assert!(p.check_identity(node_id(&[6; 32])).is_ok());
+        assert!(p.check_identity([99; 32]).is_err());
         assert!(
             p.check_peer(Protocol::Udp, node_id(&[6; 32]), remote)
                 .is_ok()

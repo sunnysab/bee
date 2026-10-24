@@ -8,6 +8,7 @@
 //! expired or released path is dropped from every flow at once.
 use mesh_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
+    native::NativePermit,
     transport::{NetScope, TransportKind, TransportPathId},
 };
 use std::{collections::BTreeMap, net::IpAddr};
@@ -83,6 +84,7 @@ struct Binding {
 /// Bounded selector: READY views, sticky flows and cooldowns. It holds no packet state.
 pub struct Manager {
     network: NetworkId,
+    native: Option<NativePermit>,
     paths: BTreeMap<PathId, ReadyPath>,
     priorities: BTreeMap<PathId, u64>,
     flows: BTreeMap<FlowKey, Binding>,
@@ -95,6 +97,7 @@ impl Manager {
         scope.ensure_lab()?;
         Ok(Self {
             network,
+            native: None,
             paths: BTreeMap::new(),
             priorities: BTreeMap::new(),
             flows: BTreeMap::new(),
@@ -102,10 +105,44 @@ impl Manager {
         })
     }
 
+    /// Shares a host-validated native lease; it creates no path or socket permission.
+    pub fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
+        permit.check()?;
+        if permit.network_id() != network {
+            return Err(Error::Invalid("NATIVE_NETWORK_DENIED"));
+        }
+        Ok(Self {
+            network,
+            native: Some(permit),
+            paths: BTreeMap::new(),
+            priorities: BTreeMap::new(),
+            flows: BTreeMap::new(),
+            cooling: BTreeMap::new(),
+        })
+    }
+
+    fn check_native(&mut self) -> Result<()> {
+        if let Some(permit) = &self.native
+            && let Err(error) = permit.check()
+        {
+            self.paths.clear();
+            self.priorities.clear();
+            self.flows.clear();
+            self.cooling.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Install or refresh one caller-verified READY view; a rejected view never enters.
     pub fn ready(&mut self, view: ReadyPath, now: u64) -> Result<()> {
+        self.check_native()?;
         if view.network != self.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
+        }
+        if let Some(permit) = &self.native {
+            permit.check_identity(view.peer)?;
+            permit.check_identity(view.next_hop)?;
         }
         if view.path == [0; 16]
             || view.transport == 0
@@ -143,6 +180,7 @@ impl Manager {
 
     /// Optional local route-policy rank, separate from measured RTT/loss; lower is preferred.
     pub fn prioritize(&mut self, path: PathId, priority: u64) -> Result<()> {
+        self.check_native()?;
         if !self.paths.contains_key(&path) {
             return Err(Error::Invalid("NO_VALIDATED_PATH"));
         }
@@ -152,6 +190,9 @@ impl Manager {
 
     /// Neighbor loss, ABORT or revocation: the path leaves now and always cools down.
     pub fn invalidate(&mut self, path: PathId, now: u64) -> bool {
+        if self.check_native().is_err() {
+            return false;
+        }
         let removed = self.paths.remove(&path).is_some();
         self.flows.retain(|_, binding| binding.path != path);
         // An unknown ID adds no state; a known one keeps or refreshes its own deadline, so
@@ -170,6 +211,9 @@ impl Manager {
 
     /// Drop the current view without a new cooldown; an authoritative READY may re-enter later.
     pub fn withdraw(&mut self, path: PathId) -> bool {
+        if self.check_native().is_err() {
+            return false;
+        }
         self.flows.retain(|_, binding| binding.path != path);
         self.paths.remove(&path).is_some()
     }
@@ -182,6 +226,7 @@ impl Manager {
         epoch: EpochId,
         now: u64,
     ) -> Result<Selected> {
+        self.check_native()?;
         self.reap(now);
         let best = self.best(peer, epoch, now)?;
         let sticky = self.flows.get(&flow).copied().filter(|b| {
@@ -243,15 +288,33 @@ impl Manager {
 
     /// Runtime driver: drops expired leases, dead bindings and stale cooldowns.
     pub fn tick(&mut self, now: u64) {
-        self.reap(now);
+        if self.check_native().is_ok() {
+            self.reap(now);
+        }
     }
 
     pub fn path_count(&self) -> usize {
-        self.paths.len()
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            0
+        } else {
+            self.paths.len()
+        }
     }
 
     pub fn flow_count(&self) -> usize {
-        self.flows.len()
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            0
+        } else {
+            self.flows.len()
+        }
     }
 
     /// Distinct PathIDs in the path and cooldown tables; they share one budget.
@@ -371,6 +434,118 @@ mod tests {
             m.select(peer, flow(1), epoch, now),
             Err(Error::Invalid("NO_VALIDATED_PATH"))
         )
+    }
+
+    fn native_permit() -> NativePermit {
+        use mesh_core::native::{
+            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Protocol,
+            Source, Spec,
+        };
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let spec = Spec {
+            network_id: NET,
+            local_node_id: mesh_core::identity::node_id(&[42; 32]),
+            pins: Pins {
+                source: [1; 32],
+                review: [2; 32],
+                authorization: [3; 32],
+            },
+            created_at: wall,
+            expires_at: wall + 60,
+            hosts: vec![
+                HostBinding {
+                    host: Host::Local,
+                    public_key: [42; 32],
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Work,
+                    public_key: [43; 32],
+                    group: Group::Work,
+                },
+            ],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 2,
+                addresses: vec!["192.0.2.1".parse().unwrap()],
+            }],
+            allowed_endpoints: vec![Endpoint {
+                host: Host::Work,
+                protocol: Protocol::Udp,
+                address: "192.0.2.2:47817".parse().unwrap(),
+            }],
+            listeners: vec![Listener {
+                protocol: Protocol::Udp,
+                address: "192.0.2.1:47817".parse().unwrap(),
+                sources: vec![Source {
+                    network: "192.0.2.0".parse().unwrap(),
+                    prefix: 24,
+                }],
+            }],
+            limits: Limits {
+                max_connections: 1,
+                max_bytes_per_second: 1024,
+                control_objects_per_second: 8,
+            },
+            cleanup_id: [4; 16],
+        };
+        NativePermit::authorize(spec.clone(), &spec).unwrap()
+    }
+
+    #[test]
+    fn native_selector_shares_network_and_terminal_permit_lifetime() {
+        let permit = native_permit();
+        assert!(Manager::new_native([8; 32], permit.clone()).is_err());
+        let mut manager = Manager::new_native(NET, permit.clone()).unwrap();
+        let peer = mesh_core::identity::node_id(&[43; 32]);
+        let authorized_view = ReadyPath {
+            peer,
+            next_hop: peer,
+            ..view(0, TransportKind::Udp4, 1000)
+        };
+        assert!(
+            manager
+                .ready(view(0, TransportKind::Udp4, 1000), 0)
+                .is_err()
+        );
+        assert!(
+            manager
+                .ready(
+                    ReadyPath {
+                        next_hop: PEER,
+                        ..authorized_view
+                    },
+                    0
+                )
+                .is_err()
+        );
+        manager.ready(authorized_view, 0).unwrap();
+        manager.prioritize(path_id(0), 0).unwrap();
+        assert_eq!(
+            manager.select(peer, flow(1), EPOCH, 0).unwrap().path,
+            path_id(0)
+        );
+        assert_eq!(manager.path_count(), 1);
+        assert_eq!(manager.flow_count(), 1);
+        permit.close();
+        assert_eq!(manager.path_count(), 0);
+        assert_eq!(manager.flow_count(), 0);
+        assert!(manager.select(peer, flow(1), EPOCH, 1).is_err());
+        assert!(
+            manager
+                .ready(view(1, TransportKind::Udp4, 1000), 1)
+                .is_err()
+        );
+        assert!(manager.prioritize(path_id(0), 0).is_err());
+        assert!(!manager.invalidate(path_id(0), 1));
+        assert!(!manager.withdraw(path_id(0)));
+        manager.tick(1);
+        assert_eq!(manager.occupied(), 0);
+        assert!(manager.flows.is_empty() && manager.priorities.is_empty());
+        assert!(Manager::new(NET, NetScope::ControlledPublic).is_err());
     }
 
     #[test]
