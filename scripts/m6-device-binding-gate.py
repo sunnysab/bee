@@ -262,13 +262,33 @@ def compare_host(before, after, elapsed):
             'lifetime_ticks': ticks}
 
 
+
+def source_lock():
+    relative = str(Path(__file__).resolve().relative_to(ROOT))
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                                     text=True, timeout=3).strip()
+    dirty = subprocess.check_output(['git', 'status', '--porcelain', '--', relative],
+                                    cwd=ROOT, text=True, timeout=3)
+    require(not dirty, 'FIXTURE_NOT_COMMITTED')
+    committed = subprocess.check_output(['git', 'show', commit + ':' + relative],
+                                        cwd=ROOT, timeout=3)
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    require(hashlib.sha256(committed).hexdigest() == digest, 'FIXTURE_COMMIT_MISMATCH')
+    blob = subprocess.check_output(['git', 'rev-parse', commit + ':' + relative],
+                                   cwd=ROOT, text=True, timeout=3).strip()
+    return {'commit': commit, 'path': relative, 'git_blob': blob,
+            'sha256': digest, 'worktree_matches_commit': True}
+
+
 def parent(args):
     require(args.execute, 'EXPLICIT_EXECUTE_REQUIRED')
     out = Path(args.output).resolve()
+    require(out.is_relative_to(ROOT) and out.parent.is_dir(), 'OUTPUT_OUTSIDE_REPOSITORY')
     require(not out.exists(), 'OUTPUT_ALREADY_EXISTS')
     require(os.geteuid() != 0 and capget()['effective'] == 0, 'HOST_PRIVILEGE_REFUSED')
+    locked_source = source_lock()
     before = host_snapshot()
-    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    digest = locked_source['sha256']
     nonce = secrets.token_hex(16)
     argv = ['unshare', '--user', '--map-root-user', '--net', '--', sys.executable,
             str(Path(__file__).resolve()), '--coordinate',
@@ -301,11 +321,14 @@ def parent(args):
     unchanged = comparison['unchanged']
     cleanup = (not Path(f'/proc/{process.pid}').exists()
                and len(reaped) == 4 and all(not Path(f'/proc/{row["pid"]}').exists() for row in reaped))
-    passed = (process.returncode == 0 and not timed_out and not parse_errors and unchanged and cleanup
+    source_unchanged = source_lock() == locked_source
+    passed = (source_unchanged and process.returncode == 0 and not timed_out and not parse_errors and unchanged and cleanup
               and [row['case_id'] for row in cases] == ['B-01', 'B-02', 'B-03', 'B-04'])
     blocked = not rows and 'Operation not permitted' in stderr
     result = {'status': 'PASS' if passed else 'BLOCKED' if blocked else 'FAIL',
-              'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+              'source_commit': locked_source['commit'], 'source_lock': locked_source,
+              'source_unchanged': source_unchanged, 'outer_argv': [sys.executable, *sys.argv],
+              'cwd': str(Path.cwd()),
               'source_sha256': digest, 'nonce': nonce, 'started_at_unix': started,
               'argv': argv, 'returncode': process.returncode, 'timed_out': timed_out,
               'stdout': stdout, 'stderr': stderr, 'parse_errors': parse_errors, 'cases': cases,
