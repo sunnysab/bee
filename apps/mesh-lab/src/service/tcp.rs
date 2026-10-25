@@ -1,11 +1,12 @@
-//! Bounded, std-only raw TCP forwarding seam.
+//! Bounded raw TCP forwarding seam.
 //!
 //! This helper starts disabled. The caller opens the listener in the committed
 //! owned namespace and supplies a fixed, already-authorized backend table via
 //! [`Proxy::authorize`]. It deliberately does not authenticate Nodes or Guests,
 //! does not map VIPs, and does not establish VIP ownership; those decisions stay
 //! with the parent. Once active, one accepted TCP connection is pinned to one
-//! backend and its bytes are forwarded unchanged.
+//! backend and its bytes are forwarded unchanged. On Linux the same bounds also
+//! front a permit-guarded native listener; only the accepted socket differs.
 
 use std::{
     collections::HashMap,
@@ -202,15 +203,112 @@ impl Rate {
     }
 }
 
+/// One side of a flow. A native end shares one guarded socket, so cloning it never
+/// duplicates the descriptor and never mints a second permit or lease.
+enum End {
+    Std(TcpStream),
+    #[cfg(target_os = "linux")]
+    Native(Arc<Mutex<crate::native::tcp::GuardedTcp>>),
+}
+
+impl End {
+    fn set_idle_poll(&self, idle: Duration) {
+        if let Self::Std(stream) = self {
+            tune(stream, idle);
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(match self {
+            Self::Std(stream) => Self::Std(stream.try_clone()?),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => Self::Native(socket.clone()),
+        })
+    }
+
+    /// Graceful FIN in one direction only; the reverse reply and the shared permit survive.
+    fn shutdown_write(&self) -> io::Result<()> {
+        match self {
+            Self::Std(stream) => stream.shutdown(Shutdown::Write),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).shutdown_write(),
+        }
+    }
+
+    /// Re-verifies that the accepted source still holds its native capability and socket
+    /// facts. A `Std` source carries no guard of its own, so delivery stays unconditional.
+    fn check(&self) -> io::Result<()> {
+        match self {
+            Self::Std(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).check(),
+        }
+    }
+
+    /// Immediate cleanup, including any owned socket and its shared lease. Every clone
+    /// observes it because they wrap the same socket, so no waiter keeps a descriptor open.
+    fn close(&self) {
+        match self {
+            Self::Std(stream) => {
+                stream.shutdown(Shutdown::Both).ok();
+            }
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).close(),
+        }
+    }
+}
+
+impl Read for End {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Std(stream) => stream.read(bytes),
+            // One guarded non-blocking syscall per locked region; never blocks under the lock.
+            // A peer FIN keeps the shared socket so the reverse direction can still answer.
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).read_half_closed(bytes),
+        }
+    }
+}
+
+impl Write for End {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Std(stream) => stream.write(bytes),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).write(bytes),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(stream) => stream.flush(),
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => lock(socket).flush(),
+        }
+    }
+}
+
 struct Live {
-    client: TcpStream,
+    client: End,
     backend: Option<TcpStream>,
     generation: u64,
+}
+
+/// Where backend and health-probe sockets may be created. A failed owned-namespace
+/// attempt is never replaced by a host connection.
+#[derive(Clone, Copy)]
+enum BackendScope {
+    Host,
+    #[cfg(target_os = "linux")]
+    Owned {
+        pid: u32,
+        inode: u64,
+    },
 }
 
 struct Inner {
     limits: Limits,
     listener_addr: SocketAddr,
+    scope: BackendScope,
     started: Instant,
     stop: AtomicBool,
     generation: AtomicU64,
@@ -231,6 +329,47 @@ struct Inner {
 }
 
 impl Inner {
+    fn new(limits: Limits, listener_addr: SocketAddr, scope: BackendScope) -> Arc<Self> {
+        let buffer = limits.buffer_bytes;
+        Arc::new(Self {
+            rate: Rate::new(limits.bytes_per_second, buffer),
+            limits,
+            listener_addr,
+            scope,
+            started: Instant::now(),
+            stop: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            gate: Mutex::new(None),
+            slots: AtomicUsize::new(0),
+            accepted: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            active: AtomicUsize::new(0),
+            bytes: AtomicU64::new(0),
+            selections: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            live: Mutex::new(HashMap::new()),
+            connections: Mutex::new(Vec::new()),
+            acceptor: Mutex::new(None),
+            health: Mutex::new(None),
+            prober: Mutex::new(None),
+        })
+    }
+
+    fn connect(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+        match self.scope {
+            BackendScope::Host => TcpStream::connect_timeout(&addr, timeout),
+            // The backend and probe sockets are created only inside the verified owned
+            // namespace; a failure closes this attempt without a host fallback.
+            #[cfg(target_os = "linux")]
+            BackendScope::Owned { pid, inode } => {
+                crate::tun::in_owned_namespace(pid, inode, move || {
+                    Ok(TcpStream::connect_timeout(&addr, timeout)?)
+                })
+                .map_err(|error| io::Error::other(error.to_string()))
+            }
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
@@ -294,16 +433,16 @@ impl Inner {
             }
         }
         for client in clients {
-            client.shutdown(Shutdown::Both).ok();
+            client.close();
         }
         for backend in backends {
             backend.shutdown(Shutdown::Both).ok();
         }
     }
 
-    fn reject(&self, id: u64, client: &TcpStream, backend: Option<&TcpStream>) {
+    fn reject(&self, id: u64, client: &End, backend: Option<&TcpStream>) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
-        client.shutdown(Shutdown::Both).ok();
+        client.close();
         if let Some(backend) = backend {
             backend.shutdown(Shutdown::Both).ok();
         }
@@ -390,7 +529,7 @@ impl Inner {
                 return;
             }
             let backend = &session.backends[(start + offset) % session.backends.len()];
-            match TcpStream::connect_timeout(&backend.addr, budget) {
+            match self.connect(backend.addr, budget) {
                 Ok(stream) => {
                     stream.shutdown(Shutdown::Both).ok();
                     backend.healthy.store(true, Ordering::Relaxed);
@@ -454,28 +593,7 @@ impl Proxy {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let buffer = limits.buffer_bytes;
-        let inner = Arc::new(Inner {
-            rate: Rate::new(limits.bytes_per_second, buffer),
-            limits,
-            listener_addr,
-            started: Instant::now(),
-            stop: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            gate: Mutex::new(None),
-            slots: AtomicUsize::new(0),
-            accepted: AtomicU64::new(0),
-            rejected: AtomicU64::new(0),
-            active: AtomicUsize::new(0),
-            bytes: AtomicU64::new(0),
-            selections: AtomicU64::new(0),
-            next_id: AtomicU64::new(1),
-            live: Mutex::new(HashMap::new()),
-            connections: Mutex::new(Vec::new()),
-            acceptor: Mutex::new(None),
-            health: Mutex::new(None),
-            prober: Mutex::new(None),
-        });
+        let inner = Inner::new(limits, listener_addr, BackendScope::Host);
 
         let accept_inner = inner.clone();
         let acceptor = thread::Builder::new()
@@ -483,30 +601,39 @@ impl Proxy {
             .spawn(move || accept_loop(accept_inner, listener))?;
         *lock(&inner.acceptor) = Some(acceptor);
 
-        let health_inner = inner.clone();
-        match thread::Builder::new()
-            .name("m6-tcp-health".into())
-            .spawn(move || health_loop(health_inner))
-        {
-            Ok(handle) => *lock(&inner.health) = Some(handle),
-            Err(error) => {
-                inner.stop();
-                return Err(error);
-            }
-        }
+        start_monitors(inner)
+    }
 
-        let probe_inner = inner.clone();
-        match thread::Builder::new()
-            .name("m6-tcp-probe".into())
-            .spawn(move || probe_loop(probe_inner))
-        {
-            Ok(handle) => *lock(&inner.prober) = Some(handle),
-            Err(error) => {
-                inner.stop();
-                return Err(error);
-            }
-        }
-        Ok(Self(inner))
+    /// Start a disabled proxy around a permit-guarded listener.
+    ///
+    /// The listener stays in this thread's namespace; only backend and health-probe
+    /// sockets are created inside the verified namespace owned by `pid`/`inode`.
+    /// A failed owned-namespace connect is never replaced by a host connection.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_native(
+        mut listener: crate::native::tcp::GuardedListener,
+        limits: Limits,
+        backend_pid: u32,
+        backend_inode: u64,
+    ) -> io::Result<Self> {
+        limits.validate()?;
+        let listener_addr = listener.local_addr()?;
+        let inner = Inner::new(
+            limits,
+            listener_addr,
+            BackendScope::Owned {
+                pid: backend_pid,
+                inode: backend_inode,
+            },
+        );
+
+        let accept_inner = inner.clone();
+        let acceptor = thread::Builder::new()
+            .name("m6-tcp-accept".into())
+            .spawn(move || accept_native_loop(accept_inner, listener))?;
+        *lock(&inner.acceptor) = Some(acceptor);
+
+        start_monitors(inner)
     }
 
     /// Activate a fixed backend table. The caller is responsible for authenticating
@@ -617,40 +744,73 @@ impl Drop for Proxy {
     }
 }
 
+fn start_monitors(inner: Arc<Inner>) -> io::Result<Proxy> {
+    let health_inner = inner.clone();
+    match thread::Builder::new()
+        .name("m6-tcp-health".into())
+        .spawn(move || health_loop(health_inner))
+    {
+        Ok(handle) => *lock(&inner.health) = Some(handle),
+        Err(error) => {
+            inner.stop();
+            return Err(error);
+        }
+    }
+
+    let probe_inner = inner.clone();
+    match thread::Builder::new()
+        .name("m6-tcp-probe".into())
+        .spawn(move || probe_loop(probe_inner))
+    {
+        Ok(handle) => *lock(&inner.prober) = Some(handle),
+        Err(error) => {
+            inner.stop();
+            return Err(error);
+        }
+    }
+    Ok(Proxy(inner))
+}
+
+/// One admission decision shared by both frontends. The accepted socket stays owned
+/// by the caller until a worker takes it.
+fn admit(inner: &Arc<Inner>, source: IpAddr) -> Option<(u64, Slot)> {
+    if !inner.limits.sources.is_empty()
+        && !inner
+            .limits
+            .sources
+            .iter()
+            .any(|candidate| candidate.matches(source))
+    {
+        inner.rejected.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // Disabled/expired means refuse immediately; do not leave a backlog that could
+    // be served under a later authorization.
+    if inner.stop.load(Ordering::SeqCst) || inner.session().is_none() {
+        inner.rejected.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    inner.accepted.fetch_add(1, Ordering::Relaxed);
+    let Some(slot) = inner.reserve() else {
+        inner.rejected.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    Some((inner.next_id.fetch_add(1, Ordering::Relaxed), slot))
+}
+
 fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
     while !inner.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((client, address)) => {
-                if !inner.limits.sources.is_empty()
-                    && !inner
-                        .limits
-                        .sources
-                        .iter()
-                        .any(|source| source.matches(address.ip()))
-                {
-                    inner.rejected.fetch_add(1, Ordering::Relaxed);
-                    client.shutdown(Shutdown::Both).ok();
-                    continue;
-                }
-                // Disabled/expired means refuse immediately; do not leave a backlog
-                // that could be served under a later authorization.
-                if inner.stop.load(Ordering::SeqCst) || inner.session().is_none() {
-                    inner.rejected.fetch_add(1, Ordering::Relaxed);
-                    client.shutdown(Shutdown::Both).ok();
-                    continue;
-                }
-                inner.accepted.fetch_add(1, Ordering::Relaxed);
-                client.set_nonblocking(false).ok();
-                let Some(slot) = inner.reserve() else {
-                    inner.rejected.fetch_add(1, Ordering::Relaxed);
+                let Some((id, slot)) = admit(&inner, address.ip()) else {
                     client.shutdown(Shutdown::Both).ok();
                     continue;
                 };
-                let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
+                client.set_nonblocking(false).ok();
                 let worker_inner = inner.clone();
                 match thread::Builder::new()
                     .name("m6-tcp-conn".into())
-                    .spawn(move || serve(worker_inner, client, id, slot))
+                    .spawn(move || serve(worker_inner, End::Std(client), id, slot))
                 {
                     Ok(handle) => inner.store_connection(handle),
                     Err(_) => {
@@ -661,6 +821,68 @@ fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(POLL),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => thread::sleep(POLL),
+        }
+    }
+}
+
+/// Keep accepting only for connection-local faults and a full permit budget; a revoked
+/// permit or any other listener fault stops admission instead of retrying forever.
+#[cfg(target_os = "linux")]
+fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
+    match error.kind() {
+        ErrorKind::WouldBlock => {
+            // A full connection budget pauses the loop without dropping the listener.
+            thread::sleep(POLL);
+            true
+        }
+        ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => true,
+        _ => {
+            // A revoked permit or an unexpected listener fault stops the whole proxy, so
+            // live flows and the listener are reclaimed instead of reported forever.
+            inner.rejected.fetch_add(1, Ordering::Relaxed);
+            inner.cancel();
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp::GuardedListener) {
+    while !inner.stop.load(Ordering::SeqCst) {
+        let mut stream = match listener.accept() {
+            Ok(stream) => stream,
+            Err(error) => {
+                if !native_accept_fault(&inner, &error) {
+                    return;
+                }
+                continue;
+            }
+        };
+        // The real kernel tuple is rechecked here; the signed source list still gates
+        // admission, so both policies intersect before any byte is forwarded.
+        let source = match stream.peer_addr() {
+            Ok(remote) => remote.ip(),
+            Err(_) => {
+                // Per-connection: a revoked permit is caught by the next accept instead.
+                inner.rejected.fetch_add(1, Ordering::Relaxed);
+                stream.close();
+                continue;
+            }
+        };
+        let Some((id, slot)) = admit(&inner, source) else {
+            stream.close();
+            continue;
+        };
+        let client = End::Native(Arc::new(Mutex::new(stream)));
+        let worker_inner = inner.clone();
+        match thread::Builder::new()
+            .name("m6-tcp-conn".into())
+            .spawn(move || serve(worker_inner, client, id, slot))
+        {
+            Ok(handle) => inner.store_connection(handle),
+            Err(_) => {
+                inner.rejected.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -695,14 +917,14 @@ impl Drop for Slot {
     }
 }
 
-fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
-    tune(&client, inner.limits.idle_timeout);
+fn serve(inner: Arc<Inner>, client: End, id: u64, _slot: Slot) {
+    client.set_idle_poll(inner.limits.idle_timeout);
     let Some(session) = inner.session() else {
         inner.rejected.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let client_live = match client.try_clone() {
-        Ok(stream) => stream,
+        Ok(end) => end,
         Err(_) => {
             inner.rejected.fetch_add(1, Ordering::Relaxed);
             return;
@@ -758,15 +980,15 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
         return;
     }
 
-    let client_read = match client.try_clone() {
-        Ok(stream) => stream,
+    let read = match client.try_clone() {
+        Ok(end) => end,
         Err(_) => {
             inner.reject(id, &client, Some(&backend));
             return;
         }
     };
-    let client_write = match client.try_clone() {
-        Ok(stream) => stream,
+    let write = match client.try_clone() {
+        Ok(end) => end,
         Err(_) => {
             inner.reject(id, &client, Some(&backend));
             return;
@@ -800,8 +1022,8 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
         .name("m6-tcp-up".into())
         .spawn(move || {
             pump(
-                client_read,
-                backend_write,
+                read,
+                End::Std(backend_write),
                 upstream_inner,
                 upstream_activity,
                 upstream_fatal,
@@ -823,8 +1045,8 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
         .name("m6-tcp-down".into())
         .spawn(move || {
             pump(
-                backend_read,
-                client_write,
+                End::Std(backend_read),
+                write,
                 downstream_inner,
                 downstream_activity,
                 downstream_fatal,
@@ -853,7 +1075,9 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
             || inner.idle_expired(activity.load(Ordering::Relaxed));
         if stale && !washed {
             fatal.store(true, Ordering::SeqCst);
-            client.shutdown(Shutdown::Both).ok();
+            // Closes the shared native socket and releases its lease at once instead of
+            // waiting for every pump clone to notice.
+            client.close();
             backend.shutdown(Shutdown::Both).ok();
             washed = true;
         }
@@ -862,6 +1086,8 @@ fn serve(inner: Arc<Inner>, client: TcpStream, id: u64, _slot: Slot) {
     for handle in pumps {
         handle.join().ok();
     }
+    // Release the shared socket and its lease as soon as both directions finished.
+    client.close();
     inner.active.fetch_sub(1, Ordering::SeqCst);
     let _ = lock(&inner.live).remove(&id);
 }
@@ -896,7 +1122,7 @@ fn connect_backend(
         // consume every attempt before any byte has been forwarded.
         let attempts = (count - offset) as u32;
         let timeout = (remaining / attempts).max(Duration::from_millis(1));
-        match TcpStream::connect_timeout(&backend.addr, timeout) {
+        match inner.connect(backend.addr, timeout) {
             Ok(stream) => {
                 if !inner.usable(session) {
                     stream.shutdown(Shutdown::Both).ok();
@@ -919,8 +1145,8 @@ impl Drop for Done {
 }
 
 fn pump(
-    mut reader: TcpStream,
-    mut writer: TcpStream,
+    mut reader: End,
+    mut writer: End,
     inner: Arc<Inner>,
     activity: Arc<AtomicU64>,
     fatal: Arc<AtomicBool>,
@@ -935,36 +1161,53 @@ fn pump(
         match reader.read(&mut buffer) {
             Ok(0) => {
                 // Preserve FIN half-close and keep the reverse direction alive.
-                writer.shutdown(Shutdown::Write).ok();
+                writer.shutdown_write().ok();
                 return;
             }
             Ok(count) => {
                 activity.store(inner.now_ms(), Ordering::SeqCst);
-                if write_chunk(&mut writer, &buffer[..count], &inner, &activity, &fatal).is_err() {
+                // The source guard is the reader itself, so a revoked native capability
+                // is rechecked before any cached byte reaches the backend.
+                let source = || reader.check();
+                if write_chunk(
+                    &mut writer,
+                    source,
+                    &buffer[..count],
+                    &inner,
+                    &activity,
+                    &fatal,
+                )
+                .is_err()
+                {
                     fatal.store(true, Ordering::SeqCst);
-                    reader.shutdown(Shutdown::Both).ok();
-                    writer.shutdown(Shutdown::Both).ok();
+                    reader.close();
+                    writer.close();
                     return;
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // A guarded native socket only ever reports WouldBlock; wait outside any lock
+                // and let the monitor enforce deadline, idle and cancellation.
+                thread::sleep(Duration::from_millis(2));
+            }
             Err(_) => {
                 // RST and hard errors tear down both directions.
                 fatal.store(true, Ordering::SeqCst);
-                reader.shutdown(Shutdown::Both).ok();
-                writer.shutdown(Shutdown::Both).ok();
+                reader.close();
+                writer.close();
                 return;
             }
         }
     }
 }
 
-fn write_chunk(
-    writer: &mut TcpStream,
+/// Deliver one cached read chunk. `check_source` re-verifies the accepted source after
+/// any credit wait and before every write or backpressure retry, so bytes read under a
+/// native guard are never delivered to the backend once that guard is revoked.
+fn write_chunk<W: Write>(
+    writer: &mut W,
+    check_source: impl Fn() -> io::Result<()>,
     data: &[u8],
     inner: &Inner,
     activity: &AtomicU64,
@@ -980,6 +1223,9 @@ fn write_chunk(
             if inner.stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                 return Err(io::Error::new(ErrorKind::Interrupted, "proxy stopped"));
             }
+            // Never send first and check later: a permission or device rejection ends the
+            // flow along the caller's fatal/close path instead of being swallowed here.
+            check_source()?;
             match writer.write(&segment[offset..]) {
                 Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "write returned zero")),
                 Ok(count) => {
@@ -1527,6 +1773,190 @@ mod tests {
             .is_err()
         );
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_owned_backend_scope_never_connects_on_the_host() {
+        let backend = listening();
+        let address = backend.local_addr().unwrap();
+        backend.set_nonblocking(true).unwrap();
+        let inner = Inner::new(
+            Limits::default(),
+            address,
+            BackendScope::Owned {
+                pid: std::process::id(),
+                inode: 0,
+            },
+        );
+        // Invalid owned context must fail before setns; this creates no namespace.
+        assert!(inner.connect(address, Duration::from_millis(100)).is_err());
+        assert_eq!(backend.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_accept_keeps_only_connection_local_faults_and_full_budget() {
+        let proxy = Proxy::start(listening(), Limits::default()).unwrap();
+        let inner = &proxy.0;
+        assert!(native_accept_fault(
+            inner,
+            &io::ErrorKind::Interrupted.into()
+        ));
+        assert!(native_accept_fault(
+            inner,
+            &io::ErrorKind::ConnectionAborted.into()
+        ));
+        assert!(native_accept_fault(
+            inner,
+            &io::ErrorKind::ConnectionReset.into()
+        ));
+        // A full connection budget pauses admission without dropping the listener.
+        assert!(native_accept_fault(
+            inner,
+            &io::ErrorKind::WouldBlock.into()
+        ));
+        assert_eq!(inner.rejected.load(Ordering::Relaxed), 0);
+        // A revoked permit or any other listener fault stops admission instead of retrying.
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotConnected,
+            ErrorKind::InvalidInput,
+        ] {
+            assert!(!native_accept_fault(inner, &kind.into()), "{kind:?}");
+        }
+        assert_eq!(inner.rejected.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn end_std_clone_shares_the_flow_and_survives_half_close() {
+        let pair = listening();
+        let addr = pair.local_addr().unwrap();
+        let mut client = connect(addr);
+        let (server, _) = pair.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = End::Std(server.try_clone().unwrap());
+        let mut writer = End::Std(server);
+        client.write_all(b"ping").unwrap();
+        let mut buffer = [0u8; 4];
+        assert_eq!(reader.read(&mut buffer).unwrap(), 4);
+        assert_eq!(&buffer, b"ping");
+        writer.write_all(b"pong").unwrap();
+        // A FIN on one direction keeps the reverse direction usable.
+        writer.shutdown_write().unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+        reader.close();
+        assert!(matches!(client.read(&mut buffer), Ok(0) | Err(_)));
+    }
+
+    /// Test-only writer that records deliveries instead of forwarding to a backend.
+    struct Counting {
+        written: Vec<u8>,
+        calls: usize,
+        block_first: bool,
+    }
+
+    impl Write for Counting {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.block_first && self.calls == 1 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn counted(block_first: bool) -> Counting {
+        Counting {
+            written: Vec::new(),
+            calls: 0,
+            block_first,
+        }
+    }
+
+    #[test]
+    fn cached_chunk_is_dropped_when_the_source_is_revoked_after_the_credit_wait() {
+        // Capacity is 10 bytes at 1000 B/s, so a drained bucket regrants in ~10ms.
+        let proxy = Proxy::start(
+            listening(),
+            Limits {
+                bytes_per_second: 1000,
+                buffer_bytes: 10,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let inner = &proxy.0;
+        let stop = AtomicBool::new(false);
+        for message in [
+            "NATIVE_PERMIT_REVOKED",
+            "NATIVE_PERMIT_EXPIRED",
+            "NATIVE_DEVICE_DENIED",
+        ] {
+            // Drain the shared bucket: the chunk below can only be delivered after waiting.
+            inner
+                .rate
+                .take(inner.rate.capacity as usize, &stop, &stop)
+                .unwrap();
+            let before_wait = lock(&inner.rate.tokens).last;
+            let checks = AtomicUsize::new(0);
+            let mut writer = counted(false);
+            let result = write_chunk(
+                &mut writer,
+                || {
+                    // Only Rate::take advances this stamp; checking before it is a regression.
+                    assert!(lock(&inner.rate.tokens).last > before_wait);
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    Err(io::Error::new(ErrorKind::PermissionDenied, message))
+                },
+                &[7u8; 10],
+                inner,
+                &AtomicU64::new(inner.now_ms()),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(checks.load(Ordering::SeqCst), 1);
+            assert!(writer.written.is_empty(), "{message}");
+            assert_eq!(writer.calls, 0, "{message}");
+        }
+    }
+
+    #[test]
+    fn source_revoked_after_backpressure_never_reaches_the_writer_again() {
+        let proxy = Proxy::start(listening(), Limits::default()).unwrap();
+        let inner = &proxy.0;
+        let checks = AtomicUsize::new(0);
+        let mut writer = counted(true);
+        let result = write_chunk(
+            &mut writer,
+            || {
+                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "NATIVE_PERMIT_REVOKED",
+                    ))
+                }
+            },
+            b"payload",
+            inner,
+            &AtomicU64::new(inner.now_ms()),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        // The first attempt saw WouldBlock; the retry is rechecked and never calls write.
+        assert_eq!(writer.calls, 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert!(writer.written.is_empty());
+    }
+
     #[test]
     fn stale_expiry_cannot_remove_a_renewed_gate() {
         let proxy = Proxy::start(listening(), Limits::default()).unwrap();
@@ -1569,7 +1999,7 @@ mod tests {
         lock(&proxy.0.live).insert(
             123,
             Live {
-                client: server.try_clone().unwrap(),
+                client: End::Std(server.try_clone().unwrap()),
                 backend: None,
                 generation: current,
             },

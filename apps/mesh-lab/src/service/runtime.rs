@@ -232,12 +232,36 @@ fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
     }
 }
 
-/// Exposure still has no native-permit consumer; native Guest checks its own shared capability.
-fn refuse_native_consumers(exposure_enabled: bool) -> Result<()> {
-    if exposure_enabled {
-        return Err(Error::Invalid("M6_NATIVE_CONSUMER_NOT_ENABLED"));
+fn exposure_proxy(
+    node: &Node,
+    plan: &super::exposure::Plan,
+    pid: u32,
+    inode: u64,
+) -> Result<super::tcp::Proxy> {
+    let limits = super::tcp::Limits {
+        max_connections: usize::from(plan.lease.connection_limit),
+        bytes_per_second: u64::from(plan.lease.rate),
+        sources: plan.lease.sources.clone(),
+        ..super::tcp::Limits::default()
+    };
+    if let Some(permit) = &node.native {
+        if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
+            return Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"));
+        }
+        // Only backend/probe creation enters the business namespace; guards stay physical.
+        let listener =
+            crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
+        return Ok(super::tcp::Proxy::start_native(
+            listener, limits, pid, inode,
+        )?);
     }
-    Ok(())
+    if !plan.lease.listen.ip().is_loopback() {
+        return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));
+    }
+    let listener = TcpListener::bind(plan.lease.listen)?;
+    crate::tun::in_owned_namespace(pid, inode, move || {
+        Ok(super::tcp::Proxy::start(listener, limits)?)
+    })
 }
 
 pub fn run(config_path: &Path) -> Result<()> {
@@ -277,9 +301,6 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         Some(Value::Bool(enabled)) => *enabled,
         _ => return Err(bad()),
     };
-    if permit_path.is_some() {
-        refuse_native_consumers(exposure_enabled)?;
-    }
     let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
     let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
@@ -497,11 +518,8 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         let id=decode::<16>(text(&v,"exposure")?)?;
                         if exposures.len()>=16 || exposures.contains_key(&id){return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));}
                         let plan=node.exposure_plan(id,wall,now)?;
-                        if !plan.lease.listen.ip().is_loopback(){return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));}
                         if exposures.values().any(|e|e.plan.lease.listen==plan.lease.listen){return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));}
-                        let listener=TcpListener::bind(plan.lease.listen)?;
-                        let limits=super::tcp::Limits {max_connections:usize::from(plan.lease.connection_limit),bytes_per_second:u64::from(plan.lease.rate),sources:plan.lease.sources.clone(),..super::tcp::Limits::default()};
-                        let proxy=crate::tun::in_owned_namespace(pid,inode,move ||Ok(super::tcp::Proxy::start(listener,limits)?))?;
+                        let proxy=exposure_proxy(&node,&plan,pid,inode)?;
                         proxy.authorize(plan.backends.clone(),exposure_deadline(&plan,now)?)?;
                         let listen=plan.lease.listen;exposures.insert(id,ManagedExposure {proxy,plan});
                         Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
@@ -581,9 +599,52 @@ mod tests {
         assert!(entry_scope(true, "").is_err());
     }
     #[test]
-    fn native_entry_refuses_unwired_exposure() {
-        assert!(refuse_native_consumers(false).is_ok());
-        assert!(refuse_native_consumers(true).is_err());
+    fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {
+        use mesh_core::service::exposure::Lease;
+        let mut nodes = crate::experiment::setup_hop(2, &[], false).unwrap();
+        let plan = super::super::exposure::Plan {
+            object: [1; 32],
+            lease: Lease {
+                id: [2; 16],
+                service: [3; 16],
+                listen: "192.0.2.1:49001".parse().unwrap(),
+                sources: vec![],
+                connection_limit: 1,
+                rate: 1024,
+                policy_head: [4; 32],
+                public_bind: true,
+            },
+            backends: vec!["127.0.0.1:49002".parse().unwrap()],
+            deadline: 1000,
+            expires: 1000,
+        };
+        assert!(matches!(
+            exposure_proxy(&nodes[0], &plan, 0, 0),
+            Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"))
+        ));
+        let unrelated = crate::permit::tests::with_synthetic_native(&mut nodes[1], &[], |node| {
+            node.native.as_ref().unwrap().clone()
+        });
+        nodes[0].native = Some(unrelated);
+        assert!(matches!(
+            exposure_proxy(&nodes[0], &plan, 0, 0),
+            Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
+        ));
+        nodes[0].native = None;
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let network = node.trust.network;
+            node.trust.network = [0; 32];
+            assert!(matches!(
+                exposure_proxy(node, &plan, 0, 0),
+                Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
+            ));
+            node.trust.network = network;
+            node.native.as_ref().unwrap().close();
+            assert!(matches!(
+                exposure_proxy(node, &plan, 0, 0),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        });
     }
     struct Dir(PathBuf);
     impl Dir {

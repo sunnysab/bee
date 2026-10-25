@@ -5,7 +5,7 @@ use mesh_core::NodeId;
 use mesh_core::native::{ConnectionLease, Interface, Protocol};
 use std::io::{self, Read, Write};
 use std::mem::size_of;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -363,6 +363,15 @@ impl GuardedTcp {
         self.check()?;
         Ok(self.remote)
     }
+    /// Half-closes only the write side after rechecking the shared permit and socket
+    /// facts, so an ordinary FIN keeps the reverse direction and the capability.
+    pub(crate) fn shutdown_write(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.socket
+            .as_ref()
+            .expect("checked socket")
+            .shutdown(Shutdown::Write)
+    }
     fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if result.as_ref().is_err_and(|error| {
             !matches!(
@@ -374,9 +383,7 @@ impl GuardedTcp {
         }
         result
     }
-}
-impl Read for GuardedTcp {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+    fn read_inner(&mut self, bytes: &mut [u8], close_on_eof: bool) -> io::Result<usize> {
         self.check()?;
         let result = self.socket.as_mut().expect("checked socket").read(bytes);
         let result = match result {
@@ -388,10 +395,20 @@ impl Read for GuardedTcp {
                 .map(|()| n),
             Err(error) => Err(error),
         };
-        if matches!(result, Ok(0)) && !bytes.is_empty() {
+        if close_on_eof && matches!(result, Ok(0)) && !bytes.is_empty() {
             self.close();
         }
         self.finish(result)
+    }
+    /// Like [`Read::read`], except a peer FIN keeps this shared socket and lease alive so the
+    /// reverse direction can still answer a half-closed flow.
+    pub(crate) fn read_half_closed(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.read_inner(bytes, false)
+    }
+}
+impl Read for GuardedTcp {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.read_inner(bytes, true)
     }
 }
 impl Write for GuardedTcp {
@@ -555,6 +572,22 @@ mod tests {
         Ok((client, address))
     }
     #[test]
+    fn unsent_native_write_refunds_the_shared_budget() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization only; an unconnected descriptor fails its write without I/O.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut socket = TcpStream::from(tcp_fd(false).unwrap());
+            let core = permit.core();
+            let result = core
+                .with_write_budget(1024, || socket.write(&[0; 1024]))
+                .unwrap();
+            assert!(result.is_err(), "an unconnected socket cannot send");
+            // Nothing was sent, so the whole reservation came back (1024 bytes/second here).
+            core.charge_bytes(1024).unwrap();
+        });
+    }
+    #[test]
     fn peer_stage_compares_the_live_tuple_exactly() {
         // Metadata only: a fresh loopback pair, no native permit, device or namespace.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -597,24 +630,6 @@ mod tests {
                 Failure::Revoked(denied(mesh_core::Error::Invalid("NATIVE_SOCKET_REMOTE"))),
             );
             assert!(holder.check().is_err());
-        });
-    }
-
-
-    #[test]
-    fn unsent_native_write_refunds_the_shared_budget() {
-        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
-        // Synthetic authorization only; an unconnected descriptor fails its write without I/O.
-        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
-            let permit = node.native.as_ref().unwrap().clone();
-            let mut socket = TcpStream::from(tcp_fd(false).unwrap());
-            let core = permit.core();
-            let result = core
-                .with_write_budget(1024, || socket.write(&[0; 1024]))
-                .unwrap();
-            assert!(result.is_err(), "an unconnected socket cannot send");
-            // Nothing was sent, so the whole reservation came back (1024 bytes/second here).
-            core.charge_bytes(1024).unwrap();
         });
     }
 
@@ -718,6 +733,65 @@ mod tests {
             assert!(permit.check().is_ok());
             let _new_user = permit.core().acquire_connection().unwrap();
         });
+    }
+    #[test]
+    fn shared_guard_close_is_visible_through_every_clone() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization only; closing an unbound FD releases the same lease.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let stream = GuardedTcp {
+                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                lease: Some(permit.core().acquire_connection().unwrap()),
+                permit: permit.clone(),
+                local: "192.0.2.1:49001".parse().unwrap(),
+                remote: "192.0.2.2:49000".parse().unwrap(),
+                peer: None,
+            };
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(stream));
+            let other = shared.clone();
+            // The synthetic permit allows two connections; this test exhausts the second slot.
+            let extra = permit.core().acquire_connection().unwrap();
+            assert!(permit.core().acquire_connection().is_err());
+            shared.lock().unwrap().close();
+            // The second handle sees the closed socket and the released slot at once.
+            let mut other = other.lock().unwrap();
+            assert_eq!(
+                other.read(&mut [0; 1]).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            assert!(other.socket.is_none() && other.lease.is_none());
+            let _released = permit.core().acquire_connection().unwrap();
+            assert!(permit.check().is_ok());
+            drop(extra);
+        });
+    }
+    #[test]
+    fn half_close_rejects_revocation_and_invalid_socket_metadata() {
+        for revoked in [false, true] {
+            let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+            // Synthetic permit does not make an unbound real FD a valid native socket.
+            crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+                let permit = node.native.as_ref().unwrap().clone();
+                let mut stream = GuardedTcp {
+                    socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                    lease: Some(permit.core().acquire_connection().unwrap()),
+                    permit: permit.clone(),
+                    local: "192.0.2.1:49001".parse().unwrap(),
+                    remote: "192.0.2.2:49000".parse().unwrap(),
+                    peer: None,
+                };
+                if revoked {
+                    permit.close();
+                }
+                assert_eq!(
+                    stream.shutdown_write().unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(stream.socket.is_none() && stream.lease.is_none());
+                assert!(permit.check().is_err());
+            });
+        }
     }
     #[test]
     fn fixed_listener_address_can_rebind_after_active_close() -> io::Result<()> {

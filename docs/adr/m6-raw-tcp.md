@@ -34,3 +34,7 @@ lab TCP与受HostPermit保护的原生TCP继续显式分离。原生raw I/O、�
 真实loopback测试证明线上为2B长度前缀加合成Mesh帧；A→R→B测试在开启TCP-only后才配置peer/route，零UDP发送，Relay解码前DATA不含业务marker、R无E2E Session、终点正确解密。marker检查只是有意义的回归，不是独立密码学证明。原Noise、撤销、Counter连续性、晚到控制及重连测试保留。
 
 依赖树无Rustls；三个专用包与两个Mesh TLS证书fixture删除，未新增依赖。ring继续由既有Noise需要，不能因名字或密码实现而误删。历史TLS证据SHA256SUMS保持通过。详见docs/evidence/m6-raw-tcp/。真正原生三机与内核UDP阻断未在本轮执行。
+
+## 后续受检 I/O 修正
+
+TCP 的 WouldBlock/partial 采用[发送前原子预留与实发退款](m6-native-tcp-write-budget.md)，Control/UDP 预算未改。普通 peer ENOTCONN 按[分阶段断连处置](m6-native-tcp-peer-close.md)只结束本 carrier；设备、flags、tuple、许可错误仍共享闭锁。两项不扩大实验授权，也不以软件回归代替物理 Gate。
