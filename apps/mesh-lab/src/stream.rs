@@ -1,4 +1,4 @@
-//! Bounded Mesh framing over certificate-verified TLS. All constructors are isolated-lab only.
+//! Bounded Mesh framing over certificate-verified TLS; lab and native constructors stay explicit.
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
@@ -60,6 +60,12 @@ pub struct Framed<S> {
     clock: u64,
     activity: u64,
     partial: Option<u64>,
+    #[cfg(target_os = "linux")]
+    native: Option<crate::permit::HostPermit>,
+    #[cfg(target_os = "linux")]
+    guard: Option<fn(&mut S) -> io::Result<()>>,
+    #[cfg(target_os = "linux")]
+    shutdown: Option<fn(&mut S)>,
     pub received_frames: u64,
     pub sent_frames: u64,
 }
@@ -78,17 +84,63 @@ impl<S: Read + Write> Framed<S> {
             clock: now,
             activity: now,
             partial: None,
+            #[cfg(target_os = "linux")]
+            native: None,
+            #[cfg(target_os = "linux")]
+            guard: None,
+            #[cfg(target_os = "linux")]
+            shutdown: None,
             received_frames: 0,
             sent_frames: 0,
         }
     }
+    fn check_native(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(permit) = &self.native
+                && let Err(error) = permit.check()
+            {
+                if let Some(shutdown) = self.shutdown {
+                    shutdown(&mut self.io);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    error.to_string(),
+                ));
+            }
+            if let Some(guard) = self.guard {
+                guard(&mut self.io)?;
+            }
+        }
+        Ok(())
+    }
+    fn charge_control(&mut self, frame: &[u8]) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native
+            && mesh_wire::classify(frame) != mesh_wire::FrameKind::Data
+            && let Err(error) = permit.core().charge_control(1)
+        {
+            if let Some(shutdown) = self.shutdown {
+                shutdown(&mut self.io);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                error.to_string(),
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = frame;
+        Ok(())
+    }
     pub fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.check_native()?;
         if !(28..=MAX_FRAME).contains(&frame.len()) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
         }
         if self.output.len() >= MAX_QUEUE {
             return Err(error(io::ErrorKind::WouldBlock, "STREAM_BACKPRESSURE"));
         }
+        self.charge_control(frame)?;
         let mut out = Vec::with_capacity(frame.len() + 2);
         out.extend((frame.len() as u16).to_be_bytes());
         out.extend(frame);
@@ -103,6 +155,18 @@ impl<S: Read + Write> Framed<S> {
     }
 
     pub fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+        // Check before consuming output or delivering already-decrypted/cached plaintext.
+        self.check_native()?;
+        let result = self.poll_inner(now);
+        #[cfg(target_os = "linux")]
+        if result.is_err()
+            && let Some(shutdown) = self.shutdown
+        {
+            shutdown(&mut self.io);
+        }
+        result
+    }
+    fn poll_inner(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
         let now = now.max(self.clock);
         self.clock = now;
         if now.saturating_sub(self.activity) >= IDLE_MS
@@ -146,7 +210,10 @@ impl<S: Read + Write> Framed<S> {
                 if self.input.len() < len + 2 {
                     break;
                 }
-                frames.push(self.input[2..2 + len].to_vec());
+                self.check_native()?;
+                let frame = self.input[2..2 + len].to_vec();
+                self.charge_control(&frame)?;
+                frames.push(frame);
                 self.input.drain(..2 + len);
                 self.received_frames += 1;
                 self.partial = if self.input.is_empty() {
@@ -261,6 +328,160 @@ fn lab_pair_named(now: u64, name: &'static str) -> io::Result<(TlsFrames, TlsFra
     Ok((client_result?, server_result?))
 }
 
+#[cfg(target_os = "linux")]
+pub use native_tls::{
+    NativeTlsFrames, NativeTlsIo, NativeTlsListener, native_client, native_listener,
+};
+
+#[cfg(target_os = "linux")]
+mod native_tls {
+    use super::*;
+    use crate::native::tcp::{GuardedListener, GuardedTcp};
+    use crate::permit::HostPermit;
+    use mesh_core::NodeId;
+
+    enum Connection {
+        Client(StreamOwned<ClientConnection, GuardedTcp>),
+        Server(StreamOwned<ServerConnection, GuardedTcp>),
+    }
+    /// TLS can only access owned, continuously permit-checked TCP streams.
+    pub struct NativeTlsIo {
+        connection: Connection,
+    }
+    impl NativeTlsIo {
+        fn socket(&mut self) -> &mut GuardedTcp {
+            match &mut self.connection {
+                Connection::Client(stream) => &mut stream.sock,
+                Connection::Server(stream) => &mut stream.sock,
+            }
+        }
+        fn check(&mut self) -> io::Result<()> {
+            self.socket().check()
+        }
+        fn close(&mut self) {
+            self.socket().close();
+        }
+        fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+            if result.as_ref().is_err_and(|error| {
+                !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                )
+            }) {
+                self.close();
+            }
+            result
+        }
+    }
+    impl Read for NativeTlsIo {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.check()?;
+            let result = match &mut self.connection {
+                Connection::Client(stream) => stream.read(bytes),
+                Connection::Server(stream) => stream.read(bytes),
+            };
+            if matches!(result, Ok(0)) && !bytes.is_empty() {
+                self.close();
+            }
+            self.finish(result)
+        }
+    }
+    impl Write for NativeTlsIo {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.check()?;
+            let result = match &mut self.connection {
+                Connection::Client(stream) => stream.write(bytes),
+                Connection::Server(stream) => stream.write(bytes),
+            };
+            self.finish(result)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.check()?;
+            let result = match &mut self.connection {
+                Connection::Client(stream) => stream.flush(),
+                Connection::Server(stream) => stream.flush(),
+            };
+            self.finish(result)
+        }
+    }
+    pub type NativeTlsFrames = Framed<NativeTlsIo>;
+    impl NativeTlsFrames {
+        fn native(io: NativeTlsIo, permit: HostPermit, now: u64) -> Self {
+            let mut frames = Self::new(io, now);
+            frames.native = Some(permit);
+            frames.guard = Some(NativeTlsIo::check);
+            frames.shutdown = Some(NativeTlsIo::close);
+            frames
+        }
+        /// The same opaque shared capability used by the raw I/O and plaintext boundaries.
+        pub fn permit(&self) -> &HostPermit {
+            self.native.as_ref().expect("native TLS permit")
+        }
+        pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
+            self.io.socket().local_addr()
+        }
+        pub fn peer_addr(&mut self) -> io::Result<SocketAddr> {
+            self.io.socket().peer_addr()
+        }
+    }
+    /// Explicit permitted connection; certificate verification uses the caller's normal PKI.
+    /// Handshake I/O is deferred to Framed::poll, never performed on an unguarded socket.
+    pub fn native_client(
+        permit: &HostPermit,
+        local: SocketAddr,
+        peer: NodeId,
+        remote: SocketAddr,
+        config: Arc<ClientConfig>,
+        server_name: ServerName<'static>,
+        now: u64,
+    ) -> io::Result<NativeTlsFrames> {
+        let mut connection = ClientConnection::new(config, server_name)
+            .map_err(|_| error(io::ErrorKind::InvalidInput, "NATIVE_TLS_CLIENT_CONFIG"))?;
+        connection.set_buffer_limit(Some(4096));
+        let socket = GuardedTcp::connect(permit.clone(), local, peer, remote)?;
+        let io = NativeTlsIo {
+            connection: Connection::Client(StreamOwned::new(connection, socket)),
+        };
+        Ok(NativeTlsFrames::native(io, permit.clone(), now))
+    }
+    /// A precise permit-bound listener, not a Mesh membership or source-identity grant.
+    pub struct NativeTlsListener {
+        listener: GuardedListener,
+        permit: HostPermit,
+        config: Arc<ServerConfig>,
+    }
+    pub fn native_listener(
+        permit: &HostPermit,
+        local: SocketAddr,
+        config: Arc<ServerConfig>,
+    ) -> io::Result<NativeTlsListener> {
+        let listener = GuardedListener::bind(permit.clone(), local)?;
+        Ok(NativeTlsListener {
+            listener,
+            permit: permit.clone(),
+            config,
+        })
+    }
+    impl NativeTlsListener {
+        pub fn permit(&self) -> &HostPermit {
+            &self.permit
+        }
+        pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
+            self.listener.local_addr()
+        }
+        pub fn accept(&mut self, now: u64) -> io::Result<NativeTlsFrames> {
+            let socket = self.listener.accept()?;
+            let mut connection = ServerConnection::new(self.config.clone())
+                .map_err(|_| error(io::ErrorKind::InvalidInput, "NATIVE_TLS_SERVER_CONFIG"))?;
+            connection.set_buffer_limit(Some(4096));
+            let io = NativeTlsIo {
+                connection: Connection::Server(StreamOwned::new(connection, socket)),
+            };
+            Ok(NativeTlsFrames::native(io, self.permit.clone(), now))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +577,57 @@ mod tests {
         assert_eq!(blocked.queued_frames(), 64);
         assert!(blocked.retained_bytes() < 100_000);
         assert!(blocked.poll(15000).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_native_permit_preserves_queue_and_cached_plaintext_without_io() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization/OS facts only; no native physical bind or TLS handshake.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut frames = mock(Vec::new(), 1474);
+            frames.output.push_back((vec![0; 30], 0));
+            frames.input.extend_from_slice(&28u16.to_be_bytes());
+            frames.input.extend_from_slice(&[0; 28]);
+            frames.native = Some(permit.clone());
+            permit.close();
+            assert_eq!(
+                frames.poll(0).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                frames.enqueue(&[0; 28]).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(frames.queued_frames(), 1);
+            assert_eq!(frames.output.front().unwrap().1, 0);
+            assert_eq!(frames.input.len(), 30);
+            assert!(frames.io.writes.is_empty());
+            assert_eq!(frames.received_frames, 0);
+            assert_eq!(frames.sent_frames, 0);
+        });
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_control_rate_refusal_does_not_revoke_shared_permit() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic metadata only; the framing mock performs no native socket I/O.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut frames = mock(Vec::new(), 1474);
+            frames.native = Some(permit.clone());
+            for _ in 0..64 {
+                if permit.core().charge_control(1).is_err() {
+                    break;
+                }
+            }
+            assert_eq!(
+                frames.enqueue(&[0; 28]).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(frames.queued_frames(), 0);
+            assert!(permit.check().is_ok());
+        });
     }
     #[test]
     fn real_verified_tls_carries_mesh_boundaries() {

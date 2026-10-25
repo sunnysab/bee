@@ -1,4 +1,6 @@
-//! Crate-private, permit-checked UDP I/O; endpoint policy never grants Mesh identity.
+//! Crate-private, permit-checked native I/O; endpoint policy never grants Mesh identity.
+#[cfg(target_os = "linux")]
+pub(crate) mod tcp;
 use crate::permit::HostPermit;
 use mesh_core::native::{Interface, Protocol};
 use mesh_core::{Error, NodeId, Result};

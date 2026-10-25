@@ -1,0 +1,589 @@
+//! Linux TCP ownership boundary. No raw descriptor or unguarded stream escapes this module.
+use super::{Address, check_device, device_name, require, set_device};
+use crate::permit::HostPermit;
+use mesh_core::NodeId;
+use mesh_core::native::{ConnectionLease, Interface, Protocol};
+use std::io::{self, Read, Write};
+use std::mem::size_of;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
+
+fn denied(error: mesh_core::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
+}
+fn interface(permit: &HostPermit, local: SocketAddr) -> io::Result<&Interface> {
+    let index = permit
+        .core()
+        .check_bind(Protocol::Tcp, local)
+        .map_err(denied)?;
+    permit
+        .core()
+        .interfaces()
+        .iter()
+        .find(|interface| interface.index == index && interface.addresses.contains(&local.ip()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_INTERFACE_DENIED"))
+}
+fn tcp_fd(ipv6: bool) -> io::Result<OwnedFd> {
+    // SAFETY: socket has no pointer arguments; the fresh descriptor is adopted once.
+    let fd = unsafe {
+        libc::socket(
+            if ipv6 { libc::AF_INET6 } else { libc::AF_INET },
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh, uniquely owned socket descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let reuse: libc::c_int = 1;
+    // SAFETY: reuse is readable for its exact size; no SO_REUSEPORT sharing is enabled.
+    if unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            std::ptr::from_ref(&reuse).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if ipv6 {
+        let only: libc::c_int = 1;
+        // SAFETY: only is readable and the supplied length is its exact size.
+        if unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                std::ptr::from_ref(&only).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(fd)
+}
+fn option(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: value and length are writable, correctly sized output objects.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            name,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    require(
+        length as usize == size_of::<libc::c_int>(),
+        "NATIVE_SOCKET_OPTION",
+    )
+    .map_err(denied)?;
+    Ok(value)
+}
+fn check_bound(
+    permit: &HostPermit,
+    fd: RawFd,
+    actual: SocketAddr,
+    local: SocketAddr,
+) -> io::Result<()> {
+    permit.check().map_err(denied)?;
+    require(actual == local, "NATIVE_SOCKET_LOCAL").map_err(denied)?;
+    let interface = interface(permit, local)?;
+    check_device(
+        fd,
+        &device_name(&interface.name).map_err(denied)?,
+        interface.index,
+    )
+    .map_err(denied)?;
+    // SAFETY: these fcntl queries take no third argument and do not mutate fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_GETFD takes no third argument and fd remains owned by the caller.
+    let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || descriptor_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    require(
+        flags & libc::O_NONBLOCK != 0 && descriptor_flags & libc::FD_CLOEXEC != 0,
+        "NATIVE_SOCKET_FLAGS",
+    )
+    .map_err(denied)?;
+    if local.is_ipv6() {
+        require(
+            option(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)? == 1,
+            "NATIVE_SOCKET_V6ONLY",
+        )
+        .map_err(denied)?;
+    }
+    Ok(())
+}
+fn bind(permit: &HostPermit, local: SocketAddr) -> io::Result<OwnedFd> {
+    permit.check().map_err(denied)?;
+    let interface = interface(permit, local)?;
+    let fd = tcp_fd(local.is_ipv6())?;
+    set_device(
+        fd.as_raw_fd(),
+        &device_name(&interface.name).map_err(denied)?,
+        interface.index,
+    )
+    .map_err(denied)?;
+    let address = Address::new(local);
+    let (pointer, length) = address.parts();
+    // SAFETY: pointer refers to the live, correctly sized sockaddr of this socket's family.
+    if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+fn connect_wait(deadline: Instant, now: Instant) -> io::Result<libc::c_int> {
+    let left = deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "NATIVE_CONNECT_DEADLINE"))?;
+    Ok(left.min(Duration::from_millis(25)).as_millis() as libc::c_int)
+}
+
+pub(crate) struct GuardedTcp {
+    socket: Option<TcpStream>,
+    lease: Option<ConnectionLease>,
+    permit: HostPermit,
+    local: SocketAddr,
+    remote: SocketAddr,
+    peer: Option<NodeId>,
+}
+impl GuardedTcp {
+    pub(crate) fn connect(
+        permit: HostPermit,
+        local: SocketAddr,
+        peer: NodeId,
+        remote: SocketAddr,
+    ) -> io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        permit.check().map_err(denied)?;
+        permit
+            .core()
+            .check_peer(Protocol::Tcp, peer, remote)
+            .map_err(denied)?;
+        let lease = permit.core().acquire_connection().map_err(denied)?;
+        let socket = TcpStream::from(bind(&permit, local)?);
+        let result = (|| {
+            check_bound(&permit, socket.as_raw_fd(), socket.local_addr()?, local)?;
+            connect_wait(deadline, Instant::now())?;
+            let address = Address::new(remote);
+            let (pointer, length) = address.parts();
+            // SAFETY: pointer refers to a live sockaddr; the socket is owned and nonblocking.
+            if unsafe { libc::connect(socket.as_raw_fd(), pointer, length) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                    return Err(error);
+                }
+                loop {
+                    check_bound(&permit, socket.as_raw_fd(), socket.local_addr()?, local)?;
+                    permit
+                        .core()
+                        .check_peer(Protocol::Tcp, peer, remote)
+                        .map_err(denied)?;
+                    let timeout = connect_wait(deadline, Instant::now())?;
+                    let mut poll = libc::pollfd {
+                        fd: socket.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: poll points to one live pollfd and the wait is bounded.
+                    let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+                    if ready < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    connect_wait(deadline, Instant::now())?;
+                    if ready == 0 {
+                        continue;
+                    }
+                    let error = option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;
+                    if error != 0 {
+                        return Err(io::Error::from_raw_os_error(error));
+                    }
+                    break;
+                }
+            }
+            connect_wait(deadline, Instant::now())?;
+            let error = option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)?;
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // Ordinary connect failures release this socket/lease without revoking other users.
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                permit.close();
+            }
+            return Err(error);
+        }
+        let mut stream = Self {
+            socket: Some(socket),
+            lease: Some(lease),
+            permit,
+            local,
+            remote,
+            peer: Some(peer),
+        };
+        stream.check()?;
+        Ok(stream)
+    }
+    pub(crate) fn close(&mut self) {
+        self.socket.take();
+        self.lease.take();
+    }
+    pub(crate) fn check(&mut self) -> io::Result<()> {
+        if self.socket.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NATIVE_SOCKET_CLOSED",
+            ));
+        }
+        let result = (|| {
+            self.permit.check().map_err(denied)?;
+            let socket = self.socket.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "NATIVE_SOCKET_CLOSED")
+            })?;
+            check_bound(
+                &self.permit,
+                socket.as_raw_fd(),
+                socket.local_addr()?,
+                self.local,
+            )?;
+            require(socket.peer_addr()? == self.remote, "NATIVE_SOCKET_REMOTE").map_err(denied)?;
+            match self.peer {
+                Some(peer) => self
+                    .permit
+                    .core()
+                    .check_peer(Protocol::Tcp, peer, self.remote),
+                None => self
+                    .permit
+                    .core()
+                    .check_accept(Protocol::Tcp, self.local, self.remote)
+                    .map(|_| ()),
+            }
+            .map_err(denied)
+        })();
+        if result.is_err() {
+            self.permit.close();
+            self.close();
+        }
+        result
+    }
+    pub(crate) fn local_addr(&mut self) -> io::Result<SocketAddr> {
+        self.check()?;
+        Ok(self.local)
+    }
+    pub(crate) fn peer_addr(&mut self) -> io::Result<SocketAddr> {
+        self.check()?;
+        Ok(self.remote)
+    }
+    fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        if result.as_ref().is_err_and(|error| {
+            !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        }) {
+            self.close();
+        }
+        result
+    }
+}
+impl Read for GuardedTcp {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        let result = self.socket.as_mut().expect("checked socket").read(bytes);
+        let result = match result {
+            Ok(n) => self
+                .permit
+                .core()
+                .charge_bytes(n)
+                .map_err(denied)
+                .map(|()| n),
+            Err(error) => Err(error),
+        };
+        if matches!(result, Ok(0)) && !bytes.is_empty() {
+            self.close();
+        }
+        self.finish(result)
+    }
+}
+impl Write for GuardedTcp {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        // Reserve the complete attempt, including WouldBlock, just like native UDP.
+        let result = self
+            .permit
+            .core()
+            .charge_bytes(bytes.len())
+            .map_err(denied)
+            .and_then(|()| self.socket.as_mut().expect("checked socket").write(bytes));
+        self.finish(result)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
+        let result = self.socket.as_mut().expect("checked socket").flush();
+        self.finish(result)
+    }
+}
+
+pub(crate) struct GuardedListener {
+    socket: Option<TcpListener>,
+    permit: HostPermit,
+    local: SocketAddr,
+}
+impl GuardedListener {
+    pub(crate) fn bind(permit: HostPermit, local: SocketAddr) -> io::Result<Self> {
+        let fd = bind(&permit, local)?;
+        // SAFETY: fd is an owned, bound TCP socket; backlog is bounded by the shared lease limit.
+        if unsafe { libc::listen(fd.as_raw_fd(), 64) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut listener = Self {
+            socket: Some(TcpListener::from(fd)),
+            permit,
+            local,
+        };
+        listener.check()?;
+        Ok(listener)
+    }
+    fn check(&mut self) -> io::Result<()> {
+        if self.socket.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NATIVE_LISTENER_CLOSED",
+            ));
+        }
+        let result = (|| {
+            self.permit.check().map_err(denied)?;
+            let socket = self.socket.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "NATIVE_LISTENER_CLOSED")
+            })?;
+            check_bound(
+                &self.permit,
+                socket.as_raw_fd(),
+                socket.local_addr()?,
+                self.local,
+            )
+        })();
+        if result.is_err() {
+            self.permit.close();
+            self.socket.take();
+        }
+        result
+    }
+    pub(crate) fn accept(&mut self) -> io::Result<GuardedTcp> {
+        self.check()?;
+        let lease = self.permit.core().acquire_connection().map_err(denied)?;
+        // SAFETY: null address outputs are allowed; accept4 atomically installs both FD flags.
+        let fd = unsafe {
+            libc::accept4(
+                self.socket.as_ref().expect("checked listener").as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: accept4 returned a fresh, uniquely owned descriptor.
+        let socket = TcpStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let remote = socket.peer_addr()?;
+        // Check the real kernel source, not the destination allowlist or a caller-supplied peer.
+        self.permit
+            .core()
+            .check_accept(Protocol::Tcp, self.local, remote)
+            .map_err(denied)?;
+        let mut stream = GuardedTcp {
+            socket: Some(socket),
+            lease: Some(lease),
+            permit: self.permit.clone(),
+            local: self.local,
+            remote,
+            peer: None,
+        };
+        stream.check()?;
+        Ok(stream)
+    }
+    pub(crate) fn local_addr(&mut self) -> io::Result<SocketAddr> {
+        self.check()?;
+        Ok(self.local)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unbound_tcp_flags_v6only_and_missing_device_fail_closed() {
+        for ipv6 in [false, true] {
+            let fd = tcp_fd(ipv6).unwrap();
+            assert_eq!(
+                option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR).unwrap(),
+                1
+            );
+            // SAFETY: both queries have no pointer or third argument and fd is live.
+            assert_ne!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+                0
+            );
+            // SAFETY: F_GETFD has no third argument and does not mutate fd.
+            assert_ne!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+                0
+            );
+            if ipv6 {
+                assert_eq!(
+                    option(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY).unwrap(),
+                    1
+                );
+            }
+            assert!(check_device(fd.as_raw_fd(), &device_name("lo").unwrap(), 1).is_err());
+        }
+    }
+    #[test]
+    fn owned_stream_drop_and_close_release_the_shared_connection_slot() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic host facts only; the TCP descriptor stays unbound and never performs I/O.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut stream = GuardedTcp {
+                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                lease: Some(permit.core().acquire_connection().unwrap()),
+                permit: permit.clone(),
+                local: "192.0.2.1:49001".parse().unwrap(),
+                remote: "192.0.2.2:49000".parse().unwrap(),
+                peer: None,
+            };
+            let other = permit.core().acquire_connection().unwrap();
+            assert!(permit.core().acquire_connection().is_err());
+            stream.close();
+            assert!(stream.socket.is_none() && stream.lease.is_none());
+            stream.lease = Some(permit.core().acquire_connection().unwrap());
+            assert!(permit.core().acquire_connection().is_err());
+            drop(stream);
+            let _released = permit.core().acquire_connection().unwrap();
+            drop(other);
+        });
+    }
+    #[test]
+    fn every_raw_operation_closes_owned_socket_and_lease_on_revocation() {
+        for operation in 0..3 {
+            let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+            // Synthetic authorization only; a closed permit must reject before any socket I/O.
+            crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+                let permit = node.native.as_ref().unwrap().clone();
+                let mut stream = GuardedTcp {
+                    socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                    lease: Some(permit.core().acquire_connection().unwrap()),
+                    permit: permit.clone(),
+                    local: "192.0.2.1:49001".parse().unwrap(),
+                    remote: "192.0.2.2:49000".parse().unwrap(),
+                    peer: None,
+                };
+                permit.close();
+                let result = match operation {
+                    0 => stream.read(&mut [0; 1]).map(|_| ()),
+                    1 => stream.write(&[0]).map(|_| ()),
+                    _ => stream.flush(),
+                };
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                assert!(stream.socket.is_none() && stream.lease.is_none());
+            });
+        }
+    }
+    #[test]
+    fn ordinary_stream_close_does_not_revoke_other_permit_users() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization only; closing an unbound owned FD performs no packet I/O.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut stream = GuardedTcp {
+                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                lease: Some(permit.core().acquire_connection().unwrap()),
+                permit: permit.clone(),
+                local: "192.0.2.1:49001".parse().unwrap(),
+                remote: "192.0.2.2:49000".parse().unwrap(),
+                peer: None,
+            };
+            stream.close();
+            assert_eq!(
+                stream.read(&mut [0; 1]).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            assert!(permit.check().is_ok());
+            let _new_user = permit.core().acquire_connection().unwrap();
+        });
+    }
+    #[test]
+    fn fixed_listener_address_can_rebind_after_active_close() -> io::Result<()> {
+        let fd = tcp_fd(false)?;
+        let address = Address::new("127.0.0.1:0".parse().unwrap());
+        let (pointer, length) = address.parts();
+        // SAFETY: test-only loopback sockaddr is live; this does not use a native permit.
+        if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is an owned bound TCP socket and backlog is a small test constant.
+        if unsafe { libc::listen(fd.as_raw_fd(), 1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let listener = TcpListener::from(fd);
+        let address = listener.local_addr()?;
+        let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        let (mut server, _) = listener.accept()?;
+        client.set_read_timeout(Some(Duration::from_secs(1)))?;
+        server.set_nonblocking(false)?;
+        server.set_read_timeout(Some(Duration::from_secs(1)))?;
+        drop(listener);
+        server.shutdown(std::net::Shutdown::Write)?;
+        client.read_to_end(&mut Vec::new())?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        server.read_to_end(&mut Vec::new())?;
+        drop(server);
+        drop(client);
+        let fd = tcp_fd(false)?;
+        let address = Address::new(address);
+        let (pointer, length) = address.parts();
+        // SAFETY: rebinding only the exact loopback address owned by this test.
+        if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[test]
+    fn absolute_connect_deadline_never_renews_on_retry() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        assert_eq!(connect_wait(deadline, start).unwrap(), 25);
+        assert_eq!(
+            connect_wait(deadline, deadline - Duration::from_millis(7)).unwrap(),
+            7
+        );
+        assert_eq!(
+            connect_wait(deadline, deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(connect_wait(deadline, deadline + Duration::from_secs(1)).is_err());
+    }
+}
