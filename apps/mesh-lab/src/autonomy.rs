@@ -92,7 +92,11 @@ impl State {
         if permit.network_id() != network {
             return Err(Error::Invalid("NATIVE_NETWORK_DENIED"));
         }
-        Self::from_parts(Topology::new(network)?, Directory::new_native(permit)?)
+        // Gossip competes with peer ingress, authentication, paths and probes in one hard budget.
+        let background = u64::from(permit.control_objects_per_second() / 16);
+        let mut state = Self::from_parts(Topology::new(network)?, Directory::new_native(permit)?)?;
+        state.output = Bucket::new(background, background);
+        Ok(state)
     }
     fn from_parts(topology: Topology, directory: Directory) -> Result<Self> {
         Ok(Self {
@@ -1517,6 +1521,9 @@ pub(crate) mod native_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(crate) fn permit() -> NativePermit {
+        permit_with_control_rate(1)
+    }
+    fn permit_with_control_rate(rate: u16) -> NativePermit {
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1550,11 +1557,32 @@ pub(crate) mod native_tests {
             limits: Limits {
                 max_connections: 1,
                 max_bytes_per_second: 1024,
-                control_objects_per_second: 1,
+                control_objects_per_second: rate,
             },
             cleanup_id: [6; 16],
         };
         NativePermit::authorize(spec.clone(), &spec).unwrap()
+    }
+
+    #[test]
+    fn native_gossip_leaves_shared_control_capacity_for_auth_paths_and_probes() {
+        for rate in [1, 15, 16, 31, 32] {
+            let permit = permit_with_control_rate(rate);
+            let mut state = State::new_native([1; 32], permit).unwrap();
+            let gossip = usize::from(rate / 16);
+            assert!(state.output.take(gossip, 0));
+            assert!(
+                !state.output.take(1, 0),
+                "background burst consumed hard quota {rate}"
+            );
+            assert!(!state.output.take(1, 499));
+            if rate == 32 {
+                assert!(state.output.take(1, 500));
+                assert!(!state.output.take(1, 500));
+            }
+        }
+        let mut lab = State::new([1; 32], NetScope::LoopbackLab).unwrap();
+        assert!(lab.output.take(32, 0));
     }
 
     #[test]

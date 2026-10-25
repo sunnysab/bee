@@ -435,6 +435,10 @@ impl NativePermit {
     pub fn cleanup_id(&self) -> [u8; 16] {
         self.inner.spec.cleanup_id
     }
+    /// Immutable shared control ceiling; reading it does not spend or grant any I/O credit.
+    pub fn control_objects_per_second(&self) -> u16 {
+        self.inner.spec.limits.control_objects_per_second
+    }
     pub fn remaining(&self) -> Result<Duration> {
         let state = self.state()?;
         Ok((self.inner.deadline - state.last_tick)
