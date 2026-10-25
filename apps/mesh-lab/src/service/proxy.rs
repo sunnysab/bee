@@ -125,7 +125,9 @@ impl Node {
         backends.sort();
         backends.dedup();
         for peer in members.values() {
-            self.connect_mesh(*peer)?;
+            if *peer != self.id() {
+                self.connect_mesh(*peer)?;
+            }
         }
         Ok(Plan {
             listen: SocketAddr::new(vip, definition.virtual_port),

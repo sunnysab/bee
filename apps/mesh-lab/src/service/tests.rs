@@ -1336,6 +1336,26 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         .unwrap();
     assert_eq!(plan.object, object);
     assert_eq!(plan.backends.len(), 1);
+    // Local backends use the business namespace directly, never a self Mesh path.
+    let addresses = super::bridge::node_ips(target);
+    for ipv6 in [false, true] {
+        let plan = lab.nodes[2]
+            .service_proxy_plan(service, ipv6, WALL + 4, 4500)
+            .unwrap();
+        let address = if ipv6 { addresses.1 } else { addresses.0 };
+        assert_eq!(
+            plan.backends,
+            vec![std::net::SocketAddr::new(address, 8080)]
+        );
+    }
+    let local = lab.nodes[2]
+        .exposure_plan(lease.id, WALL + 4, 4500)
+        .unwrap();
+    assert_eq!(local.backends, plan.backends);
+    assert!(matches!(
+        lab.nodes[2].connect_mesh(target),
+        Err(Error::Invalid("BAD_ENDPOINT"))
+    ));
     let mut revoked = [0; 32];
     revoked[..16].copy_from_slice(&lease.id);
     lab.nodes[2]
