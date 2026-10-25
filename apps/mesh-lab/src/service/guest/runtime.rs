@@ -4,7 +4,7 @@ use super::super::{
     tcp,
 };
 use super::{bundle::Proof, mapping, network::Network};
-use crate::{identity, journal::Journal, stream::Framed, tun::Tun};
+use crate::{identity, journal::Journal, stream::Framed, tcp::Carrier, tun::Tun};
 use mesh_core::{
     Error, Result,
     control::{ControlSender, Payload},
@@ -49,7 +49,9 @@ fn bad() -> Error {
 struct Cap {
     proof: Proof,
     link: Link,
-    io: Framed<TcpStream>,
+    io: Option<Carrier>,
+    #[cfg(target_os = "linux")]
+    permit: Option<crate::permit::HostPermit>,
     ctx: VerifiedGuestContext,
     mapping: Mapping,
     handshake: [u8; 16],
@@ -79,6 +81,7 @@ impl Cap {
         }
         self.proxies.clear();
         let _ = self.link.close(env, &self.ctx, wall, now);
+        self.io.take();
         self.ready = false;
         let result = self
             .network
@@ -89,13 +92,33 @@ impl Cap {
         result?;
         Ok(())
     }
+    fn check_carrier(&mut self) -> Result<()> {
+        let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.permit {
+            let Carrier::Native { frames, .. } = io else {
+                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+            };
+            if !permit.shares_state(frames.permit()) {
+                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+            }
+            frames.check_live()?;
+        }
+        let _ = io;
+        Ok(())
+    }
     fn drain(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
+        self.check_carrier()?;
         for frame in self.link.drain_outgoing(env, &self.ctx, wall, now)? {
-            self.io.enqueue(&frame)?;
+            self.io
+                .as_mut()
+                .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
+                .enqueue(&frame)?;
         }
         Ok(())
     }
     fn refresh(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
+        self.check_carrier()?;
         self.ctx = self.proof.context(wall, now)?;
         self.link.tick(env, &self.ctx, wall, now)?;
         self.ready = self.link.ready(env, &self.ctx, wall, now)?;
@@ -108,6 +131,7 @@ impl Cap {
         now: u64,
         mut write: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
+        self.check_carrier()?;
         while let Some(packet) = self.link.peek_received(env, &self.ctx, wall, now)? {
             match write(packet) {
                 Ok(()) => {
@@ -130,7 +154,12 @@ impl Cap {
         if !self.deliver(env, wall, now, |packet| tun.write_packet(packet))? {
             return Ok(());
         }
-        for frame in self.io.poll(now)? {
+        for frame in self
+            .io
+            .as_mut()
+            .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
+            .poll(now)?
+        {
             match mesh_wire::classify(&frame) {
                 mesh_wire::FrameKind::Cookie => {
                     let retry = mesh_wire::cookie::Retry::decode(&frame)?;
@@ -228,7 +257,32 @@ pub fn create_key(network: &str, file: &Path) -> Result<()> {
         json!({"event":"guest_key","public":hex(&identity.public()),"guest":hex(&guest_id(network,&identity.public())),"authority_private_exported":false}),
     )
 }
+fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
+    if !native {
+        keys(value, &["bundle", "endpoint", "local_service", "backend"])?;
+        return Ok(None);
+    }
+    keys(
+        value,
+        &["bundle", "endpoint", "source", "local_service", "backend"],
+    )?;
+    let source: SocketAddr = text(value, "source")?.parse().map_err(|_| bad())?;
+    if source.ip().is_unspecified() || matches!(source.port(), 0 | 47818) {
+        return Err(Error::Invalid("GUEST_EXACT_NATIVE_SOURCE_REQUIRED"));
+    }
+    Ok(Some(source))
+}
+
 pub fn run(path: &Path) -> Result<()> {
+    run_inner(path, None)
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_native(path: &Path, permit_path: &Path) -> Result<()> {
+    run_inner(path, Some(permit_path))
+}
+
+fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value = serde_json::from_slice(&protected(path, 64 * 1024)?).map_err(|_| bad())?;
     keys(
         &cfg,
@@ -246,6 +300,14 @@ pub fn run(path: &Path) -> Result<()> {
     )?;
     let identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let network = decode::<32>(text(&cfg, "network")?)?;
+    #[cfg(target_os = "linux")]
+    let permit = permit_path
+        .map(|path| crate::permit::load(path, network, identity.id()))
+        .transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    if permit_path.is_some() {
+        return Err(Error::Invalid("NATIVE_LINUX_REQUIRED"));
+    }
     let roots = cfg
         .get("roots")
         .and_then(Value::as_array)
@@ -287,7 +349,7 @@ pub fn run(path: &Path) -> Result<()> {
     let mut current = None;
     for value in values {
         let result = (|| -> Result<Cap> {
-            keys(value, &["bundle", "endpoint", "local_service", "backend"])?;
+            let source = cap_source(value, permit_path.is_some())?;
             let mut proof = Proof::read(
                 value.get("bundle").ok_or_else(bad)?,
                 network,
@@ -347,44 +409,86 @@ pub fn run(path: &Path) -> Result<()> {
                 return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
             }
             let endpoint: SocketAddr = text(value, "endpoint")?.parse().map_err(|_| bad())?;
-            if !endpoint.ip().is_loopback() || matches!(endpoint.port(), 0 | 47818) {
+            if matches!(endpoint.port(), 0 | 47818)
+                || (permit_path.is_none() && !endpoint.ip().is_loopback())
+            {
                 return Err(Error::Invalid("M6_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
             }
-            let network = Network::open(pid, inode, mapping, Endpoint::Guest)?;
-            let socket = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))?;
+            #[cfg(target_os = "linux")]
+            let connecting_permit = permit.clone();
+            let peer = ctx.member_id();
+            let connect_now = start.elapsed().as_millis() as u64;
+            // Bounded setup runs off-thread so live caps keep their original deadlines.
+            let (network, io) = std::thread::scope(|scope| -> Result<(Network, Carrier)> {
+                let connecting = scope.spawn(move || -> Result<(Network, Carrier)> {
+                    let network = Network::open(pid, inode, mapping, Endpoint::Guest)?;
+                    #[cfg(target_os = "linux")]
+                    if let Some(permit) = connecting_permit {
+                        let mut frames = crate::stream::native_client(
+                            &permit,
+                            source.ok_or_else(bad)?,
+                            peer,
+                            endpoint,
+                            connect_now,
+                        )?;
+                        let local = frames.local_addr()?;
+                        let remote = frames.peer_addr()?;
+                        return Ok((
+                            network,
+                            Carrier::Native {
+                                frames,
+                                local,
+                                remote,
+                            },
+                        ));
+                    }
+                    let _ = (source, peer);
+                    let socket = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))?;
+                    Ok((network, Carrier::Lab(Framed::guest(socket, connect_now)?)))
+                });
+                while !connecting.is_finished() {
+                    let now = start.elapsed().as_millis() as u64;
+                    let wall = wall()?;
+                    poll_caps(&mut caps, |cap| {
+                        if cap
+                            .poll(
+                                &mut env(&identity, &mut sender, &mut labels),
+                                &mut tun,
+                                wall,
+                                now,
+                            )
+                            .is_err()
+                        {
+                            cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                connecting
+                    .join()
+                    .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?
+            })?;
             let now = start.elapsed().as_millis() as u64;
             let current_wall = wall()?;
             let ctx = proof.context(current_wall, now)?;
-            let mut io = Framed::guest(socket, now)?;
-            let mut link = Link::initiate(
+            let link = Link::initiate(
                 &mut env(&identity, &mut sender, &mut labels),
                 &ctx,
                 proof.admission()?,
                 current_wall,
                 now,
             )?;
-            let frames = link.drain_outgoing(
-                &mut env(&identity, &mut sender, &mut labels),
-                &ctx,
-                current_wall,
-                now,
-            )?;
-            let first = frames.first().ok_or_else(bad)?;
-            let parsed = mesh_wire::envelope::SignedFrame::decode(first, 1472)?;
-            let (signal, _) = mesh_wire::guest::decode_signal(parsed.payload)?;
-            let Payload::Signal { id: handshake, .. } = signal else {
-                return Err(bad());
-            };
-            for frame in frames {
-                io.enqueue(&frame)?;
-            }
-            Ok(Cap {
+            let mut cap = Cap {
                 proof,
                 link,
-                io,
+                io: Some(io),
+                #[cfg(target_os = "linux")]
+                permit: permit.clone(),
                 ctx,
                 mapping,
-                handshake,
+                handshake: [0; 16],
                 retry: 0,
                 ready: false,
                 started: now,
@@ -392,7 +496,38 @@ pub fn run(path: &Path) -> Result<()> {
                 proxies: BTreeMap::new(),
                 network: Some(network),
                 backpressure_drops: 0,
-            })
+            };
+            let initialized = (|| -> Result<()> {
+                let frames = cap.link.drain_outgoing(
+                    &mut env(&identity, &mut sender, &mut labels),
+                    &cap.ctx,
+                    current_wall,
+                    now,
+                )?;
+                let first = frames.first().ok_or_else(bad)?;
+                let parsed = mesh_wire::envelope::SignedFrame::decode(first, 1472)?;
+                let (signal, _) = mesh_wire::guest::decode_signal(parsed.payload)?;
+                let Payload::Signal { id: handshake, .. } = signal else {
+                    return Err(bad());
+                };
+                cap.handshake = handshake;
+                for frame in frames {
+                    cap.io
+                        .as_mut()
+                        .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
+                        .enqueue(&frame)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = initialized {
+                cap.close(
+                    &mut env(&identity, &mut sender, &mut labels),
+                    current_wall,
+                    now,
+                )?;
+                return Err(error);
+            }
+            Ok(cap)
         })();
         match result {
             Ok(cap) => caps.push(cap),
@@ -434,7 +569,11 @@ pub fn run(path: &Path) -> Result<()> {
                     .iter_mut()
                     .find(|cap| cap.ready && selected(cap.mapping, &packet))
                 {
-                    if cap.io.queued_frames() >= crate::stream::GUEST_DATA_QUEUE {
+                    if cap
+                        .io
+                        .as_ref()
+                        .is_some_and(|io| io.queued_frames() >= crate::stream::GUEST_DATA_QUEUE)
+                    {
                         cap.backpressure_drops = cap.backpressure_drops.saturating_add(1);
                         continue;
                     }
@@ -542,6 +681,29 @@ pub fn run(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn source_is_explicit_and_exclusive_to_native_scope() {
+        let mut value = json!({"bundle":{}, "endpoint":"192.0.2.2:49001"});
+        assert_eq!(cap_source(&value, false).unwrap(), None);
+        assert!(cap_source(&value, true).is_err());
+        value["source"] = json!("192.0.2.1:49002");
+        assert!(cap_source(&value, false).is_err());
+        assert_eq!(
+            cap_source(&value, true).unwrap(),
+            Some("192.0.2.1:49002".parse().unwrap())
+        );
+        for source in [
+            "192.0.2.1:0",
+            "192.0.2.1:47818",
+            "0.0.0.0:49002",
+            "[::]:49002",
+            "192.0.2.1",
+        ] {
+            value["source"] = json!(source);
+            assert!(cap_source(&value, true).is_err(), "accepted {source}");
+        }
+    }
     #[test]
     fn first_close_error_leaves_every_cap_for_explicit_final_cleanup() {
         let mut caps = vec![0, 1, 2];

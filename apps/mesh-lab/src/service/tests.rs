@@ -1833,6 +1833,35 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     assert_eq!(lab.nodes[1].trust.members.len(), original_members);
     assert_eq!(lab.nodes[1].session_count(), original_sessions);
     assert!(!lab.nodes[1].trust.members.contains_key(&guest.id()));
+    // Inject the typed rejection at the accept boundary; this is not native-I/O evidence.
+    let listen = host.address().unwrap();
+    let before_labels: Vec<_> = lab.nodes[1]
+        .paths
+        .labels
+        .bindings()
+        .map(|(id, binding)| (id, binding.path, binding.state))
+        .collect();
+    assert!(!before_labels.is_empty());
+    let mut rejected = 0;
+    host.accept_clients(&mut lab.nodes[1], wall, now, |_, _| {
+        rejected += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into())
+    })
+    .unwrap();
+    assert_eq!(
+        rejected, 4,
+        "refused sockets cannot cause an unbounded accept loop"
+    );
+    assert_eq!(host.address().unwrap(), listen);
+    assert_eq!(host.bindings().len(), 1);
+    let after_labels: Vec<_> = lab.nodes[1]
+        .paths
+        .labels
+        .bindings()
+        .map(|(id, binding)| (id, binding.path, binding.state))
+        .collect();
+    assert_eq!(before_labels, after_labels);
+    // Following authenticated business DATA must still traverse the original client.
     let mut syn = vec![0; 40];
     syn[0] = 0x45;
     syn[2..4].copy_from_slice(&40u16.to_be_bytes());

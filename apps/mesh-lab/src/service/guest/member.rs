@@ -38,6 +38,12 @@ impl Member {
         pid: u32,
         inode: u64,
     ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let host = match &node.native {
+            Some(permit) => Host::bind_native(node, permit, bind, path, initialize)?,
+            None => Host::bind(bind, path, node.trust.network, node.id(), initialize)?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let host = Host::bind(bind, path, node.trust.network, node.id(), initialize)?;
         Ok(Self {
             host,
@@ -178,7 +184,8 @@ mod tests {
     fn failed_renewal_removes_proxy_and_releases_listener() -> io::Result<()> {
         let backend = TcpListener::bind("127.0.0.1:0")?;
         let backend_addr = backend.local_addr()?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        // Keep release/rebind checks off the default loopback source address.
+        let listener = TcpListener::bind("127.0.0.3:0")?;
         let address = listener.local_addr()?;
         let proxy = tcp::Proxy::start(listener, Default::default())?;
         mapping::renew(&proxy, backend_addr).unwrap();

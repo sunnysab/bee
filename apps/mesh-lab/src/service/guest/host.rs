@@ -1,6 +1,6 @@
-//! Loopback-only Guest TCP consumer. Call `close` before dropping the host so owned labels retire.
+//! Guest TCP consumer. Call `close` before dropping the host so owned labels retire.
 use super::budget::Ledger;
-use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed};
+use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
 use mesh_core::{
     Error, NetworkId, NodeId, Result,
     control::{Payload, SessionMode},
@@ -16,7 +16,7 @@ use mesh_wire::{FrameKind, classify};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::ErrorKind,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     path::Path,
 };
 
@@ -77,13 +77,7 @@ impl Active {
         self.binding.rate = self.context.rate_share();
         Ok(())
     }
-    fn drain(
-        &mut self,
-        node: &mut Node,
-        io: &mut Framed<TcpStream>,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn drain(&mut self, node: &mut Node, io: &mut Carrier, wall: u64, now: u64) -> Result<()> {
         for frame in self
             .link
             .drain_outgoing(&mut env(node), &self.context, wall, now)?
@@ -94,7 +88,7 @@ impl Active {
     }
 }
 struct Client {
-    io: Framed<TcpStream>,
+    io: Carrier,
     peer: SocketAddr,
     accepted: u64,
     active: Option<Active>,
@@ -104,8 +98,15 @@ struct Rate {
     bucket: Bucket,
 }
 
+enum Listener {
+    Lab(TcpListener),
+    #[cfg(target_os = "linux")]
+    Native(crate::stream::NativeTcpListener),
+}
+
 pub(crate) struct Host {
-    listener: TcpListener,
+    listener: Option<Listener>,
+    address: SocketAddr,
     clients: Vec<Client>,
     budget: Ledger,
     data_input: Bucket,
@@ -200,9 +201,67 @@ impl Host {
             return Err(Error::Invalid("M6_GUEST_RESERVED_PORT"));
         }
         listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        Self::open(
+            Listener::Lab(listener),
+            address,
+            path,
+            network,
+            owner,
+            initialize,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_native(
+        node: &Node,
+        permit: &crate::permit::HostPermit,
+        bind: SocketAddr,
+        path: &Path,
+        initialize: bool,
+    ) -> Result<Self> {
+        Self::native_context(node, permit)?;
+        if matches!(bind.port(), 0 | 47818) {
+            return Err(Error::Invalid("M6_GUEST_RESERVED_PORT"));
+        }
+        let mut listener = crate::stream::native_listener(permit, bind)?;
+        let address = listener.local_addr()?;
+        Self::open(
+            Listener::Native(listener),
+            address,
+            path,
+            node.trust.network,
+            node.id(),
+            initialize,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_context(node: &Node, permit: &crate::permit::HostPermit) -> Result<()> {
+        if !node
+            .native
+            .as_ref()
+            .is_some_and(|native| native.shares_state(permit))
+            || permit.network_id() != node.trust.network
+            || permit.local_node_id() != node.id()
+        {
+            return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+        }
+        permit.check()
+    }
+
+    fn open(
+        listener: Listener,
+        address: SocketAddr,
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        initialize: bool,
+    ) -> Result<Self> {
         let budget = Ledger::open(path, network, owner, initialize)?;
         Ok(Self {
-            listener,
+            listener: Some(listener),
+            address,
             clients: Vec::new(),
             budget,
             data_input: Bucket::new(4096, 4096),
@@ -216,7 +275,10 @@ impl Host {
     }
 
     pub(crate) fn address(&self) -> Result<SocketAddr> {
-        Ok(self.listener.local_addr()?)
+        if self.closed {
+            return Err(Error::Invalid("GUEST_HOST_CLOSED"));
+        }
+        Ok(self.address)
     }
     pub(crate) fn diagnostics(&self) -> (usize, u64, Option<&str>) {
         (
@@ -410,6 +472,102 @@ impl Host {
         active.drain(node, &mut client.io, wall, now)
     }
 
+    fn check(&mut self, node: &Node) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        match self.listener.as_mut() {
+            Some(Listener::Native(listener)) => {
+                Self::native_context(node, listener.permit())?;
+                listener.local_addr()?;
+            }
+            _ if node.native.is_some() => {
+                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+            }
+            _ => {}
+        }
+        let _ = node;
+        Ok(())
+    }
+
+    fn check_client(&self, client: &mut Client) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(Listener::Native(listener)) = &self.listener {
+            let Carrier::Native { frames, .. } = &mut client.io else {
+                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+            };
+            if !listener.permit().shares_state(frames.permit()) {
+                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+            }
+            frames.check_live()?;
+        }
+        let _ = client;
+        Ok(())
+    }
+
+    fn accept(&mut self, now: u64) -> Result<(Carrier, SocketAddr)> {
+        match self
+            .listener
+            .as_mut()
+            .ok_or(Error::Invalid("GUEST_HOST_CLOSED"))?
+        {
+            Listener::Lab(listener) => {
+                let (socket, peer) = listener.accept()?;
+                Ok((Carrier::Lab(Framed::guest(socket, now)?), peer))
+            }
+            #[cfg(target_os = "linux")]
+            Listener::Native(listener) => {
+                let mut frames = listener.accept(now)?;
+                let local = frames.local_addr()?;
+                let remote = frames.peer_addr()?;
+                Ok((
+                    Carrier::Native {
+                        frames,
+                        local,
+                        remote,
+                    },
+                    remote,
+                ))
+            }
+        }
+    }
+
+    pub(in crate::service) fn accept_clients(
+        &mut self,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+        mut accept: impl FnMut(&mut Self, u64) -> Result<(Carrier, SocketAddr)>,
+    ) -> Result<()> {
+        for _ in 0..4 {
+            if self.clients.len() >= CLIENTS {
+                break;
+            }
+            match accept(self, now) {
+                Ok((io, peer)) => self.clients.push(Client {
+                    io,
+                    peer,
+                    accepted: now,
+                    active: None,
+                }),
+                Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    self.close(node, wall, now);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn poll(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         if self.closed {
             return Err(Error::Invalid("GUEST_HOST_CLOSED"));
@@ -418,25 +576,11 @@ impl Host {
             self.close(node, wall, now);
             return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
         }
-        for _ in 0..4 {
-            if self.clients.len() >= CLIENTS {
-                break;
-            }
-            match self.listener.accept() {
-                Ok((socket, peer)) => {
-                    if let Ok(io) = Framed::guest(socket, now) {
-                        self.clients.push(Client {
-                            io,
-                            peer,
-                            accepted: now,
-                            active: None,
-                        });
-                    }
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
-            }
+        if let Err(error) = self.check(node) {
+            self.close(node, wall, now);
+            return Err(error);
         }
+        self.accept_clients(node, wall, now, Self::accept)?;
         // Remove the current client while operating so total_flows excludes exactly that link.
         // Duplicates may remove other clients; process each surviving socket at most once.
         let peers: Vec<_> = self.clients.iter().map(|client| client.peer).collect();
@@ -446,6 +590,7 @@ impl Host {
             };
             let mut client = self.clients.remove(index);
             let result = (|| {
+                self.check_client(&mut client)?;
                 if let Some(active) = &mut client.active {
                     active.refresh(node, wall, now)?;
                     if !active.ready && now.saturating_sub(active.started) >= DEADLINE {
@@ -488,6 +633,10 @@ impl Host {
             self.close(node, wall, now);
             return Err(Error::Invalid("GUEST_HOST_UNAVAILABLE"));
         }
+        if let Err(error) = self.check(node) {
+            self.close(node, wall, now);
+            return Err(error);
+        }
         let Some(index) = self.clients.iter().position(|client| {
             client
                 .active
@@ -498,6 +647,7 @@ impl Host {
         };
         let mut client = self.clients.remove(index);
         let result = (|| {
+            self.check_client(&mut client)?;
             let active = client.active.as_mut().expect("selected link");
             active.refresh(node, wall, now)?;
             if client.io.queued_frames() >= crate::stream::GUEST_DATA_QUEUE {
@@ -536,10 +686,32 @@ impl Host {
 
     /// The nonblocking sink must accept a whole IP before it is removed from this queue.
     pub(crate) fn deliver(&mut self, mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if self.closed {
+            return Err(Error::Invalid("GUEST_HOST_CLOSED"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(Listener::Native(listener)) = &mut self.listener {
+            listener.local_addr()?;
+        }
         for _ in 0..CLIENTS {
-            let Some((_, packet)) = self.received.front() else {
+            let Some((key, _)) = self.received.front() else {
                 break;
             };
+            let key = *key;
+            let Some(index) = self.clients.iter().position(|client| {
+                client
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.key() == key)
+            }) else {
+                self.received.pop_front();
+                continue;
+            };
+            let mut client = self.clients.remove(index);
+            let checked = self.check_client(&mut client);
+            self.clients.insert(index, client);
+            checked?;
+            let (_, packet) = self.received.front().expect("checked queued packet");
             match write(packet) {
                 Ok(()) => {
                     self.received.pop_front();
@@ -578,6 +750,7 @@ impl Host {
             self.retire(&mut client, node, wall, now);
         }
         self.received.clear();
+        self.listener.take();
         self.closed = true;
     }
 }
@@ -585,6 +758,86 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_bind_rejects_native_addresses_before_opening_a_ledger() {
+        for address in [
+            "192.0.2.1:49001",
+            "0.0.0.0:49001",
+            "[::]:49001",
+            "127.0.0.1:47818",
+        ] {
+            assert!(matches!(
+                Host::bind(
+                    address.parse().unwrap(),
+                    Path::new("unused-budget"),
+                    [1; 32],
+                    [2; 32],
+                    true
+                ),
+                Err(Error::Invalid("M6_GUEST_LOOPBACK_BIND_REQUIRED"))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_context_requires_the_nodes_shared_capability() {
+        let mut nodes = crate::experiment::setup_hop(2, &[], false).unwrap();
+        let mut second = nodes.remove(1);
+        let unrelated = crate::permit::tests::with_synthetic_native(&mut second, &[], |second| {
+            second.native.as_ref().unwrap().clone()
+        });
+        assert!(Host::native_context(&nodes[0], &unrelated).is_err());
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            assert!(Host::native_context(node, &permit).is_ok());
+            assert!(Host::native_context(node, &unrelated).is_err());
+            let network = node.trust.network;
+            node.trust.network = [0; 32];
+            assert!(Host::native_context(node, &permit).is_err());
+            node.trust.network = network;
+            permit.close();
+            assert!(Host::native_context(node, &permit).is_err());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn switching_a_lab_host_to_native_retires_cached_delivery_and_listener() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "guest-host-{:x?}",
+            mesh_core::random::<16>().unwrap()
+        ));
+        // Keep release/rebind checks off the default loopback source address.
+        let mut host = Host::bind(
+            "127.0.0.2:0".parse().unwrap(),
+            &path,
+            nodes[0].trust.network,
+            nodes[0].id(),
+            true,
+        )
+        .unwrap();
+        let address = host.address().unwrap();
+        host.received.push_back((([1; 32], 0), vec![1; 20]));
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            assert!(host.poll(node, 1000, 0).is_err());
+            let mut delivered = false;
+            assert!(
+                host.deliver(|_| {
+                    delivered = true;
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert!(!delivered);
+            assert!(host.received.is_empty());
+            let _released = TcpListener::bind(address).unwrap();
+        });
+        drop(host);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn selects_only_the_member_to_guest_pair() {

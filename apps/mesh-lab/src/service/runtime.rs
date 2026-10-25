@@ -232,9 +232,9 @@ fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
     }
 }
 
-/// TCP, Guest and Exposure have no native-permit consumer yet; the native entry refuses them.
-fn refuse_native_consumers(guest_bind: bool, exposure_enabled: bool) -> Result<()> {
-    if guest_bind || exposure_enabled {
+/// Exposure still has no native-permit consumer; native Guest checks its own shared capability.
+fn refuse_native_consumers(exposure_enabled: bool) -> Result<()> {
+    if exposure_enabled {
         return Err(Error::Invalid("M6_NATIVE_CONSUMER_NOT_ENABLED"));
     }
     Ok(())
@@ -276,7 +276,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         _ => return Err(bad()),
     };
     if permit_path.is_some() {
-        refuse_native_consumers(cfg.get("guest_bind").is_some(), exposure_enabled)?;
+        refuse_native_consumers(exposure_enabled)?;
     }
     let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
@@ -554,12 +554,9 @@ mod tests {
         assert!(entry_scope(true, "").is_err());
     }
     #[test]
-    fn native_entry_refuses_consumers_without_a_permit_path() {
-        assert!(refuse_native_consumers(false, false).is_ok());
-        // Neither consumer has a native-permit implementation yet.
-        assert!(refuse_native_consumers(true, false).is_err());
-        assert!(refuse_native_consumers(false, true).is_err());
-        assert!(refuse_native_consumers(true, true).is_err());
+    fn native_entry_refuses_unwired_exposure() {
+        assert!(refuse_native_consumers(false).is_ok());
+        assert!(refuse_native_consumers(true).is_err());
     }
     struct Dir(PathBuf);
     impl Dir {

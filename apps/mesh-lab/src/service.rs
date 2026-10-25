@@ -3,7 +3,9 @@ pub mod bridge;
 pub mod exposure;
 pub mod fixture;
 mod guest;
-pub use guest::runtime::{create_key as create_guest_key, run as run_guest};
+pub use guest::runtime::{
+    create_key as create_guest_key, run as run_guest, run_native as run_native_guest,
+};
 pub mod guest_admission;
 pub mod proxy;
 mod registry;

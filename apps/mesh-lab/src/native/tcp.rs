@@ -12,6 +12,14 @@ use std::time::{Duration, Instant};
 fn denied(error: mesh_core::Error) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
 }
+// Only this exact policy rejection belongs to the accepted connection, not the listener.
+fn accept_error(error: mesh_core::Error) -> io::Error {
+    if matches!(error, mesh_core::Error::Invalid("NATIVE_ACCEPT_DENIED")) {
+        io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string())
+    } else {
+        denied(error)
+    }
+}
 fn interface(permit: &HostPermit, local: SocketAddr, outbound: bool) -> io::Result<&Interface> {
     let index = if outbound {
         permit.core().check_outbound_source(Protocol::Tcp, local)
@@ -438,12 +446,14 @@ impl GuardedListener {
         }
         // SAFETY: accept4 returned a fresh, uniquely owned descriptor.
         let socket = TcpStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
-        let remote = socket.peer_addr()?;
+        let remote = socket
+            .peer_addr()
+            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionAborted, error))?;
         // Check the real kernel source, not the destination allowlist or a caller-supplied peer.
         self.permit
             .core()
             .check_accept(Protocol::Tcp, self.local, remote)
-            .map_err(denied)?;
+            .map_err(accept_error)?;
         let mut stream = GuardedTcp {
             socket: Some(socket),
             lease: Some(lease),
@@ -617,6 +627,40 @@ mod tests {
             drop(first);
             let _available = inbound_lease(&permit).unwrap();
             drop(second);
+        });
+    }
+    #[test]
+    fn rejected_source_is_connection_local_but_revocation_is_not() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic policy only; no physical listener, network or device admission is exercised.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let existing = inbound_lease(&permit).unwrap();
+            let local = "192.0.2.1:49001".parse().unwrap();
+            let denied_source = "198.51.100.1:50001".parse().unwrap();
+            let error = permit
+                .core()
+                .check_accept(Protocol::Tcp, local, denied_source)
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                mesh_core::Error::Invalid("NATIVE_ACCEPT_DENIED")
+            ));
+            assert_eq!(accept_error(error).kind(), io::ErrorKind::ConnectionAborted);
+            assert!(permit.check().is_ok());
+            let _next = inbound_lease(&permit).unwrap();
+            permit.close();
+            assert_eq!(
+                accept_error(
+                    permit
+                        .core()
+                        .check_accept(Protocol::Tcp, local, denied_source)
+                        .unwrap_err()
+                )
+                .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            drop(existing);
         });
     }
     #[test]
