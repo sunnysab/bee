@@ -14,6 +14,12 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
+type Owned = ([u8; 32], usize);
+
+/// A binding accepted after the pre-configuration snapshot has no owned addresses yet.
+fn servable(configured: &BTreeSet<Owned>, owned: Owned) -> bool {
+    configured.contains(&owned)
+}
 
 fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
     if mapping::renew(entry.get(), backend).is_err() {
@@ -27,7 +33,7 @@ pub(in crate::service) struct Member {
     inode: u64,
     proxies: BTreeMap<Key, tcp::Proxy>,
     next: u64,
-    networks: BTreeMap<([u8; 32], usize), Network>,
+    networks: BTreeMap<Owned, Network>,
 }
 impl Member {
     pub fn open(
@@ -102,10 +108,16 @@ impl Member {
         }
         self.next = now.saturating_add(100);
         let bindings = self.host.bindings();
+        let configured: BTreeSet<Owned> = self.networks.keys().copied().collect();
         let mut valid = BTreeSet::new();
         let (node4, node6) = node_ips(node.id());
         for binding in &bindings {
             if binding.cap.direction != 2 {
+                continue;
+            }
+            let owned = (binding.grant, binding.index);
+            // Deferred keys stay out of `valid`, so a late binding cannot adopt or keep a proxy.
+            if !servable(&configured, owned) {
                 continue;
             }
             for v6 in [false, true] {
@@ -230,5 +242,15 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
         Ok(())
+    }
+
+    #[test]
+    fn late_binding_defers_its_proxy_until_the_owned_network_exists() {
+        let late = ([3; 32], 0);
+        let mut configured = BTreeSet::new();
+        assert!(!servable(&configured, late));
+        configured.insert(late);
+        assert!(servable(&configured, late));
+        assert!(!servable(&configured, ([4; 32], 0)));
     }
 }
