@@ -166,6 +166,37 @@ fn connect_wait(deadline: Instant, now: Instant) -> io::Result<libc::c_int> {
     Ok(left.min(Duration::from_millis(25)).as_millis() as libc::c_int)
 }
 
+/// Why a guarded stream failed revalidation. Only a peer that the kernel already reports as
+/// gone is an ordinary carrier outcome; guard, device or tuple failures revoke the capability.
+enum Failure {
+    Carrier(io::Error),
+    Revoked(io::Error),
+}
+/// A reset can surface as ENOTCONN from peer_addr while the local endpoint, device and permit
+/// stay valid, so only that errno is carrier-local here; a changed peer still revokes.
+fn peer_boundary(socket: &TcpStream, remote: SocketAddr) -> Result<(), Failure> {
+    match socket.peer_addr() {
+        Ok(actual) if actual == remote => Ok(()),
+        Ok(_) => Err(Failure::Revoked(denied(mesh_core::Error::Invalid(
+            "NATIVE_SOCKET_REMOTE",
+        )))),
+        // shortcut: only the kernel's ENOTCONN peer loss is carrier-local, widen if it changes
+        Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => Err(Failure::Carrier(error)),
+        Err(error) => Err(Failure::Revoked(error)),
+    }
+}
+/// Applies a revalidation failure: only a revoked guard closes the shared capability, so an
+/// ordinary reset ends this carrier alone and leaves other holders working.
+fn settle(permit: &HostPermit, failure: Failure) -> io::Error {
+    match failure {
+        Failure::Carrier(error) => error,
+        Failure::Revoked(error) => {
+            permit.close();
+            error
+        }
+    }
+}
+
 pub(crate) struct GuardedTcp {
     socket: Option<TcpStream>,
     lease: Option<ConnectionLease>,
@@ -281,18 +312,24 @@ impl GuardedTcp {
             ));
         }
         let result = (|| {
-            self.permit.check().map_err(denied)?;
+            self.permit
+                .check()
+                .map_err(|error| Failure::Revoked(denied(error)))?;
             let socket = self.socket.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "NATIVE_SOCKET_CLOSED")
+                Failure::Carrier(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "NATIVE_SOCKET_CLOSED",
+                ))
             })?;
             check_bound(
                 &self.permit,
                 socket.as_raw_fd(),
-                socket.local_addr()?,
+                socket.local_addr().map_err(Failure::Revoked)?,
                 self.local,
                 self.peer.is_some(),
-            )?;
-            require(socket.peer_addr()? == self.remote, "NATIVE_SOCKET_REMOTE").map_err(denied)?;
+            )
+            .map_err(Failure::Revoked)?;
+            peer_boundary(socket, self.remote)?;
             match self.peer {
                 Some(peer) => self
                     .permit
@@ -304,13 +341,16 @@ impl GuardedTcp {
                     .check_accept(Protocol::Tcp, self.local, self.remote)
                     .map(|_| ()),
             }
-            .map_err(denied)
+            .map_err(|error| Failure::Revoked(denied(error)))
         })();
-        if result.is_err() {
-            self.permit.close();
-            self.close();
+        match result {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let error = settle(&self.permit, failure);
+                self.close();
+                Err(error)
+            }
         }
-        result
     }
     pub(crate) fn local_addr(&mut self) -> io::Result<SocketAddr> {
         self.check()?;
@@ -477,6 +517,90 @@ impl GuardedListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Returns a loopback stream whose peer closed with SO_LINGER=0, so the kernel has already
+    /// reported the reset. Metadata only: no native permit, device or namespace is involved.
+    fn reset_peer() -> io::Result<(TcpStream, SocketAddr)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let (server, _) = listener.accept()?;
+        drop(listener);
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: linger is readable for its exact size and fd is live until the drop below.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    server.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    std::ptr::from_ref(&linger).cast(),
+                    size_of::<libc::linger>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        drop(server);
+        // Drain until the reset surfaces, so peer_addr reports the loss when classified.
+        let mut byte = [0u8; 1];
+        loop {
+            match client.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        Ok((client, address))
+    }
+    #[test]
+    fn peer_stage_compares_the_live_tuple_exactly() {
+        // Metadata only: a fresh loopback pair, no native permit, device or namespace.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        assert!(peer_boundary(&client, address).is_ok());
+        // A different peer address is a guard failure, never an ordinary carrier end.
+        let other: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(matches!(
+            peer_boundary(&client, other),
+            Err(Failure::Revoked(_))
+        ));
+    }
+    #[test]
+    fn loopback_reset_only_ends_its_own_carrier() {
+        // Real loopback RST metadata only: no native permit, device or namespace is used here.
+        // The probe in docs/evidence records the same shape: local_addr unchanged, peer ENOTCONN.
+        let (client, remote) = reset_peer().unwrap();
+        let failure = match peer_boundary(&client, remote) {
+            Err(Failure::Carrier(error)) => error,
+            Err(Failure::Revoked(error)) => panic!("a reset peer must not revoke: {error}"),
+            Ok(()) => panic!("a reset peer must not still compare equal"),
+        };
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization only; the metadata stages above and below do all the work.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let slot = permit.core().acquire_connection().unwrap();
+            let error = settle(&permit, Failure::Carrier(failure));
+            assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
+            // The old code closed the permit here, so other holders kept no capacity at all.
+            assert!(permit.check().is_ok());
+            let _other = permit.core().acquire_connection().unwrap();
+            drop(slot);
+            // A changed peer still revokes every holder, not just this carrier.
+            let holder = permit.clone();
+            settle(
+                &permit,
+                Failure::Revoked(denied(mesh_core::Error::Invalid("NATIVE_SOCKET_REMOTE"))),
+            );
+            assert!(holder.check().is_err());
+        });
+    }
+
+
     #[test]
     fn unsent_native_write_refunds_the_shared_budget() {
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
