@@ -556,16 +556,19 @@ impl NativePermit {
         })
     }
     pub fn charge_bytes(&self, amount: usize) -> Result<()> {
-        Self::deduct(self.state()?, amount, false)
+        let mut state = self.state()?;
+        Self::deduct(&mut state, amount, false)
     }
     pub fn charge_control(&self, amount: usize) -> Result<()> {
-        Self::deduct(self.state()?, amount, true)
+        let mut state = self.state()?;
+        Self::deduct(&mut state, amount, true)
     }
     #[cfg(test)]
     fn charge_at(&self, amount: usize, control: bool, wall: Duration, tick: Instant) -> Result<()> {
-        Self::deduct(self.state_at(wall, tick)?, amount, control)
+        let mut state = self.state_at(wall, tick)?;
+        Self::deduct(&mut state, amount, control)
     }
-    fn deduct(mut state: MutexGuard<'_, State>, amount: usize, control: bool) -> Result<()> {
+    fn deduct(state: &mut State, amount: usize, control: bool) -> Result<()> {
         let balance = if control {
             &mut state.control
         } else {
@@ -575,6 +578,57 @@ impl NativePermit {
         require(cost <= *balance, "NATIVE_RATE_LIMIT")?;
         *balance -= cost;
         Ok(())
+    }
+    /// Runs one send against the shared byte budget: reserve `amount`, call `write`, refund
+    /// whatever the syscall proves it did not send. The refund is capped at the bucket
+    /// capacity, so a late refund cannot mint allowance a caller has already been denied.
+    ///
+    /// `write` must perform at most one syscall on a nonblocking descriptor and must not call
+    /// back into this permit: the shared state lock is held across reserve, syscall and refund,
+    /// so any re-entry deadlocks. `Err` from the syscall means nothing was sent and refunds the
+    /// whole reservation; `Ok(n)` with `n > amount` violates that contract and fails closed.
+    pub fn with_write_budget(
+        &self,
+        amount: usize,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>> {
+        self.reserve_write(self.state()?, amount, write)
+    }
+    #[cfg(test)]
+    fn with_write_budget_at(
+        &self,
+        amount: usize,
+        wall: Duration,
+        tick: Instant,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>> {
+        self.reserve_write(self.state_at(wall, tick)?, amount, write)
+    }
+    fn reserve_write(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        amount: usize,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> Result<std::io::Result<usize>> {
+        // Reserve the complete attempt before the syscall: a hard bound needs no later charge.
+        Self::deduct(&mut state, amount, false)?;
+        let result = write();
+        let sent = match &result {
+            Ok(sent) => {
+                if *sent > amount {
+                    state.closed = true;
+                    return Err(Error::Invalid("NATIVE_WRITE_OVERFLOW"));
+                }
+                *sent
+            }
+            Err(_) => 0,
+        };
+        let capacity = u128::from(self.inner.spec.limits.max_bytes_per_second) * UNIT;
+        state.bytes = state
+            .bytes
+            .saturating_add((amount - sent) as u128 * UNIT)
+            .min(capacity);
+        Ok(result)
     }
 }
 
@@ -968,6 +1022,151 @@ mod tests {
         let later = t + Duration::from_secs(10);
         assert!(p.charge_at(11, false, w, later).is_err());
         p.charge_at(10, false, w, later).unwrap();
+    }
+    #[test]
+    fn write_budget_charges_only_bytes_the_syscall_sent() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        // Only the partial tail that the syscall reported is charged.
+        assert_eq!(
+            p.with_write_budget_at(4, w, t, || Ok(1)).unwrap().unwrap(),
+            1
+        );
+        p.charge_at(9, false, w, t).unwrap();
+        assert!(p.charge_at(1, false, w, t).is_err());
+
+        // Repeated backpressure never spends budget; the send result is preserved.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        for _ in 0..64 {
+            let error = p
+                .with_write_budget_at(10, w, t, || {
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                })
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            let error = p
+                .with_write_budget_at(10, w, t, || {
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                })
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        }
+        p.charge_at(10, false, w, t).unwrap();
+
+        // Hard syscall errors refund too; they stay syscall errors, not budget errors.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        let error = p
+            .with_write_budget_at(10, w, t, || {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            })
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        p.charge_at(10, false, w, t).unwrap();
+    }
+    #[test]
+    fn write_budget_refund_is_capped_and_never_runs_denied_or_closed_sends() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        // A refund restores exactly the unsent part and never more than the reservation.
+        p.charge_at(5, false, w, t).unwrap();
+        assert_eq!(
+            p.with_write_budget_at(5, w, t, || Ok(0)).unwrap().unwrap(),
+            0
+        );
+        // All 5 bytes came back; the previous code kept the whole unsent attempt charged.
+        p.charge_at(5, false, w, t).unwrap();
+        assert!(p.charge_at(1, false, w, t).is_err());
+
+        // The refund is capped at capacity, so a full bucket can never be over-issued.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        let later = t + Duration::from_secs(1);
+        p.with_write_budget_at(10, w, later, || Ok(0))
+            .unwrap()
+            .unwrap();
+        p.charge_at(10, false, w, later).unwrap();
+        assert!(p.charge_at(1, false, w, later).is_err());
+
+        // No budget means no syscall at all.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        p.charge_at(10, false, w, t).unwrap();
+        let ran = std::cell::Cell::new(false);
+        let error = p
+            .with_write_budget_at(1, w, t, || {
+                ran.set(true);
+                Ok(1)
+            })
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::Invalid("NATIVE_RATE_LIMIT")));
+        assert!(!ran.get());
+
+        // Expiry and explicit close reject before the syscall.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        assert!(
+            p.with_write_budget_at(1, w + Duration::from_secs(100), t, || {
+                ran.set(true);
+                Ok(1)
+            })
+            .is_err()
+        );
+        assert!(!ran.get() && p.check().is_err());
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        p.close();
+        assert!(
+            p.with_write_budget_at(1, w, t, || {
+                ran.set(true);
+                Ok(1)
+            })
+            .is_err()
+        );
+        assert!(!ran.get());
+
+        // Shared users stay on one account: a refund does not hand a clone a fresh budget.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        let c = p.clone();
+        p.charge_at(9, false, w, t).unwrap();
+        assert!(c.with_write_budget_at(2, w, t, || Ok(2)).is_err());
+        // A refund of another clone's unsent byte goes back to the same shared balance.
+        assert_eq!(
+            c.with_write_budget_at(1, w, t, || Ok(0)).unwrap().unwrap(),
+            0
+        );
+        p.charge_at(1, false, w, t).unwrap();
+        assert!(c.charge_at(1, false, w, t).is_err());
+
+        // An over-reported send fails closed without crediting the phantom bytes back.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        assert!(matches!(
+            p.with_write_budget_at(2, w, t, || Ok(3)).err(),
+            Some(Error::Invalid("NATIVE_WRITE_OVERFLOW"))
+        ));
+        assert!(p.charge_at(1, false, w, t).is_err());
+        assert!(p.check().is_err());
+    }
+    #[test]
+    fn write_reservation_stays_locked_until_the_syscall_completes() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        p.with_write_budget_at(10, w, t, || {
+            assert!(matches!(
+                p.inner.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok(0)
+        })
+        .unwrap()
+        .unwrap();
+        p.charge_at(10, false, w, t).unwrap();
+        assert!(p.charge_at(1, false, w, t).is_err());
     }
     #[test]
     fn cgnat_is_not_tailnet_detection_and_old_enum_stays_closed() {

@@ -357,13 +357,16 @@ impl Read for GuardedTcp {
 impl Write for GuardedTcp {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.check()?;
-        // Reserve the complete attempt, including WouldBlock, just like native UDP.
-        let result = self
-            .permit
+        // Reserve the full attempt under the shared lock, then refund only what the single
+        // nonblocking syscall proves it left unsent; repeated WouldBlock costs no budget.
+        let (permit, socket) = (&self.permit, self.socket.as_mut().expect("checked socket"));
+        let result = match permit
             .core()
-            .charge_bytes(bytes.len())
-            .map_err(denied)
-            .and_then(|()| self.socket.as_mut().expect("checked socket").write(bytes));
+            .with_write_budget(bytes.len(), || socket.write(bytes))
+        {
+            Ok(result) => result,
+            Err(error) => Err(denied(error)),
+        };
         self.finish(result)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -474,6 +477,23 @@ impl GuardedListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsent_native_write_refunds_the_shared_budget() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic authorization only; an unconnected descriptor fails its write without I/O.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut socket = TcpStream::from(tcp_fd(false).unwrap());
+            let core = permit.core();
+            let result = core
+                .with_write_budget(1024, || socket.write(&[0; 1024]))
+                .unwrap();
+            assert!(result.is_err(), "an unconnected socket cannot send");
+            // Nothing was sent, so the whole reservation came back (1024 bytes/second here).
+            core.charge_bytes(1024).unwrap();
+        });
+    }
+
     #[test]
     fn unbound_tcp_flags_v6only_and_missing_device_fail_closed() {
         for ipv6 in [false, true] {
