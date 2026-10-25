@@ -4,6 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+isolated-kernel-fixture = []
+
 [dependencies]
 mesh-wire = { path = "../mesh-wire" }
 blake3 = "1.8.7"

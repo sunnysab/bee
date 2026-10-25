@@ -107,6 +107,76 @@ fn usable_socket(address: SocketAddr) -> bool {
             _ => true,
         }
 }
+#[cfg(feature = "isolated-kernel-fixture")]
+fn isolated_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v == std::net::Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v) => v == std::net::Ipv6Addr::LOCALHOST,
+    }
+}
+/// Only the three jitter-free loopback ports of the isolated joint experiment.
+#[cfg(feature = "isolated-kernel-fixture")]
+fn isolated_socket(address: SocketAddr) -> bool {
+    isolated_ip(address.ip())
+        && matches!(address.port(), 47817 | 47819 | 47821)
+        && match address {
+            SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
+            _ => true,
+        }
+}
+/// Where declared facts may live: `Normal` is the production policy; `Isolated` exists only in a
+/// test build and no production constructor can select it.
+#[derive(Clone, Copy)]
+enum Topology {
+    Normal,
+    #[cfg(feature = "isolated-kernel-fixture")]
+    Isolated,
+}
+impl Topology {
+    fn ip(self, ip: IpAddr) -> bool {
+        match self {
+            Self::Normal => usable_ip(ip),
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::Isolated => isolated_ip(ip),
+        }
+    }
+    fn socket(self, address: SocketAddr) -> bool {
+        match self {
+            Self::Normal => usable_socket(address),
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::Isolated => isolated_socket(address),
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn is_isolated(self) -> bool {
+        matches!(self, Self::Isolated)
+    }
+    #[cfg(not(feature = "isolated-kernel-fixture"))]
+    fn is_isolated(self) -> bool {
+        false
+    }
+}
+/// Recorded identity of an isolated namespace pair; metadata only, granting no capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fixture {
+    pub host_uid: u32,
+    pub userns: u64,
+    pub netns: u64,
+    pub host_userns: u64,
+    pub host_netns: u64,
+}
+#[cfg(feature = "isolated-kernel-fixture")]
+impl Fixture {
+    fn valid(&self) -> bool {
+        self.host_uid != 0
+            && self.userns != 0
+            && self.netns != 0
+            && self.host_userns != 0
+            && self.host_netns != 0
+            && self.userns != self.host_userns
+            && self.netns != self.host_netns
+    }
+}
 fn ip_bits(ip: IpAddr) -> (u128, u8) {
     match ip {
         IpAddr::V4(v) => (u32::from(v) as u128, 32),
@@ -136,7 +206,7 @@ impl Source {
         self.prefix >= parent.prefix && parent.contains(self.network)
     }
 }
-fn validate(spec: &Spec) -> Result<()> {
+fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     require(
         spec.network_id != [0; 32]
             && spec.local_node_id != [0; 32]
@@ -146,13 +216,15 @@ fn validate(spec: &Spec) -> Result<()> {
             && spec.cleanup_id != [0; 16],
         "NATIVE_ZERO_ID",
     )?;
+    let window = if topology.is_isolated() { 90 } else { 900 };
     require(
         spec.expires_at
             .checked_sub(spec.created_at)
-            .is_some_and(|v| (1..=900).contains(&v)),
+            .is_some_and(|v| (1..=window).contains(&v)),
         "NATIVE_WINDOW",
     )?;
-    require((1..=4).contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
+    let host_count = if topology.is_isolated() { 3..=3 } else { 1..=4 };
+    require(host_count.contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
     let mut names = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
@@ -160,6 +232,12 @@ fn validate(spec: &Spec) -> Result<()> {
             Host::Local => Group::Local,
             Host::Work => Group::Work,
             Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
+        };
+        // One isolated host wears three role labels, so every entry is in the local group.
+        let group = if topology.is_isolated() {
+            Group::Local
+        } else {
+            group
         };
         require(
             host.group == group
@@ -175,8 +253,9 @@ fn validate(spec: &Spec) -> Result<()> {
             .any(|h| node_id(&h.public_key) == spec.local_node_id),
         "NATIVE_LOCAL_ID",
     )?;
+    let interface_count = if topology.is_isolated() { 1..=1 } else { 1..=4 };
     require(
-        (1..=4).contains(&spec.interfaces.len()),
+        interface_count.contains(&spec.interfaces.len()),
         "NATIVE_INTERFACE_COUNT",
     )?;
     let mut names = BTreeSet::new();
@@ -197,6 +276,7 @@ fn validate(spec: &Spec) -> Result<()> {
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/')
                 && iface.index > 0
+                && (!topology.is_isolated() || iface.name == "lo")
                 && names.insert(&iface.name)
                 && indices.insert(iface.index)
                 && (1..=16).contains(&iface.addresses.len()),
@@ -204,7 +284,7 @@ fn validate(spec: &Spec) -> Result<()> {
         )?;
         for ip in &iface.addresses {
             require(
-                usable_ip(*ip) && addresses.insert(*ip),
+                topology.ip(*ip) && addresses.insert(*ip),
                 "NATIVE_INTERFACE_ADDRESS",
             )?;
         }
@@ -216,7 +296,8 @@ fn validate(spec: &Spec) -> Result<()> {
     let mut endpoints = BTreeSet::new();
     for endpoint in &spec.allowed_endpoints {
         require(
-            usable_socket(endpoint.address)
+            topology.socket(endpoint.address)
+                && (!topology.is_isolated() || endpoint.protocol == Protocol::Udp)
                 && spec.hosts.iter().any(|h| h.host == endpoint.host)
                 && endpoints.insert(endpoint),
             "NATIVE_ENDPOINT",
@@ -226,7 +307,8 @@ fn validate(spec: &Spec) -> Result<()> {
     let mut listeners = BTreeSet::new();
     for listener in &spec.listeners {
         require(
-            usable_socket(listener.address)
+            topology.socket(listener.address)
+                && (!topology.is_isolated() || listener.protocol == Protocol::Udp)
                 && addresses.contains(&listener.address.ip())
                 && listeners.insert((listener.protocol, listener.address))
                 && (1..=4).contains(&listener.sources.len()),
@@ -237,6 +319,9 @@ fn validate(spec: &Spec) -> Result<()> {
             require(
                 source.valid()
                     && source.network.is_ipv4() == listener.address.is_ipv4()
+                    && (!topology.is_isolated()
+                        || (topology.ip(source.network)
+                            && source.prefix == ip_bits(source.network).1))
                     && sources.insert(source),
                 "NATIVE_SOURCE",
             )?;
@@ -296,6 +381,8 @@ pub struct NativePermit {
 }
 struct Inner {
     spec: Spec,
+    topology: Topology,
+    fixture: Option<Fixture>,
     deadline: Instant,
     state: Mutex<State>,
 }
@@ -331,9 +418,47 @@ impl NativePermit {
             .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
         Self::authorize_at(spec, authority, wall, Instant::now())
     }
+    /// Test-only isolated-loopback admission; the production `authorize` path never reaches it.
+    #[cfg(feature = "isolated-kernel-fixture")]
+    pub fn authorize_isolated_fixture(
+        spec: Spec,
+        authority: &Spec,
+        fixture: Fixture,
+    ) -> Result<Self> {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+        Self::mint(
+            spec,
+            authority,
+            Topology::Isolated,
+            Some(fixture),
+            wall,
+            Instant::now(),
+        )
+    }
     fn authorize_at(spec: Spec, authority: &Spec, wall: Duration, tick: Instant) -> Result<Self> {
-        validate(authority)?;
-        validate(&spec)?;
+        Self::mint(spec, authority, Topology::Normal, None, wall, tick)
+    }
+    fn mint(
+        spec: Spec,
+        authority: &Spec,
+        topology: Topology,
+        fixture: Option<Fixture>,
+        wall: Duration,
+        tick: Instant,
+    ) -> Result<Self> {
+        require(
+            topology.is_isolated() == fixture.is_some(),
+            "NATIVE_FIXTURE_NAMESPACE",
+        )?;
+        // One place validates the recorded namespace pair, so no minting path can skip it.
+        #[cfg(feature = "isolated-kernel-fixture")]
+        if let Some(fixture) = fixture {
+            require(fixture.valid(), "NATIVE_FIXTURE_NAMESPACE")?;
+        }
+        validate(authority, topology)?;
+        validate(&spec, topology)?;
         subset(&spec, authority)?;
         require(
             wall >= Duration::from_secs(spec.created_at)
@@ -354,6 +479,8 @@ impl NativePermit {
         Ok(Self {
             inner: Arc::new(Inner {
                 spec,
+                topology,
+                fixture,
                 deadline,
                 state: Mutex::new(state),
             }),
@@ -425,6 +552,10 @@ impl NativePermit {
     /// Immutable declared metadata; observing it does not authorize an OS operation.
     pub fn interfaces(&self) -> &[Interface] {
         &self.inner.spec.interfaces
+    }
+    /// Recorded isolated-namespace identity; `None` for every production permit.
+    pub fn fixture(&self) -> Option<Fixture> {
+        self.inner.fixture
     }
     pub fn network_id(&self) -> NetworkId {
         self.inner.spec.network_id
@@ -531,7 +662,7 @@ impl NativePermit {
     ) -> Result<u32> {
         self.check()?;
         require(
-            usable_socket(remote)
+            self.inner.topology.socket(remote)
                 && self.inner.spec.listeners.iter().any(|l| {
                     l.protocol == protocol
                         && l.address == local
@@ -1284,5 +1415,285 @@ mod tests {
         assert!(p.check().is_err());
         p.close();
         assert!(p.check().is_err());
+    }
+
+    // One isolated host: a single lo interface with both loopback families and three role keys.
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn isolated() -> Spec {
+        Spec {
+            network_id: [1; 32],
+            local_node_id: node_id(&[2; 32]),
+            pins: Pins {
+                source: [3; 32],
+                review: [4; 32],
+                authorization: [5; 32],
+            },
+            created_at: 1000,
+            expires_at: 1080,
+            hosts: vec![
+                HostBinding {
+                    host: Host::Local,
+                    public_key: [2; 32],
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Work,
+                    public_key: [6; 32],
+                    group: Group::Local,
+                },
+                HostBinding {
+                    host: Host::Archlinux30,
+                    public_key: [7; 32],
+                    group: Group::Local,
+                },
+            ],
+            interfaces: vec![Interface {
+                name: "lo".into(),
+                index: 1,
+                addresses: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+            }],
+            allowed_endpoints: vec![
+                Endpoint {
+                    host: Host::Work,
+                    protocol: Protocol::Udp,
+                    address: "127.0.0.1:47817".parse().unwrap(),
+                },
+                Endpoint {
+                    host: Host::Archlinux30,
+                    protocol: Protocol::Udp,
+                    address: "[::1]:47819".parse().unwrap(),
+                },
+            ],
+            listeners: vec![
+                Listener {
+                    protocol: Protocol::Udp,
+                    address: "127.0.0.1:47821".parse().unwrap(),
+                    sources: vec![Source {
+                        network: "127.0.0.1".parse().unwrap(),
+                        prefix: 32,
+                    }],
+                },
+                Listener {
+                    protocol: Protocol::Udp,
+                    address: "[::1]:47821".parse().unwrap(),
+                    sources: vec![Source {
+                        network: "::1".parse().unwrap(),
+                        prefix: 128,
+                    }],
+                },
+            ],
+            limits: Limits {
+                max_connections: 64,
+                max_bytes_per_second: 1_048_576,
+                control_objects_per_second: 32,
+            },
+            cleanup_id: [8; 16],
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn fixture_facts() -> Fixture {
+        Fixture {
+            host_uid: 1000,
+            userns: 11,
+            netns: 12,
+            host_userns: 13,
+            host_netns: 14,
+        }
+    }
+    // `check*` sample the real clock, so these specs carry a live (and still bounded) window.
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn live(spec: &Spec) -> Spec {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Spec {
+            created_at: now,
+            expires_at: now + 80,
+            ..spec.clone()
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn mint_live(spec: Spec) -> Result<NativePermit> {
+        NativePermit::authorize_isolated_fixture(spec.clone(), &spec, fixture_facts())
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn default_policy_rejects_loopback_even_with_the_fixture_feature() {
+        // A live window keeps these rejections about topology, not about the clock.
+        let s = live(&isolated());
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut normal = s.clone();
+        for host in &mut normal.hosts {
+            host.group = match host.host {
+                Host::Local => Group::Local,
+                Host::Work => Group::Work,
+                Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
+            };
+        }
+        assert!(matches!(
+            NativePermit::authorize(normal.clone(), &normal),
+            Err(Error::Invalid("NATIVE_INTERFACE_ADDRESS"))
+        ));
+        assert!(NativePermit::authorize(s.clone(), &s).is_err());
+        let normal = |fixture: Option<Fixture>| {
+            NativePermit::mint(
+                s.clone(),
+                &s,
+                Topology::Normal,
+                fixture,
+                wall,
+                Instant::now(),
+            )
+            .is_err()
+        };
+        assert!(normal(None));
+        assert!(normal(Some(fixture_facts())));
+        let fixture_err = |facts: Option<Fixture>| {
+            NativePermit::mint(
+                s.clone(),
+                &s,
+                Topology::Isolated,
+                facts,
+                wall,
+                Instant::now(),
+            )
+            .is_err()
+        };
+        // A fixture permit cannot exist without recorded namespace facts.
+        assert!(fixture_err(None));
+        assert!(mint_live(s.clone()).is_ok());
+        for facts in [
+            Fixture {
+                host_uid: 0,
+                ..fixture_facts()
+            },
+            Fixture {
+                userns: 13,
+                ..fixture_facts()
+            },
+            Fixture {
+                netns: 14,
+                ..fixture_facts()
+            },
+            Fixture {
+                host_userns: 0,
+                ..fixture_facts()
+            },
+            Fixture {
+                host_netns: 0,
+                ..fixture_facts()
+            },
+        ] {
+            assert!(fixture_err(Some(facts)));
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_policy_admits_only_the_strict_loopback_subset() {
+        let a = live(&isolated());
+        assert!(mint_live(a.clone()).is_ok());
+        let permit = mint_live(a.clone()).unwrap();
+        let local = a.listeners[0].address;
+        assert_eq!(permit.check_bind(Protocol::Udp, local).unwrap(), 1);
+        assert_eq!(
+            permit
+                .check_accept(Protocol::Udp, local, "127.0.0.1:47817".parse().unwrap())
+                .unwrap(),
+            1
+        );
+        assert!(
+            permit
+                .check_accept(Protocol::Udp, local, "127.0.0.2:47817".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_accept(Protocol::Udp, local, "192.0.2.1:47817".parse().unwrap())
+                .is_err()
+        );
+        assert!(permit.check().is_ok());
+
+        let changes: &[fn(&mut Spec)] = &[
+            // Nothing but a real loopback device and its local addresses.
+            |s| s.interfaces[0].name = "eth0".into(),
+            |s| s.interfaces[0].addresses[0] = "192.0.2.1".parse().unwrap(),
+            |s| s.interfaces[0].addresses.push("192.0.2.2".parse().unwrap()),
+            |s| s.interfaces[0].addresses.push("127.0.0.2".parse().unwrap()),
+            |s| s.interfaces.push(s.interfaces[0].clone()),
+            // Only UDP on the three reserved ports.
+            |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
+            |s| s.allowed_endpoints[0].address.set_port(47818),
+            |s| s.allowed_endpoints[0].address.set_port(0),
+            |s| s.allowed_endpoints[0].address.set_port(4000),
+            |s| s.listeners[0].protocol = Protocol::Tcp,
+            |s| s.listeners[0].address.set_port(47818),
+            // Exact host sources only, no wildcard or wider prefix.
+            |s| s.listeners[0].sources[0].prefix = 8,
+            |s| {
+                s.listeners[0].sources[0] = Source {
+                    network: "0.0.0.0".parse().unwrap(),
+                    prefix: 0,
+                }
+            },
+            |s| {
+                s.listeners[0].sources[0] = Source {
+                    network: "127.0.0.0".parse().unwrap(),
+                    prefix: 8,
+                }
+            },
+            |s| {
+                s.listeners[1].sources[0] = Source {
+                    network: "::".parse().unwrap(),
+                    prefix: 0,
+                }
+            },
+            // Three real role keys on one local group, at most 90 seconds.
+            |s| s.hosts[1].group = Group::Work,
+            |s| {
+                s.hosts.pop();
+            },
+            |s| s.expires_at = s.created_at + 91,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut s = a.clone();
+            change(&mut s);
+            assert!(mint_live(s.clone()).is_err(), "isolated {i}");
+        }
+        // A narrowed subset still mints: fewer endpoints/listeners is not wider authority.
+        let mut fixed = a.clone();
+        fixed.allowed_endpoints.truncate(1);
+        fixed.listeners.truncate(1);
+        fixed.limits.max_connections = 2;
+        fixed.expires_at = fixed.created_at + 50;
+        assert!(mint_live(fixed).is_ok());
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_permits_keep_shared_budgets_and_sticky_expiry() {
+        let a = isolated();
+        let t = Instant::now();
+        let wall = Duration::from_secs(1000);
+        let p = NativePermit::mint(
+            a.clone(),
+            &a,
+            Topology::Isolated,
+            Some(fixture_facts()),
+            wall,
+            t,
+        )
+        .unwrap();
+        let c = p.clone();
+        p.charge_at(1_048_576, false, wall, t).unwrap();
+        assert!(c.charge_at(1, false, wall, t).is_err());
+        p.charge_at(32, true, wall, t).unwrap();
+        assert!(c.charge_at(1, true, wall, t).is_err());
+        let later = t + Duration::from_millis(1);
+        let lease = p.acquire_connection_at(wall, later).unwrap();
+        assert!(c.acquire_connection_at(wall, later).is_ok());
+        drop(lease);
+        assert!(c.state_at(wall + Duration::from_secs(80), later).is_err());
+        // Expiry is sticky: the shared state stays closed for every holder and every clock.
+        assert!(p.state_at(wall, later).is_err());
     }
 }

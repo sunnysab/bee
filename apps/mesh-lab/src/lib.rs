@@ -43,6 +43,8 @@ pub mod experiment;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 pub mod identity;
+#[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
+pub mod joint;
 #[cfg(target_os = "linux")]
 pub mod journal;
 #[cfg(target_os = "linux")]

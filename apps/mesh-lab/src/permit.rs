@@ -392,6 +392,62 @@ impl Expected {
     }
 }
 
+#[cfg(feature = "isolated-kernel-fixture")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFixtureAuthorization {
+    version: u8,
+    purpose: String,
+    source_manifest_sha256: String,
+    created_at: u64,
+    expires_at: u64,
+    cleanup_id: String,
+}
+
+#[cfg(feature = "isolated-kernel-fixture")]
+pub(crate) struct FixtureAuthorization {
+    pub(crate) pins: Pins,
+    pub(crate) created_at: u64,
+    pub(crate) expires_at: u64,
+    pub(crate) cleanup_id: [u8; 16],
+}
+
+#[cfg(feature = "isolated-kernel-fixture")]
+fn fixture_authority(expected: Expected, wall: u64) -> Result<FixtureAuthorization> {
+    let raw: RawFixtureAuthorization = parse(expected.authorization.as_bytes())?;
+    require(
+        raw.version == 1 && raw.purpose == "isolated_kernel_fixture_authorization",
+        "FIXTURE_AUTHORIZATION_SCHEMA",
+    )?;
+    require(
+        hex::<32>(&raw.source_manifest_sha256)? == expected.pins.source,
+        "FIXTURE_AUTHORIZATION_SOURCE",
+    )?;
+    require(
+        raw.expires_at > raw.created_at
+            && raw.expires_at - raw.created_at <= 90
+            && wall >= raw.created_at
+            && wall < raw.expires_at,
+        "FIXTURE_AUTHORIZATION_WINDOW",
+    )?;
+    Ok(FixtureAuthorization {
+        pins: expected.pins,
+        created_at: raw.created_at,
+        expires_at: raw.expires_at,
+        cleanup_id: hex(&raw.cleanup_id)?,
+    })
+}
+
+/// Fixed build values only; no caller-supplied expected pins or authorization document.
+#[cfg(feature = "isolated-kernel-fixture")]
+pub(crate) fn fixture_build_authority() -> Result<FixtureAuthorization> {
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("FIXTURE_CLOCK"))?
+        .as_secs();
+    fixture_authority(Expected::build()?, wall)
+}
+
 fn check_file_metadata(metadata: &std::fs::Metadata, euid: u32) -> Result<()> {
     require(
         metadata.is_file() && metadata.uid() == euid && metadata.mode() & 0o7777 == 0o600,
@@ -425,6 +481,15 @@ struct Observed {
     addresses: BTreeSet<IpAddr>,
     physical: bool,
 }
+/// One interface as the kernel reports it; `physical` is the production device-symlink fact and
+/// `loopback` the real `IFF_LOOPBACK` flag, so neither can be claimed by a JSON label.
+struct Kernel {
+    index: u32,
+    addresses: BTreeSet<IpAddr>,
+    physical: bool,
+    #[cfg(feature = "isolated-kernel-fixture")]
+    loopback: bool,
+}
 fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
     require(
         interface.name == observed.name
@@ -437,20 +502,10 @@ fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
         "NATIVE_OS_INTERFACE",
     )
 }
-fn observe(interface: &Interface) -> Result<Observed> {
-    #[cfg(test)]
-    if interface.name == "unit-native" && tests::SYNTHETIC_OS.get() {
-        return Ok(Observed {
-            name: interface.name.clone(),
-            index: interface.index,
-            addresses: interface.addresses.iter().copied().collect(),
-            physical: true,
-        });
-    }
+fn kernel(interface: &Interface) -> Result<Kernel> {
     // The name is already core-validated; the stricter path rule also excludes dot components.
     require(
         !interface.name.is_empty()
-            && interface.name != "lo"
             && interface.name != "."
             && interface.name != ".."
             && interface.name.len() <= 15
@@ -482,6 +537,8 @@ fn observe(interface: &Interface) -> Result<Observed> {
     let mut cursor = head;
     let mut addresses = BTreeSet::new();
     let mut physical_flags = true;
+    #[cfg(feature = "isolated-kernel-fixture")]
+    let mut loopback = false;
     while !cursor.is_null() {
         // SAFETY: all nodes, names and sockaddr pointers belong to the live getifaddrs list;
         // family is checked before casting and no pointer escapes this loop.
@@ -490,6 +547,10 @@ fn observe(interface: &Interface) -> Result<Observed> {
             if !entry.ifa_name.is_null() && CStr::from_ptr(entry.ifa_name) == name.as_c_str() {
                 physical_flags &=
                     entry.ifa_flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 == 0;
+                #[cfg(feature = "isolated-kernel-fixture")]
+                {
+                    loopback |= entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0;
+                }
                 if !entry.ifa_addr.is_null() {
                     match i32::from((*entry.ifa_addr).sa_family) {
                         libc::AF_INET => {
@@ -516,11 +577,32 @@ fn observe(interface: &Interface) -> Result<Observed> {
             .join("device")
             .try_exists()
             .map_err(|_| Error::Invalid("NATIVE_OS_DEVICE"))?;
-    Ok(Observed {
-        name: interface.name.clone(),
+    Ok(Kernel {
         index,
         addresses,
         physical,
+        #[cfg(feature = "isolated-kernel-fixture")]
+        loopback,
+    })
+}
+fn observe(interface: &Interface) -> Result<Observed> {
+    #[cfg(test)]
+    if interface.name == "unit-native" && tests::SYNTHETIC_OS.get() {
+        return Ok(Observed {
+            name: interface.name.clone(),
+            index: interface.index,
+            addresses: interface.addresses.iter().copied().collect(),
+            physical: true,
+        });
+    }
+    // The production policy rejects loopback by name before any OS fact is read.
+    require(interface.name != "lo", "NATIVE_OS_NAME")?;
+    let actual = kernel(interface)?;
+    Ok(Observed {
+        name: interface.name.clone(),
+        index: actual.index,
+        addresses: actual.addresses,
+        physical: actual.physical,
     })
 }
 
@@ -541,19 +623,50 @@ pub struct HostPermit {
     native: NativePermit,
 }
 impl HostPermit {
-    /// Revalidates the shared lease and all declared current physical interface facts.
+    /// Revalidates the shared lease and the declared topology as the kernel reports it now.
     pub fn check(&self) -> Result<()> {
         let result = (|| {
             self.native.check()?;
-            for interface in self.native.interfaces() {
-                check_observed(interface, &observe(interface)?)?;
-            }
-            Ok(())
+            self.check_topology()
         })();
         if result.is_err() {
             self.native.close();
         }
         result
+    }
+    fn check_topology(&self) -> Result<()> {
+        #[cfg(feature = "isolated-kernel-fixture")]
+        {
+            if let Some(fixture) = self.native.fixture() {
+                return isolated::check(&self.native, &fixture);
+            }
+        }
+        for interface in self.native.interfaces() {
+            check_observed(interface, &observe(interface)?)?;
+        }
+        Ok(())
+    }
+    /// Test-only isolated-loopback admission for one unshared user/net namespace pair.
+    ///
+    /// `host_userns_inode` and `host_netns_inode` are the pre-unshare facts measured by the
+    /// coordinator; the single UID mapping is read from this process's own `/proc/self/uid_map`,
+    /// so no caller can supply a map of its own. Nothing here relaxes `load`.
+    // The joint harness that consumes this constructor lands later; only this module's own
+    // negative test calls it today.
+    #[allow(dead_code)]
+    #[cfg(feature = "isolated-kernel-fixture")]
+    pub(crate) fn isolated_fixture(
+        spec: Spec,
+        authority: &Spec,
+        host_userns_inode: u64,
+        host_netns_inode: u64,
+    ) -> Result<Self> {
+        let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
+        let permit = Self {
+            native: NativePermit::authorize_isolated_fixture(spec, authority, fixture)?,
+        };
+        permit.check()?;
+        Ok(permit)
     }
     pub fn network_id(&self) -> NetworkId {
         self.core().network_id()
@@ -583,6 +696,201 @@ pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Res
     };
     permit.check()?;
     Ok(permit)
+}
+
+/// Test-only facts of the isolated fixture namespace; no production path reaches this module.
+#[cfg(feature = "isolated-kernel-fixture")]
+mod isolated {
+    use super::*;
+    use mesh_core::native::Fixture;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    const NSFS_MAGIC: u64 = 0x6e73_6673;
+    // Linux UAPI linux/nsfs.h: _IO(0xb7, 1), not _IOR.
+    const NS_GET_USERNS: libc::c_ulong = 0xb701;
+    const ZERO_CAPS: &str = "0000000000000000";
+    const CAP_KEYS: [&str; 5] = ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"];
+
+    fn invalid(code: &'static str) -> Error {
+        Error::Invalid(code)
+    }
+    fn read(path: &str, code: &'static str) -> Result<String> {
+        let mut text = String::new();
+        let mut file = std::fs::File::open(path).map_err(|_| invalid(code))?;
+        std::io::Read::read_to_string(&mut file, &mut text).map_err(|_| invalid(code))?;
+        Ok(text)
+    }
+    fn namespace(file: &std::fs::File, code: &'static str) -> Result<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: a live fd and correctly sized writable statfs output, initialized on success.
+        require(
+            unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } == 0,
+            code,
+        )?;
+        let info = unsafe { info.assume_init() };
+        let metadata = file.metadata().map_err(|_| invalid(code))?;
+        require(
+            info.f_type as u64 == NSFS_MAGIC && metadata.ino() != 0,
+            code,
+        )?;
+        Ok(metadata.ino())
+    }
+    fn inode(name: &str) -> Result<u64> {
+        let file = std::fs::File::open(format!("/proc/thread-self/ns/{name}"))
+            .map_err(|_| invalid("NATIVE_FIXTURE_NAMESPACE"))?;
+        namespace(&file, "NATIVE_FIXTURE_NAMESPACE")
+    }
+    /// Owning user namespace of the current net namespace, resolved by the kernel.
+    fn owner_userns() -> Result<u64> {
+        let file = std::fs::File::open("/proc/thread-self/ns/net")
+            .map_err(|_| invalid("NATIVE_FIXTURE_OWNER"))?;
+        // SAFETY: the descriptor is a live netns reference; NS_GET_USERNS returns a new owned fd
+        // or -1 and takes no pointer arguments.
+        let owned = unsafe { libc::ioctl(file.as_raw_fd(), NS_GET_USERNS) };
+        require(owned >= 0, "NATIVE_FIXTURE_OWNER")?;
+        // SAFETY: a non-negative ioctl result is a freshly created descriptor owned by this scope.
+        let owner = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(owned) });
+        namespace(&owner, "NATIVE_FIXTURE_OWNER")
+    }
+    /// Exactly one identity mapping `0 <host_uid> 1`; the initial `0 0 4294967295` map fails.
+    /// The mapped host uid is a kernel fact, so no caller can pass a map of its own.
+    fn uid_map() -> Result<u32> {
+        let map = read("/proc/thread-self/uid_map", "NATIVE_FIXTURE_UIDMAP")?;
+        let mut lines = map.lines().filter(|line| !line.trim().is_empty());
+        let line = lines.next().ok_or(invalid("NATIVE_FIXTURE_UIDMAP"))?;
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let host = fields
+            .get(1)
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or(invalid("NATIVE_FIXTURE_UIDMAP"))?;
+        require(
+            lines.next().is_none()
+                && fields.len() == 3
+                && fields[0] == "0"
+                && fields[2] == "1"
+                && host != 0,
+            "NATIVE_FIXTURE_UIDMAP",
+        )?;
+        Ok(host)
+    }
+    /// The Actor keeps no capability in any of the five sets and must not regain privileges.
+    fn unprivileged() -> Result<()> {
+        let status = read("/proc/thread-self/status", "NATIVE_FIXTURE_ACTOR")?;
+        for key in CAP_KEYS {
+            let line = status
+                .lines()
+                .find(|line| line.starts_with(key))
+                .ok_or(invalid("NATIVE_FIXTURE_ACTOR"))?;
+            require(
+                line[key.len()..].trim() == ZERO_CAPS,
+                "NATIVE_FIXTURE_ACTOR",
+            )?;
+        }
+        // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointer arguments and does not modify state.
+        require(
+            unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1,
+            "NATIVE_FIXTURE_ACTOR",
+        )?;
+        // SAFETY: geteuid has no arguments and does not modify process state.
+        require(unsafe { libc::geteuid() } == 0, "NATIVE_FIXTURE_ACTOR")
+    }
+    /// Only `lo` as the kernel reports it; the loopback flag and addresses are real facts.
+    fn check_interface(declared: &Interface) -> Result<()> {
+        require(declared.name == "lo", "NATIVE_FIXTURE_INTERFACE")?;
+        let actual = kernel(declared)?;
+        require(
+            actual.loopback
+                && actual.addresses.iter().all(|ip| {
+                    *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || *ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                })
+                && actual.index == declared.index
+                && declared
+                    .addresses
+                    .iter()
+                    .all(|address| actual.addresses.contains(address)),
+            "NATIVE_FIXTURE_INTERFACE",
+        )
+    }
+    fn only_loopback() -> Result<()> {
+        // SAFETY: if_nameindex returns a terminated owned interface-name table for this thread's netns.
+        let names = unsafe { libc::if_nameindex() };
+        require(!names.is_null(), "NATIVE_FIXTURE_INTERFACE_SET")?;
+        struct Names(*mut libc::if_nameindex);
+        impl Drop for Names {
+            fn drop(&mut self) {
+                // SAFETY: one successful if_nameindex allocation, freed exactly once.
+                unsafe { libc::if_freenameindex(self.0) };
+            }
+        }
+        let _names = Names(names);
+        // SAFETY: the first entry exists; require it is a real interface before reading the sentinel.
+        let first = unsafe { &*names };
+        require(
+            first.if_index != 0 && !first.if_name.is_null(),
+            "NATIVE_FIXTURE_INTERFACE_SET",
+        )?;
+        // SAFETY: the kernel returns a NUL-terminated name and a sentinel after the first entry.
+        require(
+            unsafe { CStr::from_ptr(first.if_name) } == c"lo"
+                && unsafe { (*names.add(1)).if_index } == 0,
+            "NATIVE_FIXTURE_INTERFACE_SET",
+        )
+    }
+    pub(super) fn facts(host_userns: u64, host_netns: u64) -> Result<Fixture> {
+        let userns = inode("user")?;
+        let netns = inode("net")?;
+        require(
+            host_userns != 0
+                && host_netns != 0
+                && userns != host_userns
+                && netns != host_netns
+                && owner_userns()? == userns,
+            "NATIVE_FIXTURE_NAMESPACE",
+        )?;
+        let host_uid = uid_map()?;
+        unprivileged()?;
+        only_loopback()?;
+        Ok(Fixture {
+            host_uid,
+            userns,
+            netns,
+            host_userns,
+            host_netns,
+        })
+    }
+    pub(super) fn check(native: &NativePermit, fixture: &Fixture) -> Result<()> {
+        // Every check re-reads the same facts, so a later namespace, mapping or capability change
+        // rejects instead of trusting the constructor-time snapshot.
+        require(
+            facts(fixture.host_userns, fixture.host_netns)? == *fixture,
+            "NATIVE_FIXTURE_NAMESPACE",
+        )?;
+        for declared in native.interfaces() {
+            check_interface(declared)?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn security_proc_paths_follow_the_executing_thread() {
+        std::thread::spawn(|| {
+            // SAFETY: identity queries have no pointer arguments or side effects.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            let stat = read("/proc/thread-self/stat", "NATIVE_FIXTURE_ACTOR").unwrap();
+            assert_eq!(
+                stat.split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<libc::c_long>()
+                    .unwrap(),
+                tid
+            );
+            assert_ne!(tid, unsafe { libc::getpid() } as libc::c_long);
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1083,6 +1391,33 @@ pub(crate) mod tests {
         observed.addresses.remove(&interface.addresses[0]);
         assert!(check_observed(&interface, &observed).is_err());
     }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_fixture_constructor_rejects_the_host_namespace() {
+        use std::os::unix::fs::MetadataExt;
+        let (value, auth, local) = fixture();
+        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let spec = spec(&value).unwrap();
+        let userns = std::fs::metadata("/proc/self/ns/user").unwrap().ino();
+        let netns = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
+        // The current (host) namespaces can never become the isolated pair.
+        for (host_userns, host_netns) in [(userns, netns), (0, netns), (userns, 0)] {
+            assert!(
+                HostPermit::isolated_fixture(spec.clone(), &authority, host_userns, host_netns)
+                    .is_err()
+            );
+        }
+        // Even with distinct anchors the host uid map and capabilities fail the fixture checks.
+        assert!(
+            HostPermit::isolated_fixture(
+                spec,
+                &authority,
+                userns.wrapping_add(1),
+                netns.wrapping_add(1),
+            )
+            .is_err()
+        );
+    }
     struct Temp(std::path::PathBuf);
     impl Temp {
         fn new() -> Self {
@@ -1132,5 +1467,45 @@ pub(crate) mod tests {
         assert!(read_protected(&fifo).is_err());
         std::fs::write(&path, vec![b' '; MAX_JSON + 1]).unwrap();
         assert!(read_protected(&path).is_err());
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_build_authority_requires_exact_source_purpose_window_and_fresh_cleanup() {
+        let source = "31".repeat(32);
+        let good = serde_json::json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
+            "source_manifest_sha256":source,"created_at":10,"expires_at":90,"cleanup_id":"34".repeat(16)});
+        let check = |value: serde_json::Value, wall| {
+            let document = Box::leak(value.to_string().into_boxed_str());
+            let authorization = Sha256::digest(document.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let expected = Expected::from_build_values(
+                Some(&source),
+                Some(&"32".repeat(32)),
+                Some(&authorization),
+                Some(document),
+            )
+            .unwrap();
+            fixture_authority(expected, wall)
+        };
+        assert!(check(good.clone(), 10).is_ok());
+        assert!(check(good.clone(), 89).is_ok());
+        assert!(check(good.clone(), 9).is_err());
+        assert!(check(good.clone(), 90).is_err());
+        for (field, value) in [
+            (
+                "purpose",
+                serde_json::json!("real_network_test_authorization"),
+            ),
+            ("source_manifest_sha256", serde_json::json!("35".repeat(32))),
+            ("expires_at", serde_json::json!(101)),
+            ("cleanup_id", serde_json::json!("00".repeat(16))),
+            ("unknown", serde_json::json!(true)),
+        ] {
+            let mut changed = good.clone();
+            changed[field] = value;
+            assert!(check(changed, 15).is_err(), "accepted {field}");
+        }
     }
 }
