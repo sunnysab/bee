@@ -365,6 +365,16 @@ impl Write for GuardedTcp {
     }
 }
 
+fn inbound_lease(permit: &HostPermit) -> io::Result<ConnectionLease> {
+    match permit.core().acquire_connection() {
+        Ok(lease) => Ok(lease),
+        Err(mesh_core::Error::Invalid("NATIVE_CONNECTION_LIMIT")) => {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        Err(error) => Err(denied(error)),
+    }
+}
+
 pub(crate) struct GuardedListener {
     socket: Option<TcpListener>,
     permit: HostPermit,
@@ -413,7 +423,7 @@ impl GuardedListener {
     }
     pub(crate) fn accept(&mut self) -> io::Result<GuardedTcp> {
         self.check()?;
-        let lease = self.permit.core().acquire_connection().map_err(denied)?;
+        let lease = inbound_lease(&self.permit)?;
         // SAFETY: null address outputs are allowed; accept4 atomically installs both FD flags.
         let fd = unsafe {
             libc::accept4(
@@ -590,6 +600,24 @@ mod tests {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+    #[test]
+    fn full_inbound_capacity_pauses_accept_without_revoking_existing_users() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic metadata only; no listener or packet I/O is needed to exhaust shared slots.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let first = inbound_lease(&permit).unwrap();
+            let second = inbound_lease(&permit).unwrap();
+            assert_eq!(
+                inbound_lease(&permit).err().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(permit.check().is_ok());
+            drop(first);
+            let _available = inbound_lease(&permit).unwrap();
+            drop(second);
+        });
     }
     #[test]
     fn absolute_connect_deadline_never_renews_on_retry() {
