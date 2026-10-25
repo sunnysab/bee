@@ -268,8 +268,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "duration_seconds",
             "exposure_enabled",
             "guest_bind",
+            "tcp",
         ],
     )?;
+    let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
     let exposure_enabled = match cfg.get("exposure_enabled") {
         None => false,
         Some(Value::Bool(enabled)) => *enabled,
@@ -402,11 +404,28 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut next_proxy_refresh = 0;
     let mut stop = false;
+    let mut transport = match tcp_config {
+        None => None,
+        Some(config) => match super::transport::Transport::open(&node, config) {
+            Ok(transport) => Some(transport),
+            Err(error) => {
+                // A partially opened transport closes the shared capability before retirement.
+                if let Some(permit) = &node.native {
+                    permit.close();
+                }
+                let _ = node.poll(initial, 0);
+                return Err(error);
+            }
+        },
+    };
     let result = (|| -> Result<()> {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
             node.poll(wall, now)?;
+            if let Some(transport) = &mut transport {
+                transport.tick(&mut node, wall, now)?;
+            }
             bridge.pump(&mut node, wall, now)?;
             if let Some(active) = &mut guest
                 && let Err(error) = active.pump(&mut node, wall, now)
@@ -504,6 +523,14 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         }
         Ok(())
     })();
+    if let Some(transport) = &mut transport {
+        transport.close();
+        // Retire native Node state only after every owned connect result and thread is gone.
+        let _ = node.poll(
+            wall().unwrap_or(initial),
+            start.elapsed().as_millis() as u64,
+        );
+    }
     let guest_cleanup = if let Some(active) = &mut guest {
         active.close(&mut node, wall()?, start.elapsed().as_millis() as u64)
     } else {
@@ -635,6 +662,18 @@ mod tests {
         assert!(!state.join("member.sequence").exists());
         assert!(!state.join("member.sequence.auth").exists());
         assert!(!state.join("service").exists());
+    }
+    #[test]
+    fn lab_entry_refuses_tcp_before_identity_or_member_artifacts() {
+        let dir = Dir::new();
+        let path = dir.0.join("member.json");
+        write_protected(&path, br#"{"tcp":{"listen":[],"dial":[]}}"#);
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("M6_TCP_NATIVE_REQUIRED"))
+        ));
+        assert!(!dir.0.join("member.sequence").exists());
+        assert!(!dir.0.join("service").exists());
     }
     #[test]
     fn rejected_reauthorization_cannot_renew_the_old_backend_table() {

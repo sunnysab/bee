@@ -12,6 +12,7 @@ mod registry;
 pub mod runtime;
 mod store;
 pub mod tcp;
+mod transport;
 use crate::{Bucket, Node, journal::Journal};
 use mesh_core::{
     Error, NodeId, Result,
