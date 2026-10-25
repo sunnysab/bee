@@ -58,6 +58,21 @@ fn main() -> std::process::ExitCode {
         };
     }
     #[cfg(target_os = "linux")]
+    if let [mode, config, permit] = args.as_slice()
+        && mode == "member-native"
+    {
+        return match mesh_lab::service::runtime::run_native(
+            std::path::Path::new(config),
+            std::path::Path::new(permit),
+        ) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("M6_MEMBER_NATIVE_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
     if let [mode, config] = args.as_slice()
         && mode == "guest"
     {

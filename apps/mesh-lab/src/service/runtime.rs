@@ -219,7 +219,37 @@ fn maintain_exposures(
     drop(retired);
 }
 
+/// The config `scope` must match the entry exactly, so a mislabelled config can never fall back
+/// from one transport to the other. `None` means the permit-backed native transport.
+fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
+    match (value, native) {
+        ("loopback", false) => Ok(Some(crate::NetScope::LoopbackLab)),
+        ("isolated", false) => Ok(Some(crate::NetScope::IsolatedLab)),
+        ("native", true) => Ok(None),
+        ("native", false) => Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
+        (_, true) => Err(Error::Invalid("M6_NATIVE_SCOPE_REQUIRED")),
+        _ => Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
+    }
+}
+
+/// TLS, Guest and Exposure have no native-permit consumer yet; the native entry refuses them.
+fn refuse_native_consumers(guest_bind: bool, exposure_enabled: bool) -> Result<()> {
+    if guest_bind || exposure_enabled {
+        return Err(Error::Invalid("M6_NATIVE_CONSUMER_NOT_ENABLED"));
+    }
+    Ok(())
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
+    serve(config_path, None)
+}
+
+/// Explicit native entry: same member behaviour, but the transport needs one host permit.
+pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
+    serve(config_path, Some(permit_path))
+}
+
+fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
     keys(
@@ -245,6 +275,9 @@ pub fn run(config_path: &Path) -> Result<()> {
         Some(Value::Bool(enabled)) => *enabled,
         _ => return Err(bad()),
     };
+    if permit_path.is_some() {
+        refuse_native_consumers(cfg.get("guest_bind").is_some(), exposure_enabled)?;
+    }
     let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
     let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
     let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
@@ -268,11 +301,9 @@ pub fn run(config_path: &Path) -> Result<()> {
                 .map_err(|_| bad())
         })
         .collect::<Result<Vec<_>>>()?;
-    let scope = match text(&cfg, "scope")? {
-        "loopback" => crate::NetScope::LoopbackLab,
-        "isolated" => crate::NetScope::IsolatedLab,
-        _ => return Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
-    };
+    // Only the entry itself decides which scope family the config may name, so a mislabelled
+    // config is rejected before any Journal, member socket or TUN is created.
+    let scope = entry_scope(permit_path.is_some(), text(&cfg, "scope")?)?;
     let initialize = cfg
         .get("initialize")
         .and_then(Value::as_bool)
@@ -291,19 +322,30 @@ pub fn run(config_path: &Path) -> Result<()> {
         memory_bytes: defaults.memory_bytes + MEMORY_BOUND,
         ..defaults
     };
-    let mut node = Node::bind_member(
-        identity,
-        Enrollment {
-            ticket,
-            authorities: roots,
-            sequence_file: directory.join("member.sequence"),
-        },
-        &binds,
-        scope,
-        limits,
-        initial,
-        0,
-    )?;
+    let network = ticket.claims.network;
+    let local = identity.id();
+    let enrollment = Enrollment {
+        ticket,
+        authorities: roots,
+        sequence_file: directory.join("member.sequence"),
+    };
+    let mut node = match permit_path {
+        None => Node::bind_member(
+            identity,
+            enrollment,
+            &binds,
+            scope.ok_or_else(bad)?,
+            limits,
+            initial,
+            0,
+        )?,
+        Some(path) => {
+            // Real identity and ticket facts are only available here; resolving the permit now
+            // keeps the durable Journal, member sockets and TUN strictly behind it.
+            let permit = crate::permit::load(path, network, local)?;
+            Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
+        }
+    };
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
     let bootstraps = cfg
         .get("bootstraps")
@@ -481,6 +523,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_core::membership::TicketClaims;
     #[test]
     fn fixed_ids_commands_and_body_sizes_are_bounded() {
         assert!(decode::<16>(&"ab".repeat(16)).is_ok());
@@ -490,6 +533,111 @@ mod tests {
         assert!(keys(&json!({"op":"status","extra":1}), &["op"]).is_err());
         assert!(body(&json!({"body":"f"})).is_err());
         assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
+    }
+    #[test]
+    fn entry_and_scope_are_mutually_exclusive_with_no_fallback() {
+        assert!(matches!(
+            entry_scope(false, "loopback"),
+            Ok(Some(crate::NetScope::LoopbackLab))
+        ));
+        assert!(matches!(
+            entry_scope(false, "isolated"),
+            Ok(Some(crate::NetScope::IsolatedLab))
+        ));
+        // The lab entry never gains a permitted transport from a configuration string.
+        assert!(entry_scope(false, "native").is_err());
+        assert!(entry_scope(false, "real").is_err());
+        // The native entry never falls back to a lab transport either.
+        assert!(matches!(entry_scope(true, "native"), Ok(None)));
+        assert!(entry_scope(true, "loopback").is_err());
+        assert!(entry_scope(true, "isolated").is_err());
+        assert!(entry_scope(true, "").is_err());
+    }
+    #[test]
+    fn native_entry_refuses_consumers_without_a_permit_path() {
+        assert!(refuse_native_consumers(false, false).is_ok());
+        // Neither consumer has a native-permit implementation yet.
+        assert!(refuse_native_consumers(true, false).is_err());
+        assert!(refuse_native_consumers(false, true).is_err());
+        assert!(refuse_native_consumers(true, true).is_err());
+    }
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let n = u64::from_be_bytes(mesh_core::random().unwrap());
+            let name = format!("bee-m6-native-{}-{n:x}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn write_protected(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    /// No pins and no permit both fail closed before any durable or OS resource exists. Only file
+    /// metadata, JSON parsing and the permit loader run here: no namespace, capability or socket.
+    #[test]
+    fn a_missing_native_permit_fails_before_any_member_artifact() {
+        let dir = Dir::new();
+        let local = identity::create(&dir.0.join("node.id")).unwrap();
+        let authority = Identity::generate().unwrap();
+        let now = wall().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: local.public(),
+                revision: 1,
+                not_before: now.saturating_sub(1),
+                expires: now.saturating_add(3599),
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &authority,
+        )
+        .unwrap();
+        write_protected(&dir.0.join("node.ticket"), &ticket.encode().unwrap());
+        let state = dir.0.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = json!({
+            "identity_file": dir.0.join("node.id"),
+            "ticket_file": dir.0.join("node.ticket"),
+            "roots": [hex(&authority.public())],
+            "state_dir": state,
+            "bind": ["127.0.0.1:0"],
+            "scope": "native",
+            "bootstraps": [],
+            "business_pid": std::process::id(),
+            "business_inode": 1,
+            "initialize": true,
+            "duration_seconds": 1,
+        });
+        write_protected(&dir.0.join("member.json"), config.to_string().as_bytes());
+        let error = run_native(&dir.0.join("member.json"), &dir.0.join("missing.permit"))
+            .expect_err("native entry without a usable permit must fail");
+        let pins_unset = option_env!("MESH_NATIVE_SOURCE_SHA256").is_none()
+            || option_env!("MESH_NATIVE_REVIEW_SHA256").is_none()
+            || option_env!("MESH_NATIVE_AUTHORIZATION_SHA256").is_none()
+            || option_env!("MESH_NATIVE_AUTHORIZATION_JSON").is_none();
+        match error {
+            Error::Invalid("NATIVE_BUILD_PINS") => assert!(pins_unset),
+            Error::Invalid(code) => {
+                assert!(!pins_unset, "expected the missing pins to reject first");
+                assert!(code.starts_with("NATIVE_"), "unexpected code {code}");
+            }
+            other => panic!("unexpected permit error {other}"),
+        }
+        // Neither the durable member journal nor the service plane directory was created.
+        assert!(!state.join("member.sequence").exists());
+        assert!(!state.join("member.sequence.auth").exists());
+        assert!(!state.join("service").exists());
     }
     #[test]
     fn rejected_reauthorization_cannot_renew_the_old_backend_table() {
