@@ -659,13 +659,13 @@ pub(crate) mod tests {
     pub(crate) fn assert_closed(node: &mut crate::Node, bound: SocketAddr, sent: (u64, u64)) {
         assert!(node.native.as_ref().unwrap().core().check().is_err());
         assert_eq!(node.native_depth, 0);
-        assert!(node.sockets.is_empty() && node.tls.is_empty());
+        assert!(node.sockets.is_empty() && node.tcp.is_empty());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
         assert!(node.neighbors.is_empty() && node.routes.is_empty());
         assert!(node.handshakes.is_empty() && node.sessions.is_empty() && node.inbox.is_empty());
         assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tls_sent_frames),
+            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
             sent
         );
         let _released_fd = std::net::UdpSocket::bind(bound).unwrap();
@@ -835,7 +835,7 @@ pub(crate) mod tests {
         let mut lab = crate::autonomy::tests::Lab::new(2);
         let node = &mut lab.nodes[1];
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         with_synthetic_native(node, &[], |node| {
             let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _: Result<()> = node.native_operation(|node| {

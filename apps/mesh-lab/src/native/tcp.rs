@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 fn denied(error: mesh_core::Error) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
 }
-fn interface(permit: &HostPermit, local: SocketAddr) -> io::Result<&Interface> {
-    let index = permit
-        .core()
-        .check_bind(Protocol::Tcp, local)
-        .map_err(denied)?;
+fn interface(permit: &HostPermit, local: SocketAddr, outbound: bool) -> io::Result<&Interface> {
+    let index = if outbound {
+        permit.core().check_outbound_source(Protocol::Tcp, local)
+    } else {
+        permit.core().check_bind(Protocol::Tcp, local)
+    }
+    .map_err(denied)?;
     permit
         .core()
         .interfaces()
@@ -98,10 +100,11 @@ fn check_bound(
     fd: RawFd,
     actual: SocketAddr,
     local: SocketAddr,
+    outbound: bool,
 ) -> io::Result<()> {
     permit.check().map_err(denied)?;
     require(actual == local, "NATIVE_SOCKET_LOCAL").map_err(denied)?;
-    let interface = interface(permit, local)?;
+    let interface = interface(permit, local, outbound)?;
     check_device(
         fd,
         &device_name(&interface.name).map_err(denied)?,
@@ -129,9 +132,9 @@ fn check_bound(
     }
     Ok(())
 }
-fn bind(permit: &HostPermit, local: SocketAddr) -> io::Result<OwnedFd> {
+fn bind(permit: &HostPermit, local: SocketAddr, outbound: bool) -> io::Result<OwnedFd> {
     permit.check().map_err(denied)?;
-    let interface = interface(permit, local)?;
+    let interface = interface(permit, local, outbound)?;
     let fd = tcp_fd(local.is_ipv6())?;
     set_device(
         fd.as_raw_fd(),
@@ -177,9 +180,15 @@ impl GuardedTcp {
             .check_peer(Protocol::Tcp, peer, remote)
             .map_err(denied)?;
         let lease = permit.core().acquire_connection().map_err(denied)?;
-        let socket = TcpStream::from(bind(&permit, local)?);
+        let socket = TcpStream::from(bind(&permit, local, true)?);
         let result = (|| {
-            check_bound(&permit, socket.as_raw_fd(), socket.local_addr()?, local)?;
+            check_bound(
+                &permit,
+                socket.as_raw_fd(),
+                socket.local_addr()?,
+                local,
+                true,
+            )?;
             connect_wait(deadline, Instant::now())?;
             let address = Address::new(remote);
             let (pointer, length) = address.parts();
@@ -190,7 +199,13 @@ impl GuardedTcp {
                     return Err(error);
                 }
                 loop {
-                    check_bound(&permit, socket.as_raw_fd(), socket.local_addr()?, local)?;
+                    check_bound(
+                        &permit,
+                        socket.as_raw_fd(),
+                        socket.local_addr()?,
+                        local,
+                        true,
+                    )?;
                     permit
                         .core()
                         .check_peer(Protocol::Tcp, peer, remote)
@@ -267,6 +282,7 @@ impl GuardedTcp {
                 socket.as_raw_fd(),
                 socket.local_addr()?,
                 self.local,
+                self.peer.is_some(),
             )?;
             require(socket.peer_addr()? == self.remote, "NATIVE_SOCKET_REMOTE").map_err(denied)?;
             match self.peer {
@@ -356,7 +372,7 @@ pub(crate) struct GuardedListener {
 }
 impl GuardedListener {
     pub(crate) fn bind(permit: HostPermit, local: SocketAddr) -> io::Result<Self> {
-        let fd = bind(&permit, local)?;
+        let fd = bind(&permit, local, false)?;
         // SAFETY: fd is an owned, bound TCP socket; backlog is bounded by the shared lease limit.
         if unsafe { libc::listen(fd.as_raw_fd(), 64) } < 0 {
             return Err(io::Error::last_os_error());
@@ -386,6 +402,7 @@ impl GuardedListener {
                 socket.as_raw_fd(),
                 socket.local_addr()?,
                 self.local,
+                false,
             )
         })();
         if result.is_err() {

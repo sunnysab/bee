@@ -7,7 +7,7 @@
 //! namespace. Only the harness may call it, after its own owned-netns preflight has passed;
 //! nothing here is an isolation check and no public licence is granted.
 //!
-//! Linux-only (`ifreq` layout and the two ioctls), registered under `cfg(target_os = "linux")`.
+//! Linux-only (`ifreq` layout and the two ioctcp), registered under `cfg(target_os = "linux")`.
 use mesh_core::{Error, Result};
 use std::{
     fs::{File, OpenOptions},

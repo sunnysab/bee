@@ -186,7 +186,7 @@ impl Node {
         now: u64,
     ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
         self.check_native()?;
-        if self.tls_only {
+        if self.tcp_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
         let local = self

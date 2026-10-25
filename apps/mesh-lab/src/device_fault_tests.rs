@@ -207,7 +207,7 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
         Err(Error::Invalid("NATIVE_CLOSED"))
     ));
     assert_eq!(node.native_depth, 0);
-    assert!(node.sockets.is_empty() && node.tls.is_empty());
+    assert!(node.sockets.is_empty() && node.tcp.is_empty());
     assert!(node.enrollment.is_none() && node.service_plane.is_none());
     assert!(node.pending.is_empty() && node.responses.is_empty());
     assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
@@ -307,7 +307,7 @@ fn evidence(
         "decision": decision, "rejection_code": "NATIVE_CLOSED",
         "io": {"boundary": "memory_syscall_spy_not_physical_io", "control_sendto": control.sendto,
             "control_recvfrom": control.recvfrom, "fault_sendto": state.io.sendto, "fault_recvfrom": state.io.recvfrom,
-            "fault_tls_flush": 0, "tls_present": false},
+            "fault_tcp_flush": 0, "tcp_present": false},
         "after": after,
         "cleanup": {"owned_fd_inode_gone": true, "sdk_packet_queues_reclaimed": true,
             "synchronous_poll_no_async_tasks": true, "label_quarantine_and_path_tombstones_retained": true},

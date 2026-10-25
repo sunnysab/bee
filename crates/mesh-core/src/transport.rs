@@ -38,8 +38,8 @@ impl NetScope {
 pub enum TransportKind {
     Udp4,
     Udp6,
-    TcpTls4,
-    TcpTls6,
+    Tcp4,
+    Tcp6,
 }
 
 /// Observations never imply reachability, PATH_READY, or authorization.

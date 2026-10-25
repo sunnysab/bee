@@ -39,14 +39,14 @@ impl EndpointHint {
     fn transport_code(&self) -> u8 {
         match self.transport {
             TransportKind::Udp4 | TransportKind::Udp6 => 1,
-            TransportKind::TcpTls4 | TransportKind::TcpTls6 => 2,
+            TransportKind::Tcp4 | TransportKind::Tcp6 => 2,
         }
     }
 
     fn protocol(&self) -> Protocol {
         match self.transport {
             TransportKind::Udp4 | TransportKind::Udp6 => Protocol::Udp,
-            TransportKind::TcpTls4 | TransportKind::TcpTls6 => Protocol::Tcp,
+            TransportKind::Tcp4 | TransportKind::Tcp6 => Protocol::Tcp,
         }
     }
 
@@ -63,7 +63,7 @@ impl EndpointHint {
                 if ip.is_broadcast() {
                     return Err(Error::Invalid("HINT_BAD_ADDRESS"));
                 }
-                if !matches!(self.transport, TransportKind::Udp4 | TransportKind::TcpTls4) {
+                if !matches!(self.transport, TransportKind::Udp4 | TransportKind::Tcp4) {
                     return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
                 }
             }
@@ -73,7 +73,7 @@ impl EndpointHint {
                 if ip.to_ipv4_mapped().is_some() {
                     return Err(Error::Invalid("HINT_MAPPED_ADDRESS"));
                 }
-                if !matches!(self.transport, TransportKind::Udp6 | TransportKind::TcpTls6) {
+                if !matches!(self.transport, TransportKind::Udp6 | TransportKind::Tcp6) {
                     return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
                 }
             }
@@ -102,21 +102,21 @@ impl EndpointHint {
         }
         let transport = match (bytes[0], bytes[1]) {
             (4, 1) => TransportKind::Udp4,
-            (4, 2) => TransportKind::TcpTls4,
+            (4, 2) => TransportKind::Tcp4,
             (6, 1) => TransportKind::Udp6,
-            (6, 2) => TransportKind::TcpTls6,
+            (6, 2) => TransportKind::Tcp6,
             (4 | 6, _) => return Err(Error::Invalid("BAD_HINT_TRANSPORT")),
             _ => return Err(Error::Invalid("BAD_HINT_FAMILY")),
         };
         let port = u16::from_be_bytes([bytes[2], bytes[3]]);
         let ip = match transport {
-            TransportKind::Udp4 | TransportKind::TcpTls4 => {
+            TransportKind::Udp4 | TransportKind::Tcp4 => {
                 if bytes[4..16].iter().any(|byte| *byte != 0) {
                     return Err(Error::Invalid("BAD_HINT_ADDRESS_PADDING"));
                 }
                 IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]))
             }
-            TransportKind::Udp6 | TransportKind::TcpTls6 => {
+            TransportKind::Udp6 | TransportKind::Tcp6 => {
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&bytes[4..20]);
                 IpAddr::V6(Ipv6Addr::from(octets))
@@ -302,7 +302,7 @@ impl Directory {
     }
 
     /// Next UDP probe target, honouring the per-hint, per-peer and global budgets.
-    /// TLS hints are cached but never dialed from here.
+    /// TCP hints are cached but never dialed from here.
     pub fn next_attempt(&mut self, now: u64) -> Option<(NodeId, SocketAddr)> {
         self.next_attempt_excluding(now, &BTreeSet::new())
     }
@@ -579,7 +579,7 @@ mod tests {
             .unwrap();
         for (id, address, transport) in [
             (unknown, "100.64.1.3:9000", TransportKind::Udp4),
-            (peer, "100.64.1.3:9000", TransportKind::TcpTls4),
+            (peer, "100.64.1.3:9000", TransportKind::Tcp4),
             (peer, "100.64.1.3:9001", TransportKind::Udp4),
             (peer, "100.64.1.4:9000", TransportKind::Udp4),
             (peer, "[2001:db8::3]:443", TransportKind::Udp6),
@@ -650,7 +650,7 @@ mod tests {
             ("100.64.1.3:9000", TransportKind::Udp4),
             ("203.0.113.3:9000", TransportKind::Udp4),
             ("[2001:db8::3]:9000", TransportKind::Udp6),
-            ("[2001:db8::3]:443", TransportKind::TcpTls6),
+            ("[2001:db8::3]:443", TransportKind::Tcp6),
         ] {
             let target = hint(address, transport, 0);
             directory.remove(&peer);
@@ -665,7 +665,7 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(directory.resources(), (1, 1));
-            let expected = if matches!(transport, TransportKind::TcpTls6) {
+            let expected = if matches!(transport, TransportKind::Tcp6) {
                 None
             } else {
                 Some((peer, target.address))
@@ -734,14 +734,14 @@ mod tests {
         assert_eq!(&bytes[20..22], &7u16.to_be_bytes());
         assert_eq!(EndpointHint::decode(&bytes).unwrap(), v4);
 
-        let v6 = hint("[fd00::1]:443", TransportKind::TcpTls6, 1);
+        let v6 = hint("[fd00::1]:443", TransportKind::Tcp6, 1);
         let bytes = v6.encode().unwrap();
         assert_eq!(bytes[0], 6);
         assert_eq!(bytes[1], 2);
         assert_eq!(EndpointHint::decode(&bytes).unwrap(), v6);
 
-        let tls = hint("10.0.0.2:443", TransportKind::TcpTls4, 0);
-        assert_eq!(tls.encode().unwrap()[1], 2);
+        let tcp = hint("10.0.0.2:443", TransportKind::Tcp4, 0);
+        assert_eq!(tcp.encode().unwrap()[1], 2);
     }
 
     #[test]
@@ -1127,7 +1127,7 @@ mod tests {
                     probe(
                         1,
                         vec![
-                            hint("127.0.0.1:443", TransportKind::TcpTls4, 0),
+                            hint("127.0.0.1:443", TransportKind::Tcp4, 0),
                             hint("127.0.0.1:9000", TransportKind::Udp4, 1),
                         ]
                     ),
@@ -1139,7 +1139,7 @@ mod tests {
         );
         assert_eq!(directory.resources(), (1, 2));
         // A 20 s deadline is 20_000 ms: still valid at 49_999 ms, gone at 50_000 ms.
-        // Cached TLS hints are never dialed; the UDP hint still is.
+        // Cached TCP hints are never dialed; the UDP hint still is.
         assert_eq!(
             directory.next_attempt(49_999),
             Some((fresh, "127.0.0.1:9000".parse().unwrap()))
@@ -1148,17 +1148,13 @@ mod tests {
     }
 
     #[test]
-    fn tls_only_hints_are_cached_but_never_dialed() {
+    fn tcp_only_hints_are_cached_but_never_dialed() {
         let (members, peer) = join([9; 32]);
         let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
         assert!(
             directory
                 .update(
-                    update(
-                        peer,
-                        1,
-                        vec![hint("127.0.0.1:443", TransportKind::TcpTls4, 0)]
-                    ),
+                    update(peer, 1, vec![hint("127.0.0.1:443", TransportKind::Tcp4, 0)]),
                     &members,
                     1000,
                     0

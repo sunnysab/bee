@@ -445,7 +445,7 @@ mod tests {
         let mut membership = node.enrollment.as_ref().unwrap().members.clone();
         assert_eq!(membership.expire(WALL + 3600, 1500).len(), 3);
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &[], |node| {
             let result = node.native_operation(|node| {
                 // Simulated wall jump only: no system clock or physical interface is changed.

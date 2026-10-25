@@ -195,7 +195,7 @@ impl Node {
             Some(matches!(
                 selected.kind,
                 mesh_core::transport::TransportKind::Udp6
-                    | mesh_core::transport::TransportKind::TcpTls6
+                    | mesh_core::transport::TransportKind::Tcp6
             )),
             now,
         );
@@ -499,7 +499,7 @@ mod tests {
         });
         assert_eq!(target.paths.len(), 2);
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &[public], |node| {
             // The public entry owns both paths; the first release rejects the local FD.
             assert!(node.disconnect_mesh(peer, WALL + 5, 5000).is_err());
@@ -522,7 +522,7 @@ mod tests {
         }
         assert_eq!(node.mesh_controller_resources().unwrap().targets, 2);
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &publics, |node| {
             let result = node.native_operation(|node| {
                 let result = node.controller_tick(WALL + 2, 2000);
@@ -582,7 +582,7 @@ mod tests {
         let label = route.label;
         assert!(node.mesh_controller_resources().unwrap().ready_paths > 0);
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         let data = node.stats.sent_data;
         crate::permit::tests::with_synthetic_native(node, &[public], |node| {
             let result = node.native_operation(|node| {

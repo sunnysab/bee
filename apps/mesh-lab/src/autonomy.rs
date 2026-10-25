@@ -391,7 +391,7 @@ impl Node {
                                         TransportKind::Udp4 | TransportKind::Udp6 => {
                                             mesh_core::native::Protocol::Udp
                                         }
-                                        TransportKind::TcpTls4 | TransportKind::TcpTls6 => {
+                                        TransportKind::Tcp4 | TransportKind::Tcp6 => {
                                             mesh_core::native::Protocol::Tcp
                                         }
                                     };
@@ -644,18 +644,18 @@ impl Node {
                 continue;
             };
             for ((socket, address), until) in &self.neighbors[&peer].validated {
-                if *until <= now || (self.tls_only && !self.tls.contains_key(&(*socket, *address)))
+                if *until <= now || (self.tcp_only && !self.tcp.contains_key(&(*socket, *address)))
                 {
                     continue;
                 }
                 let transport = match (
-                    self.tls.contains_key(&(*socket, *address)),
+                    self.tcp.contains_key(&(*socket, *address)),
                     address.is_ipv6(),
                 ) {
                     (false, false) => TransportKind::Udp4,
                     (false, true) => TransportKind::Udp6,
-                    (true, false) => TransportKind::TcpTls4,
-                    (true, true) => TransportKind::TcpTls6,
+                    (true, false) => TransportKind::Tcp4,
+                    (true, true) => TransportKind::Tcp6,
                 };
                 if actual.len() < MAX_LOCAL_LINKS {
                     actual.insert((peer, transport), (view.boot, hop.hash));
@@ -955,7 +955,7 @@ pub(crate) mod tests {
         let public = lab.nodes[0].identity.public();
         let node = &mut lab.nodes[1];
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &[public], |node| {
             let permit = node.native.as_ref().unwrap().core().clone();
             let state = &mut node.enrollment.as_mut().unwrap().autonomy;
@@ -1009,7 +1009,7 @@ pub(crate) mod tests {
         let node = &mut lab.nodes[0];
         assert!(node.gossip_peers(1000).contains(&peer));
         let bound = node.addresses().unwrap()[0];
-        let sent = (node.stats.udp_sent_frames, node.stats.tls_sent_frames);
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         let errors = node.stats.control_errors;
         let state = &mut node.enrollment.as_mut().unwrap().autonomy;
         state.next_publish = 10_000;

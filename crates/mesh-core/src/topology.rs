@@ -51,8 +51,8 @@ fn transport_byte(kind: TransportKind) -> u8 {
     match kind {
         TransportKind::Udp4 => 1,
         TransportKind::Udp6 => 2,
-        TransportKind::TcpTls4 => 3,
-        TransportKind::TcpTls6 => 4,
+        TransportKind::Tcp4 => 3,
+        TransportKind::Tcp6 => 4,
     }
 }
 
@@ -60,8 +60,8 @@ fn transport_from(byte: u8) -> Result<TransportKind> {
     match byte {
         1 => Ok(TransportKind::Udp4),
         2 => Ok(TransportKind::Udp6),
-        3 => Ok(TransportKind::TcpTls4),
-        4 => Ok(TransportKind::TcpTls6),
+        3 => Ok(TransportKind::Tcp4),
+        4 => Ok(TransportKind::Tcp6),
         _ => Err(Error::Invalid("BAD_TRANSPORT")),
     }
 }

@@ -232,7 +232,7 @@ fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
     }
 }
 
-/// TLS, Guest and Exposure have no native-permit consumer yet; the native entry refuses them.
+/// TCP, Guest and Exposure have no native-permit consumer yet; the native entry refuses them.
 fn refuse_native_consumers(guest_bind: bool, exposure_enabled: bool) -> Result<()> {
     if guest_bind || exposure_enabled {
         return Err(Error::Invalid("M6_NATIVE_CONSUMER_NOT_ENABLED"));

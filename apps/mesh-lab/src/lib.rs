@@ -65,9 +65,9 @@ mod stream_tests;
 mod stun;
 #[cfg(test)]
 mod stun_tests;
-mod tls;
+mod tcp;
 #[cfg(test)]
-mod tls_tests;
+mod tcp_tests;
 #[cfg(target_os = "linux")]
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
@@ -186,9 +186,9 @@ pub struct Stats {
     pub sent_data: u64,
     pub wire_sent_data: u64,
     pub udp_sent_frames: u64,
-    pub tls_sent_frames: u64,
-    pub tls_received_frames: u64,
-    pub tls_disconnects: u64,
+    pub tcp_sent_frames: u64,
+    pub tcp_received_frames: u64,
+    pub tcp_disconnects: u64,
     pub forwarded: u64,
     pub delivered: u64,
     pub dropped: u64,
@@ -276,8 +276,8 @@ pub struct Resources {
     pub label_limiters: usize,
     pub retained_packet_bytes: usize,
     pub memory_bound: usize,
-    pub tls_connections: usize,
-    pub tls_queued_frames: usize,
+    pub tcp_connections: usize,
+    pub tcp_queued_frames: usize,
     pub reassembly_groups: usize,
     pub reassembly_reserved_bytes: usize,
 }
@@ -302,8 +302,8 @@ pub struct Node {
     cookie_rotated: u64,
     label_rates: BTreeMap<u16, Bucket>,
     sockets: Vec<UdpSocket>,
-    tls: BTreeMap<(usize, SocketAddr), (NodeId, tls::Carrier)>,
-    tls_only: bool,
+    tcp: BTreeMap<(usize, SocketAddr), (NodeId, tcp::Carrier)>,
+    tcp_only: bool,
     scope: NetScope,
     #[cfg(target_os = "linux")]
     native: Option<permit::HostPermit>,
@@ -348,8 +348,8 @@ pub struct Node {
 }
 impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
-    pub fn require_tls(&mut self) {
-        self.tls_only = true;
+    pub fn require_tcp(&mut self) {
+        self.tcp_only = true;
     }
 
     pub fn bind(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
@@ -490,8 +490,8 @@ impl Node {
                 (0..sockets.len()).collect()
             },
             sockets,
-            tls: BTreeMap::new(),
-            tls_only: false,
+            tcp: BTreeMap::new(),
+            tcp_only: false,
             scope,
             #[cfg(target_os = "linux")]
             native: match access {
@@ -543,7 +543,7 @@ impl Node {
         {
             permit.close();
             self.sockets.clear();
-            self.tls.clear();
+            self.tcp.clear();
             return Err(error);
         }
         Ok(())
@@ -579,7 +579,7 @@ impl Node {
                 .iter()
                 .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()))
                 .and_then(|()| {
-                    self.tls
+                    self.tcp
                         .values_mut()
                         .try_for_each(|(_, carrier)| carrier.check_native(permit))
                 });
@@ -1549,14 +1549,14 @@ impl Node {
         if socket.local_addr()?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
-        if let Some((owner, stream)) = self.tls.get_mut(&(endpoint.socket, address)) {
+        if let Some((owner, stream)) = self.tcp.get_mut(&(endpoint.socket, address)) {
             if *owner != next {
-                return Err(Error::Invalid("TLS_PEER_MISMATCH"));
+                return Err(Error::Invalid("TCP_PEER_MISMATCH"));
             }
             stream.enqueue(bytes)?;
-            self.stats.tls_sent_frames += 1;
+            self.stats.tcp_sent_frames += 1;
         } else {
-            if self.tls_only {
+            if self.tcp_only {
                 return Err(Error::Invalid("UDP_BLOCKED"));
             }
             if self.send_udp_checked(endpoint.socket, Some(next), address, bytes)? != bytes.len() {
@@ -2027,16 +2027,16 @@ impl Node {
         if local.is_ipv6() != endpoint.address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
-        if let Some((owner, transport)) = self.tls.get(&(endpoint.socket, endpoint.address)) {
+        if let Some((owner, transport)) = self.tcp.get(&(endpoint.socket, endpoint.address)) {
             if *owner != peer {
-                return Err(Error::Invalid("TLS_PEER_MISMATCH"));
+                return Err(Error::Invalid("TCP_PEER_MISMATCH"));
             }
             let local = transport.local_addr()?;
             let remote = transport.peer_addr()?;
             let kind = if local.is_ipv6() {
-                TransportKind::TcpTls6
+                TransportKind::Tcp6
             } else {
-                TransportKind::TcpTls4
+                TransportKind::Tcp4
             };
             mesh_core::packetizer::frame_budget(None, local, remote, kind)
         } else {
@@ -2081,7 +2081,7 @@ impl Node {
             .map(|peer| {
                 let mut minimum = None;
                 for (&(socket, address), &until) in &self.neighbors[&peer].validated {
-                    if until <= now || (self.tls_only && !self.tls.contains_key(&(socket, address)))
+                    if until <= now || (self.tcp_only && !self.tcp.contains_key(&(socket, address)))
                     {
                         continue;
                     }
@@ -2203,15 +2203,15 @@ impl Node {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
         let (local_addr, remote_addr, kind) =
-            if let Some((_, transport)) = self.tls.get(&(endpoint.socket, address)) {
+            if let Some((_, transport)) = self.tcp.get(&(endpoint.socket, address)) {
                 let local = transport.local_addr()?;
                 (
                     local,
                     transport.peer_addr()?,
                     if local.is_ipv6() {
-                        TransportKind::TcpTls6
+                        TransportKind::Tcp6
                     } else {
-                        TransportKind::TcpTls4
+                        TransportKind::Tcp4
                     },
                 )
             } else {
@@ -2362,7 +2362,7 @@ impl Node {
     }
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.paths.observe_time(wall, now / 1000);
-        self.tls.retain(|_, (owner, _)| *owner != peer);
+        self.tcp.retain(|_, (owner, _)| *owner != peer);
         self.policy.live_neighbors.remove(&peer);
         self.hop_preferred.remove(&peer);
         self.last_maintenance = None;
@@ -2513,16 +2513,16 @@ impl Node {
         self.admission.prune(now);
         self.policy.live_neighbors = self.live(now);
         self.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay);
-        let connections: Vec<_> = self.tls.keys().copied().collect();
+        let connections: Vec<_> = self.tcp.keys().copied().collect();
         for key in connections {
-            let Some((owner, transport)) = self.tls.get_mut(&key) else {
+            let Some((owner, transport)) = self.tcp.get_mut(&key) else {
                 continue;
             };
             let owner = *owner;
             match transport.poll(now) {
                 Ok(frames) => {
                     for mut frame in frames {
-                        self.stats.tls_received_frames += 1;
+                        self.stats.tcp_received_frames += 1;
                         if let Err(error) =
                             self.datagram_at(key.0, key.1, &mut frame, wall, now, true)
                         {
@@ -2531,13 +2531,13 @@ impl Node {
                     }
                 }
                 Err(_) => {
-                    self.stats.tls_disconnects += 1;
+                    self.stats.tcp_disconnects += 1;
                     self.mark_down(owner, wall, now);
                 }
             }
         }
         let mut buffer = [0u8; 65536];
-        for socket_index in 0..if self.tls_only { 0 } else { self.sockets.len() } {
+        for socket_index in 0..if self.tcp_only { 0 } else { self.sockets.len() } {
             for _ in 0..128 {
                 let (n, address) = match self.recv_udp_checked(socket_index, &mut buffer) {
                     Ok(v) => v,
@@ -2560,7 +2560,7 @@ impl Node {
                         return Err(error);
                     }
                 };
-                if self.tls.contains_key(&(socket_index, address)) {
+                if self.tcp.contains_key(&(socket_index, address)) {
                     self.stats.dropped += 1;
                     continue;
                 }
@@ -2785,11 +2785,11 @@ impl Node {
                         {
                             return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
                         }
-                        if let Some((_, transport)) = self.tls.get_mut(&(socket_index, address)) {
+                        if let Some((_, transport)) = self.tcp.get_mut(&(socket_index, address)) {
                             transport.enqueue(&retry)?;
-                            self.stats.tls_sent_frames += 1;
+                            self.stats.tcp_sent_frames += 1;
                         } else {
-                            if self.tls_only {
+                            if self.tcp_only {
                                 return Err(Error::Invalid("UDP_BLOCKED"));
                             }
                             if self.send_udp_checked(socket_index, None, address, &retry)?
@@ -3998,7 +3998,7 @@ impl Node {
             stun_observations: self.stun.counts().1,
             label_limiters: self.label_rates.len(),
             retained_packet_bytes: self
-                .tls
+                .tcp
                 .values()
                 .map(|(_, s)| s.retained_bytes())
                 .sum::<usize>()
@@ -4025,8 +4025,8 @@ impl Node {
                     .map(|probe| probe.packet.bytes.capacity())
                     .sum::<usize>(),
             memory_bound: self.memory_bound,
-            tls_connections: self.tls.len(),
-            tls_queued_frames: self.tls.values().map(|(_, s)| s.queued_frames()).sum(),
+            tcp_connections: self.tcp.len(),
+            tcp_queued_frames: self.tcp.values().map(|(_, s)| s.queued_frames()).sum(),
             reassembly_groups: self.reassembler.resources().0,
             reassembly_reserved_bytes: self.reassembler.resources().1,
         }

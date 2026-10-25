@@ -63,15 +63,15 @@ pub fn run() -> Result<()> {
     }
     nodes[0].set_route(ids[2], ids[1])?;
     nodes[2].set_route(ids[0], ids[1])?;
-    let tls_only = std::env::var("MESH_L3_TLS").as_deref() == Ok("1");
-    if tls_only {
+    let tcp_only = std::env::var("MESH_L3_TCP").as_deref() == Ok("1");
+    if tcp_only {
         for node in &mut nodes {
-            node.require_tls();
+            node.require_tcp();
         }
         for (a, b) in [(0, 1), (1, 2)] {
             let (client, server) = crate::stream::lab_pair(0)?;
-            nodes[a].attach_tls(ids[b], 0, addresses[b][0], client, WALL, 0)?;
-            nodes[b].attach_tls(ids[a], 0, addresses[a][0], server, WALL, 0)?;
+            nodes[a].attach_tcp(ids[b], 0, addresses[b][0], client, WALL, 0)?;
+            nodes[b].attach_tcp(ids[a], 0, addresses[a][0], server, WALL, 0)?;
         }
     }
     nodes[0].begin_neighbor(ids[1], WALL, 0)?;
@@ -107,7 +107,7 @@ pub fn run() -> Result<()> {
     println!(
         "{}",
         json!({"event":"ready","mtu":mtu,"budget":budget,"tun_mtu":1280,
-        "tls_only":tls_only,"relay_sessions":nodes[1].session_count(),"topology":"A-R-B_disjoint_Node_objects_real_IPv6_UDP"})
+        "tcp_only":tcp_only,"relay_sessions":nodes[1].session_count(),"topology":"A-R-B_disjoint_Node_objects_real_IPv6_UDP"})
     );
     std::io::stdout().flush()?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -182,9 +182,9 @@ pub fn run() -> Result<()> {
         "relay_sessions":nodes[1].session_count(),"relay_forwarded":nodes[1].stats.forwarded,
         "relay_reassembly":nodes[1].resources().reassembly_groups,"tun_writes":writes,"invalid_packets":invalid,
         "sent_frames":[nodes[0].stats.sent_data,nodes[2].stats.sent_data],
-        "tls_only":tls_only,"udp_sent_frames":nodes.iter().map(|n|n.stats.udp_sent_frames).sum::<u64>(),
-        "tls_sent_frames":nodes.iter().map(|n|n.stats.tls_sent_frames).sum::<u64>(),
-        "tls_received_frames":nodes.iter().map(|n|n.stats.tls_received_frames).sum::<u64>(),
+        "tcp_only":tcp_only,"udp_sent_frames":nodes.iter().map(|n|n.stats.udp_sent_frames).sum::<u64>(),
+        "tcp_sent_frames":nodes.iter().map(|n|n.stats.tcp_sent_frames).sum::<u64>(),
+        "tcp_received_frames":nodes.iter().map(|n|n.stats.tcp_received_frames).sum::<u64>(),
         "delivered_packets":[nodes[0].stats.delivered,nodes[2].stats.delivered],
         "reserved_before_drain":reserved_before_drain,"drain_ms":drain.elapsed().as_millis(),
         "reassembly_reserved":[nodes[0].resources().reassembly_reserved_bytes,nodes[2].resources().reassembly_reserved_bytes],

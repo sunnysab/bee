@@ -333,7 +333,7 @@ fn zero_send(node: &Node) -> Result<Value> {
             s.sent_data,
             s.wire_sent_data,
             s.udp_sent_frames,
-            s.tls_sent_frames,
+            s.tcp_sent_frames,
             s.unverified_response_bytes,
             s.cookie_retries_sent,
             s.rebind_probes,
@@ -347,7 +347,7 @@ fn zero_send(node: &Node) -> Result<Value> {
     )?;
     // wire_sent_data counts DATA frames, not bytes; no aggregate byte counter is public.
     Ok(
-        json!({"udp_sent_frames":s.udp_sent_frames,"tls_sent_frames":s.tls_sent_frames,
+        json!({"udp_sent_frames":s.udp_sent_frames,"tcp_sent_frames":s.tcp_sent_frames,
         "sent_data":s.sent_data,"wire_sent_data":s.wire_sent_data,
         "unverified_response_bytes":s.unverified_response_bytes,"rebind_probe_bytes":s.rebind_probe_bytes,
         "aggregate_byte_counter_available":false,"host_packet_totals_claimed":false}),
@@ -383,8 +383,8 @@ fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value
             r.routes,
             r.candidates,
             r.challenges,
-            r.tls_connections,
-            r.tls_queued_frames,
+            r.tcp_connections,
+            r.tcp_queued_frames,
             r.retained_packet_bytes,
         ]
         .iter()
@@ -725,7 +725,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         "{}",
         json!({"status":"PASS_NATIVE_UDP_LOCAL_FD_COMPONENT","pid":std::process::id(),
         "wall":wall,"monotonic_ms":mono,"public_deployment_allowed":false,"native_mesh_go":false,
-        "sequence_before":prior,"sequence_after":next,"udp_sent_frames":0,"tls_sent_frames":0,"wire_sent_data":0,
+        "sequence_before":prior,"sequence_after":next,"udp_sent_frames":0,"tcp_sent_frames":0,"wire_sent_data":0,
         "expired_socket_identities_absent_before_drop":true,"device_socket_identities_absent_before_drop":true,
         "all_control_sequences_independently_proven":false,"private_node_memory_inspected":false,
         "aggregate_byte_counter_available":false,"host_packet_totals_claimed":false})

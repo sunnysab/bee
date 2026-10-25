@@ -450,6 +450,22 @@ impl NativePermit {
             .map(|i| i.index)
             .ok_or(Error::Invalid("NATIVE_INTERFACE_DENIED"))
     }
+    /// Exact local-host source permission only; this grants no listener authority.
+    pub fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32> {
+        self.check()?;
+        require(
+            self.inner.spec.allowed_endpoints.iter().any(|endpoint| {
+                endpoint.protocol == protocol
+                    && endpoint.address == local
+                    && self.inner.spec.hosts.iter().any(|host| {
+                        host.host == endpoint.host
+                            && node_id(&host.public_key) == self.inner.spec.local_node_id
+                    })
+            }),
+            "NATIVE_OUTBOUND_SOURCE_DENIED",
+        )?;
+        self.interface_index(local.ip())
+    }
     pub fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
         self.check()?;
         require(
@@ -817,6 +833,83 @@ mod tests {
                 .is_ok()
         );
         assert!(NativePermit::authorize(original, &spec).is_err());
+    }
+
+    #[test]
+    fn outbound_source_is_exact_local_identity_and_not_listener_authority() {
+        let mut spec = fixture();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        spec.created_at = wall;
+        spec.expires_at = wall + 100;
+        let local = spec.listeners[0].address;
+        let remote = spec.allowed_endpoints[0].address;
+        spec.listeners.clear();
+        spec.allowed_endpoints.push(Endpoint {
+            host: Host::Local,
+            protocol: Protocol::Tcp,
+            address: local,
+        });
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        assert_eq!(
+            permit.check_outbound_source(Protocol::Tcp, local).unwrap(),
+            2
+        );
+        assert!(permit.check_bind(Protocol::Tcp, local).is_err());
+        assert!(permit.check_accept(Protocol::Tcp, local, remote).is_err());
+        assert!(permit.check_outbound_source(Protocol::Udp, local).is_err());
+        for address in [
+            "100.64.1.2:4001",
+            "100.64.1.4:4000",
+            "0.0.0.0:4000",
+            "100.64.1.2:0",
+        ] {
+            assert!(
+                permit
+                    .check_outbound_source(Protocol::Tcp, address.parse().unwrap())
+                    .is_err(),
+                "{address}"
+            );
+        }
+        let changes: &[fn(&mut Spec)] = &[
+            |s| s.allowed_endpoints[1].host = Host::Archlinux30,
+            |s| s.allowed_endpoints[1].protocol = Protocol::Udp,
+            |s| s.allowed_endpoints[1].address.set_port(4001),
+            |s| {
+                s.allowed_endpoints[1]
+                    .address
+                    .set_ip("100.64.1.4".parse().unwrap())
+            },
+            |s| s.interfaces[0].addresses[0] = "100.64.1.4".parse().unwrap(),
+            |s| {
+                s.allowed_endpoints.pop();
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut denied = spec.clone();
+            change(&mut denied);
+            let permit = NativePermit::authorize(denied.clone(), &denied).unwrap();
+            assert!(
+                permit.check_outbound_source(Protocol::Tcp, local).is_err(),
+                "mutation {i}"
+            );
+        }
+        // The local host tag comes from the crypto identity, not the Host::Local spelling.
+        spec.local_node_id = node_id(&[6; 32]);
+        spec.allowed_endpoints[1].host = Host::Archlinux30;
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        assert_eq!(
+            permit.check_outbound_source(Protocol::Tcp, local).unwrap(),
+            2
+        );
+
+        // A listener alone must not implicitly authorize an outbound source.
+        spec.listeners = fixture().listeners;
+        spec.allowed_endpoints.pop();
+        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        assert!(permit.check_outbound_source(Protocol::Udp, local).is_err());
     }
 
     #[test]

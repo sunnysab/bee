@@ -39,8 +39,8 @@ pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
 ///
 /// The family comes from the real socket addresses via `is_ipv6`, so an IPv4-mapped IPv6 endpoint
 /// keeps its 48B overhead and is never canonicalized into an IPv4 authorization. UDP reuses
-/// `udp_budget` and falls back to the unproven 1200B default. TCP/TLS is a byte stream that may
-/// span segments: the kernel owns TCP PMTU and TLS record splitting, so no fixed header is
+/// `udp_budget` and falls back to the unproven 1200B default. TCP/TCP is a byte stream that may
+/// span segments: the kernel owns TCP PMTU and TCP record splitting, so no fixed header is
 /// subtracted and the existing 1472B Frame ceiling stays; only a declared link below the 1200B
 /// floor is refused. A declared MTU is never needed to reach 1472 on a stream, and never lowers it.
 pub fn frame_budget(
@@ -50,8 +50,7 @@ pub fn frame_budget(
     kind: TransportKind,
 ) -> Result<usize> {
     let ipv6 = local.is_ipv6();
-    if ipv6 != remote.is_ipv6()
-        || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::TcpTls6)
+    if ipv6 != remote.is_ipv6() || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::Tcp6)
     {
         return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
     }
@@ -59,10 +58,10 @@ pub fn frame_budget(
         (TransportKind::Udp4 | TransportKind::Udp6, Some(mtu)) => udp_budget(mtu, ipv6),
         (TransportKind::Udp4 | TransportKind::Udp6, None) => Ok(MIN_BUDGET),
         // A declared link below the floor is refused instead of pretended usable.
-        (TransportKind::TcpTls4 | TransportKind::TcpTls6, Some(mtu)) if mtu < MIN_BUDGET => {
+        (TransportKind::Tcp4 | TransportKind::Tcp6, Some(mtu)) if mtu < MIN_BUDGET => {
             Err(Error::Invalid("MTU_TOO_SMALL"))
         }
-        (TransportKind::TcpTls4 | TransportKind::TcpTls6, _) => Ok(MAX_BUDGET),
+        (TransportKind::Tcp4 | TransportKind::Tcp6, _) => Ok(MAX_BUDGET),
     }
 }
 
@@ -154,7 +153,7 @@ mod tests {
         // Real IPv6 socket, so 48B overhead: the mapped form is not an IPv4 authorization.
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:9".parse().unwrap();
         assert!(mapped.is_ipv6());
-        use TransportKind::{TcpTls4, TcpTls6, Udp4, Udp6};
+        use TransportKind::{Tcp4, Tcp6, Udp4, Udp6};
         assert_eq!(frame_budget(Some(1500), v4, v4, Udp4).unwrap(), 1472);
         assert_eq!(frame_budget(Some(1500), v6, v6, Udp6).unwrap(), 1452);
         assert_eq!(
@@ -165,11 +164,11 @@ mod tests {
         assert_eq!(frame_budget(None, v6, v6, Udp6).unwrap(), 1200);
         // A stream keeps the Frame ceiling; a declaration below the floor is the only refusal.
         for mtu in [None, Some(1500), Some(9000)] {
-            assert_eq!(frame_budget(mtu, v4, v4, TcpTls4).unwrap(), 1472);
-            assert_eq!(frame_budget(mtu, v6, v6, TcpTls6).unwrap(), 1472);
+            assert_eq!(frame_budget(mtu, v4, v4, Tcp4).unwrap(), 1472);
+            assert_eq!(frame_budget(mtu, v6, v6, Tcp6).unwrap(), 1472);
         }
-        for kind in [Udp4, Udp6, TcpTls4, TcpTls6] {
-            let (same, other) = if matches!(kind, Udp4 | TcpTls4) {
+        for kind in [Udp4, Udp6, Tcp4, Tcp6] {
+            let (same, other) = if matches!(kind, Udp4 | Tcp4) {
                 (v4, v6)
             } else {
                 (v6, v4)
@@ -188,7 +187,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            frame_budget(Some(0), v4, v4, TcpTls4),
+            frame_budget(Some(0), v4, v4, Tcp4),
             Err(Error::Invalid("MTU_TOO_SMALL"))
         ));
     }

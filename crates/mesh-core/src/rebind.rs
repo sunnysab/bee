@@ -950,8 +950,8 @@ mod tests {
                     .remote_addr
                     .set_ip("100.64.1.9".parse().unwrap())
             },
-            |o| o.kind = TransportKind::TcpTls4,
-            |o| o.kind = TransportKind::TcpTls6,
+            |o| o.kind = TransportKind::Tcp4,
+            |o| o.kind = TransportKind::Tcp6,
         ];
         for original in [v4, v6] {
             for change in changes {
