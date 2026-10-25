@@ -564,6 +564,9 @@ impl HostPermit {
     pub fn close(&self) {
         self.native.close();
     }
+    pub(crate) fn shares_state(&self, other: &Self) -> bool {
+        self.native.shares_state(&other.native)
+    }
     /// Only trusted in-crate consumers may borrow the shared metadata/budget capability.
     pub(crate) fn core(&self) -> &NativePermit {
         &self.native

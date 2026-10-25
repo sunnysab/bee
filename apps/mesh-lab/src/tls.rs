@@ -6,7 +6,128 @@
 //! the new connection.
 use crate::{Node, stream::TlsFrames};
 use mesh_core::{Error, NodeId, Result, session::Mode, transport::NetScope};
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
+
+pub(crate) enum Carrier {
+    Lab(TlsFrames),
+    #[cfg(target_os = "linux")]
+    Native {
+        frames: crate::stream::NativeTlsFrames,
+        local: SocketAddr,
+        remote: SocketAddr,
+    },
+}
+
+impl Carrier {
+    pub(crate) fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Lab(frames) => frames.enqueue(frame),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.enqueue(frame),
+        }
+    }
+    pub(crate) fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Lab(frames) => frames.poll(now),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.poll(now),
+        }
+    }
+    pub(crate) fn queued_frames(&self) -> usize {
+        match self {
+            Self::Lab(frames) => frames.queued_frames(),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.queued_frames(),
+        }
+    }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Lab(frames) => frames.retained_bytes(),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.retained_bytes(),
+        }
+    }
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Lab(frames) => frames.local_addr(),
+            #[cfg(target_os = "linux")]
+            Self::Native { local, .. } => Ok(*local),
+        }
+    }
+    pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Lab(frames) => frames.peer_addr(),
+            #[cfg(target_os = "linux")]
+            Self::Native { remote, .. } => Ok(*remote),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_native(&mut self, permit: &crate::permit::HostPermit) -> Result<()> {
+        let Self::Native { frames, .. } = self else {
+            return Err(Error::Invalid("TLS_NATIVE_CONTEXT_REQUIRED"));
+        };
+        require_native_context(Some(permit), frames.permit())?;
+        let result = frames.check_live();
+        // A closed carrier must reach poll's existing disconnect retirement, not block it.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotConnected)
+        {
+            permit.check()?;
+            return Ok(());
+        }
+        result.map_err(Into::into)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_native_context(
+    node: Option<&crate::permit::HostPermit>,
+    carrier: &crate::permit::HostPermit,
+) -> Result<()> {
+    let node = node.ok_or(Error::Invalid("TLS_NATIVE_CONTEXT_REQUIRED"))?;
+    if !node.shares_state(carrier) {
+        return Err(Error::Invalid("TLS_NATIVE_CAPABILITY_MISMATCH"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_native_tuple(
+    permit: &crate::permit::HostPermit,
+    peer: NodeId,
+    address: SocketAddr,
+    udp_local: SocketAddr,
+    tuple: (SocketAddr, SocketAddr),
+    expected_peer: Option<NodeId>,
+) -> Result<()> {
+    use mesh_core::native::Protocol;
+    let (local, remote) = tuple;
+    if expected_peer.is_some_and(|expected| expected != peer) {
+        return Err(Error::Invalid("TLS_PEER_MISMATCH"));
+    }
+    permit.core().check_identity(peer)?;
+    permit.core().check_peer(Protocol::Udp, peer, address)?;
+    let udp_interface = permit.core().check_bind(Protocol::Udp, udp_local)?;
+    let tcp_interface = permit.core().check_bind(Protocol::Tcp, local)?;
+    if udp_interface != tcp_interface
+        || udp_local.is_ipv6() != local.is_ipv6()
+        || address.is_ipv6() != remote.is_ipv6()
+        || local.is_ipv6() != remote.is_ipv6()
+    {
+        return Err(Error::Invalid("TLS_NATIVE_TUPLE_MISMATCH"));
+    }
+    match expected_peer {
+        Some(_) => {
+            permit.core().check_peer(Protocol::Tcp, peer, remote)?;
+        }
+        None => {
+            // Accepted source permission is not a claim that this source owns `peer`.
+            permit.core().check_accept(Protocol::Tcp, local, remote)?;
+        }
+    }
+    Ok(())
+}
 
 impl Node {
     /// A transport mapping only: it grants no reachability, Noise identity or Label permission.
@@ -21,6 +142,10 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.native.is_some() {
+            return Err(Error::Invalid("TLS_LAB_SCOPE_REQUIRED"));
+        }
         if self.scope != NetScope::LoopbackLab
             || !address.ip().is_loopback()
             || !transport.peer_addr()?.ip().is_loopback()
@@ -41,6 +166,81 @@ impl Node {
         {
             return Err(Error::Invalid("TLS_RESOURCE_LIMITED"));
         }
+        self.install_tls(peer, socket, address, Carrier::Lab(transport), wall, now);
+        Ok(())
+    }
+
+    /// Attaches a guarded native carrier; TLS/source addresses do not authenticate Mesh identity.
+    #[cfg(target_os = "linux")]
+    pub fn attach_native_tls(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        mut transport: crate::stream::NativeTlsFrames,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.native_operation(move |node| {
+            node.check_native()?;
+            require_native_context(node.native.as_ref(), transport.permit())?;
+            node.trust.member(&node.id())?;
+            node.trust.member(&peer)?;
+            node.check_member_lease(peer, now, false)?;
+            let permit = node.native.as_ref().expect("checked native context");
+            permit.core().check_identity(peer)?;
+            if !node
+                .neighbors
+                .get(&peer)
+                .is_some_and(|n| n.configured.contains(&address))
+            {
+                return Err(Error::Invalid("TLS_BOOTSTRAP_MISMATCH"));
+            }
+            let udp = node
+                .sockets
+                .get(socket)
+                .ok_or(Error::Invalid("TLS_BOOTSTRAP_MISMATCH"))?;
+            let udp_local = crate::native::check_udp_socket(permit, udp)?;
+            let local = transport.local_addr()?;
+            let remote = transport.peer_addr()?;
+            validate_native_tuple(
+                permit,
+                peer,
+                address,
+                udp_local,
+                (local, remote),
+                transport.expected_peer(),
+            )?;
+            if !node.tls.contains_key(&(socket, address))
+                && node.tls.len() >= node.limits.neighbors * 2
+            {
+                return Err(Error::Invalid("TLS_RESOURCE_LIMITED"));
+            }
+            node.install_tls(
+                peer,
+                socket,
+                address,
+                Carrier::Native {
+                    frames: transport,
+                    local,
+                    remote,
+                },
+                wall,
+                now,
+            );
+            Ok(())
+        })
+    }
+
+    fn install_tls(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        transport: Carrier,
+        wall: u64,
+        now: u64,
+    ) {
         // A Noise half-open of the replaced edge must not resume over the new connection, so its
         // state and the local challenges of the retired tuple go before the old paths die.
         self.retire_edge(peer);
@@ -49,7 +249,6 @@ impl Node {
         // onto the new mapping. Notifications to surviving legs remain queued normally.
         self.retire_queues(peer);
         self.tls.insert((socket, address), (peer, transport));
-        Ok(())
     }
 
     /// Drops only this Neighbor's unverified edge context: NeighborAuth HalfOpen states and the
@@ -72,5 +271,45 @@ impl Node {
         for cached in self.responses.values_mut() {
             cached.output.retain(|packet| packet.next != peer);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod native_tests {
+    use super::*;
+
+    #[test]
+    fn native_context_and_tuple_checks_do_not_fall_back_to_lab() {
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic metadata only: no native socket, TLS handshake or successful attach.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap();
+            let clone = permit.clone();
+            assert!(require_native_context(Some(permit), &clone).is_ok());
+            assert!(matches!(
+                require_native_context(None, &clone),
+                Err(Error::Invalid("TLS_NATIVE_CONTEXT_REQUIRED"))
+            ));
+            let logical: SocketAddr = "192.0.2.2:49000".parse().unwrap();
+            let local: SocketAddr = "192.0.2.1:49000".parse().unwrap();
+            let remote: SocketAddr = "192.0.2.2:49001".parse().unwrap();
+            assert!(matches!(
+                validate_native_tuple(
+                    permit,
+                    node.id(),
+                    logical,
+                    local,
+                    (local, remote),
+                    Some([0; 32])
+                ),
+                Err(Error::Invalid("TLS_PEER_MISMATCH"))
+            ));
+            // A UDP-only authorization must never make an accepted TCP source usable.
+            assert!(
+                validate_native_tuple(permit, node.id(), logical, local, (local, remote), None)
+                    .is_err()
+            );
+            assert!(permit.check().is_ok());
+        });
     }
 }

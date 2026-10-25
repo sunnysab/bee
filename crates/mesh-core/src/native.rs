@@ -320,6 +320,10 @@ impl Drop for ConnectionLease {
     }
 }
 impl NativePermit {
+    /// Compares shared lifecycle and budget identity without granting authority.
+    pub fn shares_state(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     /// `authority` must be independently established by the protected app loader.
     pub fn authorize(spec: Spec, authority: &Spec) -> Result<Self> {
         let wall = SystemTime::now()
@@ -701,6 +705,18 @@ mod tests {
             assert!(!usable_socket(SocketAddr::V6(a)));
         }
     }
+    #[test]
+    fn shared_identity_is_not_equal_authorization() {
+        let spec = fixture();
+        let first = mint(spec.clone(), &spec).unwrap();
+        let independent = mint(spec.clone(), &spec).unwrap();
+        assert!(first.shares_state(&first.clone()));
+        assert!(!first.shares_state(&independent));
+        first.close();
+        assert!(first.shares_state(&first.clone()));
+        assert!(!first.shares_state(&independent));
+    }
+
     #[test]
     fn authority_identity_and_resource_subsets() {
         let a = fixture();

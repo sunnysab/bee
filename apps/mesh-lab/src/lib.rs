@@ -302,7 +302,7 @@ pub struct Node {
     cookie_rotated: u64,
     label_rates: BTreeMap<u16, Bucket>,
     sockets: Vec<UdpSocket>,
-    tls: BTreeMap<(usize, SocketAddr), (NodeId, stream::TlsFrames)>,
+    tls: BTreeMap<(usize, SocketAddr), (NodeId, tls::Carrier)>,
     tls_only: bool,
     scope: NetScope,
     #[cfg(target_os = "linux")]
@@ -577,7 +577,12 @@ impl Node {
             let result = self
                 .sockets
                 .iter()
-                .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()));
+                .try_for_each(|socket| native::check_udp_socket(permit, socket).map(|_| ()))
+                .and_then(|()| {
+                    self.tls
+                        .values_mut()
+                        .try_for_each(|(_, carrier)| carrier.check_native(permit))
+                });
             if let Err(error) = result {
                 self.check_native()?;
                 return Err(error);

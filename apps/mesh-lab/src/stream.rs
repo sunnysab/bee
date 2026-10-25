@@ -417,6 +417,12 @@ mod native_tls {
         pub fn permit(&self) -> &HostPermit {
             self.native.as_ref().expect("native TLS permit")
         }
+        pub(crate) fn check_live(&mut self) -> io::Result<()> {
+            self.check_native()
+        }
+        pub(crate) fn expected_peer(&mut self) -> Option<NodeId> {
+            self.io.socket().expected_peer()
+        }
         pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
             self.io.socket().local_addr()
         }
@@ -607,6 +613,40 @@ mod tests {
             assert_eq!(frames.sent_frames, 0);
         });
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_socket_guard_precedes_cached_plaintext_and_enqueue_with_valid_permit() {
+        fn reject(_: &mut Mock) -> io::Result<()> {
+            Err(error(
+                io::ErrorKind::PermissionDenied,
+                "TEST_DEVICE_CHANGED",
+            ))
+        }
+        let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
+        // Synthetic permit and mock guard only; no device or physical socket is created.
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            let mut frames = mock(Vec::new(), 1474);
+            frames.native = Some(permit.clone());
+            frames.guard = Some(reject);
+            frames.input.extend_from_slice(&28u16.to_be_bytes());
+            frames.input.extend_from_slice(&[0; 28]);
+            assert_eq!(
+                frames.poll(0).unwrap_err().to_string(),
+                "TEST_DEVICE_CHANGED"
+            );
+            assert_eq!(
+                frames.enqueue(&[0; 28]).unwrap_err().to_string(),
+                "TEST_DEVICE_CHANGED"
+            );
+            assert_eq!(frames.input.len(), 30);
+            assert_eq!(frames.received_frames, 0);
+            assert_eq!(frames.queued_frames(), 0);
+            assert!(frames.io.writes.is_empty());
+            assert!(permit.check().is_ok());
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn native_control_rate_refusal_does_not_revoke_shared_permit() {

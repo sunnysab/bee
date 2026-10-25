@@ -292,6 +292,9 @@ impl GuardedTcp {
         self.check()?;
         Ok(self.local)
     }
+    pub(crate) fn expected_peer(&self) -> Option<NodeId> {
+        self.peer
+    }
     pub(crate) fn peer_addr(&mut self) -> io::Result<SocketAddr> {
         self.check()?;
         Ok(self.remote)

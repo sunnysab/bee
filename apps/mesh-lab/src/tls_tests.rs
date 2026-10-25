@@ -13,6 +13,35 @@ use mesh_core::{
 use mesh_wire::{DataHeader, envelope::SignedFrame};
 use std::net::SocketAddr;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_node_rejects_lab_attach_without_replacing_edge() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let peer = nodes[1].id();
+    let public = nodes[1].identity.public();
+    let address = nodes[1].addresses().unwrap()[0];
+    let (frames, _other) = stream::lab_pair(0).unwrap();
+    // Synthetic capability/OS metadata only; the TLS pair remains ordinary loopback lab I/O.
+    crate::permit::tests::with_synthetic_native(&mut nodes[0], &[public], |node| {
+        let neighbors = node.neighbors.len();
+        let mut carrier = crate::tls::Carrier::Lab(frames);
+        assert!(matches!(
+            carrier.check_native(node.native.as_ref().unwrap()),
+            Err(Error::Invalid("TLS_NATIVE_CONTEXT_REQUIRED"))
+        ));
+        let crate::tls::Carrier::Lab(frames) = carrier else {
+            unreachable!("lab carrier must not change kind");
+        };
+        assert!(matches!(
+            node.attach_tls(peer, 0, address, frames, WALL, 0),
+            Err(Error::Invalid("TLS_LAB_SCOPE_REQUIRED"))
+        ));
+        assert!(node.tls.is_empty());
+        assert_eq!(node.neighbors.len(), neighbors);
+        assert!(node.native.as_ref().unwrap().check().is_ok());
+    });
+}
+
 fn ids(nodes: &[Node]) -> Vec<NodeId> {
     nodes.iter().map(Node::id).collect()
 }
