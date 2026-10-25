@@ -5,12 +5,21 @@ use crate::{Node, tun::Tun};
 use mesh_core::{Result, service::leaf::Endpoint};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{
+        BTreeMap, BTreeSet,
+        btree_map::{Entry, OccupiedEntry},
+    },
     net::SocketAddr,
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
+
+fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
+    if mapping::renew(entry.get(), backend).is_err() {
+        entry.remove().cancel();
+    }
+}
 pub(in crate::service) struct Member {
     host: Host,
     tun: Tun,
@@ -107,20 +116,19 @@ impl Member {
                         SocketAddr::new(node4, binding.cap.port),
                     )
                 };
-                if let Some(proxy) = self.proxies.get(&key) {
-                    if mapping::renew(proxy, backend).is_err() {
-                        proxy.cancel();
+                match self.proxies.entry(key) {
+                    Entry::Occupied(entry) => renew_proxy(entry, backend),
+                    Entry::Vacant(entry) => {
+                        let proxy = mapping::proxy(
+                            self.pid,
+                            self.inode,
+                            listen,
+                            backend,
+                            binding.connections,
+                            binding.rate,
+                        )?;
+                        entry.insert(proxy);
                     }
-                } else {
-                    let proxy = mapping::proxy(
-                        self.pid,
-                        self.inode,
-                        listen,
-                        backend,
-                        binding.connections,
-                        binding.rate,
-                    )?;
-                    self.proxies.insert(key, proxy);
                 }
             }
         }
@@ -157,6 +165,63 @@ impl Member {
         if let Some(error) = cleanup_error {
             return Err(error);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io, net::TcpListener};
+
+    #[test]
+    fn failed_renewal_removes_proxy_and_releases_listener() -> io::Result<()> {
+        let backend = TcpListener::bind("127.0.0.1:0")?;
+        let backend_addr = backend.local_addr()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let proxy = tcp::Proxy::start(listener, Default::default())?;
+        mapping::renew(&proxy, backend_addr).unwrap();
+        proxy.cancel();
+        assert!(mapping::renew(&proxy, backend_addr).is_err());
+        let key = ([0; 32], 0, false);
+        let mut proxies = BTreeMap::from([(key, proxy)]);
+
+        let Entry::Occupied(entry) = proxies.entry(key) else {
+            panic!("proxy must exist before renewal");
+        };
+        renew_proxy(entry, backend_addr);
+
+        assert!(!proxies.contains_key(&key));
+        let replacement = tcp::Proxy::start(TcpListener::bind(address)?, Default::default())?;
+        mapping::renew(&replacement, backend_addr).unwrap();
+        proxies.insert(key, replacement);
+        assert!(proxies.contains_key(&key));
+        Ok(())
+    }
+
+    #[test]
+    fn healthy_renewal_preserves_proxy_and_listener() -> io::Result<()> {
+        let backend = TcpListener::bind("127.0.0.1:0")?;
+        let backend_addr = backend.local_addr()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let proxy = tcp::Proxy::start(listener, Default::default())?;
+        mapping::renew(&proxy, backend_addr).unwrap();
+        let key = ([0; 32], 0, false);
+        let mut proxies = BTreeMap::from([(key, proxy)]);
+        let original = &proxies[&key] as *const tcp::Proxy;
+
+        let Entry::Occupied(entry) = proxies.entry(key) else {
+            panic!("proxy must exist before renewal");
+        };
+        renew_proxy(entry, backend_addr);
+
+        assert!(std::ptr::eq(original, &proxies[&key]));
+        assert_eq!(
+            TcpListener::bind(address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
         Ok(())
     }
 }
