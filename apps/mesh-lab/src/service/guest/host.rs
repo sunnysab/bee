@@ -805,12 +805,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn switching_a_lab_host_to_native_retires_cached_delivery_and_listener() {
+        use std::os::fd::AsRawFd;
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
         let path = std::env::temp_dir().join(format!(
             "guest-host-{:x?}",
             mesh_core::random::<16>().unwrap()
         ));
-        // Keep release/rebind checks off the default loopback source address.
         let mut host = Host::bind(
             "127.0.0.2:0".parse().unwrap(),
             &path,
@@ -819,7 +819,11 @@ mod tests {
             true,
         )
         .unwrap();
-        let address = host.address().unwrap();
+        let Some(Listener::Lab(listener)) = host.listener.as_ref() else {
+            unreachable!("ordinary bind owns a lab listener");
+        };
+        let fd_path = format!("/proc/self/fd/{}", listener.as_raw_fd());
+        let socket_identity = std::fs::read_link(&fd_path).unwrap();
         host.received.push_back((([1; 32], 0), vec![1; 20]));
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             assert!(host.poll(node, 1000, 0).is_err());
@@ -833,7 +837,9 @@ mod tests {
             );
             assert!(!delivered);
             assert!(host.received.is_empty());
-            let _released = TcpListener::bind(address).unwrap();
+            assert!(host.listener.is_none());
+            // A global port rebind can race other processes; verify this exact owned FD instead.
+            assert_ne!(std::fs::read_link(&fd_path).ok(), Some(socket_identity));
         });
         drop(host);
         std::fs::remove_file(path).unwrap();
