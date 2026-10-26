@@ -490,16 +490,20 @@ struct Kernel {
     #[cfg(feature = "isolated-kernel-fixture")]
     loopback: bool,
 }
+/// One code per OS fact, so a refusal names the predicate that failed instead of collapsing a
+/// device-class mismatch and a missing address into the same `NATIVE_OS_INTERFACE` verdict.
 fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
+    require(interface.name == observed.name, "NATIVE_OS_NAME")?;
+    require(interface.index == observed.index, "NATIVE_OS_INDEX")?;
+    // The device class is the whole point: a virtual link is never physical, whatever the permit
+    // says about its addresses.
+    require(observed.physical, "NATIVE_OS_PHYSICAL")?;
     require(
-        interface.name == observed.name
-            && interface.index == observed.index
-            && observed.physical
-            && interface
-                .addresses
-                .iter()
-                .all(|address| observed.addresses.contains(address)),
-        "NATIVE_OS_INTERFACE",
+        interface
+            .addresses
+            .iter()
+            .all(|address| observed.addresses.contains(address)),
+        "NATIVE_OS_ADDRESS",
     )
 }
 fn kernel(interface: &Interface) -> Result<Kernel> {
@@ -1368,14 +1372,25 @@ pub(crate) mod tests {
             physical: true,
         };
         assert!(check_observed(&interface, &observed).is_ok());
+        // Every refusal names its own predicate: a device-class mismatch must never be reported
+        // as a missing address, and vice versa.
         observed.physical = false;
-        assert!(check_observed(&interface, &observed).is_err());
+        assert!(matches!(
+            check_observed(&interface, &observed),
+            Err(Error::Invalid("NATIVE_OS_PHYSICAL"))
+        ));
         observed.physical = true;
         observed.index += 1;
-        assert!(check_observed(&interface, &observed).is_err());
+        assert!(matches!(
+            check_observed(&interface, &observed),
+            Err(Error::Invalid("NATIVE_OS_INDEX"))
+        ));
         observed.index = interface.index;
         observed.name = "tun0".into();
-        assert!(check_observed(&interface, &observed).is_err());
+        assert!(matches!(
+            check_observed(&interface, &observed),
+            Err(Error::Invalid("NATIVE_OS_NAME"))
+        ));
         observed.name = interface.name.clone();
         for address in ["192.0.2.3", "fe80::1"] {
             let address = address.parse::<IpAddr>().unwrap();
@@ -1389,7 +1404,73 @@ pub(crate) mod tests {
             );
         }
         observed.addresses.remove(&interface.addresses[0]);
-        assert!(check_observed(&interface, &observed).is_err());
+        assert!(matches!(
+            check_observed(&interface, &observed),
+            Err(Error::Invalid("NATIVE_OS_ADDRESS"))
+        ));
+    }
+
+    /// The declared-predicate split must match the real kernel, not a hand-built `Observed`.
+    ///
+    /// The host is read through the same `getifaddrs` aggregation the loader uses: one interface
+    /// has several address records, and `physical` is the `/sys/class/net/<name>/device` fact. A
+    /// virtual link (`lo`) is reported as `NATIVE_OS_PHYSICAL` before any address is compared, so
+    /// the historical "veth fails NATIVE_OS_INTERFACE" collapse is now two distinct verdicts.
+    #[test]
+    fn real_interface_records_report_the_device_class_before_addresses() {
+        let lo = Interface {
+            name: "lo".into(),
+            index: 1,
+            addresses: vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
+        };
+        let kernel = kernel(&lo).expect("loopback exists on every Linux host");
+        assert_eq!(kernel.index, 1);
+        // Several records for one name (v4, v6, and often a link-local) collapse into one set.
+        assert!(kernel.addresses.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(kernel.addresses.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // `loopback` is only compiled in for the isolated fixture build; the device class below
+        // is the production predicate every build shares.
+        #[cfg(feature = "isolated-kernel-fixture")]
+        assert!(kernel.loopback);
+        assert!(
+            !kernel.physical,
+            "a virtual link must never report a device symlink"
+        );
+        // `observe` refuses `lo` by name for the production policy, so this predicate is checked
+        // directly: the device class is the first thing that makes a virtual interface ineligible.
+        let observed = Observed {
+            name: lo.name.clone(),
+            index: lo.index,
+            addresses: kernel.addresses.clone(),
+            physical: kernel.physical,
+        };
+        assert!(matches!(
+            check_observed(&lo, &observed),
+            Err(Error::Invalid("NATIVE_OS_PHYSICAL"))
+        ));
+        // The same records with only the device class corrected are accepted, which proves the
+        // refusal above was the device class and nothing else.
+        let physical = Observed {
+            physical: true,
+            ..observed
+        };
+        assert!(check_observed(&lo, &physical).is_ok());
+        // A declared address the kernel does not have is the address predicate, not the class.
+        let missing = Interface {
+            addresses: vec!["192.0.2.1".parse().unwrap()],
+            ..lo.clone()
+        };
+        let physical = Observed {
+            addresses: lo.addresses.iter().copied().collect(),
+            ..physical
+        };
+        assert!(matches!(
+            check_observed(&missing, &physical),
+            Err(Error::Invalid("NATIVE_OS_ADDRESS"))
+        ));
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
