@@ -264,6 +264,48 @@ fn exposure_proxy(
     })
 }
 
+/// Read-only connectivity facts for the local status command. Every value is read from state that
+/// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
+fn diagnostics(node: &Node, now: u64) -> Result<Value> {
+    let neighbors = node
+        .neighbors
+        .iter()
+        .map(|(peer, neighbor)| {
+            let configured = neighbor.configured.iter().map(SocketAddr::to_string);
+            let live = neighbor
+                .endpoints
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(address, _)| address.to_string());
+            json!({
+                "peer": hex(peer),
+                "configured": configured.collect::<Vec<_>>(),
+                "live_endpoints": live.collect::<Vec<_>>(),
+                "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
+                "live_validated_tuples": neighbor
+                    .validated
+                    .values()
+                    .filter(|until| **until > now)
+                    .count(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let resources = node.resources();
+    Ok(json!({
+        "bind": node.addresses()?,
+        "tcp_carriers": node.tcp.len(),
+        "neighbors": neighbors,
+        "resources": {
+            "handshakes": resources.handshakes,
+            "sessions": resources.sessions,
+            "hop_epochs": resources.hop_epochs,
+            "paths": resources.paths,
+            "labels": resources.labels,
+            "pending": resources.pending,
+        },
+    }))
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
     serve(config_path, None)
 }
@@ -479,7 +521,18 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 };
                 let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
                 let op=text(&v,"op")?;match op {
-                    "status"=>{keys(&v,&["op"])?;Ok(json!({"event":"status","members":node.trust.members.len(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}))},
+                    "status"=>{
+                        keys(&v,&["op"])?;
+                        Ok(json!({
+                            "event":"status",
+                            "members":node.trust.members.len(),
+                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},
+                            "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
+                                "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
+                                "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
+                            "diagnostics":diagnostics(&node,now)?,
+                        }))
+                    },
                     "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
                     "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
                     "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
@@ -578,6 +631,81 @@ mod tests {
         assert!(keys(&json!({"op":"status","extra":1}), &["op"]).is_err());
         assert!(body(&json!({"body":"f"})).is_err());
         assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
+    }
+    #[test]
+    fn status_diagnostics_report_only_real_neighbors_and_emit_nothing() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        // Before any handshake nothing may be reported as a ready Neighbor, Hop epoch or Path.
+        assert_eq!(
+            diagnostics(&lab.nodes[0], 0).unwrap()["neighbors"],
+            json!([])
+        );
+        let view = diagnostics(&lab.nodes[1], 0).unwrap();
+        // A configured bootstrap is known, not yet authenticated or return-validated.
+        let seeded = view["neighbors"].as_array().unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0]["hop_epoch_installed"], json!(false));
+        assert_eq!(seeded[0]["live_validated_tuples"], json!(0));
+        assert_eq!(view["tcp_carriers"], json!(0));
+        assert_eq!(view["resources"]["hop_epochs"], json!(0));
+        assert_eq!(view["resources"]["paths"], json!(0));
+        lab.pump(0, 5000);
+        let node = &lab.nodes[1];
+        let sent = (
+            node.stats.udp_sent_frames,
+            node.stats.tcp_sent_frames,
+            node.stats.stun_requests,
+        );
+        let (members, paths, sessions) = (
+            node.trust.members.len(),
+            node.paths.path_count(),
+            node.session_count(),
+        );
+        let view = diagnostics(node, 5000).unwrap();
+        assert_eq!(
+            node.stats.udp_sent_frames, sent.0,
+            "a status read must not send"
+        );
+        assert_eq!(node.stats.tcp_sent_frames, sent.1);
+        assert_eq!(node.stats.stun_requests, sent.2);
+        assert_eq!(node.trust.members.len(), members);
+        assert_eq!(node.paths.path_count(), paths);
+        assert_eq!(node.session_count(), sessions);
+        assert_eq!(view["bind"], json!(node.addresses().unwrap()));
+        let reported = view["neighbors"].as_array().unwrap();
+        assert_eq!(
+            reported
+                .iter()
+                .map(|n| n["peer"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            node.neighbors.keys().map(|id| hex(id)).collect::<Vec<_>>()
+        );
+        for (reported, (peer, neighbor)) in reported.iter().zip(&node.neighbors) {
+            assert_eq!(
+                reported["hop_epoch_installed"],
+                json!(node.neighbor_epoch(*peer).is_some())
+            );
+            assert_eq!(
+                reported["live_validated_tuples"],
+                json!(
+                    neighbor
+                        .validated
+                        .values()
+                        .filter(|until| **until > 5000)
+                        .count()
+                )
+            );
+        }
+        assert!(
+            reported
+                .iter()
+                .any(|n| n["hop_epoch_installed"] == json!(true))
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|n| n["live_validated_tuples"].as_u64().unwrap() > 0)
+        );
     }
     #[test]
     fn entry_and_scope_are_mutually_exclusive_with_no_fallback() {
