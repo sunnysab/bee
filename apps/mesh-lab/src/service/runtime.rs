@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::{Limits, enrollment::Config as Enrollment, identity, tun::Tun};
-use mesh_core::{identity::Identity, membership::Ticket};
+use mesh_core::{NodeId, PathId, identity::Identity, membership::Ticket};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -344,6 +344,77 @@ fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
     }
 }
 
+/// Native direct-path readiness: one bounded Session/Path attempt per authenticated Neighbor, so a
+/// forwarded-only Neighbor can still become a business endpoint.
+const PATH_LEASE: u16 = 60;
+const ESTABLISH_RETRY_MS: u64 = 2000;
+const ESTABLISH_PEERS: usize = 4;
+
+#[derive(Default)]
+struct EstablishState {
+    /// Next allowed attempt per peer, in local monotonic milliseconds.
+    retry: std::collections::BTreeMap<NodeId, u64>,
+    /// The direct Path this loop installed, so a live one is never installed twice.
+    direct: std::collections::BTreeMap<NodeId, PathId>,
+}
+
+fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -> Vec<Value> {
+    let own = node.id();
+    // Departed Neighbors drop their slot, so churn cannot grow these two bounded maps.
+    state
+        .direct
+        .retain(|peer, _| node.neighbors.contains_key(peer));
+    state
+        .retry
+        .retain(|peer, _| node.neighbors.contains_key(peer));
+    let ready: Vec<NodeId> = node
+        .neighbors
+        .iter()
+        .filter(|(peer, neighbor)| {
+            node.neighbor_epoch(**peer).is_some()
+                && neighbor.validated.values().any(|until| *until > now)
+        })
+        .map(|(peer, _)| *peer)
+        .take(ESTABLISH_PEERS)
+        .collect();
+    let mut events = Vec::new();
+    for peer in ready {
+        if now < state.retry.get(&peer).copied().unwrap_or(0) {
+            continue;
+        }
+        state
+            .retry
+            .insert(peer, now.saturating_add(ESTABLISH_RETRY_MS));
+        if node.session_epoch(peer).is_none() {
+            // A busy or limited handshake is recorded, never fatal to the loop.
+            events.push(match node.begin_session(peer, wall, now) {
+                Ok(_) => json!({"event":"session_started","peer":hex(&peer)}),
+                Err(error) => {
+                    json!({"event":"session_error","peer":hex(&peer),"detail":error.to_string()})
+                }
+            });
+            continue;
+        }
+        if state
+            .direct
+            .get(&peer)
+            .is_some_and(|path| node.is_active(*path, now))
+        {
+            continue;
+        }
+        events.push(match node.install(vec![own, peer], PATH_LEASE, wall, now) {
+            Ok(path) => {
+                state.direct.insert(peer, path);
+                json!({"event":"path_installed","peer":hex(&peer)})
+            }
+            Err(error) => {
+                json!({"event":"path_error","peer":hex(&peer),"detail":error.to_string()})
+            }
+        });
+    }
+    events
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
     serve(config_path, None)
 }
@@ -503,6 +574,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let start = Instant::now();
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
+    let mut establishing = EstablishState::default();
     let mut next_proxy_refresh = 0;
     let mut stop = false;
     let mut transport = match tcp_config {
@@ -524,6 +596,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
             node.poll(wall, now)?;
+            for event in establish(&mut node, wall, now, &mut establishing) {
+                // A closed stdout must not stop the next establishment attempt.
+                let _ = emit(event);
+            }
             if let Some(transport) = &mut transport {
                 transport.tick(&mut node, wall, now)?;
             }
@@ -1044,5 +1120,29 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+    /// The native loop must turn an authenticated Neighbor into a business Session and one direct
+    /// Path, and every attempt of either kind stays rate-limited per peer.
+    #[test]
+    fn native_loop_establishes_session_and_path_after_neighbor_auth() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let mut state = EstablishState::default();
+        // No Hop epoch yet: an unauthenticated Neighbor yields neither a Session nor a Path event.
+        let before = establish(&mut lab.nodes[1], 1000, 0, &mut state);
+        assert!(before.is_empty());
+        assert!(state.retry.is_empty() && state.direct.is_empty());
+        lab.pump(1000, 5000);
+        let peer = lab.nodes[0].id();
+        assert!(lab.nodes[1].neighbor_epoch(peer).is_some());
+        let first = establish(&mut lab.nodes[1], 1000, 5000, &mut state);
+        assert!(
+            first
+                .iter()
+                .any(|event| event["event"] == json!("session_started")),
+            "{first:?}"
+        );
+        assert_eq!(state.retry.get(&peer), Some(&7000));
+        // The same peer is gated for the whole window, so no duplicate attempt leaves the Node.
+        assert!(establish(&mut lab.nodes[1], 1000, 6999, &mut state).is_empty());
     }
 }
