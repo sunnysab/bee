@@ -54,7 +54,7 @@ require = driver.require
 DEVICES = ('eno1', 'enp6s0', 'wlp5s0', 'enp61s0f0np0')
 # The three-network plan owns these ports; a static bind may never reuse one.
 BLOCKED_PORT = 47818
-MAX_BIND = 4
+MAX_BIND = 2
 MAX_ROOTS = 4
 MAX_BOOTSTRAPS = 4
 MAX_ENDPOINTS = 4
@@ -174,7 +174,7 @@ def tcp_field(value):
         # dial object, and every address rule stays in the SDK parser.
         require(
             isinstance(entries, list)
-            and len(entries) <= MAX_BIND
+            and len(entries) <= MAX_ENDPOINTS
             and all(isinstance(entry, (str, dict)) for entry in entries),
             'TCP_SCHEMA',
         )
