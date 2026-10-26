@@ -1559,6 +1559,59 @@ mod tests {
         assert_eq!(stats.backends.iter().filter(|b| b.healthy).count(), 1);
     }
 
+    /// A backend marked unhealthy by one failed probe must be re-probed and recover, otherwise a
+    /// single transient failure permanently removes a live backend from service.
+    #[test]
+    fn healthy_backend_recovers_after_a_transient_failure() {
+        let listener = listening();
+        let backend_addr = listener.local_addr().unwrap();
+        let echo_state = Arc::new(AtomicBool::new(true));
+        let accept_state = echo_state.clone();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let server_held = held.clone();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(stream) = incoming else { break };
+                if !accept_state.load(Ordering::SeqCst) {
+                    // Close at once: a connect succeeds but no bytes flow, so the probe fails.
+                    stream.shutdown(Shutdown::Both).ok();
+                    drop(stream);
+                    continue;
+                }
+                let mut guard = lock(&server_held);
+                guard.push(stream);
+            }
+        });
+        let front = listening();
+        let proxy = Proxy::start(front, Limits::default()).unwrap();
+        proxy
+            .authorize(vec![backend_addr], Instant::now() + Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(
+            proxy.stats().backends.iter().filter(|b| b.healthy).count(),
+            1,
+            "starts healthy"
+        );
+        // Recovery is the property under test: flip the flag off and back on, then require the
+        // probe to make the backend healthy again. A permanent mark would keep it at zero.
+        echo_state.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(800));
+        echo_state.store(true, Ordering::SeqCst);
+        let mut recovered = false;
+        for _ in 0..60 {
+            if proxy.stats().backends.iter().any(|b| b.healthy) {
+                recovered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            recovered,
+            "the probe never re-marked a live backend healthy"
+        );
+        proxy.cancel();
+    }
+
     #[test]
     fn connection_limit_rejects_without_forwarding() {
         let backend = listening();
