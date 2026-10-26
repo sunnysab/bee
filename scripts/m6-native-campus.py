@@ -131,6 +131,8 @@ FORWARD_OPS = {
     'proxy': 'proxy',
     'proxy_status': 'proxy_status',
     'stop_proxy': 'proxy_stopped',
+    # Local demand withdrawal only; the same controller must rebuild the path afterwards.
+    'disconnect': 'disconnected',
     # Existing Guest SDK ops: relayed to the Member, never reimplemented here.
     'guest_resource': 'guest_resource',
     'guest_grant': 'guest_grant',

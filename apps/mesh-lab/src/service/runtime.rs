@@ -689,6 +689,15 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         }))
                     },
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
+                    // Local intent only: drops this node's own demand so the same controller and
+                    // path machinery must rebuild it. No peer state, grant or Trust is edited.
+                    "disconnect"=>{
+                        keys(&v,&["op","peer"])?;
+                        let peer=decode::<32>(text(&v,"peer")?)?;
+                        if peer==node.id(){return Err(bad());}
+                        node.disconnect_mesh(peer,wall,now)?;
+                        Ok(json!({"event":"disconnected","peer":hex(&peer)}))
+                    },
                     "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
                     "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
                     "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
