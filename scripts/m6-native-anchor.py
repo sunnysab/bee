@@ -12,13 +12,31 @@ from pathlib import Path
 stage = Path(sys.argv[1])
 role = sys.argv[2]
 expected_hash = sys.argv[3]
-if not stage.is_absolute() or role not in ('member', 'external-client', 'guest'):
+# `mesh-member` is the generic native Member startup mode: its stage config differs and its
+# launcher is the reusable script, while the new UserNS and the `--member` flag stay the
+# same. It is a harness run mode, never a new SDK Node category.
+LAUNCH = {
+    'member': ('scripts/m6-native-campus.py', 'member-config.json', '--member', True),
+    'mesh-member': (
+        'scripts/m6-native-member.py',
+        'mesh-member-config.json',
+        '--member',
+        True,
+    ),
+    'guest': ('scripts/m6-native-guest.py', 'guest-config.json', '--guest', True),
+    'external-client': (
+        'scripts/m6-native-campus.py',
+        'external-config.json',
+        '--external-client',
+        False,
+    ),
+}
+if not stage.is_absolute() or role not in LAUNCH:
     raise RuntimeError('BAD_ANCHOR_LAUNCH_ARGUMENT')
 if Path('/proc/thread-self/uid_map').read_text().split() != ['0', '0', '4294967295']:
     raise RuntimeError('INITIAL_USER_NAMESPACE_REQUIRED')
-script = stage / (
-    'scripts/m6-native-guest.py' if role == 'guest' else 'scripts/m6-native-campus.py'
-)
+script, config_name, flag, owned_user_namespace = LAUNCH[role]
+script = stage / script
 if hashlib.sha256(script.read_bytes()).hexdigest() != expected_hash:
     raise RuntimeError('HARNESS_HASH_MISMATCH')
 fd = os.open('/proc/thread-self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
@@ -26,21 +44,16 @@ try:
     info = os.fstat(fd)
     if fd < 3 or info.st_ino == 0 or fcntl.ioctl(fd, 0xB703) != 0x40000000:
         raise RuntimeError('ORIGINAL_NETNS_FD_REQUIRED')
-    config = stage / {
-        'member': 'member-config.json',
-        'guest': 'guest-config.json',
-        'external-client': 'external-config.json',
-    }[role]
     command = [
         '/usr/bin/python3',
         '-B',
         str(script),
-        '--' + role,
-        str(config),
+        flag,
+        str(stage / config_name),
         '--physical-netns-fd',
         str(fd),
     ]
-    if role in ('member', 'guest'):
+    if owned_user_namespace:
         command = ['/usr/bin/unshare', '--user', '--map-root-user', '--', *command]
     os.set_inheritable(fd, True)
     print(

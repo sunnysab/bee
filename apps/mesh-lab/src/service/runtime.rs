@@ -306,6 +306,44 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     }))
 }
 
+/// Local STUN management only: one explicit request on an already-bound socket, or a read of the
+/// existing observation table. That table is a local fact, never a Neighbor, Path or Hint.
+fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
+    match text(v, "op")? {
+        "stun_status" => {
+            keys(v, &["op"])?;
+            let observations = node
+                .stun_observations(now)
+                .into_iter()
+                .map(|o| {
+                    json!({
+                        "socket": o.socket,
+                        "local_addr": o.local_addr,
+                        "server": o.server,
+                        "external_addr": o.external_addr,
+                        "observed_at": o.observed_at,
+                        "expires_at": o.expires_at,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"event":"stun_status","observations":observations}))
+        }
+        "stun" => {
+            keys(v, &["op", "socket", "server"])?;
+            let socket = usize::try_from(number(v, "socket")?).map_err(|_| bad())?;
+            // A literal address only: no name resolution and no automatic or repeated probe.
+            let server = text(v, "server")?
+                .parse::<SocketAddr>()
+                .map_err(|_| bad())?;
+            // Scope, permit, family, slot, rate and transaction checks all stay in begin_stun.
+            node.begin_stun(socket, server, now)?;
+            // The transaction id never leaves the Node, and nothing is marked as authenticated.
+            Ok(json!({"event":"stun_started","socket":socket,"server":server}))
+        }
+        _ => Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
+    }
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
     serve(config_path, None)
 }
@@ -533,6 +571,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             "diagnostics":diagnostics(&node,now)?,
                         }))
                     },
+                    "stun"|"stun_status"=>stun_command(&mut node,&v,now),
                     "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
                     "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
                     "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
@@ -893,5 +932,117 @@ mod tests {
         assert!(managed.proxy.stats().backends.is_empty());
         managed.apply(rejected, Instant::now() + Duration::from_secs(2));
         assert!(managed.proxy.stats().backends.is_empty());
+    }
+    /// A real loopback UDP responder, not a NAT: only the existing `(socket, local, server)`
+    /// pending may claim the answer, and no member state may change around it.
+    #[test]
+    fn stun_command_reports_local_observations_without_member_state() {
+        use mesh_wire::stun as wire_stun;
+        use std::{io::ErrorKind, net::UdpSocket, thread};
+        let mut lab = crate::autonomy::tests::Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let local = node.addresses().unwrap()[0];
+        // No observation exists, and asking does not create one or send anything.
+        assert_eq!(
+            stun_command(node, &json!({"op":"stun_status"}), 0).unwrap(),
+            json!({"event":"stun_status","observations":[]})
+        );
+        assert_eq!(node.stats.stun_requests, 0);
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let address = server.local_addr().unwrap();
+        // Exact keys, a real index, a literal address and the socket's own family are required.
+        for refused in [
+            json!({"op":"stun","socket":0,"server":address.to_string(),"ipv6":false}),
+            json!({"op":"stun","socket":2,"server":address.to_string()}),
+            json!({"op":"stun","socket":0,"server":"[::1]:3478"}),
+            json!({"op":"stun","socket":0,"server":"localhost:3478"}),
+            json!({"op":"stun_status","socket":0}),
+        ] {
+            assert!(stun_command(node, &refused, 0).is_err(), "{refused}");
+        }
+        assert_eq!(node.stats.stun_requests, 0);
+        let (members, neighbors, paths, sessions) = (
+            node.trust.members.len(),
+            node.neighbors.len(),
+            node.paths.path_count(),
+            node.session_count(),
+        );
+        let started = stun_command(
+            node,
+            &json!({"op":"stun","socket":0,"server":address.to_string()}),
+            0,
+        )
+        .unwrap();
+        // The reply names only the real socket and server, never the transaction or a verdict.
+        assert_eq!(
+            started,
+            json!({"event":"stun_started","socket":0,"server":address.to_string()})
+        );
+        assert_eq!(node.stats.stun_requests, 1);
+        // Loopback delivery may trail the completed send, so wait for the real datagram.
+        let mut buffer = [0; 64];
+        let (length, from) = (0..400)
+            .find_map(|_| match server.recv_from(&mut buffer) {
+                Ok(received) => Some(received),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                    None
+                }
+                Err(error) => panic!("{error}"),
+            })
+            .expect("no request arrived on the loopback responder");
+        // The request left the Node's already-bound socket and no other one was opened.
+        assert_eq!(length, wire_stun::REQUEST_LEN);
+        assert_eq!(from, local);
+        assert_eq!(buffer[..2], [0x00, 0x01]);
+        assert_eq!(buffer[4..8], wire_stun::MAGIC);
+        let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+        server
+            .send_to(&wire_stun::binding_success(&transaction, from), from)
+            .unwrap();
+        let mut observed = false;
+        for _ in 0..400 {
+            // Wall 1000 is the lab ticket window; the monotonic clock stays at the request.
+            node.poll(1000, 0).unwrap();
+            if !node.stun_observations(0).is_empty() {
+                observed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(observed, "the loopback reply was never delivered");
+        let status = stun_command(node, &json!({"op":"stun_status"}), 0).unwrap();
+        let observations = status["observations"].as_array().unwrap();
+        assert_eq!(observations.len(), 1);
+        let entry = observations[0].as_object().unwrap();
+        // Exactly the local facts recorded from the received tuple, and no copied transaction id.
+        assert_eq!(entry.len(), 6);
+        assert_eq!(entry["socket"], json!(0));
+        assert_eq!(entry["local_addr"], json!(local.to_string()));
+        assert_eq!(entry["server"], json!(address.to_string()));
+        assert_eq!(entry["external_addr"], json!(from.to_string()));
+        assert_eq!(entry["observed_at"], json!(0));
+        assert!(entry["expires_at"].as_u64().unwrap() > 0);
+        // Reading and observing stay outside membership, Neighbors, routes, paths and business.
+        assert_eq!(
+            (
+                node.trust.members.len(),
+                node.neighbors.len(),
+                node.paths.path_count(),
+                node.session_count()
+            ),
+            (members, neighbors, paths, sessions)
+        );
+        assert!(node.neighbors.is_empty() && node.routes.is_empty());
+        assert_eq!(
+            (
+                node.stats.sent_data,
+                node.stats.wire_sent_data,
+                node.stats.forwarded,
+                node.stats.delivered
+            ),
+            (0, 0, 0, 0)
+        );
     }
 }
