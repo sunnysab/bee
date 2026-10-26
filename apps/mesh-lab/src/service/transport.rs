@@ -180,6 +180,22 @@ fn attach_candidate(
     Ok(())
 }
 
+/// Classify selected OS errors, not their syscall origin; TCP independently rechecks authority.
+/// The same errno from non-network I/O can therefore open a window, but grants no capability.
+fn fallback_errno(result: &Result<mesh_core::PathId>) -> bool {
+    matches!(
+        result,
+        Err(Error::Io(error))
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM)
+                    | Some(libc::EACCES)
+                    | Some(libc::ENETUNREACH)
+                    | Some(libc::EHOSTUNREACH)
+            )
+    )
+}
+
 #[derive(Default)]
 struct Attempt {
     udp_started: Option<u64>,
@@ -193,7 +209,10 @@ impl Attempt {
                 .is_some_and(|at| now.saturating_sub(at) >= WINDOW)
     }
     fn observe_probe(&mut self, result: Result<mesh_core::PathId>, now: u64) {
-        if result.is_ok() || matches!(result, Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))) {
+        let observed = result.is_ok()
+            || fallback_errno(&result)
+            || matches!(&result, Err(Error::Invalid("HOP_HANDSHAKE_BUSY")));
+        if observed {
             self.udp_started = Some(now);
         } else {
             self.retry(now);
@@ -605,6 +624,63 @@ mod tests {
         attempt.observe_probe(Err(Error::Invalid("MEMBER_DENIED")), 10_100);
         assert!(!attempt.ready(100_000));
     }
+    #[test]
+    fn udp_kernel_policy_denial_starts_a_bounded_tcp_fallback_window() {
+        for errno in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+        ] {
+            let mut attempt = Attempt::default();
+            attempt.observe_probe(Err(io::Error::from_raw_os_error(errno).into()), 100);
+            assert!(!attempt.ready(100 + WINDOW - 1));
+            assert!(
+                attempt.ready(100 + WINDOW),
+                "UDP errno {errno} starved TCP fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn non_kernel_failures_and_authority_closures_keep_the_retry_path() {
+        // Wrapped kinds without an errno are not evidence of a policy-blocked interface.
+        for error in [
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from(io::ErrorKind::Interrupted),
+            io::Error::other("unclassified"),
+            io::Error::from_raw_os_error(libc::EIO),
+            io::Error::from_raw_os_error(libc::ENETDOWN),
+        ] {
+            let mut attempt = Attempt::default();
+            attempt.observe_probe(Err(error.into()), 100);
+            assert_eq!(attempt.udp_started, None);
+            assert_eq!(attempt.next, 100 + BACKOFF);
+            assert!(!attempt.ready(100_000));
+        }
+        // A closed capability or lease is authority, not a UDP transport failure.
+        for code in ["MEMBER_DENIED", "NATIVE_CLOSED", "NATIVE_RATE_LIMIT"] {
+            let mut attempt = Attempt::default();
+            attempt.observe_probe(Err(Error::Invalid(code)), 100);
+            assert_eq!(attempt.udp_started, None);
+            assert_eq!(attempt.next, 100 + BACKOFF);
+            assert!(!attempt.ready(100_000));
+        }
+        // A denial opens the absolute window and never short-circuits it.
+        let mut attempt = Attempt::default();
+        attempt.observe_probe(Err(io::Error::from_raw_os_error(libc::EACCES).into()), 100);
+        assert!(!attempt.ready(WINDOW));
+        assert!(!attempt.ready(100 + WINDOW - 1));
+        assert!(attempt.ready(100 + WINDOW));
+        // A later unrelated failure retires the window and restores fixed backoff.
+        attempt.observe_probe(Err(io::Error::from(io::ErrorKind::Interrupted).into()), 300);
+        assert_eq!(attempt.udp_started, None);
+        assert_eq!(attempt.next, 300 + BACKOFF);
+        assert!(!attempt.ready(300 + BACKOFF));
+        assert!(!attempt.ready(100_000));
+    }
+
     #[test]
     fn completed_dial_sends_fresh_signal_and_passive_cookie_noise_on_tcp_only() {
         use crate::experiment::{WALL, pump, setup_hop};
