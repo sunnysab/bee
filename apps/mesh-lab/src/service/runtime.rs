@@ -266,6 +266,44 @@ fn exposure_proxy(
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
+/// Read-only view of the signed topology the controller plans from. Nothing is dialed or created.
+fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
+    let Some(enrollment) = node.enrollment.as_ref() else {
+        return Ok(json!({"enabled": false}));
+    };
+    let graph = enrollment
+        .autonomy
+        .topology
+        .snapshot(&enrollment.members, wall, now);
+    let autonomy = node.autonomy_resources().map(|r| {
+        json!({
+            "dials": r.dials,
+            "hints": r.hints,
+            "candidate_peers": r.candidate_peers,
+            "node_slots": r.node_slots,
+            "link_slots": r.link_slots,
+            "bootstrap_seeds": r.bootstrap_seeds,
+            "accepted": r.accepted,
+            "sent": r.sent,
+        })
+    });
+    Ok(json!({
+        "autonomy": autonomy,
+        "nodes": graph.nodes.iter().map(|(id, view)| json!({
+            "node": hex(id),
+            "relay": view.relay,
+        })).collect::<Vec<_>>(),
+        "links": graph.links.iter().map(|link| json!({
+            "a": hex(&link.a),
+            "b": hex(&link.b),
+        })).collect::<Vec<_>>(),
+        "routes": node.routes.iter().map(|(peer, next)| json!({
+            "peer": hex(peer),
+            "next": hex(next),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     let neighbors = node
         .neighbors
@@ -291,9 +329,24 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let resources = node.resources();
+    // Active paths per remote member, so a relayed pair is visible as reachable rather than
+    // being mistaken for "no neighbor" just because the hop is not a direct neighbor.
+    let reachable = node
+        .trust
+        .members
+        .keys()
+        .filter(|peer| **peer != node.id())
+        .map(|peer| {
+            json!({
+                "peer": hex(peer),
+                "active_paths": node.mesh_paths(*peer, now).len(),
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "bind": node.addresses()?,
         "tcp_carriers": node.tcp.len(),
+        "reachable": reachable,
         "neighbors": neighbors,
         "resources": {
             "handshakes": resources.handshakes,
@@ -632,6 +685,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
                             "diagnostics":diagnostics(&node,now)?,
+                            "topology":topology_view(&node,wall,now)?,
                         }))
                     },
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),

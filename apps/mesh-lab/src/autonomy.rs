@@ -537,10 +537,10 @@ impl Node {
                 .certificate(self.trust.network, wall, wall + 30)[64..96]
                 .try_into()
                 .expect("certificate width");
-            let endpoints = self
+            let mut endpoints: Vec<EndpointHint> = self
                 .addresses()?
                 .into_iter()
-                .take(4)
+                .take(2)
                 .filter(|a| !a.ip().is_unspecified())
                 .map(|address| EndpointHint {
                     address,
@@ -552,6 +552,30 @@ impl Node {
                     priority: 0,
                 })
                 .collect();
+            // Behind NAT a local bind address is useless to a peer. Publish the externally
+            // observed tuple as one extra candidate hint; it grants nothing, and each receiver
+            // still applies its own permit, Cookie, Noise and return validation.
+            let observed = self
+                .stun_observations(now)
+                .into_iter()
+                .find(|observation| observation.expires_at > now)
+                .map(|observation| EndpointHint {
+                    address: observation.external_addr,
+                    transport: if observation.external_addr.is_ipv6() {
+                        TransportKind::Udp6
+                    } else {
+                        TransportKind::Udp4
+                    },
+                    priority: 1,
+                });
+            if let Some(observed) = observed
+                && !endpoints
+                    .iter()
+                    .any(|hint| hint.address == observed.address)
+                && endpoints.len() < 4
+            {
+                endpoints.push(observed);
+            }
             let published = self.publish_record(
                 Body::Node {
                     noise_static,
