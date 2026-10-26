@@ -642,6 +642,49 @@ mod tests {
         }
     }
 
+    /// A silent UDP black hole: `begin_neighbor_on` accepts the probe locally (the syscall
+    /// succeeds) but no reply ever arrives. Accepting the send must not be treated as a validated
+    /// path, otherwise the peer stays "in progress" forever and TCP is never tried.
+    #[test]
+    fn silent_udp_black_hole_still_reaches_the_bounded_tcp_fallback() {
+        let mut attempt = Attempt::default();
+        // The probe was handed to the OS successfully; that alone proves nothing.
+        attempt.observe_probe(Ok(mesh_core::random().unwrap()), 100);
+        // The window opens, so a fallback becomes possible after the bound.
+        assert!(
+            attempt.ready(100 + WINDOW),
+            "a successful UDP send alone must not block the TCP fallback forever"
+        );
+    }
+
+    /// The scheduler must actually dial TCP when the UDP probe was accepted but nothing came back.
+    /// This drives the real `detect`/`eligible` path with a silent peer, not just the timer.
+    #[test]
+    fn silent_udp_black_hole_makes_the_peer_eligible_for_tcp() {
+        use crate::experiment::{WALL, setup_hop};
+        let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+        let peer = nodes[1].id();
+        let own = nodes[0].id();
+        nodes[0].mark_down(peer, WALL, 0);
+        nodes[1].mark_down(own, WALL, 0);
+        crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
+            let mut transport = Transport::open(node, Config::default()).unwrap();
+            // The probe is accepted locally; the peer never answers (silent black hole).
+            transport
+                .attempts
+                .entry(peer)
+                .or_default()
+                .observe_probe(Ok(mesh_core::random().unwrap()), 0);
+            // Before the bound nothing is eligible: no early switch to TCP.
+            assert!(!transport.eligible(node, peer, WINDOW - 1));
+            // After the bound the same peer becomes eligible, so the dial path can run.
+            assert!(
+                transport.eligible(node, peer, WINDOW),
+                "a silent UDP black hole must eventually make the peer TCP-eligible"
+            );
+        });
+    }
+
     #[test]
     fn non_kernel_failures_and_authority_closures_keep_the_retry_path() {
         // Wrapped kinds without an errno are not evidence of a policy-blocked interface.
