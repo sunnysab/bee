@@ -1559,46 +1559,36 @@ mod tests {
         assert_eq!(stats.backends.iter().filter(|b| b.healthy).count(), 1);
     }
 
-    /// A backend marked unhealthy by one failed probe must be re-probed and recover, otherwise a
-    /// single transient failure permanently removes a live backend from service.
+    /// The probe only connects, so "refusing" means the port refuses: drop the listener, require
+    /// the backend to be marked unhealthy, then bind the same address again and require the probe
+    /// to mark it healthy. Without this, one transient failure could remove it for good.
     #[test]
     fn healthy_backend_recovers_after_a_transient_failure() {
-        let listener = listening();
-        let backend_addr = listener.local_addr().unwrap();
-        let echo_state = Arc::new(AtomicBool::new(true));
-        let accept_state = echo_state.clone();
-        let held = Arc::new(Mutex::new(Vec::new()));
-        let server_held = held.clone();
-        thread::spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(stream) = incoming else { break };
-                if !accept_state.load(Ordering::SeqCst) {
-                    // Close at once: a connect succeeds but no bytes flow, so the probe fails.
-                    stream.shutdown(Shutdown::Both).ok();
-                    drop(stream);
-                    continue;
-                }
-                let mut guard = lock(&server_held);
-                guard.push(stream);
-            }
-        });
         let front = listening();
         let proxy = Proxy::start(front, Limits::default()).unwrap();
+        let backend = listening();
+        let backend_addr = backend.local_addr().unwrap();
         proxy
-            .authorize(vec![backend_addr], Instant::now() + Duration::from_secs(20))
+            .authorize(vec![backend_addr], Instant::now() + Duration::from_secs(30))
             .unwrap();
-        assert_eq!(
-            proxy.stats().backends.iter().filter(|b| b.healthy).count(),
-            1,
-            "starts healthy"
-        );
-        // Recovery is the property under test: flip the flag off and back on, then require the
-        // probe to make the backend healthy again. A permanent mark would keep it at zero.
-        echo_state.store(false, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(800));
-        echo_state.store(true, Ordering::SeqCst);
-        let mut recovered = false;
+
+        // A closed port makes connect fail, which is the only failure the probe can observe.
+        drop(backend);
+        let mut down = false;
         for _ in 0..60 {
+            if proxy.stats().backends.iter().all(|b| !b.healthy) {
+                down = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(down, "a refused probe must mark the backend unhealthy");
+
+        // The same address accepts again; the next rounds must bring it back.
+        let revived = TcpListener::bind(backend_addr).unwrap();
+        echo(revived);
+        let mut recovered = false;
+        for _ in 0..80 {
             if proxy.stats().backends.iter().any(|b| b.healthy) {
                 recovered = true;
                 break;
@@ -1607,7 +1597,7 @@ mod tests {
         }
         assert!(
             recovered,
-            "the probe never re-marked a live backend healthy"
+            "the probe never re-marked a live backend healthy after one failure"
         );
         proxy.cancel();
     }
