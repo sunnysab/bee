@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::{Limits, enrollment::Config as Enrollment, identity, tun::Tun};
-use mesh_core::{NodeId, PathId, identity::Identity, membership::Ticket};
+use mesh_core::{NodeId, identity::Identity, membership::Ticket};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -344,73 +344,55 @@ fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
     }
 }
 
-/// Native direct-path readiness: one bounded Session/Path attempt per authenticated Neighbor, so a
-/// forwarded-only Neighbor can still become a business endpoint.
-const PATH_LEASE: u16 = 60;
+/// Native data-plane readiness. The lab controller already owns target intents, BFS control
+/// routes (including relayed hops), the session handshake, the planner and path installation, so
+/// the native loop drives it instead of rebuilding a worse subset of it.
 const ESTABLISH_RETRY_MS: u64 = 2000;
-const ESTABLISH_PEERS: usize = 4;
+const ESTABLISH_PEERS: usize = 8;
 
 #[derive(Default)]
 struct EstablishState {
-    /// Next allowed attempt per peer, in local monotonic milliseconds.
+    /// Next time a not-yet-reachable member is registered as an intent, per peer.
     retry: std::collections::BTreeMap<NodeId, u64>,
-    /// The direct Path this loop installed, so a live one is never installed twice.
-    direct: std::collections::BTreeMap<NodeId, PathId>,
 }
 
 fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -> Vec<Value> {
-    let own = node.id();
-    // Departed Neighbors drop their slot, so churn cannot grow these two bounded maps.
-    state
-        .direct
-        .retain(|peer, _| node.neighbors.contains_key(peer));
-    state
-        .retry
-        .retain(|peer, _| node.neighbors.contains_key(peer));
-    let ready: Vec<NodeId> = node
-        .neighbors
+    state.retry.retain(|peer, _| {
+        node.trust
+            .members
+            .get(peer)
+            .is_some_and(|member| member.data)
+    });
+    // Every permitted DATA member is an intent; the controller decides direct or relayed hops
+    // from the signed topology it has actually observed.
+    let candidates: Vec<NodeId> = node
+        .trust
+        .members
         .iter()
-        .filter(|(peer, neighbor)| {
-            node.neighbor_epoch(**peer).is_some()
-                && neighbor.validated.values().any(|until| *until > now)
-        })
+        .filter(|(peer, member)| **peer != node.id() && member.data)
         .map(|(peer, _)| *peer)
         .take(ESTABLISH_PEERS)
         .collect();
     let mut events = Vec::new();
-    for peer in ready {
+    for peer in candidates {
+        if node.mesh_target_registered(peer) {
+            continue;
+        }
         if now < state.retry.get(&peer).copied().unwrap_or(0) {
             continue;
         }
         state
             .retry
             .insert(peer, now.saturating_add(ESTABLISH_RETRY_MS));
-        if node.session_epoch(peer).is_none() {
-            // A busy or limited handshake is recorded, never fatal to the loop.
-            events.push(match node.begin_session(peer, wall, now) {
-                Ok(_) => json!({"event":"session_started","peer":hex(&peer)}),
-                Err(error) => {
-                    json!({"event":"session_error","peer":hex(&peer),"detail":error.to_string()})
-                }
-            });
-            continue;
-        }
-        if state
-            .direct
-            .get(&peer)
-            .is_some_and(|path| node.is_active(*path, now))
-        {
-            continue;
-        }
-        events.push(match node.install(vec![own, peer], PATH_LEASE, wall, now) {
-            Ok(path) => {
-                state.direct.insert(peer, path);
-                json!({"event":"path_installed","peer":hex(&peer)})
-            }
+        events.push(match node.connect_mesh(peer) {
+            Ok(()) => json!({"event":"target_registered","peer":hex(&peer)}),
             Err(error) => {
-                json!({"event":"path_error","peer":hex(&peer),"detail":error.to_string()})
+                json!({"event":"target_error","peer":hex(&peer),"detail":error.to_string()})
             }
         });
+    }
+    if let Err(error) = node.controller_tick(wall, now) {
+        events.push(json!({"event":"controller_error","detail":error.to_string()}));
     }
     events
 }
@@ -1151,26 +1133,40 @@ mod tests {
         assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 0);
     }
 
+    /// The native loop must hand reachability to the existing controller rather than install its
+    /// own direct-only path: one intent per permitted member, then a controller tick that owns the
+    /// session, the planner and path installation.
     #[test]
-    fn native_loop_establishes_session_and_path_after_neighbor_auth() {
+    fn native_loop_registers_member_intents_and_drives_the_controller() {
         let mut lab = crate::autonomy::tests::Lab::new(2);
         let mut state = EstablishState::default();
-        // No Hop epoch yet: an unauthenticated Neighbor yields neither a Session nor a Path event.
-        let before = establish(&mut lab.nodes[1], 1000, 0, &mut state);
-        assert!(before.is_empty());
-        assert!(state.retry.is_empty() && state.direct.is_empty());
-        lab.pump(1000, 5000);
         let peer = lab.nodes[0].id();
-        assert!(lab.nodes[1].neighbor_epoch(peer).is_some());
-        let first = establish(&mut lab.nodes[1], 1000, 5000, &mut state);
+        // Intent is registered before any topology is known; no Path is created by asking.
+        assert!(!lab.nodes[1].mesh_target_registered(peer));
+        let first = establish(&mut lab.nodes[1], 1000, 0, &mut state);
         assert!(
             first
                 .iter()
-                .any(|event| event["event"] == json!("session_started")),
+                .any(|event| event["event"] == json!("target_registered")),
             "{first:?}"
         );
-        assert_eq!(state.retry.get(&peer), Some(&7000));
-        // The same peer is gated for the whole window, so no duplicate attempt leaves the Node.
-        assert!(establish(&mut lab.nodes[1], 1000, 6999, &mut state).is_empty());
+        assert!(lab.nodes[1].mesh_target_registered(peer));
+        assert_eq!(lab.nodes[1].resources().paths, 0);
+        assert_eq!(state.retry.get(&peer).copied(), Some(2000));
+        // Registration is idempotent and gated for the whole window.
+        assert!(
+            establish(&mut lab.nodes[1], 1000, 1999, &mut state)
+                .iter()
+                .all(|event| event["event"] != json!("target_registered"))
+        );
+        // Once the signed topology is real, the controller completes the session and a path.
+        lab.pump(1000, 6_000);
+        assert!(lab.nodes[1].mesh_target_registered(peer));
+        for now in (6_000..=12_000).step_by(200) {
+            establish(&mut lab.nodes[1], 1000, now, &mut state);
+            lab.pump(now, now);
+        }
+        assert!(lab.nodes[1].session_epoch(peer).is_some());
+        assert!(lab.nodes[1].resources().paths > 0);
     }
 }

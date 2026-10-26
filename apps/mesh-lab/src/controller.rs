@@ -85,6 +85,12 @@ impl Node {
         );
         Ok(())
     }
+    /// Read-only: has this identity already been registered as local intent?
+    pub fn mesh_target_registered(&self, peer: NodeId) -> bool {
+        self.enrollment
+            .as_ref()
+            .is_some_and(|e| e.controller.targets.contains_key(&peer))
+    }
     /// Withdraws application demand; existing crypto contexts are never copied or reset.
     pub fn disconnect_mesh(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
         self.native_operation(|node| node.disconnect_mesh_active(peer, wall, now))
