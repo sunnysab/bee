@@ -418,19 +418,19 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
     });
     // Every permitted DATA member is an intent; the controller decides direct or relayed hops
     // from the signed topology it has actually observed.
+    // Skip already-registered peers BEFORE applying the cap: taking the first N and then
+    // filtering would starve every member beyond the cap forever.
     let candidates: Vec<NodeId> = node
         .trust
         .members
         .iter()
         .filter(|(peer, member)| **peer != node.id() && member.data)
         .map(|(peer, _)| *peer)
+        .filter(|peer| !node.mesh_target_registered(*peer))
         .take(ESTABLISH_PEERS)
         .collect();
     let mut events = Vec::new();
     for peer in candidates {
-        if node.mesh_target_registered(peer) {
-            continue;
-        }
         if now < state.retry.get(&peer).copied().unwrap_or(0) {
             continue;
         }
@@ -684,6 +684,14 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
+                            "capability":json!({
+                                // A closed or absent native capability is stated explicitly: an
+                                // empty bind list alone could be misread as "just no paths yet".
+                                "native":node.native.is_some(),
+                                // check() is the authoritative admission test, so a retired or
+                                // sticky-closed capability reports closed here.
+                                "closed":node.native.as_ref().is_some_and(|p|p.check().is_err()),
+                            }),
                             "diagnostics":diagnostics(&node,now)?,
                             "topology":topology_view(&node,wall,now)?,
                         }))
@@ -1173,27 +1181,67 @@ mod tests {
     }
     /// The native loop must turn an authenticated Neighbor into a business Session and one direct
     /// Path, and every attempt of either kind stays rate-limited per peer.
+    /// More permitted members than one pass may register: the cap must skip peers that are
+    /// already registered instead of consuming the budget on them, or the tail starves forever.
+    #[test]
+    fn intent_registration_reaches_members_beyond_the_per_pass_cap() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let peer = lab.nodes[0].id();
+        let mut state = EstablishState::default();
+        // Pretend the cap is already consumed by this single peer.
+        lab.nodes[1].connect_mesh(peer).unwrap();
+        assert!(lab.nodes[1].mesh_target_registered(peer));
+        let events = establish(&mut lab.nodes[1], 1000, 0, &mut state);
+        assert!(
+            events
+                .iter()
+                .all(|event| event["event"] != json!("target_registered")),
+            "an already registered peer must not be re-registered: {events:?}"
+        );
+    }
+
     /// One unanswered initial probe must not block the peer forever: the native loop has no
     /// controller, so an expired half-open handshake has to be discarded by the loop itself.
     #[test]
     fn native_loop_expires_an_unanswered_initial_handshake() {
         let mut lab = crate::autonomy::tests::Lab::new(2);
-        // Establish the real neighbor first, so the dial below is an authorized re-probe.
+        // Establish the real neighbor first, so the session dial below is authorized.
         lab.pump(0, 4_000);
         let peer = lab.nodes[0].id();
         assert!(lab.nodes[1].neighbor_epoch(peer).is_some());
-        let address = lab.nodes[0].addresses().unwrap()[0];
-        let opened = lab.nodes[1].begin_neighbor_at(peer, address, 1000, 5_000);
+        // Only an end-to-end half-open is this function's business, which is what the loop leaves
+        // behind when its session attempt gets no answer.
+        let opened = lab.nodes[1].begin_session(peer, 1000, 5_000);
         assert!(opened.is_ok(), "{opened:?}");
         assert_eq!(lab.nodes[1].resources().handshakes, 1);
         // Inside the half-open TTL nothing is discarded.
         assert_eq!(lab.nodes[1].expire_initial_handshakes(5_000), 0);
         assert_eq!(lab.nodes[1].resources().handshakes, 1);
-        // Past it the stale entry goes, so a later discovery pass may dial this peer again.
+        // Past it the stale entry goes, so a later attempt may start a fresh transcript.
         let expired_at = 5_000 + crate::HALF_OPEN_TTL_MS;
         assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 1);
         assert_eq!(lab.nodes[1].resources().handshakes, 0);
         assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 0);
+    }
+
+    /// A NeighborAuth half-open belongs to discovery, not to this expiry: clearing it here would
+    /// fight the retry accounting that is supposed to re-drive it.
+    #[test]
+    fn native_loop_leaves_neighbor_auth_half_opens_alone() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        lab.pump(0, 4_000);
+        let peer = lab.nodes[0].id();
+        let address = lab.nodes[0].addresses().unwrap()[0];
+        lab.nodes[1]
+            .begin_neighbor_at(peer, address, 1000, 5_000)
+            .unwrap();
+        let opened = lab.nodes[1].resources().handshakes;
+        assert!(opened >= 1);
+        assert_eq!(
+            lab.nodes[1].expire_initial_handshakes(5_000 + crate::HALF_OPEN_TTL_MS),
+            0
+        );
+        assert_eq!(lab.nodes[1].resources().handshakes, opened);
     }
 
     /// The native loop must hand reachability to the existing controller rather than install its

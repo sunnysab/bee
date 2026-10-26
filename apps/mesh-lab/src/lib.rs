@@ -1953,7 +1953,14 @@ impl Node {
         let expired: BTreeSet<PathId> = self
             .handshakes
             .iter()
-            .filter(|(_, h)| h.initiator && h.expected_epoch.is_none() && now >= h.expires)
+            // EndToEnd only, matching the controller's own expiry: a NeighborAuth half-open is
+            // left to discovery so its retry accounting stays the thing that re-drives it.
+            .filter(|(_, h)| {
+                h.mode == Mode::EndToEnd
+                    && h.initiator
+                    && h.expected_epoch.is_none()
+                    && now >= h.expires
+            })
             .map(|(id, _)| *id)
             .collect();
         if expired.is_empty() {
