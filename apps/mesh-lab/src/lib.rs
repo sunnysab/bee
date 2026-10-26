@@ -1945,6 +1945,24 @@ impl Node {
         );
         Ok(id)
     }
+    /// Expire half-open initial handshakes that never completed. The lab controller does this
+    /// itself; a native loop that never dials again would otherwise keep the peer marked busy
+    /// and `discover_peers` would skip it forever after one unanswered probe.
+    #[cfg(target_os = "linux")]
+    pub fn expire_initial_handshakes(&mut self, now: u64) -> usize {
+        let expired: BTreeSet<PathId> = self
+            .handshakes
+            .iter()
+            .filter(|(_, h)| h.initiator && h.expected_epoch.is_none() && now >= h.expires)
+            .map(|(id, _)| *id)
+            .collect();
+        if expired.is_empty() {
+            return 0;
+        }
+        let count = expired.len();
+        self.discard_initial_handshakes(&expired);
+        count
+    }
     #[cfg(target_os = "linux")]
     fn discard_initial_handshakes(&mut self, ids: &BTreeSet<PathId>) {
         self.handshakes.retain(|id, _| !ids.contains(id));

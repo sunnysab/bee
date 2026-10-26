@@ -595,6 +595,11 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            // A probe with no answer must not block the next attempt forever: the lab controller
+            // expires half-open handshakes itself, and a native loop has no other mechanism.
+            if node.expire_initial_handshakes(now) > 0 {
+                let _ = emit(json!({"event":"handshake_expired"}));
+            }
             node.poll(wall, now)?;
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
@@ -1123,6 +1128,29 @@ mod tests {
     }
     /// The native loop must turn an authenticated Neighbor into a business Session and one direct
     /// Path, and every attempt of either kind stays rate-limited per peer.
+    /// One unanswered initial probe must not block the peer forever: the native loop has no
+    /// controller, so an expired half-open handshake has to be discarded by the loop itself.
+    #[test]
+    fn native_loop_expires_an_unanswered_initial_handshake() {
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        // Establish the real neighbor first, so the dial below is an authorized re-probe.
+        lab.pump(0, 4_000);
+        let peer = lab.nodes[0].id();
+        assert!(lab.nodes[1].neighbor_epoch(peer).is_some());
+        let address = lab.nodes[0].addresses().unwrap()[0];
+        let opened = lab.nodes[1].begin_neighbor_at(peer, address, 1000, 5_000);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(lab.nodes[1].resources().handshakes, 1);
+        // Inside the half-open TTL nothing is discarded.
+        assert_eq!(lab.nodes[1].expire_initial_handshakes(5_000), 0);
+        assert_eq!(lab.nodes[1].resources().handshakes, 1);
+        // Past it the stale entry goes, so a later discovery pass may dial this peer again.
+        let expired_at = 5_000 + crate::HALF_OPEN_TTL_MS;
+        assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 1);
+        assert_eq!(lab.nodes[1].resources().handshakes, 0);
+        assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 0);
+    }
+
     #[test]
     fn native_loop_establishes_session_and_path_after_neighbor_auth() {
         let mut lab = crate::autonomy::tests::Lab::new(2);
