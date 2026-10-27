@@ -318,11 +318,11 @@ impl RawPermit {
 }
 
 // No caller-controlled expected pins are exposed by the production API.
-struct Expected {
+struct Expected<'a> {
     pins: Pins,
-    authorization: &'static str,
+    authorization: &'a str,
 }
-impl Expected {
+impl<'a> Expected<'a> {
     fn build() -> Result<Self> {
         Self::from_build_values(
             option_env!("MESH_NATIVE_SOURCE_SHA256"),
@@ -335,7 +335,7 @@ impl Expected {
         source: Option<&str>,
         review: Option<&str>,
         authorization: Option<&str>,
-        document: Option<&'static str>,
+        document: Option<&'a str>,
     ) -> Result<Self> {
         let missing = || Error::Invalid("NATIVE_BUILD_PINS");
         let pins = Pins {
@@ -413,7 +413,7 @@ pub(crate) struct FixtureAuthorization {
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
-fn fixture_authority(expected: Expected, wall: u64) -> Result<FixtureAuthorization> {
+fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthorization> {
     let raw: RawFixtureAuthorization = parse(expected.authorization.as_bytes())?;
     require(
         raw.version == 1 && raw.purpose == "isolated_kernel_fixture_authorization",
@@ -1026,8 +1026,7 @@ pub(crate) mod tests {
         object.insert("hosts".into(), hosts);
         (permit, authorization, local)
     }
-    fn expected(auth: &Value) -> Expected {
-        let document = Box::leak(auth.to_string().into_boxed_str());
+    fn expected(document: &str) -> Expected<'_> {
         Expected::from_build_values(
             Some(&encode(&[1; 32])),
             Some(&encode(&[2; 32])),
@@ -1045,7 +1044,8 @@ pub(crate) mod tests {
     #[test]
     fn authority_and_subsets_are_bound() {
         let (permit, auth, local) = fixture();
-        let expected = expected(&auth);
+        let document = auth.to_string();
+        let expected = expected(&document);
         let authority = expected.authority([4; 32], local).unwrap();
         assert!(mint(&permit, &authority).is_ok());
         assert!(expected.authority([5; 32], local).is_err());
@@ -1076,7 +1076,9 @@ pub(crate) mod tests {
     #[test]
     fn host_facade_keeps_one_shared_core_capability() {
         let (value, auth, local) = fixture();
-        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let authority = expected(&auth.to_string())
+            .authority([4; 32], local)
+            .unwrap();
         let permit = HostPermit {
             native: mint(&value, &authority).unwrap(),
         };
@@ -1091,7 +1093,9 @@ pub(crate) mod tests {
     #[test]
     fn deep_native_failure_defers_metadata_cleanup_until_operation_exit() {
         let (value, auth, local) = fixture();
-        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let authority = expected(&auth.to_string())
+            .authority([4; 32], local)
+            .unwrap();
         let permit = HostPermit {
             native: mint(&value, &authority).unwrap(),
         };
@@ -1183,14 +1187,26 @@ pub(crate) mod tests {
         other["local_node_id"] = json!(encode(&[9; 32]));
         other["interfaces"][0]["addresses"][0] = json!("not-an-ip");
         changed["subjects"].as_array_mut().unwrap().push(other);
-        assert!(expected(&changed).authority([4; 32], local).is_err());
+        assert!(
+            expected(&changed.to_string())
+                .authority([4; 32], local)
+                .is_err()
+        );
         let mut duplicate = auth.clone();
         let subject = duplicate["subjects"][0].clone();
         duplicate["subjects"].as_array_mut().unwrap().push(subject);
-        assert!(expected(&duplicate).authority([4; 32], local).is_err());
+        assert!(
+            expected(&duplicate.to_string())
+                .authority([4; 32], local)
+                .is_err()
+        );
         let mut bad_source = auth;
         bad_source["source_manifest_sha256"] = json!(encode(&[9; 32]));
-        assert!(expected(&bad_source).authority([4; 32], local).is_err());
+        assert!(
+            expected(&bad_source.to_string())
+                .authority([4; 32], local)
+                .is_err()
+        );
     }
     #[test]
     fn strict_named_schemas_reject_duplicates_and_unknowns_at_every_layer() {
@@ -1318,12 +1334,12 @@ pub(crate) mod tests {
     fn fixed_build_values_fail_closed() {
         assert!(Expected::from_build_values(None, None, None, None).is_err());
         let (_, auth, _) = fixture();
-        let document = Box::leak(auth.to_string().into_boxed_str());
+        let document = auth.to_string();
         let source = encode(&[1; 32]);
         let review = encode(&[2; 32]);
         let hash = encode(&Sha256::digest(document.as_bytes()));
         assert!(
-            Expected::from_build_values(Some(&source), Some(&review), Some(&hash), Some(document))
+            Expected::from_build_values(Some(&source), Some(&review), Some(&hash), Some(&document))
                 .is_ok()
         );
         for pins in [
@@ -1331,7 +1347,7 @@ pub(crate) mod tests {
             (Some(source.as_str()), None, Some(hash.as_str())),
             (Some(source.as_str()), Some(review.as_str()), None),
         ] {
-            assert!(Expected::from_build_values(pins.0, pins.1, pins.2, Some(document)).is_err());
+            assert!(Expected::from_build_values(pins.0, pins.1, pins.2, Some(&document)).is_err());
         }
         assert!(
             Expected::from_build_values(Some(&source), Some(&review), Some(&hash), None).is_err()
@@ -1341,14 +1357,19 @@ pub(crate) mod tests {
                 Some(&source),
                 Some(&review),
                 Some(&source),
-                Some(document)
+                Some(&document)
             )
             .is_err()
         );
-        let oversized = Box::leak(" ".repeat(MAX_JSON + 1).into_boxed_str());
+        let oversized = " ".repeat(MAX_JSON + 1);
         assert!(
-            Expected::from_build_values(Some(&source), Some(&review), Some(&hash), Some(oversized))
-                .is_err()
+            Expected::from_build_values(
+                Some(&source),
+                Some(&review),
+                Some(&hash),
+                Some(&oversized)
+            )
+            .is_err()
         );
         if option_env!("MESH_NATIVE_SOURCE_SHA256").is_none()
             || option_env!("MESH_NATIVE_REVIEW_SHA256").is_none()
@@ -1362,7 +1383,9 @@ pub(crate) mod tests {
     #[test]
     fn observed_kernel_facts_verify_only_declared_addresses() {
         let (permit, auth, local) = fixture();
-        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let authority = expected(&auth.to_string())
+            .authority([4; 32], local)
+            .unwrap();
         let capability = mint(&permit, &authority).unwrap();
         let interface = spec(&permit).unwrap().interfaces.remove(0);
         let mut observed = Observed {
@@ -1477,7 +1500,9 @@ pub(crate) mod tests {
     fn isolated_fixture_constructor_rejects_the_host_namespace() {
         use std::os::unix::fs::MetadataExt;
         let (value, auth, local) = fixture();
-        let authority = expected(&auth).authority([4; 32], local).unwrap();
+        let authority = expected(&auth.to_string())
+            .authority([4; 32], local)
+            .unwrap();
         let spec = spec(&value).unwrap();
         let userns = std::fs::metadata("/proc/self/ns/user").unwrap().ino();
         let netns = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
@@ -1556,7 +1581,7 @@ pub(crate) mod tests {
         let good = serde_json::json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
             "source_manifest_sha256":source,"created_at":10,"expires_at":90,"cleanup_id":"34".repeat(16)});
         let check = |value: serde_json::Value, wall| {
-            let document = Box::leak(value.to_string().into_boxed_str());
+            let document = value.to_string();
             let authorization = Sha256::digest(document.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -1565,7 +1590,7 @@ pub(crate) mod tests {
                 Some(&source),
                 Some(&"32".repeat(32)),
                 Some(&authorization),
-                Some(document),
+                Some(&document),
             )
             .unwrap();
             fixture_authority(expected, wall)
