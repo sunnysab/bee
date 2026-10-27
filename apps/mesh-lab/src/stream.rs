@@ -16,7 +16,7 @@ const IDLE_MS: u64 = 15000;
 pub struct Framed<S> {
     io: S,
     input: Vec<u8>,
-    output: VecDeque<(Vec<u8>, usize)>,
+    output: VecDeque<(Vec<u8>, usize, Option<mesh_core::PathId>)>,
     clock: u64,
     activity: u64,
     partial: Option<u64>,
@@ -93,6 +93,13 @@ impl<S: Read + Write> Framed<S> {
         Ok(())
     }
     pub fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.enqueue_tagged(frame, None)
+    }
+    /// Local accounting tag only; it is never serialized in the TCP frame.
+    pub(crate) fn enqueue_path(&mut self, path: mesh_core::PathId, frame: &[u8]) -> io::Result<()> {
+        self.enqueue_tagged(frame, Some(path))
+    }
+    fn enqueue_tagged(&mut self, frame: &[u8], path: Option<mesh_core::PathId>) -> io::Result<()> {
         self.check_native()?;
         if !(28..=MAX_FRAME).contains(&frame.len()) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
@@ -104,20 +111,46 @@ impl<S: Read + Write> Framed<S> {
         let mut out = Vec::with_capacity(frame.len() + 2);
         out.extend((frame.len() as u16).to_be_bytes());
         out.extend(frame);
-        self.output.push_back((out, 0));
+        self.output.push_back((out, 0, path));
         Ok(())
     }
     pub fn queued_frames(&self) -> usize {
         self.output.len()
     }
+    pub(crate) fn queued_path(&self, path: mesh_core::PathId) -> (usize, usize) {
+        self.output
+            .iter()
+            .filter(|(_, _, tag)| *tag == Some(path))
+            .fold((0, 0), |(frames, bytes), (frame, offset, _)| {
+                (frames + 1, bytes + frame.len() - offset)
+            })
+    }
+    pub(crate) fn retain_path_ids(
+        &self,
+        paths: &mut std::collections::BTreeSet<mesh_core::PathId>,
+    ) {
+        paths.extend(self.output.iter().filter_map(|(_, _, path)| *path));
+    }
     pub fn retained_bytes(&self) -> usize {
-        self.input.capacity() + self.output.iter().map(|(b, _)| b.capacity()).sum::<usize>()
+        self.input.capacity()
+            + self
+                .output
+                .iter()
+                .map(|(b, _, _)| b.capacity())
+                .sum::<usize>()
     }
 
     pub fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+        self.poll_tracked(now, |_, _, _| {})
+    }
+    pub(crate) fn poll_tracked(
+        &mut self,
+        now: u64,
+        mut written: impl FnMut(mesh_core::PathId, usize, bool),
+    ) -> io::Result<Vec<Vec<u8>>> {
         // Check before consuming output or delivering cached frames.
         self.check_native()?;
-        let result = self.poll_inner(now);
+        let result = self.poll_inner(now, &mut written);
         #[cfg(target_os = "linux")]
         if result.is_err()
             && let Some(shutdown) = self.shutdown
@@ -126,7 +159,11 @@ impl<S: Read + Write> Framed<S> {
         }
         result
     }
-    fn poll_inner(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+    fn poll_inner(
+        &mut self,
+        now: u64,
+        written: &mut impl FnMut(mesh_core::PathId, usize, bool),
+    ) -> io::Result<Vec<Vec<u8>>> {
         let now = now.max(self.clock);
         self.clock = now;
         if now.saturating_sub(self.activity) >= IDLE_MS
@@ -138,7 +175,7 @@ impl<S: Read + Write> Framed<S> {
         }
         // A bounded writer never waits for the kernel or a reader that stopped making progress.
         for _ in 0..16 {
-            let Some((bytes, offset)) = self.output.front_mut() else {
+            let Some((bytes, offset, path)) = self.output.front_mut() else {
                 break;
             };
             match self.io.write(&bytes[*offset..]) {
@@ -146,6 +183,9 @@ impl<S: Read + Write> Framed<S> {
                 Ok(n) => {
                     *offset += n;
                     self.activity = now;
+                    if let Some(path) = path {
+                        written(*path, n, *offset == bytes.len());
+                    }
                     if *offset == bytes.len() {
                         self.output.pop_front();
                         self.sent_frames += 1;
@@ -359,9 +399,15 @@ mod tests {
         step: usize,
         blocked: bool,
         eof: bool,
+        write_error_after: Option<usize>,
+        flush_error: bool,
+        read_error: bool,
     }
     impl Read for Mock {
         fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            if self.read_error {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
             let n = b.len().min(self.step).min(self.input.len());
             if n == 0 {
                 return if self.eof {
@@ -378,6 +424,12 @@ mod tests {
     }
     impl Write for Mock {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self
+                .write_error_after
+                .is_some_and(|limit| self.writes.len() >= limit)
+            {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
             if self.blocked {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -386,7 +438,11 @@ mod tests {
             Ok(n)
         }
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            if self.flush_error {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
         }
     }
     fn mock(bytes: Vec<u8>, step: usize) -> Framed<Mock> {
@@ -397,10 +453,111 @@ mod tests {
                 step,
                 blocked: false,
                 eof: false,
+                write_error_after: None,
+                flush_error: false,
+                read_error: false,
             },
             0,
         )
     }
+    #[test]
+    fn path_accounting_tracks_actual_partial_writes_without_changing_wire_bytes() {
+        let path = [0x77; 16];
+        let frame = vec![0x11; 44];
+        let mut stream = mock(Vec::new(), 1);
+        stream.enqueue_path(path, &frame).unwrap();
+        stream.enqueue(&[0x22; 28]).unwrap();
+        assert_eq!(stream.queued_path(path), (1, 46));
+        let mut bytes = 0;
+        let mut complete = 0;
+        for now in 0..4 {
+            stream
+                .poll_tracked(now, |id, written, done| {
+                    assert_eq!(id, path);
+                    bytes += written;
+                    complete += usize::from(done);
+                })
+                .unwrap();
+            if now == 0 {
+                assert_eq!(bytes, 16);
+                assert_eq!(complete, 0);
+                assert_eq!(stream.queued_path(path), (1, 30));
+            }
+        }
+        assert_eq!((bytes, complete), (46, 1));
+        assert_eq!(stream.queued_path(path), (0, 0));
+        assert_eq!(&stream.io.writes[..2], &44u16.to_be_bytes());
+        assert_eq!(&stream.io.writes[2..46], frame.as_slice());
+    }
+
+    #[test]
+    fn partial_write_accounting_survives_write_flush_and_read_errors() {
+        for failure in 0..3 {
+            let path = [0x78; 16];
+            let mut stream = mock(Vec::new(), 7);
+            stream.enqueue_path(path, &[0x11; MAX_FRAME]).unwrap();
+            match failure {
+                0 => stream.io.write_error_after = Some(7),
+                1 => stream.io.flush_error = true,
+                _ => stream.io.read_error = true,
+            }
+            let mut bytes = 0;
+            let mut complete = 0;
+            assert!(
+                stream
+                    .poll_tracked(0, |id, written, done| {
+                        assert_eq!(id, path);
+                        bytes += written;
+                        complete += usize::from(done);
+                    })
+                    .is_err()
+            );
+            assert_eq!(bytes, stream.io.writes.len());
+            assert!(bytes > 0 && bytes < MAX_FRAME + 2);
+            assert_eq!(complete, 0);
+            assert_eq!(stream.queued_path(path), (1, MAX_FRAME + 2 - bytes));
+            let before = bytes;
+            stream.io.blocked = true;
+            assert!(
+                stream
+                    .poll_tracked(1, |_, written, done| {
+                        bytes += written;
+                        complete += usize::from(done);
+                    })
+                    .is_err()
+            );
+            assert_eq!((bytes, complete), (before, 0));
+        }
+    }
+
+    #[test]
+    fn incoming_activity_can_keep_a_blocked_path_queue_past_the_gc_age() {
+        let path = [0x79; 16];
+        let mut stream = mock(Vec::new(), MAX_FRAME + 2);
+        stream.enqueue_path(path, &[0x11; 44]).unwrap();
+        stream.io.blocked = true;
+        for step in 0..=110 {
+            stream.io.input.extend(28u16.to_be_bytes());
+            stream.io.input.extend([0x22; 28]);
+            assert_eq!(
+                stream
+                    .poll_tracked(step * 14_000, |_, _, _| panic!("blocked write"))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        let mut retained = std::collections::BTreeSet::new();
+        stream.retain_path_ids(&mut retained);
+        assert_eq!(retained, std::collections::BTreeSet::from([path]));
+        assert_eq!(stream.queued_path(path), (1, 46));
+        stream.io.blocked = false;
+        stream.poll_tracked(1_540_001, |_, _, _| {}).unwrap();
+        retained.clear();
+        stream.retain_path_ids(&mut retained);
+        assert!(retained.is_empty());
+    }
+
     #[test]
     fn split_prefix_body_and_coalesced_frames_preserve_exact_boundaries() {
         let frame = vec![0x11; 44];
@@ -454,7 +611,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
-            frames.output.push_back((vec![0; 30], 0));
+            frames.output.push_back((vec![0; 30], 0, None));
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);
             frames.native = Some(permit.clone());

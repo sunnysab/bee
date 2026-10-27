@@ -1332,6 +1332,7 @@ mod tests {
 
     fn relay_resources() -> Resources {
         Resources {
+            path_metrics: 0,
             #[cfg(target_os = "linux")]
             autonomy: None,
             reassembly_groups: 0,

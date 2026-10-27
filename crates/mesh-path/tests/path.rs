@@ -279,7 +279,11 @@ fn retire_all_keeps_tombstones_and_rejects_late_activation_at_every_hop() {
     let request = sim.request(&[0, 1, 2], pid(81), 2, 60);
     assert!(sim.try_start(0, request, 1).is_err());
     for installer in &mut sim.inst {
-        assert!(installer.reap_retired(1001, 1).is_empty());
+        assert!(
+            installer
+                .reap_retired(1001, 1, &std::collections::BTreeSet::new())
+                .is_empty()
+        );
         assert_eq!(installer.path_count(), 2);
     }
 }

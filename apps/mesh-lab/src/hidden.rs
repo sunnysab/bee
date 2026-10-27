@@ -3275,6 +3275,7 @@ mod tests {
     /// An endpoint's resources after a committed remap that let its candidates expire.
     fn rebind_resources() -> Resources {
         Resources {
+            path_metrics: 0,
             #[cfg(target_os = "linux")]
             autonomy: None,
             reassembly_groups: 0,
@@ -3311,6 +3312,7 @@ mod tests {
 
     fn relay_resources(forwarded: u64) -> Resources {
         Resources {
+            path_metrics: 0,
             #[cfg(target_os = "linux")]
             autonomy: None,
             reassembly_groups: 0,

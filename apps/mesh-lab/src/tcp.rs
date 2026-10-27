@@ -26,11 +26,42 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue(frame),
         }
     }
-    pub(crate) fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+    pub(crate) fn enqueue_path(&mut self, path: mesh_core::PathId, frame: &[u8]) -> io::Result<()> {
         match self {
-            Self::Lab(frames) => frames.poll(now),
+            Self::Lab(frames) => frames.enqueue_path(path, frame),
             #[cfg(target_os = "linux")]
-            Self::Native { frames, .. } => frames.poll(now),
+            Self::Native { frames, .. } => frames.enqueue_path(path, frame),
+        }
+    }
+    pub(crate) fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
+        self.poll_tracked(now, |_, _, _| {})
+    }
+    pub(crate) fn poll_tracked(
+        &mut self,
+        now: u64,
+        written: impl FnMut(mesh_core::PathId, usize, bool),
+    ) -> io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Lab(frames) => frames.poll_tracked(now, written),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.poll_tracked(now, written),
+        }
+    }
+    pub(crate) fn queued_path(&self, path: mesh_core::PathId) -> (usize, usize) {
+        match self {
+            Self::Lab(frames) => frames.queued_path(path),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.queued_path(path),
+        }
+    }
+    pub(crate) fn retain_path_ids(
+        &self,
+        paths: &mut std::collections::BTreeSet<mesh_core::PathId>,
+    ) {
+        match self {
+            Self::Lab(frames) => frames.retain_path_ids(paths),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.retain_path_ids(paths),
         }
     }
     pub(crate) fn queued_frames(&self) -> usize {

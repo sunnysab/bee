@@ -682,7 +682,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             "members":node.trust.members.len(),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
-                                "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
+                                "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
                             "capability":json!({
                                 // A closed or absent native capability is stated explicitly: an
@@ -692,6 +692,11 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 // sticky-closed capability reports closed here.
                                 "closed":node.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
+                            "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
+                            "path_metrics_total":node.resources().path_metrics,
+                            "path_metrics_report_limit":64,
+                            "path_metrics_transport_order":["udp4","udp6","tcp4","tcp6"],
+                            "path_quality_source":"host_confirmed_application_probe",
                             "diagnostics":diagnostics(&node,now)?,
                             "topology":topology_view(&node,wall,now)?,
                         }))

@@ -7,6 +7,8 @@ use mesh_core::{
 use std::{collections::VecDeque, net::SocketAddr};
 
 pub(crate) const WALL: u64 = 1_800_000_000;
+#[cfg(target_os = "linux")]
+pub mod performance;
 fn ensure(condition: bool, reason: &'static str) -> Result<()> {
     if condition {
         Ok(())

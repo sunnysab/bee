@@ -191,15 +191,20 @@ impl Installer {
             })
     }
 
-    /// Reclaims only metadata after both clocks, signed windows and local Label references retire.
-    pub fn reap_retired(&mut self, wall: u64, now_secs: u64) -> Vec<PathId> {
+    /// Reclaims metadata only after clocks, signed windows, Labels and host I/O references retire.
+    pub fn reap_retired(
+        &mut self,
+        wall: u64,
+        now_secs: u64,
+        retained_paths: &BTreeSet<PathId>,
+    ) -> Vec<PathId> {
         self.observe_time(wall, now_secs);
         let Some(policy) = &mut self.churn else {
             return Vec::new();
         };
         let mut removed = Vec::new();
         for (id, path) in &self.paths {
-            if !matches!(path.phase, Phase::Dead | Phase::Draining) {
+            if retained_paths.contains(id) || !matches!(path.phase, Phase::Dead | Phase::Draining) {
                 continue;
             }
             let Some((mono_after, wall_after)) = path.retired else {
@@ -1495,7 +1500,7 @@ mod retention_tests {
         for p in i.paths.values_mut() {
             p.phase = Phase::Active;
         }
-        assert!(i.reap_retired(10_000, 10_000).is_empty());
+        assert!(i.reap_retired(10_000, 10_000, &BTreeSet::new()).is_empty());
         assert_eq!(i.path_count(), 2);
     }
     #[test]
@@ -1517,7 +1522,7 @@ mod retention_tests {
         assert!(i.handle(&old, f.source, 100, &f.access()).is_err());
         i.labels.reap(1440);
         i.labels.reap(1440);
-        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
         let floor = i.churn.as_ref().unwrap().floors[&f.source];
         i.retire_all(1441);
         assert_eq!(i.churn.as_ref().unwrap().floors[&f.source], floor);
@@ -1532,14 +1537,14 @@ mod retention_tests {
     fn gc_waits_for_both_clocks_and_never_frees_a_referenced_label() {
         let f = Fixture::new();
         let mut i = retired(&f);
-        assert!(i.reap_retired(1540, 1439).is_empty());
-        assert!(i.reap_retired(1539, 1440).is_empty());
-        assert!(i.reap_retired(100, 1).is_empty());
+        assert!(i.reap_retired(1540, 1439, &BTreeSet::new()).is_empty());
+        assert!(i.reap_retired(1539, 1440, &BTreeSet::new()).is_empty());
+        assert!(i.reap_retired(100, 1, &BTreeSet::new()).is_empty());
         // Reaching both clocks is insufficient while the old Label still exists.
-        assert!(i.reap_retired(1540, 1440).is_empty());
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
         i.labels.reap(1440);
         i.labels.reap(1440);
-        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
         assert_eq!(i.path_count(), 0);
     }
     #[test]
@@ -1569,8 +1574,27 @@ mod retention_tests {
         };
         i.handle(&noop, f.source, 1440, &f.access()).unwrap();
         i.observe_sent(&noop.payload, 2000, 2300);
-        assert!(i.reap_retired(1899, 1440).is_empty());
-        assert_eq!(i.reap_retired(1900, 1440), vec![[1; 16]]);
+        assert!(i.reap_retired(1899, 1440, &BTreeSet::new()).is_empty());
+        assert_eq!(i.reap_retired(1900, 1440, &BTreeSet::new()), vec![[1; 16]]);
+    }
+
+    #[test]
+    fn queued_io_keeps_only_its_own_retired_path_until_the_reference_is_gone() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        for id in [1, 2] {
+            i.handle(&f.envelope(f.request(id), 100), f.source, 0, &f.access())
+                .unwrap();
+        }
+        i.invalidate(f.source, 0);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        let retained = BTreeSet::from([[1; 16]]);
+        assert_eq!(i.reap_retired(1540, 1440, &retained), vec![[2; 16]]);
+        assert_eq!(i.path_count(), 1);
+        assert_ne!(i.phase([1; 16]), Some(Phase::Active));
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
     }
 
     #[test]
@@ -1580,7 +1604,7 @@ mod retention_tests {
         let mut i = retired(&f);
         i.labels.reap(1440);
         i.labels.reap(1440);
-        assert_eq!(i.reap_retired(1540, 1440), vec![[1; 16]]);
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
         i.observe_time(100, 1441);
         assert!(matches!(
             i.handle(&old, f.source, 1441, &f.access()),
@@ -1609,12 +1633,18 @@ mod retention_tests {
         source.start(f.request(1), 0, &f.access()).unwrap();
         source.observe_sent(&Payload::Request(f.request(1)), 100, 160);
         source.release([1; 16], 0).unwrap();
-        assert_eq!(source.reap_retired(1540, 1440), vec![[1; 16]]);
+        assert_eq!(
+            source.reap_retired(1540, 1440, &BTreeSet::new()),
+            vec![[1; 16]]
+        );
         // A failed unsigned source attempt must not leak an uncollectable quota slot.
         source.observe_time(1600, 1500);
         source.start(f.request(2), 1500, &f.access()).unwrap();
         source.release([2; 16], 1500).unwrap();
-        assert_eq!(source.reap_retired(3040, 2940), vec![[2; 16]]);
+        assert_eq!(
+            source.reap_retired(3040, 2940, &BTreeSet::new()),
+            vec![[2; 16]]
+        );
         let mut legacy = Installer::new(f.target, f.trust.network);
         legacy
             .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
@@ -1622,7 +1652,11 @@ mod retention_tests {
         legacy.invalidate(f.source, 0);
         legacy.labels.reap(100_000);
         legacy.labels.reap(100_000);
-        assert!(legacy.reap_retired(100_000, 100_000).is_empty());
+        assert!(
+            legacy
+                .reap_retired(100_000, 100_000, &BTreeSet::new())
+                .is_empty()
+        );
         assert_eq!(legacy.path_count(), 1);
     }
     #[test]
@@ -1634,7 +1668,7 @@ mod retention_tests {
         for byte in 0..=255u8 {
             i.churn.as_mut().unwrap().floors.insert([byte; 32], 1);
         }
-        assert!(i.reap_retired(1540, 1440).is_empty());
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
         assert_eq!(i.path_count(), 1);
     }
     #[test]

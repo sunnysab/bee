@@ -3324,6 +3324,7 @@ mod tests {
             ..Stats::default()
         });
         measured.resources = Some(Resources {
+            path_metrics: 0,
             #[cfg(target_os = "linux")]
             autonomy: None,
             reassembly_groups: 0,
@@ -3571,6 +3572,7 @@ mod tests {
                 ..Stats::default()
             }),
             resources: Some(Resources {
+                path_metrics: 0,
                 #[cfg(target_os = "linux")]
                 autonomy: None,
                 reassembly_groups: 0,
@@ -3630,6 +3632,7 @@ mod tests {
             session_count: Some(0),
             stats: Some(Stats::default()),
             resources: Some(Resources {
+                path_metrics: 0,
                 #[cfg(target_os = "linux")]
                 autonomy: None,
                 reassembly_groups: 0,

@@ -160,7 +160,7 @@ impl Limits {
             + (8 << 20)
             + MAX_MEMBERS * 512
             + mesh_core::control::MAX_CACHE * 512
-            + self.paths * 8192
+            + self.paths * (8192 + 2 * std::mem::size_of::<crate::metrics::PathMetrics>() + 256)
             + self.labels * 4096
             + self.rebind_candidates * 4096
             + self.neighbors * 2 * 512

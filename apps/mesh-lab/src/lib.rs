@@ -49,6 +49,9 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod l3;
+pub mod metrics;
+#[cfg(test)]
+mod metrics_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod mtu_tests;
 #[cfg(target_os = "linux")]
@@ -81,6 +84,10 @@ pub use stun::StunObservation;
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
+/// Shared Node byte-bucket burst and refill bytes per second.
+pub const NODE_IO_BUDGET_BYTES: u64 = 4 << 20;
+/// Shared Peer byte-bucket burst and refill bytes per second, across both families.
+pub const PEER_IO_BUDGET_BYTES: u64 = 1 << 20;
 /// Local challenge deadline; a candidate that is not confirmed inside it is dropped.
 const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
@@ -255,6 +262,7 @@ pub struct Resources {
     pub hop_epochs: usize,
     pub paths: usize,
     pub labels: usize,
+    pub path_metrics: usize,
     pub pending: usize,
     pub responses: usize,
     pub inbox: usize,
@@ -316,6 +324,7 @@ pub struct Node {
     neighbors: BTreeMap<NodeId, Neighbor>,
     routes: BTreeMap<NodeId, NodeId>,
     paths: Installer,
+    path_metrics: BTreeMap<PathId, metrics::PathMetrics>,
     signer: ControlSender,
     replay: ControlReplay,
     pending: BTreeMap<PathId, Pending>,
@@ -506,6 +515,7 @@ impl Node {
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
             paths,
+            path_metrics: BTreeMap::new(),
             signer: ControlSender::default(),
             replay: ControlReplay::default(),
             pending: BTreeMap::new(),
@@ -529,8 +539,8 @@ impl Node {
             inbox: VecDeque::new(),
             last_probe: 0,
             last_maintenance: None,
-            input: Bucket::new(4 << 20, 4 << 20),
-            output: Bucket::new(4 << 20, 4 << 20),
+            input: Bucket::new(NODE_IO_BUDGET_BYTES, NODE_IO_BUDGET_BYTES),
+            output: Bucket::new(NODE_IO_BUDGET_BYTES, NODE_IO_BUDGET_BYTES),
             policy: RelayPolicy {
                 allow_relay,
                 live_neighbors: BTreeSet::new(),
@@ -599,6 +609,7 @@ impl Node {
         self.paths
             .retire_all(self.last_maintenance.unwrap_or(0) / 1000);
         self.label_rates.clear();
+        self.path_metrics.clear();
         self.reassembler = Reassembler::default();
         self.pending.clear();
         self.responses.clear();
@@ -733,8 +744,8 @@ impl Node {
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
                 validated: BTreeMap::new(),
                 dynamic: false,
-                input: Bucket::new(1 << 20, 1 << 20),
-                output: Bucket::new(1 << 20, 1 << 20),
+                input: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
+                output: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
                 signatures: Bucket::new(
                     self.limits.neighbor.burst,
                     self.limits.neighbor.per_second,
@@ -1118,6 +1129,7 @@ impl Node {
             },
             &packet.bytes,
             now,
+            None,
         )?;
         self.rebind_probes.insert(
             transport,
@@ -1495,8 +1507,10 @@ impl Node {
             },
             &packet.bytes,
             now,
+            None,
         )
     }
+    // Unattributed lab fault injection; normal DATA uses transmit_data or send_packet.
     fn transmit_bytes(
         &mut self,
         next: NodeId,
@@ -1505,7 +1519,18 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let endpoint = self.udp_endpoint(next, address)?;
-        self.transmit_on(next, endpoint, bytes, now)
+        self.transmit_on(next, endpoint, bytes, now, None)
+    }
+    fn transmit_data(
+        &mut self,
+        next: NodeId,
+        address: SocketAddr,
+        bytes: &[u8],
+        now: u64,
+        path: PathId,
+    ) -> Result<()> {
+        let endpoint = self.udp_endpoint(next, address)?;
+        self.transmit_on(next, endpoint, bytes, now, Some(path))
     }
     fn transmit_on(
         &mut self,
@@ -1513,6 +1538,7 @@ impl Node {
         endpoint: Endpoint,
         bytes: &[u8],
         now: u64,
+        path: Option<PathId>,
     ) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
@@ -1551,11 +1577,16 @@ impl Node {
         if socket.local_addr()?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
+        let is_tcp = self.tcp.contains_key(&(endpoint.socket, address));
         if let Some((owner, stream)) = self.tcp.get_mut(&(endpoint.socket, address)) {
             if *owner != next {
                 return Err(Error::Invalid("TCP_PEER_MISMATCH"));
             }
-            stream.enqueue(bytes)?;
+            if let Some(path) = path {
+                stream.enqueue_path(path, bytes)?;
+            } else {
+                stream.enqueue(bytes)?;
+            }
             self.stats.tcp_sent_frames += 1;
         } else {
             if self.tcp_only {
@@ -1565,6 +1596,20 @@ impl Node {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
             }
             self.stats.udp_sent_frames += 1;
+        }
+        if let Some(metrics) = path.and_then(|path| self.path_metrics.get_mut(&path)) {
+            if is_tcp {
+                metrics.record_tcp_enqueue(bytes.len() + 2);
+            } else {
+                let kind = if address.is_ipv6() {
+                    TransportKind::Udp6
+                } else {
+                    TransportKind::Udp4
+                };
+                metrics.record_udp_send(kind, bytes.len());
+                metrics.first_tx_ms.get_or_insert(now);
+                metrics.last_tx_ms = Some(now);
+            }
         }
         if classify(bytes) == FrameKind::Data {
             self.stats.wire_sent_data += 1;
@@ -2354,6 +2399,13 @@ impl Node {
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
         let mut frames =
             session.encrypt_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        self.path_metrics
+            .entry(path)
+            .or_insert_with(|| metrics::PathMetrics {
+                generation: route.generation,
+                via_relay: route.next != route.peer,
+                ..metrics::PathMetrics::default()
+            });
         for frame in &mut frames {
             if let IngressMode::HopAuth { epoch } = route.mode {
                 let key = self
@@ -2362,7 +2414,7 @@ impl Node {
                     .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
                 frame.extend(key.send.tag(path, route.generation, frame)?);
             }
-            self.transmit_on(route.next, endpoint, frame, now)?;
+            self.transmit_on(route.next, endpoint, frame, now, Some(path))?;
             self.stats.sent_data += 1;
         }
         Ok(frames)
@@ -2546,7 +2598,20 @@ impl Node {
                 continue;
             };
             let owner = *owner;
-            match transport.poll(now) {
+            let kind = if key.1.is_ipv6() {
+                TransportKind::Tcp6
+            } else {
+                TransportKind::Tcp4
+            };
+            let metrics = &mut self.path_metrics;
+            let result = transport.poll_tracked(now, |path, bytes, complete| {
+                if let Some(metrics) = metrics.get_mut(&path) {
+                    metrics.record_tcp_write(kind, bytes, complete);
+                    metrics.first_tx_ms.get_or_insert(now);
+                    metrics.last_tx_ms = Some(now);
+                }
+            });
+            match result {
                 Ok(frames) => {
                     for mut frame in frames {
                         self.stats.tcp_received_frames += 1;
@@ -2897,11 +2962,32 @@ impl Node {
                     peer,
                     require_hop_auth,
                 };
-                match self
+                let action = self
                     .paths
                     .labels
-                    .receive(ingress, bytes, now / 1000, &self.policy)?
-                {
+                    .receive(ingress, bytes, now / 1000, &self.policy)?;
+                let via_relay = match &action {
+                    Action::Forward { .. } => true,
+                    Action::Deliver { peer: origin, .. } => *origin != peer,
+                };
+                let metrics =
+                    self.path_metrics
+                        .entry(path)
+                        .or_insert_with(|| metrics::PathMetrics {
+                            generation,
+                            via_relay,
+                            ..metrics::PathMetrics::default()
+                        });
+                let tcp = self.tcp.contains_key(&(socket_index, address));
+                let kind = match (tcp, address.is_ipv6()) {
+                    (false, false) => TransportKind::Udp4,
+                    (false, true) => TransportKind::Udp6,
+                    (true, false) => TransportKind::Tcp4,
+                    (true, true) => TransportKind::Tcp6,
+                };
+                metrics.record_receive(kind, bytes.len());
+                metrics.last_rx_ms = Some(now);
+                match action {
                     Action::Forward {
                         next,
                         mode: outbound,
@@ -2910,7 +2996,7 @@ impl Node {
                         let target = self.endpoint(next, now, None)?;
                         match outbound {
                             IngressMode::TrustedLab => {
-                                self.transmit_bytes(next, target, &bytes[..data_len], now)?
+                                self.transmit_data(next, target, &bytes[..data_len], now, path)?
                             }
                             IngressMode::HopAuth { epoch } => {
                                 let key = self
@@ -2920,11 +3006,11 @@ impl Node {
                                 let tag = key.send.tag(path, generation, &bytes[..data_len])?;
                                 if bytes.len() == data_len + 16 {
                                     bytes[data_len..].copy_from_slice(&tag);
-                                    self.transmit_bytes(next, target, bytes, now)?;
+                                    self.transmit_data(next, target, bytes, now, path)?;
                                 } else {
                                     let mut output = bytes[..data_len].to_vec();
                                     output.extend(tag);
-                                    self.transmit_bytes(next, target, &output, now)?;
+                                    self.transmit_data(next, target, &output, now, path)?;
                                 }
                             }
                         }
@@ -3867,8 +3953,13 @@ impl Node {
         };
         let effects = self.paths.tick(now / 1000, &access);
         let _ = self.effects(effects, None, wall, now);
-        for retired in self.paths.reap_retired(wall, now / 1000) {
+        let mut retained_paths = BTreeSet::new();
+        for (_, stream) in self.tcp.values() {
+            stream.retain_path_ids(&mut retained_paths);
+        }
+        for retired in self.paths.reap_retired(wall, now / 1000, &retained_paths) {
             self.source_paths.remove(&retired);
+            self.path_metrics.remove(&retired);
         }
         let dead: Vec<_> = self
             .handshakes
@@ -3992,6 +4083,40 @@ impl Node {
         }
         Ok(())
     }
+    /// Historical counters grant no send authority; TCP queue bytes include framing.
+    pub fn path_metrics(&self) -> Vec<(PathId, metrics::PathMetrics)> {
+        self.path_metrics
+            .iter()
+            .map(|(path, metrics)| {
+                let mut snapshot = metrics.clone();
+                for (_, stream) in self.tcp.values() {
+                    let (frames, bytes) = stream.queued_path(*path);
+                    snapshot.queued_frames += frames;
+                    snapshot.queued_bytes += bytes;
+                }
+                (*path, snapshot)
+            })
+            .collect()
+    }
+
+    /// Record a host-confirmed application probe, never an unauthenticated peer claim.
+    pub fn record_path_probe(&mut self, path: PathId, rtt_us: Option<u32>, now: u64) -> Result<()> {
+        self.native_operation(|node| {
+            let route = node
+                .path_transport(path, false, now)
+                .or_else(|_| node.path_transport(path, true, now))?;
+            node.path_metrics
+                .entry(path)
+                .or_insert_with(|| metrics::PathMetrics {
+                    generation: route.generation,
+                    via_relay: route.next_hop != route.peer,
+                    ..metrics::PathMetrics::default()
+                })
+                .observe_probe(rtt_us);
+            Ok(())
+        })
+    }
+
     pub fn resources(&self) -> Resources {
         let (source_ips, prefixes) = self.admission.entries();
         Resources {
@@ -4003,6 +4128,7 @@ impl Node {
             hop_epochs: self.hop_keys.len(),
             paths: self.paths.path_count(),
             labels: self.paths.labels.occupied(),
+            path_metrics: self.path_metrics.len(),
             pending: self.pending.len(),
             responses: self.responses.len(),
             inbox: self.inbox.len(),
