@@ -1,5 +1,5 @@
 //! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
-use super::super::{bridge::node_ips, runtime::hex, tcp};
+use super::super::{runtime::hex, tcp};
 use super::{host::Host, mapping, network::Network};
 use crate::{Node, tun::Tun};
 use mesh_core::{Result, service::leaf::Endpoint};
@@ -64,6 +64,9 @@ impl Member {
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         let started = Instant::now();
         self.host.poll(node, wall, now)?;
+        if node.management_pending() {
+            return Ok(());
+        }
         let bindings = self.host.bindings();
         let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
         let retired: Vec<_> = self
@@ -110,7 +113,8 @@ impl Member {
         let bindings = self.host.bindings();
         let configured: BTreeSet<Owned> = self.networks.keys().copied().collect();
         let mut valid = BTreeSet::new();
-        let (node4, node6) = node_ips(node.id());
+        let node4 = node.business_ip(node.id(), false, wall);
+        let node6 = node.business_ip(node.id(), true, wall);
         for binding in &bindings {
             if binding.cap.direction != 2 {
                 continue;
@@ -121,17 +125,20 @@ impl Member {
                 continue;
             }
             for v6 in [false, true] {
+                let Some(node_ip) = (if v6 { node6 } else { node4 }) else {
+                    continue;
+                };
                 let key = (binding.grant, binding.index, v6);
                 valid.insert(key);
                 let (listen, backend) = if v6 {
                     (
                         SocketAddr::new(binding.mapping.member6().into(), binding.cap.port),
-                        SocketAddr::new(node6, binding.cap.port),
+                        SocketAddr::new(node_ip, binding.cap.port),
                     )
                 } else {
                     (
                         SocketAddr::new(binding.mapping.member4().into(), binding.cap.port),
-                        SocketAddr::new(node4, binding.cap.port),
+                        SocketAddr::new(node_ip, binding.cap.port),
                     )
                 };
                 match self.proxies.entry(key) {

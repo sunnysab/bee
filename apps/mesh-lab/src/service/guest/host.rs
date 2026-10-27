@@ -65,6 +65,10 @@ impl Active {
             wall,
             now,
         )?;
+        let mapping = Mapping::new(&self.context)?;
+        if mapping != self.binding.mapping {
+            return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
+        }
         self.link.tick(&mut env(node), &self.context, wall, now)?;
         self.update(node, wall, now)
     }
@@ -580,6 +584,15 @@ impl Host {
             self.close(node, wall, now);
             return Err(error);
         }
+        if node.management_pending() {
+            for client in &mut self.clients {
+                if let Some(active) = &mut client.active {
+                    active.ready = false;
+                }
+            }
+            self.received.clear();
+            return Ok(());
+        }
         self.accept_clients(node, wall, now, Self::accept)?;
         // Remove the current client while operating so total_flows excludes exactly that link.
         // Duplicates may remove other clients; process each surviving socket at most once.
@@ -636,6 +649,9 @@ impl Host {
         if let Err(error) = self.check(node) {
             self.close(node, wall, now);
             return Err(error);
+        }
+        if node.management_pending() {
+            return Ok(());
         }
         let Some(index) = self.clients.iter().position(|client| {
             client

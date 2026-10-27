@@ -341,6 +341,11 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn generation(&self) -> Result<u64> {
+        self.ensure_healthy()?;
+        Ok(self.generation)
+    }
+
     pub(crate) fn rows(&self) -> Result<&[Row]> {
         self.ensure_healthy()?;
         Ok(&self.rows)

@@ -81,7 +81,7 @@ impl Node {
             .as_mut()
             .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
-        let context = GuestVerifier::new(&mut p.guests, &e.members, &mut p.policy).authorize(
+        let mut context = GuestVerifier::new(&mut p.guests, &e.members, &mut p.policy).authorize(
             grant,
             index,
             local_service,
@@ -89,6 +89,8 @@ impl Node {
             now,
         )?;
         scope(p, &e.members, own, &context, wall, now)?;
+        // A managed Member binds the verified IPAM pair here; an unmanaged Node is a no-op.
+        self.bind_guest_address_context(&mut context, wall, now)?;
         Ok(context)
     }
     /// The caller supplies the observed reliable socket tuple, not a signed endpoint hint.
@@ -197,7 +199,7 @@ impl Node {
             _ => return Err(Error::Invalid("GUEST_CONSENT_PLACEMENT")),
         };
         let mut policy = p.policy.clone();
-        let context = GuestVerifier::new(&mut guests, &e.members, &mut policy).authorize(
+        let mut context = GuestVerifier::new(&mut guests, &e.members, &mut policy).authorize(
             admission.grant_id,
             usize::from(admission.cap_index),
             local,
@@ -208,6 +210,9 @@ impl Node {
         if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot() {
             p.persist_all(policy, guests)?;
         }
+        // This direct admission path must bind the same addresses as the public helper, before
+        // any accepted context can reach a leaf mapping.
+        self.bind_guest_address_context(&mut context, wall, now)?;
 
         self.stats.cookies_validated += 1;
         Ok(Initial::Accepted(Box::new(Accepted {

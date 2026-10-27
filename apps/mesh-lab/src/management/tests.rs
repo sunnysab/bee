@@ -325,6 +325,275 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
 }
 
 #[test]
+fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
+    use mesh_core::management::{
+        GrantCapability, PoolKind, Scope, SetGuestPolicy, SetIpPool, principal_id,
+    };
+    use mesh_core::service::{
+        grant::{Capability, Grant, guest_id},
+        policy::{Effect as LegacyEffect, Event, Key},
+    };
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND + (16 << 20),
+        ..Default::default()
+    };
+    let mut lab = Lab::with_limits(1, true, limits);
+    lab.pump(0, 1500);
+    let root = Identity::generate().unwrap();
+    let guest = Identity::generate().unwrap();
+    let own = lab.nodes[0].id();
+    let resources = [[51; 16], [52; 16]];
+    let mut actions = vec![
+        member(own),
+        Action::GrantCapability(GrantCapability {
+            subject: principal_id(&lab.nodes[0].identity.public()),
+            mask: mesh_core::management::PERMISSIONS,
+            scope: Scope::Network,
+            not_before: WALL,
+            expires: PERMANENT,
+        }),
+        Action::SetGuestPolicy(SetGuestPolicy {
+            resource: resources[0],
+            enabled: true,
+            max_lease_secs: 300,
+        }),
+        Action::SetGuestPolicy(SetGuestPolicy {
+            resource: resources[1],
+            enabled: true,
+            max_lease_secs: 300,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: [91; 16],
+            realm: [1; 16],
+            address: "10.90.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Guest,
+            lease_secs: 300,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: [92; 16],
+            realm: [1; 16],
+            address: "fd90::".parse().unwrap(),
+            prefix_len: 64,
+            kind: PoolKind::Guest,
+            lease_secs: 300,
+        }),
+    ];
+    actions.push(Action::SetIpPool(SetIpPool {
+        pool: [93; 16],
+        realm: [1; 16],
+        address: "10.91.0.0".parse().unwrap(),
+        prefix_len: 24,
+        kind: PoolKind::Guest,
+        lease_secs: 300,
+    }));
+    let operations: Vec<_> = actions
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| op(&root, i as u64 + 1, action, vec![]))
+        .collect();
+    let disable = op(
+        &root,
+        8,
+        Action::SetGuestPolicy(SetGuestPolicy {
+            resource: resources[0],
+            enabled: false,
+            max_lease_secs: 0,
+        }),
+        vec![],
+    );
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: lab.dir.join("cap-bundle.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            Some(root),
+            WALL + 1,
+            1500,
+        )
+        .unwrap();
+    for operation in operations {
+        lab.nodes[0]
+            .submit_config(operation, WALL + 1, 1500)
+            .unwrap();
+    }
+    let started = Instant::now();
+    let now = drive(&mut lab, started, &[0], |lab, _| {
+        lab.nodes[0].management_ready() && lab.nodes[0].management_state().unwrap().head().0 == 7
+    });
+    lab.nodes[0]
+        .enable_service_plane(&lab.dir.join("guest-service"), true, WALL + now / 1000, now)
+        .unwrap();
+    let wall = WALL + now / 1000;
+    let epoch = lab.nodes[0]
+        .publish_policy(
+            Event {
+                key: Key::guest_epoch(),
+                effect: LegacyEffect::Allow,
+                parents: vec![],
+            },
+            PERMANENT,
+            wall,
+            now,
+        )
+        .unwrap();
+    let guest_id = guest_id([7; 32], &guest.public());
+    let mut capabilities = Vec::new();
+    for resource in resources {
+        let head = lab.nodes[0]
+            .publish_policy(
+                Event {
+                    key: Key {
+                        resource_kind: 1,
+                        resource,
+                        subject_kind: 2,
+                        subject: guest_id,
+                        action: 1,
+                        direction: 2,
+                    },
+                    effect: LegacyEffect::Allow,
+                    parents: vec![],
+                },
+                PERMANENT,
+                wall,
+                now,
+            )
+            .unwrap();
+        capabilities.push(Capability {
+            resource_kind: 1,
+            resource,
+            member: own,
+            port: 8080,
+            action: 1,
+            direction: 2,
+            policy_head: head,
+        });
+    }
+    let grant = lab.nodes[0]
+        .publish_guest_grant(
+            Grant {
+                guest_public: guest.public(),
+                guest_id,
+                nonce: [9; 16],
+                guest_epoch: epoch,
+                connection_limit: 4,
+                rate: 64000,
+                byte_budget: 1 << 20,
+                capabilities,
+            },
+            wall + 120,
+            wall,
+            now,
+        )
+        .unwrap();
+    for index in 0..2 {
+        assert!(matches!(
+            lab.nodes[0].guest_bundle(grant, index, wall, now),
+            Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+        ));
+    }
+    let now = drive(&mut lab, started, &[0], |lab, _| {
+        lab.nodes[0].management_ready()
+            && lab.nodes[0]
+                .management_plane
+                .as_ref()
+                .unwrap()
+                .addresses
+                .active()
+                .iter()
+                .filter(|entry| entry.kind == mesh_core::management::ClaimKind::Guest)
+                .count()
+                == 4
+    });
+    let wall = WALL + now / 1000;
+    let first = lab.nodes[0].guest_bundle(grant, 0, wall, now).unwrap();
+    let second = lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap();
+    assert_ne!(first["guest_addresses"], second["guest_addresses"]);
+    assert!(
+        lab.nodes[0]
+            .address_view()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.kind != mesh_core::management::ClaimKind::Guest)
+    );
+    lab.nodes[0].management_plane.as_mut().unwrap().guest_cache = None;
+    for _ in 0..8 {
+        let own = lab.nodes[0].id();
+        assert!(
+            lab.nodes[0]
+                .receive_management(own, &[0], wall, now)
+                .is_err()
+        );
+    }
+    assert!(
+        lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .guest_cache
+            .is_none()
+    );
+    let _ = lab.nodes[0].collect_guest_leases(wall, now).unwrap();
+    assert!(
+        lab.nodes[0]
+            .collect_guest_leases(wall, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        lab.nodes[0]
+            .management_state()
+            .unwrap()
+            .member(&guest.id(), wall)
+            .is_none()
+    );
+    assert!(!lab.nodes[0].trust.members.contains_key(&guest.id()));
+    let proof = ipam::guest_proof([7; 32], grant, 0).unwrap();
+    let stale = lab.nodes[0]
+        .management_plane
+        .as_ref()
+        .unwrap()
+        .addresses
+        .signed_claims()
+        .into_iter()
+        .find(|claim| claim.authority_proof == proof)
+        .unwrap();
+    lab.nodes[0].submit_config(disable, wall, now).unwrap();
+    let now = drive(&mut lab, started, &[0], |lab, _| {
+        lab.nodes[0].management_ready()
+            && lab.nodes[0].management_state().unwrap().head().0 == 8
+            && lab.nodes[0]
+                .management_plane
+                .as_ref()
+                .unwrap()
+                .addresses
+                .active()
+                .iter()
+                .filter(|entry| entry.kind == mesh_core::management::ClaimKind::Guest)
+                .count()
+                == 2
+    });
+    let wall = WALL + now / 1000;
+    assert!(lab.nodes[0].guest_bundle(grant, 0, wall, now).is_err());
+    assert_eq!(
+        lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()["guest_addresses"],
+        second["guest_addresses"]
+    );
+    let plane = lab.nodes[0].management_plane.as_ref().unwrap();
+    let mut address_state = (*plane.addresses).clone();
+    assert!(
+        address_state
+            .accept(stale, &plane.state, wall, now)
+            .is_err()
+    );
+}
+
+#[test]
 fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     use std::os::unix::fs::OpenOptionsExt;
     let mut lab = managed_lab(1);

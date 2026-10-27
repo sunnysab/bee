@@ -69,6 +69,10 @@ pub(crate) struct Plane {
     clock: (u64, u64),
     resource_at: u64,
     resource_cursor: usize,
+    guest_requests: std::collections::BTreeSet<mesh_core::management::OpId>,
+    guest_leases: Vec<ipam::GuestLease>,
+    guest_cache: Option<(u64, u64, u64, [u8; 32])>,
+    gossip_at: u64,
     claims: VecDeque<(NodeId, Claim)>,
     announcements: Vec<Claim>,
     materialization_failed: bool,
@@ -180,6 +184,10 @@ impl Plane {
             clock: (wall, now),
             resource_at: 0,
             resource_cursor: 0,
+            guest_requests: std::collections::BTreeSet::new(),
+            guest_leases: Vec::new(),
+            guest_cache: None,
+            gossip_at: 0,
             claims: VecDeque::new(),
             announcements: Vec::new(),
             materialization_failed: false,
@@ -338,8 +346,15 @@ impl Plane {
         if let Message::Claim(bytes) = packet.message {
             let claim = Claim::decode(&bytes)?;
             claim.verify()?;
-            if !self.busy {
+            if !self.busy
+                && (claim.kind != mesh_core::management::ClaimKind::Guest
+                    || self
+                        .guest_leases
+                        .iter()
+                        .any(|lease| lease.proof() == claim.authority_proof))
+            {
                 let mut addresses = (*self.addresses).clone();
+                addresses.set_guest_leases(self.guest_leases.clone())?;
                 addresses.accept(claim, &self.state, wall, now)?;
                 if addresses.revision() != self.addresses.revision() {
                     self.announcements.push(claim);
@@ -380,6 +395,7 @@ impl Plane {
         }
         self.resource_at = now.saturating_add(100);
         let mut candidate = (*self.addresses).clone();
+        candidate.set_guest_leases(self.guest_leases.clone())?;
         if let Err(error) = candidate.tick(&self.state, wall, now) {
             self.materialization_failed = true;
             return Err(error);
@@ -453,23 +469,105 @@ impl Plane {
                 self.announcements.push(claim);
             }
         }
+        let guest_pools: Vec<_> = self
+            .state
+            .pools()
+            .into_iter()
+            .filter(|pool| {
+                pool.realm == candidate.realm()
+                    && pool.kind == mesh_core::management::PoolKind::Guest
+            })
+            .collect();
+        for lease in &self.guest_leases {
+            if !self.guest_requests.contains(&lease.proof())
+                || lease.allocator() != mesh_core::management::principal_id(&identity.public())
+            {
+                continue;
+            }
+            let mut pools: Vec<_> = guest_pools.iter().collect();
+            pools.sort_by_key(|pool| {
+                (
+                    !entries.iter().any(|entry| {
+                        entry.node == lease.node()
+                            && entry.pool == pool.pool
+                            && entry.authority_proof == lease.proof()
+                            && matches!(
+                                entry.phase,
+                                ipam::Phase::Active
+                                    | ipam::Phase::Proposed
+                                    | ipam::Phase::Tentative
+                            )
+                    }),
+                    pool.pool,
+                )
+            });
+            let mut families = std::collections::BTreeSet::new();
+            for pool in pools {
+                let family = pool.address.is_ipv6();
+                if families.contains(&family)
+                    || !self.state.permits(
+                        lease.allocator(),
+                        mesh_core::management::ALLOCATE_ADDRESSES,
+                        mesh_core::management::Scope::Resource(pool.pool),
+                        wall,
+                    )
+                {
+                    continue;
+                }
+                // A leaf needs one pair; retain its pool instead of allocating every same-family pool.
+                if entries.iter().any(|entry| {
+                    entry.node == lease.node()
+                        && entry.pool == pool.pool
+                        && entry.authority_proof == lease.proof()
+                        && match entry.phase {
+                            ipam::Phase::Proposed | ipam::Phase::Tentative => true,
+                            ipam::Phase::Active => {
+                                entry.valid_until.saturating_sub(wall)
+                                    > u64::from(pool.lease_secs / 3).min(30)
+                            }
+                            _ => false,
+                        }
+                }) {
+                    families.insert(family);
+                    continue;
+                }
+                if let Ok(claim) = candidate.propose(
+                    identity,
+                    &self.state,
+                    ipam::Allocation {
+                        pool: pool.pool,
+                        authority_proof: lease.proof(),
+                    },
+                    Some(lease.node()),
+                    wall,
+                    now,
+                ) {
+                    families.insert(family);
+                    self.announcements.push(claim);
+                }
+            }
+        }
         if candidate.revision() != self.addresses.revision() {
             self.enqueue_candidate(Candidate {
                 configuration: None,
                 addresses: candidate,
             })?;
-        } else if now / 1000 > self.clock.1.saturating_sub(100) / 1000 {
+        } else if now >= self.gossip_at {
+            self.gossip_at = now.saturating_add(1000);
             let own: Vec<_> = self
                 .addresses
                 .signed_claims()
                 .into_iter()
                 .filter(|claim| mesh_core::identity::node_id(&claim.author_public) == self.owner)
                 .collect();
-            if !own.is_empty() {
-                self.resource_cursor %= own.len();
-                let bytes = self.packet(Message::Claim(own[self.resource_cursor].encode()?))?;
-                self.resource_cursor += 1;
-                self.flood(peers, bytes);
+            if !own.is_empty() && !peers.is_empty() {
+                for _ in 0..own.len().min(4) {
+                    let peer = peers[(self.resource_cursor / own.len()) % peers.len()];
+                    let claim = own[self.resource_cursor % own.len()];
+                    self.resource_cursor = self.resource_cursor.wrapping_add(1);
+                    let bytes = self.packet(Message::Claim(claim.encode()?))?;
+                    self.queue(peer, bytes);
+                }
             }
         }
         Ok(())
@@ -632,6 +730,156 @@ impl Node {
             .request_refresh();
         Ok(())
     }
+    fn collect_guest_leases(
+        &mut self,
+        wall: u64,
+        now: u64,
+    ) -> Result<Option<Vec<ipam::GuestLease>>> {
+        if !self.management_ready() {
+            return Ok(None);
+        }
+        let Some(service) = self.service_plane.as_mut() else {
+            return Ok(Some(Vec::new()));
+        };
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+        let mut needed = plane.guest_requests.clone();
+        for claim in plane
+            .addresses
+            .signed_claims()
+            .into_iter()
+            .chain(plane.claims.iter().map(|(_, claim)| *claim))
+            .filter(|claim| claim.kind == mesh_core::management::ClaimKind::Guest)
+        {
+            needed.insert(claim.authority_proof);
+        }
+        let bytes: Vec<_> = needed
+            .iter()
+            .flat_map(|proof| proof.iter().copied())
+            .collect();
+        // Absolute expiry and request cleanup must advance even when no records change.
+        let stamp = (
+            plane.version.load(Ordering::Acquire),
+            service.address_revision()?,
+            wall,
+            mesh_core::management::snapshot_id(&bytes),
+        );
+        if plane.guest_cache == Some(stamp) {
+            return Ok(None);
+        }
+        let enrollment = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("M8_REQUIRES_ENROLLMENT"))?;
+        let mut leases = service.address_leases(&needed, &enrollment.members, wall, now)?;
+        let previous: std::collections::BTreeSet<_> = plane
+            .guest_leases
+            .iter()
+            .map(ipam::GuestLease::node)
+            .collect();
+        leases.sort_by_key(|lease| (!previous.contains(&lease.node()), lease.proof()));
+        let mut owners = std::collections::BTreeSet::new();
+        leases.retain(|lease| {
+            if !owners.contains(&lease.node()) && owners.len() >= ipam::MAX_ACTIVE_GUEST {
+                return false;
+            }
+            owners.insert(lease.node());
+            true
+        });
+        plane.guest_cache = Some(stamp);
+        Ok(Some(leases))
+    }
+    /// Reserves only this cap's address resources; it never admits a Guest data session.
+    pub fn guest_address_pair(
+        &mut self,
+        grant: [u8; 32],
+        index: usize,
+        wall: u64,
+        now: u64,
+    ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
+        if self.management_view.is_none() {
+            return Ok(None);
+        }
+        let owner = self.id();
+        let principal = mesh_core::management::principal_id(&self.identity.public());
+        let enrollment = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("M8_REQUIRES_ENROLLMENT"))?;
+        let service = self
+            .service_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+        let lease = service.address_lease(grant, index, &enrollment.members, wall, now)?;
+        if lease.allocator() != principal {
+            return Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"));
+        }
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+        if plane.owner != owner || plane.disabled {
+            return Err(Error::Invalid("M8_UNAVAILABLE"));
+        }
+        if plane.guest_requests.len() >= ipam::MAX_LEASES
+            && !plane.guest_requests.contains(&lease.proof())
+        {
+            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+        }
+        let owners: std::collections::BTreeSet<_> = plane
+            .guest_leases
+            .iter()
+            .filter(|known| known.expires() > wall)
+            .map(ipam::GuestLease::node)
+            .collect();
+        if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
+            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+        }
+        plane.guest_requests.insert(lease.proof());
+        if !plane
+            .guest_leases
+            .iter()
+            .any(|known| known.proof() == lease.proof())
+        {
+            if plane.guest_leases.len() >= ipam::MAX_LEASES {
+                return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+            }
+            plane.guest_leases.push(lease);
+        }
+        if plane.busy {
+            return Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"));
+        }
+        plane
+            .addresses
+            .guest_addresses(lease.proof(), lease.node(), principal, &plane.state, wall)
+            .map(Some)
+    }
+    pub fn bind_guest_address_context(
+        &mut self,
+        context: &mut mesh_core::service::channel::VerifiedGuestContext,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self
+            .guest_address_pair(context.grant_id(), context.cap_index(), wall, now)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let plane = self
+            .management_plane
+            .as_ref()
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+        context.bind_ipam(&plane.addresses, &plane.state, wall, now)
+    }
+    pub(crate) fn management_pending(&self) -> bool {
+        self.management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.busy && !plane.disabled)
+    }
+
     pub fn require_address_routes(&mut self) -> Result<()> {
         let plane = self
             .management_plane
@@ -649,7 +897,12 @@ impl Node {
             return None;
         }
         let wall = view.wall_at(None);
-        let entries = view.addresses.active();
+        let entries: Vec<_> = view
+            .addresses
+            .active()
+            .into_iter()
+            .filter(|entry| entry.kind != mesh_core::management::ClaimKind::Guest)
+            .collect();
         if entries.iter().any(|entry| {
             view.addresses.owner_at(entry.address, &view.state, wall) != Some(entry.node)
         }) {
@@ -823,7 +1076,14 @@ impl Node {
             return Ok(());
         }
         let peers = self.management_peers(wall, now);
+        let leases = self.collect_guest_leases(wall, now)?;
         let mut plane = self.management_plane.take().expect("checked");
+        if let Some(leases) = leases {
+            plane
+                .guest_requests
+                .retain(|proof| leases.iter().any(|lease| lease.proof() == *proof));
+            plane.guest_leases = leases;
+        }
         let result = plane
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));

@@ -9,7 +9,10 @@ use mesh_core::service::{
     guest::State as Guests,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, Ipv6Addr},
+};
 const MAX_POLICIES: usize = 64;
 const MAX_TICKETS: usize = 32;
 fn bad() -> Error {
@@ -36,6 +39,25 @@ fn list<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a [Value]> {
     }
     Ok(v)
 }
+/// One exact optional address-selection hint; the same unicast/ULA rule a bound context enforces.
+fn addresses(value: &Value) -> Result<(Ipv4Addr, Ipv6Addr)> {
+    keys(value, &["ipv4", "ipv6"])?;
+    let ipv4: Ipv4Addr = text(value, "ipv4")?.parse().map_err(|_| bad())?;
+    let ipv6: Ipv6Addr = text(value, "ipv6")?.parse().map_err(|_| bad())?;
+    if ipv4.is_unspecified()
+        || ipv4.is_broadcast()
+        || ipv4.is_multicast()
+        || ipv4.is_loopback()
+        || ipv4.is_link_local()
+        || ipv6.octets()[0] != 0xfd
+        || ipv6.is_unspecified()
+        || ipv6.is_loopback()
+        || ipv6.is_multicast()
+    {
+        return Err(bad());
+    }
+    Ok((ipv4, ipv6))
+}
 /// Local verification data only. There is no ordinary Node, listener, route or membership grant.
 pub(in crate::service) struct Proof {
     pub grant: Record,
@@ -46,6 +68,8 @@ pub(in crate::service) struct Proof {
     pub guests: Guests,
     pub consent: Option<Record>,
     pub local: Option<[u8; 16]>,
+    /// Optional per-cap address hint from this Bundle; never an eligibility source.
+    addresses: Option<(Ipv4Addr, Ipv6Addr)>,
 }
 impl Proof {
     /// Network and roots MUST come from protected operator pins, not from this imported bundle.
@@ -66,6 +90,7 @@ impl Proof {
                 "cap_index",
                 "tickets",
                 "policies",
+                "guest_addresses",
             ],
         )?;
         if text(value, "format")? != "m6-guest-bundle-v1"
@@ -73,6 +98,7 @@ impl Proof {
         {
             return Err(bad());
         }
+        let addresses = value.get("guest_addresses").map(addresses).transpose()?;
         let grant = Record::decode(&bytes(text(value, "grant")?, 800)?)?;
         let descriptor = Grant::decode_body(&grant.body, network)?;
         let index = usize::try_from(number(value, "cap_index")?).map_err(|_| bad())?;
@@ -151,16 +177,17 @@ impl Proof {
             guests,
             consent: None,
             local: None,
+            addresses,
         })
     }
     pub fn context(&mut self, wall: u64, now: u64) -> Result<VerifiedGuestContext> {
-        GuestVerifier::new(&mut self.guests, &self.members, &mut self.policy).authorize(
-            self.grant.id()?,
-            self.index,
-            self.local,
-            wall,
-            now,
-        )
+        let mut context = GuestVerifier::new(&mut self.guests, &self.members, &mut self.policy)
+            .authorize(self.grant.id()?, self.index, self.local, wall, now)?;
+        // Only after this context was authorized: the hint selects addresses, it never grants.
+        if let Some((ipv4, ipv6)) = self.addresses {
+            context.set_remote_guest_addresses(ipv4, ipv6)?;
+        }
+        Ok(context)
     }
     pub fn admit_consent(
         &mut self,
@@ -200,6 +227,8 @@ impl Node {
         now: u64,
     ) -> Result<Value> {
         self.guest_capability(grant, index, wall, now)?;
+        // Before the immutable plane borrow: a managed Member persists its own ACTIVE pair here.
+        let addresses = self.guest_address_pair(grant, index, wall, now)?;
         let plane = self.service_plane.as_ref().ok_or_else(bad)?;
         let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
         let record = plane
@@ -249,10 +278,32 @@ impl Node {
             })
             .collect::<Result<Vec<_>>>()?;
         let rows=selected.values().map(|r|Ok(json!({"record":hex(&r.record.encode()?),"ticket":hex(&r.ticket.encode()?),"expired":r.expired,"historical":r.historical}))).collect::<Result<Vec<Value>>>()?;
-        let bundle = json!({"format":"m6-guest-bundle-v1","network":hex(&self.trust.network),"grant":hex(&record.encode()?),"cap_index":index,"tickets":tickets,"policies":rows});
+        let mut bundle = json!({"format":"m6-guest-bundle-v1","network":hex(&self.trust.network),"grant":hex(&record.encode()?),"cap_index":index,"tickets":tickets,"policies":rows});
+        if let Some((ipv4, ipv6)) = addresses {
+            // Selection only: the signed closure above stays the single eligibility source.
+            bundle["guest_addresses"] = json!({"ipv4":ipv4.to_string(),"ipv6":ipv6.to_string()});
+        }
         if bundle.to_string().len() > 64 * 1024 {
             return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
         }
         Ok(bundle)
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    #[test]
+    fn address_hints_are_strict_and_never_expand_bundle_keys() {
+        assert!(addresses(&json!({"ipv4":"10.90.0.1","ipv6":"fd90::1"})).is_ok());
+        for value in [
+            json!({"ipv4":"127.0.0.1","ipv6":"fd90::1"}),
+            json!({"ipv4":"10.90.0.1","ipv6":"2001:db8::1"}),
+            json!({"ipv4":"10.90.0.1"}),
+            json!({"ipv4":"10.90.0.1","ipv6":"fd90::1","root":"untrusted"}),
+            json!(null),
+        ] {
+            assert!(addresses(&value).is_err());
+        }
     }
 }

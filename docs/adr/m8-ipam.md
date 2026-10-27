@@ -1,14 +1,14 @@
 # ADR M8：双栈地址声明、冲突冻结与路由视图
 
-Status: proposed
+Status: implemented
 
-接口冻结：用户确认长期有效/显式撤销后，由主Agent采纳；实现未完成。
+用户确认长期有效/显式撤销及Guest per-cap方案后实现。范围见[阶段Gate](../evidence/m8-03/gate-final.json)；观测和最终联合测试不在本ADR验收内。
 
 ## Problem
 
 当前Node IP由身份派生、Bridge每次重建映射；没有可独立更新的地址租约管理器。M8必须将身份与IP分开，又不能把未经授权的签名声明当有效路由，或因重编号重建Noise/重用Counter。
 
-## Proposal
+## Decision
 
 唯一性域为(NetworkID,RealmID,IP)，RealmID是非零16B。最多16池、1024保留Claim、128 ACTIVE普通成员、32活Guest；每(node,pool,family)最多一个普通ACTIVE租约，Member和Guest池均可使用IPv4或IPv6 ULA，attempt最多16。所有Claim/队列/到期水位纳入管理资源预算。VIP保留原ServiceID绑定，普通Pool不能覆盖现有VIP空间或重叠的同Realm池；跨Realm重复数值IP必须通过显式Realm上下文区分，不能在一个TUN视图混入歧义路由。
 
@@ -44,12 +44,12 @@ Guard必须同时覆盖Node::send_ip_active、send_packet_active（加密/消耗
 
 owned namespace适配器先撤旧host routes/addresses再增加，仅/32和/128，不改TUN驱动、默认路由、NAT、sysctl或宿主网络。相同已物化版本不执行ip命令；配置/磁盘pending时撤回本适配器安装的业务地址/路由，保留内核自身link-local状态；内核失败不确认新允许视图。TCP只新增只读queued DATA识别，旧授权版本的加密排队帧不能拆半截删改，必要时经原endpoint撤退关闭该carrier，E2E Session/Counter不重建。
 
-Guest能力上限及opaque context失效已实现，但Guest实际临时地址接线**未完成**。原leaf按cap独立地址，当前Guest key按node/pool/family，存在粒度冲突；[待用户确认的Guest地址ADR](m8-guest-addressing.md)未批准前，不改变proof语义、不缩减多capability、不声明Guest IPAM通过。
+Guest按[已批准的per-cap地址ADR](m8-guest-addressing.md)实现：proof引用Grant/cap，Host逐池检查Root ALLOCATE能力，Guest lease/floor/key独立；实际独立双栈地址经Bundle与opaque context绑定到原leaf。Guest不入普通成员/普通路由，管理I/O pending暂停数据，过期/撤销关闭对应tuple与owned地址，不误删另一cap。
 
-## Acceptance criteria
+## Verification
 
 双栈候选与租约；有效签名但池/能力/Node不匹配拒绝；并发动态声明及分区合并先撤冲突路由再收敛；静态冲突冻结；Guest到期和旧租约重放拒绝；真实owned TUN地址变更、旧路由清理、排队包失效及原身份/Session/Counter语义不变。容量/attempt耗尽显式拒绝，不无限等待。
 
-## Risks
+## Consequences
 
 观察窗口不是严格唯一性证明；业务如需严格唯一必须另选独占地址块或在线仲裁ADR，不伪称本模式满足。内核地址/路由不是跨多对象事务，适配器以先撤销和失败关闭补偿，不把纯内存视图测试冒充内核成功。

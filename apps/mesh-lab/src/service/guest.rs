@@ -2,6 +2,8 @@
 mod budget;
 pub(super) mod bundle;
 pub(super) mod host;
+#[cfg(test)]
+mod ipam_tests;
 mod mapping;
 pub(super) mod member;
 mod network;
@@ -9,6 +11,51 @@ pub(super) mod runtime;
 use super::*;
 use mesh_core::service::grant::{Capability, Grant, Revocation};
 impl Plane {
+    pub(crate) fn address_lease(
+        &mut self,
+        grant: [u8; 32],
+        index: usize,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<mesh_core::ipam::GuestLease> {
+        self.guests
+            .allocation_lease(grant, index, members, &mut self.policy, wall, now)
+    }
+    pub(crate) fn address_revision(&self) -> Result<u64> {
+        self.store.generation()
+    }
+    pub(crate) fn address_leases(
+        &mut self,
+        needed: &std::collections::BTreeSet<[u8; 32]>,
+        members: &Members,
+        wall: u64,
+        now: u64,
+    ) -> Result<Vec<mesh_core::ipam::GuestLease>> {
+        let mut leases = std::collections::BTreeMap::new();
+        for row in self.guests.snapshot() {
+            if row.record.claims.kind != Kind::GuestGrant {
+                continue;
+            }
+            let grant = Grant::decode_body(&row.record.body, row.record.claims.network)?;
+            for index in 0..grant.capabilities.len() {
+                if !needed.contains(&mesh_core::ipam::guest_proof(
+                    row.record.claims.network,
+                    row.record.id()?,
+                    index,
+                )?) {
+                    continue;
+                }
+                if let Ok(lease) = self.address_lease(row.record.id()?, index, members, wall, now) {
+                    leases.insert(lease.proof(), lease);
+                    if leases.len() > 128 {
+                        return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+                    }
+                }
+            }
+        }
+        Ok(leases.into_values().collect())
+    }
     pub(super) fn accept_guest(
         &mut self,
         r: Record,
