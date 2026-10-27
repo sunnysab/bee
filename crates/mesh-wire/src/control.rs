@@ -24,6 +24,9 @@ pub const MEMBERSHIP_TICKET_LEN: usize = 189;
 pub const SERVICE_OBJECT_MIN: usize = 176;
 pub const SERVICE_OBJECT_MAX: usize = 800;
 pub const SERVICE_PAYLOAD_MAX: usize = 989;
+/// Management messages share the UDP CONTROL budget, including both length fields.
+pub const MANAGEMENT_MESSAGE_MAX: usize = 985;
+pub const MANAGEMENT_PAYLOAD_MAX: usize = 989;
 pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +146,10 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
+    /// Untrusted management bytes; a valid CONTROL signature grants no governance authority.
+    Management {
+        message: Vec<u8>,
+    },
     /// Carries untrusted M6R1 bytes, never evidence of membership or permission.
     ServiceObject {
         record: Vec<u8>,
@@ -260,6 +267,7 @@ pub enum Payload {
 impl Payload {
     pub fn code(&self) -> u8 {
         match self {
+            Self::Management { .. } => 0x14,
             Self::ServiceObject { .. } => 0x13,
             Self::Autonomy { .. } => 0x12,
             Self::Signal { .. } => 0x01,
@@ -288,7 +296,8 @@ impl Payload {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
             self,
-            Self::ServiceObject { .. }
+            Self::Management { .. }
+                | Self::ServiceObject { .. }
                 | Self::Autonomy { .. }
                 | Self::Ack { .. }
                 | Self::ProbeAck { .. }
@@ -326,6 +335,10 @@ impl Payload {
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
+            Self::Management { message } => {
+                b.extend(u16_len(message.len())?.to_be_bytes());
+                b.extend(message);
+            }
             Self::ServiceObject {
                 record,
                 historical_ticket,
@@ -566,6 +579,9 @@ impl Payload {
         }
         b.extend(u16_len(tlv.len())?.to_be_bytes());
         b.extend_from_slice(&tlv);
+        if matches!(self, Self::Management { .. }) && b.len() > MANAGEMENT_PAYLOAD_MAX {
+            return Err(invalid("management payload budget"));
+        }
         if matches!(self, Self::ServiceObject { .. }) && b.len() > SERVICE_PAYLOAD_MAX {
             return Err(invalid("service payload budget"));
         }
@@ -579,11 +595,23 @@ impl Payload {
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
         }
+        if code == 0x14 && b.len() > MANAGEMENT_PAYLOAD_MAX {
+            return Err(invalid("management payload budget"));
+        }
         if code == 0x13 && b.len() > SERVICE_PAYLOAD_MAX {
             return Err(invalid("service payload budget"));
         }
         let mut c = Cursor(b);
         let mut payload = match code {
+            0x14 => {
+                let len = c.u16()? as usize;
+                if !(1..=MANAGEMENT_MESSAGE_MAX).contains(&len) {
+                    return Err(invalid("management message length"));
+                }
+                Self::Management {
+                    message: c.take(len)?.to_vec(),
+                }
+            }
             0x13 => {
                 let len = c.u16()? as usize;
                 if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&len) {
@@ -793,6 +821,11 @@ impl Payload {
             _ => return Err(ControlError::UnknownCode(code)),
         };
         let ext_len = c.u16()? as usize;
+        if matches!(payload, Self::Management { .. }) && ext_len != 0 {
+            return Err(ControlError::Extensions(
+                "management extensions must be empty",
+            ));
+        }
         extensions(&mut payload, c.take(ext_len)?)?;
         if !c.0.is_empty() {
             return Err(ControlError::TrailingBytes);
@@ -804,6 +837,11 @@ impl Payload {
     /// Encode-side semantics; `decode` runs the same checks on what it parsed.
     fn check(&self) -> Result<(), ControlError> {
         match self {
+            Self::Management { message } => {
+                if !(1..=MANAGEMENT_MESSAGE_MAX).contains(&message.len()) {
+                    return Err(invalid("management message length"));
+                }
+            }
             Self::ServiceObject {
                 record,
                 historical_ticket,

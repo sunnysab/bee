@@ -16,7 +16,7 @@ pub struct Header {
 
 impl Header {
     pub fn encode(&self) -> Result<[u8; HEADER_LEN], WireError> {
-        if !(1..=0x13).contains(&self.message_type)
+        if !(1..=0x14).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
             || (self.body_len as usize) < BODY_MIN
             || HEADER_LEN + self.body_len as usize > STREAM_MAX
@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn service_object_code_is_unicast_and_next_code_stays_unregistered() {
+    fn service_and_management_codes_are_unicast_and_next_code_stays_unregistered() {
         let header = Header {
             message_type: 0x13,
             hop_limit: 1,
@@ -141,6 +141,14 @@ mod tests {
                 ..header.clone()
             }
             .encode()
+            .is_ok()
+        );
+        assert!(
+            Header {
+                message_type: 0x15,
+                ..header.clone()
+            }
+            .encode()
             .is_err()
         );
         let mut frame = header.encode().unwrap().to_vec();
@@ -148,6 +156,10 @@ mod tests {
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
+        frame[5] = 0x14;
+        assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
+        frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(0);
+        assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
     }
 
     #[test]

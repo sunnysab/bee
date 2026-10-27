@@ -151,7 +151,64 @@ fn samples() -> Vec<Payload> {
 }
 
 #[test]
-fn all_nineteen_codes() {
+fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
+    use mesh_wire::control::{MANAGEMENT_MESSAGE_MAX, MANAGEMENT_PAYLOAD_MAX};
+    use mesh_wire::envelope::{BODY_MIN, HEADER_LEN, Header, SignedFrame, UDP_MAX};
+
+    let payload = Payload::Management {
+        message: vec![7; MANAGEMENT_MESSAGE_MAX],
+    };
+    let encoded = payload.encode().unwrap();
+    assert_eq!(encoded.len(), MANAGEMENT_PAYLOAD_MAX);
+    assert_eq!(payload.code(), 0x14);
+    assert!(!payload.needs_ack());
+    assert_eq!(payload.path(), None);
+    assert_eq!(Payload::decode(0x14, &encoded).unwrap(), payload);
+    let mut frame = Header {
+        message_type: 0x14,
+        hop_limit: 8,
+        body_len: (BODY_MIN + encoded.len()) as u16,
+        message_id: [1; 16],
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    frame.resize(HEADER_LEN + BODY_MIN + encoded.len(), 0);
+    frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(3);
+    frame[HEADER_LEN + 120..HEADER_LEN + 122]
+        .copy_from_slice(&(encoded.len() as u16).to_be_bytes());
+    frame[HEADER_LEN + 122..HEADER_LEN + 122 + encoded.len()].copy_from_slice(&encoded);
+    assert_eq!(frame.len(), UDP_MAX);
+    assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
+    assert!(
+        Payload::Management {
+            message: Vec::new()
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(
+        Payload::Management {
+            message: vec![1; MANAGEMENT_MESSAGE_MAX + 1]
+        }
+        .encode()
+        .is_err()
+    );
+    assert!(Payload::decode(0x14, &vec![0; MANAGEMENT_PAYLOAD_MAX + 1]).is_err());
+    let mut short = Payload::Management { message: vec![1] }.encode().unwrap();
+    for n in 0..short.len() {
+        assert!(Payload::decode(0x14, &short[..n]).is_err());
+    }
+    short[3..5].copy_from_slice(&4u16.to_be_bytes());
+    short.extend([0, 1, 0, 0]);
+    assert!(matches!(
+        Payload::decode(0x14, &short),
+        Err(ControlError::Extensions(_))
+    ));
+}
+
+#[test]
+fn all_nineteen_legacy_codes_keep_their_numbers() {
     let expected = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
         0x10, 0x11, 0x12, 0x13,
@@ -164,7 +221,7 @@ fn all_nineteen_codes() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x14, 0x15, 0xff] {
+    for code in [0x00, 0x15, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
             Err(ControlError::UnknownCode(code))
