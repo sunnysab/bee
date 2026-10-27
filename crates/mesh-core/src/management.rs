@@ -1,0 +1,296 @@
+//! M8 governance objects: signed proposals, root-sealed commits and the single
+//! root-confirmed chain per (Network, Epoch) (ADR M8 and its config ABI).
+//!
+//! Nothing here writes a file, sends a message or installs a route. A decoded [`Op`] is
+//! only a proposal; a [`Commit`] is `COMMITTED` once [`State::accept`] verified and kept
+//! it. Configuration, administrators and full members are long lived by default
+//! (`expires == u64::MAX`); there is no freshness heartbeat and an offline root only
+//! stops new governance writes.
+
+mod codec;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use crate::{NetworkId, NodeId};
+use std::net::IpAddr;
+
+pub use state::State;
+
+pub type OpId = [u8; 32];
+pub type CommitId = [u8; 32];
+pub type ClaimId = [u8; 32];
+pub type ResourceId = [u8; 16];
+pub type RealmId = [u8; 16];
+pub type PoolId = [u8; 16];
+pub type RuleId = [u8; 16];
+
+/// `u64::MAX` validity: the default for configuration, administrators and members.
+pub const PERMANENT: u64 = u64::MAX;
+/// Full ConfigOp is 201 fixed bytes plus parents and action; 800 is the frozen hard cap.
+pub const MAX_OP: usize = 800;
+/// Seal is 118 bytes over the op; 918 is the frozen hard cap.
+pub const MAX_COMMIT: usize = 918;
+pub const MAX_PARENTS: usize = 4;
+pub const MAX_ACTION: usize = 256;
+
+pub const MAX_COMMITS: usize = 4096;
+pub const MAX_AUTHORS: usize = 128;
+pub const MAX_CAPABILITIES: usize = 512;
+pub const MAX_MEMBERS: usize = 256;
+pub const MAX_RULES: usize = 1024;
+pub const MAX_POOLS: usize = 16;
+pub const MAX_CLAIMS: usize = 1024;
+pub const MAX_GUEST_POLICIES: usize = 64;
+pub const MAX_REVOCATIONS: usize = 512;
+pub const MAX_DIAGNOSTICS: usize = 64;
+pub const MAX_PROOF_DEPTH: usize = 4;
+
+/// Stable permission bits; every other mask bit is rejected.
+pub const MANAGE_MEMBERS: u16 = 1;
+pub const MANAGE_ACL: u16 = 2;
+pub const ALLOCATE_ADDRESSES: u16 = 4;
+pub const MANAGE_IP_POOLS: u16 = 8;
+pub const PUBLISH_SERVICES: u16 = 16;
+pub const MANAGE_PEERING: u16 = 32;
+pub const DELEGATE_ADMIN: u16 = 64;
+/// The only permission bits that exist; a mask must be a non-empty subset of this.
+pub const PERMISSIONS: u16 = 0x7f;
+
+/// BLAKE3(`mesh-principal-v1\0` || Ed25519 public key). Never a `NodeId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrincipalId(pub [u8; 32]);
+
+pub fn principal_id(public: &[u8; 32]) -> PrincipalId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-principal-v1\0");
+    hash.update(public);
+    PrincipalId(*hash.finalize().as_bytes())
+}
+
+/// Network-wide or one exact 16-byte resource; no wildcard strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Network,
+    Resource(ResourceId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Effect {
+    Allow = 1,
+    Deny = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PoolKind {
+    Member = 1,
+    Guest = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ClaimKind {
+    Static = 1,
+    Dynamic = 2,
+    Guest = 3,
+    Vip = 4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantCapability {
+    pub subject: PrincipalId,
+    pub mask: u16,
+    pub scope: Scope,
+    pub not_before: u64,
+    pub expires: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokeCapability {
+    pub grant: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddMember {
+    pub node: NodeId,
+    pub expires: u64,
+    pub relay: bool,
+    pub data: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveMember {
+    pub node: NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PutAclRule {
+    pub rule: RuleId,
+    pub subject: NodeId,
+    pub resource: ResourceId,
+    pub effect: Effect,
+    pub valid_until: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveAclRule {
+    pub rule: RuleId,
+    /// The exact current version of `rule`; never a fallback to an older version.
+    pub expected: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetIpPool {
+    pub pool: PoolId,
+    pub realm: RealmId,
+    pub address: IpAddr,
+    pub prefix_len: u8,
+    pub kind: PoolKind,
+    pub lease_secs: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReserveAddress {
+    pub claim: ClaimId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub node: NodeId,
+    pub address: IpAddr,
+    pub kind: ClaimKind,
+    pub generation: u64,
+    pub valid_until: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAddress {
+    pub claim: ClaimId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetGuestPolicy {
+    pub resource: ResourceId,
+    pub enabled: bool,
+    pub max_lease_secs: u32,
+}
+
+/// The ten frozen action tags; no opaque bytes and no arbitrary JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    GrantCapability(GrantCapability),
+    RevokeCapability(RevokeCapability),
+    AddMember(AddMember),
+    RemoveMember(RemoveMember),
+    PutAclRule(PutAclRule),
+    RemoveAclRule(RemoveAclRule),
+    SetIpPool(SetIpPool),
+    ReserveAddress(ReserveAddress),
+    ReleaseAddress(ReleaseAddress),
+    SetGuestPolicy(SetGuestPolicy),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claims {
+    pub network: NetworkId,
+    pub epoch: u64,
+    /// Per-author anti-replay sequence; non-zero. Reuse with another op isolates the author.
+    pub author_seq: u64,
+    pub issued: u64,
+    pub expires: u64,
+    /// Root-confirmed GrantCapability that authorizes this op; zero only for the root.
+    pub capability_proof: OpId,
+    /// Already committed OpIds this op causally depends on; strictly ascending, non-zero.
+    pub parents: Vec<OpId>,
+}
+
+/// A complete signed proposal. Valid bytes and a valid author signature are not authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Op {
+    pub claims: Claims,
+    pub author_public: [u8; 32],
+    pub action: Action,
+    pub signature: [u8; 64],
+}
+
+/// A root-sealed commit. Only a contiguous chain of these is `COMMITTED`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub op: Op,
+    pub seq: u64,
+    pub previous: CommitId,
+    pub committed_at: u64,
+    pub signature: [u8; 64],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberView {
+    pub node: NodeId,
+    pub expires: u64,
+    pub relay: bool,
+    pub data: bool,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleView {
+    pub rule: RuleId,
+    pub subject: NodeId,
+    pub resource: ResourceId,
+    pub effect: Effect,
+    pub valid_until: u64,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolView {
+    pub pool: PoolId,
+    pub realm: RealmId,
+    pub address: IpAddr,
+    pub prefix_len: u8,
+    pub kind: PoolKind,
+    pub lease_secs: u32,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimView {
+    pub claim: ClaimId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub node: NodeId,
+    pub address: IpAddr,
+    pub kind: ClaimKind,
+    pub generation: u64,
+    pub valid_until: u64,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestPolicyView {
+    pub resource: ResourceId,
+    pub enabled: bool,
+    pub max_lease_secs: u32,
+    pub op: OpId,
+}
+
+/// ACL verdict for one exact (subject, resource) pair; Deny always wins over Allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Absent,
+    Allow,
+    Deny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Apply {
+    Inserted,
+    Duplicate,
+}
+
+/// Bounded public diagnostic: an error code and a public hash, never secret material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub subject: [u8; 32],
+}

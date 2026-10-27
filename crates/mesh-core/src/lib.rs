@@ -6,6 +6,7 @@ pub mod fragment;
 pub mod hop;
 pub mod identity;
 pub mod label;
+pub mod management;
 pub mod membership;
 pub mod native;
 pub mod packetizer;

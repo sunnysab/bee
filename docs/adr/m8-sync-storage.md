@@ -34,6 +34,10 @@ Hello带本地base(seq,hash)、head(seq,hash)、物化摘要[32]；Diff带可提
 
 `RECEIVED → VALIDATED → WAITING_DEPS/READY → COMMITTED → MATERIALIZED`分别记录。只有已持久且完整构造的物化视图才能发布；物化/路由执行失败报告COMMITTED_NOT_MATERIALIZED并撤销允许视图，重试不重签操作。同步进度只以COMMITTED为准，不用ACK代替内核路由安装证据。
 
+### 宿主恢复错误边界
+
+核心merge_history验证内存完整历史并保留本地前缀；宿主启动恢复返回任何错误均不得构造可用Node。运行时导入先验根签快照，再处理有界内容：已确认有效状态无法留存时必须撤下M8允许视图，不能忽略CAPACITY继续运行；未验签的超长/畸形输入只拒绝，不能让Peer通过无效输入poison业务。局部诊断/隔离事实也要持久保留，不能仅保存已提交日志后丢掉它们。
+
 ### 补充对象与快照传输
 
 Checkpoint固定为 `M8K1|schema:u16|network[32]|epoch:u64|seq:u64|commit_id[32]|state_digest[32]|signature[64]`，签名域 `mesh-config-checkpoint-v1\0`，覆盖除签名外全部规范字节。它不含expires，不是业务运行心跳。

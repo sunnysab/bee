@@ -1,0 +1,653 @@
+//! Canonical bytes and signatures for M8 governance objects (ADR M8 config ABI).
+//!
+//! `decode` checks magic, schema, lengths, tags, ordering and value bounds; `verify`
+//! adds the Ed25519 signatures and the op's own network/epoch/time window. Neither is an
+//! authorization verdict: permissions, causal dependencies and replay belong to
+//! [`State`](super::State).
+
+use super::*;
+use crate::identity::Identity;
+use crate::{Error, NetworkId, Result};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const OP_MAGIC: [u8; 4] = *b"M8O1";
+const COMMIT_MAGIC: [u8; 4] = *b"M8C1";
+const OP_SIGN_DOMAIN: &[u8] = b"mesh-config-op-v1\0";
+const OP_ID_DOMAIN: &[u8] = b"mesh-config-op-id-v1\0";
+const COMMIT_SIGN_DOMAIN: &[u8] = b"mesh-config-commit-v1\0";
+const COMMIT_ID_DOMAIN: &[u8] = b"mesh-config-commit-id-v1\0";
+const SCHEMA: u16 = 1;
+const SIG_LEN: usize = 64;
+/// magic + schema + network + epoch + author + seq + issued + expires + proof + count + len.
+const OP_FIXED: usize = 201;
+/// magic + op_len + seq + previous + committed_at + signature.
+const COMMIT_OVERHEAD: usize = 118;
+/// A future `issued` is tolerated for at most five seconds.
+const MAX_SKEW: u64 = 5;
+
+fn exact(actual: usize, wanted: usize) -> Result<()> {
+    if actual == wanted {
+        Ok(())
+    } else {
+        Err(Error::Invalid("M8_BAD_ACTION_LENGTH"))
+    }
+}
+
+fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    bytes.try_into().expect("length checked")
+}
+
+fn nonzero<const N: usize>(bytes: [u8; N], code: &'static str) -> Result<[u8; N]> {
+    if bytes == [0; N] {
+        Err(Error::Invalid(code))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn flag(byte: u8) -> Result<bool> {
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Invalid("M8_BAD_FLAG")),
+    }
+}
+
+fn validate_mask(mask: u16) -> Result<()> {
+    if mask == 0 || mask & !PERMISSIONS != 0 {
+        Err(Error::Invalid("M8_BAD_PERMISSION"))
+    } else {
+        Ok(())
+    }
+}
+
+fn address(bytes: &[u8]) -> Result<IpAddr> {
+    match bytes[0] {
+        4 => {
+            if bytes[1..13].iter().any(|byte| *byte != 0) {
+                return Err(Error::Invalid("M8_BAD_IPV4"));
+            }
+            Ok(IpAddr::V4(Ipv4Addr::new(
+                bytes[13], bytes[14], bytes[15], bytes[16],
+            )))
+        }
+        6 => Ok(IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[1..17])))),
+        _ => Err(Error::Invalid("M8_BAD_FAMILY")),
+    }
+}
+
+fn address_bytes(address: IpAddr) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    match address {
+        IpAddr::V4(v4) => {
+            out[0] = 4;
+            out[13..17].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out[0] = 6;
+            out[1..17].copy_from_slice(&v6.octets());
+        }
+    }
+    out
+}
+
+/// Host bits must be zero: a pool is a network prefix, not an arbitrary address.
+fn canonical_prefix(address: IpAddr, prefix_len: u8) -> bool {
+    match address {
+        IpAddr::V4(v4) => prefix_len <= 32 && mask32(u32::from(v4), prefix_len) == u32::from(v4),
+        IpAddr::V6(v6) => {
+            prefix_len <= 128 && mask128(u128::from(v6), prefix_len) == u128::from(v6)
+        }
+    }
+}
+
+pub(super) fn contains(pool: IpAddr, prefix_len: u8, address: IpAddr) -> bool {
+    match (pool, address) {
+        (IpAddr::V4(pool), IpAddr::V4(host)) if prefix_len <= 32 => {
+            mask32(u32::from(pool), prefix_len) == mask32(u32::from(host), prefix_len)
+        }
+        (IpAddr::V6(pool), IpAddr::V6(host)) if prefix_len <= 128 => {
+            mask128(u128::from(pool), prefix_len) == mask128(u128::from(host), prefix_len)
+        }
+        _ => false,
+    }
+}
+
+fn mask32(bits: u32, prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        bits & (u32::MAX << (32 - prefix_len))
+    }
+}
+
+fn mask128(bits: u128, prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        bits & (u128::MAX << (128 - prefix_len))
+    }
+}
+
+impl Scope {
+    fn serialize(self) -> [u8; 17] {
+        let mut out = [0u8; 17];
+        if let Self::Resource(resource) = self {
+            out[0] = 1;
+            out[1..17].copy_from_slice(&resource);
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let resource = &bytes[1..17];
+        let zero = resource.iter().all(|byte| *byte == 0);
+        match (bytes[0], zero) {
+            (0, true) => Ok(Self::Network),
+            (1, false) => Ok(Self::Resource(fixed::<16>(&bytes[1..17]))),
+            _ => Err(Error::Invalid("M8_BAD_SCOPE")),
+        }
+    }
+}
+
+impl Action {
+    /// Canonical action bytes. A trusted host's Rust value is validated by the same
+    /// decoder the wire uses, so the local signer cannot seal an illegal object.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = self.serialize();
+        if Self::decode(&bytes)? != *self {
+            return Err(Error::Invalid("M8_NON_CANONICAL_ACTION"));
+        }
+        Ok(bytes)
+    }
+
+    /// Tag 1..=10 plus fixed fields; unknown tag, wrong length and illegal values fail.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let (tag, body) = bytes.split_first().ok_or(Error::Invalid("M8_BAD_ACTION"))?;
+        match *tag {
+            1 => {
+                exact(body.len(), 67)?;
+                let subject = PrincipalId(nonzero(fixed::<32>(&body[..32]), "M8_ZERO_SUBJECT")?);
+                let mask = u16::from_be_bytes(fixed::<2>(&body[32..34]));
+                let scope = Scope::decode(&body[34..51])?;
+                let not_before = u64::from_be_bytes(fixed::<8>(&body[51..59]));
+                let expires = u64::from_be_bytes(fixed::<8>(&body[59..67]));
+                validate_mask(mask)?;
+                if expires == 0 || (expires != PERMANENT && expires <= not_before) {
+                    return Err(Error::Invalid("M8_BAD_GRANT_TERM"));
+                }
+                Ok(Self::GrantCapability(GrantCapability {
+                    subject,
+                    mask,
+                    scope,
+                    not_before,
+                    expires,
+                }))
+            }
+            2 => {
+                exact(body.len(), 32)?;
+                Ok(Self::RevokeCapability(RevokeCapability {
+                    grant: nonzero(fixed::<32>(body), "M8_ZERO_GRANT")?,
+                }))
+            }
+            3 => {
+                exact(body.len(), 42)?;
+                Ok(Self::AddMember(AddMember {
+                    node: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_NODE")?,
+                    expires: match u64::from_be_bytes(fixed::<8>(&body[32..40])) {
+                        0 => return Err(Error::Invalid("M8_BAD_MEMBER_TERM")),
+                        expires => expires,
+                    },
+                    relay: flag(body[40])?,
+                    data: flag(body[41])?,
+                }))
+            }
+            4 => {
+                exact(body.len(), 32)?;
+                Ok(Self::RemoveMember(RemoveMember {
+                    node: nonzero(fixed::<32>(body), "M8_ZERO_NODE")?,
+                }))
+            }
+            5 => {
+                exact(body.len(), 73)?;
+                Ok(Self::PutAclRule(PutAclRule {
+                    rule: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RULE")?,
+                    subject: nonzero(fixed::<32>(&body[16..48]), "M8_ZERO_SUBJECT")?,
+                    resource: nonzero(fixed::<16>(&body[48..64]), "M8_ZERO_RESOURCE")?,
+                    effect: match body[64] {
+                        1 => Effect::Allow,
+                        2 => Effect::Deny,
+                        _ => return Err(Error::Invalid("M8_BAD_EFFECT")),
+                    },
+                    valid_until: match u64::from_be_bytes(fixed::<8>(&body[65..73])) {
+                        0 => return Err(Error::Invalid("M8_BAD_RULE_TERM")),
+                        valid_until => valid_until,
+                    },
+                }))
+            }
+            6 => {
+                exact(body.len(), 48)?;
+                Ok(Self::RemoveAclRule(RemoveAclRule {
+                    rule: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RULE")?,
+                    expected: nonzero(fixed::<32>(&body[16..48]), "M8_ZERO_EXPECTED")?,
+                }))
+            }
+            7 => {
+                exact(body.len(), 55)?;
+                let address = address(&body[32..49])?;
+                let prefix_len = body[49];
+                if !canonical_prefix(address, prefix_len) {
+                    return Err(Error::Invalid("M8_BAD_PREFIX"));
+                }
+                Ok(Self::SetIpPool(SetIpPool {
+                    pool: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_POOL")?,
+                    realm: nonzero(fixed::<16>(&body[16..32]), "M8_ZERO_REALM")?,
+                    address,
+                    prefix_len,
+                    kind: match body[50] {
+                        1 => PoolKind::Member,
+                        2 => PoolKind::Guest,
+                        _ => return Err(Error::Invalid("M8_BAD_POOL_KIND")),
+                    },
+                    lease_secs: match u32::from_be_bytes(fixed::<4>(&body[51..55])) {
+                        0 => return Err(Error::Invalid("M8_BAD_LEASE")),
+                        lease_secs => lease_secs,
+                    },
+                }))
+            }
+            8 => {
+                exact(body.len(), 130)?;
+                Ok(Self::ReserveAddress(ReserveAddress {
+                    claim: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_CLAIM")?,
+                    realm: nonzero(fixed::<16>(&body[32..48]), "M8_ZERO_REALM")?,
+                    pool: nonzero(fixed::<16>(&body[48..64]), "M8_ZERO_POOL")?,
+                    node: nonzero(fixed::<32>(&body[64..96]), "M8_ZERO_NODE")?,
+                    address: address(&body[96..113])?,
+                    kind: match body[113] {
+                        1 => ClaimKind::Static,
+                        2 => ClaimKind::Dynamic,
+                        3 => ClaimKind::Guest,
+                        4 => ClaimKind::Vip,
+                        _ => return Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+                    },
+                    generation: u64::from_be_bytes(fixed::<8>(&body[114..122])),
+                    valid_until: match u64::from_be_bytes(fixed::<8>(&body[122..130])) {
+                        0 => return Err(Error::Invalid("M8_BAD_CLAIM_TERM")),
+                        valid_until => valid_until,
+                    },
+                }))
+            }
+            9 => {
+                exact(body.len(), 32)?;
+                Ok(Self::ReleaseAddress(ReleaseAddress {
+                    claim: nonzero(fixed::<32>(body), "M8_ZERO_CLAIM")?,
+                }))
+            }
+            10 => {
+                exact(body.len(), 21)?;
+                let enabled = flag(body[16])?;
+                let max_lease_secs = u32::from_be_bytes(fixed::<4>(&body[17..21]));
+                if enabled != (max_lease_secs != 0) {
+                    return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+                }
+                Ok(Self::SetGuestPolicy(SetGuestPolicy {
+                    resource: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RESOURCE")?,
+                    enabled,
+                    max_lease_secs,
+                }))
+            }
+            _ => Err(Error::Invalid("M8_BAD_ACTION_TAG")),
+        }
+    }
+
+    fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::GrantCapability(grant) => {
+                out.push(1);
+                out.extend_from_slice(&grant.subject.0);
+                out.extend_from_slice(&grant.mask.to_be_bytes());
+                out.extend_from_slice(&grant.scope.serialize());
+                out.extend_from_slice(&grant.not_before.to_be_bytes());
+                out.extend_from_slice(&grant.expires.to_be_bytes());
+            }
+            Self::RevokeCapability(revoke) => {
+                out.push(2);
+                out.extend_from_slice(&revoke.grant);
+            }
+            Self::AddMember(member) => {
+                out.push(3);
+                out.extend_from_slice(&member.node);
+                out.extend_from_slice(&member.expires.to_be_bytes());
+                out.push(u8::from(member.relay));
+                out.push(u8::from(member.data));
+            }
+            Self::RemoveMember(member) => {
+                out.push(4);
+                out.extend_from_slice(&member.node);
+            }
+            Self::PutAclRule(rule) => {
+                out.push(5);
+                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(&rule.subject);
+                out.extend_from_slice(&rule.resource);
+                out.push(rule.effect as u8);
+                out.extend_from_slice(&rule.valid_until.to_be_bytes());
+            }
+            Self::RemoveAclRule(remove) => {
+                out.push(6);
+                out.extend_from_slice(&remove.rule);
+                out.extend_from_slice(&remove.expected);
+            }
+            Self::SetIpPool(pool) => {
+                out.push(7);
+                out.extend_from_slice(&pool.pool);
+                out.extend_from_slice(&pool.realm);
+                out.extend_from_slice(&address_bytes(pool.address));
+                out.push(pool.prefix_len);
+                out.push(pool.kind as u8);
+                out.extend_from_slice(&pool.lease_secs.to_be_bytes());
+            }
+            Self::ReserveAddress(claim) => {
+                out.push(8);
+                out.extend_from_slice(&claim.claim);
+                out.extend_from_slice(&claim.realm);
+                out.extend_from_slice(&claim.pool);
+                out.extend_from_slice(&claim.node);
+                out.extend_from_slice(&address_bytes(claim.address));
+                out.push(claim.kind as u8);
+                out.extend_from_slice(&claim.generation.to_be_bytes());
+                out.extend_from_slice(&claim.valid_until.to_be_bytes());
+            }
+            Self::ReleaseAddress(release) => {
+                out.push(9);
+                out.extend_from_slice(&release.claim);
+            }
+            Self::SetGuestPolicy(policy) => {
+                out.push(10);
+                out.extend_from_slice(&policy.resource);
+                out.push(u8::from(policy.enabled));
+                out.extend_from_slice(&policy.max_lease_secs.to_be_bytes());
+            }
+        }
+        out
+    }
+}
+
+impl Op {
+    /// Signs the canonical bytes; the author public key is the signer's Ed25519 key.
+    pub fn signed(identity: &Identity, claims: Claims, action: Action) -> Result<Self> {
+        let mut op = Self {
+            claims,
+            author_public: identity.public(),
+            action,
+            signature: [0; SIG_LEN],
+        };
+        op.validate()?;
+        op.signature = identity.sign(&op.input()?);
+        Ok(op)
+    }
+
+    /// Encodes the canonical ConfigOp; structural checks run again.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.body()?;
+        out.extend_from_slice(&self.signature);
+        if out.len() > MAX_OP {
+            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+        }
+        Ok(out)
+    }
+
+    /// Bytes only: magic, schema, counts, lengths, ordering and value bounds.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < OP_FIXED || bytes.len() > MAX_OP {
+            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+        }
+        if bytes[..4] != OP_MAGIC {
+            return Err(Error::Invalid("M8_BAD_OP_MAGIC"));
+        }
+        if u16::from_be_bytes(fixed::<2>(&bytes[4..6])) != SCHEMA {
+            return Err(Error::Invalid("M8_BAD_OP_SCHEMA"));
+        }
+        let count = usize::from(bytes[134]);
+        if count > MAX_PARENTS {
+            return Err(Error::Invalid("M8_BAD_PARENTS"));
+        }
+        let action_len_at = 135 + 32 * count;
+        if bytes.len() < action_len_at + 2 + SIG_LEN {
+            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+        }
+        let action_len = usize::from(u16::from_be_bytes(fixed::<2>(
+            &bytes[action_len_at..action_len_at + 2],
+        )));
+        if !(1..=MAX_ACTION).contains(&action_len) {
+            return Err(Error::Invalid("M8_BAD_ACTION_LENGTH"));
+        }
+        // Rejects truncation and trailing bytes alike.
+        if bytes.len() != action_len_at + 2 + action_len + SIG_LEN {
+            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+        }
+        let action_at = action_len_at + 2;
+        let op = Self {
+            claims: Claims {
+                network: fixed::<32>(&bytes[6..38]),
+                epoch: u64::from_be_bytes(fixed::<8>(&bytes[38..46])),
+                author_seq: u64::from_be_bytes(fixed::<8>(&bytes[78..86])),
+                issued: u64::from_be_bytes(fixed::<8>(&bytes[86..94])),
+                expires: u64::from_be_bytes(fixed::<8>(&bytes[94..102])),
+                capability_proof: fixed::<32>(&bytes[102..134]),
+                parents: bytes[135..action_len_at].as_chunks::<32>().0.to_vec(),
+            },
+            author_public: fixed::<32>(&bytes[46..78]),
+            action: Action::decode(&bytes[action_at..action_at + action_len])?,
+            signature: fixed::<64>(&bytes[action_at + action_len..]),
+        };
+        op.validate()?;
+        Ok(op)
+    }
+
+    /// Author signature over the op domain, plus this op's network/epoch/time window.
+    /// This is not an authorization verdict and not a permission to act.
+    pub fn verify(&self, network: NetworkId, epoch: u64, at: u64) -> Result<()> {
+        self.validate()?;
+        if self.claims.network != network {
+            return Err(Error::Invalid("M8_BAD_NETWORK"));
+        }
+        if self.claims.epoch != epoch {
+            return Err(Error::Invalid("M8_BAD_EPOCH"));
+        }
+        if self.claims.issued > at.saturating_add(MAX_SKEW) {
+            return Err(Error::Invalid("M8_ISSUED_IN_FUTURE"));
+        }
+        if at >= self.claims.expires {
+            return Err(Error::Invalid("M8_EXPIRED"));
+        }
+        let key = VerifyingKey::from_bytes(&self.author_public)
+            .map_err(|_| Error::Invalid("M8_BAD_AUTHOR_KEY"))?;
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+        key.verify_strict(&self.input()?, &signature)
+            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))
+    }
+
+    /// BLAKE3 over the id domain and the full signed op, signature included.
+    pub fn id(&self) -> Result<OpId> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(OP_ID_DOMAIN);
+        hash.update(&self.encode()?);
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    /// Principal of the signing key; the op never inlines its own id.
+    pub fn principal(&self) -> PrincipalId {
+        principal_id(&self.author_public)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.author_public == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_AUTHOR"));
+        }
+        if self.claims.network == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+        }
+        if self.claims.epoch == 0 {
+            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+        }
+        if self.claims.author_seq == 0 {
+            return Err(Error::Invalid("M8_ZERO_AUTHOR_SEQ"));
+        }
+        if self.claims.issued == 0 {
+            return Err(Error::Invalid("M8_ZERO_ISSUED"));
+        }
+        if self.claims.expires != PERMANENT && self.claims.expires <= self.claims.issued {
+            return Err(Error::Invalid("M8_BAD_VALIDITY"));
+        }
+        if self.claims.parents.len() > MAX_PARENTS
+            || self.claims.parents.contains(&[0; 32])
+            || self
+                .claims
+                .parents
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::Invalid("M8_BAD_PARENTS"));
+        }
+        if self.claims.capability_proof != [0; 32]
+            && !self.claims.parents.contains(&self.claims.capability_proof)
+        {
+            return Err(Error::Invalid("M8_PROOF_NOT_PARENT"));
+        }
+        self.action.encode().map(|_| ())
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let action = self.action.encode()?;
+        let mut out = Vec::with_capacity(OP_FIXED + 32 * self.claims.parents.len() + action.len());
+        out.extend_from_slice(&OP_MAGIC);
+        out.extend_from_slice(&SCHEMA.to_be_bytes());
+        out.extend_from_slice(&self.claims.network);
+        out.extend_from_slice(&self.claims.epoch.to_be_bytes());
+        out.extend_from_slice(&self.author_public);
+        out.extend_from_slice(&self.claims.author_seq.to_be_bytes());
+        out.extend_from_slice(&self.claims.issued.to_be_bytes());
+        out.extend_from_slice(&self.claims.expires.to_be_bytes());
+        out.extend_from_slice(&self.claims.capability_proof);
+        out.push(self.claims.parents.len() as u8);
+        for parent in &self.claims.parents {
+            out.extend_from_slice(parent);
+        }
+        out.extend_from_slice(&(action.len() as u16).to_be_bytes());
+        out.extend_from_slice(&action);
+        Ok(out)
+    }
+
+    fn input(&self) -> Result<Vec<u8>> {
+        let mut input = OP_SIGN_DOMAIN.to_vec();
+        input.extend(self.body()?);
+        Ok(input)
+    }
+}
+
+impl Commit {
+    /// The root appends the next sequence number and predecessor hash; it never signs a
+    /// proposal it has not verified against pre-commit state.
+    pub fn signed(root: &Identity, op: Op, seq: u64, previous: CommitId, at: u64) -> Result<Self> {
+        let mut commit = Self {
+            op,
+            seq,
+            previous,
+            committed_at: at,
+            signature: [0; SIG_LEN],
+        };
+        commit.validate()?;
+        commit.signature = root.sign(&commit.input()?);
+        Ok(commit)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.body()?;
+        out.extend_from_slice(&self.signature);
+        if out.len() > MAX_COMMIT {
+            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < COMMIT_OVERHEAD + OP_FIXED || bytes.len() > MAX_COMMIT {
+            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+        }
+        if bytes[..4] != COMMIT_MAGIC {
+            return Err(Error::Invalid("M8_BAD_COMMIT_MAGIC"));
+        }
+        let op_len = usize::from(u16::from_be_bytes(fixed::<2>(&bytes[4..6])));
+        if !(OP_FIXED..=MAX_OP).contains(&op_len) || bytes.len() != COMMIT_OVERHEAD + op_len {
+            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+        }
+        let op_end = 6 + op_len;
+        let commit = Self {
+            op: Op::decode(&bytes[6..op_end])?,
+            seq: u64::from_be_bytes(fixed::<8>(&bytes[op_end..op_end + 8])),
+            previous: fixed::<32>(&bytes[op_end + 8..op_end + 40]),
+            committed_at: u64::from_be_bytes(fixed::<8>(&bytes[op_end + 40..op_end + 48])),
+            signature: fixed::<64>(&bytes[op_end + 48..]),
+        };
+        commit.validate()?;
+        Ok(commit)
+    }
+
+    /// Root signature over the commit domain plus the op's own signature and window.
+    /// A valid seal is still not an authorization: [`State`](super::State) re-checks it.
+    pub fn verify(&self, root: &[u8; 32], network: NetworkId, epoch: u64) -> Result<()> {
+        self.validate()?;
+        let key = VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("M8_BAD_ROOT_KEY"))?;
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+        key.verify_strict(&self.input()?, &signature)
+            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+        self.op.verify(network, epoch, self.committed_at)
+    }
+
+    /// BLAKE3 over the id domain and the full seal, signature included.
+    pub fn id(&self) -> Result<CommitId> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(COMMIT_ID_DOMAIN);
+        hash.update(&self.encode()?);
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.seq == 0 {
+            return Err(Error::Invalid("M8_ZERO_COMMIT_SEQ"));
+        }
+        if self.committed_at == 0 {
+            return Err(Error::Invalid("M8_ZERO_COMMITTED_AT"));
+        }
+        // The first commit has no predecessor; every later one must reference one.
+        if (self.seq == 1) != (self.previous == [0; 32]) {
+            return Err(Error::Invalid("M8_BAD_COMMIT_PREVIOUS"));
+        }
+        self.op.validate()
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let op = self.op.encode()?;
+        let mut out = Vec::with_capacity(COMMIT_OVERHEAD + op.len());
+        out.extend_from_slice(&COMMIT_MAGIC);
+        out.extend_from_slice(&(op.len() as u16).to_be_bytes());
+        out.extend_from_slice(&op);
+        out.extend_from_slice(&self.seq.to_be_bytes());
+        out.extend_from_slice(&self.previous);
+        out.extend_from_slice(&self.committed_at.to_be_bytes());
+        Ok(out)
+    }
+
+    fn input(&self) -> Result<Vec<u8>> {
+        let mut input = COMMIT_SIGN_DOMAIN.to_vec();
+        input.extend(self.body()?);
+        Ok(input)
+    }
+}
