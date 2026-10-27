@@ -21,6 +21,7 @@ pub struct Config {
     pub sequence_file: PathBuf,
 }
 pub(crate) struct Enrollment {
+    pub(crate) management_binding: PathBuf,
     pub(crate) members: Members,
     pub(crate) authorization: crate::authorization::Store,
     pub(crate) roots: Vec<[u8; 32]>,
@@ -95,6 +96,10 @@ impl Node {
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
+        let mut binding = config.sequence_file.as_os_str().to_os_string();
+        binding.push(".m8-mode");
+        let management_binding = PathBuf::from(binding);
+        let managed = crate::management::mode::load(&management_binding, network, identity.id())?;
         let mut journal = Journal::open(&config.sequence_file, network, identity.id())?;
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
@@ -145,6 +150,7 @@ impl Node {
         node.signer = ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
         let records = journal.reserve(LEASE)?;
         node.enrollment = Some(Enrollment {
+            management_binding,
             members,
             authorization,
             roots: config.authorities,
@@ -158,6 +164,9 @@ impl Node {
         node.paths.enable_churn_policy(64)?;
         node.paths.observe_time(wall, now / 1000);
         node.memory_bound = bound;
+        if let Some(config) = managed {
+            node.enable_management(config, None, wall, now)?;
+        }
         Ok(node)
     }
 

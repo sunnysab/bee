@@ -504,6 +504,9 @@ impl Node {
         if self.service_plane.is_some() {
             return Err(Error::Invalid("M6_ALREADY_ENABLED"));
         }
+        if self.management_view.is_some() {
+            return Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"));
+        }
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment

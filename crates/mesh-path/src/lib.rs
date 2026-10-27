@@ -1276,6 +1276,11 @@ impl Installer {
         self.paths.contains_key(&path)
     }
 
+    /// Read-only authenticated path identity list for additional governance checks.
+    pub fn hops(&self, path: PathId) -> Option<&[NodeId]> {
+        self.paths.get(&path).map(|entry| entry.hops.as_slice())
+    }
+
     /// Used by runtime revocation to discard queued controls for affected paths.
     pub fn contains_hop(&self, path: PathId, peer: NodeId) -> bool {
         self.paths

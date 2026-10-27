@@ -1,0 +1,470 @@
+use super::*;
+use crate::autonomy::tests::Lab;
+use mesh_core::management::{
+    Action, AddMember, Claims, Effect, OpId, PERMANENT, PutAclRule, RemoveAclRule, node_resource,
+};
+use std::time::Duration;
+const WALL: u64 = 1000;
+
+fn managed_lab(count: usize) -> Lab {
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
+        ..Default::default()
+    };
+    Lab::with_limits(count, true, limits)
+}
+
+fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
+    Op::signed(
+        root,
+        Claims {
+            network: [7; 32],
+            epoch: 1,
+            author_seq: seq,
+            issued: WALL,
+            expires: PERMANENT,
+            capability_proof: [0; 32],
+            parents,
+        },
+        action,
+    )
+    .unwrap()
+}
+fn member(node: NodeId) -> Action {
+    Action::AddMember(AddMember {
+        node,
+        expires: PERMANENT,
+        relay: true,
+        data: true,
+    })
+}
+fn packet() -> Vec<u8> {
+    let mut bytes = vec![0; 28];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&28u16.to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    bytes[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    bytes[20..22].copy_from_slice(&10_000u16.to_be_bytes());
+    bytes[22..24].copy_from_slice(&10_001u16.to_be_bytes());
+    bytes[24..26].copy_from_slice(&8u16.to_be_bytes());
+    bytes
+}
+fn drive(
+    lab: &mut Lab,
+    started: Instant,
+    indices: &[usize],
+    mut done: impl FnMut(&mut Lab, u64) -> bool,
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        let now = 1500 + started.elapsed().as_millis() as u64;
+        for &index in indices {
+            lab.nodes[index].poll(WALL + now / 1000, now).unwrap();
+        }
+        if done(lab, now) {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "heads={:?}, errors={:?}",
+            lab.nodes
+                .iter()
+                .map(|n| n.management_state().map(State::head))
+                .collect::<Vec<_>>(),
+            lab.nodes
+                .iter()
+                .map(|n| &n.stats.last_drop)
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
+    let mut lab = managed_lab(3);
+    lab.pump(0, 1500);
+    let root = Identity::generate().unwrap();
+    let public = root.public();
+    let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
+    let mut operations: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| op(&root, i as u64 + 1, member(*id), vec![]))
+        .collect();
+    operations.push(op(
+        &root,
+        4,
+        Action::PutAclRule(PutAclRule {
+            rule: [21; 16],
+            subject: ids[1],
+            resource: node_resource(&ids[2]),
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }),
+        vec![],
+    ));
+    operations.push(op(
+        &root,
+        5,
+        Action::PutAclRule(PutAclRule {
+            rule: [22; 16],
+            subject: ids[2],
+            resource: node_resource(&ids[1]),
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }),
+        vec![],
+    ));
+    let allowed = operations[3].id().unwrap();
+    let revoke = op(
+        &root,
+        6,
+        Action::RemoveAclRule(RemoveAclRule {
+            rule: [21; 16],
+            expected: allowed,
+        }),
+        vec![allowed],
+    );
+    let mut signer = Some(root);
+    for (i, node) in lab.nodes.iter_mut().enumerate() {
+        node.enable_management(
+            Config {
+                state_file: lab.dir.join(format!("m8-{i}.state")),
+                governance_public: public,
+                epoch: 1,
+                initialize: true,
+            },
+            if i == 0 { signer.take() } else { None },
+            WALL + 1,
+            1500,
+        )
+        .unwrap();
+    }
+    for operation in operations {
+        lab.nodes[0]
+            .submit_config(operation, WALL + 1, 1500)
+            .unwrap();
+    }
+    let started = Instant::now();
+    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes
+            .iter()
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 5)
+    });
+    let digest = lab.nodes[0].management_state().unwrap().digest().unwrap();
+    assert!(
+        lab.nodes
+            .iter()
+            .all(|node| node.management_state().unwrap().digest().unwrap() == digest)
+    );
+    lab.nodes[1].connect_mesh(ids[2]).unwrap();
+    let mut now = drive(&mut lab, started, &[0, 1, 2], |lab, now| {
+        !lab.nodes[1].mesh_paths(ids[2], now).is_empty()
+    });
+    let path = lab.nodes[1].mesh_paths(ids[2], now)[0];
+    let bytes = packet();
+    lab.nodes[1]
+        .send_packet(path, &bytes, 8, Some(false), now)
+        .unwrap();
+    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes[2]
+            .receive_ip()
+            .is_some_and(|received| received.peer == ids[1] && received.packet == bytes)
+    });
+
+    // The issuer stops polling; this is a UDP component test, not the final physical partition gate.
+    assert!(
+        lab.nodes[1]
+            .check_management_access(ids[2], true, Some(now + 365 * 24 * 3600 * 1000))
+            .is_ok()
+    );
+    lab.nodes[1]
+        .send_packet(path, &bytes, 8, Some(false), now)
+        .unwrap();
+    now = drive(&mut lab, started, &[1, 2], |lab, _| {
+        lab.nodes[2]
+            .receive_ip()
+            .is_some_and(|received| received.packet == bytes)
+    });
+    lab.nodes[0]
+        .submit_config(revoke, WALL + now / 1000, now)
+        .unwrap();
+    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes
+            .iter()
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 6)
+    });
+    let sent = lab.nodes[1].stats.sent_data;
+    assert!(matches!(
+        lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
+        Err(Error::Invalid("M8_ACL_DENIED"))
+    ));
+    assert_eq!(lab.nodes[1].stats.sent_data, sent);
+}
+
+#[test]
+fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut lab = managed_lab(1);
+    let root = Identity::generate().unwrap();
+    let key = lab.dir.join("member.key");
+    let state_file = lab.dir.join("restart.state");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    lab.nodes[0].identity.write_private(&mut file).unwrap();
+    drop(file);
+    let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: state_file.clone(),
+                governance_public: root.public(),
+                epoch: 1,
+                initialize: true,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    let binding = lab.nodes[0]
+        .enrollment
+        .as_ref()
+        .unwrap()
+        .management_binding
+        .clone();
+    lab.nodes.clear();
+    let restore = |limits| {
+        Node::bind_member(
+            crate::identity::load(&key).unwrap(),
+            crate::enrollment::Config {
+                ticket: ticket.clone(),
+                authorities: vec![lab.root.public()],
+                sequence_file: lab.dir.join("0"),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            mesh_core::transport::NetScope::LoopbackLab,
+            limits,
+            WALL,
+            0,
+        )
+    };
+    assert!(matches!(
+        restore(crate::Limits::default()),
+        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
+    ));
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
+        ..Default::default()
+    };
+    let node = restore(limits.clone()).unwrap();
+    assert!(node.management_ready());
+    assert_eq!(node.management_state().unwrap().root(), root.public());
+    drop(node);
+    let original = std::fs::read(&binding).unwrap();
+    let mut bad = original.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    std::fs::write(&binding, bad).unwrap();
+    assert!(matches!(
+        restore(limits.clone()),
+        Err(Error::Invalid("M8_BINDING_INVALID"))
+    ));
+    std::fs::write(&binding, original).unwrap();
+    std::fs::remove_file(state_file).unwrap();
+    assert!(matches!(
+        restore(limits),
+        Err(Error::Invalid("M8_STATE_REQUIRED"))
+    ));
+}
+
+#[test]
+fn runtime_failures_do_not_swallow_retries_or_reopen_a_dead_worker() {
+    let mut lab = managed_lab(1);
+    let root = Identity::generate().unwrap();
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: lab.dir.join("failure.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                initialize: true,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    let mut plane = lab.nodes[0].management_plane.take().unwrap();
+    let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);
+    plane.submit(operation.clone(), &[], WALL).unwrap();
+    assert!(plane.tick(&[], WALL - 10, 1000).is_err());
+    assert!(plane.proposals.is_empty());
+    plane.submit(operation, &[], WALL).unwrap();
+    assert_eq!(
+        plane.proposals.len(),
+        1,
+        "transient failure must not cache a false success"
+    );
+    drop(plane.sender.take());
+    assert!(plane.persist((*plane.state).clone()).is_err());
+    lab.nodes[0].publish_management_view(&plane, WALL, 1000);
+    assert!(!lab.nodes[0].management_ready());
+    assert!(plane.disabled);
+    lab.nodes[0].management_plane = Some(plane);
+}
+
+#[test]
+fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
+    let lab = Lab::new(1);
+    let root = Identity::generate().unwrap();
+    let mut plane = Plane::open(
+        Config {
+            state_file: lab.dir.join("pending.state"),
+            governance_public: root.public(),
+            epoch: 1,
+            initialize: true,
+        },
+        [7; 32],
+        lab.nodes[0].id(),
+        None,
+    )
+    .unwrap();
+    let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);
+    plane.submit(operation.clone(), &[], WALL).unwrap();
+    assert_eq!(plane.proposals.len(), 1);
+    plane.tick(&[[8; 32]], WALL + 1, 1000).unwrap();
+    assert_eq!(plane.state.head().0, 0);
+    assert!(plane.outgoing.iter().any(|(_, bytes)| matches!(Packet::decode(bytes).unwrap().message, Message::Proposal(ref received) if received.id().unwrap() == operation.id().unwrap())));
+    assert!(plane.ready.load(Ordering::Acquire));
+}
+
+#[test]
+fn managed_mode_cannot_silently_enable_the_legacy_all_member_admin_plane() {
+    let root = Identity::generate().unwrap();
+    let mut default = Lab::new(1);
+    assert!(matches!(
+        default.nodes[0].enable_management(
+            Config {
+                state_file: default.dir.join("insufficient.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                initialize: true,
+            },
+            None,
+            WALL,
+            0
+        ),
+        Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"))
+    ));
+    assert!(!default.dir.join("insufficient.state").exists());
+    drop(default);
+    let mut lab = managed_lab(2);
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: lab.dir.join("managed.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                initialize: true,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(
+        lab.nodes[0].enable_service_plane(&lab.dir.join("legacy-a"), true, WALL, 0),
+        Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"))
+    ));
+    lab.nodes[1]
+        .enable_service_plane(&lab.dir.join("legacy-b"), true, WALL, 0)
+        .unwrap();
+    assert!(matches!(
+        lab.nodes[1].enable_management(
+            Config {
+                state_file: lab.dir.join("managed-b.state"),
+                governance_public: root.public(),
+                epoch: 1,
+                initialize: true
+            },
+            None,
+            WALL,
+            0
+        ),
+        Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"))
+    ));
+}
+
+#[test]
+fn queued_delivery_rechecks_the_current_view_without_another_poll() {
+    let mut lab = Lab::new(2);
+    let root = Identity::generate().unwrap();
+    let own = lab.nodes[0].id();
+    let peer = lab.nodes[1].id();
+    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    for (i, action) in [
+        member(own),
+        member(peer),
+        Action::PutAclRule(PutAclRule {
+            rule: [5; 16],
+            subject: peer,
+            resource: node_resource(&own),
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let commit = state
+            .prepare(op(&root, i as u64 + 1, action, vec![]), &root, WALL)
+            .unwrap();
+        state.accept(commit).unwrap();
+    }
+    let ready = Arc::new(AtomicBool::new(true));
+    lab.nodes[0].management_view = Some(ManagementView {
+        state: Arc::new(state.clone()),
+        ready: ready.clone(),
+        wall: WALL,
+        now: 0,
+        observed: Instant::now(),
+    });
+    let received = || crate::Received {
+        socket: 0,
+        ingress: peer,
+        peer,
+        epoch: [1; 16],
+        packet: packet(),
+    };
+    lab.nodes[0].inbox.push_back(received());
+    assert!(lab.nodes[0].receive_ip().is_some());
+    lab.nodes[0].inbox.push_back(received());
+    ready.store(false, Ordering::Release);
+    assert!(lab.nodes[0].receive_ip().is_none());
+    ready.store(true, Ordering::Release);
+    let deny = op(
+        &root,
+        4,
+        Action::PutAclRule(PutAclRule {
+            rule: [6; 16],
+            subject: peer,
+            resource: node_resource(&own),
+            effect: Effect::Deny,
+            valid_until: PERMANENT,
+        }),
+        vec![],
+    );
+    let commit = state.prepare(deny, &root, WALL).unwrap();
+    state.accept(commit).unwrap();
+    lab.nodes[0].management_view.as_mut().unwrap().state = Arc::new(state);
+    lab.nodes[0].inbox.push_back(received());
+    assert!(lab.nodes[0].receive_ip().is_none());
+}

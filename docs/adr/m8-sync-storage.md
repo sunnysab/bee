@@ -1,14 +1,14 @@
 # ADR M8：有界反熵、独立持久日志与原子物化
 
-Status: proposed
+Status: implemented
 
-接口冻结：用户确认长期有效/显式撤销后，由主Agent采纳；实现未完成。
+已实现签名检查点/压缩、宿主持久化、反熵与原子ACL视图，未包含后续IPAM/Guest/OTel；验收范围见M8-02 Gate。
 
 ## Problem
 
 周期泛洪不能证明没有漏日志；Peer的进度也不能当作本地已拥有的数据。M6固定存储不能扩写为配置WAL，正常恢复更不能选择旧允许快照掩盖坏状态。
 
-## Proposal
+## Decision
 
 ### 同步
 
@@ -34,6 +34,18 @@ Hello带本地base(seq,hash)、head(seq,hash)、物化摘要[32]；Diff带可提
 
 `RECEIVED → VALIDATED → WAITING_DEPS/READY → COMMITTED → MATERIALIZED`分别记录。只有已持久且完整构造的物化视图才能发布；物化/路由执行失败报告COMMITTED_NOT_MATERIALIZED并撤销允许视图，重试不重签操作。同步进度只以COMMITTED为准，不用ACK代替内核路由安装证据。
 
+### 托管启动与运行时接线
+
+M5 sequence路径固定追加`.m8-mode`作为不可覆盖的M8B1绑定文件，0600/no-follow/UID校验、固定上下文与SHA256完整性；记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
+
+Node只读Arc<State>与可用性标记在磁盘worker成功后整体发布，pending期间数据许可关闭但保留路径规划提示，避免单纯IP配置变化重置身份/Session。发送公共入口、完整已认证路径的成员/Relay角色、解密投递及无时钟receive_ip缓存读取都重验M8。Installer仅新增只读hops(path)访问器供app权限检查，不改PathManager状态流、DATA/Noise/Counter/Label/HopAuth/Replay或M7调度语义。
+
+M8独立预留32MiB，旧默认资源上限不自动提高；显式启用M8的宿主配置需提供对应额外预算。M8输出子预算8对象/秒，仍受现有transport/native硬预算约束；最大快照传输截止据此为900秒，不是授权有效期。Peer未签名摘要不同只拒绝该提示；仅根签检查点/有效seal证明的冲突才关闭允许视图。
+
+submit_config成功表示进入有界内存待提交队列，不等于COMMITTED或持久确认；客户端保留签名Op并可在重启后重提交，OpID幂等。无签发者/无Peer时保留最多64个提案并周期转发；只有签名确认日志和其同步进度有持久承诺。ACK只在持久写入及ACL物化后发送，Peer ACK不推进本地head。
+
+本阶段暂时禁止M6平权服务平面与M8并行启用，防止旧写入口绕过；M8-03复用Guest/服务前必须完成能力交集适配，不能把此暂缓报为Guest已完成。
+
 ### 宿主恢复错误边界
 
 核心merge_history验证内存完整历史并保留本地前缀；宿主启动恢复返回任何错误均不得构造可用Node。运行时导入先验根签快照，再处理有界内容：已确认有效状态无法留存时必须撤下M8允许视图，不能忽略CAPACITY继续运行；未验签的超长/畸形输入只拒绝，不能让Peer通过无效输入poison业务。局部诊断/隔离事实也要持久保留，不能仅保存已提交日志后丢掉它们。
@@ -50,10 +62,12 @@ SnapshotManifest含SnapshotID[32]和total_len:u32；SnapshotFetch含SnapshotID[3
 
 SQLite能减少手写存储逻辑，但当前固定有界日志可复用成熟文件防护与双slot恢复模式，不新增依赖。普通append WAL较省写放大，但需要额外的durable-head与损坏尾部判定；首版采用等效原子双slot，不静默丢弃可能包含已确认撤销的坏尾。只重发最新对象不能补丢失依赖，拒绝。
 
-## Acceptance criteria
+## Verification
+
+[源码绑定的阶段Gate](../evidence/m8-02/gate-final.json)：core29项、app管理23项（21项完整集成+2项审查修正定向）、既有Path31项通过，workspace build/fmt/Clippy通过；独立ACCEPT_PERSISTENCE_SCOPED与ACCEPT_RUNTIME_SCOPED，未决P0/P1=0。原失败、审查原文与父修正闭环见验证索引，不重跑既有昂贵Gate。
 
 分区、乱序、重复、丢失及重启后相同head和物化摘要；假ACK/进度不漏同步；海量缺失请求/依赖不越界；真实文件重开、破损任一slot、写失败poison、旧快照/丢撤销/同seq异hash均拒绝。源码未变不重复跑重型测试。
 
-## Risks
+## Consequences
 
 固定双slot写放大和4096条容量均需实测，不宣称长期生产吞吐；签名快照不能抵抗本地管理员同时替换根与全部磁盘状态。在线压缩不是清空安全墓碑，若无法证明保留完整则不压缩、明确停写。

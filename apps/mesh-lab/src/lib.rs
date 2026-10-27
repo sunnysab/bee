@@ -49,6 +49,8 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod l3;
+#[cfg(target_os = "linux")]
+pub mod management;
 pub mod metrics;
 #[cfg(test)]
 mod metrics_tests;
@@ -298,7 +300,28 @@ pub(crate) enum TransportAccess {
     Native(permit::HostPermit),
 }
 
+pub(crate) struct ManagementView {
+    pub(crate) state: std::sync::Arc<mesh_core::management::State>,
+    pub(crate) ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) wall: u64,
+    pub(crate) now: u64,
+    pub(crate) observed: std::time::Instant,
+}
+impl ManagementView {
+    pub(crate) fn wall_at(&self, now: Option<u64>) -> u64 {
+        let elapsed = now.unwrap_or(self.now).saturating_sub(self.now) / 1000;
+        self.wall
+            .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
+    }
+    fn active(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire) && !self.state.is_unavailable()
+    }
+}
+
 pub struct Node {
+    management_view: Option<ManagementView>,
+    #[cfg(target_os = "linux")]
+    management_plane: Option<management::Plane>,
     #[cfg(target_os = "linux")]
     enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
@@ -483,6 +506,9 @@ impl Node {
             sockets.push(socket);
         }
         Ok(Self {
+            management_view: None,
+            #[cfg(target_os = "linux")]
+            management_plane: None,
             #[cfg(target_os = "linux")]
             enrollment: None,
             #[cfg(target_os = "linux")]
@@ -636,6 +662,11 @@ impl Node {
         self.policy.allow_relay = false;
         self.enrollment = None;
         self.service_plane = None;
+        self.management_plane = None;
+        if let Some(view) = &self.management_view {
+            view.ready
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
@@ -2356,6 +2387,106 @@ impl Node {
             .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
     }
 
+    fn project_management_graph(
+        &self,
+        graph: &mut mesh_core::topology::GraphSnapshot,
+        wall: u64,
+        now: u64,
+    ) {
+        let Some(view) = &self.management_view else {
+            return;
+        };
+        let wall = view.wall_at(Some(now)).max(wall);
+        graph.nodes.retain(|id, node| {
+            let Some(member) = view.state.member(id, wall) else {
+                return false;
+            };
+            node.data &= member.data;
+            node.relay &= member.relay;
+            true
+        });
+        graph
+            .links
+            .retain(|link| graph.nodes.contains_key(&link.a) && graph.nodes.contains_key(&link.b));
+    }
+
+    fn check_management_hops(&self, hops: &[NodeId], now: u64) -> Result<()> {
+        let Some(view) = &self.management_view else {
+            return Ok(());
+        };
+        if !view.active() {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        if hops.len() < 2 {
+            return Err(Error::Invalid("M8_UNKNOWN_PATH"));
+        }
+        let wall = view.wall_at(Some(now));
+        for (index, hop) in hops.iter().enumerate() {
+            let member = view
+                .state
+                .member(hop, wall)
+                .ok_or(Error::Invalid("M8_PATH_MEMBER_DENIED"))?;
+            if if index == 0 || index + 1 == hops.len() {
+                !member.data
+            } else {
+                !member.relay
+            } {
+                return Err(Error::Invalid("M8_PATH_ROLE_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_management_access(
+        &self,
+        peer: NodeId,
+        outgoing: bool,
+        now: Option<u64>,
+    ) -> Result<()> {
+        let Some(view) = &self.management_view else {
+            return Ok(());
+        };
+        if !view.active() {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        let wall = view.wall_at(now);
+        if !view
+            .state
+            .member(&self.id(), wall)
+            .is_some_and(|member| member.data)
+            || !view
+                .state
+                .member(&peer, wall)
+                .is_some_and(|member| member.data)
+        {
+            return Err(Error::Invalid("M8_MEMBER_DATA_DENIED"));
+        }
+        let (subject, destination) = if outgoing {
+            (self.id(), peer)
+        } else {
+            (peer, self.id())
+        };
+        if view.state.acl(
+            &subject,
+            &mesh_core::management::node_resource(&destination),
+            wall,
+        ) != mesh_core::management::Access::Allow
+        {
+            return Err(Error::Invalid("M8_ACL_DENIED"));
+        }
+        Ok(())
+    }
+
+    fn management_relay_allowed(&self, now: u64) -> bool {
+        self.management_view.as_ref().is_none_or(|view| {
+            view.active()
+                && view
+                    .state
+                    .member(&self.id(), view.wall_at(Some(now)))
+                    .is_some_and(|member| member.relay)
+        })
+    }
+
     /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
     pub fn send_packet(
         &mut self,
@@ -2380,6 +2511,15 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
+        self.check_management_access(route.peer, true, Some(now))?;
+        if self.management_view.is_some() {
+            self.check_management_hops(
+                self.paths
+                    .hops(path)
+                    .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?,
+                now,
+            )?;
+        }
         let hop_auth = matches!(route.mode, IngressMode::HopAuth { .. });
         if self.require_hop_auth && !hop_auth {
             return Err(Error::Invalid("MODE_DOWNGRADE"));
@@ -2434,7 +2574,16 @@ impl Node {
         self.native_operation(|node| {
             #[cfg(target_os = "linux")]
             node.check_native_sockets()?;
-            Ok(node.inbox.pop_front())
+            while let Some(packet) = node.inbox.pop_front() {
+                if node
+                    .check_management_access(packet.peer, false, None)
+                    .is_ok()
+                {
+                    return Ok(Some(packet));
+                }
+                node.stats.dropped += 1;
+            }
+            Ok(None)
         })
         .ok()
         .flatten()
@@ -2612,10 +2761,16 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.management_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
         self.policy.live_neighbors = self.live(now);
-        self.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay);
+        self.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
+            && self.management_relay_allowed(now);
         let connections: Vec<_> = self.tcp.keys().copied().collect();
         for key in connections {
             let Some((owner, transport)) = self.tcp.get_mut(&key) else {
@@ -3020,12 +3175,23 @@ impl Node {
                 };
                 metrics.record_receive(kind, bytes.len());
                 metrics.last_rx_ms = Some(now);
+                if self.management_view.is_some() {
+                    self.check_management_hops(
+                        self.paths
+                            .hops(path)
+                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?,
+                        now,
+                    )?;
+                }
                 match action {
                     Action::Forward {
                         next,
                         mode: outbound,
                         ..
                     } => {
+                        if !self.management_relay_allowed(now) {
+                            return Err(Error::Invalid("M8_RELAY_DENIED"));
+                        }
                         let target = self.endpoint(next, now, None)?;
                         match outbound {
                             IngressMode::TrustedLab => {
@@ -3053,6 +3219,7 @@ impl Node {
                         peer: source,
                         epoch,
                     } => {
+                        self.check_management_access(source, false, Some(now))?;
                         if !self.trust.member(&source)?.data || !self.trust.member(&self.id())?.data
                         {
                             return Err(Error::Invalid("DATA_DENIED"));
@@ -3111,6 +3278,11 @@ impl Node {
                 let service_enabled = self.service_plane.is_some();
                 #[cfg(not(target_os = "linux"))]
                 let service_enabled = false;
+                if matches!(envelope.payload, Payload::Management { .. })
+                    && self.management_view.is_none()
+                {
+                    return Err(Error::Invalid("M8_NOT_ENABLED"));
+                }
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
                     return Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"));
                 }
@@ -3143,7 +3315,9 @@ impl Node {
                 }
                 let autonomy = matches!(
                     envelope.payload,
-                    Payload::Autonomy { .. } | Payload::ServiceObject { .. }
+                    Payload::Autonomy { .. }
+                        | Payload::ServiceObject { .. }
+                        | Payload::Management { .. }
                 );
                 if autonomy
                     && (envelope.origin != peer
@@ -3152,6 +3326,27 @@ impl Node {
                         || !self.hop_preferred.contains_key(&peer))
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                if let Payload::Request(request) = &envelope.payload {
+                    self.check_management_hops(&request.hops, now)?;
+                    if let Some(view) = &self.management_view {
+                        let source = request
+                            .hops
+                            .first()
+                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?;
+                        let target = request
+                            .hops
+                            .last()
+                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?;
+                        if view.state.acl(
+                            source,
+                            &mesh_core::management::node_resource(target),
+                            view.wall_at(Some(now)),
+                        ) != mesh_core::management::Access::Allow
+                        {
+                            return Err(Error::Invalid("M8_ACL_DENIED"));
+                        }
+                    }
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
                     let outputs = self
@@ -3363,6 +3558,23 @@ impl Node {
     ) -> Result<Vec<Datagram>> {
         let address = endpoint.address;
         match &e.payload {
+            #[cfg(target_os = "linux")]
+            Payload::Management { message } => {
+                if e.origin != ingress
+                    || e.recipient != self.id()
+                    || !self.neighbors.get(&ingress).is_some_and(|neighbor| {
+                        neighbor
+                            .validated
+                            .get(&(endpoint.socket, endpoint.address))
+                            .is_some_and(|until| *until > now)
+                    })
+                    || !self.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("M8_REQUIRES_DIRECT_NEIGHBOR"));
+                }
+                self.receive_management(ingress, message, wall, now)?;
+                Ok(Vec::new())
+            }
             #[cfg(target_os = "linux")]
             Payload::Autonomy { record } => {
                 if e.origin != ingress

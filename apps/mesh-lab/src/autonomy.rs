@@ -171,7 +171,9 @@ impl Node {
     /// Planning input only: the final per-hop Installer/HopAuth/READY gates are still mandatory.
     pub fn mesh_topology(&self, wall: u64, now: u64) -> Option<GraphSnapshot> {
         let e = self.enrollment.as_ref()?;
-        Some(e.autonomy.topology.snapshot(&e.members, wall, now))
+        let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        self.project_management_graph(&mut graph, wall, now);
+        Some(graph)
     }
     pub(crate) fn seed_bootstrap(
         &mut self,
@@ -513,6 +515,10 @@ impl Node {
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
+        } else {
+            0
+        } | if self.management_view.is_some() {
+            crate::management::FEATURE
         } else {
             0
         };

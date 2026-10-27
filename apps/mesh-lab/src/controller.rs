@@ -352,7 +352,8 @@ impl Node {
             return Ok(());
         }
         e.controller.next_tick = now.saturating_add(200);
-        let graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
         let edges: BTreeSet<_> = graph
             .links
