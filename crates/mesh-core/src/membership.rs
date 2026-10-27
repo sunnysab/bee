@@ -27,6 +27,7 @@ pub struct TicketClaims {
     pub subject: [u8; 32],
     pub revision: u64,
     pub not_before: u64,
+    /// `u64::MAX` is an explicit, non-expiring membership; finite tickets retain the TTL bound.
     pub expires: u64,
     pub relay: bool,
     pub data: bool,
@@ -52,7 +53,7 @@ impl TicketClaims {
         if self.expires <= self.not_before {
             return Err(Error::Invalid("BAD_TICKET_VALIDITY"));
         }
-        if self.expires - self.not_before > TICKET_TTL_MAX {
+        if self.expires != u64::MAX && self.expires - self.not_before > TICKET_TTL_MAX {
             return Err(Error::Invalid("TICKET_TTL_TOO_LONG"));
         }
         // A revoked ticket must not carry rights; the ambiguity is rejected, not resolved.
@@ -341,7 +342,7 @@ impl Members {
         let deadline = if blocked {
             now
         } else {
-            now.saturating_add((ticket.claims.expires - wall) * 1000)
+            now.saturating_add((ticket.claims.expires - wall).saturating_mul(1000))
         };
         self.entries.insert(
             id,
@@ -577,6 +578,49 @@ mod tests {
             Ticket::decode(&long),
             Err(Error::Invalid("BAD_TICKET_LENGTH"))
         ));
+    }
+
+    #[test]
+    fn non_expiring_members_survive_elapsed_time_and_restore_but_not_revocation() {
+        let root = authority(1);
+        let mut permanent = claims([9; 32], 1);
+        permanent.expires = u64::MAX;
+        let ticket = Ticket::sign(permanent, &root).unwrap();
+        let decoded = Ticket::decode(&ticket.encode().unwrap()).unwrap();
+        assert_eq!(decoded, ticket);
+        let id = node_id(&ticket.claims.subject);
+        let mut members = table();
+        members.apply(ticket.clone(), 1000, 0).unwrap();
+        let later = 1000 + 365 * 24 * 3600;
+        let monotonic = (later - 1000) * 1000;
+        assert!(members.expire(later, monotonic).is_empty());
+        assert!(members.get(&id, later, monotonic).is_ok());
+
+        let mut restored = table();
+        restored
+            .restore_floor(decoded, true, false, later, monotonic)
+            .unwrap();
+        assert!(restored.get(&id, later, monotonic).is_ok());
+        assert_eq!(restored.channel_deadline(&id), Some(u64::MAX));
+
+        let mut revoked = ticket.claims.clone();
+        revoked.revision += 1;
+        revoked.revoked = true;
+        revoked.relay = false;
+        revoked.data = false;
+        let revoked = Ticket::sign(revoked, &root).unwrap();
+        restored.apply(revoked.clone(), later, monotonic).unwrap();
+        assert!(restored.get(&id, later, monotonic).is_err());
+        assert!(matches!(
+            restored.apply(ticket.clone(), later, monotonic),
+            Err(Error::Invalid("STALE_REVISION"))
+        ));
+        let mut after_restart = table();
+        after_restart
+            .restore_floor(revoked, true, true, later, 0)
+            .unwrap();
+        assert!(after_restart.get(&id, later, 0).is_err());
+        assert!(after_restart.apply(ticket, later, 0).is_err());
     }
 
     #[test]

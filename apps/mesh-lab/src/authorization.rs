@@ -435,6 +435,33 @@ mod tests {
     }
 
     #[test]
+    fn non_expiring_authorization_survives_reopen_until_explicit_denial() {
+        let temp = Temp::new();
+        let mut permanent = ticket(1, 1);
+        permanent.claims.expires = u64::MAX;
+        let mut store = temp.open();
+        store
+            .remember(permanent.clone(), true, true, false)
+            .unwrap();
+        store.expire(365 * 24 * 3600).unwrap();
+        assert!(!store.denied(&permanent));
+        drop(store);
+
+        let mut store = temp.open();
+        assert_eq!(store.entries().unwrap().next().unwrap().ticket, permanent);
+        assert!(!store.denied(&permanent));
+        store.deny(node_id(&permanent.claims.subject)).unwrap();
+        drop(store);
+
+        let mut store = temp.open();
+        assert!(store.denied(&permanent));
+        assert!(matches!(
+            store.remember(permanent, false, true, false),
+            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+        ));
+    }
+
+    #[test]
     fn either_slot_damage_or_truncation_is_fatal() {
         let temp = Temp::new();
         let mut store = temp.open();

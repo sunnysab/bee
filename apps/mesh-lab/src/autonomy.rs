@@ -462,7 +462,7 @@ impl Node {
                 bytes,
                 targets,
                 expires,
-                deadline: now.saturating_add(expires.saturating_sub(wall) * 1000),
+                deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
             };
             return;
         }
@@ -484,7 +484,7 @@ impl Node {
             bytes,
             targets,
             expires,
-            deadline: now.saturating_add(expires.saturating_sub(wall) * 1000),
+            deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
         });
     }
     fn publish_record(&mut self, body: Body, wall: u64, now: u64) -> Result<()> {
@@ -976,6 +976,24 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn non_expiring_ticket_flood_keeps_a_bounded_queue_without_deadline_overflow() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 1000);
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        node.enrollment.as_mut().unwrap().autonomy.queue.clear();
+        node.flood(Key::Ticket(peer), vec![1], u64::MAX, None, WALL + 1, 1000);
+        let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].deadline, u64::MAX);
+        node.flood(Key::Ticket(peer), vec![2], u64::MAX, None, WALL + 1, 1000);
+        let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].bytes, [2]);
+        assert_eq!(queue[0].deadline, u64::MAX);
+    }
+
     #[test]
     fn native_dial_failure_stops_discovery_without_reinserting_work() {
         let mut lab = Lab::new(2);
