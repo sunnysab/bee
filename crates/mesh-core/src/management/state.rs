@@ -12,6 +12,8 @@ use crate::identity::Identity;
 use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod checkpoint;
+
 #[derive(Clone)]
 struct Capability {
     grant: GrantCapability,
@@ -64,6 +66,8 @@ pub struct State {
     head: (u64, CommitId),
     head_at: u64,
     commits: BTreeMap<u64, Commit>,
+    commit_ids: BTreeMap<u64, CommitId>,
+    checkpoint: Option<Vec<u8>>,
     ops: BTreeMap<OpId, u64>,
     authors: BTreeMap<PrincipalId, BTreeMap<u64, OpId>>,
     isolated: BTreeSet<PrincipalId>,
@@ -96,6 +100,8 @@ impl State {
             head: (0, [0; 32]),
             head_at: 0,
             commits: BTreeMap::new(),
+            commit_ids: BTreeMap::new(),
+            checkpoint: None,
             ops: BTreeMap::new(),
             authors: BTreeMap::new(),
             isolated: BTreeSet::new(),
@@ -123,6 +129,22 @@ impl State {
     pub fn head(&self) -> (u64, CommitId) {
         self.head
     }
+    pub fn has_op(&self, id: &OpId) -> bool {
+        self.ops.contains_key(id)
+    }
+
+    pub fn commit_id(&self, seq: u64) -> Option<CommitId> {
+        self.commit_ids.get(&seq).copied()
+    }
+
+    pub fn commits_from(&self, start: u64, count: usize) -> Vec<Commit> {
+        self.commits
+            .range(start..)
+            .take(count.min(8))
+            .map(|(_, commit)| commit.clone())
+            .collect()
+    }
+
     pub fn commits(&self) -> Vec<Commit> {
         self.commits.values().cloned().collect()
     }
@@ -135,23 +157,29 @@ impl State {
         if history.len() > MAX_COMMITS {
             return Err(Error::Invalid("M8_CAPACITY"));
         }
-        if history.len() < self.commits.len() {
+        if history.len() < self.head.0 as usize {
             return Err(Error::Invalid("M8_STALE_SNAPSHOT"));
         }
-        if self
-            .commits
-            .values()
-            .zip(history)
-            .any(|(known, incoming)| known != incoming)
-        {
-            return Err(Error::Invalid("M8_SNAPSHOT_CONFLICT"));
+        for (index, commit) in history.iter().enumerate() {
+            if commit.seq != index as u64 + 1 {
+                return Err(Error::Invalid("M8_BAD_HISTORY_ORDER"));
+            }
+            if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?)
+            {
+                return Err(Error::Invalid("M8_SNAPSHOT_CONFLICT"));
+            }
         }
         let mut candidate = self.clone();
-        for commit in &history[self.commits.len()..] {
+        for commit in &history[self.head.0 as usize..] {
             candidate.accept(commit.clone())?;
         }
         *self = candidate;
         Ok(())
+    }
+
+    /// Host-side verified safety failures may only withdraw authorization, never grant it.
+    pub fn disable(&mut self) {
+        self.unavailable = true;
     }
 
     pub fn is_unavailable(&self) -> bool {
@@ -170,15 +198,23 @@ impl State {
         if root.public() != self.root {
             return Err(Error::Invalid("M8_BAD_ROOT"));
         }
+        self.validate_proposal(&op, at)?;
+        Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
+    }
+
+    /// Nodes may check a proposal before relaying it; this does not confirm or apply it.
+    pub fn validate_proposal(&self, op: &Op, at: u64) -> Result<()> {
+        if self.unavailable {
+            return Err(Error::Invalid("M8_UNAVAILABLE"));
+        }
         op.verify(self.network, self.epoch, at)?;
         let id = op.id()?;
         if self.ops.contains_key(&id) {
             return Err(Error::Invalid("M8_OP_RESUBMITTED"));
         }
-        self.check_author(&op, &id)?;
-        self.check(&op, at)?;
-        self.capacity(&op, &id)?;
-        Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
+        self.check_author(op, &id)?;
+        self.check(op, at)?;
+        self.capacity(op, &id)
     }
 
     /// Valid equivocation and capacity failures retain fail-closed diagnostics;
@@ -192,7 +228,7 @@ impl State {
         let id = commit.op.id()?;
         let commit_id = commit.id()?;
         if commit.seq <= self.head.0 {
-            if self.commits.get(&commit.seq) == Some(&commit) {
+            if self.commit_ids.get(&commit.seq) == Some(&commit_id) {
                 return Ok(Apply::Duplicate);
             }
             self.unavailable = true;
@@ -635,7 +671,7 @@ impl State {
 
     /// Bounded tables are checked before any insertion; no index may exceed its limit.
     fn capacity(&self, op: &Op, id: &OpId) -> Result<()> {
-        if self.commits.len() >= MAX_COMMITS {
+        if self.ops.len() >= MAX_COMMITS {
             return Err(Error::Invalid("M8_CAPACITY"));
         }
         if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {
@@ -687,11 +723,8 @@ impl State {
         Ok(())
     }
 
-    fn apply(&mut self, commit: Commit, id: OpId, commit_id: CommitId) -> Apply {
-        let at = commit.committed_at;
-        let author = commit.op.principal();
-        let proof = commit.op.claims.capability_proof;
-        match &commit.op.action {
+    fn materialize(&mut self, action: &Action, id: OpId, author: PrincipalId, proof: OpId) {
+        match action {
             Action::GrantCapability(grant) => {
                 self.capabilities.insert(
                     id,
@@ -773,12 +806,24 @@ impl State {
                 );
             }
         }
+    }
+
+    fn apply(&mut self, commit: Commit, id: OpId, commit_id: CommitId) -> Apply {
+        let at = commit.committed_at;
+        let author = commit.op.principal();
+        self.materialize(
+            &commit.op.action,
+            id,
+            author,
+            commit.op.claims.capability_proof,
+        );
         self.authors
             .entry(author)
             .or_default()
             .insert(commit.op.claims.author_seq, id);
         self.ops.insert(id, commit.seq);
         self.head = (commit.seq, commit_id);
+        self.commit_ids.insert(commit.seq, commit_id);
         self.head_at = at;
         self.commits.insert(commit.seq, commit);
         Apply::Inserted

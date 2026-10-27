@@ -31,6 +31,8 @@ pub const PERMANENT: u64 = u64::MAX;
 pub const MAX_OP: usize = 800;
 /// Seal is 118 bytes over the op; 918 is the frozen hard cap.
 pub const MAX_COMMIT: usize = 918;
+/// Root-signed snapshot: at most 4 MiB of material and a 154-byte signed envelope.
+pub const MAX_SNAPSHOT: usize = 4 * 1024 * 1024 + 154;
 pub const MAX_PARENTS: usize = 4;
 pub const MAX_ACTION: usize = 256;
 
@@ -60,6 +62,23 @@ pub const PERMISSIONS: u16 = 0x7f;
 /// BLAKE3(`mesh-principal-v1\0` || Ed25519 public key). Never a `NodeId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrincipalId(pub [u8; 32]);
+
+/// ACL resource for an authenticated destination node, never derived from an IP address.
+pub fn node_resource(node: &NodeId) -> ResourceId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-node-resource-v1\0");
+    hash.update(node);
+    hash.finalize().as_bytes()[..16]
+        .try_into()
+        .expect("fixed resource size")
+}
+
+pub fn snapshot_id(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-config-snapshot-id-v1\0");
+    hash.update(bytes);
+    *hash.finalize().as_bytes()
+}
 
 pub fn principal_id(public: &[u8; 32]) -> PrincipalId {
     let mut hash = blake3::Hasher::new();
