@@ -21,15 +21,15 @@
 
 为同一 Node 对、同一 E2E Session 保留按族区分的独立 **Installer PathID**，不是复合伪 ID；两次正常 `install` 各自产生随机 ID、控制事务、Label、generation 与 READY。Managed Path 记录 `family: Option<bool>`：历史 failover 为 None 并保留原选择，显式多路径模式为 Some(v4/v6)，READY 刷新与发送只重验指定族，不得拿另一族的可用性代替。`release`/`invalidate` 仍以那个真实 PathID 精确退休，租期、HopAuth 标签和源路径索引不另造映射。
 
-复用现有 Planner 和双族 NeighborAuth，不把地址 Hint/STUN 结果直接变成 ACTIVE。去重键在多路径模式中为 `(hops, family)`：仅对**完全相同 hops、不同族**开放第二条安装；对不同 hops 的方案继续保留原有“中间 relay 不相交”约束，不为制造独立性而全面放宽。两个族共用相同 Relay 时必须标注共享中继，不将其视为独立瓶颈。初期仍限制每 target 两条 Managed Path；达到上限不再分配，不能借族扩容绕过 Installer/source/Label 配额。
+复用现有 Planner 和双族 NeighborAuth，不把地址 Hint/STUN 结果直接变成 ACTIVE。去重键在多路径模式中为 `(hops, family)`：仅对**完全相同 hops、不同族**开放第二条安装；对不同 hops 的方案继续保留原有“中间 relay 不相交”约束，不为制造独立性而全面放宽。两个族共用相同 Relay 时必须标注共享中继，不将其视为独立瓶颈。初期仍限制每 target 两条 Managed Path；flow_balance 为每个地址族保留一个槽位，不让早到的 IPv4 primary+standby 占满两个槽位后永久挤掉 IPv6。仅有一个可用族时可以暂用单路径；默认 failover 仍保留原有同族 direct/relay 主备。达到上限不再分配，不能借族扩容绕过 Installer/source/Label 配额。
 
 调度仅消费调用方核验的 READY，选择结果只是提示。接口沿用 `Manager`/`ReadyPath`/`Selected`，通过显式本地模式增加 `failover`、`flow_balance`、实验性 `aggregate`。未配置时行为不变。现有 M4/M5/M6 调用无需默认为实验模式。Planner 不增加族参数：Controller 从现有 `PlannedRoute.first_transports` 与 first-hop 真实 READY tuple 生成可用族；`ReadyPath.kind`/`Selected.kind` 继续表达已验证传输，不额外增加重复 family 字段。Installer 以随机 PathID 为事务键，现有 `start` 允许相同 hops 的不同 ID 正常独立安装；仅 Controller 的去重需要调整。`Managed.family=None` 的历史 failover 仍允许同一真实 PathID 在重新核验后从 Udp4 迁往 Udp6，这与显式族固定的多路径实例不同。
 
 - **failover**：保留现有优先级、RTT/Loss 成本、迟滞和冷却，不强制双路径发包。
-- **flow_balance**：新流按有界路径权重分配，已存活流保持绑定，不因微小指标波动迁移；无效/过期/撤权立即退出。初期权重是本地显式容量比，归一化到 1..64，未知容量取 1；在可用路径的既有 flow 数除以权重最小者分配新流，用整数交叉相乘比较，tie-break 为真实 PathID。只在新建/失效流时分配，不为每包重新均衡；权重更新不搬动活流。没有实测容量时报告 equal_weight，而不谎称自适应带宽估计。流表继续限制 1024；到期仅清理空闲流。
+- **flow_balance**：新流按有界路径权重分配，已存活流保持绑定，不因微小指标波动迁移；无效/过期/撤权立即退出。初期权重是本地显式容量比，归一化到 1..64，未知容量取 1；在可用路径的既有 flow 数除以权重最小者分配新流，用整数交叉相乘比较，平手按既有 priority、有效质量成本、真实 PathID 顺序确定性排序。只在新建/失效流时分配，不为每包重新均衡；权重更新不搬动活流。没有实测容量时报告 equal_weight，而不谎称自适应带宽估计。流表继续限制 1024；到期仅清理空闲流。
 - **aggregate**：仅显式启用的受控 TCP 批量流。按字节容量、发送队列和预计到达时间选路，限制两路径在途偏斜；不是无条件逐包轮询。共享瓶颈下可以退回最快路径，但必须如实报告未取得聚合收益。先不承诺任意业务协议的有序交付。
 
-局部发送队列满或本机限速与远端路径故障分别计数，不应仅因局部资源受限使全 Peer 或两族一起失效。当前具体缺口是 `send_mesh_active` 对任意 `send_packet` 错误都 `manager.invalidate`，而 `transmit_on` 把共享桶耗尽归为 `OUTPUT_RESOURCE_LIMITED`；本轮须测试该错误不会使两族依次退出 READY。先明确区分本机背压/限速、需要重建的密钥状态、失效传输和授权拒绝，不把所有 Err 都当远端故障。成员撤权、NativePermit 关闭等真正共享故障仍必须整体 fail-closed。
+局部发送队列满或本机限速与远端路径故障分别计数，不应仅因局部资源受限使全 Peer 或两族一起失效。当前具体缺口是 `send_mesh_active` 对任意 `send_packet` 错误都 `manager.invalidate`，而 `transmit_on` 把共享桶耗尽归为 `OUTPUT_RESOURCE_LIMITED`；本轮须测试该错误不会使两族依次退出 READY。先明确区分本机背压/限速、需要重建的密钥状态、失效传输和授权拒绝，不把所有 Err 都当远端故障。成员撤权、NativePermit 关闭等真正共享故障仍必须整体 fail-closed。真实发送 I/O 错误只撤掉选中 tuple 的验证与对应 TCP carrier；TCP poll 失败同样先撤单 tuple，仅当已无其它验证传输时才沿原 mark_down 退休整个 Peer。固定族 Path 失去该族 READY 后释放元数据位置，允许控制器复用既有 Planner 重建替代路径，不能用另一族冒充它仍可用。
 
 错误分类契约：
 
@@ -43,7 +43,7 @@
 
 同一包部分分片已经发出后失败也不隐式复制或回滚 Counter；上层看到错误，保留该事实与队列/丢弃计数。
 
-READY 质量接口明确改为 `rtt_us: Option<u32>`、`loss_ppm: Option<u32>`，对应样本数/来源由路径指标快照记录，所有构造者/测试一并迁移；历史提供过样本的夹具显式 Some，产品未采样为 None。failover 对无 RTT 的路径使用保守 100 ms 本地估价（不是测量值），同等未知路径稳定按现有策略顺序选择；loss 未知不额外伪造 loss，报告必须为 null。flow_balance 的初始均分不依赖假 0 RTT。模式更改不得悄悄搬动已有流；初期只允许无活流时切换模式。
+READY 质量接口明确改为 `rtt_us: Option<u32>`、`loss_ppm: Option<u32>`，对应样本数/来源由路径指标快照记录，所有构造者/测试一并迁移；历史提供过样本的夹具显式 Some，产品未采样为 None。failover 对无 RTT 的路径使用保守 100 ms 本地估价（不是测量值），同等未知路径稳定按现有策略顺序选择；loss 未知不额外伪造 loss，报告必须为 null。flow_balance 的初始均分不依赖假 0 RTT。模式更改不得悄悄搬动已有流；Manager 仅无活流时允许切换，Node 入口还要求尚未注册 target，因此 member 的 path_mode 是启动配置，省略即 failover，显式 flow_balance 才启用。M7-01 拒绝 aggregate 配置，不暗开原型。
 
 ### 2. Counter、乱序与接收资源
 

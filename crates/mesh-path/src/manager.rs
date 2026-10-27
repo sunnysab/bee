@@ -18,17 +18,36 @@ use std::{collections::BTreeMap, net::IpAddr};
 pub const MAX_READY_PATHS: usize = 256;
 /// Bound on sticky flow decisions; expired decisions are pruned before insertion.
 pub const MAX_FLOWS: usize = 1024;
-/// How long a flow keeps its chosen path before quality is re-evaluated.
+/// Idle lifetime of a cached flow binding; active selections extend it.
 pub const FLOW_LEASE_MS: u64 = 60_000;
 /// Rate limit for a failing path and for moving a flow to a cheaper path.
 pub const COOLDOWN_MS: u64 = 200;
 /// A challenger must be cheaper than the sticky path by at least these microseconds.
 pub const HYSTERESIS_US: u32 = 5_000;
 
+/// Local policy for assigning flows to already-READY paths.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScheduleMode {
+    #[default]
+    Failover,
+    FlowBalance,
+}
+
+impl ScheduleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failover => "failover",
+            Self::FlowBalance => "flow_balance",
+        }
+    }
+}
+
 /// The flow kept the path it already used.
 pub const REASON_STICKY: &str = "flow_sticky";
-/// The cheapest validated path won, by quality or because the sticky one left.
+/// A new flow took the selected candidate, or the sticky path left.
 pub const REASON_QUALITY: &str = "best_quality";
+/// A new flow took the least occupied capacity-weighted path.
+pub const REASON_BALANCE: &str = "flow_balance";
 
 /// A caller-verified READY path. Local DTO, not a wire type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +64,10 @@ pub struct ReadyPath {
     pub validated_at: u64,
     /// Local monotonic milliseconds when the transport/label proof expires.
     pub expires_at: u64,
-    pub rtt_us: u32,
-    pub loss_ppm: u32,
+    /// A local sample, or `None` when this path has no RTT measurement yet.
+    pub rtt_us: Option<u32>,
+    /// A local sample, or `None` when this path has no loss measurement yet.
+    pub loss_ppm: Option<u32>,
 }
 
 /// An already-parsed inner 5-tuple; this module does not parse IP or transport headers.
@@ -85,8 +106,10 @@ struct Binding {
 pub struct Manager {
     network: NetworkId,
     native: Option<NativePermit>,
+    mode: ScheduleMode,
     paths: BTreeMap<PathId, ReadyPath>,
     priorities: BTreeMap<PathId, u64>,
+    weights: BTreeMap<PathId, u8>,
     flows: BTreeMap<FlowKey, Binding>,
     cooling: BTreeMap<PathId, u64>,
 }
@@ -98,8 +121,10 @@ impl Manager {
         Ok(Self {
             network,
             native: None,
+            mode: ScheduleMode::Failover,
             paths: BTreeMap::new(),
             priorities: BTreeMap::new(),
+            weights: BTreeMap::new(),
             flows: BTreeMap::new(),
             cooling: BTreeMap::new(),
         })
@@ -114,8 +139,10 @@ impl Manager {
         Ok(Self {
             network,
             native: Some(permit),
+            mode: ScheduleMode::Failover,
             paths: BTreeMap::new(),
             priorities: BTreeMap::new(),
+            weights: BTreeMap::new(),
             flows: BTreeMap::new(),
             cooling: BTreeMap::new(),
         })
@@ -127,6 +154,7 @@ impl Manager {
         {
             self.paths.clear();
             self.priorities.clear();
+            self.weights.clear();
             self.flows.clear();
             self.cooling.clear();
             return Err(error);
@@ -149,7 +177,7 @@ impl Manager {
             || view.peer == [0; 32]
             || view.epoch == [0; 16]
             || view.next_hop == [0; 32]
-            || view.loss_ppm > 1_000_000
+            || view.loss_ppm.is_some_and(|loss| loss > 1_000_000)
             || view.validated_at > now
             || view.expires_at <= now
             || view.expires_at <= view.validated_at
@@ -188,12 +216,58 @@ impl Manager {
         Ok(())
     }
 
+    pub fn mode(&self) -> ScheduleMode {
+        self.mode
+    }
+
+    /// Mode changes never move live flows; only an empty flow table may change policy.
+    pub fn set_mode(&mut self, mode: ScheduleMode) -> Result<()> {
+        self.check_native()?;
+        if self.mode == mode {
+            return Ok(());
+        }
+        if !self.flows.is_empty() {
+            return Err(Error::Invalid("SCHEDULER_BUSY"));
+        }
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// Local capacity hint in `1..=64`; unknown capacity is implicitly 1.
+    pub fn set_weight(&mut self, path: PathId, weight: u8) -> Result<()> {
+        self.check_native()?;
+        if !self.paths.contains_key(&path) {
+            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+        }
+        if !(1..=64).contains(&weight) {
+            return Err(Error::Invalid("BAD_PATH_WEIGHT"));
+        }
+        self.weights.insert(path, weight);
+        Ok(())
+    }
+
+    /// Bounded read-only view of current sticky bindings; expiry still happens in `tick`.
+    pub fn flow_bindings(&self) -> Vec<(FlowKey, PathId)> {
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            return Vec::new();
+        }
+        self.flows
+            .iter()
+            .map(|(flow, binding)| (*flow, binding.path))
+            .collect()
+    }
+
     /// Neighbor loss, ABORT or revocation: the path leaves now and always cools down.
     pub fn invalidate(&mut self, path: PathId, now: u64) -> bool {
         if self.check_native().is_err() {
             return false;
         }
         let removed = self.paths.remove(&path).is_some();
+        self.weights.remove(&path);
         self.flows.retain(|_, binding| binding.path != path);
         // An unknown ID adds no state; a known one keeps or refreshes its own deadline, so
         // no cooldown is ever skipped for capacity.
@@ -215,6 +289,7 @@ impl Manager {
             return false;
         }
         self.flows.retain(|_, binding| binding.path != path);
+        self.weights.remove(&path);
         self.paths.remove(&path).is_some()
     }
 
@@ -228,6 +303,14 @@ impl Manager {
     ) -> Result<Selected> {
         self.check_native()?;
         self.reap(now);
+        if self.mode == ScheduleMode::FlowBalance {
+            // A live flow keeps its path without a table-wide weighted scan.
+            if let Some(binding) = self.sticky(flow, peer, epoch, now) {
+                return self.bind(flow, binding.path, peer, epoch, now, REASON_STICKY);
+            }
+            let path = self.balance_best(peer, epoch, now)?;
+            return self.bind(flow, path, peer, epoch, now, REASON_BALANCE);
+        }
         let best = self.best(peer, epoch, now)?;
         let sticky = self.flows.get(&flow).copied().filter(|b| {
             b.peer == peer
@@ -251,9 +334,37 @@ impl Manager {
             Some(b) => (b.path, REASON_STICKY),
             None => (best, REASON_QUALITY),
         };
+        self.bind(flow, path, peer, epoch, now, reason)
+    }
+
+    fn sticky(&self, flow: FlowKey, peer: NodeId, epoch: EpochId, now: u64) -> Option<Binding> {
+        self.flows.get(&flow).copied().filter(|b| {
+            b.peer == peer
+                && b.epoch == epoch
+                && self
+                    .paths
+                    .get(&b.path)
+                    .is_some_and(|view| self.usable(view, peer, epoch, now))
+        })
+    }
+
+    fn bind(
+        &mut self,
+        flow: FlowKey,
+        path: PathId,
+        peer: NodeId,
+        epoch: EpochId,
+        now: u64,
+        reason: &'static str,
+    ) -> Result<Selected> {
         if !self.flows.contains_key(&flow) && self.flows.len() >= MAX_FLOWS {
             return Err(Error::Invalid("FLOW_RESOURCE_LIMITED"));
         }
+        let view = self
+            .paths
+            .get(&path)
+            .copied()
+            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))?;
         // Keep the moment of the last move, so the next quality switch waits a cooldown.
         let since = self
             .flows
@@ -270,11 +381,6 @@ impl Manager {
                 until: now.saturating_add(FLOW_LEASE_MS),
             },
         );
-        let view = self
-            .paths
-            .get(&path)
-            .copied()
-            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))?;
         Ok(Selected {
             path,
             peer,
@@ -340,6 +446,36 @@ impl Manager {
             .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
     }
 
+    fn balance_best(&self, peer: NodeId, epoch: EpochId, now: u64) -> Result<PathId> {
+        let mut loads: BTreeMap<PathId, u64> = BTreeMap::new();
+        for binding in self.flows.values() {
+            *loads.entry(binding.path).or_default() += 1;
+        }
+        self.paths
+            .values()
+            .filter(|view| self.usable(view, peer, epoch, now))
+            .min_by(|a, b| {
+                let a_weight = u128::from(self.weight(a.path));
+                let b_weight = u128::from(self.weight(b.path));
+                let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
+                let b_load = u128::from(loads.get(&b.path).copied().unwrap_or(0));
+                // Compare load/weight by integer cross multiplication; no float rounding.
+                (a_load * b_weight).cmp(&(b_load * a_weight)).then_with(|| {
+                    (self.priority(a.path), cost(a), a.path).cmp(&(
+                        self.priority(b.path),
+                        cost(b),
+                        b.path,
+                    ))
+                })
+            })
+            .map(|view| view.path)
+            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
+    }
+
+    fn weight(&self, path: PathId) -> u8 {
+        self.weights.get(&path).copied().unwrap_or(1)
+    }
+
     fn usable(&self, view: &ReadyPath, peer: NodeId, epoch: EpochId, now: u64) -> bool {
         view.peer == peer
             && view.epoch == epoch
@@ -352,6 +488,7 @@ impl Manager {
         self.paths.retain(|_, view| view.expires_at > now);
         self.priorities
             .retain(|path, _| self.paths.contains_key(path));
+        self.weights.retain(|path, _| self.paths.contains_key(path));
         self.cooling.retain(|_, until| *until > now);
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
@@ -368,10 +505,12 @@ fn better(challenger: &ReadyPath, current: &ReadyPath) -> bool {
 }
 
 /// Expected per-packet cost in microseconds; loss inflates the RTT estimate.
-/// This orders candidates locally; it is not a latency measurement.
+/// Unknown RTT uses a conservative local 100 ms estimate, not a measurement, and
+/// unknown loss adds no penalty. This only orders candidates locally.
 fn cost(view: &ReadyPath) -> u64 {
-    let loss = u64::from(view.loss_ppm.min(1_000_000));
-    u64::from(view.rtt_us).saturating_mul(1_000_000 + loss) / 1_000_000
+    let rtt = u64::from(view.rtt_us.unwrap_or(100_000));
+    let loss = u64::from(view.loss_ppm.unwrap_or(0).min(1_000_000));
+    rtt.saturating_mul(1_000_000 + loss) / 1_000_000
 }
 
 #[cfg(test)]
@@ -400,8 +539,8 @@ mod tests {
             next_hop: PEER,
             validated_at: 0,
             expires_at: 1_000_000,
-            rtt_us,
-            loss_ppm: 0,
+            rtt_us: Some(rtt_us),
+            loss_ppm: Some(0),
         }
     }
 
@@ -427,6 +566,17 @@ mod tests {
 
     fn manager() -> Manager {
         Manager::new(NET, NetScope::LoopbackLab).unwrap()
+    }
+
+    fn balanced() -> Manager {
+        let mut m = manager();
+        m.set_mode(ScheduleMode::FlowBalance).unwrap();
+        m
+    }
+
+    fn ready_pair(m: &mut Manager, rtt_us: u32) {
+        m.ready(view(1, TransportKind::Udp4, rtt_us), 0).unwrap();
+        m.ready(view(2, TransportKind::Udp6, rtt_us), 0).unwrap();
     }
 
     fn nothing_selected(m: &mut Manager, peer: NodeId, epoch: EpochId, now: u64) -> bool {
@@ -524,6 +674,7 @@ mod tests {
         );
         manager.ready(authorized_view, 0).unwrap();
         manager.prioritize(path_id(0), 0).unwrap();
+        manager.set_weight(path_id(0), 1).unwrap();
         assert_eq!(
             manager.select(peer, flow(1), EPOCH, 0).unwrap().path,
             path_id(0)
@@ -544,7 +695,10 @@ mod tests {
         assert!(!manager.withdraw(path_id(0)));
         manager.tick(1);
         assert_eq!(manager.occupied(), 0);
-        assert!(manager.flows.is_empty() && manager.priorities.is_empty());
+        assert!(
+            manager.flows.is_empty() && manager.priorities.is_empty() && manager.weights.is_empty()
+        );
+        assert!(manager.flow_bindings().is_empty());
         assert!(Manager::new(NET, NetScope::ControlledPublic).is_err());
     }
 
@@ -613,7 +767,7 @@ mod tests {
         // Heavy loss makes the IPv6 path costlier for a second, sticky-free flow.
         m.ready(
             ReadyPath {
-                loss_ppm: 1_000_000,
+                loss_ppm: Some(1_000_000),
                 ..view(2, TransportKind::Udp6, 12_000)
             },
             0,
@@ -775,7 +929,7 @@ mod tests {
                 ..view(4, TransportKind::Udp4, 1_000)
             },
             ReadyPath {
-                loss_ppm: 1_000_001,
+                loss_ppm: Some(1_000_001),
                 ..view(5, TransportKind::Udp4, 1_000)
             },
         ] {
@@ -809,7 +963,7 @@ mod tests {
         // Quality may still be refreshed for the same PathID and peer epoch.
         m.ready(
             ReadyPath {
-                rtt_us: 20_000,
+                rtt_us: Some(20_000),
                 ..view(6, TransportKind::Udp4, 1_000)
             },
             0,
@@ -1003,5 +1157,166 @@ mod tests {
             m.select(PEER, flow(42), EPOCH, 200).unwrap().path,
             path_id(1)
         );
+    }
+
+    #[test]
+    fn flow_balance_splits_new_tcp_flows_evenly_and_keeps_them_sticky() {
+        let mut m = balanced();
+        ready_pair(&mut m, 10_000);
+        let mut chosen = Vec::new();
+        for port in 0..32u16 {
+            let key = flow6(port);
+            chosen.push((key, m.select(PEER, key, EPOCH, 0).unwrap().path));
+        }
+        let v4 = chosen
+            .iter()
+            .filter(|(_, path)| *path == path_id(1))
+            .count();
+        let v6 = chosen
+            .iter()
+            .filter(|(_, path)| *path == path_id(2))
+            .count();
+        assert_eq!((v4, v6), (16, 16));
+        for (key, path) in chosen {
+            assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, path);
+        }
+        assert_eq!(m.flow_bindings().len(), 32);
+    }
+
+    #[test]
+    fn flow_balance_honors_weight_ratios_for_new_flows() {
+        let mut m = balanced();
+        ready_pair(&mut m, 10_000);
+        m.set_weight(path_id(1), 4).unwrap();
+        m.set_weight(path_id(2), 1).unwrap();
+        let mut v4 = 0;
+        let mut v6 = 0;
+        for port in 0..40u16 {
+            if m.select(PEER, flow6(port), EPOCH, 0).unwrap().path == path_id(1) {
+                v4 += 1;
+            } else {
+                v6 += 1;
+            }
+        }
+        assert_eq!((v4, v6), (32, 8));
+    }
+
+    #[test]
+    fn live_flow_ignores_quality_priority_and_weight_updates() {
+        let mut m = balanced();
+        ready_pair(&mut m, 10_000);
+        let key = flow6(1);
+        let chosen = m.select(PEER, key, EPOCH, 0).unwrap().path;
+        let other = if chosen == path_id(1) {
+            path_id(2)
+        } else {
+            path_id(1)
+        };
+        m.set_weight(chosen, 1).unwrap();
+        m.set_weight(other, 64).unwrap();
+        m.prioritize(chosen, 10).unwrap();
+        m.prioritize(other, 0).unwrap();
+        m.ready(
+            ReadyPath {
+                rtt_us: Some(900_000),
+                loss_ppm: Some(1_000_000),
+                ..view(1, TransportKind::Udp4, 10_000)
+            },
+            1,
+        )
+        .unwrap();
+        m.ready(
+            ReadyPath {
+                rtt_us: Some(1_000),
+                loss_ppm: Some(0),
+                ..view(2, TransportKind::Udp6, 10_000)
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, chosen);
+        assert_eq!(m.select(PEER, flow6(2), EPOCH, 1).unwrap().path, other);
+    }
+
+    #[test]
+    fn flow_balance_fails_over_and_never_uses_a_cooling_path() {
+        let mut m = balanced();
+        ready_pair(&mut m, 1_000);
+        m.set_weight(path_id(1), 8).unwrap();
+        let key = flow6(1);
+        assert_eq!(m.select(PEER, key, EPOCH, 0).unwrap().path, path_id(1));
+        assert!(m.invalidate(path_id(1), 10));
+        assert!(!m.weights.contains_key(&path_id(1)));
+        assert_eq!(m.select(PEER, key, EPOCH, 10).unwrap().path, path_id(2));
+        m.ready(view(1, TransportKind::Udp4, 1_000), 10).unwrap();
+        assert_eq!(
+            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS - 1)
+                .unwrap()
+                .path,
+            path_id(2)
+        );
+        assert_eq!(
+            m.select(PEER, flow6(3), EPOCH, 10 + COOLDOWN_MS)
+                .unwrap()
+                .path,
+            path_id(1)
+        );
+    }
+
+    #[test]
+    fn unknown_quality_is_not_fabricated_as_zero() {
+        let unknown = ReadyPath {
+            rtt_us: None,
+            loss_ppm: None,
+            ..view(1, TransportKind::Udp4, 1_000)
+        };
+        assert_eq!(cost(&unknown), 100_000);
+        assert_eq!(unknown.loss_ppm, None);
+        let mut m = manager();
+        m.ready(unknown, 0).unwrap();
+        m.ready(view(2, TransportKind::Udp6, 50_000), 0).unwrap();
+        assert_eq!(m.select(PEER, flow6(1), EPOCH, 0).unwrap().path, path_id(2));
+        assert_eq!(
+            cost(&ReadyPath {
+                loss_ppm: None,
+                ..view(3, TransportKind::Udp4, 10_000)
+            }),
+            10_000
+        );
+    }
+
+    #[test]
+    fn mode_and_weight_validation_refuse_bad_state_and_live_switches() {
+        let mut m = manager();
+        ready_pair(&mut m, 1_000);
+        assert!(matches!(
+            m.set_weight(path_id(9), 1),
+            Err(Error::Invalid("NO_VALIDATED_PATH"))
+        ));
+        assert!(matches!(
+            m.set_weight(path_id(1), 0),
+            Err(Error::Invalid("BAD_PATH_WEIGHT"))
+        ));
+        assert!(matches!(
+            m.set_weight(path_id(1), 65),
+            Err(Error::Invalid("BAD_PATH_WEIGHT"))
+        ));
+        m.set_weight(path_id(1), 64).unwrap();
+        assert_eq!(m.mode(), ScheduleMode::Failover);
+        assert_eq!(m.mode().as_str(), "failover");
+        m.set_mode(ScheduleMode::Failover).unwrap();
+        m.set_mode(ScheduleMode::FlowBalance).unwrap();
+        assert_eq!(m.mode().as_str(), "flow_balance");
+        let key = flow6(7);
+        let chosen = m.select(PEER, key, EPOCH, 0).unwrap().path;
+        assert!(matches!(
+            m.set_mode(ScheduleMode::Failover),
+            Err(Error::Invalid("SCHEDULER_BUSY"))
+        ));
+        m.set_mode(ScheduleMode::FlowBalance).unwrap();
+        assert_eq!(m.flow_bindings(), vec![(key, chosen)]);
+        m.set_weight(path_id(1), 1).unwrap();
+        m.set_weight(path_id(2), 64).unwrap();
+        assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, chosen);
     }
 }

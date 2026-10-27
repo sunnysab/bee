@@ -450,6 +450,36 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
     events
 }
 
+fn parse_path_mode(value: Option<&Value>) -> Result<mesh_path::manager::ScheduleMode> {
+    use mesh_path::manager::ScheduleMode;
+    match value {
+        None => Ok(ScheduleMode::Failover),
+        Some(Value::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
+        Some(Value::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
+        _ => Err(Error::Invalid("BAD_PATH_MODE")),
+    }
+}
+
+fn scheduler_status(node: &Node, now: u64) -> Value {
+    let paths = node.mesh_path_views(now);
+    let flows = node.mesh_flow_bindings();
+    json!({
+        "mode":node.path_mode().map(|mode|mode.as_str()),
+        "paths_total":paths.len(),"path_report_limit":64,
+        "flows_total":flows.len(),"flow_report_limit":128,
+        "paths":paths.iter().take(64).map(|view|json!({
+            "path":hex(&view.path),"peer":hex(&view.peer),"epoch":hex(&view.epoch),
+            "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
+            "label":view.label,"generation":view.generation,"socket":view.socket,
+            "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
+        })).collect::<Vec<_>>(),
+        "flows":flows.iter().take(128).map(|(flow,path)|json!({
+            "source":flow.source,"destination":flow.destination,"source_port":flow.source_port,
+            "destination_port":flow.destination_port,"protocol":flow.protocol,"path":hex(path),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 pub fn run(config_path: &Path) -> Result<()> {
     serve(config_path, None)
 }
@@ -479,8 +509,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "exposure_enabled",
             "guest_bind",
             "tcp",
+            "path_mode",
         ],
     )?;
+    let path_mode = parse_path_mode(cfg.get("path_mode"))?;
     let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
     let exposure_enabled = match cfg.get("exposure_enabled") {
         None => false,
@@ -555,6 +587,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    node.set_path_mode(path_mode)?;
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
     let bootstraps = cfg
         .get("bootstraps")
@@ -603,7 +636,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let addresses = node.addresses()?;
     let ips = node_ips(node.id());
     emit(
-        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","public_deployment_allowed":false}),
+        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
     )?;
     let rx = commands();
     let start = Instant::now();
@@ -692,6 +725,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 // sticky-closed capability reports closed here.
                                 "closed":node.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
+                            "scheduler":scheduler_status(&node,now),
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,
@@ -792,7 +826,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     result?;
     guest_cleanup?;
     emit(
-        json!({"event":"stopped","bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )
 }
 
@@ -800,6 +834,18 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
     use mesh_core::membership::TicketClaims;
+    #[test]
+    fn scheduler_mode_is_explicit_and_does_not_enable_aggregation() {
+        use mesh_path::manager::ScheduleMode;
+        assert_eq!(parse_path_mode(None).unwrap(), ScheduleMode::Failover);
+        assert_eq!(
+            parse_path_mode(Some(&json!("flow_balance"))).unwrap(),
+            ScheduleMode::FlowBalance
+        );
+        for invalid in [json!("aggregate"), json!(true), json!(""), json!(null)] {
+            assert!(parse_path_mode(Some(&invalid)).is_err());
+        }
+    }
     #[test]
     fn fixed_ids_commands_and_body_sizes_are_bounded() {
         assert!(decode::<16>(&"ab".repeat(16)).is_ok());

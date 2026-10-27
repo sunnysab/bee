@@ -730,9 +730,9 @@ fn drive(
                     next_hop: transport.next_hop,
                     validated_at: now,
                     expires_at: transport.expires_at,
-                    rtt_us,
+                    rtt_us: Some(rtt_us),
                     // Every request of this family came back: the loss is measured, not assumed.
-                    loss_ppm: 0,
+                    loss_ppm: Some(0),
                 },
                 now,
             )

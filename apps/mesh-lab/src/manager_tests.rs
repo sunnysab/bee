@@ -69,8 +69,8 @@ fn readiness(
         next_hop: lab.peer,
         validated_at: 0,
         expires_at: now + LEASE_MS,
-        rtt_us,
-        loss_ppm: 0,
+        rtt_us: Some(rtt_us),
+        loss_ppm: Some(0),
     }
 }
 

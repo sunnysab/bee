@@ -2439,6 +2439,30 @@ impl Node {
         .ok()
         .flatten()
     }
+    /// One failed tuple must not retire the other family's Hop/Session or validated tuple.
+    fn withdraw_endpoint(&mut self, peer: NodeId, endpoint: Endpoint, now: u64) {
+        if let Some(neighbor) = self.neighbors.get_mut(&peer) {
+            neighbor
+                .validated
+                .remove(&(endpoint.socket, endpoint.address));
+            if !neighbor
+                .validated
+                .iter()
+                .any(|((_, address), until)| *address == endpoint.address && *until > now)
+                && let Some(until) = neighbor.endpoints.get_mut(&endpoint.address)
+            {
+                *until = 0;
+            }
+        }
+        if self
+            .tcp
+            .remove(&(endpoint.socket, endpoint.address))
+            .is_some()
+        {
+            self.stats.tcp_disconnects += 1;
+        }
+    }
+
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.paths.observe_time(wall, now / 1000);
         self.tcp.retain(|_, (owner, _)| *owner != peer);
@@ -2623,8 +2647,17 @@ impl Node {
                     }
                 }
                 Err(_) => {
-                    self.stats.tcp_disconnects += 1;
-                    self.mark_down(owner, wall, now);
+                    self.withdraw_endpoint(
+                        owner,
+                        Endpoint {
+                            socket: key.0,
+                            address: key.1,
+                        },
+                        now,
+                    );
+                    if !self.live(now).contains(&owner) {
+                        self.mark_down(owner, wall, now);
+                    }
                 }
             }
         }

@@ -42,6 +42,43 @@ fn native_node_rejects_lab_attach_without_replacing_edge() {
     });
 }
 
+#[test]
+fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
+    let mut nodes = setup_hop(2, &[(0, 1)], true).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let survivor = path(&mut nodes, &[0, 1], 0).unwrap();
+    let peer = nodes[1].id();
+    let epoch = nodes[0].session_epoch(peer).unwrap();
+    let hop_epoch = nodes[0].neighbor_epoch(peer).unwrap();
+    let address = nodes[1].addresses().unwrap()[0];
+    let (failed, other) = stream::lab_pair(0).unwrap();
+    // Inject only a closed carrier into the poll failure branch; no TCP auth claim is made.
+    nodes[0]
+        .tcp
+        .insert((0, address), (peer, crate::tcp::Carrier::Lab(failed)));
+    drop(other);
+    for _ in 0..20 {
+        nodes[0].poll(WALL, 0).unwrap();
+        if nodes[0].tcp.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(nodes[0].tcp.is_empty());
+    assert_eq!(nodes[0].stats.tcp_disconnects, 1);
+    assert_eq!(nodes[0].neighbor_epoch(peer), Some(hop_epoch));
+    assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
+    assert!(nodes[0].path_transport(survivor, true, 0).is_ok());
+    let packet = ipv4(b"a failed TCP tuple does not erase the other UDP family");
+    let frame = nodes[0]
+        .send_ip(survivor, &packet, 8, Some(true), 0)
+        .unwrap();
+    assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
+    nodes[1].poll(WALL, 0).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    assert!(nodes[1].receive_ip().is_none());
+}
+
 fn ids(nodes: &[Node]) -> Vec<NodeId> {
     nodes.iter().map(Node::id).collect()
 }

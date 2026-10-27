@@ -1,12 +1,12 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
-use crate::Node;
+use crate::{Node, ReadyTransport};
 use mesh_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
     topology::GraphSnapshot, transport::NetScope,
 };
 use mesh_path::{
     Phase,
-    manager::{FlowKey, Manager, ReadyPath, Selected},
+    manager::{FlowKey, Manager, ReadyPath, ScheduleMode, Selected},
     routing::Planner,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -18,6 +18,17 @@ struct Managed {
     hops: Vec<NodeId>,
     epoch: EpochId,
     cost: u64,
+    family: Option<bool>,
+}
+impl Managed {
+    fn transport(&self, node: &Node, now: u64) -> Result<ReadyTransport> {
+        match self.family {
+            Some(ipv6) => node.path_transport(self.id, ipv6, now),
+            None => node
+                .path_transport(self.id, false, now)
+                .or_else(|_| node.path_transport(self.id, true, now)),
+        }
+    }
 }
 struct Target {
     paths: Vec<Managed>,
@@ -54,6 +65,45 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    /// Startup policy only; registered target paths are never silently repurposed.
+    pub fn set_path_mode(&mut self, mode: ScheduleMode) -> Result<()> {
+        self.native_operation(|node| {
+            node.check_native()?;
+            let state = &mut node
+                .enrollment
+                .as_mut()
+                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+                .controller;
+            if state.manager.mode() != mode && !state.targets.is_empty() {
+                return Err(Error::Invalid("SCHEDULER_BUSY"));
+            }
+            state.manager.set_mode(mode)
+        })
+    }
+    pub fn path_mode(&self) -> Option<ScheduleMode> {
+        Some(self.enrollment.as_ref()?.controller.manager.mode())
+    }
+    pub fn mesh_path_views(&self, now: u64) -> Vec<ReadyTransport> {
+        self.enrollment
+            .as_ref()
+            .map(|state| {
+                state
+                    .controller
+                    .targets
+                    .values()
+                    .flat_map(|target| &target.paths)
+                    .filter_map(|path| path.transport(self, now).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    pub fn mesh_flow_bindings(&self) -> Vec<(FlowKey, PathId)> {
+        self.enrollment
+            .as_ref()
+            .map(|state| state.controller.manager.flow_bindings())
+            .unwrap_or_default()
+    }
+
     /// Expresses application demand for an identity, not a route/Label or membership grant.
     pub fn connect_mesh(&mut self, peer: NodeId) -> Result<()> {
         self.native_operation(|node| node.connect_mesh_active(peer))
@@ -159,6 +209,7 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
+        mesh_core::session::validate_ip(packet)?;
         self.connect_mesh(peer)?;
         self.check_member_lease(peer, now, true)?;
         let epoch = self
@@ -172,11 +223,7 @@ impl Node {
             .targets[&peer]
             .paths
             .iter()
-            .filter(|p| {
-                self.path_transport(p.id, false, now)
-                    .or_else(|_| self.path_transport(p.id, true, now))
-                    .is_err()
-            })
+            .filter(|p| p.transport(self, now).is_err())
             .map(|p| p.id)
             .collect();
         for id in stale {
@@ -194,19 +241,25 @@ impl Node {
             .controller
             .manager
             .select(peer, flow, epoch, now)?;
-        let result = self.send_packet(
-            selected.path,
-            packet,
-            ttl,
-            Some(matches!(
-                selected.kind,
-                mesh_core::transport::TransportKind::Udp6
-                    | mesh_core::transport::TransportKind::Tcp6
-            )),
-            now,
+        let ipv6 = matches!(
+            selected.kind,
+            mesh_core::transport::TransportKind::Udp6 | mesh_core::transport::TransportKind::Tcp6
         );
+        let endpoint = self
+            .endpoint(selected.next_hop, now, Some(ipv6))
+            .and_then(|address| self.udp_endpoint(selected.next_hop, address))
+            .ok();
+        let result = self.send_packet(selected.path, packet, ttl, Some(ipv6), now);
         if let Err(error) = result {
             self.check_native()?;
+            if local_send_error(&error) {
+                return Err(error);
+            }
+            if matches!(&error, Error::Io(_))
+                && let Some(endpoint) = endpoint
+            {
+                self.withdraw_endpoint(selected.next_hop, endpoint, now);
+            }
             let state = &mut self.enrollment.as_mut().expect("enabled").controller;
             state.manager.invalidate(selected.path, now);
             if matches!(error, Error::Invalid("REKEY_REQUIRED")) {
@@ -323,6 +376,8 @@ impl Node {
                 && epoch == Some(p.epoch)
                 && matches!(self.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
                 && (self.paths.phase(p.id)!=Some(Phase::Active) || self.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,mesh_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
+                && (p.family.is_none() || self.paths.phase(p.id) != Some(Phase::Active)
+                    || p.transport(self, now).is_ok())
                 && edges_present(&p.hops, edges);
             if !keep {
                 self.enrollment
@@ -385,10 +440,11 @@ impl Node {
         let epoch = epoch.expect("checked");
         target.rekey_from = None;
         for p in &target.paths {
-            if let Ok(view) = self
-                .path_transport(p.id, false, now)
-                .or_else(|_| self.path_transport(p.id, true, now))
-            {
+            if let Ok(view) = p.transport(self, now) {
+                let (rtt_us, loss_ppm) = self
+                    .path_metrics
+                    .get(&p.id)
+                    .map_or((None, None), |metrics| (metrics.rtt_us, metrics.loss_ppm));
                 let manager = &mut self
                     .enrollment
                     .as_mut()
@@ -406,8 +462,8 @@ impl Node {
                         next_hop: view.next_hop,
                         validated_at: now,
                         expires_at: view.expires_at,
-                        rtt_us: 0,
-                        loss_ppm: 0,
+                        rtt_us,
+                        loss_ppm,
                     },
                     now,
                 )?;
@@ -424,29 +480,91 @@ impl Node {
         if now < target.next_attempt {
             return Ok(());
         }
-        for plan in plans {
-            if target.paths.len() >= 2 {
-                break;
+        let mode = self
+            .enrollment
+            .as_ref()
+            .expect("enabled")
+            .controller
+            .manager
+            .mode();
+        'plans: for plan in plans {
+            let families: BTreeSet<_> = if mode == ScheduleMode::Failover {
+                BTreeSet::from([None])
+            } else {
+                plan.first_transports
+                    .iter()
+                    .map(|kind| {
+                        Some(matches!(
+                            kind,
+                            mesh_core::transport::TransportKind::Udp6
+                                | mesh_core::transport::TransportKind::Tcp6
+                        ))
+                    })
+                    .collect()
+            };
+            for family in families {
+                if target.paths.len() >= 2 {
+                    break 'plans;
+                }
+                if target.paths.iter().any(|p| {
+                    if p.hops == plan.hops {
+                        p.family == family
+                    } else if family.is_some() && p.family == family {
+                        // Reserve one slot per family instead of filling both with early IPv4.
+                        true
+                    } else {
+                        p.hops[1..p.hops.len() - 1]
+                            .iter()
+                            .any(|relay| plan.hops[1..plan.hops.len() - 1].contains(relay))
+                    }
+                }) || !self.links(now).contains_key(&plan.hops[1])
+                {
+                    continue;
+                }
+                if let Some(ipv6) = family {
+                    let Ok(address) = self.endpoint(plan.hops[1], now, Some(ipv6)) else {
+                        continue;
+                    };
+                    let Ok(endpoint) = self.udp_endpoint(plan.hops[1], address) else {
+                        continue;
+                    };
+                    if !self.neighbors[&plan.hops[1]]
+                        .validated
+                        .get(&(endpoint.socket, address))
+                        .is_some_and(|until| *until > now)
+                    {
+                        continue;
+                    }
+                }
+                target.next_attempt = now.saturating_add(2000);
+                let path = self.install(plan.hops.clone(), LEASE, wall, now)?;
+                target.paths.push(Managed {
+                    id: path,
+                    hops: plan.hops.clone(),
+                    epoch,
+                    cost: plan.cost,
+                    family,
+                });
             }
-            if target.paths.iter().any(|p| {
-                p.hops == plan.hops
-                    || p.hops[1..p.hops.len() - 1]
-                        .iter()
-                        .any(|relay| plan.hops[1..plan.hops.len() - 1].contains(relay))
-            }) || !self.links(now).contains_key(&plan.hops[1])
-            {
-                continue;
-            }
-            target.next_attempt = now.saturating_add(2000);
-            let path = self.install(plan.hops.clone(), LEASE, wall, now)?;
-            target.paths.push(Managed {
-                id: path,
-                hops: plan.hops,
-                epoch,
-                cost: plan.cost,
-            });
         }
         Ok(())
+    }
+}
+fn local_send_error(error: &Error) -> bool {
+    match error {
+        Error::Invalid(reason) => matches!(
+            *reason,
+            "OUTPUT_RESOURCE_LIMITED"
+                | "MTU_TOO_SMALL"
+                | "PATH_MTU_EXCEEDED"
+                | "FRAGMENTATION_NOT_NEGOTIATED"
+        ),
+        Error::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        Error::Wire(_) => true,
+        _ => false,
     }
 }
 fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
@@ -474,6 +592,159 @@ mod tests {
             protocol: 17,
         }
     }
+    // Synthetic TCP segments test the SDK selector; the owned-kernel driver tests real TCP.
+    fn tcp_business(port: u16) -> (FlowKey, Vec<u8>) {
+        let checksum = |bytes: &[u8]| {
+            let mut sum: u32 = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            !(sum as u16)
+        };
+        let mut tcp = vec![0x42; 64];
+        tcp[..20].fill(0);
+        tcp[..2].copy_from_slice(&port.to_be_bytes());
+        tcp[2..4].copy_from_slice(&8080u16.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x18;
+        tcp[14..16].copy_from_slice(&4096u16.to_be_bytes());
+        let mut pseudo = vec![10, 0, 0, 1, 10, 0, 0, 2, 0, 6];
+        pseudo.extend((tcp.len() as u16).to_be_bytes());
+        pseudo.extend(&tcp);
+        tcp[16..18].copy_from_slice(&checksum(&pseudo).to_be_bytes());
+        let mut packet = crate::experiment::ipv4(&tcp);
+        packet[9] = 6;
+        packet[10..12].fill(0);
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        (
+            FlowKey {
+                source: "10.0.0.1".parse().unwrap(),
+                destination: "10.0.0.2".parse().unwrap(),
+                source_port: port,
+                destination_port: 8080,
+                protocol: 6,
+            },
+            packet,
+        )
+    }
+
+    #[test]
+    fn flow_balance_builds_two_real_families_and_keeps_tcp_bindings_sticky() {
+        let mut lab = Lab::dual(2);
+        for node in &mut lab.nodes {
+            node.set_path_mode(ScheduleMode::FlowBalance).unwrap();
+        }
+        let peer = lab.nodes[1].id();
+        let source = lab.nodes[0].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.nodes[1].connect_mesh(source).unwrap();
+        lab.pump(0, 5000);
+        let views = lab.nodes[0].mesh_path_views(5000);
+        assert_eq!(views.len(), 2, "views={views:?}");
+        assert_ne!(views[0].kind, views[1].kind);
+        assert_eq!(views[0].epoch, views[1].epoch);
+        let mut selected = BTreeMap::new();
+        let mut counts = BTreeMap::new();
+        for index in 0..16 {
+            let now = 5000 + index * 25;
+            let (flow, packet) = tcp_business(40_000 + index as u16);
+            let choice = lab.nodes[0].send_mesh(peer, flow, &packet, 8, now).unwrap();
+            selected.insert(flow, choice.path);
+            *counts.entry(choice.path).or_insert(0) += 1;
+            lab.pump(now, now);
+            let received = lab.nodes[1].receive_ip().unwrap();
+            assert_eq!(received.packet, packet);
+            assert_eq!(received.epoch, views[0].epoch);
+            assert!(lab.nodes[1].receive_ip().is_none());
+        }
+        assert_eq!(counts.values().copied().collect::<Vec<_>>(), vec![8, 8]);
+        lab.nodes[0]
+            .record_path_probe(views[0].path, Some(900_000), 5400)
+            .unwrap();
+        lab.nodes[0]
+            .record_path_probe(views[1].path, Some(1), 5400)
+            .unwrap();
+        lab.pump(5400, 5600);
+        for index in 0..16 {
+            let now = 5600 + index * 25;
+            let (flow, packet) = tcp_business(40_000 + index as u16);
+            let choice = lab.nodes[0].send_mesh(peer, flow, &packet, 8, now).unwrap();
+            assert_eq!(choice.path, selected[&flow]);
+            lab.pump(now, now);
+            assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+        }
+        assert_eq!(lab.nodes[0].session_count(), 1);
+        assert_eq!(lab.nodes[0].mesh_controller_resources().unwrap().flows, 16);
+    }
+
+    #[test]
+    fn flow_balance_reserves_the_other_family_slot_in_a_single_family_graph() {
+        let mut lab = Lab::new(3);
+        lab.nodes[0]
+            .set_path_mode(ScheduleMode::FlowBalance)
+            .unwrap();
+        let peer = lab.nodes[2].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let views = lab.nodes[0].mesh_path_views(5000);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].kind, mesh_core::transport::TransportKind::Udp4);
+    }
+
+    #[test]
+    fn local_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
+        let mut lab = Lab::dual(2);
+        lab.nodes[0]
+            .set_path_mode(ScheduleMode::FlowBalance)
+            .unwrap();
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let (flow, packet) = tcp_business(50_000);
+        let selected = lab.nodes[0]
+            .send_mesh(peer, flow, &packet, 8, 5000)
+            .unwrap();
+        lab.pump(5000, 5000);
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+        let bindings = lab.nodes[0].mesh_flow_bindings();
+        let output = std::mem::replace(&mut lab.nodes[0].output, crate::Bucket::new(0, 0));
+        assert!(matches!(
+            lab.nodes[0].send_mesh(peer, flow, &packet, 8, 5000),
+            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        ));
+        assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
+        assert_eq!(
+            lab.nodes[0]
+                .mesh_controller_resources()
+                .unwrap()
+                .ready_paths,
+            2
+        );
+        lab.nodes[0].output = output;
+        assert!(lab.nodes[0].send_mesh(peer, flow, &[], 8, 5000).is_err());
+        assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
+        let ipv6 = selected.kind == mesh_core::transport::TransportKind::Udp6;
+        let address = lab.nodes[0].endpoint(peer, 5000, Some(ipv6)).unwrap();
+        let endpoint = lab.nodes[0].udp_endpoint(peer, address).unwrap();
+        lab.nodes[0].withdraw_endpoint(peer, endpoint, 5000);
+        let (new_flow, new_packet) = tcp_business(50_001);
+        let moved = lab.nodes[0]
+            .send_mesh(peer, new_flow, &new_packet, 8, 5000)
+            .unwrap();
+        assert_ne!(moved.kind, selected.kind);
+        assert_eq!(moved.epoch, selected.epoch);
+        lab.nodes[1].poll(WALL + 5, 5000).unwrap();
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, new_packet);
+        assert!(lab.nodes[1].receive_ip().is_none());
+        assert_eq!(lab.nodes[0].session_count(), 1);
+    }
+
     #[test]
     fn native_disconnect_releases_two_managed_paths_without_losing_outer_context() {
         let mut lab = Lab::new(2);
@@ -502,6 +773,7 @@ mod tests {
             hops: original.hops.clone(),
             epoch: original.epoch,
             cost: original.cost,
+            family: original.family,
         });
         assert_eq!(target.paths.len(), 2);
         let bound = node.addresses().unwrap()[0];
@@ -1046,8 +1318,8 @@ mod native_tests {
             next_hop: permit.local_node_id(),
             validated_at: 0,
             expires_at: 1000,
-            rtt_us: 1,
-            loss_ppm: 0,
+            rtt_us: Some(1),
+            loss_ppm: Some(0),
         };
         state.manager.ready(view, 0).unwrap();
         assert_eq!(state.manager.path_count(), 1);

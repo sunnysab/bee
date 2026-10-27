@@ -2251,10 +2251,10 @@ fn ready_path(view: &View, network: NetworkId, rtt_us: u32, loss_ppm: u32, now: 
         next_hop: view.next_hop,
         validated_at: now,
         expires_at: view.expires_at,
-        rtt_us,
+        rtt_us: Some(rtt_us),
         // The loss this route really showed so far, not a constant: a dropped cycle frame stays
         // counted after the path recovers.
-        loss_ppm,
+        loss_ppm: Some(loss_ppm),
     }
 }
 
