@@ -61,6 +61,7 @@ def main():
                               text=True, bufsize=1)
     threading.Thread(target=tee, daemon=True).start()
     configured = None
+    children = []
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -110,8 +111,9 @@ def main():
                 ' threading.Thread(target=serve,args=(c,),daemon=True).start()\n'
             )
             emit({'event': 'backend_started'})
-            subprocess.Popen(['nsenter', '-t', str(keeper.pid), '-n', 'python3', '-c',
-                              code, control['bind'], str(control['port'])])
+            children.append(subprocess.Popen(
+                ['nsenter', '-t', str(keeper.pid), '-n', 'python3', '-c', code,
+                 control['bind'], str(control['port'])]))
         elif ctl == 'client':
             code = (
                 'import hashlib,socket,sys\n'
@@ -139,9 +141,24 @@ def main():
                 ' n+=1\n'
                 ' print("DROP",n,len(d[0]),flush=True)\n'
             )
-            subprocess.Popen(['python3', '-c', code, control['bind'],
-                              str(control['port'])])
+            children.append(subprocess.Popen(['python3', '-c', code, control['bind'],
+                                              str(control['port'])]))
             emit({'event': 'dropper_started'})
+        elif ctl == 'watch':
+            # Plain listener: witnesses whether the peer dials, without involving the SDK.
+            code = (
+                'import socket,sys\n'
+                's=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n'
+                's.bind((sys.argv[1],int(sys.argv[2])));s.listen(4)\n'
+                'print("WATCH_READY",flush=True)\n'
+                'while True:\n'
+                ' c,a=s.accept()\n'
+                ' print("WATCH_ACCEPT",a,flush=True)\n'
+                ' c.close()\n'
+            )
+            children.append(subprocess.Popen(['python3', '-c', code, control['bind'],
+                                              str(control['port'])]))
+            emit({'event': 'watch_started'})
         elif ctl in ('cmd', 'status'):
             body = (control['body'] if ctl == 'cmd' else {'op': 'status'})
             if member.poll() is not None:
@@ -156,6 +173,13 @@ def main():
                       'log': Path(log.name).read_text()[-1500:]})
         elif ctl == 'stop':
             break
+    # Nothing this runner started may outlive it: a stale listener blocks the next run.
+    for child in children:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
     member.terminate()
     try:
         member.wait(timeout=10)

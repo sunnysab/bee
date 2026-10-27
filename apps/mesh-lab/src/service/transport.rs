@@ -326,10 +326,19 @@ impl Transport {
                 .filter_map(|socket| socket.local_addr().ok())
                 .find_map(|udp_local| mapping_udp(node, peer, udp_local, now).ok());
             if let Some(mapping) = local {
-                attempt.observe_probe(
-                    node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now),
-                    now,
-                );
+                let probed =
+                    node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now);
+                // A silent peer and a refused probe look identical from the outside unless the
+                // classification is stated, which is what made the fallback hard to debug.
+                let classification = match &probed {
+                    Ok(_) => "accepted".to_string(),
+                    Err(Error::Invalid(code)) => format!("invalid:{code}"),
+                    Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
+                    Err(_) => "other".to_string(),
+                };
+                let _ = emit(json!({"event":"udp_probe",
+                    "peer":super::runtime::hex(&peer),"result":classification}));
+                attempt.observe_probe(probed, now);
             }
         }
     }
@@ -375,23 +384,41 @@ impl Transport {
             .collect();
         for peer in completed {
             let job = self.jobs.remove(&peer).expect("completed TCP job");
-            let result = job.thread.join().ok().and_then(std::result::Result::ok);
-            let attached = if let Some(mut frames) = result {
-                let tuple_valid = frames.local_addr().ok() == Some(job.dial.source)
-                    && frames.peer_addr().ok() == Some(job.dial.endpoint)
-                    && self
-                        .permit
-                        .core()
-                        .check_peer(Protocol::Tcp, peer, job.dial.endpoint)
-                        .is_ok();
-                tuple_valid
-                    && self
-                        .attach(node, peer, Some(job.mapping), frames, wall, now)
-                        .is_ok()
-            } else {
-                false
+            let joined = job.thread.join();
+            let dial_error = match &joined {
+                Err(_) => Some("thread".to_string()),
+                Ok(Err(io)) => Some(match io.raw_os_error() {
+                    Some(errno) => format!("errno:{errno}"),
+                    None => format!("msg:{}", io),
+                }),
+                Ok(Ok(_)) => None,
             };
-            if !attached {
+            let result = joined.ok().and_then(std::result::Result::ok);
+            let outcome: std::result::Result<(), String> = match result {
+                None => Err(format!("dial:{}", dial_error.unwrap_or_default())),
+                Some(mut frames) => {
+                    let tuple_valid = frames.local_addr().ok() == Some(job.dial.source)
+                        && frames.peer_addr().ok() == Some(job.dial.endpoint)
+                        && self
+                            .permit
+                            .core()
+                            .check_peer(Protocol::Tcp, peer, job.dial.endpoint)
+                            .is_ok();
+                    if !tuple_valid {
+                        Err("tuple".into())
+                    } else {
+                        self.attach(node, peer, Some(job.mapping), frames, wall, now)
+                            .map_err(|error| match error {
+                                Error::Invalid(code) => format!("attach:{code}"),
+                                Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
+                                _ => "attach:other".into(),
+                            })
+                    }
+                }
+            };
+            if let Err(reason) = outcome {
+                emit(json!({"event":"tcp_attach_failed",
+                    "peer":super::runtime::hex(&peer),"reason":reason}))?;
                 self.attempts.entry(peer).or_default().retry(now);
             }
         }

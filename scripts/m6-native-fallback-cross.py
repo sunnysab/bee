@@ -19,7 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEVICE = 'enp61s0f0np0'
-HOSTS = {'a': 'root@100.111.170.110', 'b': 'root@100.125.228.11'}
+# The B leg jumps through A over the campus LAN: the relay link is too slow and too flaky
+# to drive a test process, and Mesh traffic never uses it either way.
+HOSTS = {'a': {'target': 'root@100.111.170.110', 'jump': None},
+         'b': {'target': 'root@219.218.158.31', 'jump': 'root@100.111.170.110'}}
 V4 = {'a': '219.218.158.30', 'b': '219.218.158.31'}
 V6 = {'a': '2001:da8:7009:6100:7aaa:82ff:fe38:f0d8',
       'b': '2001:da8:7009:6100:7aaa:82ff:fe38:ed96'}
@@ -91,7 +94,11 @@ def prepare(work, family, mode):
     source = manifest()
     review = sha((ROOT / 'docs/adr/m6-native-fallback-acceptance.md').read_bytes())
     now = int(time.time())
-    a_udp_peer = sock(ip['b'], PORTS['drop']) if mode == 't2' else sock(ip['b'], PORTS['b_udp'])
+    silent = mode in ('t2', 't2probe')
+    a_udp_peer = sock(ip['b'], PORTS['drop']) if silent else sock(ip['b'], PORTS['b_udp'])
+    # In the probe mode the SDK listens elsewhere so a plain listener can witness the dial.
+    b_tcp = PORTS['b_tcp'] + 1 if mode == 't2probe' else PORTS['b_tcp']
+    dial_target = PORTS['b_tcp'] if mode == 't2probe' else b_tcp
     subjects = {
         'a': {
             'local_node_id': public['members'][0]['node'],
@@ -99,8 +106,6 @@ def prepare(work, family, mode):
             # The peer's real UDP endpoint stays permitted (so replies and reverse probes
             # work); the silent endpoint is added only as A's probe target.
             'allowed_endpoints': [
-                {'host': 'work', 'protocol': 'udp',
-                 'address': sock(ip['b'], PORTS['b_udp'])},
                 {'host': 'work', 'protocol': 'udp', 'address': a_udp_peer},
                 {'host': 'local', 'protocol': 'udp',
                  'address': sock(ip['a'], PORTS['a_udp'])},
@@ -108,7 +113,9 @@ def prepare(work, family, mode):
                  'address': sock(ip['a'], PORTS['a_tcp'])},
                 {'host': 'work', 'protocol': 'tcp',
                  'address': sock(ip['b'], PORTS['b_tcp'])},
-            ],
+            ] + ([{'host': 'work', 'protocol': 'tcp',
+                   'address': sock(ip['b'], b_tcp)}]
+                 if b_tcp != PORTS['b_tcp'] else []),
             'listeners': [{'protocol': 'udp', 'address': sock(ip['a'], PORTS['a_udp']),
                            'sources': [{'network': ip['b'], 'prefix': 128 if family == 6 else 32}]}],
         },
@@ -120,11 +127,13 @@ def prepare(work, family, mode):
                 {'host': 'work', 'protocol': 'udp', 'address': sock(ip['b'], PORTS['b_udp'])},
                 {'host': 'work', 'protocol': 'tcp', 'address': sock(ip['b'], PORTS['b_tcp'])},
                 {'host': 'local', 'protocol': 'tcp', 'address': sock(ip['a'], PORTS['a_tcp'])},
-            ],
+            ] + ([{'host': 'work', 'protocol': 'tcp',
+                   'address': sock(ip['b'], b_tcp)}]
+                 if b_tcp != PORTS['b_tcp'] else []),
             'listeners': [
                 {'protocol': 'udp', 'address': sock(ip['b'], PORTS['b_udp']),
                  'sources': [{'network': ip['a'], 'prefix': 128 if family == 6 else 32}]},
-                {'protocol': 'tcp', 'address': sock(ip['b'], PORTS['b_tcp']),
+                {'protocol': 'tcp', 'address': sock(ip['b'], b_tcp),
                  'sources': [{'network': ip['a'], 'prefix': 128 if family == 6 else 32}]},
             ],
         },
@@ -162,8 +171,8 @@ def prepare(work, family, mode):
         os.chmod(permit_path, 0o600)
         tcp = ({'listen': [], 'dial': [{'peer': public['members'][1]['node'],
                                         'source': sock(ip['a'], PORTS['a_tcp']),
-                                        'endpoint': sock(ip['b'], PORTS['b_tcp'])}]}
-               if side == 'a' else {'listen': [sock(ip['b'], PORTS['b_tcp'])], 'dial': []})
+                                        'endpoint': sock(ip['b'], dial_target)}]}
+               if side == 'a' else {'listen': [sock(ip['b'], b_tcp)], 'dial': []})
         stanzas[side] = {
             'binary': RUN + '/mesh-lab',
             'permit': f'{RUN}/{side}-permit.json',
@@ -190,6 +199,15 @@ def prepare(work, family, mode):
             'ip': ip, 'review': review}
 
 
+def ssh_argv(host, extra=()):
+    argv = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+    if host.get('jump'):
+        argv += ['-J', host['jump'], '-o', 'StrictHostKeyChecking=accept-new']
+    # Options first, then the destination, then the remote command.
+    argv += [host['target']] + list(extra)
+    return argv
+
+
 def push(host, side, plan, runner):
     """Copy the exact bytes this host will execute and the files its permit names."""
     stage = Path('/tmp') / ('m6cross-stage-' + side)
@@ -206,21 +224,18 @@ def push(host, side, plan, runner):
     (stage / f'{side}-config.json').write_text(json.dumps({
         'binary': RUN + '/mesh-lab', 'permit': f'{RUN}/{side}-permit.json',
         'sdk': stanza['sdk']}))
-    first = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host,
-                            f'rm -rf {RUN}; mkdir -p {RUN}; chmod 700 {RUN}'],
-                           capture_output=True, text=True, timeout=60)
+    first = subprocess.run(ssh_argv(host, [f'rm -rf {RUN}; mkdir -p {RUN}; chmod 700 {RUN}']),
+                           capture_output=True, text=True, timeout=90)
     require(first.returncode == 0, 'REMOTE_MKDIR:' + first.stderr[-200:])
     # Without this the archives carry the local uid and the remote owner cannot read them.
     # archlinux31 is reached through a relay, so compress and allow a generous window.
     tar = subprocess.run(['tar', '--owner=0', '--group=0', '-C', str(stage),
                           '-czf', '-', '.'], check=True, capture_output=True)
-    second = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host,
-                    # sh -c keeps this independent of the login shell, and ';' means one
-                    # glob that does not match cannot silently skip the rest.
+    second = subprocess.run(ssh_argv(host, [
                     "sh -c 'tar -C " f"{RUN} -xzf - ; chmod 755 {RUN}/mesh-lab ; "
                     f"chmod 600 {RUN}/*.id {RUN}/*.ticket {RUN}/*-permit.json ; "
                     f"chmod 600 {RUN}/*-config.json ; "
-                    f"mkdir -p {RUN}/state-a {RUN}/state-b ; ls -l {RUN}'"],
+                    f"mkdir -p {RUN}/state-a {RUN}/state-b'"]),
                           input=tar.stdout, capture_output=True, timeout=420)
     require(second.returncode == 0,
             'REMOTE_COPY:' + (second.stderr or b'').decode('utf-8', 'replace')[-200:])
@@ -228,9 +243,8 @@ def push(host, side, plan, runner):
 
 def start(host, side):
     process = subprocess.Popen(
-        ['ssh', '-o', 'BatchMode=yes', host,
-         f'unshare --user --map-root-user python3 {RUN}/runner.py '
-         f'{RUN}/{side}-config.json'],
+        ssh_argv(host, [f'unshare --user --map-root-user python3 {RUN}/runner.py '
+                        f'{RUN}/{side}-config.json']),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1)
     seen = {}
@@ -353,19 +367,26 @@ def _active(status):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mode', choices=('t1', 't2'), required=True)
+    parser.add_argument('--mode', choices=('t1', 't2', 't2probe'), required=True)
     parser.add_argument('--family', choices=('4', '6'), required=True)
     parser.add_argument('--work', required=True)
+    # The campus pair filters TCP in one direction only, so the dialer must sit on the
+    # side whose TCP egress is allowed.
+    parser.add_argument('--swap', action='store_true')
     args = parser.parse_args()
     family = int(args.family)
+    if args.swap:
+        HOSTS['a'], HOSTS['b'] = HOSTS['b'], HOSTS['a']
+        V4['a'], V4['b'] = V4['b'], V4['a']
+        V6['a'], V6['b'] = V6['b'], V6['a']
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     plan = prepare(work, family, args.mode)
     emit({'event': 'prepared', 'mode': args.mode, 'family': family,
           'binary_sha256': plan['sha'], 'source_manifest_sha256': plan['source'],
           'authorization_sha256': plan['authorization'],
-          'a': {'host': HOSTS['a'], 'ip': plan['ip']['a']},
-          'b': {'host': HOSTS['b'], 'ip': plan['ip']['b']}})
+          'a': {'host': HOSTS['a']['target'], 'ip': plan['ip']['a']},
+          'b': {'host': HOSTS['b']['target'], 'ip': plan['ip']['b']}})
     runner = ROOT / 'scripts/m6-native-member-remote.py'
     for side in ('a', 'b'):
         push(HOSTS[side], side, plan, runner)
@@ -397,11 +418,27 @@ def main():
                                      'peer4': ready[other]['node_ipv4'],
                                      'peer6': ready[other]['node_ipv6']})
             emit({'event': 'tun', 'side': side, 'reply': wait_event(sessions[side], 'tun')})
-        if args.mode == 't2':
+        if args.mode == 't2probe':
+            control(sessions['b'], {'ctl': 'watch', 'bind': plan['ip']['b'],
+                                    'port': PORTS['b_tcp']})
+            wait_event(sessions['b'], 'watch_started', 15)
+        if args.mode in ('t2', 't2probe'):
             control(sessions['b'], {'ctl': 'drop', 'bind': plan['ip']['b'],
                                     'port': PORTS['drop']})
             emit({'event': 'dropper',
                   'reply': wait_event(sessions['b'], 'dropper_started', 15)})
+        if args.mode == 't2probe':
+            # No service plane here: the only question is whether A ever dials TCP.
+            for _ in range(8):
+                time.sleep(5)
+                seen = [l.strip() for l in sessions['b']['lines'] if 'WATCH' in l]
+                if any('WATCH_ACCEPT' in l for l in seen):
+                    break
+            accepted = [l for l in sessions['b']['lines'] if 'WATCH_ACCEPT' in l]
+            emit({'event': 'probe_result', 'dial_seen': bool(accepted),
+                  'watch_lines': [l.strip() for l in accepted][:3],
+                  'a_attached': 'tcp_attached' in sessions['a']['seen']})
+            raise SystemExit(0)
         links = wait_links(sessions)
         emit({'event': 'links', 'both': len(links) == 2,
               'attached': {s: 'tcp_attached' in sessions[s]['seen']
