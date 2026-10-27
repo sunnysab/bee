@@ -16,7 +16,7 @@ from pathlib import Path
 FIXED_PORTS = (47817, 47819, 47821)
 SOURCE_PORT = 20000
 DESTINATION_PORT = 8080
-BULK_BYTES = 2 * 1024 * 1024
+BULK_BYTES = 4 * 1024 * 1024
 MAX_BULK_BYTES = 8 * 1024 * 1024
 TCP_MAXSEG_REQUEST = 1000
 SOCKET_BUFFER_REQUEST = 256 * 1024
@@ -216,7 +216,7 @@ def run_client(base, source, destination, port):
         sock.setsockopt(
             socket.IPPROTO_TCP, getattr(socket, 'TCP_MAXSEG', 2), TCP_MAXSEG_REQUEST
         )
-        sock.settimeout(30)
+        sock.settimeout(40)
         sock.bind((source, SOURCE_PORT))
         connect_started = time.monotonic()
         sock.connect((destination, port))
@@ -437,7 +437,11 @@ def wait_ready(running, members, mode):
         paths = [row for row in values[0]['scheduler']['paths'] if row['peer'] == peer]
         chosen = []
         for kind in kinds:
-            family = [row for row in paths if row['kind'] == kind]
+            family = [
+                row
+                for row in paths
+                if row['kind'] == kind and row.get('next_hop') in ('peer', peer)
+            ]
             if len(family) != 1:
                 return None
             row = family[0]
@@ -582,7 +586,7 @@ def shaping_argv(profile):
             'delay',
             '10ms',
             'limit',
-            '256',
+            '1024',
         ],
         [
             'qdisc',
@@ -597,7 +601,7 @@ def shaping_argv(profile):
             'delay',
             delay6,
             'limit',
-            '256',
+            '1024',
         ],
         [
             'filter',
@@ -913,6 +917,15 @@ def run_case(ctx, analysis):
         f'{key[0]}|{key[1]}|{key[2]}|{key[3]}': value for key, value in index.items()
     }
     source_paths = {row['path']: row for row in after[0]['scheduler']['paths']}
+    peer_paths = {
+        key for key, row in source_paths.items() if row['peer'] == members[1]['node']
+    }
+    actual_forward = {
+        row['path']
+        for row in active
+        if row['node'] == members[0]['node'] and row['path'] in peer_paths
+    }
+    require(actual_forward == set(target_ids), 'UNEXPECTED_FORWARD_PATH_OR_RELAY')
     for path_id in target_ids:
         require(path_id in source_paths, 'TARGET_PATH_DISAPPEARED:' + path_id)
         bucket = buckets.get(FLOW.path_key(source_paths[path_id]), {})

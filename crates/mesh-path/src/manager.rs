@@ -142,7 +142,7 @@ pub struct Manager {
     cooling: BTreeMap<PathId, u64>,
     aggregate: Option<AggregateConfig>,
     /// Bounded per-Path virtual finish time in microseconds; never a real send queue.
-    aggregate_finish: BTreeMap<PathId, u64>,
+    aggregate_finish: BTreeMap<PathId, u128>,
 }
 
 impl Manager {
@@ -341,8 +341,7 @@ impl Manager {
             .iter()
             .filter(|(path, _)| self.paths.contains_key(*path))
             .map(|(path, finish)| {
-                let finish_us = u128::from(*finish);
-                let remaining = finish_us.saturating_sub(now_us).min(u128::from(u64::MAX)) as u64;
+                let remaining = finish.saturating_sub(now_us).min(u128::from(u64::MAX)) as u64;
                 (*path, remaining)
             })
             .collect()
@@ -485,7 +484,7 @@ impl Manager {
         let now_us = u128::from(now).saturating_mul(1_000);
         let lead_us = now_us.saturating_add(u128::from(AGGREGATE_LEAD_US));
         let mut any_candidate = false;
-        let mut best: Option<(u128, PathId, u64)> = None;
+        let mut best: Option<(u128, PathId, u128)> = None;
         for view in self.paths.values() {
             if !self.usable(view, peer, epoch, now) {
                 continue;
@@ -502,7 +501,7 @@ impl Manager {
                 outer_bytes,
                 u128::from(config.capacity_bps[family]),
             );
-            let previous = u128::from(self.aggregate_finish.get(&view.path).copied().unwrap_or(0));
+            let previous = self.aggregate_finish.get(&view.path).copied().unwrap_or(0);
             // A backwards clock may not release virtual timing early.
             let start = now_us.max(previous);
             if start > lead_us {
@@ -514,7 +513,7 @@ impl Manager {
                 .map(|rtt| u128::from(rtt / 2))
                 .unwrap_or_else(|| u128::from(config.latency_us[family]));
             let eta = start.saturating_add(service).saturating_add(one_way);
-            let finish = start.saturating_add(service).min(u128::from(u64::MAX)) as u64;
+            let finish = start.saturating_add(service);
             let candidate = (eta, view.path, finish);
             if best.is_none_or(|current| (candidate.0, candidate.1) < (current.0, current.1)) {
                 best = Some(candidate);
@@ -1767,6 +1766,32 @@ mod tests {
                 .is_err()
         );
         assert!(native.aggregate_queue(0).is_empty());
+    }
+
+    #[test]
+    fn aggregate_large_clock_does_not_saturate_and_release_pacing() {
+        let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        let now = u64::MAX / 2;
+        for (id, kind) in [(1, TransportKind::Udp4), (2, TransportKind::Udp6)] {
+            m.ready(
+                ReadyPath {
+                    expires_at: u64::MAX,
+                    ..view(id, kind, 0)
+                },
+                now,
+            )
+            .unwrap();
+        }
+        let mut accepted = 0;
+        for _ in 0..100 {
+            match m.select_packet(PEER, agg_flow(), EPOCH, 1_000, now) {
+                Ok(_) => accepted += 1,
+                Err(Error::Io(ref error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("unexpected error: {error:?}"),
+            }
+        }
+        assert!((2..=8).contains(&accepted), "accepted={accepted}");
+        assert!(m.aggregate_queue(now).iter().all(|(_, us)| *us <= 30_000));
     }
 
     #[test]
