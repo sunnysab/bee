@@ -11,6 +11,14 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 mesh-wire = { path = "../crates/mesh-wire" }
 mesh-core = { path = "../crates/mesh-core" }
+mesh-path = { path = "../crates/mesh-path" }
+
+[[bin]]
+name = "multipath"
+path = "fuzz_targets/multipath.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "wire"
