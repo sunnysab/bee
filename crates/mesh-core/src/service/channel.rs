@@ -1,7 +1,7 @@
 //! Opaque Guest-only Noise and DATA adapters, never ordinary membership credentials.
 //!
 //! Callers must remint authorization before every operation. A snapshot lasts at most
-//! 500ms and cannot observe revocations learned after it was minted. Only a completed
+//! 500ms and never across an M8 configuration version change. Only a completed
 //! Noise exchange proves possession; metadata alone does not. The Member leaf must
 //! enforce IP/TCP capability tuples before TUN delivery, forbid transit, and charge
 //! bytes against its durable ledger. Labels belong to the parent's shared allocator.
@@ -24,13 +24,14 @@
 use super::{
     Record,
     grant::{Capability, guest_id},
-    guest::State as GuestState,
+    guest::{Management, State as GuestState},
     policy::State as PolicyState,
 };
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     hop::IngressAuth,
     identity::{Identity, Trust, node_id},
+    management::{PrincipalId, principal_id},
     membership::Members,
     session::{self, Handshake, NeighborSession, Session},
 };
@@ -59,6 +60,9 @@ pub struct VerifiedGuestContext {
     wall: u64,
     deadline: u64,
     expires: u64,
+    /// M8 ceiling at mint time; `None` is the unmanaged behaviour.
+    management: Option<Management>,
+    version: u64,
 }
 impl VerifiedGuestContext {
     pub fn network_id(&self) -> NetworkId {
@@ -103,6 +107,21 @@ impl VerifiedGuestContext {
     pub fn byte_share(&self) -> u64 {
         self.bytes
     }
+    /// The already verified finite facts an IPAM lease needs, never the Guest PoP or session.
+    pub(crate) fn allocation_lease(
+        &self,
+        wall: u64,
+        now_ms: u64,
+    ) -> Result<(NetworkId, NodeId, PrincipalId, [u8; 16], u64)> {
+        self.check(self.binding, wall, now_ms)?;
+        Ok((
+            self.binding.network,
+            node_id(&self.binding.guest_public),
+            principal_id(&self.member_public),
+            self.cap.resource,
+            self.expires,
+        ))
+    }
 
     fn check(&self, binding: Binding, wall: u64, now_ms: u64) -> Result<()> {
         if self.binding != binding {
@@ -114,6 +133,13 @@ impl VerifiedGuestContext {
             || wall >= self.expires
         {
             return Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"));
+        }
+        if let Some(management) = &self.management {
+            // A published configuration or a failed persist must never wait out the 500ms lease.
+            management.current()?;
+            if management.version() != self.version {
+                return Err(Error::Invalid("GUEST_CONTEXT_M8_STALE"));
+            }
         }
         Ok(())
     }
@@ -152,6 +178,8 @@ impl<'a> GuestVerifier<'a> {
         wall: u64,
         now_ms: u64,
     ) -> Result<VerifiedGuestContext> {
+        let management = self.state.management();
+        let version = management.as_ref().map_or(0, Management::version);
         let cap = self
             .state
             .capability(grant, index, self.members, self.policy, wall, now_ms)?;
@@ -231,6 +259,8 @@ impl<'a> GuestVerifier<'a> {
             wall,
             deadline,
             expires,
+            management,
+            version,
         };
         context.check(context.binding, wall, now_ms)?;
         Ok(context)

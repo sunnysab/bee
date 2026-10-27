@@ -129,6 +129,87 @@ impl State {
     pub fn head(&self) -> (u64, CommitId) {
         self.head
     }
+    pub fn op_sequence(&self, id: &OpId) -> Option<u64> {
+        self.ops.get(id).copied()
+    }
+
+    pub fn permits(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> bool {
+        if self.unavailable
+            || self.isolated.contains(&principal)
+            || permission == 0
+            || permission & !PERMISSIONS != 0
+        {
+            return false;
+        }
+        if principal == principal_id(&self.root) {
+            return true;
+        }
+        self.capabilities.iter().any(|(id, entry)| {
+            entry.grant.subject == principal
+                && entry.grant.mask & permission == permission
+                && covers(entry.grant.scope, scope)
+                && self.active_capability(id, at).is_ok()
+        })
+    }
+
+    pub fn permission_expiry(
+        &self,
+        principal: PrincipalId,
+        permission: u16,
+        scope: Scope,
+        at: u64,
+    ) -> Option<u64> {
+        if !self.permits(principal, permission, scope, at) {
+            return None;
+        }
+        if principal == principal_id(&self.root) {
+            return Some(PERMANENT);
+        }
+        self.capabilities
+            .iter()
+            .filter(|(id, entry)| {
+                entry.grant.subject == principal
+                    && entry.grant.mask & permission == permission
+                    && covers(entry.grant.scope, scope)
+                    && self.active_capability(id, at).is_ok()
+            })
+            .map(|(_, entry)| entry.grant.expires)
+            .max()
+    }
+
+    pub fn capability_for(
+        &self,
+        principal: PrincipalId,
+        permission: u16,
+        scope: Scope,
+        at: u64,
+    ) -> Option<OpId> {
+        if self.unavailable || self.isolated.contains(&principal) {
+            return None;
+        }
+        self.capabilities
+            .iter()
+            .find(|(id, entry)| {
+                entry.grant.subject == principal
+                    && entry.grant.mask & permission == permission
+                    && covers(entry.grant.scope, scope)
+                    && self.capability(id, at).is_some()
+            })
+            .map(|(id, _)| *id)
+    }
+
+    pub fn guest_policy(&self, resource: &ResourceId) -> Option<GuestPolicyView> {
+        if self.unavailable {
+            return None;
+        }
+        self.guests.get(resource).map(|entry| GuestPolicyView {
+            resource: *resource,
+            enabled: entry.policy.enabled,
+            max_lease_secs: entry.policy.max_lease_secs,
+            op: entry.op,
+        })
+    }
+
     pub fn has_op(&self, id: &OpId) -> bool {
         self.ops.contains_key(id)
     }

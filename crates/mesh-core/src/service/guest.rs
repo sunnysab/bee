@@ -8,9 +8,16 @@ use super::{
 use crate::{
     Error, NetworkId, Result,
     identity::node_id,
+    management::{self, Access, MANAGE_ACL, Scope, principal_id},
     membership::{Members, Ticket},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 const MAX_GRANTS: usize = 256;
 const MAX_REVOKES: usize = 1024;
 const MAX_CONSENTS: usize = 1024;
@@ -26,6 +33,25 @@ struct Entry {
     fact: Snapshot,
     deadline: u64,
 }
+/// Read-only M8 ceiling, shared by reference so republication is visible immediately.
+#[derive(Clone)]
+pub(crate) struct Management {
+    state: Arc<management::State>,
+    ready: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
+}
+impl Management {
+    /// Any pending persist or verified safety failure withdraws the whole limit.
+    pub(crate) fn current(&self) -> Result<&management::State> {
+        if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
+            return Err(Error::Invalid("GUEST_M8_UNAVAILABLE"));
+        }
+        Ok(self.state.as_ref())
+    }
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+}
 #[derive(Clone)]
 pub struct State {
     network: NetworkId,
@@ -33,6 +59,7 @@ pub struct State {
     clock: u64,
     wall: u64,
     unavailable: bool,
+    management: Option<Management>,
 }
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
@@ -45,7 +72,24 @@ impl State {
             clock: 0,
             wall: 0,
             unavailable: false,
+            management: None,
         })
+    }
+    /// Never serialized: the M6 store keeps the legacy facts and this stays an in-memory ceiling.
+    pub fn set_management_limit(
+        &mut self,
+        state: Arc<management::State>,
+        ready: Arc<AtomicBool>,
+        version: Arc<AtomicU64>,
+    ) {
+        self.management = Some(Management {
+            state,
+            ready,
+            version,
+        });
+    }
+    pub(crate) fn management(&self) -> Option<Management> {
+        self.management.clone()
     }
     pub fn snapshot(&self) -> Vec<Snapshot> {
         self.facts.values().map(|e| e.fact.clone()).collect()
@@ -326,7 +370,48 @@ impl State {
         if p.authorize(key, m, self.wall, self.clock) != Decision::Allow(cap.policy_head) {
             return Err(Error::Invalid("GUEST_CAP_POLICY_NOT_CURRENT"));
         }
+        self.managed(&e.fact.record, &g, &cap)?;
         Ok(cap)
+    }
+    /// M8 only narrows the M6 facts: an enabled GuestPolicy, the issuer's delegated
+    /// MANAGE_ACL on this exact resource, a data-eligible allocator member and no explicit
+    /// Guest deny. Root GuestPolicy already authorizes the Guest class, so the Guest never
+    /// needs a FullMember or administrative role of its own.
+    fn managed(&self, record: &Record, grant: &Grant, cap: &Capability) -> Result<()> {
+        let Some(limit) = &self.management else {
+            return Ok(());
+        };
+        let state = limit.current()?;
+        let wall = self.wall;
+        let scope = Scope::Resource(cap.resource);
+        let issuer = principal_id(&record.origin);
+        if !state.permits(issuer, MANAGE_ACL, scope, wall) {
+            return Err(Error::Invalid("GUEST_M8_ISSUER_NOT_PERMITTED"));
+        }
+        let expiry = state
+            .permission_expiry(issuer, MANAGE_ACL, scope, wall)
+            .ok_or(Error::Invalid("GUEST_M8_ISSUER_NOT_PERMITTED"))?;
+        let policy = state
+            .guest_policy(&cap.resource)
+            .filter(|policy| policy.enabled)
+            .ok_or(Error::Invalid("GUEST_M8_POLICY_DISABLED"))?;
+        let ceiling = record
+            .claims
+            .issued
+            .saturating_add(u64::from(policy.max_lease_secs));
+        if record.claims.expires > expiry || record.claims.expires > ceiling {
+            return Err(Error::Invalid("GUEST_M8_LEASE_EXCEEDED"));
+        }
+        if !state
+            .member(&cap.member, wall)
+            .is_some_and(|member| member.data)
+        {
+            return Err(Error::Invalid("GUEST_M8_MEMBER_NOT_DATA"));
+        }
+        if state.acl(&node_id(&grant.guest_public), &cap.resource, wall) == Access::Deny {
+            return Err(Error::Invalid("GUEST_M8_ACL_DENY"));
+        }
+        Ok(())
     }
     /// Also requires a genuine Guest-signed consent. Local mapping and transport PoP remain mandatory.
     pub fn consent(
@@ -427,6 +512,9 @@ impl State {
         Ok(s)
     }
 }
+
+#[cfg(test)]
+mod m8_tests;
 
 #[cfg(test)]
 mod tests {

@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod fragment;
 pub mod hop;
 pub mod identity;
+pub mod ipam;
 pub mod label;
 pub mod management;
 pub mod membership;

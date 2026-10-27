@@ -1,0 +1,1853 @@
+//! M8A1 address claims and the bounded, pure IPAM view (ADR M8).
+//!
+//! What this is: the canonical Node-signed claim, its signature and authority checks, a
+//! pure observation/conflict/renumbering machine scoped to exactly one
+//! `(Network, Realm)`, dual-stack deterministic candidates and a local image codec.
+//!
+//! What this is not: no file, thread, socket, TUN, kernel route, Controller, DATA,
+//! Noise, Counter, Label, HopAuth or Replay state. Nothing here proves global
+//! uniqueness: the observation window is a partition heuristic, so a short partition can
+//! still yield two ACTIVE claims that converge only after the views merge. Only a
+//! conflict-free ACTIVE entry belongs in a versioned address view; the caller owns the
+//! immutable snapshot, the withdraw-then-add ordering and the disk slots.
+//!
+//! The ADR's "fixed 372 bytes" total was an arithmetic slip: its own frozen field list
+//! sums to 272 and no 100-byte extension is defined, so [`CLAIM_LEN`] is 272.
+
+use crate::identity::{Identity, node_id};
+use crate::management::{
+    self, ALLOCATE_ADDRESSES, ClaimId, ClaimKind, OpId, PoolId, PoolKind, PoolView, RealmId, Scope,
+};
+use crate::service::channel::VerifiedGuestContext;
+use crate::{Error, NetworkId, NodeId, Result};
+use ed25519_dalek::{Signature, VerifyingKey};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Exact signed claim size: the frozen field list, not the ADR's inconsistent total.
+pub const CLAIM_LEN: usize = 272;
+/// Bytes covered by the signature (everything before the signature).
+const CLAIM_BODY: usize = CLAIM_LEN - 64;
+const CLAIM_MAGIC: [u8; 4] = *b"M8A1";
+const STORE_MAGIC: [u8; 4] = *b"M8I1";
+const SCHEMA: u16 = 1;
+const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
+const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
+const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
+
+/// Retained complete resources plus their safety floors; no eviction, capacity fails closed.
+pub const MAX_CLAIMS: usize = 1024;
+/// Distinct ACTIVE ordinary-member owners, including both address families.
+pub const MAX_ACTIVE: usize = 128;
+/// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
+pub const MAX_ACTIVE_GUEST: usize = 32;
+/// Locally verified Guest leases.
+pub const MAX_LEASES: usize = 32;
+/// Renumbering attempts per `(node, pool, family)`; exhaustion stops instead of looping.
+pub const MAX_ATTEMPTS: u8 = 16;
+/// Minimum conflict-free observation window before an address becomes ACTIVE.
+pub const OBSERVE_MS: u64 = 2000;
+/// Hard cap for one local image.
+pub const MAX_STORE: usize = 512 * 1024;
+
+/// VIP space owned by M6 Registry ServiceIDs; a normal pool never overlaps it.
+const VIP4: Cidr = Cidr {
+    address: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)),
+    prefix_len: 16,
+};
+const VIP6: Cidr = Cidr {
+    address: IpAddr::V6(Ipv6Addr::new(0xfd6e, 0x6d36, 0, 0, 0, 0, 0, 0)),
+    prefix_len: 96,
+};
+
+/// The fields covered by the Node signature; the author key and signature are not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimFields {
+    pub network: NetworkId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub node: NodeId,
+    pub address: IpAddr,
+    pub kind: ClaimKind,
+    pub policy_epoch: u64,
+    pub generation: u64,
+    pub valid_until: u64,
+    pub authority_proof: OpId,
+}
+
+/// One canonical `M8A1` address claim. Valid bytes and a valid signature are not authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub network: NetworkId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub node: NodeId,
+    pub address: IpAddr,
+    pub kind: ClaimKind,
+    pub policy_epoch: u64,
+    pub generation: u64,
+    pub valid_until: u64,
+    pub authority_proof: OpId,
+    pub author_public: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl Claim {
+    pub fn fields(&self) -> ClaimFields {
+        ClaimFields {
+            network: self.network,
+            realm: self.realm,
+            pool: self.pool,
+            node: self.node,
+            address: self.address,
+            kind: self.kind,
+            policy_epoch: self.policy_epoch,
+            generation: self.generation,
+            valid_until: self.valid_until,
+            authority_proof: self.authority_proof,
+        }
+    }
+
+    /// Signs and re-validates, so a trusted host cannot seal a structural violation.
+    pub fn signed(identity: &Identity, fields: ClaimFields) -> Result<Self> {
+        let mut claim = Self {
+            network: fields.network,
+            realm: fields.realm,
+            pool: fields.pool,
+            node: fields.node,
+            address: fields.address,
+            kind: fields.kind,
+            policy_epoch: fields.policy_epoch,
+            generation: fields.generation,
+            valid_until: fields.valid_until,
+            authority_proof: fields.authority_proof,
+            author_public: identity.public(),
+            signature: [0; 64],
+        };
+        claim.signature = identity.sign(&claim.input()?);
+        Ok(claim)
+    }
+
+    /// Exact 272 bytes; trailing, truncated or unknown-schema input is rejected.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != CLAIM_LEN || bytes[..4] != CLAIM_MAGIC {
+            return Err(Error::Invalid("M8_BAD_CLAIM_LENGTH"));
+        }
+        if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
+            return Err(Error::Invalid("M8_BAD_CLAIM_SCHEMA"));
+        }
+        let address = match bytes[102] {
+            4 => {
+                if bytes[103..115].iter().any(|byte| *byte != 0) {
+                    return Err(Error::Invalid("M8_BAD_IPV4"));
+                }
+                IpAddr::V4(Ipv4Addr::new(
+                    bytes[115], bytes[116], bytes[117], bytes[118],
+                ))
+            }
+            6 => IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[103..119]))),
+            _ => return Err(Error::Invalid("M8_BAD_FAMILY")),
+        };
+        let claim = Self {
+            network: fixed(&bytes[6..38]),
+            realm: fixed(&bytes[38..54]),
+            pool: fixed(&bytes[54..70]),
+            node: fixed(&bytes[70..102]),
+            address,
+            kind: kind(bytes[119])?,
+            policy_epoch: u64::from_be_bytes(fixed(&bytes[120..128])),
+            generation: u64::from_be_bytes(fixed(&bytes[128..136])),
+            valid_until: u64::from_be_bytes(fixed(&bytes[136..144])),
+            authority_proof: fixed(&bytes[144..176]),
+            author_public: fixed(&bytes[176..208]),
+            signature: fixed(&bytes[208..272]),
+        };
+        claim.check()?;
+        Ok(claim)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = self.body()?;
+        out.extend_from_slice(&self.signature);
+        Ok(out)
+    }
+
+    /// Structural validity plus the author signature over the exact signed bytes.
+    pub fn verify(&self) -> Result<()> {
+        let key = VerifyingKey::from_bytes(&self.author_public)
+            .map_err(|_| Error::Invalid("M8_BAD_AUTHOR_KEY"))?;
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Invalid("M8_BAD_CLAIM_SIGNATURE"))?;
+        key.verify_strict(&self.input()?, &signature)
+            .map_err(|_| Error::Invalid("M8_BAD_CLAIM_SIGNATURE"))
+    }
+
+    /// BLAKE3 over the id domain and the complete signed claim, signature included.
+    pub fn id(&self) -> Result<ClaimId> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(CLAIM_ID_DOMAIN);
+        hash.update(&self.encode()?);
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        let mut out = Vec::with_capacity(CLAIM_BODY);
+        out.extend_from_slice(&CLAIM_MAGIC);
+        out.extend_from_slice(&SCHEMA.to_be_bytes());
+        out.extend_from_slice(&self.network);
+        out.extend_from_slice(&self.realm);
+        out.extend_from_slice(&self.pool);
+        out.extend_from_slice(&self.node);
+        out.extend_from_slice(&address_bytes(self.address));
+        out.push(self.kind as u8);
+        out.extend_from_slice(&self.policy_epoch.to_be_bytes());
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.extend_from_slice(&self.valid_until.to_be_bytes());
+        out.extend_from_slice(&self.authority_proof);
+        out.extend_from_slice(&self.author_public);
+        Ok(out)
+    }
+
+    fn input(&self) -> Result<Vec<u8>> {
+        let mut input = CLAIM_SIGN_DOMAIN.to_vec();
+        input.extend(self.body()?);
+        Ok(input)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.network == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+        }
+        if self.realm == [0; 16] {
+            return Err(Error::Invalid("M8_ZERO_REALM"));
+        }
+        if self.pool == [0; 16] {
+            return Err(Error::Invalid("M8_ZERO_POOL"));
+        }
+        if self.node == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_NODE"));
+        }
+        if self.author_public == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_AUTHOR"));
+        }
+        if self.authority_proof == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_PROOF"));
+        }
+        if !matches!(self.kind, ClaimKind::Dynamic | ClaimKind::Guest) {
+            return Err(Error::Invalid("M8_BAD_CLAIM_KIND"));
+        }
+        if self.generation == 0 {
+            return Err(Error::Invalid("M8_ZERO_GENERATION"));
+        }
+        if self.valid_until == 0 {
+            return Err(Error::Invalid("M8_BAD_CLAIM_TERM"));
+        }
+        validate_address(self.address)
+    }
+}
+
+fn kind(byte: u8) -> Result<ClaimKind> {
+    match byte {
+        1 => Ok(ClaimKind::Static),
+        2 => Ok(ClaimKind::Dynamic),
+        3 => Ok(ClaimKind::Guest),
+        4 => Ok(ClaimKind::Vip),
+        _ => Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+    }
+}
+
+fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    bytes.try_into().expect("length checked")
+}
+
+fn address_bytes(address: IpAddr) -> [u8; 17] {
+    let mut out = [0; 17];
+    match address {
+        IpAddr::V4(v4) => {
+            out[0] = 4;
+            out[13..17].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out[0] = 6;
+            out[1..17].copy_from_slice(&v6.octets());
+        }
+    }
+    out
+}
+
+fn family(address: &IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(_) => 4,
+        IpAddr::V6(_) => 6,
+    }
+}
+
+fn mask32(bits: u32, prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        bits & (u32::MAX << (32 - prefix_len))
+    }
+}
+
+fn mask128(bits: u128, prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        bits & (u128::MAX << (128 - prefix_len))
+    }
+}
+
+/// One canonical network prefix. Overlap and realm policies live in [`validate_pool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    address: IpAddr,
+    prefix_len: u8,
+}
+
+impl Cidr {
+    pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
+        let cidr = Self {
+            address,
+            prefix_len,
+        };
+        if !cidr.canonical() {
+            return Err(Error::Invalid("M8_BAD_PREFIX"));
+        }
+        Ok(cidr)
+    }
+
+    pub fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    pub fn contains(&self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(pool), IpAddr::V4(host)) => {
+                mask32(u32::from(pool), self.prefix_len) == mask32(u32::from(host), self.prefix_len)
+            }
+            (IpAddr::V6(pool), IpAddr::V6(host)) => {
+                mask128(u128::from(pool), self.prefix_len)
+                    == mask128(u128::from(host), self.prefix_len)
+            }
+            _ => false,
+        }
+    }
+
+    /// Two pools of one realm may not overlap; different realms never do.
+    pub fn overlaps(&self, other: &Cidr) -> bool {
+        match (self.address, other.address) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let prefix = self.prefix_len.min(other.prefix_len);
+                mask32(u32::from(a), prefix) == mask32(u32::from(b), prefix)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let prefix = self.prefix_len.min(other.prefix_len);
+                mask128(u128::from(a), prefix) == mask128(u128::from(b), prefix)
+            }
+            _ => false,
+        }
+    }
+
+    /// Network/broadcast are excluded for IPv4; the subnet base is excluded for IPv6.
+    /// `/31` keeps both addresses (RFC 3021) and `/32` is its only address.
+    pub fn usable(&self, address: IpAddr) -> bool {
+        let Some((start, count)) = self.span() else {
+            return false;
+        };
+        match (self.address, address) {
+            (IpAddr::V4(_), IpAddr::V4(host)) => {
+                let bits = u128::from(u32::from(host));
+                bits >= start && bits - start < count
+            }
+            (IpAddr::V6(_), IpAddr::V6(host)) => {
+                let bits = u128::from(host);
+                bits >= start && bits - start < count
+            }
+            _ => false,
+        }
+    }
+
+    /// Deterministic mapping inside the usable span; never walks the address space.
+    fn candidate(&self, digest: &[u8; 32]) -> Result<IpAddr> {
+        let (start, count) = self.span().ok_or(Error::Invalid("M8_BAD_PREFIX"))?;
+        let offset = start + u128::from_be_bytes(fixed::<16>(&digest[..16])) % count;
+        match self.address {
+            IpAddr::V4(_) => Ok(IpAddr::V4(Ipv4Addr::from(offset as u32))),
+            IpAddr::V6(_) => Ok(IpAddr::V6(Ipv6Addr::from(offset))),
+        }
+    }
+
+    fn canonical(&self) -> bool {
+        match self.address {
+            IpAddr::V4(v4) => {
+                self.prefix_len <= 32 && mask32(u32::from(v4), self.prefix_len) == u32::from(v4)
+            }
+            IpAddr::V6(v6) => {
+                self.prefix_len <= 128 && mask128(u128::from(v6), self.prefix_len) == u128::from(v6)
+            }
+        }
+    }
+
+    fn span(&self) -> Option<(u128, u128)> {
+        match self.address {
+            IpAddr::V4(v4) => {
+                if self.prefix_len > 32 {
+                    return None;
+                }
+                let host = u32::from(self.prefix_len);
+                let base = u128::from(u32::from(v4));
+                match self.prefix_len {
+                    32 => Some((base, 1)),
+                    31 => Some((base, 2)),
+                    _ => Some((base + 1, (1u128 << (32 - host)) - 2)),
+                }
+            }
+            IpAddr::V6(_) => {
+                if self.prefix_len > 128 {
+                    return None;
+                }
+                let host = 128 - u32::from(self.prefix_len);
+                if host >= 128 {
+                    return None;
+                }
+                let base = match self.address {
+                    IpAddr::V6(v6) => u128::from(v6),
+                    IpAddr::V4(_) => unreachable!("family checked"),
+                };
+                let size = 1u128 << host;
+                if self.prefix_len >= 127 {
+                    Some((base, size))
+                } else {
+                    Some((base + 1, size - 1))
+                }
+            }
+        }
+    }
+}
+
+/// A submitted in-memory pool. `authority_proof` must be a current grant of
+/// `allocate_addresses` on exactly this pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allocation {
+    pub pool: PoolId,
+    pub authority_proof: OpId,
+}
+
+/// Canonical pool check: one realm, canonical prefix, no VIP overlap, ULA-only IPv6 and
+/// at least `/48` for IPv6. Rejection is the caller's proposal pre-check.
+pub fn validate_pool(realm: RealmId, address: IpAddr, prefix_len: u8) -> Result<Cidr> {
+    if realm == [0; 16] {
+        return Err(Error::Invalid("M8_ZERO_REALM"));
+    }
+    let cidr = Cidr::new(address, prefix_len)?;
+    validate_address(address)?;
+    match address {
+        IpAddr::V4(_) => {
+            if cidr.overlaps(&VIP4) {
+                return Err(Error::Invalid("M8_VIP_OVERLAP"));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if prefix_len < 48 {
+                return Err(Error::Invalid("M8_BAD_PREFIX"));
+            }
+            if !ula(&v6) {
+                return Err(Error::Invalid("M8_NOT_ULA"));
+            }
+            if cidr.overlaps(&VIP6) {
+                return Err(Error::Invalid("M8_VIP_OVERLAP"));
+            }
+        }
+    }
+    Ok(cidr)
+}
+
+/// Same-realm pools must be disjoint; every pool is validated first.
+pub fn validate_pools(pools: &[PoolView]) -> Result<()> {
+    let mut seen: Vec<(RealmId, Cidr)> = Vec::with_capacity(pools.len());
+    for pool in pools {
+        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        if seen
+            .iter()
+            .any(|(realm, other)| *realm == pool.realm && other.overlaps(&cidr))
+        {
+            return Err(Error::Invalid("M8_POOL_OVERLAP"));
+        }
+        seen.push((pool.realm, cidr));
+    }
+    Ok(())
+}
+
+/// A fresh RFC 4193 `/48` from the operating system CSPRNG; never derived from identities.
+pub fn random_ula48() -> Result<(Ipv6Addr, u8)> {
+    let bytes = crate::random::<5>()?;
+    let mut octets = [0u8; 16];
+    octets[0] = 0xfd;
+    octets[1..6].copy_from_slice(&bytes);
+    Ok((Ipv6Addr::from(octets), 48))
+}
+
+fn ula(address: &Ipv6Addr) -> bool {
+    address.octets()[0] == 0xfd
+}
+
+fn validate_address(address: IpAddr) -> Result<()> {
+    match address {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_loopback()
+                || v4.is_link_local()
+            {
+                return Err(Error::Invalid("M8_BAD_ADDRESS"));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || !ula(&v6) {
+                return Err(Error::Invalid("M8_BAD_ADDRESS"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Local address lifecycle. `Conflict` is terminal for a static reservation until
+/// governance releases or replaces the competing reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    Unassigned = 1,
+    Proposed = 2,
+    Tentative = 3,
+    Active = 4,
+    Conflict = 5,
+    Renumbering = 6,
+    Released = 7,
+    Expired = 8,
+}
+
+impl Phase {
+    /// Authority and time are gone; the address may be reallocated.
+    fn terminal(self) -> bool {
+        matches!(self, Self::Released | Self::Expired | Self::Unassigned)
+    }
+
+    /// Still belongs to the address view or contends for one.
+    fn live(self) -> bool {
+        matches!(
+            self,
+            Self::Proposed | Self::Tentative | Self::Active | Self::Conflict
+        )
+    }
+
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn decode(byte: u8) -> Result<Self> {
+        match byte {
+            1 => Ok(Self::Unassigned),
+            2 => Ok(Self::Proposed),
+            3 => Ok(Self::Tentative),
+            4 => Ok(Self::Active),
+            5 => Ok(Self::Conflict),
+            6 => Ok(Self::Renumbering),
+            7 => Ok(Self::Released),
+            8 => Ok(Self::Expired),
+            _ => Err(Error::Invalid("M8_BAD_PHASE")),
+        }
+    }
+}
+
+/// Minimal public projection of one retained record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: ClaimId,
+    pub node: NodeId,
+    pub pool: PoolId,
+    pub address: IpAddr,
+    pub kind: ClaimKind,
+    pub generation: u64,
+    pub policy_epoch: u64,
+    pub valid_until: u64,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    node: NodeId,
+    pool: PoolId,
+    family: u8,
+}
+
+impl Key {
+    fn of(claim: &Claim) -> Self {
+        Self {
+            node: claim.node,
+            pool: claim.pool,
+            family: family(&claim.address),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Signed,
+    Static,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Floor {
+    generation: u64,
+    id: ClaimId,
+    attempt: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    id: ClaimId,
+    claim: Claim,
+    source: Source,
+    phase: Phase,
+    deadline: u64,
+}
+
+impl Slot {
+    fn entry(&self) -> Entry {
+        Entry {
+            id: self.id,
+            node: self.claim.node,
+            pool: self.claim.pool,
+            address: self.claim.address,
+            kind: self.claim.kind,
+            generation: self.claim.generation,
+            policy_epoch: self.claim.policy_epoch,
+            valid_until: self.claim.valid_until,
+            phase: self.phase,
+        }
+    }
+}
+
+/// A finite Guest lease minted from a completed, verified Guest context. It is not a
+/// proof of possession and not membership; `fields` stay private so no arbitrary
+/// constructor exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestLease {
+    network: NetworkId,
+    node: NodeId,
+    principal: management::PrincipalId,
+    resource: management::ResourceId,
+    expires: u64,
+}
+
+impl GuestLease {
+    pub fn from_context(context: &VerifiedGuestContext, wall: u64, now: u64) -> Result<Self> {
+        let (network, node, principal, resource, expires) = context.allocation_lease(wall, now)?;
+        if network == [0; 32] || node == [0; 32] || resource == [0; 16] || expires == u64::MAX {
+            return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+        }
+        Ok(Self {
+            network,
+            node,
+            principal,
+            resource,
+            expires,
+        })
+    }
+}
+
+/// Pure, bounded IPAM for exactly one `(Network, Realm)`. Nothing is evicted to make
+/// room: capacity fails closed and terminal phases keep their generation floors.
+#[derive(Clone)]
+pub struct State {
+    network: NetworkId,
+    owner: NodeId,
+    realm: RealmId,
+    /// Wall-clock high-water mark; an observed expiry never revives on a clock rollback.
+    wall: u64,
+    /// Monotonic millisecond high-water mark, used for observation deadlines.
+    clock: u64,
+    clock_base: u64,
+    /// Bumped only when a record, terminal state, observation state or live address view changes.
+    revision: u64,
+    claims: BTreeMap<ClaimId, Slot>,
+    floors: BTreeMap<Key, Floor>,
+    leases: BTreeMap<NodeId, GuestLease>,
+}
+
+impl State {
+    pub fn new(network: NetworkId, owner: NodeId, realm: RealmId) -> Result<Self> {
+        if network == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+        }
+        if owner == [0; 32] {
+            return Err(Error::Invalid("M8_ZERO_OWNER"));
+        }
+        if realm == [0; 16] {
+            return Err(Error::Invalid("M8_ZERO_REALM"));
+        }
+        Ok(Self {
+            network,
+            owner,
+            realm,
+            wall: 0,
+            clock: 0,
+            clock_base: 0,
+            revision: 1,
+            claims: BTreeMap::new(),
+            floors: BTreeMap::new(),
+            leases: BTreeMap::new(),
+        })
+    }
+
+    pub fn network(&self) -> NetworkId {
+        self.network
+    }
+
+    /// The locally configured node this view belongs to.
+    pub fn owner_id(&self) -> NodeId {
+        self.owner
+    }
+
+    pub fn realm(&self) -> RealmId {
+        self.realm
+    }
+
+    /// Changes only with a real record, terminal, observation or live-view change, so a
+    /// caller can skip re-encoding an unchanged image after a plain clock tick.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn entries(&self) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = self.claims.values().map(Slot::entry).collect();
+        entries.sort_by_key(|entry| (entry.address, entry.id));
+        entries
+    }
+
+    /// Conflict-free, currently authorized ACTIVE entries: the only address view input.
+    pub fn active(&self) -> Vec<Entry> {
+        self.entries()
+            .into_iter()
+            .filter(|entry| entry.phase == Phase::Active)
+            .collect()
+    }
+
+    /// Exactly one ACTIVE owner for the address, or nothing.
+    pub fn owner(&self, address: IpAddr) -> Option<NodeId> {
+        let mut found = None;
+        for slot in self
+            .claims
+            .values()
+            .filter(|slot| slot.phase == Phase::Active && slot.claim.address == address)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(slot.claim.node);
+        }
+        found
+    }
+
+    pub fn owner_at(
+        &self,
+        address: IpAddr,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<NodeId> {
+        if governance.is_unavailable() {
+            return None;
+        }
+        let wall = wall.max(self.wall);
+        let mut matches = self.claims.values().filter(|slot| {
+            slot.phase == Phase::Active
+                && slot.claim.address == address
+                && slot.claim.valid_until > wall
+                && match slot.source {
+                    Source::Signed => self.authority(&slot.claim, governance, wall).is_ok(),
+                    Source::Static => governance
+                        .member(&slot.claim.node, wall)
+                        .is_some_and(|member| member.data),
+                }
+        });
+        let first = matches.next()?.claim.node;
+        if matches.next().is_some() {
+            None
+        } else {
+            Some(first)
+        }
+    }
+
+    pub fn signed_claims(&self) -> Vec<Claim> {
+        self.claims
+            .values()
+            .filter(|slot| slot.source == Source::Signed && !slot.phase.terminal())
+            .map(|slot| slot.claim)
+            .collect()
+    }
+
+    /// Replaces the locally verified Guest leases; peers never supply these.
+    pub fn set_guest_leases(&mut self, leases: Vec<GuestLease>) -> Result<()> {
+        if leases.len() > MAX_LEASES {
+            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+        }
+        let mut replaced = BTreeMap::new();
+        for lease in leases {
+            if lease.network != self.network || lease.expires == 0 {
+                return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+            }
+            if replaced.insert(lease.node, lease).is_some() {
+                return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+            }
+        }
+        if replaced != self.leases {
+            self.revision = self.revision.wrapping_add(1);
+            self.leases = replaced;
+        }
+        Ok(())
+    }
+
+    /// Verifies signature and authority, then takes a bounded slot. A repeated claim is
+    /// idempotent; a stale generation or a same-generation rewrite is rejected.
+    pub fn accept(
+        &mut self,
+        claim: Claim,
+        governance: &management::State,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if governance.is_unavailable() {
+            return Err(Error::Invalid("M8_UNAVAILABLE"));
+        }
+        self.wall = self.wall.max(wall);
+        self.clock = self.clock.max(self.clock_base.saturating_add(now));
+        claim.verify()?;
+        if claim.network != self.network || claim.network != governance.network() {
+            return Err(Error::Invalid("M8_BAD_NETWORK"));
+        }
+        self.authority(&claim, governance, self.wall)?;
+        let id = claim.id()?;
+        if let Some(known) = self.claims.get(&id) {
+            return if known.claim == claim {
+                Ok(())
+            } else {
+                Err(Error::Invalid("M8_CLAIM_CONFLICT"))
+            };
+        }
+        let key = Key::of(&claim);
+        if governance.claims().iter().any(|entry| {
+            entry.kind == ClaimKind::Static
+                && entry.node == claim.node
+                && entry.pool == claim.pool
+                && entry.valid_until > self.wall
+        }) {
+            return Err(Error::Invalid("M8_STATIC_PINNED"));
+        }
+        let floor = self.floors.get(&key).copied();
+        if let Some(floor) = floor {
+            if claim.generation < floor.generation {
+                return Err(Error::Invalid("M8_STALE_GENERATION"));
+            }
+            if claim.generation == floor.generation && floor.id != id {
+                return Err(Error::Invalid("M8_GENERATION_EQUIVOCATION"));
+            }
+        }
+        // Bounded total: one retained payload plus, for a new key, its safety floor.
+        let added = 1 + usize::from(!self.floors.contains_key(&key));
+        if self.claims.len() + self.floors.len() + added > MAX_CLAIMS {
+            return Err(Error::Invalid("M8_CAPACITY"));
+        }
+        if !self.live_owner(claim.node, claim.kind)
+            && self.live_keys(claim.kind) >= limit_of(claim.kind)
+        {
+            return Err(Error::Invalid("M8_ACTIVE_CAPACITY"));
+        }
+        // A successor on a new address or under a new pool policy withdraws the old route
+        // first; an unchanged renewal keeps serving until the new generation is ACTIVE.
+        let withdrawn: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|slot| {
+                Key::of(&slot.claim) == key
+                    && slot.source == Source::Signed
+                    && slot.phase == Phase::Active
+                    && (slot.claim.address != claim.address
+                        || slot.claim.policy_epoch != claim.policy_epoch)
+            })
+            .map(|slot| slot.id)
+            .collect();
+        for id in withdrawn {
+            self.set(id, Phase::Released, 0);
+        }
+        self.floors.insert(
+            key,
+            Floor {
+                generation: claim.generation,
+                id,
+                attempt: floor.map_or(0, |floor| floor.attempt),
+            },
+        );
+        self.claims.insert(
+            id,
+            Slot {
+                id,
+                claim,
+                source: Source::Signed,
+                phase: Phase::Proposed,
+                deadline: 0,
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
+        self.refresh(governance, self.wall, now);
+        Ok(())
+    }
+
+    /// Recomputes statics, expiry, withdrawal, conflicts and the ACTIVE view.
+    pub fn tick(&mut self, governance: &management::State, wall: u64, now: u64) -> Result<()> {
+        if governance.network() != self.network {
+            return Err(Error::Invalid("M8_BAD_NETWORK"));
+        }
+        if let Err(error) = validate_pools(&governance.pools()) {
+            let ids: Vec<_> = self.claims.keys().copied().collect();
+            for id in ids {
+                self.set(id, Phase::Released, 0);
+            }
+            return Err(error);
+        }
+        self.refresh(governance, wall, now);
+        Ok(())
+    }
+
+    /// Produces the next local claim and puts it into the local state first. The caller
+    /// persists this image and only then broadcasts the claim and publishes an address.
+    pub fn propose(
+        &mut self,
+        identity: &Identity,
+        governance: &management::State,
+        allocation: Allocation,
+        guest: Option<NodeId>,
+        wall: u64,
+        now: u64,
+    ) -> Result<Claim> {
+        if governance.is_unavailable() {
+            return Err(Error::Invalid("M8_UNAVAILABLE"));
+        }
+        let wall = wall.max(self.wall);
+        let now = now.max(self.clock.saturating_sub(self.clock_base));
+        let pool = governance
+            .pool(&allocation.pool)
+            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+        if pool.realm != self.realm {
+            return Err(Error::Invalid("M8_REALM_MISMATCH"));
+        }
+        let kind = if guest.is_some() {
+            ClaimKind::Guest
+        } else {
+            ClaimKind::Dynamic
+        };
+        if (kind == ClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
+            return Err(Error::Invalid("M8_POOL_KIND"));
+        }
+        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        let author = management::principal_id(&identity.public());
+        let author_node = identity.id();
+        let grant = governance
+            .capability(&allocation.authority_proof, wall)
+            .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+        if grant.subject != author {
+            return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+        }
+        if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
+            return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+        }
+        if !covers(grant.scope, Scope::Resource(allocation.pool)) {
+            return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+        }
+        let mut expires = grant.expires;
+        if let Some(expiry) = governance.permission_expiry(
+            author,
+            ALLOCATE_ADDRESSES,
+            Scope::Resource(allocation.pool),
+            wall,
+        ) {
+            expires = expires.min(expiry);
+        }
+        expires = expires.min(wall.saturating_add(u64::from(pool.lease_secs)));
+        let node = match guest {
+            None => {
+                if governance
+                    .member(&author_node, wall)
+                    .is_none_or(|member| !member.data)
+                {
+                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                }
+                author_node
+            }
+            Some(node) => {
+                let lease = *self
+                    .leases
+                    .get(&node)
+                    .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
+                if lease.principal != author || lease.expires <= wall {
+                    return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
+                }
+                if governance.member(&node, wall).is_some() {
+                    return Err(Error::Invalid("M8_GUEST_IS_MEMBER"));
+                }
+                let policy = governance
+                    .guest_policy(&lease.resource)
+                    .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
+                    .ok_or(Error::Invalid("M8_GUEST_POLICY_DENIED"))?;
+                expires = expires
+                    .min(lease.expires)
+                    .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
+                node
+            }
+        };
+        if expires <= wall {
+            return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
+        }
+        let key = Key {
+            node,
+            pool: allocation.pool,
+            family: family(&pool.address),
+        };
+        let floor = self.floors.get(&key).copied().unwrap_or(Floor {
+            generation: 0,
+            id: [0; 32],
+            attempt: 0,
+        });
+        let (address, attempt) = match self.current(&key) {
+            Some(slot) if !slot.phase.terminal() && slot.phase != Phase::Renumbering => {
+                (slot.claim.address, floor.attempt)
+            }
+            _ => match self.candidate(&cidr, &key, floor.attempt) {
+                Ok(found) => found,
+                Err(error) => {
+                    // Exhaustion is recorded, so the record stops in `Unassigned` instead
+                    // of retrying on every tick.
+                    self.floors.insert(
+                        key,
+                        Floor {
+                            attempt: MAX_ATTEMPTS,
+                            ..floor
+                        },
+                    );
+                    return Err(error);
+                }
+            },
+        };
+        let policy_epoch = self
+            .policy_epoch(governance, allocation.pool)
+            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+        let claim = Claim::signed(
+            identity,
+            ClaimFields {
+                network: self.network,
+                realm: self.realm,
+                pool: allocation.pool,
+                node,
+                address,
+                kind,
+                policy_epoch,
+                generation: floor.generation.saturating_add(1),
+                valid_until: expires,
+                authority_proof: allocation.authority_proof,
+            },
+        )?;
+        self.floors.insert(key, Floor { attempt, ..floor });
+        self.accept(claim, governance, wall, now)?;
+        Ok(claim)
+    }
+
+    /// Local image: complete signed claims, phases, observation deadlines and the safety
+    /// floors. Private keys and unverified Guest leases are never encoded.
+    pub fn encode_store(&self) -> Result<Vec<u8>> {
+        let mut records: Vec<&Slot> = self
+            .claims
+            .values()
+            .filter(|slot| slot.source == Source::Signed)
+            .collect();
+        records.sort_by_key(|slot| slot.id);
+        let mut out = Vec::new();
+        out.extend_from_slice(&STORE_MAGIC);
+        out.extend_from_slice(&SCHEMA.to_be_bytes());
+        out.extend_from_slice(&self.network);
+        out.extend_from_slice(&self.owner);
+        out.extend_from_slice(&self.realm);
+        out.extend_from_slice(&self.wall.to_be_bytes());
+        out.extend_from_slice(&self.clock.to_be_bytes());
+        out.extend_from_slice(&(self.floors.len() as u16).to_be_bytes());
+        for (key, floor) in &self.floors {
+            out.extend_from_slice(&key.node);
+            out.extend_from_slice(&key.pool);
+            out.push(key.family);
+            out.extend_from_slice(&floor.generation.to_be_bytes());
+            out.extend_from_slice(&floor.id);
+            out.push(floor.attempt);
+        }
+        out.extend_from_slice(&(records.len() as u16).to_be_bytes());
+        for slot in records {
+            out.extend_from_slice(&slot.claim.encode()?);
+            out.push(slot.phase.code());
+            out.extend_from_slice(&slot.deadline.to_be_bytes());
+        }
+        if out.len() > MAX_STORE {
+            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+        }
+        Ok(out)
+    }
+
+    /// Restores public rows and floors. Observation always restarts, terminal phases and
+    /// replaced generations never revive, and every live row is re-authorized.
+    pub fn decode_store(
+        bytes: &[u8],
+        governance: &management::State,
+        owner: NodeId,
+        realm: RealmId,
+        wall: u64,
+        now: u64,
+    ) -> Result<Self> {
+        if bytes.len() < 4 + 2 + 32 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
+            return Err(Error::Invalid("M8_BAD_STORE"));
+        }
+        if bytes[..4] != STORE_MAGIC {
+            return Err(Error::Invalid("M8_BAD_STORE_MAGIC"));
+        }
+        if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
+            return Err(Error::Invalid("M8_BAD_STORE_SCHEMA"));
+        }
+        let network: NetworkId = fixed(&bytes[6..38]);
+        let stored_owner: NodeId = fixed(&bytes[38..70]);
+        let mut state = Self::new(network, stored_owner, fixed(&bytes[70..86]))?;
+        if network != governance.network() || state.owner != owner || state.realm != realm {
+            return Err(Error::Invalid("M8_STORE_CONTEXT"));
+        }
+        state.wall = u64::from_be_bytes(fixed(&bytes[86..94]));
+        state.clock = u64::from_be_bytes(fixed(&bytes[94..102]));
+        let mut at = 102;
+        let floors = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
+        if floors > MAX_CLAIMS {
+            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+        }
+        for _ in 0..floors {
+            let key = Key {
+                node: fixed(take(bytes, &mut at, 32)?),
+                pool: fixed(take(bytes, &mut at, 16)?),
+                family: take(bytes, &mut at, 1)?[0],
+            };
+            let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
+            let id: ClaimId = fixed(take(bytes, &mut at, 32)?);
+            let attempt = take(bytes, &mut at, 1)?[0];
+            if key.node == [0; 32]
+                || key.pool == [0; 16]
+                || !matches!(key.family, 4 | 6)
+                || generation == 0
+                || id == [0; 32]
+                || attempt > MAX_ATTEMPTS
+            {
+                return Err(Error::Invalid("M8_BAD_STORE"));
+            }
+            if state
+                .floors
+                .insert(
+                    key,
+                    Floor {
+                        generation,
+                        id,
+                        attempt,
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::Invalid("M8_BAD_STORE"));
+            }
+        }
+        let records = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
+        if records > MAX_CLAIMS || floors + records > MAX_CLAIMS {
+            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+        }
+        let mut restored = Vec::with_capacity(records);
+        for _ in 0..records {
+            let claim = Claim::decode(take(bytes, &mut at, CLAIM_LEN)?)?;
+            claim.verify()?;
+            if claim.network != network || claim.realm != realm {
+                return Err(Error::Invalid("M8_STORE_CONTEXT"));
+            }
+            let phase = Phase::decode(take(bytes, &mut at, 1)?[0])?;
+            let deadline = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
+            let id = claim.id()?;
+            let floor = state
+                .floors
+                .get(&Key::of(&claim))
+                .copied()
+                .ok_or(Error::Invalid("M8_BAD_STORE"))?;
+            if claim.generation > floor.generation
+                || (claim.generation == floor.generation && floor.id != id)
+            {
+                return Err(Error::Invalid("M8_GENERATION_EQUIVOCATION"));
+            }
+            restored.push((claim, phase, deadline));
+        }
+        if at != bytes.len() {
+            return Err(Error::Invalid("M8_BAD_STORE"));
+        }
+        state.wall = state.wall.max(wall);
+        state.clock = state.clock.max(now);
+        state.clock_base = state.clock.saturating_sub(now);
+        for (claim, phase, deadline) in restored {
+            let id = claim.id()?;
+            let phase = match phase {
+                Phase::Expired | Phase::Released => phase,
+                Phase::Active => {
+                    if state.authority(&claim, governance, state.wall).is_ok() {
+                        Phase::Active
+                    } else {
+                        Phase::Released
+                    }
+                }
+                Phase::Conflict | Phase::Renumbering | Phase::Unassigned => phase,
+                // A restored observation never counts as a completed window.
+                Phase::Proposed | Phase::Tentative => Phase::Tentative,
+            };
+            let deadline = match phase {
+                Phase::Tentative => state.clock.saturating_add(OBSERVE_MS),
+                Phase::Active | Phase::Conflict | Phase::Renumbering => 0,
+                _ => deadline,
+            };
+            state.claims.insert(
+                id,
+                Slot {
+                    id,
+                    claim,
+                    source: Source::Signed,
+                    phase,
+                    deadline,
+                },
+            );
+        }
+        state.refresh(governance, wall, now);
+        state.revision = 1;
+        Ok(state)
+    }
+
+    /// A candidate image may not roll back context, generation/attempt floors or a
+    /// terminal phase; used before writing a slot and when comparing two slots.
+    pub fn ensure_successor(&self, previous: &Self) -> Result<()> {
+        if self.network != previous.network
+            || self.owner != previous.owner
+            || self.realm != previous.realm
+        {
+            return Err(Error::Invalid("M8_IPAM_CONTEXT"));
+        }
+        if self.wall < previous.wall || self.clock < previous.clock {
+            return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+        }
+        for (key, floor) in &previous.floors {
+            let current = self
+                .floors
+                .get(key)
+                .ok_or(Error::Invalid("M8_FLOOR_REGRESSION"))?;
+            if current.generation < floor.generation
+                || current.attempt < floor.attempt
+                || (current.generation == floor.generation && current.id != floor.id)
+            {
+                return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+            }
+        }
+        for (id, slot) in &previous.claims {
+            if slot.phase.terminal()
+                && self
+                    .claims
+                    .get(id)
+                    .is_some_and(|current| !current.phase.terminal())
+            {
+                return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh(&mut self, governance: &management::State, wall: u64, now: u64) {
+        self.wall = self.wall.max(wall);
+        self.clock = self.clock.max(self.clock_base.saturating_add(now));
+        self.materialize(governance);
+        self.settle(governance);
+        self.observe();
+        self.arbitrate();
+        let mut reserved: BTreeMap<Key, Vec<ClaimId>> = BTreeMap::new();
+        for slot in self
+            .claims
+            .values()
+            .filter(|slot| slot.source == Source::Static && !slot.phase.terminal())
+        {
+            reserved
+                .entry(Key::of(&slot.claim))
+                .or_default()
+                .push(slot.id);
+        }
+        for (key, ids) in reserved {
+            if ids.len() > 1 {
+                for id in ids {
+                    self.set(id, Phase::Conflict, 0);
+                }
+            }
+            let dynamic: Vec<_> = self
+                .claims
+                .values()
+                .filter(|slot| {
+                    slot.source == Source::Signed
+                        && Key::of(&slot.claim) == key
+                        && !slot.phase.terminal()
+                })
+                .map(|slot| slot.id)
+                .collect();
+            for id in dynamic {
+                self.set(id, Phase::Released, 0);
+            }
+        }
+        self.promote();
+        self.exhaust();
+        self.compact();
+    }
+
+    /// Statics only come from root-confirmed reservations that are still valid; a
+    /// removed, re-pooled or non-member reservation narrows to `Released`.
+    fn materialize(&mut self, governance: &management::State) {
+        let mut live: BTreeMap<ClaimId, Claim> = BTreeMap::new();
+        if !governance.is_unavailable() {
+            for view in governance.claims() {
+                if view.kind != ClaimKind::Static || view.realm != self.realm {
+                    continue;
+                }
+                let claim = Claim {
+                    network: governance.network(),
+                    realm: view.realm,
+                    pool: view.pool,
+                    node: view.node,
+                    address: view.address,
+                    kind: view.kind,
+                    policy_epoch: self.policy_epoch(governance, view.pool).unwrap_or(0),
+                    generation: view.generation,
+                    valid_until: view.valid_until,
+                    authority_proof: view.op,
+                    author_public: [0; 32],
+                    signature: [0; 64],
+                };
+                if self.static_valid(&claim, governance) {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update(b"mesh-static-claim-version-v1\0");
+                    hash.update(&self.network);
+                    hash.update(&view.claim);
+                    hash.update(&view.op);
+                    hash.update(&claim.policy_epoch.to_be_bytes());
+                    live.insert(*hash.finalize().as_bytes(), claim);
+                }
+            }
+        }
+        let stale: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|slot| slot.source == Source::Static && !live.contains_key(&slot.id))
+            .map(|slot| slot.id)
+            .collect();
+        for id in stale {
+            self.claims.remove(&id);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        for (id, claim) in live {
+            if self.claims.contains_key(&id) || self.claims.len() + self.floors.len() >= MAX_CLAIMS
+            {
+                continue;
+            }
+            self.claims.insert(
+                id,
+                Slot {
+                    id,
+                    claim,
+                    source: Source::Static,
+                    phase: Phase::Proposed,
+                    deadline: 0,
+                },
+            );
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn static_valid(&self, claim: &Claim, governance: &management::State) -> bool {
+        if claim.realm != self.realm || claim.valid_until <= self.wall || claim.generation == 0 {
+            return false;
+        }
+        let Some(pool) = governance.pool(&claim.pool) else {
+            return false;
+        };
+        if pool.realm != self.realm {
+            return false;
+        }
+        let Ok(cidr) = validate_pool(pool.realm, pool.address, pool.prefix_len) else {
+            return false;
+        };
+        if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
+            return false;
+        }
+        if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
+            return false;
+        }
+        governance
+            .member(&claim.node, self.wall)
+            .is_some_and(|member| member.data)
+    }
+
+    fn settle(&mut self, governance: &management::State) {
+        let mut updates: Vec<(ClaimId, Phase)> = Vec::new();
+        for slot in self.claims.values() {
+            if slot.phase.terminal() {
+                continue;
+            }
+            if self.wall >= slot.claim.valid_until {
+                updates.push((slot.id, Phase::Expired));
+            } else if !self.authorized(&slot.claim, slot.source, governance) {
+                updates.push((slot.id, Phase::Released));
+            }
+        }
+        for (id, phase) in updates {
+            self.set(id, phase, 0);
+        }
+    }
+
+    fn authorized(&self, claim: &Claim, source: Source, governance: &management::State) -> bool {
+        if governance.is_unavailable() {
+            return false;
+        }
+        source == Source::Static || self.authority(claim, governance, self.wall).is_ok()
+    }
+
+    fn observe(&mut self) {
+        let pending: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|slot| slot.phase == Phase::Proposed)
+            .map(|slot| slot.id)
+            .collect();
+        let deadline = self.clock.saturating_add(OBSERVE_MS);
+        for id in pending {
+            self.set(id, Phase::Tentative, deadline);
+        }
+    }
+
+    /// Conflicts first leave the live view, then arbitration picks a winner that must
+    /// observe again. Static/static freezes, static beats dynamic, dynamic ranks by
+    /// policy epoch then smaller node then smaller claim id.
+    fn arbitrate(&mut self) {
+        let mut groups: BTreeMap<IpAddr, Vec<ClaimId>> = BTreeMap::new();
+        for slot in self.claims.values() {
+            if slot.phase.live() && !self.renewal(slot.id) {
+                groups.entry(slot.claim.address).or_default().push(slot.id);
+            }
+        }
+        let mut updates: Vec<(ClaimId, Phase, u64)> = Vec::new();
+        for ids in groups.values() {
+            if ids.len() == 1 {
+                if self.claims[&ids[0]].phase == Phase::Conflict
+                    && self
+                        .claims
+                        .values()
+                        .filter(|slot| {
+                            slot.source == Source::Static
+                                && !slot.phase.terminal()
+                                && Key::of(&slot.claim) == Key::of(&self.claims[&ids[0]].claim)
+                        })
+                        .count()
+                        == 1
+                {
+                    updates.push((
+                        ids[0],
+                        Phase::Tentative,
+                        self.clock.saturating_add(OBSERVE_MS),
+                    ));
+                }
+                continue;
+            }
+            let statics: Vec<ClaimId> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.claims[id].source == Source::Static)
+                .collect();
+            if statics.len() > 1 {
+                // Two static reservations freeze; every dynamic contender renumbers.
+                for id in ids {
+                    let phase = if self.claims[id].source == Source::Static {
+                        Phase::Conflict
+                    } else {
+                        Phase::Renumbering
+                    };
+                    updates.push((*id, phase, 0));
+                }
+                continue;
+            }
+            let winner = if statics.len() == 1 {
+                Some(statics[0])
+            } else {
+                ids.iter().copied().min_by_key(|id| {
+                    let claim = &self.claims[id].claim;
+                    (std::cmp::Reverse(claim.policy_epoch), claim.node, *id)
+                })
+            };
+            for id in ids {
+                if Some(*id) == winner {
+                    updates.push((*id, Phase::Tentative, self.clock.saturating_add(OBSERVE_MS)));
+                } else {
+                    updates.push((*id, Phase::Renumbering, 0));
+                }
+            }
+        }
+        for (id, phase, deadline) in updates {
+            self.set(id, phase, deadline);
+        }
+    }
+
+    fn promote(&mut self) {
+        let mut ready: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|slot| {
+                slot.phase == Phase::Tentative && slot.deadline != 0 && self.clock >= slot.deadline
+            })
+            .map(|slot| slot.id)
+            .collect();
+        ready.sort_by_key(|id| (self.claims[id].deadline, *id));
+        for id in ready {
+            let slot = self.claims[&id];
+            if slot.phase != Phase::Tentative
+                || self.contended(id)
+                || (self.active_count(slot.claim.kind) >= limit_of(slot.claim.kind)
+                    && !self.claims.values().any(|other| {
+                        other.phase == Phase::Active
+                            && other.claim.node == slot.claim.node
+                            && (other.claim.kind == ClaimKind::Guest)
+                                == (slot.claim.kind == ClaimKind::Guest)
+                    }))
+            {
+                continue;
+            }
+            let key = Key::of(&slot.claim);
+            let generation = slot.claim.generation;
+            self.set(id, Phase::Active, 0);
+            let superseded: Vec<ClaimId> = self
+                .claims
+                .values()
+                .filter(|other| {
+                    other.id != id
+                        && other.source == Source::Signed
+                        && Key::of(&other.claim) == key
+                        && other.claim.generation < generation
+                        && other.phase == Phase::Active
+                })
+                .map(|other| other.id)
+                .collect();
+            for other in superseded {
+                self.set(other, Phase::Released, 0);
+            }
+        }
+    }
+
+    fn exhaust(&mut self) {
+        let exhausted: Vec<ClaimId> = self
+            .claims
+            .values()
+            .filter(|slot| {
+                slot.phase == Phase::Renumbering
+                    && self
+                        .floors
+                        .get(&Key::of(&slot.claim))
+                        .is_some_and(|floor| floor.attempt >= MAX_ATTEMPTS)
+            })
+            .map(|slot| slot.id)
+            .collect();
+        for id in exhausted {
+            self.set(id, Phase::Unassigned, 0);
+        }
+    }
+
+    /// Keeps one payload per generation lineage: the serving ACTIVE stays until its
+    /// successor is ACTIVE, then older generations collapse into the floor.
+    fn compact(&mut self) {
+        let mut by_key: BTreeMap<Key, Vec<(u64, ClaimId, Phase)>> = BTreeMap::new();
+        for slot in self.claims.values() {
+            if slot.source == Source::Signed {
+                by_key.entry(Key::of(&slot.claim)).or_default().push((
+                    slot.claim.generation,
+                    slot.id,
+                    slot.phase,
+                ));
+            }
+        }
+        let mut dropped: Vec<ClaimId> = Vec::new();
+        for records in by_key.values() {
+            let best = records.iter().map(|(generation, _, _)| *generation).max();
+            let best_active = records
+                .iter()
+                .any(|(generation, _, phase)| Some(*generation) == best && *phase == Phase::Active);
+            for (generation, id, phase) in records {
+                if Some(*generation) < best && (best_active || phase.terminal()) {
+                    dropped.push(*id);
+                }
+            }
+        }
+        for id in dropped {
+            if self.claims.remove(&id).is_some() {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
+    }
+
+    fn set(&mut self, id: ClaimId, phase: Phase, deadline: u64) {
+        let changed = self
+            .claims
+            .get(&id)
+            .is_some_and(|slot| slot.phase != phase || slot.deadline != deadline);
+        if !changed {
+            return;
+        }
+        if let Some(slot) = self.claims.get_mut(&id) {
+            slot.phase = phase;
+            slot.deadline = deadline;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn authority(&self, claim: &Claim, governance: &management::State, wall: u64) -> Result<()> {
+        if governance.is_unavailable() {
+            return Err(Error::Invalid("M8_UNAVAILABLE"));
+        }
+        if claim.network != self.network {
+            return Err(Error::Invalid("M8_BAD_NETWORK"));
+        }
+        if claim.realm != self.realm {
+            return Err(Error::Invalid("M8_BAD_REALM"));
+        }
+        let pool = governance
+            .pool(&claim.pool)
+            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+        if pool.realm != self.realm {
+            return Err(Error::Invalid("M8_REALM_MISMATCH"));
+        }
+        let kind_matches = match claim.kind {
+            ClaimKind::Dynamic => pool.kind == PoolKind::Member,
+            ClaimKind::Guest => pool.kind == PoolKind::Guest,
+            _ => false,
+        };
+        if !kind_matches {
+            return Err(Error::Invalid("M8_POOL_KIND"));
+        }
+        if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
+            return Err(Error::Invalid("M8_STALE_POLICY_EPOCH"));
+        }
+        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
+            return Err(Error::Invalid("M8_OUT_OF_POOL"));
+        }
+        if claim.valid_until <= wall {
+            return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
+        }
+        let principal = management::principal_id(&claim.author_public);
+        let grant = governance
+            .capability(&claim.authority_proof, wall)
+            .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+        if grant.subject != principal {
+            return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+        }
+        if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
+            return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+        }
+        if !covers(grant.scope, Scope::Resource(claim.pool)) {
+            return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+        }
+        let mut limit = grant.expires;
+        if let Some(expiry) = governance.permission_expiry(
+            principal,
+            ALLOCATE_ADDRESSES,
+            Scope::Resource(claim.pool),
+            wall,
+        ) {
+            limit = limit.min(expiry);
+        }
+        limit = limit.min(wall.saturating_add(u64::from(pool.lease_secs)));
+        if claim.valid_until > limit {
+            return Err(Error::Invalid("M8_CLAIM_TERM"));
+        }
+        match claim.kind {
+            ClaimKind::Dynamic => {
+                if node_id(&claim.author_public) != claim.node {
+                    return Err(Error::Invalid("M8_CLAIM_AUTHOR"));
+                }
+                if !governance
+                    .member(&claim.node, wall)
+                    .is_some_and(|member| member.data)
+                {
+                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                }
+            }
+            ClaimKind::Guest => {
+                let lease = self
+                    .leases
+                    .get(&claim.node)
+                    .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
+                if lease.network != self.network || lease.principal != principal {
+                    return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
+                }
+                if claim.valid_until > lease.expires {
+                    return Err(Error::Invalid("M8_GUEST_LEASE_EXCEEDED"));
+                }
+                if governance.member(&claim.node, wall).is_some() {
+                    return Err(Error::Invalid("M8_GUEST_IS_MEMBER"));
+                }
+                let policy = governance
+                    .guest_policy(&lease.resource)
+                    .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
+                    .ok_or(Error::Invalid("M8_GUEST_POLICY_DENIED"))?;
+                if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
+                    return Err(Error::Invalid("M8_GUEST_LEASE_EXCEEDED"));
+                }
+            }
+            _ => return Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+        }
+        Ok(())
+    }
+
+    /// A newer generation of the same key that keeps the same address and the same pool
+    /// policy may let its ACTIVE predecessor serve until it is ACTIVE itself.
+    fn renewal(&self, id: ClaimId) -> bool {
+        let Some(slot) = self.claims.get(&id) else {
+            return false;
+        };
+        let key = Key::of(&slot.claim);
+        self.claims.values().any(|other| {
+            other.id != id
+                && other.source == Source::Signed
+                && slot.source == Source::Signed
+                && Key::of(&other.claim) == key
+                && other.claim.generation < slot.claim.generation
+                && other.phase == Phase::Active
+                && other.claim.address == slot.claim.address
+                && other.claim.policy_epoch == slot.claim.policy_epoch
+        })
+    }
+
+    fn contended(&self, id: ClaimId) -> bool {
+        let Some(own) = self.claims.get(&id) else {
+            return false;
+        };
+        let key = Key::of(&own.claim);
+        self.claims.values().any(|other| {
+            other.id != id
+                && other.claim.address == own.claim.address
+                && other.phase.live()
+                && Key::of(&other.claim) != key
+        })
+    }
+
+    fn live_owner(&self, node: NodeId, kind: ClaimKind) -> bool {
+        self.claims.values().any(|slot| {
+            slot.claim.node == node
+                && !slot.phase.terminal()
+                && (slot.claim.kind == ClaimKind::Guest) == (kind == ClaimKind::Guest)
+        })
+    }
+
+    /// Distinct live keys of one owner class; a renewal of an existing key adds none.
+    fn live_keys(&self, kind: ClaimKind) -> usize {
+        let guest = kind == ClaimKind::Guest;
+        let mut keys = BTreeSet::new();
+        for slot in self.claims.values() {
+            if !slot.phase.terminal() && (slot.claim.kind == ClaimKind::Guest) == guest {
+                keys.insert(slot.claim.node);
+            }
+        }
+        keys.len()
+    }
+
+    /// ACTIVE entries of one owner class; a key never has two ACTIVE generations.
+    fn active_count(&self, kind: ClaimKind) -> usize {
+        let guest = kind == ClaimKind::Guest;
+        self.claims
+            .values()
+            .filter(|slot| {
+                slot.phase == Phase::Active && (slot.claim.kind == ClaimKind::Guest) == guest
+            })
+            .map(|slot| slot.claim.node)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn current(&self, key: &Key) -> Option<&Slot> {
+        self.claims
+            .values()
+            .filter(|slot| Key::of(&slot.claim) == *key)
+            .max_by_key(|slot| slot.claim.generation)
+    }
+
+    fn occupied(&self, address: IpAddr) -> bool {
+        self.claims
+            .values()
+            .any(|slot| slot.claim.address == address && slot.phase.live())
+    }
+
+    fn candidate(&self, cidr: &Cidr, key: &Key, attempt: u8) -> Result<(IpAddr, u8)> {
+        let mut attempt = attempt;
+        while attempt < MAX_ATTEMPTS {
+            attempt += 1;
+            let mut hash = blake3::Hasher::new();
+            hash.update(CANDIDATE_DOMAIN);
+            hash.update(&self.network);
+            hash.update(&self.realm);
+            hash.update(&key.node);
+            hash.update(&key.pool);
+            hash.update(&[attempt]);
+            let address = cidr.candidate(hash.finalize().as_bytes())?;
+            if !self.occupied(address) {
+                return Ok((address, attempt));
+            }
+        }
+        Err(Error::Invalid("M8_ATTEMPTS"))
+    }
+
+    fn policy_epoch(&self, governance: &management::State, pool: PoolId) -> Option<u64> {
+        governance
+            .pool(&pool)
+            .and_then(|view| governance.op_sequence(&view.op))
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = at.checked_add(len).ok_or(Error::Invalid("M8_BAD_STORE"))?;
+    let slice = bytes.get(*at..end).ok_or(Error::Invalid("M8_BAD_STORE"))?;
+    *at = end;
+    Ok(slice)
+}
+
+fn limit_of(kind: ClaimKind) -> usize {
+    if kind == ClaimKind::Guest {
+        MAX_ACTIVE_GUEST
+    } else {
+        MAX_ACTIVE
+    }
+}
+
+fn covers(outer: Scope, inner: Scope) -> bool {
+    match (outer, inner) {
+        (Scope::Network, _) => true,
+        (Scope::Resource(outer), Scope::Resource(inner)) => outer == inner,
+        (Scope::Resource(_), Scope::Network) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests;
