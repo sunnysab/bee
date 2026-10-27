@@ -8,6 +8,7 @@ use crate::management::{
 };
 use crate::service::channel::{GuestVerifier, VerifiedGuestContext};
 use crate::{NodeId, identity::Identity, membership::TicketClaims};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -211,6 +212,26 @@ fn context(lab: &mut Lab) -> VerifiedGuestContext {
 }
 
 #[test]
+fn a_managed_address_context_rejects_an_older_head_under_the_same_root() {
+    let mut lab = lab();
+    let mut governance = Governance::new();
+    let mut ceiling = authorize(&mut lab, &mut governance, PERMANENT, LONG_LEASE);
+    let old = governance.state.clone();
+    governance.guest(lab.grant.capabilities[0].resource, true, LONG_LEASE);
+    ceiling.publish(&governance, &mut lab.state);
+    let mut ctx = context(&mut lab);
+    let addresses = crate::ipam::State::new(NET, ctx.member_id(), [1; 16]).unwrap();
+    assert!(matches!(
+        ctx.bind_ipam(&addresses, &old, WALL, 0),
+        Err(Error::Invalid("GUEST_ADDRESS_CONTEXT"))
+    ));
+    assert!(matches!(
+        crate::service::leaf::Mapping::new(&ctx),
+        Err(Error::Invalid("GUEST_LEAF_ADDRESS_PENDING"))
+    ));
+}
+
+#[test]
 fn unmanaged_guest_keeps_the_original_m6_behaviour() {
     let mut lab = lab();
     assert!(lab.state.management().is_none());
@@ -365,6 +386,78 @@ fn a_revoked_delegation_or_explicit_guest_deny_withdraws_the_capability() {
         Err(Error::Invalid("GUEST_M8_ISSUER_NOT_PERMITTED"))
     ));
     assert!(capability(&mut lab, 1).is_ok());
+}
+
+#[test]
+fn an_address_lease_reserves_only_verified_capability_facts() {
+    let mut lab = lab();
+    // An unmanaged M6 Guest never mints M8 lease facts.
+    assert!(matches!(
+        lab.state
+            .allocation_lease(lab.id, 0, &lab.members, &mut lab.policy, WALL, 0),
+        Err(Error::Invalid("GUEST_M8_REQUIRED"))
+    ));
+    let mut governance = Governance::new();
+    authorize(&mut lab, &mut governance, PERMANENT, LONG_LEASE);
+    let cap = lab.grant.capabilities[0];
+    let host = lab.members.get(&cap.member, WALL, 0).unwrap();
+    let allocator = principal_id(&host.subject);
+    let host_expires = host.expires;
+    let lease = lab
+        .state
+        .allocation_lease(lab.id, 0, &lab.members, &mut lab.policy, WALL, 0)
+        .unwrap();
+    assert_eq!(lease.node(), node_id(&lab.grant.guest_public));
+    assert_eq!(lease.allocator(), allocator);
+    assert_eq!(lease.resource(), cap.resource);
+    assert_eq!(lease.proof(), ipam::guest_proof(NET, lab.id, 0).unwrap());
+    assert!(lease.expires() <= lab.record.claims.expires);
+    assert!(lease.expires() <= host_expires);
+    // Two caps of one Guest never share a reservation.
+    let second = lab
+        .state
+        .allocation_lease(lab.id, 1, &lab.members, &mut lab.policy, WALL, 0)
+        .unwrap();
+    assert_ne!(second.proof(), lease.proof());
+}
+
+#[test]
+fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
+    let mut lab = lab();
+    let mut governance = Governance::new();
+    authorize(&mut lab, &mut governance, PERMANENT, LONG_LEASE);
+    let mut ctx = context(&mut lab);
+    let (ipv4, ipv6) = (
+        Ipv4Addr::new(10, 7, 0, 7),
+        Ipv6Addr::from((0xfd00u128 << 112) | 7),
+    );
+    assert!(matches!(
+        ctx.set_remote_guest_addresses(ipv4, ipv6),
+        Err(Error::Invalid("GUEST_MANAGED_ADDRESS_HINT"))
+    ));
+    assert!(ctx.guest_addresses().is_none());
+    // No ACTIVE verified pair for this cap yet: binding fails closed instead of guessing.
+    let addresses = ipam::State::new(NET, ctx.member_id(), [5; 16]).unwrap();
+    assert!(
+        ctx.bind_ipam(&addresses, &governance.state, WALL, 0)
+            .is_err()
+    );
+    assert!(ctx.guest_addresses().is_none());
+
+    let mut unmanaged = self::lab();
+    let mut ctx = GuestVerifier::new(
+        &mut unmanaged.state,
+        &unmanaged.members,
+        &mut unmanaged.policy,
+    )
+    .authorize(unmanaged.id, 0, None, WALL, 0)
+    .unwrap();
+    assert!(matches!(
+        ctx.allocation_lease(WALL, 0),
+        Err(Error::Invalid("GUEST_M8_REQUIRED"))
+    ));
+    ctx.set_remote_guest_addresses(ipv4, ipv6).unwrap();
+    assert_eq!(ctx.guest_addresses(), Some((ipv4, ipv6)));
 }
 
 #[test]

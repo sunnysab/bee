@@ -31,10 +31,12 @@ use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     hop::IngressAuth,
     identity::{Identity, Trust, node_id},
-    management::{PrincipalId, principal_id},
+    ipam,
+    management::{self, PrincipalId, principal_id},
     membership::Members,
     session::{self, Handshake, NeighborSession, Session},
 };
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
@@ -63,6 +65,8 @@ pub struct VerifiedGuestContext {
     /// M8 ceiling at mint time; `None` is the unmanaged behaviour.
     management: Option<Management>,
     version: u64,
+    /// Opaque M8 IP pair; private so no caller can inject an unverified address.
+    addresses: Option<(Ipv4Addr, Ipv6Addr)>,
 }
 impl VerifiedGuestContext {
     pub fn network_id(&self) -> NetworkId {
@@ -107,6 +111,66 @@ impl VerifiedGuestContext {
     pub fn byte_share(&self) -> u64 {
         self.bytes
     }
+    /// The verified M8 IP pair, never a routing or access permission of its own.
+    pub fn guest_addresses(&self) -> Option<(Ipv4Addr, Ipv6Addr)> {
+        self.addresses
+    }
+
+    /// True when a published M8 ceiling caps this context.
+    pub fn managed(&self) -> bool {
+        self.management.is_some()
+    }
+
+    /// The only path that gives a managed Member context IPAM addresses: the caller passes the
+    /// published read-only view, so a peer-supplied hint can never bind here.
+    pub fn bind_ipam(
+        &mut self,
+        addresses: &ipam::State,
+        governance: &management::State,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check(self.binding, wall, now)?;
+        let management = self
+            .management
+            .as_ref()
+            .ok_or(Error::Invalid("GUEST_M8_REQUIRED"))?;
+        let current = management.current()?;
+        if current.network() != governance.network()
+            || current.root() != governance.root()
+            || current.epoch() != governance.epoch()
+            || current.head() != governance.head()
+            || governance.network() != self.binding.network
+            || addresses.network() != self.binding.network
+            || addresses.owner_id() != self.binding.member
+        {
+            return Err(Error::Invalid("GUEST_ADDRESS_CONTEXT"));
+        }
+        let proof =
+            ipam::guest_proof(self.binding.network, self.binding.grant, self.binding.index)?;
+        let pair = addresses.guest_addresses(
+            proof,
+            node_id(&self.binding.guest_public),
+            principal_id(&self.member_public),
+            current,
+            wall,
+        )?;
+        validate_guest_addresses(pair.0, pair.1)?;
+        self.addresses = Some(pair);
+        Ok(())
+    }
+
+    /// Unmanaged Guest clients only: the per-cap address hint from a protected config Bundle.
+    /// A hint is configuration, not eligibility; it never changes Binding, Trust or the cap.
+    pub fn set_remote_guest_addresses(&mut self, ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> Result<()> {
+        if self.management.is_some() {
+            return Err(Error::Invalid("GUEST_MANAGED_ADDRESS_HINT"));
+        }
+        validate_guest_addresses(ipv4, ipv6)?;
+        self.addresses = Some((ipv4, ipv6));
+        Ok(())
+    }
+
     /// The already verified finite facts an IPAM lease needs, never the Guest PoP or session.
     pub(crate) fn allocation_lease(
         &self,
@@ -114,6 +178,10 @@ impl VerifiedGuestContext {
         now_ms: u64,
     ) -> Result<(NetworkId, NodeId, PrincipalId, [u8; 16], u64)> {
         self.check(self.binding, wall, now_ms)?;
+        // Only a managed context carries verified M8 facts; an unmanaged one must not mint them.
+        if self.management.is_none() {
+            return Err(Error::Invalid("GUEST_M8_REQUIRED"));
+        }
         Ok((
             self.binding.network,
             node_id(&self.binding.guest_public),
@@ -261,6 +329,7 @@ impl<'a> GuestVerifier<'a> {
             expires,
             management,
             version,
+            addresses: None,
         };
         context.check(context.binding, wall, now_ms)?;
         Ok(context)
@@ -293,6 +362,23 @@ impl<'a> GuestVerifier<'a> {
 }
 fn share(total: u64, count: u64, index: usize) -> u64 {
     total / count + u64::from((index as u64) < total % count)
+}
+
+/// Unicast only: no unspecified, loopback, link-local, multicast/broadcast or non-ULA address.
+fn validate_guest_addresses(ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> Result<()> {
+    if ipv4.is_unspecified()
+        || ipv4.is_broadcast()
+        || ipv4.is_multicast()
+        || ipv4.is_loopback()
+        || ipv4.is_link_local()
+        || ipv6.octets()[0] != 0xfd
+        || ipv6.is_unspecified()
+        || ipv6.is_loopback()
+        || ipv6.is_multicast()
+    {
+        return Err(Error::Invalid("GUEST_BAD_IPAM_ADDRESS"));
+    }
+    Ok(())
 }
 
 /// Holds only Guest-scoped crypto. Constructors do not prove possession.

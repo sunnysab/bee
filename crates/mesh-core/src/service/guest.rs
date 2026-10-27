@@ -8,6 +8,7 @@ use super::{
 use crate::{
     Error, NetworkId, Result,
     identity::node_id,
+    ipam,
     management::{self, Access, MANAGE_ACL, Scope, principal_id},
     membership::{Members, Ticket},
 };
@@ -372,6 +373,46 @@ impl State {
         }
         self.managed(&e.fact.record, &g, &cap)?;
         Ok(cap)
+    }
+    /// Mints the address-only M8 lease facts for one capability that already passed every M6
+    /// and M8 check. This reserves an address: it is not a PoP, a session or service access,
+    /// so it never needs a local-service Consent. That Consent stays a later admission step.
+    pub fn allocation_lease(
+        &mut self,
+        id: Id,
+        index: usize,
+        m: &Members,
+        p: &mut Policy,
+        wall: u64,
+        now: u64,
+    ) -> Result<ipam::GuestLease> {
+        self.management
+            .as_ref()
+            .ok_or(Error::Invalid("GUEST_M8_REQUIRED"))?
+            .current()?;
+        let cap = self.capability(id, index, m, p, wall, now)?;
+        let (record, descriptor, _) = self.channel_descriptor(id)?;
+        let member = m.get(&cap.member, self.wall, self.clock)?;
+        let issuer = m.get(&node_id(&record.origin), self.wall, self.clock)?;
+        let mut expires = record
+            .claims
+            .expires
+            .min(member.expires)
+            .min(issuer.expires);
+        for head in [descriptor.guest_epoch, cap.policy_head] {
+            let policy = p
+                .channel_record(head)
+                .ok_or(Error::Invalid("GUEST_POLICY_RECORD_MISSING"))?;
+            expires = expires.min(policy.claims.expires);
+        }
+        ipam::GuestLease::from_verified(
+            self.network,
+            node_id(&descriptor.guest_public),
+            principal_id(&member.subject),
+            cap.resource,
+            expires,
+            ipam::guest_proof(self.network, id, index)?,
+        )
     }
     /// M8 only narrows the M6 facts: an enabled GuestPolicy, the issuer's delegated
     /// MANAGE_ACL on this exact resource, a data-eligible allocator member and no explicit

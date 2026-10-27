@@ -44,19 +44,31 @@ impl Mapping {
         let digest = hash.finalize();
         let bytes = digest.as_bytes();
         let low = u32::from_be_bytes([0, bytes[29], bytes[30], bytes[31]]) & 0x000f_fffe;
-        let guest4 = Ipv4Addr::from(0x0af0_0000 | low);
+        // The Member-side alias stays identity-derived: it is a local leaf alias, not a
+        // published ordinary Node IP. Only the Guest side may come from verified IPAM facts.
         let member4 = Ipv4Addr::from(0x0af0_0000 | low | 1);
         let mut v6 = [0; 16];
         v6[..4].copy_from_slice(&[0xfd, 0x42, 0, 7]);
         v6[8..].copy_from_slice(&bytes[24..]);
         v6[15] &= 0xfe;
-        let guest6 = Ipv6Addr::from(v6);
+        let alias6 = Ipv6Addr::from(v6);
         v6[15] |= 1;
+        let member6 = Ipv6Addr::from(v6);
+        let (guest4, guest6) = match ctx.guest_addresses() {
+            Some(pair) => pair,
+            // A managed Member must bind verified IPAM facts; legacy identity derivation stays
+            // unmanaged-only and never becomes a fallback for a managed context.
+            None if ctx.managed() => return Err(Error::Invalid("GUEST_LEAF_ADDRESS_PENDING")),
+            None => (Ipv4Addr::from(0x0af0_0000 | low), alias6),
+        };
+        if guest4 == member4 || guest6 == member6 {
+            return Err(Error::Invalid("GUEST_LEAF_ADDRESS_COLLISION"));
+        }
         Ok(Self {
             guest4,
             member4,
             guest6,
-            member6: Ipv6Addr::from(v6),
+            member6,
             port: cap.port,
             direction: cap.direction,
         })
@@ -144,6 +156,8 @@ impl Flow {
 pub struct Guard {
     binding: Binding,
     mapping: Mapping,
+    /// The IP pair this mapping was built from, so a rebind is never mistaken for traffic.
+    addresses: Option<(Ipv4Addr, Ipv6Addr)>,
     flows: [Option<Flow>; MAX_FLOWS],
 }
 impl Guard {
@@ -152,6 +166,7 @@ impl Guard {
         Ok(Self {
             binding: Binding::new(ctx),
             mapping: Mapping::new(ctx)?,
+            addresses: ctx.guest_addresses(),
             flows: [None; MAX_FLOWS],
         })
     }
@@ -182,6 +197,13 @@ impl Guard {
         ctx.leaf_check(wall, now_ms)?;
         if self.binding != Binding::new(ctx) {
             return Err(Error::Invalid("GUEST_LEAF_BINDING"));
+        }
+        if self.addresses != ctx.guest_addresses() {
+            // A re-minted context carries new IPAM facts: retire every old tuple instead of
+            // keeping a cache for addresses this Member no longer owns.
+            self.mapping = Mapping::new(ctx)?;
+            self.addresses = ctx.guest_addresses();
+            self.flows = [None; MAX_FLOWS];
         }
         let limit = quota(ctx)?;
         let Tcp {
@@ -1152,5 +1174,72 @@ mod tests {
         );
         assert_eq!(guard.flows.iter().flatten().count(), MAX_FLOWS);
         assert_eq!(guard.active(), 2);
+    }
+    #[test]
+    fn bound_guest_addresses_change_only_guest_ips_and_retire_old_tuples() {
+        let mut lab = Lab::new();
+        let mut ctx = lab.context(0, 0);
+        let alias = Mapping::new(&ctx).unwrap();
+        ctx.set_remote_guest_addresses("10.7.0.7".parse().unwrap(), "fd00:7::7".parse().unwrap())
+            .unwrap();
+        let bound = Mapping::new(&ctx).unwrap();
+        assert_eq!(bound.guest4().to_string(), "10.7.0.7");
+        assert_eq!(bound.guest6().to_string(), "fd00:7::7");
+        assert_eq!(
+            (bound.member4(), bound.member6()),
+            (alias.member4(), alias.member6())
+        );
+        assert_eq!((bound.target_port(), bound.direction()), (443, 2));
+        // A Guest address that would shadow this cap's own Member alias is refused.
+        for (v4, v6) in [
+            (alias.member4(), bound.guest6()),
+            (bound.guest4(), alias.member6()),
+        ] {
+            let mut clash = lab.context(0, 0);
+            assert!(
+                clash.set_remote_guest_addresses(v4, v6).is_err() || Mapping::new(&clash).is_err()
+            );
+        }
+        let mut guard = Guard::new(&ctx).unwrap();
+        assert!(
+            guard
+                .check(
+                    &packet(bound, false, Endpoint::Guest, 1234, 443, 2),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    0
+                )
+                .unwrap()
+        );
+        assert_eq!(guard.active(), 1);
+        ctx.set_remote_guest_addresses("10.7.0.8".parse().unwrap(), "fd00:7::8".parse().unwrap())
+            .unwrap();
+        let next = Mapping::new(&ctx).unwrap();
+        // The old tuple is withdrawn, not silently kept for an address already released.
+        assert!(
+            guard
+                .check(
+                    &packet(bound, false, Endpoint::Guest, 1234, 443, 2),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    1
+                )
+                .is_err()
+        );
+        assert_eq!(guard.active(), 0);
+        assert!(
+            guard
+                .check(
+                    &packet(next, false, Endpoint::Guest, 1234, 443, 2),
+                    Endpoint::Guest,
+                    &ctx,
+                    WALL,
+                    2
+                )
+                .unwrap()
+        );
+        assert_eq!(guard.active(), 1);
     }
 }

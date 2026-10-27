@@ -17,7 +17,9 @@ const POOL4: PoolId = [0x21; 16];
 const POOL6: PoolId = [0x22; 16];
 const POOL_GUEST: PoolId = [0x23; 16];
 const POOL_SMALL: PoolId = [0x24; 16];
+const POOL_GUEST6: PoolId = [0x25; 16];
 const GUEST_RESOURCE: management::ResourceId = [0x31; 16];
+const GUEST_GRANT: OpId = [0x32; 32];
 const STATIC_A: ClaimId = [0x41; 32];
 const STATIC_B: ClaimId = [0x42; 32];
 const STATIC_IP: &str = "10.0.0.200";
@@ -118,6 +120,11 @@ fn lab() -> Lab {
     seal(
         &mut gov,
         &mut seq,
+        pool(POOL_GUEST6, "fd00:9::", 64, PoolKind::Guest, 300),
+    );
+    seal(
+        &mut gov,
+        &mut seq,
         Action::SetGuestPolicy(SetGuestPolicy {
             resource: GUEST_RESOURCE,
             enabled: true,
@@ -168,6 +175,30 @@ fn fields(gov: &management::State, pool: PoolId, node: NodeId, address: &str) ->
         valid_until: NOW + 600,
         authority_proof: [0; 32],
     }
+}
+
+/// The host principal that signs for a Guest, plus its local lease facts.
+fn allocator() -> management::PrincipalId {
+    management::principal_id(&host().public())
+}
+
+fn cap(index: usize) -> OpId {
+    guest_proof(NET, GUEST_GRANT, index).unwrap()
+}
+
+/// The lease fact the Core Guest state mints after the full M6 and M8 checks.
+fn guest_lease(index: usize, node: NodeId, expires: u64) -> GuestLease {
+    GuestLease::from_verified(NET, node, allocator(), GUEST_RESOURCE, expires, cap(index)).unwrap()
+}
+
+fn floor_proofs(state: &State) -> Vec<(OpId, u64)> {
+    let mut floors: Vec<(OpId, u64)> = state
+        .floors
+        .iter()
+        .map(|(key, floor)| (key.proof, floor.generation))
+        .collect();
+    floors.sort();
+    floors
 }
 
 #[test]
@@ -688,7 +719,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
     let mut claimed = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.5");
     claimed.kind = ClaimKind::Guest;
     claimed.valid_until = NOW + 120;
-    claimed.authority_proof = lab.host_cap;
+    claimed.authority_proof = cap(0);
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
         Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
@@ -697,23 +728,27 @@ fn guest_lease_is_minted_locally_and_bounded() {
         state.propose(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, lab.host_cap),
+            allocation(POOL_GUEST, cap(0)),
             Some(guest().id()),
             NOW,
             0
         ),
         Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
     ));
-    let lease = GuestLease {
-        network: NET,
-        node: guest().id(),
-        principal: management::principal_id(&host().public()),
-        resource: GUEST_RESOURCE,
-        expires: NOW + 200,
-    };
+    let lease = guest_lease(0, guest().id(), NOW + 200);
+    assert_eq!((lease.node(), lease.proof()), (guest().id(), cap(0)));
+    assert_eq!(
+        (lease.allocator(), lease.resource(), lease.expires()),
+        (allocator(), GUEST_RESOURCE, NOW + 200)
+    );
     let mut foreign = State::new([0x5b; 32], host().id(), REALM).unwrap();
     assert!(matches!(
         foreign.set_guest_leases(vec![lease]),
+        Err(Error::Invalid("M8_BAD_GUEST_LEASE"))
+    ));
+    // One Guest never keeps two leases under the same cap reference.
+    assert!(matches!(
+        state.set_guest_leases(vec![lease, guest_lease(0, guest().id(), NOW + 300)]),
         Err(Error::Invalid("M8_BAD_GUEST_LEASE"))
     ));
 
@@ -722,7 +757,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
         .propose(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, lab.host_cap),
+            allocation(POOL_GUEST, cap(0)),
             Some(guest().id()),
             NOW,
             0,
@@ -730,10 +765,16 @@ fn guest_lease_is_minted_locally_and_bounded() {
         .unwrap();
     assert_eq!(claim.node, guest().id());
     assert_eq!(claim.kind, ClaimKind::Guest);
+    assert_eq!(claim.authority_proof, cap(0));
     // min(pool 300s, GuestPolicy 120s, lease 200s)
     assert_eq!(claim.valid_until, NOW + 120);
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     assert_eq!(state.owner(claim.address), Some(guest().id()));
+    // One family alone is no dual-stack pair yet.
+    assert!(matches!(
+        state.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
+        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+    ));
 
     let mut longer = claimed;
     longer.valid_until = NOW + 201;
@@ -749,18 +790,12 @@ fn guest_lease_is_minted_locally_and_bounded() {
     ));
     // A Guest is never a formal member, and a member never becomes one by claiming.
     state
-        .set_guest_leases(vec![
-            lease,
-            GuestLease {
-                node: host().id(),
-                ..lease
-            },
-        ])
+        .set_guest_leases(vec![lease, guest_lease(1, host().id(), NOW + 200)])
         .unwrap();
     let mut member_guest = fields(&lab.gov, POOL_GUEST, host().id(), "10.9.0.6");
     member_guest.kind = ClaimKind::Guest;
     member_guest.valid_until = NOW + 60;
-    member_guest.authority_proof = lab.host_cap;
+    member_guest.authority_proof = cap(1);
     assert!(matches!(
         state.accept(
             Claim::signed(&host(), member_guest).unwrap(),
@@ -770,6 +805,293 @@ fn guest_lease_is_minted_locally_and_bounded() {
         ),
         Err(Error::Invalid("M8_GUEST_IS_MEMBER"))
     ));
+}
+
+#[test]
+fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    // The cap reference is bounded and domain separated from every grant OpId.
+    assert!(matches!(
+        guest_proof(NET, GUEST_GRANT, MAX_CAP_INDEX),
+        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+    ));
+    assert!(matches!(
+        guest_proof([0; 32], GUEST_GRANT, 0),
+        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+    ));
+    assert!(matches!(
+        guest_proof(NET, [0; 32], 0),
+        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+    ));
+    assert_ne!(cap(0), cap(1));
+    state
+        .set_guest_leases(vec![
+            guest_lease(0, guest().id(), NOW + 200),
+            guest_lease(1, guest().id(), NOW + 200),
+        ])
+        .unwrap();
+    let mut addresses = vec![];
+    for (index, pool) in [
+        (0, POOL_GUEST),
+        (0, POOL_GUEST6),
+        (1, POOL_GUEST),
+        (1, POOL_GUEST6),
+    ] {
+        let claim = state
+            .propose(
+                &host(),
+                &lab.gov,
+                allocation(pool, cap(index)),
+                Some(guest().id()),
+                NOW,
+                0,
+            )
+            .unwrap();
+        assert_eq!(claim.authority_proof, cap(index));
+        addresses.push(claim.address);
+    }
+    addresses.sort();
+    addresses.dedup();
+    assert_eq!(addresses.len(), 4);
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 4);
+
+    let (v4, v6) = state
+        .guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW)
+        .unwrap();
+    let (other4, other6) = state
+        .guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW)
+        .unwrap();
+    assert!(!v4.is_unspecified() && !v6.is_unspecified());
+    assert_ne!((v4, v6), (other4, other6));
+    let entries = state.active();
+    assert!(entries.iter().any(|entry| entry.address == IpAddr::V4(v4)
+        && entry.node == guest().id()
+        && entry.authority_proof == cap(0)));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.address == IpAddr::V6(v6) && entry.authority_proof == cap(0))
+    );
+
+    // Another cap reference, allocator or node never borrows this pair.
+    for (proof, node, signer) in [
+        (cap(2), guest().id(), allocator()),
+        (cap(0), peer().id(), allocator()),
+        (
+            cap(0),
+            guest().id(),
+            management::principal_id(&peer().public()),
+        ),
+    ] {
+        assert!(matches!(
+            state.guest_addresses(proof, node, signer, &lab.gov, NOW),
+            Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+        ));
+    }
+}
+
+#[test]
+fn withdrawing_one_cap_lease_keeps_the_other_cap() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let leases = [
+        guest_lease(0, guest().id(), NOW + 200),
+        guest_lease(1, guest().id(), NOW + 200),
+    ];
+    state.set_guest_leases(leases.to_vec()).unwrap();
+    for (index, pool) in [
+        (0, POOL_GUEST),
+        (0, POOL_GUEST6),
+        (1, POOL_GUEST),
+        (1, POOL_GUEST6),
+    ] {
+        state
+            .propose(
+                &host(),
+                &lab.gov,
+                allocation(pool, cap(index)),
+                Some(guest().id()),
+                NOW,
+                0,
+            )
+            .unwrap();
+    }
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 4);
+
+    state.set_guest_leases(vec![leases[0]]).unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS + 1).unwrap();
+    assert!(
+        state
+            .guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW)
+            .is_ok()
+    );
+    assert!(matches!(
+        state.guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW),
+        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+    ));
+    let withdrawn: Vec<Phase> = state
+        .entries()
+        .iter()
+        .filter(|entry| entry.authority_proof == cap(1))
+        .map(|entry| entry.phase)
+        .collect();
+    assert_eq!(withdrawn, vec![Phase::Released, Phase::Released]);
+    assert_eq!(state.active().len(), 2);
+}
+
+#[test]
+fn guest_address_authority_needs_the_verified_cap_reference() {
+    let mut lab = lab();
+    let mut sequence = 200;
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    state
+        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
+        .unwrap();
+    let mut base = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.9");
+    base.kind = ClaimKind::Guest;
+    base.valid_until = NOW + 60;
+    base.authority_proof = cap(0);
+    // Only the lease's allocator may sign for this cap reference.
+    assert!(matches!(
+        state.accept(Claim::signed(&peer(), base).unwrap(), &lab.gov, NOW, 0),
+        Err(Error::Invalid("M8_GUEST_ALLOCATOR"))
+    ));
+    assert!(matches!(
+        state.propose(
+            &peer(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW,
+            0
+        ),
+        Err(Error::Invalid("M8_GUEST_ALLOCATOR"))
+    ));
+    // An unknown cap reference is no authority even for the real allocator.
+    let mut unknown = base;
+    unknown.authority_proof = cap(2);
+    assert!(matches!(
+        state.accept(Claim::signed(&host(), unknown).unwrap(), &lab.gov, NOW, 0),
+        Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
+    ));
+    // A signer outside the current M8 member set never gets Guest authority.
+    assert!(matches!(
+        state.accept(Claim::signed(&admin(), base).unwrap(), &lab.gov, NOW, 0),
+        Err(Error::Invalid("M8_NOT_A_MEMBER"))
+    ));
+    // A data member without allocate_addresses on this pool is refused as well.
+    seal(
+        &mut lab.gov,
+        &mut sequence,
+        Action::RevokeCapability(RevokeCapability {
+            grant: lab.third_cap,
+        }),
+    );
+    assert!(matches!(
+        state.accept(Claim::signed(&third(), base).unwrap(), &lab.gov, NOW, 0),
+        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+    ));
+    assert!(matches!(
+        state.propose(
+            &third(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW,
+            0
+        ),
+        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+    ));
+    // The ordinary Dynamic path still needs its own exact Root grant.
+    let mut dynamic = fields(&lab.gov, POOL4, peer().id(), "10.0.0.9");
+    dynamic.authority_proof = cap(0);
+    assert!(matches!(
+        state.accept(Claim::signed(&peer(), dynamic).unwrap(), &lab.gov, NOW, 0),
+        Err(Error::Invalid("M8_BAD_PROOF"))
+    ));
+}
+
+#[test]
+fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
+    let lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let leases = || {
+        vec![
+            guest_lease(0, guest().id(), NOW + 200),
+            guest_lease(1, guest().id(), NOW + 200),
+        ]
+    };
+    state.set_guest_leases(leases()).unwrap();
+    for index in [0, 1] {
+        state
+            .propose(
+                &host(),
+                &lab.gov,
+                allocation(POOL_GUEST, cap(index)),
+                Some(guest().id()),
+                NOW,
+                0,
+            )
+            .unwrap();
+    }
+    let mut expected = vec![(cap(0), 1), (cap(1), 1)];
+    expected.sort();
+    assert_eq!(floor_proofs(&state), expected);
+
+    let image = state.encode_store().unwrap();
+    assert_eq!(&image[..4], &b"M8I2"[..]);
+    assert_eq!(u16::from_be_bytes([image[4], image[5]]), 2);
+    let mut legacy = image.clone();
+    legacy[..4].copy_from_slice(b"M8I1");
+    assert!(matches!(
+        State::decode_store(&legacy, &lab.gov, host().id(), REALM, NOW, 0),
+        Err(Error::Invalid("M8_STORE_LEGACY"))
+    ));
+    let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0).unwrap();
+    assert_eq!(floor_proofs(&restored), expected);
+    // A restored row keeps its floor but not an unverified lease, so it is terminal.
+    assert!(
+        restored
+            .entries()
+            .iter()
+            .all(|entry| entry.phase == Phase::Released)
+    );
+    assert!(matches!(
+        restored.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
+        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+    ));
+
+    restored.set_guest_leases(leases()).unwrap();
+    // A new generation supersedes only its own cap reference.
+    let next = restored
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(0)),
+            Some(guest().id()),
+            NOW,
+            OBSERVE_MS,
+        )
+        .unwrap();
+    assert_eq!((next.authority_proof, next.generation), (cap(0), 2));
+    let mut expected = vec![(cap(0), 2), (cap(1), 1)];
+    expected.sort();
+    assert_eq!(floor_proofs(&restored), expected);
+    let other = restored
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL_GUEST, cap(1)),
+            Some(guest().id()),
+            NOW,
+            OBSERVE_MS,
+        )
+        .unwrap();
+    assert_eq!((other.authority_proof, other.generation), (cap(1), 2));
+    restored.ensure_successor(&state).unwrap();
 }
 
 #[test]

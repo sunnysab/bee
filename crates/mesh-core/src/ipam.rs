@@ -13,6 +13,11 @@
 //!
 //! The ADR's "fixed 372 bytes" total was an arithmetic slip: its own frozen field list
 //! sums to 272 and no 100-byte extension is defined, so [`CLAIM_LEN`] is 272.
+//!
+//! A Guest claim is keyed by node, pool, family *and* its verified capability reference
+//! ([`guest_proof`]), so one Guest keeps up to four independent dual-stack leases. Claim
+//! bytes and claim schema stay unchanged: only a Guest `authority_proof` moved from a
+//! Root grant to that cap reference.
 
 use crate::identity::{Identity, node_id};
 use crate::management::{
@@ -29,11 +34,18 @@ pub const CLAIM_LEN: usize = 272;
 /// Bytes covered by the signature (everything before the signature).
 const CLAIM_BODY: usize = CLAIM_LEN - 64;
 const CLAIM_MAGIC: [u8; 4] = *b"M8A1";
-const STORE_MAGIC: [u8; 4] = *b"M8I1";
+/// The claim schema stays 1; the Guest change only reinterprets `authority_proof`.
 const SCHEMA: u16 = 1;
+/// The local image has its own magic and schema, so an M8I1 key is never reinterpreted.
+const STORE_MAGIC: [u8; 4] = *b"M8I2";
+const LEGACY_STORE_MAGIC: [u8; 4] = *b"M8I1";
+const STORE_SCHEMA: u16 = 2;
 const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
 const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
 const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
+const GUEST_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v1\0";
+/// A GuestGrant carries at most four capabilities, so at most four cap references.
+const MAX_CAP_INDEX: usize = 4;
 
 /// Retained complete resources plus their safety floors; no eviction, capacity fails closed.
 pub const MAX_CLAIMS: usize = 1024;
@@ -41,8 +53,8 @@ pub const MAX_CLAIMS: usize = 1024;
 pub const MAX_ACTIVE: usize = 128;
 /// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
 pub const MAX_ACTIVE_GUEST: usize = 32;
-/// Locally verified Guest leases.
-pub const MAX_LEASES: usize = 32;
+/// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests.
+pub const MAX_LEASES: usize = 128;
 /// Renumbering attempts per `(node, pool, family)`; exhaustion stops instead of looping.
 pub const MAX_ATTEMPTS: u8 = 16;
 /// Minimum conflict-free observation window before an address becomes ACTIVE.
@@ -431,8 +443,9 @@ impl Cidr {
     }
 }
 
-/// A submitted in-memory pool. `authority_proof` must be a current grant of
-/// `allocate_addresses` on exactly this pool.
+/// A submitted in-memory pool. For an ordinary Dynamic claim `authority_proof` must be a
+/// current Root grant of `allocate_addresses` on exactly this pool; for a Guest claim it
+/// is that cap's [`guest_proof`] reference instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub pool: PoolId,
@@ -518,6 +531,20 @@ fn validate_address(address: IpAddr) -> Result<()> {
     Ok(())
 }
 
+/// A Guest cap reference: BLAKE3 over its own domain plus network, GrantID and cap index.
+/// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
+pub fn guest_proof(network: NetworkId, grant: OpId, index: usize) -> Result<OpId> {
+    if network == [0; 32] || grant == [0; 32] || index >= MAX_CAP_INDEX {
+        return Err(Error::Invalid("M8_BAD_GUEST_PROOF"));
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(GUEST_PROOF_DOMAIN);
+    hash.update(&network);
+    hash.update(&grant);
+    hash.update(&[index as u8]);
+    Ok(*hash.finalize().as_bytes())
+}
+
 /// Local address lifecycle. `Conflict` is terminal for a static reservation until
 /// governance releases or replaces the competing reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,6 +601,9 @@ pub struct Entry {
     pub pool: PoolId,
     pub address: IpAddr,
     pub kind: ClaimKind,
+    /// The Guest cap reference, or the Root grant of an ordinary Dynamic claim; a static
+    /// reservation carries its governance op.
+    pub authority_proof: OpId,
     pub generation: u64,
     pub policy_epoch: u64,
     pub valid_until: u64,
@@ -585,6 +615,8 @@ struct Key {
     node: NodeId,
     pool: PoolId,
     family: u8,
+    /// Guest cap reference; always zero for an ordinary Dynamic or a static key.
+    proof: OpId,
 }
 
 impl Key {
@@ -593,6 +625,11 @@ impl Key {
             node: claim.node,
             pool: claim.pool,
             family: family(&claim.address),
+            proof: if claim.kind == ClaimKind::Guest {
+                claim.authority_proof
+            } else {
+                [0; 32]
+            },
         }
     }
 }
@@ -627,6 +664,7 @@ impl Slot {
             pool: self.claim.pool,
             address: self.claim.address,
             kind: self.claim.kind,
+            authority_proof: self.claim.authority_proof,
             generation: self.claim.generation,
             policy_epoch: self.claim.policy_epoch,
             valid_until: self.claim.valid_until,
@@ -637,7 +675,7 @@ impl Slot {
 
 /// A finite Guest lease minted from a completed, verified Guest context. It is not a
 /// proof of possession and not membership; `fields` stay private so no arbitrary
-/// constructor exists.
+/// constructor exists. One lease covers exactly one cap reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestLease {
     network: NetworkId,
@@ -645,12 +683,38 @@ pub struct GuestLease {
     principal: management::PrincipalId,
     resource: management::ResourceId,
     expires: u64,
+    proof: OpId,
 }
 
 impl GuestLease {
     pub fn from_context(context: &VerifiedGuestContext, wall: u64, now: u64) -> Result<Self> {
         let (network, node, principal, resource, expires) = context.allocation_lease(wall, now)?;
-        if network == [0; 32] || node == [0; 32] || resource == [0; 16] || expires == u64::MAX {
+        let proof = guest_proof(
+            context.network_id(),
+            context.grant_id(),
+            context.cap_index(),
+        )?;
+        Self::from_verified(network, node, principal, resource, expires, proof)
+    }
+
+    /// Crate-private: only the Core Guest state mints this, after the complete M6 and M8
+    /// capability checks, so bare fields can never pass for a Root Guest authority.
+    pub(crate) fn from_verified(
+        network: NetworkId,
+        node: NodeId,
+        principal: management::PrincipalId,
+        resource: management::ResourceId,
+        expires: u64,
+        proof: OpId,
+    ) -> Result<Self> {
+        if network == [0; 32]
+            || node == [0; 32]
+            || principal == management::PrincipalId([0; 32])
+            || resource == [0; 16]
+            || proof == [0; 32]
+            || expires == 0
+            || expires == u64::MAX
+        {
             return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
         }
         Ok(Self {
@@ -659,7 +723,28 @@ impl GuestLease {
             principal,
             resource,
             expires,
+            proof,
         })
+    }
+
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    pub fn proof(&self) -> OpId {
+        self.proof
+    }
+
+    pub fn allocator(&self) -> management::PrincipalId {
+        self.principal
+    }
+
+    pub fn resource(&self) -> management::ResourceId {
+        self.resource
+    }
+
+    pub fn expires(&self) -> u64 {
+        self.expires
     }
 }
 
@@ -679,7 +764,8 @@ pub struct State {
     revision: u64,
     claims: BTreeMap<ClaimId, Slot>,
     floors: BTreeMap<Key, Floor>,
-    leases: BTreeMap<NodeId, GuestLease>,
+    /// Keyed by cap reference, so two caps of one Guest never share a lease fact.
+    leases: BTreeMap<OpId, GuestLease>,
 }
 
 impl State {
@@ -793,25 +879,67 @@ impl State {
             .collect()
     }
 
-    /// Replaces the locally verified Guest leases; peers never supply these.
+    /// Replaces the locally verified Guest leases; peers never supply these. A duplicate
+    /// cap reference or a lease of another network is rejected whole.
     pub fn set_guest_leases(&mut self, leases: Vec<GuestLease>) -> Result<()> {
         if leases.len() > MAX_LEASES {
             return Err(Error::Invalid("M8_GUEST_CAPACITY"));
         }
         let mut replaced = BTreeMap::new();
+        let mut nodes = BTreeSet::new();
         for lease in leases {
             if lease.network != self.network || lease.expires == 0 {
                 return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
             }
-            if replaced.insert(lease.node, lease).is_some() {
+            nodes.insert(lease.node);
+            if replaced.insert(lease.proof, lease).is_some() {
                 return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
             }
+        }
+        if nodes.len() > MAX_ACTIVE_GUEST {
+            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
         }
         if replaced != self.leases {
             self.revision = self.revision.wrapping_add(1);
             self.leases = replaced;
         }
         Ok(())
+    }
+
+    /// The one ACTIVE dual-stack pair of exactly this verified cap reference. Another
+    /// cap's address, a fallback and any ordinary Node route are never returned: a
+    /// missing or contested family is pending, not guessed.
+    pub fn guest_addresses(
+        &self,
+        proof: OpId,
+        node: NodeId,
+        allocator: management::PrincipalId,
+        governance: &management::State,
+        wall: u64,
+    ) -> Result<(Ipv4Addr, Ipv6Addr)> {
+        let wall = wall.max(self.wall);
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for slot in self.claims.values() {
+            if slot.phase != Phase::Active
+                || slot.claim.kind != ClaimKind::Guest
+                || slot.claim.authority_proof != proof
+                || slot.claim.node != node
+                || management::principal_id(&slot.claim.author_public) != allocator
+                || slot.claim.valid_until <= wall
+                || self.authority(&slot.claim, governance, wall).is_err()
+            {
+                continue;
+            }
+            match slot.claim.address {
+                IpAddr::V4(address) => v4.push(address),
+                IpAddr::V6(address) => v6.push(address),
+            }
+        }
+        match (v4.as_slice(), v6.as_slice()) {
+            ([v4], [v6]) => Ok((*v4, *v6)),
+            _ => Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING")),
+        }
     }
 
     /// Verifies signature and authority, then takes a bounded slot. A repeated claim is
@@ -958,44 +1086,66 @@ impl State {
         let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
         let author = management::principal_id(&identity.public());
         let author_node = identity.id();
-        let grant = governance
-            .capability(&allocation.authority_proof, wall)
-            .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
-        if grant.subject != author {
-            return Err(Error::Invalid("M8_PROOF_SUBJECT"));
-        }
-        if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-            return Err(Error::Invalid("M8_MISSING_PERMISSION"));
-        }
-        if !covers(grant.scope, Scope::Resource(allocation.pool)) {
-            return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
-        }
-        let mut expires = grant.expires;
-        if let Some(expiry) = governance.permission_expiry(
-            author,
-            ALLOCATE_ADDRESSES,
-            Scope::Resource(allocation.pool),
-            wall,
-        ) {
-            expires = expires.min(expiry);
-        }
-        expires = expires.min(wall.saturating_add(u64::from(pool.lease_secs)));
-        let node = match guest {
+        let mut expires = match guest {
+            // Ordinary Dynamic still needs the exact Root grant it names.
             None => {
+                let grant = governance
+                    .capability(&allocation.authority_proof, wall)
+                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                if grant.subject != author {
+                    return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+                }
+                if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
+                    return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+                }
+                if !covers(grant.scope, Scope::Resource(allocation.pool)) {
+                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                }
+                let mut limit = grant.expires;
+                if let Some(expiry) = governance.permission_expiry(
+                    author,
+                    ALLOCATE_ADDRESSES,
+                    Scope::Resource(allocation.pool),
+                    wall,
+                ) {
+                    limit = limit.min(expiry);
+                }
                 if governance
                     .member(&author_node, wall)
                     .is_none_or(|member| !member.data)
                 {
                     return Err(Error::Invalid("M8_NOT_A_MEMBER"));
                 }
-                author_node
+                limit
             }
+            // A Guest cap reference is no Root grant: the host's current delegation on
+            // this pool and its local lease fact are the whole authority.
+            Some(_) => {
+                if governance
+                    .member(&author_node, wall)
+                    .is_none_or(|member| !member.data)
+                {
+                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                }
+                governance
+                    .permission_expiry(
+                        author,
+                        ALLOCATE_ADDRESSES,
+                        Scope::Resource(allocation.pool),
+                        wall,
+                    )
+                    .ok_or(Error::Invalid("M8_MISSING_PERMISSION"))?
+            }
+        };
+        expires = expires.min(wall.saturating_add(u64::from(pool.lease_secs)));
+        let node = match guest {
+            None => author_node,
             Some(node) => {
                 let lease = *self
                     .leases
-                    .get(&node)
+                    .get(&allocation.authority_proof)
                     .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
-                if lease.principal != author || lease.expires <= wall {
+                if lease.node != node || lease.principal != author || lease.expires <= wall {
                     return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
                 }
                 if governance.member(&node, wall).is_some() {
@@ -1014,10 +1164,16 @@ impl State {
         if expires <= wall {
             return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
         }
+        let proof = if kind == ClaimKind::Guest {
+            allocation.authority_proof
+        } else {
+            [0; 32]
+        };
         let key = Key {
             node,
             pool: allocation.pool,
             family: family(&pool.address),
+            proof,
         };
         let floor = self.floors.get(&key).copied().unwrap_or(Floor {
             generation: 0,
@@ -1067,8 +1223,9 @@ impl State {
         Ok(claim)
     }
 
-    /// Local image: complete signed claims, phases, observation deadlines and the safety
-    /// floors. Private keys and unverified Guest leases are never encoded.
+    /// Local image (M8I2): complete signed claims, phases, observation deadlines and the
+    /// proof-scoped safety floors. Private keys and unverified Guest leases are never
+    /// encoded, so a restored Guest row is not usable until its lease is verified again.
     pub fn encode_store(&self) -> Result<Vec<u8>> {
         let mut records: Vec<&Slot> = self
             .claims
@@ -1078,7 +1235,7 @@ impl State {
         records.sort_by_key(|slot| slot.id);
         let mut out = Vec::new();
         out.extend_from_slice(&STORE_MAGIC);
-        out.extend_from_slice(&SCHEMA.to_be_bytes());
+        out.extend_from_slice(&STORE_SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.network);
         out.extend_from_slice(&self.owner);
         out.extend_from_slice(&self.realm);
@@ -1089,6 +1246,7 @@ impl State {
             out.extend_from_slice(&key.node);
             out.extend_from_slice(&key.pool);
             out.push(key.family);
+            out.extend_from_slice(&key.proof);
             out.extend_from_slice(&floor.generation.to_be_bytes());
             out.extend_from_slice(&floor.id);
             out.push(floor.attempt);
@@ -1106,7 +1264,8 @@ impl State {
     }
 
     /// Restores public rows and floors. Observation always restarts, terminal phases and
-    /// replaced generations never revive, and every live row is re-authorized.
+    /// replaced generations never revive, and every live row is re-authorized. A Guest row
+    /// stays without a lease until the caller re-verifies one locally.
     pub fn decode_store(
         bytes: &[u8],
         governance: &management::State,
@@ -1118,10 +1277,14 @@ impl State {
         if bytes.len() < 4 + 2 + 32 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
             return Err(Error::Invalid("M8_BAD_STORE"));
         }
+        if bytes[..4] == LEGACY_STORE_MAGIC {
+            // The M8I1 key had no Guest proof; rewriting it would drop per-cap floors.
+            return Err(Error::Invalid("M8_STORE_LEGACY"));
+        }
         if bytes[..4] != STORE_MAGIC {
             return Err(Error::Invalid("M8_BAD_STORE_MAGIC"));
         }
-        if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
+        if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
             return Err(Error::Invalid("M8_BAD_STORE_SCHEMA"));
         }
         let network: NetworkId = fixed(&bytes[6..38]);
@@ -1142,6 +1305,7 @@ impl State {
                 node: fixed(take(bytes, &mut at, 32)?),
                 pool: fixed(take(bytes, &mut at, 16)?),
                 family: take(bytes, &mut at, 1)?[0],
+                proof: fixed(take(bytes, &mut at, 32)?),
             };
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id: ClaimId = fixed(take(bytes, &mut at, 32)?);
@@ -1184,6 +1348,8 @@ impl State {
             let phase = Phase::decode(take(bytes, &mut at, 1)?[0])?;
             let deadline = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id = claim.id()?;
+            // `Key::of` pins an ordinary Dynamic proof to zero and a Guest proof to the
+            // encoded cap reference, so a mixed or legacy key matches no floor.
             let floor = state
                 .floors
                 .get(&Key::of(&claim))
@@ -1658,27 +1824,50 @@ impl State {
             return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
         }
         let principal = management::principal_id(&claim.author_public);
-        let grant = governance
-            .capability(&claim.authority_proof, wall)
-            .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
-        if grant.subject != principal {
-            return Err(Error::Invalid("M8_PROOF_SUBJECT"));
-        }
-        if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-            return Err(Error::Invalid("M8_MISSING_PERMISSION"));
-        }
-        if !covers(grant.scope, Scope::Resource(claim.pool)) {
-            return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
-        }
-        let mut limit = grant.expires;
-        if let Some(expiry) = governance.permission_expiry(
-            principal,
-            ALLOCATE_ADDRESSES,
-            Scope::Resource(claim.pool),
-            wall,
-        ) {
-            limit = limit.min(expiry);
-        }
+        // A Guest cap reference is not a Root grant: the signing host must still hold
+        // ALLOCATE_ADDRESSES on this exact pool in the current Root configuration.
+        let mut limit = match claim.kind {
+            ClaimKind::Guest => {
+                if !governance
+                    .member(&node_id(&claim.author_public), wall)
+                    .is_some_and(|member| member.data)
+                {
+                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                }
+                governance
+                    .permission_expiry(
+                        principal,
+                        ALLOCATE_ADDRESSES,
+                        Scope::Resource(claim.pool),
+                        wall,
+                    )
+                    .ok_or(Error::Invalid("M8_MISSING_PERMISSION"))?
+            }
+            _ => {
+                let grant = governance
+                    .capability(&claim.authority_proof, wall)
+                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                if grant.subject != principal {
+                    return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+                }
+                if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
+                    return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+                }
+                if !covers(grant.scope, Scope::Resource(claim.pool)) {
+                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                }
+                let mut limit = grant.expires;
+                if let Some(expiry) = governance.permission_expiry(
+                    principal,
+                    ALLOCATE_ADDRESSES,
+                    Scope::Resource(claim.pool),
+                    wall,
+                ) {
+                    limit = limit.min(expiry);
+                }
+                limit
+            }
+        };
         limit = limit.min(wall.saturating_add(u64::from(pool.lease_secs)));
         if claim.valid_until > limit {
             return Err(Error::Invalid("M8_CLAIM_TERM"));
@@ -1698,9 +1887,12 @@ impl State {
             ClaimKind::Guest => {
                 let lease = self
                     .leases
-                    .get(&claim.node)
+                    .get(&claim.authority_proof)
                     .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
-                if lease.network != self.network || lease.principal != principal {
+                if lease.network != self.network
+                    || lease.node != claim.node
+                    || lease.principal != principal
+                {
                     return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
                 }
                 if claim.valid_until > lease.expires {
@@ -1810,6 +2002,11 @@ impl State {
             hash.update(&self.realm);
             hash.update(&key.node);
             hash.update(&key.pool);
+            // Ordinary keys keep their frozen candidate stream; a Guest cap reference is
+            // mixed in so two caps of one Guest never derive the same address.
+            if key.proof != [0; 32] {
+                hash.update(&key.proof);
+            }
             hash.update(&[attempt]);
             let address = cidr.candidate(hash.finalize().as_bytes())?;
             if !self.occupied(address) {
