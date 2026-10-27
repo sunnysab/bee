@@ -96,11 +96,18 @@ def prepare(work, family, mode):
         'a': {
             'local_node_id': public['members'][0]['node'],
             'interfaces': [{'name': DEVICE, 'index': 2, 'addresses': [ip['a']]}],
+            # The peer's real UDP endpoint stays permitted (so replies and reverse probes
+            # work); the silent endpoint is added only as A's probe target.
             'allowed_endpoints': [
+                {'host': 'work', 'protocol': 'udp',
+                 'address': sock(ip['b'], PORTS['b_udp'])},
                 {'host': 'work', 'protocol': 'udp', 'address': a_udp_peer},
-                {'host': 'local', 'protocol': 'udp', 'address': sock(ip['a'], PORTS['a_udp'])},
-                {'host': 'local', 'protocol': 'tcp', 'address': sock(ip['a'], PORTS['a_tcp'])},
-                {'host': 'work', 'protocol': 'tcp', 'address': sock(ip['b'], PORTS['b_tcp'])},
+                {'host': 'local', 'protocol': 'udp',
+                 'address': sock(ip['a'], PORTS['a_udp'])},
+                {'host': 'local', 'protocol': 'tcp',
+                 'address': sock(ip['a'], PORTS['a_tcp'])},
+                {'host': 'work', 'protocol': 'tcp',
+                 'address': sock(ip['b'], PORTS['b_tcp'])},
             ],
             'listeners': [{'protocol': 'udp', 'address': sock(ip['a'], PORTS['a_udp']),
                            'sources': [{'network': ip['b'], 'prefix': 128 if family == 6 else 32}]}],
@@ -383,6 +390,8 @@ def main():
         for side in ('a', 'b'):
             other = 'b' if side == 'a' else 'a'
             control(sessions[side], {'ctl': 'tun',
+                                     'vip': (plan['public']['service']['vip4']
+                                             if side == 'a' else None),
                                      'self4': ready[side]['node_ipv4'],
                                      'self6': ready[side]['node_ipv6'],
                                      'peer4': ready[other]['node_ipv4'],

@@ -12,6 +12,7 @@ import os
 import tempfile
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -44,9 +45,21 @@ def main():
     path = own / 'sdk.json'
     path.write_text(json.dumps(sdk))
     os.chmod(path, 0o600)
+    # Keep a local copy of the member's output: the SSH channel alone loses it on a crash.
+    log = open(own / 'member.log', 'w')
+
+    def tee():
+        for line in member.stdout:
+            log.write(line)
+            log.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
     member = subprocess.Popen([config['binary'], 'member-native', str(path),
                                config['permit']], stdin=subprocess.PIPE,
-                              stdout=sys.stdout, stderr=sys.stderr)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, bufsize=1)
+    threading.Thread(target=tee, daemon=True).start()
     configured = None
     while True:
         line = sys.stdin.readline()
@@ -71,6 +84,10 @@ def main():
                          ['ip', 'route', 'add', control['peer4'] + '/32', 'dev', TUN],
                          ['ip', '-6', 'route', 'add', control['peer6'] + '/128', 'dev', TUN]):
                 done.append(ns(keeper.pid, argv))
+            if control.get('vip'):
+                # The client-side proxy binds the service VIP inside this keeper namespace.
+                done.append(ns(keeper.pid, ['ip', 'address', 'add',
+                                            control['vip'] + '/32', 'dev', 'lo']))
             configured = all(d.returncode == 0 for d in done)
             emit({'event': 'tun', 'ok': configured,
                   'errors': [d.stderr.strip() for d in done if d.returncode]})
@@ -125,12 +142,18 @@ def main():
             subprocess.Popen(['python3', '-c', code, control['bind'],
                               str(control['port'])])
             emit({'event': 'dropper_started'})
-        elif ctl == 'cmd':
-            member.stdin.write((json.dumps(control['body']) + '\n').encode())
-            member.stdin.flush()
-        elif ctl == 'status':
-            member.stdin.write(b'{"op":"status"}\n')
-            member.stdin.flush()
+        elif ctl in ('cmd', 'status'):
+            body = (control['body'] if ctl == 'cmd' else {'op': 'status'})
+            if member.poll() is not None:
+                emit({'event': 'member_gone', 'code': member.returncode,
+                      'log': Path(log.name).read_text()[-1500:]})
+                continue
+            try:
+                member.stdin.write(json.dumps(body) + '\n')
+                member.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                emit({'event': 'member_gone', 'code': member.poll(),
+                      'log': Path(log.name).read_text()[-1500:]})
         elif ctl == 'stop':
             break
     member.terminate()
