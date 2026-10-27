@@ -38,6 +38,31 @@ fn member(node: NodeId) -> Action {
         data: true,
     })
 }
+fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
+    use mesh_core::management::{ClaimKind, PoolKind, ReserveAddress, SetIpPool};
+    let mut actions = vec![Action::SetIpPool(SetIpPool {
+        pool: [41; 16],
+        realm: [1; 16],
+        address: "10.0.0.0".parse().unwrap(),
+        prefix_len: 24,
+        kind: PoolKind::Member,
+        lease_secs: 3600,
+    })];
+    for (node, last) in assignments {
+        actions.push(Action::ReserveAddress(ReserveAddress {
+            claim: [*last; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: *node,
+            address: std::net::Ipv4Addr::new(10, 0, 0, *last).into(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }));
+    }
+    actions
+}
+
 fn packet() -> Vec<u8> {
     let mut bytes = vec![0; 28];
     bytes[0] = 0x45;
@@ -119,9 +144,15 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         vec![],
     ));
     let allowed = operations[3].id().unwrap();
+    let mut addresses = address_actions(&[(ids[1], 1), (ids[2], 2)]).into_iter();
+    operations.push(op(&root, 6, addresses.next().unwrap(), vec![]));
+    let leases: Vec<_> = addresses
+        .enumerate()
+        .map(|(i, action)| op(&root, i as u64 + 7, action, vec![]))
+        .collect();
     let revoke = op(
         &root,
-        6,
+        9,
         Action::RemoveAclRule(RemoveAclRule {
             rule: [21; 16],
             expected: allowed,
@@ -135,6 +166,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
                 state_file: lab.dir.join(format!("m8-{i}.state")),
                 governance_public: public,
                 epoch: 1,
+                realm: [1; 16],
                 initialize: true,
             },
             if i == 0 { signer.take() } else { None },
@@ -152,7 +184,27 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     drive(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes
             .iter()
-            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 5)
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 6)
+    });
+    let now = 1500 + started.elapsed().as_millis() as u64;
+    for lease in leases {
+        lab.nodes[0]
+            .submit_config(lease, WALL + now / 1000, now)
+            .unwrap();
+    }
+    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes.iter().all(|node| {
+            node.management_ready()
+                && node.management_state().unwrap().head().0 == 8
+                && node
+                    .management_view
+                    .as_ref()
+                    .unwrap()
+                    .addresses
+                    .active()
+                    .len()
+                    == 2
+        })
     });
     let digest = lab.nodes[0].management_state().unwrap().digest().unwrap();
     assert!(
@@ -165,14 +217,81 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         !lab.nodes[1].mesh_paths(ids[2], now).is_empty()
     });
     let path = lab.nodes[1].mesh_paths(ids[2], now)[0];
-    let bytes = packet();
-    lab.nodes[1]
+    let mut bytes = packet();
+    let epoch = lab.nodes[1].session_epoch(ids[2]).unwrap();
+    let first_frames = lab.nodes[1]
         .send_packet(path, &bytes, 8, Some(false), now)
         .unwrap();
+    let first_counter = mesh_wire::DataHeader::decode(&first_frames[0])
+        .unwrap()
+        .counter;
     drive(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
             .is_some_and(|received| received.peer == ids[1] && received.packet == bytes)
+    });
+
+    let old_packet = bytes.clone();
+    let renumber = {
+        let root = lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .signer
+            .as_ref()
+            .unwrap();
+        op(
+            root,
+            10,
+            Action::ReserveAddress(mesh_core::management::ReserveAddress {
+                claim: [2; 32],
+                realm: [1; 16],
+                pool: [41; 16],
+                node: ids[2],
+                address: "10.0.0.3".parse().unwrap(),
+                kind: mesh_core::management::ClaimKind::Static,
+                generation: 2,
+                valid_until: PERMANENT,
+            }),
+            vec![],
+        )
+    };
+    let at = 1500 + started.elapsed().as_millis() as u64;
+    lab.nodes[0]
+        .submit_config(renumber, WALL + at / 1000, at)
+        .unwrap();
+    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes.iter().all(|node| {
+            node.management_ready()
+                && node.management_state().unwrap().head().0 == 9
+                && node
+                    .management_view
+                    .as_ref()
+                    .unwrap()
+                    .addresses
+                    .owner("10.0.0.3".parse().unwrap())
+                    == Some(ids[2])
+        })
+    });
+    assert_eq!(lab.nodes[1].session_epoch(ids[2]), Some(epoch));
+    let sent = lab.nodes[1].stats.sent_data;
+    assert!(matches!(
+        lab.nodes[1].send_packet(path, &old_packet, 8, Some(false), now),
+        Err(Error::Invalid("M8_ADDRESS_DENIED"))
+    ));
+    assert_eq!(lab.nodes[1].stats.sent_data, sent);
+    bytes[19] = 3;
+    let frames = lab.nodes[1]
+        .send_packet(path, &bytes, 8, Some(false), now)
+        .unwrap();
+    assert_eq!(
+        mesh_wire::DataHeader::decode(&frames[0]).unwrap().counter,
+        first_counter + 1
+    );
+    drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes[2]
+            .receive_ip()
+            .is_some_and(|received| received.packet == bytes)
     });
 
     // The issuer stops polling; this is a UDP component test, not the final physical partition gate.
@@ -195,7 +314,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes
             .iter()
-            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 6)
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 10)
     });
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
@@ -227,6 +346,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
                 state_file: state_file.clone(),
                 governance_public: root.public(),
                 epoch: 1,
+                realm: [1; 16],
                 initialize: true,
             },
             None,
@@ -295,6 +415,7 @@ fn runtime_failures_do_not_swallow_retries_or_reopen_a_dead_worker() {
                 state_file: lab.dir.join("failure.state"),
                 governance_public: root.public(),
                 epoch: 1,
+                realm: [1; 16],
                 initialize: true,
             },
             None,
@@ -330,11 +451,14 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
             state_file: lab.dir.join("pending.state"),
             governance_public: root.public(),
             epoch: 1,
+            realm: [1; 16],
             initialize: true,
         },
         [7; 32],
         lab.nodes[0].id(),
         None,
+        WALL,
+        0,
     )
     .unwrap();
     let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);
@@ -347,7 +471,7 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
 }
 
 #[test]
-fn managed_mode_cannot_silently_enable_the_legacy_all_member_admin_plane() {
+fn managed_service_coexistence_never_restores_all_member_administration() {
     let root = Identity::generate().unwrap();
     let mut default = Lab::new(1);
     assert!(matches!(
@@ -356,6 +480,7 @@ fn managed_mode_cannot_silently_enable_the_legacy_all_member_admin_plane() {
                 state_file: default.dir.join("insufficient.state"),
                 governance_public: root.public(),
                 epoch: 1,
+                realm: [1; 16],
                 initialize: true,
             },
             None,
@@ -366,13 +491,18 @@ fn managed_mode_cannot_silently_enable_the_legacy_all_member_admin_plane() {
     ));
     assert!(!default.dir.join("insufficient.state").exists());
     drop(default);
-    let mut lab = managed_lab(2);
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND + (16 << 20),
+        ..Default::default()
+    };
+    let mut lab = Lab::with_limits(2, true, limits);
     lab.nodes[0]
         .enable_management(
             Config {
                 state_file: lab.dir.join("managed.state"),
                 governance_public: root.public(),
                 epoch: 1,
+                realm: [1; 16],
                 initialize: true,
             },
             None,
@@ -380,27 +510,49 @@ fn managed_mode_cannot_silently_enable_the_legacy_all_member_admin_plane() {
             0,
         )
         .unwrap();
-    assert!(matches!(
-        lab.nodes[0].enable_service_plane(&lab.dir.join("legacy-a"), true, WALL, 0),
-        Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"))
-    ));
+    lab.nodes[0]
+        .enable_service_plane(&lab.dir.join("legacy-a"), true, WALL, 0)
+        .unwrap();
     lab.nodes[1]
         .enable_service_plane(&lab.dir.join("legacy-b"), true, WALL, 0)
         .unwrap();
-    assert!(matches!(
-        lab.nodes[1].enable_management(
+    lab.nodes[1]
+        .enable_management(
             Config {
                 state_file: lab.dir.join("managed-b.state"),
                 governance_public: root.public(),
                 epoch: 1,
-                initialize: true
+                realm: [1; 16],
+                initialize: true,
             },
             None,
             WALL,
-            0
-        ),
-        Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"))
-    ));
+            0,
+        )
+        .unwrap();
+    for node in &mut lab.nodes {
+        let key = mesh_core::service::policy::Key {
+            resource_kind: 1,
+            resource: [9; 16],
+            subject_kind: 1,
+            subject: node.id(),
+            action: 1,
+            direction: 1,
+        };
+        assert!(matches!(
+            node.publish_policy(
+                mesh_core::service::policy::Event {
+                    key,
+                    effect: mesh_core::service::policy::Effect::Allow,
+                    parents: vec![]
+                },
+                PERMANENT,
+                WALL,
+                0
+            ),
+            Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+        ));
+    }
 }
 
 #[test]
@@ -429,10 +581,25 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
             .unwrap();
         state.accept(commit).unwrap();
     }
+    for action in address_actions(&[(peer, 1), (own, 2)]) {
+        let sequence = state.head().0 + 1;
+        let commit = state
+            .prepare(op(&root, sequence, action, vec![]), &root, WALL)
+            .unwrap();
+        state.accept(commit).unwrap();
+    }
+    let mut addresses = mesh_core::ipam::State::new([7; 32], own, [1; 16]).unwrap();
+    addresses.tick(&state, WALL, 0).unwrap();
+    addresses.tick(&state, WALL, 2000).unwrap();
     let ready = Arc::new(AtomicBool::new(true));
     lab.nodes[0].management_view = Some(ManagementView {
         state: Arc::new(state.clone()),
         ready: ready.clone(),
+        version: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        addresses: Arc::new(addresses),
+        routes_required: false,
+        routes_version: 0,
+        transport_version: 1,
         wall: WALL,
         now: 0,
         observed: Instant::now(),
@@ -452,7 +619,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     ready.store(true, Ordering::Release);
     let deny = op(
         &root,
-        4,
+        state.head().0 + 1,
         Action::PutAclRule(PutAclRule {
             rule: [6; 16],
             subject: peer,

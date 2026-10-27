@@ -64,6 +64,13 @@ impl Carrier {
             Self::Native { frames, .. } => frames.retain_path_ids(paths),
         }
     }
+    pub(crate) fn has_queued_data(&self) -> bool {
+        match self {
+            Self::Lab(frames) => frames.has_queued_data(),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.has_queued_data(),
+        }
+    }
     pub(crate) fn queued_frames(&self) -> usize {
         match self {
             Self::Lab(frames) => frames.queued_frames(),

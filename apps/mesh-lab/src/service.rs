@@ -17,10 +17,14 @@ use crate::{Bucket, Node, journal::Journal};
 use mesh_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
+    management::{self, MANAGE_ACL, PUBLISH_SERVICES, Scope, principal_id},
     membership::{Members, Ticket},
     service::{
         Claims, Kind, Record,
+        exposure::Lease,
+        grant::{Grant, Revocation},
         policy::{self, Apply, Decision, Event, Key},
+        registry::{Definition, Instance},
     },
 };
 use std::{
@@ -29,11 +33,37 @@ use std::{
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 pub const FEATURE: u64 = 1 << 16;
 const MEMORY_BOUND: usize = 16 * 1024 * 1024;
 const QUEUE: usize = 64;
+/// Read-only M8 ceiling over the legacy M6 plane; never serialized into the M6 store.
+#[derive(Clone)]
+pub(crate) struct Management {
+    state: Arc<management::State>,
+    ready: Arc<AtomicBool>,
+}
+impl Management {
+    fn active(&self) -> Result<&management::State> {
+        if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        Ok(self.state.as_ref())
+    }
+}
+/// Permission class a revocation needs when its target is unknown locally.
+fn revocation_mask(target_kind: u8) -> u16 {
+    if matches!(target_kind, 1 | 2) {
+        MANAGE_ACL
+    } else {
+        PUBLISH_SERVICES
+    }
+}
 struct Flood {
     row: store::Row,
     targets: VecDeque<NodeId>,
@@ -42,6 +72,7 @@ pub(crate) struct Plane {
     owner: NodeId,
     policy: policy::State,
     guests: mesh_core::service::guest::State,
+    management: Option<Management>,
     registry: mesh_core::service::registry::Registry,
     exposures: exposure::Table,
     local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
@@ -178,6 +209,7 @@ impl Plane {
             owner,
             policy,
             guests,
+            management: None,
             registry,
             exposures,
             local_instances: Default::default(),
@@ -195,6 +227,18 @@ impl Plane {
     }
     fn persist(&mut self, candidate: policy::State) -> Result<()> {
         self.persist_all(candidate, self.guests.clone())
+    }
+    /// Binds the current M8 view as a read-only ceiling for this plane and its Guest facts.
+    /// The shared handles make later publication and failure visible without a re-bind.
+    pub(crate) fn set_management_limit(
+        &mut self,
+        state: Arc<management::State>,
+        ready: Arc<AtomicBool>,
+        version: Arc<AtomicU64>,
+    ) {
+        self.guests
+            .set_management_limit(state.clone(), ready.clone(), version);
+        self.management = Some(Management { state, ready });
     }
     fn persist_all(
         &mut self,
@@ -291,6 +335,7 @@ impl Plane {
         now: u64,
     ) -> Result<Apply> {
         self.advance(wall, now)?;
+        self.governance(&r, wall)?;
         if !self.input.take(1, now) {
             return Err(Error::Invalid("M6_RECORD_RATE_LIMITED"));
         }
@@ -325,6 +370,157 @@ impl Plane {
         }
         Ok(result)
     }
+    /// The M8 ceiling for every legacy M6 governance write and reception. `None` keeps
+    /// the unmanaged behaviour; a record that can only withdraw access stays acceptable.
+    fn governance(&self, r: &Record, wall: u64) -> Result<()> {
+        let Some(management) = &self.management else {
+            return Ok(());
+        };
+        if management
+            .active()
+            .is_ok_and(|state| self.scoped(state, r, wall))
+            || self.narrowing(r)
+        {
+            return Ok(());
+        }
+        Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+    }
+    /// Exact (mask, scope) proof for this record, derived from its typed body only.
+    fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
+        let principal = principal_id(&r.origin);
+        let permitted = |mask: u16, scope: Scope| state.permits(principal, mask, scope, wall);
+        match r.claims.kind {
+            Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| {
+                event.effect == policy::Effect::Allow
+                    && permitted(
+                        MANAGE_ACL,
+                        if event.key.resource_kind == 4 {
+                            Scope::Network
+                        } else {
+                            Scope::Resource(event.key.resource)
+                        },
+                    )
+            }),
+            Kind::ServiceDefinition => Definition::decode_body(&r.body).is_ok_and(|definition| {
+                permitted(PUBLISH_SERVICES, Scope::Resource(definition.service))
+            }),
+            Kind::ServiceInstance => Instance::decode_body(&r.body).is_ok_and(|instance| {
+                permitted(PUBLISH_SERVICES, Scope::Resource(instance.service))
+            }),
+            Kind::ExposureLease => Lease::decode_body(&r.body)
+                .is_ok_and(|lease| permitted(PUBLISH_SERVICES, Scope::Resource(lease.service))),
+            Kind::GuestGrant => Grant::decode_body(&r.body, r.claims.network).is_ok_and(|grant| {
+                grant.capabilities.iter().all(|cap| {
+                    permitted(MANAGE_ACL, Scope::Resource(cap.resource))
+                        && state
+                            .guest_policy(&cap.resource)
+                            .is_some_and(|policy| policy.enabled)
+                })
+            }),
+            Kind::Revocation => Revocation::decode_body(&r.body).is_ok_and(|revoke| {
+                let resources = self.revoked_resources(&revoke);
+                if resources.is_empty() {
+                    permitted(revocation_mask(revoke.target_kind), Scope::Network)
+                } else {
+                    resources
+                        .iter()
+                        .all(|(resource, mask)| permitted(*mask, Scope::Resource(*resource)))
+                }
+            }),
+            // A Guest consent is the Guest's own limited agreement to an existing Grant;
+            // the Grant's M8 ceiling is re-checked where the capability is used.
+            Kind::GuestConsent => true,
+        }
+    }
+    /// Records that can only withdraw access: any non-Allow Policy event, and a
+    /// Revocation whose exact body is already a locally verified fact (the denial floor
+    /// is re-signed to stay alive). A Deny never becomes an Allow here.
+    fn narrowing(&self, r: &Record) -> bool {
+        match r.claims.kind {
+            Kind::Policy => {
+                Event::decode_body(&r.body).is_ok_and(|event| event.effect != policy::Effect::Allow)
+            }
+            Kind::Revocation => {
+                self.guests
+                    .snapshot()
+                    .into_iter()
+                    .any(|fact| fact.record.body == r.body)
+                    || self
+                        .registry
+                        .snapshot()
+                        .revocations
+                        .into_iter()
+                        .any(|fact| fact.record.body == r.body)
+            }
+            _ => false,
+        }
+    }
+    /// Exact resources a revocation really reaches, taken from locally verified records.
+    /// An empty result means the target is unknown here, so no narrow scope can be claimed.
+    fn revoked_resources(&self, revoke: &Revocation) -> Vec<([u8; 16], u16)> {
+        match revoke.target_kind {
+            // GrantID and GuestID: every capability resource of every matching Grant.
+            1 | 2 => self
+                .guests
+                .snapshot()
+                .into_iter()
+                .filter(|fact| fact.record.claims.kind == Kind::GuestGrant)
+                .filter_map(|fact| {
+                    let grant =
+                        Grant::decode_body(&fact.record.body, fact.record.claims.network).ok()?;
+                    let hit = if revoke.target_kind == 1 {
+                        fact.record.id().is_ok_and(|id| id == revoke.target)
+                    } else {
+                        grant.guest_id == revoke.target
+                    };
+                    hit.then_some(grant)
+                })
+                .flat_map(|grant| {
+                    grant
+                        .capabilities
+                        .into_iter()
+                        .map(|cap| (cap.resource, MANAGE_ACL))
+                })
+                .collect(),
+            // ExposureID is the 16-byte id padded to 32.
+            3 => self
+                .exposures
+                .snapshot()
+                .into_iter()
+                .filter(|row| row.record.id().is_ok_and(|id| id == revoke.target))
+                .filter_map(|row| {
+                    Lease::decode_body(&row.record.body)
+                        .ok()
+                        .map(|lease| (lease.service, PUBLISH_SERVICES))
+                })
+                .collect(),
+            // Service instance and definition object IDs.
+            5 | 6 => {
+                let snapshot = self.registry.snapshot();
+                let facts = if revoke.target_kind == 5 {
+                    snapshot.instances
+                } else {
+                    snapshot.definitions
+                };
+                facts
+                    .into_iter()
+                    .filter(|fact| fact.record.id().is_ok_and(|id| id == revoke.target))
+                    .filter_map(|fact| {
+                        if revoke.target_kind == 5 {
+                            Instance::decode_body(&fact.record.body)
+                                .ok()
+                                .map(|instance| (instance.service, PUBLISH_SERVICES))
+                        } else {
+                            Definition::decode_body(&fact.record.body)
+                                .ok()
+                                .map(|definition| (definition.service, PUBLISH_SERVICES))
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
     fn make_record(
         &mut self,
         identity: &Identity,
@@ -342,7 +538,7 @@ impl Plane {
             .sequence
             .next()
             .ok_or(Error::Invalid("M6_SEQUENCE_EXHAUSTED"))?;
-        Record::signed(
+        let r = Record::signed(
             identity,
             Claims {
                 kind,
@@ -354,7 +550,9 @@ impl Plane {
                 expires,
             },
             body,
-        )
+        )?;
+        self.governance(&r, wall)?;
+        Ok(r)
     }
     fn sign(
         &mut self,
@@ -504,9 +702,6 @@ impl Node {
         if self.service_plane.is_some() {
             return Err(Error::Invalid("M6_ALREADY_ENABLED"));
         }
-        if self.management_view.is_some() {
-            return Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"));
-        }
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment
@@ -519,7 +714,7 @@ impl Node {
         if bound > self.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
-        let p = Plane::open(
+        let mut p = Plane::open(
             path,
             &e.members,
             self.id(),
@@ -528,6 +723,9 @@ impl Node {
             wall,
             now,
         )?;
+        if let Some(view) = &self.management_view {
+            p.set_management_limit(view.state.clone(), view.ready.clone(), view.version.clone());
+        }
         self.service_plane = Some(p);
         self.memory_bound = bound;
         self.enrollment
@@ -581,6 +779,12 @@ impl Node {
     }
     /// ACL decision only: neither Grant consent nor a DATA/Path permission is implied.
     pub fn service_policy(&mut self, key: Key, wall: u64, now: u64) -> Result<Decision> {
+        if self.management_view.is_some()
+            && (key.subject_kind != 1
+                || !self.management_service_allowed(key.subject, key.resource, wall))
+        {
+            return Ok(Decision::Denied);
+        }
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment

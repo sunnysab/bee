@@ -12,9 +12,9 @@ Status: proposed
 
 唯一性域为(NetworkID,RealmID,IP)，RealmID是非零16B。最多16池、1024保留Claim、128 ACTIVE普通成员、32活Guest；每(node,pool,family)最多一个普通ACTIVE租约，Member和Guest池均可使用IPv4或IPv6 ULA，attempt最多16。所有Claim/队列/到期水位纳入管理资源预算。VIP保留原ServiceID绑定，普通Pool不能覆盖现有VIP空间或重叠的同Realm池；跨Realm重复数值IP必须通过显式Realm上下文区分，不能在一个TUN视图混入歧义路由。
 
-池前缀必须规范化，IPv4拒绝组播/广播/未指定/loopback，排除池网络与广播端点；IPv6仅ULA池，默认随机RFC4193 /48后按/64划分，随机使用OS CSPRNG，不能从NodeID伪造随机全局前缀。地址候选为BLAKE3(domain,Network,Realm,Node,Pool,attempt)在可用host空间确定映射，不遍历超大IPv6空间。
+池前缀必须规范化，IPv4拒绝组播/广播/未指定/loopback，/30及更大排除池网络与广播端点，/31遵循RFC3021、/32单地址可用；IPv6仅ULA池，默认随机RFC4193 /48后按/64划分，随机使用OS CSPRNG，不能从NodeID伪造随机全局前缀。地址候选为BLAKE3(domain,Network,Realm,Node,Pool,attempt)在可用host空间确定映射，不遍历超大IPv6空间。
 
-AddressClaim是独立域分离签名资源对象，字段包括ClaimID、Network、Realm、Pool、Node、IP、kind、policy_epoch、generation、valid_until、authority_proof及签发公钥/签名。ClaimID从规范签名字节派生，不自引用。动态声明必须由对应Node公钥签，且该公钥对应的Principal拥有该池当前allocate_addresses能力；身份域仍不同，不把成员资格自动转换为分配能力。静态保留由经治理确认的ReserveAddress产生，保留其操作/根seal证明。普通签名声明不得伪造静态kind；Guest还必须匹配当前有期限服务授权及GuestPolicy，不能靠allocate_addresses升级正式成员身份。VIP必须绑定实际ServiceID，不能作为普通NodeIP。
+AddressClaim是独立域分离签名资源对象，字段包括ClaimID、Network、Realm、Pool、Node、IP、kind、policy_epoch、generation、valid_until、authority_proof及签发公钥/签名。ClaimID从规范签名字节派生，不自引用。动态声明必须由对应Node公钥签，且该公钥对应的Principal拥有该池当前allocate_addresses能力；身份域仍不同，不把成员资格自动转换为分配能力。静态保留由经治理确认的ReserveAddress产生，保留其操作/根seal证明。普通签名声明不得伪造静态kind；Guest还必须匹配当前已验有期限服务授权及GuestPolicy，由该授权的实际Member Host以其Guest池allocate_addresses能力代签并绑定Guest crypto NodeID；Guest自己不因此取得管理能力或正式成员身份。VIP必须绑定实际ServiceID，不能作为普通NodeIP。
 
 治理单写者只确认池/保留/权限，不为每个动态候选提供全局唯一仲裁。动态声明在有效池委派及原成员授权下本地选择：UNASSIGNED→PROPOSED→TENTATIVE（至少2秒观察窗口）→ACTIVE。观察窗口不证明分区期间全网唯一；短分区仍可有双ACTIVE。治理签发者离线不会撤销已有池委派；节点可继续按最后确认池配置管理动态候选，不要求每Claim根确认或在线证明。收到有效撤销或显式租约到期后立即停止，不承诺断网远端即时获知撤销。
 
@@ -22,7 +22,7 @@ AddressClaim是独立域分离签名资源对象，字段包括ClaimID、Network
 
 ### 资源声明编码
 
-Node签名声明规范字节为 `M8A1|schema:u16=1|network[32]|realm[16]|pool[16]|node[32]|address[17]|kind:u8|policy_epoch:u64|generation:u64|valid_until:u64|authority_proof[32]|author_public[32]|signature[64]`，固定372B。签名域 `mesh-address-claim-v1\0` 覆盖签名前全部字节；ClaimID=BLAKE3(`mesh-address-claim-id-v1\0`||完整已签字节)，不内联自引用ID。该对象仅接纳Dynamic/Guest，不接纳伪装Static/Vip；Static由ReserveAddress seal产生，VIP由原Registry ServiceID与治理保留联合验证，不因kind字段自报获得优先级。
+Node签名声明规范字节为 `M8A1|schema:u16=1|network[32]|realm[16]|pool[16]|node[32]|address[17]|kind:u8|policy_epoch:u64|generation:u64|valid_until:u64|authority_proof[32]|author_public[32]|signature[64]`，固定272B（旧草稿372B是长度求和错误，字段序列和签名语义不变，不补未定义padding）。签名域 `mesh-address-claim-v1\0` 覆盖签名前全部字节；ClaimID=BLAKE3(`mesh-address-claim-id-v1\0`||完整已签字节)，不内联自引用ID。该对象仅接纳Dynamic/Guest，不接纳伪装Static/Vip；Static由ReserveAddress seal产生，VIP保持原Registry ServiceID的只读绑定并校验保留/普通池不冲突，不因kind字段自报获得优先级。
 
 ### 路由与现有代码接线
 
@@ -37,6 +37,14 @@ Guard必须同时覆盖Node::send_ip_active、send_packet_active（加密/消耗
 ## Alternatives considered
 
 根为每个动态租约在线仲裁能严格唯一，却失去计划要求的分区冲突/合并场景；采用有界观察加确定性冲突恢复，明确不承诺全网严格唯一。直接按签名hash选静态赢家最省事，但会悄悄改变静态地址所有权，拒绝。继续将IP从NodeID派生不能实现静态池与重编号，改用独立Claim视图。
+
+## 当前实现与待决边界
+
+普通成员IPAM已有纯Core、M8P1局部双槽镜像、CONTROL Claim接收、单一有界后台worker及完整原子地址视图。静态物化条目的内部ID是network/raw ReserveAddress ID/root OpID/pool版本的域分离hash，防止管理员可选的静态资源ID与Node签名Claim指纹互相覆盖；管理Release仍使用原始治理ClaimID。地址版本变更不改身份/Session，实际UDP定向用例核对epoch不变、拒绝旧地址不消耗Counter、新地址继续单调计数。
+
+owned namespace适配器先撤旧host routes/addresses再增加，仅/32和/128，不改TUN驱动、默认路由、NAT、sysctl或宿主网络。相同已物化版本不执行ip命令；配置/磁盘pending时撤回本适配器安装的业务地址/路由，保留内核自身link-local状态；内核失败不确认新允许视图。TCP只新增只读queued DATA识别，旧授权版本的加密排队帧不能拆半截删改，必要时经原endpoint撤退关闭该carrier，E2E Session/Counter不重建。
+
+Guest能力上限及opaque context失效已实现，但Guest实际临时地址接线**未完成**。原leaf按cap独立地址，当前Guest key按node/pool/family，存在粒度冲突；[待用户确认的Guest地址ADR](m8-guest-addressing.md)未批准前，不改变proof语义、不缩减多capability、不声明Guest IPAM通过。
 
 ## Acceptance criteria
 

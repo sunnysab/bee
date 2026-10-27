@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 const MAX: usize = 8192;
-const DOMAIN: &[u8] = b"mesh-management-binding-v1\0";
+const DOMAIN: &[u8] = b"mesh-management-binding-v2\0";
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -18,6 +18,7 @@ struct Binding {
     owner: NodeId,
     root: [u8; 32],
     epoch: u64,
+    realm: [u8; 16],
     state_file: PathBuf,
 }
 fn bad() -> Error {
@@ -52,7 +53,7 @@ fn read(path: &Path) -> Result<Option<Binding>> {
     Read::by_ref(&mut file)
         .take(MAX as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() < 40 || bytes.len() > MAX || &bytes[..4] != b"M8B1" {
+    if bytes.len() < 40 || bytes.len() > MAX || &bytes[..4] != b"M8B2" {
         return Err(bad());
     }
     let length = u32::from_be_bytes(bytes[4..8].try_into().expect("checked length")) as usize;
@@ -60,7 +61,11 @@ fn read(path: &Path) -> Result<Option<Binding>> {
         return Err(bad());
     }
     let binding: Binding = serde_json::from_slice(&bytes[8..8 + length]).map_err(|_| bad())?;
-    if binding.root == [0; 32] || binding.epoch == 0 || !binding.state_file.is_absolute() {
+    if binding.root == [0; 32]
+        || binding.epoch == 0
+        || binding.realm == [0; 16]
+        || !binding.state_file.is_absolute()
+    {
         return Err(bad());
     }
     Ok(Some(binding))
@@ -76,6 +81,7 @@ pub(crate) fn load(path: &Path, network: NetworkId, owner: NodeId) -> Result<Opt
         state_file: binding.state_file,
         governance_public: binding.root,
         epoch: binding.epoch,
+        realm: binding.realm,
         initialize: false,
     }))
 }
@@ -85,6 +91,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
         owner,
         root: config.governance_public,
         epoch: config.epoch,
+        realm: config.realm,
         state_file: std::fs::canonicalize(&config.state_file)?,
     };
     if let Some(previous) = read(path)? {
@@ -98,7 +105,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
     if json.len() > MAX - 40 {
         return Err(bad());
     }
-    let mut bytes = b"M8B1".to_vec();
+    let mut bytes = b"M8B2".to_vec();
     bytes.extend((json.len() as u32).to_be_bytes());
     bytes.extend(json);
     bytes.extend(hash(&bytes));

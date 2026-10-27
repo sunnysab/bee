@@ -1,5 +1,7 @@
 //! M8 host plane. Only durable, complete states reach the data-path view.
+mod ipam_store;
 pub(crate) mod mode;
+pub(crate) mod routes;
 pub mod store;
 pub mod sync;
 #[cfg(test)]
@@ -9,6 +11,7 @@ use crate::{Bucket, ManagementView, Node};
 use mesh_core::{
     Error, NodeId, Result,
     identity::Identity,
+    ipam::{self, Claim},
     management::{Op, State},
 };
 use std::{
@@ -16,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -25,24 +28,52 @@ use std::{
 use sync::{Effects, Message, Packet};
 
 pub(crate) const FEATURE: u64 = 1 << 17;
-const MEMORY_BOUND: usize = 32 << 20;
+pub(crate) const MEMORY_BOUND: usize = 32 << 20;
 const QUEUE: usize = 64;
+
+#[derive(Clone, Debug)]
+pub struct AddressView {
+    pub version: u64,
+    pub realm: mesh_core::management::RealmId,
+    pub entries: Vec<ipam::Entry>,
+}
 
 #[derive(Clone)]
 pub struct Config {
     pub state_file: PathBuf,
     pub governance_public: [u8; 32],
     pub epoch: u64,
+    pub realm: mesh_core::management::RealmId,
     pub initialize: bool,
+}
+
+struct Candidate {
+    configuration: Option<State>,
+    addresses: ipam::State,
+}
+struct Published {
+    configuration: Arc<State>,
+    addresses: Arc<ipam::State>,
 }
 
 pub(crate) struct Plane {
     state: Arc<State>,
     ready: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
     signer: Option<Identity>,
     sync: sync::Sync,
-    sender: Option<SyncSender<State>>,
-    completed: Receiver<Result<Arc<State>>>,
+    sender: Option<SyncSender<Candidate>>,
+    completed: Receiver<Result<Published>>,
+    addresses: Arc<ipam::State>,
+    owner: NodeId,
+    clock: (u64, u64),
+    resource_at: u64,
+    resource_cursor: usize,
+    claims: VecDeque<(NodeId, Claim)>,
+    announcements: Vec<Claim>,
+    materialization_failed: bool,
+    routes_required: bool,
+    routes_version: u64,
     worker: Option<JoinHandle<()>>,
     busy: bool,
     disabled: bool,
@@ -59,7 +90,12 @@ impl Plane {
         network: [u8; 32],
         owner: NodeId,
         signer: Option<Identity>,
+        wall: u64,
+        now: u64,
     ) -> Result<Self> {
+        if config.realm == [0; 16] {
+            return Err(Error::Invalid("M8_ZERO_REALM"));
+        }
         if signer
             .as_ref()
             .is_some_and(|key| key.public() != config.governance_public)
@@ -74,18 +110,55 @@ impl Plane {
             config.epoch,
             config.initialize,
         )?;
+        let version = Arc::new(AtomicU64::new(store.generation()));
         let state = Arc::new(store.state()?.clone());
+        let seed = ipam::State::new(network, owner, config.realm)?;
+        let mut path = config.state_file.as_os_str().to_owned();
+        path.push(".ipam");
+        let mut address_store = ipam_store::Store::open(
+            std::path::Path::new(&path),
+            ipam_store::Context {
+                network,
+                owner,
+                root: config.governance_public,
+                epoch: config.epoch,
+                realm: config.realm,
+            },
+            config.initialize,
+            &seed.encode_store()?,
+        )?;
+        address_store.ensure_healthy()?;
+        version.store(
+            store.generation().max(address_store.generation()),
+            Ordering::Release,
+        );
+        let mut restored: Option<ipam::State> = None;
+        for (_, bytes) in address_store.images() {
+            let next = ipam::State::decode_store(&bytes, &state, owner, config.realm, wall, now)?;
+            if let Some(previous) = &restored {
+                next.ensure_successor(previous)?;
+            }
+            restored = Some(next);
+        }
+        let addresses = Arc::new(restored.ok_or(Error::Invalid("M8_IPAM_STATE_REQUIRED"))?);
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
-        let (sender, receiver) = mpsc::sync_channel::<State>(1);
+        let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
         let (finished, completed) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("mesh-config-store".into())
             .spawn(move || {
                 while let Ok(candidate) = receiver.recv() {
-                    let result = store
-                        .commit(candidate)
-                        .and_then(|()| store.state().map(|state| Arc::new(state.clone())));
+                    let result = (|| {
+                        if let Some(configuration) = candidate.configuration {
+                            store.commit(configuration)?;
+                        }
+                        address_store.commit(&candidate.addresses.encode_store()?)?;
+                        Ok(Published {
+                            configuration: Arc::new(store.state()?.clone()),
+                            addresses: Arc::new(candidate.addresses),
+                        })
+                    })();
                     if result.is_err() {
                         shared.store(false, Ordering::Release);
                     }
@@ -97,10 +170,21 @@ impl Plane {
         Ok(Self {
             state,
             ready,
+            version,
             signer,
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
             completed,
+            addresses,
+            owner,
+            clock: (wall, now),
+            resource_at: 0,
+            resource_cursor: 0,
+            claims: VecDeque::new(),
+            announcements: Vec::new(),
+            materialization_failed: false,
+            routes_required: false,
+            routes_version: 0,
             worker: Some(worker),
             busy: false,
             disabled: false,
@@ -146,6 +230,17 @@ impl Plane {
         }
     }
     fn persist(&mut self, candidate: State) -> Result<()> {
+        let mut addresses = (*self.addresses).clone();
+        self.materialization_failed = addresses
+            .tick(&candidate, self.clock.0, self.clock.1)
+            .is_err();
+        self.enqueue_candidate(Candidate {
+            configuration: Some(candidate),
+            addresses,
+        })
+    }
+    fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
+        candidate.addresses.ensure_successor(&self.addresses)?;
         if self.busy {
             return Err(Error::Invalid("M8_COMMIT_BUSY"));
         }
@@ -182,8 +277,30 @@ impl Plane {
         }
         Ok(())
     }
+    fn validate_resources(&self, op: &Op) -> Result<()> {
+        if let mesh_core::management::Action::SetIpPool(pool) = &op.action {
+            let mut pools = self.state.pools();
+            pools.retain(|entry| entry.pool != pool.pool);
+            pools.push(mesh_core::management::PoolView {
+                pool: pool.pool,
+                realm: pool.realm,
+                address: pool.address,
+                prefix_len: pool.prefix_len,
+                kind: pool.kind,
+                lease_secs: pool.lease_secs,
+                op: op.id()?,
+            });
+            ipam::validate_pools(&pools)?;
+        }
+        if matches!(&op.action,mesh_core::management::Action::ReserveAddress(claim) if claim.kind!=mesh_core::management::ClaimKind::Static)
+        {
+            return Err(Error::Invalid("M8_RESERVATION_KIND"));
+        }
+        Ok(())
+    }
     fn submit(&mut self, op: Op, peers: &[NodeId], wall: u64) -> Result<()> {
         self.state.validate_proposal(&op, wall)?;
+        self.validate_resources(&op)?;
         let id = op.id()?;
         if self
             .proposals
@@ -213,16 +330,159 @@ impl Plane {
         if !self.input.take(1, now) {
             return Err(Error::Invalid("M8_INPUT_RATE_LIMITED"));
         }
+        self.clock = (wall, now);
+        let packet = Packet::decode(bytes)?;
+        if packet.network != self.state.network() || packet.epoch != self.state.epoch() {
+            return Err(Error::Invalid("M8_SYNC_CONTEXT"));
+        }
+        if let Message::Claim(bytes) = packet.message {
+            let claim = Claim::decode(&bytes)?;
+            claim.verify()?;
+            if !self.busy {
+                let mut addresses = (*self.addresses).clone();
+                addresses.accept(claim, &self.state, wall, now)?;
+                if addresses.revision() != self.addresses.revision() {
+                    self.announcements.push(claim);
+                    self.enqueue_candidate(Candidate {
+                        configuration: None,
+                        addresses,
+                    })?;
+                }
+                return Ok(());
+            }
+            if self.claims.len() >= 64
+                || self
+                    .claims
+                    .iter()
+                    .filter(|(source, _)| *source == peer)
+                    .count()
+                    >= 8
+            {
+                return Err(Error::Invalid("M8_CLAIM_QUEUE_FULL"));
+            }
+            self.claims.push_back((peer, claim));
+            return Ok(());
+        }
         let effects = self
             .sync
             .receive(peer, bytes, &self.state, wall, now, !self.busy)?;
         self.effects(effects, peers, wall)
     }
+    fn resources(
+        &mut self,
+        identity: &Identity,
+        peers: &[NodeId],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.busy || self.disabled || now < self.resource_at {
+            return Ok(());
+        }
+        self.resource_at = now.saturating_add(100);
+        let mut candidate = (*self.addresses).clone();
+        if let Err(error) = candidate.tick(&self.state, wall, now) {
+            self.materialization_failed = true;
+            return Err(error);
+        }
+        self.materialization_failed = false;
+        for _ in 0..8 {
+            let Some((_, claim)) = self.claims.pop_front() else {
+                break;
+            };
+            let before = candidate.revision();
+            if candidate.accept(claim, &self.state, wall, now).is_err() {
+                continue;
+            }
+            if candidate.revision() != before {
+                self.announcements.push(claim);
+            }
+        }
+        let entries = candidate.entries();
+        let reserves = self.state.claims();
+        let pools: Vec<_> = self
+            .state
+            .pools()
+            .into_iter()
+            .filter(|pool| {
+                pool.realm == candidate.realm()
+                    && pool.kind == mesh_core::management::PoolKind::Member
+            })
+            .collect();
+        for pool in pools {
+            if reserves.iter().any(|entry| {
+                entry.node == self.owner
+                    && entry.pool == pool.pool
+                    && entry.valid_until > wall
+                    && entry.kind == mesh_core::management::ClaimKind::Static
+            }) {
+                continue;
+            }
+            if entries.iter().any(|entry| {
+                entry.node == self.owner
+                    && entry.pool == pool.pool
+                    && match entry.phase {
+                        ipam::Phase::Proposed | ipam::Phase::Tentative => true,
+                        ipam::Phase::Active => {
+                            entry.valid_until.saturating_sub(wall)
+                                > u64::from(pool.lease_secs / 3).min(30)
+                        }
+                        _ => false,
+                    }
+            }) {
+                continue;
+            }
+            let Some(proof) = self.state.capability_for(
+                mesh_core::management::principal_id(&identity.public()),
+                mesh_core::management::ALLOCATE_ADDRESSES,
+                mesh_core::management::Scope::Resource(pool.pool),
+                wall,
+            ) else {
+                continue;
+            };
+            if let Ok(claim) = candidate.propose(
+                identity,
+                &self.state,
+                ipam::Allocation {
+                    pool: pool.pool,
+                    authority_proof: proof,
+                },
+                None,
+                wall,
+                now,
+            ) {
+                self.announcements.push(claim);
+            }
+        }
+        if candidate.revision() != self.addresses.revision() {
+            self.enqueue_candidate(Candidate {
+                configuration: None,
+                addresses: candidate,
+            })?;
+        } else if now / 1000 > self.clock.1.saturating_sub(100) / 1000 {
+            let own: Vec<_> = self
+                .addresses
+                .signed_claims()
+                .into_iter()
+                .filter(|claim| mesh_core::identity::node_id(&claim.author_public) == self.owner)
+                .collect();
+            if !own.is_empty() {
+                self.resource_cursor %= own.len();
+                let bytes = self.packet(Message::Claim(own[self.resource_cursor].encode()?))?;
+                self.resource_cursor += 1;
+                self.flood(peers, bytes);
+            }
+        }
+        Ok(())
+    }
+
     fn tick(&mut self, peers: &[NodeId], wall: u64, now: u64) -> Result<()> {
+        self.clock = (wall, now);
         match self.completed.try_recv() {
-            Ok(Ok(state)) => {
+            Ok(Ok(published)) => {
                 let previous = self.state.head().0;
-                self.state = state;
+                self.state = published.configuration;
+                self.addresses = published.addresses;
+                self.version.fetch_add(1, Ordering::AcqRel);
                 self.busy = false;
                 if self.disabled && !self.state.is_unavailable() {
                     let mut failed = (*self.state).clone();
@@ -238,10 +498,16 @@ impl Plane {
                     let bytes = self.packet(Message::Record(record))?;
                     self.flood(peers, bytes);
                 }
-                let ack = self.packet(Message::Ack {
-                    head: self.state.head(),
-                })?;
-                self.flood(peers, ack);
+                if self.state.head().0 != previous {
+                    let ack = self.packet(Message::Ack {
+                        head: self.state.head(),
+                    })?;
+                    self.flood(peers, ack);
+                }
+                for claim in std::mem::take(&mut self.announcements) {
+                    let packet = self.packet(Message::Claim(claim.encode()?))?;
+                    self.flood(peers, packet);
+                }
                 self.sync.committed();
             }
             Ok(Err(error)) => {
@@ -265,6 +531,7 @@ impl Plane {
         {
             let id = op.id()?;
             if !self.state.has_op(&id) {
+                self.validate_resources(&op)?;
                 if let Some(root) = self.signer.as_ref() {
                     let commit = self.state.prepare(op, root, wall)?;
                     let mut candidate = (*self.state).clone();
@@ -311,10 +578,6 @@ impl Node {
         if self.enrollment.is_none() {
             return Err(Error::Invalid("M8_REQUIRES_ENROLLMENT"));
         }
-        // shortcut: service-plane coexistence waits for its M8 capability adapter in M8-03.
-        if self.service_plane.is_some() {
-            return Err(Error::Invalid("M8_SERVICE_ADAPTER_REQUIRED"));
-        }
         let bound = self
             .memory_bound
             .checked_add(MEMORY_BOUND)
@@ -322,7 +585,14 @@ impl Node {
         if bound > self.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
-        let plane = Plane::open(config.clone(), self.trust.network, self.id(), signer)?;
+        let plane = Plane::open(
+            config.clone(),
+            self.trust.network,
+            self.id(),
+            signer,
+            wall,
+            now,
+        )?;
         mode::save(
             &self
                 .enrollment
@@ -336,10 +606,22 @@ impl Node {
         self.management_view = Some(ManagementView {
             state: plane.state.clone(),
             ready: plane.ready.clone(),
+            version: plane.version.clone(),
+            addresses: plane.addresses.clone(),
+            routes_required: false,
+            routes_version: 0,
+            transport_version: plane.version.load(Ordering::Acquire),
             wall,
             now,
             observed: Instant::now(),
         });
+        if let Some(service) = &mut self.service_plane {
+            service.set_management_limit(
+                plane.state.clone(),
+                plane.ready.clone(),
+                plane.version.clone(),
+            );
+        }
         self.management_plane = Some(plane);
         self.memory_bound = bound;
         self.inbox.clear();
@@ -350,6 +632,83 @@ impl Node {
             .request_refresh();
         Ok(())
     }
+    pub fn require_address_routes(&mut self) -> Result<()> {
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+        plane.routes_required = true;
+        if let Some(view) = &mut self.management_view {
+            view.routes_required = true;
+        }
+        Ok(())
+    }
+    pub fn address_view(&self) -> Option<AddressView> {
+        let view = self.management_view.as_ref()?;
+        if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() {
+            return None;
+        }
+        let wall = view.wall_at(None);
+        let entries = view.addresses.active();
+        if entries.iter().any(|entry| {
+            view.addresses.owner_at(entry.address, &view.state, wall) != Some(entry.node)
+        }) {
+            return None;
+        }
+        Some(AddressView {
+            version: view.version.load(Ordering::Acquire),
+            realm: view.addresses.realm(),
+            entries,
+        })
+    }
+    pub fn confirm_address_routes(&mut self, version: u64) -> Result<()> {
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version
+        {
+            return Err(Error::Invalid("M8_STALE_ROUTE_VIEW"));
+        }
+        plane.routes_version = version;
+        if let Some(view) = &mut self.management_view {
+            view.routes_version = version;
+        }
+        Ok(())
+    }
+    pub(crate) fn business_ip(
+        &self,
+        peer: NodeId,
+        ipv6: bool,
+        wall: u64,
+    ) -> Option<std::net::IpAddr> {
+        let Some(view) = &self.management_view else {
+            let pair = crate::service::bridge::node_ips(peer);
+            return Some(if ipv6 { pair.1 } else { pair.0 });
+        };
+        view.address_for(peer, ipv6, wall)
+    }
+    pub(crate) fn management_service_allowed(
+        &self,
+        subject: NodeId,
+        resource: [u8; 16],
+        wall: u64,
+    ) -> bool {
+        self.management_view.as_ref().is_none_or(|view| {
+            view.ready.load(Ordering::Acquire)
+                && view
+                    .state
+                    .member(&subject, wall)
+                    .is_some_and(|member| member.data)
+                && view.state.acl(&subject, &resource, wall) == mesh_core::management::Access::Allow
+        })
+    }
+    pub fn managed_business_ready(&self) -> bool {
+        self.management_view
+            .as_ref()
+            .is_some_and(ManagementView::active)
+    }
+
     pub fn attach_management_signer(&mut self, signer: Identity) -> Result<()> {
         let plane = self
             .management_plane
@@ -413,10 +772,20 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
+        if let Some(service) = &mut self.service_plane {
+            service.set_management_limit(
+                plane.state.clone(),
+                plane.ready.clone(),
+                plane.version.clone(),
+            );
+        }
         if let Some(view) = &mut self.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
             view.state = plane.state.clone();
+            view.addresses = plane.addresses.clone();
+            view.routes_required = plane.routes_required;
+            view.routes_version = plane.routes_version;
             view.wall = effective_wall;
             view.now = now;
             view.observed = Instant::now();
@@ -424,7 +793,10 @@ impl Node {
                 self.inbox.clear();
             }
             view.ready.store(
-                !plane.busy && !plane.disabled && !view.state.is_unavailable(),
+                !plane.busy
+                    && !plane.disabled
+                    && !plane.materialization_failed
+                    && !view.state.is_unavailable(),
                 Ordering::Release,
             );
         }
@@ -452,7 +824,9 @@ impl Node {
         }
         let peers = self.management_peers(wall, now);
         let mut plane = self.management_plane.take().expect("checked");
-        let result = plane.tick(&peers, wall, now);
+        let result = plane
+            .tick(&peers, wall, now)
+            .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
         for _ in 0..4 {
             if !plane.output.take(1, now) {

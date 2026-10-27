@@ -36,7 +36,7 @@ Hello带本地base(seq,hash)、head(seq,hash)、物化摘要[32]；Diff带可提
 
 ### 托管启动与运行时接线
 
-M5 sequence路径固定追加`.m8-mode`作为不可覆盖的M8B1绑定文件，0600/no-follow/UID校验、固定上下文与SHA256完整性；记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
+M5 sequence路径固定追加`.m8-mode`作为不可覆盖绑定。M8-02使用M8B1；M8-03当前格式M8B2增加非零Realm，SHA256域升级v2，不静默兼容旧模式文件。0600/no-follow/UID校验，记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch/Realm。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
 
 Node只读Arc<State>与可用性标记在磁盘worker成功后整体发布，pending期间数据许可关闭但保留路径规划提示，避免单纯IP配置变化重置身份/Session。发送公共入口、完整已认证路径的成员/Relay角色、解密投递及无时钟receive_ip缓存读取都重验M8。Installer仅新增只读hops(path)访问器供app权限检查，不改PathManager状态流、DATA/Noise/Counter/Label/HopAuth/Replay或M7调度语义。
 
@@ -44,7 +44,9 @@ M8独立预留32MiB，旧默认资源上限不自动提高；显式启用M8的�
 
 submit_config成功表示进入有界内存待提交队列，不等于COMMITTED或持久确认；客户端保留签名Op并可在重启后重提交，OpID幂等。无签发者/无Peer时保留最多64个提案并周期转发；只有签名确认日志和其同步进度有持久承诺。ACK只在持久写入及ACL物化后发送，Peer ACK不推进本地head。
 
-本阶段暂时禁止M6平权服务平面与M8并行启用，防止旧写入口绕过；M8-03复用Guest/服务前必须完成能力交集适配，不能把此暂缓报为Guest已完成。
+M8-02阶段M6/M8共存曾显式拒绝。M8-03已有能力上限：双向启用及每次视图发布重新绑定M6 Plane，旧写/接收逐资源检查M8管理权限，Guest context同时检查共享ready/version，M6只能进一步拒绝；已解除互斥。Guest实际地址映射仍待独立ADR，不把权限组件通过当作Guest IPAM完成。
+
+M8P1为Realm绑定的IPAM本地镜像：124B上下文前缀及两个固定1MiB槽，父对两槽逐个解码验签并比较generation/attempt/终态水位。Config和IPAM共用容量1后台worker；候选先落盘后发布，任一I/O失败关闭允许视图。同步ACK只说明COMMITTED head及ACL物化，不代表外部内核已完成；member运行时显式require_address_routes，只有owned adapter执行成功且版本相符才confirm_address_routes并报告business_materialized。
 
 ### 宿主恢复错误边界
 

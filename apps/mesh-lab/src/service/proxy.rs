@@ -28,6 +28,13 @@ impl Node {
             .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         for service in p.registry.endpoint_services(own, port) {
+            if self.management_view.as_ref().is_some_and(|view| {
+                !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                    || view.state.acl(&peer, &service, wall) != mesh_core::management::Access::Allow
+                    || view.state.acl(&own, &service, wall) != mesh_core::management::Access::Allow
+            }) {
+                return Ok(false);
+            }
             if !p
                 .registry
                 .candidates(&service, &e.members, wall, now)
@@ -111,8 +118,22 @@ impl Node {
                 continue;
             }
 
-            let pair = super::bridge::node_ips(candidate.target);
-            let address = if ipv6 { pair.1 } else { pair.0 };
+            if self.management_view.as_ref().is_some_and(|view| {
+                !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                    || view.state.acl(&candidate.target, &service, wall)
+                        != mesh_core::management::Access::Allow
+            }) {
+                continue;
+            }
+            let address = if let Some(view) = &self.management_view {
+                let Some(address) = view.address_for(candidate.target, ipv6, wall) else {
+                    continue;
+                };
+                address
+            } else {
+                let pair = super::bridge::node_ips(candidate.target);
+                if ipv6 { pair.1 } else { pair.0 }
+            };
             if address == vip
                 || members
                     .insert(address, candidate.target)

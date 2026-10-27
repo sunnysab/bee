@@ -26,6 +26,36 @@ impl Plane {
         }
         Ok(result)
     }
+    /// Narrows the caller's expiry to every capability ceiling. Missing M8 authorization is
+    /// an error and never a clamp: a clamp must not create eligibility.
+    fn guest_lease(
+        &self,
+        identity: &Identity,
+        grant: &Grant,
+        expires: u64,
+        wall: u64,
+    ) -> Result<u64> {
+        let Some(management) = &self.management else {
+            return Ok(expires);
+        };
+        let state = management.active()?;
+        let principal = principal_id(&identity.public());
+        let mut ceiling = expires;
+        for cap in &grant.capabilities {
+            let scope = Scope::Resource(cap.resource);
+            let issuer = state
+                .permission_expiry(principal, MANAGE_ACL, scope, wall)
+                .ok_or(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))?;
+            let policy = state
+                .guest_policy(&cap.resource)
+                .filter(|policy| policy.enabled)
+                .ok_or(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))?;
+            ceiling = ceiling
+                .min(issuer)
+                .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
+        }
+        Ok(ceiling)
+    }
     fn issue_guest(
         &mut self,
         identity: &Identity,
@@ -36,6 +66,7 @@ impl Plane {
         now: u64,
     ) -> Result<Record> {
         self.advance(wall, now)?;
+        let expires = self.guest_lease(identity, &grant, expires, wall)?;
         let r = self.make_record(
             identity,
             m,
@@ -85,7 +116,8 @@ impl Node {
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
-    /// Any current FullMember can retire a Grant, Guest identity or Exposure identity.
+    /// Retiring a Grant, Guest identity or Exposure identity needs the matching M8 scope;
+    /// without an M8 ceiling any current FullMember keeps the legacy behaviour.
     pub fn publish_guest_revocation(
         &mut self,
         revoke: Revocation,

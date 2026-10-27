@@ -1,8 +1,5 @@
 //! Foreground member runtime: existing host transport plus owned business namespace/TUN.
-use super::{
-    bridge::{Bridge, node_ips},
-    *,
-};
+use super::{bridge::Bridge, *};
 use crate::{Limits, enrollment::Config as Enrollment, identity, tun::Tun};
 use mesh_core::{NodeId, identity::Identity, membership::Ticket};
 use serde_json::{Value, json};
@@ -556,6 +553,40 @@ pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
     serve(config_path, Some(permit_path))
 }
 
+fn management_config(
+    value: Option<&Value>,
+    initialize: bool,
+) -> Result<(Option<crate::management::Config>, Option<PathBuf>)> {
+    let Some(value) = value else {
+        return Ok((None, None));
+    };
+    keys(
+        value,
+        &["state_file", "root", "epoch", "realm", "signer_file"],
+    )?;
+    let path = PathBuf::from(text(value, "state_file")?);
+    if !path.is_absolute() {
+        return Err(bad());
+    }
+    let signer = value
+        .get("signer_file")
+        .map(|_| text(value, "signer_file").map(PathBuf::from))
+        .transpose()?;
+    if signer.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(bad());
+    }
+    Ok((
+        Some(crate::management::Config {
+            state_file: path,
+            governance_public: decode(text(value, "root")?)?,
+            epoch: number(value, "epoch")?,
+            realm: decode(text(value, "realm")?)?,
+            initialize,
+        }),
+        signer,
+    ))
+}
+
 fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
@@ -578,6 +609,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "tcp",
             "path_mode",
             "aggregate",
+            "management",
         ],
     )?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
@@ -627,13 +659,32 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         return Err(bad());
     }
     let initial = wall()?;
-    let defaults = Limits::default();
-    let limits = Limits {
-        memory_bytes: defaults.memory_bytes + MEMORY_BOUND,
-        ..defaults
-    };
     let network = ticket.claims.network;
     let local = identity.id();
+    let (requested, signer_file) = management_config(cfg.get("management"), initialize)?;
+    let mut binding = directory.join("member.sequence").into_os_string();
+    binding.push(".m8-mode");
+    let stored = crate::management::mode::load(Path::new(&binding), network, local)?;
+    if let (Some(requested), Some(stored)) = (&requested, &stored)
+        && (requested.governance_public != stored.governance_public
+            || requested.epoch != stored.epoch
+            || requested.realm != stored.realm
+            || std::fs::canonicalize(&requested.state_file)? != stored.state_file)
+    {
+        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+    }
+    let management = requested.or(stored);
+    let defaults = Limits::default();
+    let limits = Limits {
+        memory_bytes: defaults.memory_bytes
+            + MEMORY_BOUND
+            + if management.is_some() {
+                crate::management::MEMORY_BOUND
+            } else {
+                0
+            },
+        ..defaults
+    };
     let enrollment = Enrollment {
         ticket,
         authorities: roots,
@@ -656,6 +707,15 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    if let Some(config) = management {
+        if node.management_state().is_none() {
+            node.enable_management(config, None, initial, 0)?;
+        }
+        if let Some(path) = signer_file {
+            node.attach_management_signer(identity::load(&path)?)?;
+        }
+        node.require_address_routes()?;
+    }
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
     }
@@ -692,7 +752,11 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let pid = u32::try_from(number(&cfg, "business_pid")?).map_err(|_| bad())?;
     let inode = number(&cfg, "business_inode")?;
     let tun = Tun::open_in_owned_namespace(pid, inode, "m6tun0")?;
-    let mut bridge = Bridge::new(tun);
+    let mut bridge = if node.management_state().is_some() {
+        Bridge::owned(tun, pid, inode)?
+    } else {
+        Bridge::new(tun)
+    };
     let mut guest = match cfg.get("guest_bind") {
         None => None,
         Some(value) => Some(super::guest::member::Member::open(
@@ -706,7 +770,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     };
 
     let addresses = node.addresses()?;
-    let ips = node_ips(node.id());
+    let ips = (
+        node.business_ip(node.id(), false, initial),
+        node.business_ip(node.id(), true, initial),
+    );
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
     )?;
@@ -807,6 +874,14 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             "topology":topology_view(&node,wall,now)?,
                         }))
                     },
+                    "config_submit"=>{
+                        keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
+                        if raw.len()>2*mesh_core::management::MAX_OP || raw.len()%2!=0 || !raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(bad());}
+                        let bytes=(0..raw.len()).step_by(2).map(|i|u8::from_str_radix(&raw[i..i+2],16).map_err(|_|bad())).collect::<Result<Vec<_>>>()?;
+                        let proposal=mesh_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
+                        Ok(json!({"event":"config_queued","id":hex(&id),"committed":false}))
+                    },
+                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("M8_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
                     // Local intent only: drops this node's own demand so the same controller and
                     // path machinery must rebuild it. No peer state, grant or Trust is edited.

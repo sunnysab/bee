@@ -108,7 +108,7 @@ impl Queued {
         &self,
         epoch: Option<EpochId>,
         eligible: bool,
-        local: (IpAddr, IpAddr),
+        local: &[IpAddr],
         mapped_peer: Option<NodeId>,
         lease_ok: bool,
         own: NodeId,
@@ -116,7 +116,7 @@ impl Queued {
         self.epoch.is_some()
             && self.epoch == epoch
             && eligible
-            && (self.flow.source == local.0 || self.flow.source == local.1)
+            && local.contains(&self.flow.source)
             && mapped_peer == Some(self.peer)
             && lease_ok
             && self.peer != own
@@ -183,6 +183,7 @@ impl SendQueue {
 pub struct Bridge {
     tun: Tun,
     queue: SendQueue,
+    routes: Option<crate::management::routes::Routes>,
     pub stats: Stats,
 }
 impl Bridge {
@@ -190,9 +191,17 @@ impl Bridge {
         Self {
             tun,
             queue: SendQueue::default(),
+            routes: None,
             stats: Stats::default(),
         }
     }
+    pub fn owned(tun: Tun, pid: u32, inode: u64) -> Result<Self> {
+        let routes = crate::management::routes::Routes::new(pid, inode, tun.name())?;
+        let mut bridge = Self::new(tun);
+        bridge.routes = Some(routes);
+        Ok(bridge)
+    }
+
     fn sync_queue_stats(&mut self) {
         self.stats.queued_packets = self.queue.len();
         self.stats.queued_retained_bytes = self.queue.retained;
@@ -219,7 +228,7 @@ impl Bridge {
         &mut self,
         node: &mut Node,
         addresses: &BTreeMap<IpAddr, NodeId>,
-        local: (IpAddr, IpAddr),
+        local: &[IpAddr],
         now: u64,
     ) {
         let removed = self.queue.discard_stale(|queued| {
@@ -277,21 +286,65 @@ impl Bridge {
     }
     /// Configuration/addresses/routes stay with the owned namespace harness, not this bridge.
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        let local = node_ips(node.id());
-        let mut addresses = BTreeMap::from([(local.0, node.id()), (local.1, node.id())]);
-        for (id, member) in &node.trust.members {
-            if !member.data || node.check_member_lease(*id, now, true).is_err() {
-                continue;
-            }
-            let pair = node_ips(*id);
-            for ip in [pair.0, pair.1] {
-                if addresses.insert(ip, *id).is_some_and(|old| old != *id) {
-                    return Err(Error::Invalid("M6_NODE_IP_CONFLICT"));
+        let (local, addresses) = if node.management_state().is_some() {
+            let Some(view) = node.address_view() else {
+                if let Some(routes) = &mut self.routes {
+                    routes.fence()?;
+                }
+                self.stats.dropped += self.queue.len() as u64;
+                self.queue = SendQueue::default();
+                self.sync_queue_stats();
+                return Ok(());
+            };
+            let routes = self
+                .routes
+                .as_mut()
+                .ok_or(Error::Invalid("M8_OWNED_ROUTES_REQUIRED"))?;
+            let mut local = Vec::new();
+            let mut addresses = BTreeMap::new();
+            for entry in view
+                .entries
+                .into_iter()
+                .filter(|entry| entry.kind != mesh_core::management::ClaimKind::Guest)
+            {
+                addresses.insert(entry.address, entry.node);
+                if entry.node == node.id() {
+                    local.push(entry.address);
                 }
             }
-        }
+            routes.apply(&crate::management::routes::Desired {
+                version: view.version,
+                addresses: local.iter().copied().collect(),
+                routes: addresses
+                    .iter()
+                    .filter(|(_, owner)| **owner != node.id())
+                    .map(|(ip, _)| *ip)
+                    .collect(),
+            })?;
+            if routes.version() != Some(view.version) {
+                return Err(Error::Invalid("M8_ROUTES_NOT_MATERIALIZED"));
+            }
+            node.confirm_address_routes(view.version)?;
+            (local, addresses)
+        } else {
+            let own = node_ips(node.id());
+            let local = vec![own.0, own.1];
+            let mut addresses = BTreeMap::from([(own.0, node.id()), (own.1, node.id())]);
+            for (id, member) in &node.trust.members {
+                if !member.data || node.check_member_lease(*id, now, true).is_err() {
+                    continue;
+                }
+                let pair = node_ips(*id);
+                for ip in [pair.0, pair.1] {
+                    if addresses.insert(ip, *id).is_some_and(|old| old != *id) {
+                        return Err(Error::Invalid("M6_NODE_IP_CONFLICT"));
+                    }
+                }
+            }
+            (local, addresses)
+        };
         node.check_member_lease(node.id(), now, true)?;
-        self.flush(node, &addresses, local, now);
+        self.flush(node, &addresses, &local, now);
         for _ in 0..16 {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
             if !self.queue.can_read() {
@@ -308,7 +361,7 @@ impl Bridge {
                     continue;
                 }
             };
-            if flow.source != local.0 && flow.source != local.1 {
+            if !local.contains(&flow.source) {
                 self.stats.dropped += 1;
                 continue;
             }
@@ -367,10 +420,9 @@ impl Bridge {
                     continue;
                 }
             };
-            let peer = node_ips(received.peer);
             if node.check_member_lease(received.peer, now, true).is_err()
-                || (flow.source != peer.0 && flow.source != peer.1)
-                || (flow.destination != local.0 && flow.destination != local.1)
+                || addresses.get(&flow.source) != Some(&received.peer)
+                || !local.contains(&flow.destination)
             {
                 self.stats.dropped += 1;
                 continue;
@@ -541,7 +593,7 @@ mod tests {
         let (local, _) = node_ips([1; 32]);
         let peer = [3; 32];
         let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), packet());
-        let local = (local, node_ips([1; 32]).1);
+        let local = &[local, node_ips([1; 32]).1];
         assert!(queued.live(Some([9; 16]), true, local, Some(peer), true, [4; 32]));
         assert!(!queued.live(Some([10; 16]), true, local, Some(peer), true, [4; 32]));
         assert!(!queued.live(Some([9; 16]), false, local, Some(peer), true, [4; 32]));
@@ -555,7 +607,7 @@ mod tests {
         assert_eq!((queue.len(), queue.retained), (0, 0));
         let mut queue = SendQueue::default();
         let (local, _) = node_ips([1; 32]);
-        let local = (local, node_ips([1; 32]).1);
+        let local = &[local, node_ips([1; 32]).1];
         assert!(queue.push(Queued::new(
             peer,
             tcp_flow(&packet()).unwrap(),

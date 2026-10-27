@@ -1,0 +1,317 @@
+//! Pure units plus one opt-in owned-kernel test launched only by the isolated harness.
+use super::*;
+use std::net::Ipv4Addr;
+
+fn ips(names: &[&str]) -> Vec<IpAddr> {
+    names.iter().map(|name| name.parse().unwrap()).collect()
+}
+
+fn set(names: &[&str]) -> BTreeSet<IpAddr> {
+    ips(names).into_iter().collect()
+}
+
+fn desired(version: u64, addresses: &[&str], routes: &[&str]) -> Desired {
+    Desired {
+        version,
+        addresses: set(addresses),
+        routes: set(routes),
+    }
+}
+
+fn count(total: u32) -> BTreeSet<IpAddr> {
+    (0..total)
+        .map(|index| {
+            IpAddr::V4(Ipv4Addr::new(
+                10,
+                0,
+                u8::try_from(index / 256).unwrap(),
+                u8::try_from(index % 256).unwrap(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires scripts/m8-owned.py inside a fresh user/network namespace"]
+fn actual_owned_dual_stack_replacement_and_fencing() {
+    assert_eq!(std::env::var("M8_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("M8_BUSINESS_PID").unwrap().parse().unwrap();
+    let inode = std::env::var("M8_BUSINESS_INODE").unwrap().parse().unwrap();
+    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "m8test0").unwrap();
+    let mut routes = Routes::new(pid, inode, "m8test0").unwrap();
+    let inspect = || {
+        in_owned_namespace(pid, inode, move || {
+            let mut values = Vec::new();
+            for args in [
+                vec!["-j", "address", "show", "dev", "m8test0"],
+                vec!["-j", "-4", "route", "show", "dev", "m8test0"],
+                vec!["-j", "-6", "route", "show", "dev", "m8test0"],
+            ] {
+                let output = Command::new("timeout")
+                    .arg("5s")
+                    .arg("ip")
+                    .args(args)
+                    .output()?;
+                if !output.status.success() {
+                    return Err(Error::Invalid("M8_KERNEL_INSPECTION_FAILED"));
+                }
+                values.push(
+                    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                        .map_err(|_| Error::Invalid("M8_KERNEL_JSON"))?,
+                );
+            }
+            Ok(values)
+        })
+        .unwrap()
+    };
+    routes
+        .apply(&desired(
+            1,
+            &["10.81.0.1", "fd81::1"],
+            &["10.81.0.2", "fd81::2"],
+        ))
+        .unwrap();
+    let first = inspect();
+    println!("M8_KERNEL_FIRST:{}", serde_json::json!(first));
+    assert!(
+        first[0][0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|address| address["local"] == "10.81.0.1")
+    );
+    routes
+        .apply(&desired(
+            2,
+            &["10.81.0.3", "fd81::3"],
+            &["10.81.0.4", "fd81::4"],
+        ))
+        .unwrap();
+    let second = inspect();
+    println!("M8_KERNEL_RENUMBERED:{}", serde_json::json!(second));
+    let local: Vec<_> = second[0][0]["addr_info"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|address| address["local"].as_str())
+        .collect();
+    assert!(local.contains(&"10.81.0.3") && local.contains(&"fd81::3"));
+    assert!(!local.contains(&"10.81.0.1") && !local.contains(&"fd81::1"));
+    for (index, old, new) in [(1, "10.81.0.2", "10.81.0.4"), (2, "fd81::2", "fd81::4")] {
+        let destinations: Vec<_> = second[index]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|route| route["dst"].as_str())
+            .map(|dst| dst.split('/').next().unwrap())
+            .collect();
+        assert!(!destinations.contains(&old));
+        assert!(destinations.contains(&new));
+        assert!(!destinations.contains(&"default"));
+    }
+    routes.fence().unwrap();
+    assert_eq!(routes.version(), None);
+    let fenced = inspect();
+    println!("M8_KERNEL_FENCED:{}", serde_json::json!(fenced));
+    assert!(fenced[1].as_array().unwrap().is_empty());
+    assert!(fenced[2].as_array().unwrap().iter().all(|route| {
+        route["dst"]
+            .as_str()
+            .is_some_and(|dst| dst.starts_with("fe80:"))
+    }));
+    assert!(
+        fenced[0][0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|address| address["scope"] == "link")
+    );
+    routes
+        .apply(&desired(
+            2,
+            &["10.81.0.3", "fd81::3"],
+            &["10.81.0.4", "fd81::4"],
+        ))
+        .unwrap();
+    assert_eq!(routes.version(), Some(2));
+    assert!(
+        Routes::new(pid, inode + 1, "m8test0")
+            .unwrap()
+            .apply(&desired(1, &[], &[]))
+            .is_err()
+    );
+}
+
+#[test]
+fn desired_accepts_host_unicast_and_unique_local_six_only() {
+    assert!(
+        desired(1, &["10.20.0.1", "fc00::1"], &["10.20.0.2", "fd00::2"])
+            .validate()
+            .is_ok()
+    );
+    for bad in [
+        "0.0.0.0",         // unspecified
+        "127.0.0.1",       // loopback
+        "224.0.0.1",       // multicast
+        "255.255.255.255", // broadcast
+        "::",              // unspecified
+        "::1",             // loopback
+        "fe80::1",         // link-local, not unique-local
+        "2001:db8::1",     // global
+        "ff02::1",         // multicast
+    ] {
+        assert!(
+            matches!(
+                desired(1, &[bad], &[]).validate(),
+                Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"))
+            ),
+            "{bad}"
+        );
+        assert!(
+            matches!(
+                desired(1, &[], &[bad]).validate(),
+                Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"))
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn desired_rejects_overlap_and_oversized_sets() {
+    assert!(matches!(
+        desired(1, &["10.20.0.1"], &["10.20.0.1"]).validate(),
+        Err(Error::Invalid("OWNED_ROUTES_OVERLAP"))
+    ));
+    let limit = u32::try_from(MAX_ENTRIES).unwrap();
+    let full = Desired {
+        version: 1,
+        addresses: count(limit),
+        routes: BTreeSet::new(),
+    };
+    assert_eq!(full.addresses.len(), MAX_ENTRIES);
+    assert!(full.validate().is_ok());
+    let over = Desired {
+        version: 1,
+        addresses: count(limit + 1),
+        routes: BTreeSet::new(),
+    };
+    assert!(matches!(
+        over.validate(),
+        Err(Error::Invalid("OWNED_ROUTES_TOO_LARGE"))
+    ));
+    let routes = Desired {
+        version: 1,
+        addresses: BTreeSet::new(),
+        routes: count(limit + 1),
+    };
+    assert!(routes.validate().is_err());
+}
+
+#[test]
+fn prefixes_are_single_host_and_family_is_explicit() {
+    assert_eq!(host_prefix("10.20.0.1".parse().unwrap()), "10.20.0.1/32");
+    assert_eq!(host_prefix("fc00::1".parse().unwrap()), "fc00::1/128");
+    assert_eq!(family("10.20.0.1".parse().unwrap()), "-4");
+    assert_eq!(family("fc00::1".parse().unwrap()), "-6");
+}
+
+#[test]
+fn interface_names_are_strict_ascii_constants() {
+    for name in ["m6tun0", "m", "tun_1", "_", "0123456789abcde"] {
+        assert!(Routes::new(1, 1, name).is_ok(), "{name}");
+    }
+    for name in [
+        "",
+        "0123456789abcdef",
+        "tun-0",
+        "tun.0",
+        "tun 0",
+        "tünn",
+        "tun:0",
+        "-6",
+    ] {
+        assert!(Routes::new(1, 1, name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn delta_withdraws_stale_entries_and_never_repeats_shared_ones() {
+    let addresses = set(&["10.20.0.1", "fc00::1"]);
+    let routes = set(&["10.20.0.2", "fc00::2"]);
+    let next = desired(2, &["fc00::1", "10.20.0.3"], &["fc00::2", "fd00::3"]);
+    let diff = delta(&addresses, &routes, &next);
+    assert_eq!(diff.stale_routes, ips(&["10.20.0.2"]));
+    assert_eq!(diff.stale_addresses, ips(&["10.20.0.1"]));
+    assert_eq!(diff.new_addresses, ips(&["10.20.0.3"]));
+    assert_eq!(diff.new_routes, ips(&["fd00::3"]));
+    // Same content again is an empty delta, so a retry of a completed version does nothing.
+    let same = Desired {
+        version: 3,
+        addresses: next.addresses.clone(),
+        routes: next.routes.clone(),
+    };
+    let diff = delta(&same.addresses, &same.routes, &same);
+    assert!(
+        diff.stale_routes.is_empty()
+            && diff.stale_addresses.is_empty()
+            && diff.new_addresses.is_empty()
+            && diff.new_routes.is_empty()
+    );
+}
+
+#[test]
+fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
+    let mut routes = Routes::new(0, 0, "m8test0").unwrap();
+    let view = desired(7, &["10.20.0.1"], &["10.20.0.2"]);
+    routes.addresses = view.addresses.clone();
+    routes.routes = view.routes.clone();
+    routes.version = Some(7);
+    routes.accepted = Some((7, view.addresses.clone(), view.routes.clone()));
+    routes.apply(&view).unwrap();
+    assert_eq!(routes.version(), Some(7));
+}
+
+#[test]
+fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
+    let mut routes = Routes::new(1, 1, "m6tun0").unwrap();
+    assert_eq!(routes.version(), None);
+    routes.accepted = Some((3, set(&["10.20.0.1"]), set(&["10.20.0.2"])));
+    assert!(
+        routes
+            .check_version(&desired(3, &["10.20.0.1"], &["10.20.0.2"]))
+            .is_ok()
+    );
+    for rewritten in [
+        desired(3, &["10.20.0.1"], &[]),
+        desired(3, &[], &["10.20.0.2"]),
+        desired(3, &["10.20.0.9"], &["10.20.0.2"]),
+    ] {
+        assert!(
+            matches!(
+                routes.check_version(&rewritten),
+                Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
+            ),
+            "{rewritten:?}"
+        );
+    }
+    assert!(
+        routes
+            .check_version(&desired(4, &["10.20.0.9"], &[]))
+            .is_ok()
+    );
+}
+
+/// An unverified pid must fail before `ip` is spawned, and the completed state and version stay
+/// exactly where they were: nothing is claimed as applied.
+#[test]
+fn a_failed_apply_changes_neither_the_state_nor_the_version() {
+    let mut routes = Routes::new(u32::MAX, 1, "m6tun0").unwrap();
+    assert!(
+        routes
+            .apply(&desired(1, &["10.20.0.1"], &["10.20.0.2"]))
+            .is_err()
+    );
+    assert_eq!(routes.version(), None);
+    assert!(routes.addresses.is_empty() && routes.routes.is_empty());
+}

@@ -190,7 +190,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
         Message::Record(commits[0].clone()),
         Message::Ack { head: (1, id) },
         Message::Checkpoint(vec![1; 182]),
-        Message::Claim(vec![2; 372]),
+        Message::Claim(vec![2; CLAIM_LEN]),
         Message::Proposal(op),
         Message::SnapshotManifest {
             id: [3; 32],

@@ -114,6 +114,11 @@ impl<S: Read + Write> Framed<S> {
         self.output.push_back((out, 0, path));
         Ok(())
     }
+    pub(crate) fn has_queued_data(&self) -> bool {
+        self.output
+            .iter()
+            .any(|(frame, _, _)| mesh_wire::classify(&frame[2..]) == mesh_wire::FrameKind::Data)
+    }
     pub fn queued_frames(&self) -> usize {
         self.output.len()
     }
@@ -460,6 +465,19 @@ mod tests {
             0,
         )
     }
+    #[test]
+    fn queued_data_detection_keeps_partial_frames_visible_without_changing_bytes() {
+        let mut stream = mock(Vec::new(), 1);
+        stream.enqueue(&[0x7f; 44]).unwrap();
+        assert!(!stream.has_queued_data());
+        let mut frame = vec![0; 44];
+        frame[0] = mesh_wire::DATA_PREFIX;
+        stream.enqueue_path([7; 16], &frame).unwrap();
+        assert!(stream.has_queued_data());
+        stream.poll(0).unwrap();
+        assert!(stream.has_queued_data());
+    }
+
     #[test]
     fn path_accounting_tracks_actual_partial_writes_without_changing_wire_bytes() {
         let path = [0x77; 16];

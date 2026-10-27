@@ -303,6 +303,11 @@ pub(crate) enum TransportAccess {
 pub(crate) struct ManagementView {
     pub(crate) state: std::sync::Arc<mesh_core::management::State>,
     pub(crate) ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) addresses: std::sync::Arc<mesh_core::ipam::State>,
+    pub(crate) routes_required: bool,
+    pub(crate) routes_version: u64,
+    pub(crate) transport_version: u64,
     pub(crate) wall: u64,
     pub(crate) now: u64,
     pub(crate) observed: std::time::Instant,
@@ -313,8 +318,32 @@ impl ManagementView {
         self.wall
             .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
     }
+    pub(crate) fn address_for(
+        &self,
+        peer: NodeId,
+        ipv6: bool,
+        wall: u64,
+    ) -> Option<std::net::IpAddr> {
+        if !self.active() {
+            return None;
+        }
+        self.addresses
+            .active()
+            .into_iter()
+            .filter(|entry| {
+                entry.node == peer
+                    && entry.address.is_ipv6() == ipv6
+                    && entry.kind != mesh_core::management::ClaimKind::Guest
+                    && self.addresses.owner_at(entry.address, &self.state, wall) == Some(peer)
+            })
+            .map(|entry| entry.address)
+            .min()
+    }
     fn active(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Acquire) && !self.state.is_unavailable()
+        self.ready.load(std::sync::atomic::Ordering::Acquire)
+            && !self.state.is_unavailable()
+            && (!self.routes_required
+                || self.routes_version == self.version.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -2477,6 +2506,53 @@ impl Node {
         Ok(())
     }
 
+    fn check_management_packet(
+        &self,
+        peer: NodeId,
+        outgoing: bool,
+        packet: &[u8],
+        now: Option<u64>,
+    ) -> Result<()> {
+        let Some(view) = &self.management_view else {
+            return Ok(());
+        };
+        if !view.active() {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        mesh_core::session::validate_ip(packet)?;
+        let (source, destination) = if packet[0] >> 4 == 4 {
+            (
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    <[u8; 4]>::try_from(&packet[12..16]).expect("validated IP"),
+                )),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    <[u8; 4]>::try_from(&packet[16..20]).expect("validated IP"),
+                )),
+            )
+        } else {
+            (
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&packet[8..24]).expect("validated IP"),
+                )),
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&packet[24..40]).expect("validated IP"),
+                )),
+            )
+        };
+        let (from, to) = if outgoing {
+            (self.id(), peer)
+        } else {
+            (peer, self.id())
+        };
+        let wall = view.wall_at(now);
+        if view.addresses.owner_at(source, &view.state, wall) != Some(from)
+            || view.addresses.owner_at(destination, &view.state, wall) != Some(to)
+        {
+            return Err(Error::Invalid("M8_ADDRESS_DENIED"));
+        }
+        Ok(())
+    }
+
     fn management_relay_allowed(&self, now: u64) -> bool {
         self.management_view.as_ref().is_none_or(|view| {
             view.active()
@@ -2512,6 +2588,7 @@ impl Node {
         self.check_member_lease(self.paths.route(path, now / 1000)?.peer, now, true)?;
         let route = self.paths.route(path, now / 1000)?;
         self.check_management_access(route.peer, true, Some(now))?;
+        self.check_management_packet(route.peer, true, packet, Some(now))?;
         if self.management_view.is_some() {
             self.check_management_hops(
                 self.paths
@@ -2577,6 +2654,9 @@ impl Node {
             while let Some(packet) = node.inbox.pop_front() {
                 if node
                     .check_management_access(packet.peer, false, None)
+                    .and_then(|()| {
+                        node.check_management_packet(packet.peer, false, &packet.packet, None)
+                    })
                     .is_ok()
                 {
                     return Ok(Some(packet));
@@ -2765,6 +2845,24 @@ impl Node {
         if let Err(error) = self.management_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
+        }
+        if let Some(view) = &mut self.management_view {
+            let version = view.version.load(std::sync::atomic::Ordering::Acquire);
+            if !view.active() || version != view.transport_version {
+                let stale: Vec<_> = self
+                    .tcp
+                    .iter()
+                    .filter(|(_, (_, carrier))| carrier.has_queued_data())
+                    .map(|(key, (peer, _))| (*key, *peer))
+                    .collect();
+                if view.active() {
+                    view.transport_version = version;
+                }
+                // A partially emitted TCP frame cannot be removed without corrupting the stream.
+                for ((socket, address), peer) in stale {
+                    self.withdraw_endpoint(peer, Endpoint { socket, address }, now);
+                }
+            }
         }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
@@ -3243,6 +3341,7 @@ impl Node {
                                 packet
                             }
                         };
+                        self.check_management_packet(source, false, &packet, Some(now))?;
                         self.inbox.push_back(Received {
                             socket: socket_index,
                             ingress: peer,
