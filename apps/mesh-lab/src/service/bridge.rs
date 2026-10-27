@@ -1,11 +1,18 @@
 //! Complete TCP IP packets between an owned business TUN and existing M5 E2E paths.
 use crate::{Node, tun::Tun};
-use mesh_core::{Error, NodeId, Result};
+use mesh_core::{EpochId, Error, NodeId, Result};
 use mesh_path::manager::FlowKey;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
+
+/// A controlled aggregate flow may retain at most this many plaintext IP packets.
+const MAX_QUEUED_PACKETS: usize = 64;
+/// Bound on the sum of the retained packets' actual `Vec::capacity`, not their lengths.
+const MAX_QUEUED_BYTES: usize = 128 * 1024;
+/// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
+const MAX_TUN_PACKET: usize = 65_535;
 
 pub fn node_ips(id: NodeId) -> (IpAddr, IpAddr) {
     let v4 = Ipv4Addr::new(172, 29, id[30], id[31]);
@@ -72,16 +79,200 @@ pub struct Stats {
     pub writes: u64,
     pub dropped: u64,
     pub sent: u64,
+    pub queued_packets: usize,
+    pub queued_retained_bytes: usize,
+    pub queue_peak_bytes: usize,
+    pub paced: u64,
 }
+
+/// One plaintext packet waiting for aggregate pacing. It never contains encrypted bytes.
+struct Queued {
+    peer: NodeId,
+    flow: FlowKey,
+    epoch: Option<EpochId>,
+    packet: Vec<u8>,
+}
+impl Queued {
+    fn new(peer: NodeId, flow: FlowKey, epoch: Option<EpochId>, mut packet: Vec<u8>) -> Self {
+        // A read buffer or a cloned large Vec must not be charged only by its shortened length.
+        packet.shrink_to_fit();
+        Self {
+            peer,
+            flow,
+            epoch,
+            packet,
+        }
+    }
+    /// Current authorization facts only; the packet is still reparsed by the caller before this.
+    fn live(
+        &self,
+        epoch: Option<EpochId>,
+        eligible: bool,
+        local: (IpAddr, IpAddr),
+        mapped_peer: Option<NodeId>,
+        lease_ok: bool,
+        own: NodeId,
+    ) -> bool {
+        self.epoch.is_some()
+            && self.epoch == epoch
+            && eligible
+            && (self.flow.source == local.0 || self.flow.source == local.1)
+            && mapped_peer == Some(self.peer)
+            && lease_ok
+            && self.peer != own
+    }
+}
+
+#[derive(Default)]
+struct SendQueue {
+    packets: VecDeque<Queued>,
+    retained: usize,
+    peak: usize,
+}
+impl SendQueue {
+    fn len(&self) -> usize {
+        self.packets.len()
+    }
+    fn fits(&self, capacity: usize) -> bool {
+        self.packets.len() < MAX_QUEUED_PACKETS
+            && self.retained.saturating_add(capacity) <= MAX_QUEUED_BYTES
+    }
+    /// Leave room for one maximum-sized TUN packet before reading another one.
+    fn can_read(&self) -> bool {
+        self.fits(MAX_TUN_PACKET)
+    }
+    fn has_flow(&self, flow: FlowKey) -> bool {
+        self.packets.iter().any(|queued| queued.flow == flow)
+    }
+    fn push(&mut self, queued: Queued) -> bool {
+        let capacity = queued.packet.capacity();
+        if !self.fits(capacity) {
+            return false;
+        }
+        self.retained += capacity;
+        self.peak = self.peak.max(self.retained);
+        self.packets.push_back(queued);
+        true
+    }
+    /// Removes entries whose current authorization facts no longer match, preserving FIFO order.
+    fn discard_stale(&mut self, mut live: impl FnMut(&Queued) -> bool) -> usize {
+        let before = self.packets.len();
+        let mut kept = VecDeque::with_capacity(before);
+        while let Some(queued) = self.pop_front() {
+            if live(&queued) {
+                self.retained += queued.packet.capacity();
+                kept.push_back(queued);
+            }
+        }
+        self.packets = kept;
+        before - self.packets.len()
+    }
+    fn pop_front(&mut self) -> Option<Queued> {
+        let queued = self.packets.pop_front()?;
+        self.retained -= queued.packet.capacity();
+        Some(queued)
+    }
+    /// A WouldBlock-retained head goes back to the front without re-running shrink or accounting.
+    fn push_front(&mut self, queued: Queued) {
+        self.retained += queued.packet.capacity();
+        self.peak = self.peak.max(self.retained);
+        self.packets.push_front(queued);
+    }
+}
+
 pub struct Bridge {
     tun: Tun,
+    queue: SendQueue,
     pub stats: Stats,
 }
 impl Bridge {
     pub fn new(tun: Tun) -> Self {
         Self {
             tun,
+            queue: SendQueue::default(),
             stats: Stats::default(),
+        }
+    }
+    fn sync_queue_stats(&mut self) {
+        self.stats.queued_packets = self.queue.len();
+        self.stats.queued_retained_bytes = self.queue.retained;
+        self.stats.queue_peak_bytes = self.queue.peak;
+    }
+    fn is_pacing(error: &Error) -> bool {
+        matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            && error.to_string() == "AGGREGATE_PACING")
+    }
+    fn enqueue(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: Option<EpochId>,
+        packet: Vec<u8>,
+    ) -> bool {
+        let queued = Queued::new(peer, flow, epoch, packet);
+        let queued_ok = self.queue.push(queued);
+        self.sync_queue_stats();
+        queued_ok
+    }
+    /// Bounded FIFO retry. Every head is re-authorized against the current state before sending.
+    fn flush(
+        &mut self,
+        node: &mut Node,
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        local: (IpAddr, IpAddr),
+        now: u64,
+    ) {
+        let removed = self.queue.discard_stale(|queued| {
+            let flow_matches = tcp_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
+            queued.live(
+                node.session_epoch(queued.peer),
+                flow_matches
+                    && node.is_aggregate_flow(queued.flow)
+                    && node.mesh_target_registered(queued.peer),
+                local,
+                addresses.get(&queued.flow.destination).copied(),
+                node.check_member_lease(queued.peer, now, true).is_ok(),
+                node.id(),
+            )
+        });
+        if removed > 0 {
+            self.stats.dropped += removed as u64;
+            self.sync_queue_stats();
+        }
+        for _ in 0..16 {
+            let Some(queued) = self.queue.pop_front() else {
+                break;
+            };
+            let flow_matches = tcp_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
+            let live = queued.live(
+                node.session_epoch(queued.peer),
+                flow_matches
+                    && node.is_aggregate_flow(queued.flow)
+                    && node.mesh_target_registered(queued.peer),
+                local,
+                addresses.get(&queued.flow.destination).copied(),
+                node.check_member_lease(queued.peer, now, true).is_ok(),
+                node.id(),
+            );
+            if !live {
+                self.stats.dropped += 1;
+                self.sync_queue_stats();
+                continue;
+            }
+            match node.send_mesh(queued.peer, queued.flow, &queued.packet, 8, now) {
+                Ok(_) => self.stats.sent += 1,
+                Err(error) if Self::is_pacing(&error) => {
+                    self.stats.paced += 1;
+                    self.queue.push_front(queued);
+                    self.sync_queue_stats();
+                    break;
+                }
+                Err(error) => {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+            }
+            self.sync_queue_stats();
         }
     }
     /// Configuration/addresses/routes stay with the owned namespace harness, not this bridge.
@@ -100,7 +291,12 @@ impl Bridge {
             }
         }
         node.check_member_lease(node.id(), now, true)?;
+        self.flush(node, &addresses, local, now);
         for _ in 0..16 {
+            // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
+            if !self.queue.can_read() {
+                break;
+            }
             let Some(packet) = self.tun.read_packet()? else {
                 break;
             };
@@ -125,11 +321,38 @@ impl Bridge {
                 continue;
             }
             node.connect_mesh(peer)?;
-            match node.send_mesh(peer, flow, &packet, 8, now) {
-                Ok(_) => self.stats.sent += 1,
-                Err(error) => {
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
+            if node.is_aggregate_flow(flow) {
+                // Never let a later packet of a queued flow overtake its retained head.
+                if self.queue.has_flow(flow) {
+                    let epoch = node.session_epoch(peer);
+                    if !self.enqueue(peer, flow, epoch, packet) {
+                        self.stats.dropped += 1;
+                        node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
+                    }
+                    continue;
+                }
+                match node.send_mesh(peer, flow, &packet, 8, now) {
+                    Ok(_) => self.stats.sent += 1,
+                    Err(error) if Self::is_pacing(&error) => {
+                        self.stats.paced += 1;
+                        let epoch = node.session_epoch(peer);
+                        if !self.enqueue(peer, flow, epoch, packet) {
+                            self.stats.dropped += 1;
+                            node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
+                        }
+                    }
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                    }
+                }
+            } else {
+                match node.send_mesh(peer, flow, &packet, 8, now) {
+                    Ok(_) => self.stats.sent += 1,
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                    }
                 }
             }
         }
@@ -223,5 +446,150 @@ mod tests {
         assert_eq!(a.to_string(), "172.29.1.1");
         assert!(b.to_string().starts_with("fd42:6:"));
         assert_ne!(a, IpAddr::V4(mesh_core::service::registry::vip4(&[1; 16])));
+    }
+    fn entry(packet: Vec<u8>) -> Queued {
+        Queued::new(
+            [1; 32],
+            tcp_flow(&self::packet()).unwrap(),
+            Some([2; 16]),
+            packet,
+        )
+    }
+    #[test]
+    fn only_pre_encryption_pacing_can_retain_a_packet_for_retry() {
+        let pacing = Error::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "AGGREGATE_PACING",
+        ));
+        assert!(Bridge::is_pacing(&pacing));
+        assert!(!Bridge::is_pacing(&Error::Io(
+            std::io::ErrorKind::WouldBlock.into()
+        )));
+        assert!(!Bridge::is_pacing(&Error::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "STREAM_BACKPRESSURE"
+        ))));
+        assert!(!Bridge::is_pacing(&Error::Invalid(
+            "OUTPUT_RESOURCE_LIMITED"
+        )));
+    }
+
+    #[test]
+    fn queue_stops_at_64_packets_and_128_kib_of_real_capacity() {
+        let mut queue = SendQueue::default();
+        for index in 0..MAX_QUEUED_PACKETS {
+            assert!(queue.push(entry(vec![index as u8])));
+        }
+        assert!(!queue.push(entry(vec![0])));
+        assert_eq!(queue.len(), MAX_QUEUED_PACKETS);
+
+        let mut queue = SendQueue::default();
+        assert!(queue.push(entry(vec![0; MAX_QUEUED_BYTES])));
+        assert!(!queue.push(entry(vec![0])));
+        assert_eq!(queue.retained, MAX_QUEUED_BYTES);
+        assert_eq!(queue.peak, MAX_QUEUED_BYTES);
+        // A full byte bound leaves no room to reserve the next 65535-byte TUN read.
+        assert!(!queue.can_read());
+    }
+    #[test]
+    fn queue_accounts_actual_capacity_not_the_truncated_len() {
+        let mut queue = SendQueue::default();
+        let mut packet = Vec::with_capacity(70_000);
+        packet.push(0);
+        let capacity = packet.capacity();
+        assert!(capacity > packet.len());
+        let queued = Queued {
+            peer: [1; 32],
+            flow: tcp_flow(&self::packet()).unwrap(),
+            epoch: Some([2; 16]),
+            packet,
+        };
+        assert!(queue.push(queued));
+        assert_eq!(queue.retained, capacity);
+        assert!(!queue.can_read());
+        // Same one-byte length, but the documented capacity bound is already spent.
+        let mut second = Vec::with_capacity(capacity);
+        second.push(0);
+        assert!(!queue.push(Queued {
+            peer: [1; 32],
+            flow: tcp_flow(&self::packet()).unwrap(),
+            epoch: Some([2; 16]),
+            packet: second,
+        }));
+        assert_eq!(queue.len(), 1);
+    }
+    #[test]
+    fn pop_and_requeue_preserve_fifo_and_byte_accounting() {
+        let mut queue = SendQueue::default();
+        for index in 0..3 {
+            assert!(queue.push(entry(vec![index])));
+        }
+        let head = queue.pop_front().unwrap();
+        assert_eq!(head.packet, vec![0]);
+        assert_eq!(queue.retained, 2);
+        queue.push_front(head);
+        assert_eq!(queue.retained, 3);
+        assert_eq!(queue.peak, 3);
+        for index in 0..3 {
+            assert_eq!(queue.pop_front().unwrap().packet, vec![index]);
+        }
+        assert_eq!(queue.retained, 0);
+        assert!(queue.pop_front().is_none());
+    }
+    #[test]
+    fn changed_epoch_lost_eligibility_or_mapping_makes_a_queued_packet_stale() {
+        let (local, _) = node_ips([1; 32]);
+        let peer = [3; 32];
+        let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), packet());
+        let local = (local, node_ips([1; 32]).1);
+        assert!(queued.live(Some([9; 16]), true, local, Some(peer), true, [4; 32]));
+        assert!(!queued.live(Some([10; 16]), true, local, Some(peer), true, [4; 32]));
+        assert!(!queued.live(Some([9; 16]), false, local, Some(peer), true, [4; 32]));
+        assert!(!queued.live(Some([9; 16]), true, local, Some([5; 32]), true, [4; 32]));
+        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), false, [4; 32]));
+        assert!(!queued.live(Some([9; 16]), true, local, Some(peer), true, peer));
+
+        let mut queue = SendQueue::default();
+        assert!(queue.push(queued));
+        assert_eq!(queue.discard_stale(|_| false), 1);
+        assert_eq!((queue.len(), queue.retained), (0, 0));
+        let mut queue = SendQueue::default();
+        let (local, _) = node_ips([1; 32]);
+        let local = (local, node_ips([1; 32]).1);
+        assert!(queue.push(Queued::new(
+            peer,
+            tcp_flow(&packet()).unwrap(),
+            Some([9; 16]),
+            packet(),
+        )));
+        assert_eq!(
+            queue.discard_stale(|queued| queued.live(
+                Some([10; 16]),
+                true,
+                local,
+                Some(peer),
+                true,
+                [4; 32],
+            )),
+            1
+        );
+        assert!(queue.pop_front().is_none());
+        assert!(queue.push(Queued::new(
+            peer,
+            tcp_flow(&packet()).unwrap(),
+            Some([9; 16]),
+            packet(),
+        )));
+        assert_eq!(
+            queue.discard_stale(|queued| queued.live(
+                Some([9; 16]),
+                false,
+                local,
+                Some(peer),
+                true,
+                [4; 32],
+            )),
+            1
+        );
     }
 }

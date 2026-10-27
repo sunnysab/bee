@@ -355,6 +355,10 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
             "paths": resources.paths,
             "labels": resources.labels,
             "pending": resources.pending,
+            "reassembly_groups":resources.reassembly_groups,
+            "reassembly_reserved_bytes":resources.reassembly_reserved_bytes,
+            "retained_packet_bytes":resources.retained_packet_bytes,
+            "path_metrics":resources.path_metrics,
         },
     }))
 }
@@ -456,8 +460,64 @@ fn parse_path_mode(value: Option<&Value>) -> Result<mesh_path::manager::Schedule
         None => Ok(ScheduleMode::Failover),
         Some(Value::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
         Some(Value::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
+        Some(Value::String(mode)) if mode == "aggregate" => Ok(ScheduleMode::Aggregate),
         _ => Err(Error::Invalid("BAD_PATH_MODE")),
     }
+}
+
+fn parse_aggregate(
+    value: Option<&Value>,
+    mode: mesh_path::manager::ScheduleMode,
+) -> Result<Option<mesh_path::manager::AggregateConfig>> {
+    use mesh_path::manager::{AggregateConfig, FlowKey, ScheduleMode};
+    let Some(value) = value else {
+        return if mode == ScheduleMode::Aggregate {
+            Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))
+        } else {
+            Ok(None)
+        };
+    };
+    if mode != ScheduleMode::Aggregate {
+        return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
+    }
+    keys(
+        value,
+        &[
+            "source",
+            "destination",
+            "source_port",
+            "destination_port",
+            "capacity_bps",
+            "latency_us",
+        ],
+    )?;
+    let pair = |key| -> Result<[u64; 2]> {
+        let values = value
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 2)
+            .ok_or_else(bad)?;
+        Ok([
+            values[0].as_u64().ok_or_else(bad)?,
+            values[1].as_u64().ok_or_else(bad)?,
+        ])
+    };
+    let latency = pair("latency_us")?;
+    Ok(Some(AggregateConfig {
+        flow: FlowKey {
+            source: text(value, "source")?.parse().map_err(|_| bad())?,
+            destination: text(value, "destination")?.parse().map_err(|_| bad())?,
+            source_port: u16::try_from(number(value, "source_port")?).map_err(|_| bad())?,
+            destination_port: u16::try_from(number(value, "destination_port")?)
+                .map_err(|_| bad())?,
+            protocol: 6,
+        },
+        capacity_bps: pair("capacity_bps")?,
+        latency_us: [
+            u32::try_from(latency[0]).map_err(|_| bad())?,
+            u32::try_from(latency[1]).map_err(|_| bad())?,
+        ],
+    }))
 }
 
 fn scheduler_status(node: &Node, now: u64) -> Value {
@@ -465,6 +525,13 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
     let flows = node.mesh_flow_bindings();
     json!({
         "mode":node.path_mode().map(|mode|mode.as_str()),
+        "aggregate":node.aggregate_config().map(|config|json!({
+            "flow":{"source":config.flow.source,"destination":config.flow.destination,
+                "source_port":config.flow.source_port,"destination_port":config.flow.destination_port,"protocol":config.flow.protocol},
+            "capacity_bps":config.capacity_bps,"latency_us":config.latency_us,
+            "latency_source":"application_probe_half_rtt_or_configured_one_way_model",
+        })),
+        "aggregate_queue":node.aggregate_queue(now).into_iter().map(|(path,wait)|json!({"path":hex(&path),"estimated_wait_us":wait})).collect::<Vec<_>>(),
         "paths_total":paths.len(),"path_report_limit":64,
         "flows_total":flows.len(),"flow_report_limit":128,
         "paths":paths.iter().take(64).map(|view|json!({
@@ -510,9 +577,11 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "guest_bind",
             "tcp",
             "path_mode",
+            "aggregate",
         ],
     )?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
+    let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
     let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
     let exposure_enabled = match cfg.get("exposure_enabled") {
         None => false,
@@ -587,6 +656,9 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    if let Some(config) = aggregate {
+        node.configure_aggregate(config)?;
+    }
     node.set_path_mode(path_mode)?;
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
     let bootstraps = cfg
@@ -713,7 +785,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         Ok(json!({
                             "event":"status",
                             "members":node.trust.members.len(),
-                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},
+                            "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
@@ -826,7 +898,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     result?;
     guest_cleanup?;
     emit(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )
 }
 
@@ -842,9 +914,37 @@ mod tests {
             parse_path_mode(Some(&json!("flow_balance"))).unwrap(),
             ScheduleMode::FlowBalance
         );
-        for invalid in [json!("aggregate"), json!(true), json!(""), json!(null)] {
+        assert_eq!(
+            parse_path_mode(Some(&json!("aggregate"))).unwrap(),
+            ScheduleMode::Aggregate
+        );
+        assert!(parse_aggregate(None, ScheduleMode::Aggregate).is_err());
+        assert!(
+            parse_aggregate(None, ScheduleMode::Failover)
+                .unwrap()
+                .is_none()
+        );
+        for invalid in [json!(true), json!(""), json!(null)] {
             assert!(parse_path_mode(Some(&invalid)).is_err());
         }
+        let config = json!({"source":"172.29.1.1","destination":"172.29.1.2",
+            "source_port":20000,"destination_port":8080,
+            "capacity_bps":[1500000,1500000],"latency_us":[10000,10000]});
+        assert_eq!(
+            parse_aggregate(Some(&config), ScheduleMode::Aggregate)
+                .unwrap()
+                .unwrap()
+                .flow
+                .protocol,
+            6
+        );
+        assert!(parse_aggregate(Some(&config), ScheduleMode::FlowBalance).is_err());
+        let mut bad_config = config.clone();
+        bad_config["latency_us"] = json!([100]);
+        assert!(parse_aggregate(Some(&bad_config), ScheduleMode::Aggregate).is_err());
+        bad_config = config;
+        bad_config["source_port"] = json!(65536);
+        assert!(parse_aggregate(Some(&bad_config), ScheduleMode::Aggregate).is_err());
     }
     #[test]
     fn fixed_ids_commands_and_body_sizes_are_bounded() {

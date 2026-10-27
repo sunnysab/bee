@@ -6,7 +6,7 @@ use mesh_core::{
 };
 use mesh_path::{
     Phase,
-    manager::{FlowKey, Manager, ReadyPath, ScheduleMode, Selected},
+    manager::{AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode, Selected},
     routing::Planner,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -79,6 +79,45 @@ impl Node {
             }
             state.manager.set_mode(mode)
         })
+    }
+    /// Configure one controlled flow without granting membership or send permissions.
+    pub fn configure_aggregate(&mut self, config: AggregateConfig) -> Result<()> {
+        self.native_operation(|node| {
+            node.check_native()?;
+            let local = crate::service::bridge::node_ips(node.id());
+            if (config.flow.source != local.0 && config.flow.source != local.1)
+                || config.flow.destination == config.flow.source
+            {
+                return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
+            }
+            let state = &mut node
+                .enrollment
+                .as_mut()
+                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+                .controller;
+            if !state.targets.is_empty() {
+                return Err(Error::Invalid("SCHEDULER_BUSY"));
+            }
+            state.manager.configure_aggregate(config)
+        })
+    }
+    pub fn is_aggregate_flow(&self, flow: FlowKey) -> bool {
+        self.enrollment
+            .as_ref()
+            .is_some_and(|state| state.controller.manager.is_aggregate_flow(flow))
+    }
+    pub fn aggregate_config(&self) -> Option<AggregateConfig> {
+        self.enrollment
+            .as_ref()?
+            .controller
+            .manager
+            .aggregate_config()
+    }
+    pub fn aggregate_queue(&self, now: u64) -> Vec<(PathId, u64)> {
+        self.enrollment
+            .as_ref()
+            .map(|state| state.controller.manager.aggregate_queue(now))
+            .unwrap_or_default()
     }
     pub fn path_mode(&self) -> Option<ScheduleMode> {
         Some(self.enrollment.as_ref()?.controller.manager.mode())
@@ -234,13 +273,48 @@ impl Node {
                 .manager
                 .invalidate(id, now);
         }
+        if self.is_aggregate_flow(flow) {
+            if packet.len() > 1156 {
+                return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+            }
+            for path in &self
+                .enrollment
+                .as_ref()
+                .expect("enabled")
+                .controller
+                .targets[&peer]
+                .paths
+            {
+                let Ok(view) = path.transport(self, now) else {
+                    continue;
+                };
+                if !matches!(
+                    view.kind,
+                    mesh_core::transport::TransportKind::Udp4
+                        | mesh_core::transport::TransportKind::Udp6
+                ) {
+                    continue;
+                }
+                let route = self.paths.route(path.id, now / 1000)?;
+                let ipv6 = view.kind == mesh_core::transport::TransportKind::Udp6;
+                let address = self.endpoint(route.next, now, Some(ipv6))?;
+                let endpoint = self.udp_endpoint(route.next, address)?;
+                let budget =
+                    usize::from(route.frame_budget).min(self.egress_budget(route.next, endpoint)?);
+                if packet.len() + 44 > budget
+                    || !matches!(route.mode, mesh_core::control::IngressMode::HopAuth { .. })
+                {
+                    return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+                }
+            }
+        }
         let selected = self
             .enrollment
             .as_mut()
             .expect("enabled")
             .controller
             .manager
-            .select(peer, flow, epoch, now)?;
+            .select_packet(peer, flow, epoch, packet.len(), now)?;
         let ipv6 = matches!(
             selected.kind,
             mesh_core::transport::TransportKind::Udp6 | mesh_core::transport::TransportKind::Tcp6

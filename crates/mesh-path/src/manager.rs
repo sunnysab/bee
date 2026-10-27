@@ -24,6 +24,20 @@ pub const FLOW_LEASE_MS: u64 = 60_000;
 pub const COOLDOWN_MS: u64 = 200;
 /// A challenger must be cheaper than the sticky path by at least these microseconds.
 pub const HYSTERESIS_US: u32 = 5_000;
+/// Largest skew between local virtual start times that aggregate scheduling will admit.
+pub const AGGREGATE_LEAD_US: u64 = 20_000;
+/// Smallest inner IP packet an aggregate decision may be made for.
+pub const AGGREGATE_MIN_IP_BYTES: usize = 40;
+/// Largest inner IP packet; one DATA frame must still fit the path frame budget.
+pub const AGGREGATE_MAX_IP_BYTES: usize = 1156;
+/// Lower bound of each family's frozen local capacity estimate.
+pub const AGGREGATE_MIN_CAPACITY_BPS: u64 = 64_000;
+/// Upper bound of each family's frozen local capacity estimate.
+pub const AGGREGATE_MAX_CAPACITY_BPS: u64 = 4_000_000;
+/// Upper bound of the configured one-way latency model.
+pub const AGGREGATE_MAX_LATENCY_US: u32 = 1_000_000;
+/// Conservative Session replay budget for a controlled aggregate experiment.
+pub const AGGREGATE_REPLAY_BUDGET: u128 = 1024;
 
 /// Local policy for assigning flows to already-READY paths.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,6 +45,7 @@ pub enum ScheduleMode {
     #[default]
     Failover,
     FlowBalance,
+    Aggregate,
 }
 
 impl ScheduleMode {
@@ -38,6 +53,7 @@ impl ScheduleMode {
         match self {
             Self::Failover => "failover",
             Self::FlowBalance => "flow_balance",
+            Self::Aggregate => "aggregate",
         }
     }
 }
@@ -48,6 +64,8 @@ pub const REASON_STICKY: &str = "flow_sticky";
 pub const REASON_QUALITY: &str = "best_quality";
 /// A new flow took the least occupied capacity-weighted path.
 pub const REASON_BALANCE: &str = "flow_balance";
+/// A controlled aggregate packet took the candidate with the earliest virtual ETA.
+pub const REASON_AGGREGATE: &str = "aggregate_eta";
 
 /// A caller-verified READY path. Local DTO, not a wire type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +98,15 @@ pub struct FlowKey {
     pub protocol: u8,
 }
 
+/// Frozen local model for one explicitly controlled aggregate TCP flow. Capacity and
+/// latency are configuration, not measurements; the arrays are ordered IPv4, IPv6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AggregateConfig {
+    pub flow: FlowKey,
+    pub capacity_bps: [u64; 2],
+    pub latency_us: [u32; 2],
+}
+
 /// What the caller should try next, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selected {
@@ -107,11 +134,15 @@ pub struct Manager {
     network: NetworkId,
     native: Option<NativePermit>,
     mode: ScheduleMode,
+    aggregate_session: Option<(NodeId, EpochId)>,
     paths: BTreeMap<PathId, ReadyPath>,
     priorities: BTreeMap<PathId, u64>,
     weights: BTreeMap<PathId, u8>,
     flows: BTreeMap<FlowKey, Binding>,
     cooling: BTreeMap<PathId, u64>,
+    aggregate: Option<AggregateConfig>,
+    /// Bounded per-Path virtual finish time in microseconds; never a real send queue.
+    aggregate_finish: BTreeMap<PathId, u64>,
 }
 
 impl Manager {
@@ -121,12 +152,15 @@ impl Manager {
         Ok(Self {
             network,
             native: None,
+            aggregate_session: None,
             mode: ScheduleMode::Failover,
             paths: BTreeMap::new(),
             priorities: BTreeMap::new(),
             weights: BTreeMap::new(),
             flows: BTreeMap::new(),
             cooling: BTreeMap::new(),
+            aggregate: None,
+            aggregate_finish: BTreeMap::new(),
         })
     }
 
@@ -139,12 +173,15 @@ impl Manager {
         Ok(Self {
             network,
             native: Some(permit),
+            aggregate_session: None,
             mode: ScheduleMode::Failover,
             paths: BTreeMap::new(),
             priorities: BTreeMap::new(),
             weights: BTreeMap::new(),
             flows: BTreeMap::new(),
             cooling: BTreeMap::new(),
+            aggregate: None,
+            aggregate_finish: BTreeMap::new(),
         })
     }
 
@@ -157,6 +194,8 @@ impl Manager {
             self.weights.clear();
             self.flows.clear();
             self.cooling.clear();
+            self.aggregate_finish.clear();
+            self.aggregate_session = None;
             return Err(error);
         }
         Ok(())
@@ -226,11 +265,87 @@ impl Manager {
         if self.mode == mode {
             return Ok(());
         }
+        if mode == ScheduleMode::Aggregate && self.aggregate.is_none() {
+            return Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"));
+        }
         if !self.flows.is_empty() {
             return Err(Error::Invalid("SCHEDULER_BUSY"));
         }
+        // A mode change never carries virtual aggregate timing across.
+        self.aggregate_finish.clear();
+        self.aggregate_session = None;
         self.mode = mode;
         Ok(())
+    }
+
+    /// Freeze the one explicitly controlled TCP flow. Validation only stores a local
+    /// model: it grants no I/O permission and does not enable aggregate mode.
+    pub fn configure_aggregate(&mut self, config: AggregateConfig) -> Result<()> {
+        self.check_native()?;
+        if !self.flows.is_empty() {
+            return Err(Error::Invalid("SCHEDULER_BUSY"));
+        }
+        if config.flow.protocol != 6
+            || config.flow.source_port == 0
+            || config.flow.destination_port == 0
+            || config
+                .capacity_bps
+                .iter()
+                .any(|bps| !(AGGREGATE_MIN_CAPACITY_BPS..=AGGREGATE_MAX_CAPACITY_BPS).contains(bps))
+            || config
+                .latency_us
+                .iter()
+                .any(|latency| *latency > AGGREGATE_MAX_LATENCY_US)
+        {
+            return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
+        }
+        // Conservative replay budget over the whole shared Session, not just this flow.
+        let sum_bps =
+            u128::from(config.capacity_bps[0]).saturating_add(u128::from(config.capacity_bps[1]));
+        let frame_bits = 84u128 * 8;
+        let pps = sum_bps.div_ceil(frame_bits);
+        let skew = u128::from(config.latency_us[0].abs_diff(config.latency_us[1]));
+        let budget = pps.saturating_mul(skew.saturating_add(40_000)) / 1_000_000;
+        if budget >= AGGREGATE_REPLAY_BUDGET {
+            return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
+        }
+        // Configuration changes never carry virtual timing into the new model.
+        self.aggregate_finish.clear();
+        self.aggregate_session = None;
+        self.aggregate = Some(config);
+        Ok(())
+    }
+
+    /// Copy of the frozen aggregate model; holding it does not authorize any send.
+    pub fn aggregate_config(&self) -> Option<AggregateConfig> {
+        self.aggregate
+    }
+
+    /// Local exact-match eligibility only; this never grants I/O permission.
+    pub fn is_aggregate_flow(&self, flow: FlowKey) -> bool {
+        self.mode == ScheduleMode::Aggregate
+            && self.aggregate.is_some_and(|config| config.flow == flow)
+    }
+
+    /// Virtual remaining service estimate per Path in microseconds. Not a real queue.
+    pub fn aggregate_queue(&self, now_ms: u64) -> Vec<(PathId, u64)> {
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            return Vec::new();
+        }
+        let now_us = u128::from(now_ms).saturating_mul(1_000);
+        self.aggregate_finish
+            .iter()
+            .filter(|(path, _)| self.paths.contains_key(*path))
+            .map(|(path, finish)| {
+                let finish_us = u128::from(*finish);
+                let remaining = finish_us.saturating_sub(now_us).min(u128::from(u64::MAX)) as u64;
+                (*path, remaining)
+            })
+            .collect()
     }
 
     /// Local capacity hint in `1..=64`; unknown capacity is implicitly 1.
@@ -268,6 +383,7 @@ impl Manager {
         }
         let removed = self.paths.remove(&path).is_some();
         self.weights.remove(&path);
+        self.aggregate_finish.remove(&path);
         self.flows.retain(|_, binding| binding.path != path);
         // An unknown ID adds no state; a known one keeps or refreshes its own deadline, so
         // no cooldown is ever skipped for capacity.
@@ -290,6 +406,7 @@ impl Manager {
         }
         self.flows.retain(|_, binding| binding.path != path);
         self.weights.remove(&path);
+        self.aggregate_finish.remove(&path);
         self.paths.remove(&path).is_some()
     }
 
@@ -302,7 +419,14 @@ impl Manager {
         now: u64,
     ) -> Result<Selected> {
         self.check_native()?;
+        // A controlled aggregate flow has no known packet size here; never guess one.
+        if self.is_aggregate_flow(flow) {
+            return Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"));
+        }
         self.reap(now);
+        if self.mode == ScheduleMode::Aggregate && self.aggregate_session == Some((peer, epoch)) {
+            return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
+        }
         if self.mode == ScheduleMode::FlowBalance {
             // A live flow keeps its path without a table-wide weighted scan.
             if let Some(binding) = self.sticky(flow, peer, epoch, now) {
@@ -335,6 +459,84 @@ impl Manager {
             None => (best, REASON_QUALITY),
         };
         self.bind(flow, path, peer, epoch, now, reason)
+    }
+
+    /// Size-aware entry for one already-parsed inner IP packet. Controlled aggregate
+    /// flows use capacity/ETA pacing; every other flow keeps the original selector.
+    pub fn select_packet(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: EpochId,
+        ip_bytes: usize,
+        now: u64,
+    ) -> Result<Selected> {
+        self.check_native()?;
+        if !self.is_aggregate_flow(flow) {
+            return self.select(peer, flow, epoch, now);
+        }
+        self.reap(now);
+        if !(AGGREGATE_MIN_IP_BYTES..=AGGREGATE_MAX_IP_BYTES).contains(&ip_bytes) {
+            return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+        }
+        let config = self
+            .aggregate
+            .ok_or(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))?;
+        let now_us = u128::from(now).saturating_mul(1_000);
+        let lead_us = now_us.saturating_add(u128::from(AGGREGATE_LEAD_US));
+        let mut any_candidate = false;
+        let mut best: Option<(u128, PathId, u64)> = None;
+        for view in self.paths.values() {
+            if !self.usable(view, peer, epoch, now) {
+                continue;
+            }
+            // Aggregate striping is only defined for UDP carriers, one family each.
+            let (family, outer_bytes) = match view.kind {
+                TransportKind::Udp4 => (0usize, 28u128),
+                TransportKind::Udp6 => (1usize, 48u128),
+                _ => continue,
+            };
+            any_candidate = true;
+            let service = aggregate_service_us(
+                ip_bytes,
+                outer_bytes,
+                u128::from(config.capacity_bps[family]),
+            );
+            let previous = u128::from(self.aggregate_finish.get(&view.path).copied().unwrap_or(0));
+            // A backwards clock may not release virtual timing early.
+            let start = now_us.max(previous);
+            if start > lead_us {
+                continue;
+            }
+            // A host-confirmed RTT sample replaces the configured one-way model.
+            let one_way = view
+                .rtt_us
+                .map(|rtt| u128::from(rtt / 2))
+                .unwrap_or_else(|| u128::from(config.latency_us[family]));
+            let eta = start.saturating_add(service).saturating_add(one_way);
+            let finish = start.saturating_add(service).min(u128::from(u64::MAX)) as u64;
+            let candidate = (eta, view.path, finish);
+            if best.is_none_or(|current| (candidate.0, candidate.1) < (current.0, current.1)) {
+                best = Some(candidate);
+            }
+        }
+        if !any_candidate {
+            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+        }
+        // Every usable path is already ahead of the lead budget: no binding, no advance.
+        let (_, path, finish) = best.ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "AGGREGATE_PACING",
+            ))
+        })?;
+        let selected = self.bind(flow, path, peer, epoch, now, REASON_AGGREGATE)?;
+        self.aggregate_session = Some((peer, epoch));
+        self.aggregate_finish
+            .entry(path)
+            .and_modify(|entry| *entry = (*entry).max(finish))
+            .or_insert(finish);
+        Ok(selected)
     }
 
     fn sticky(&self, flow: FlowKey, peer: NodeId, epoch: EpochId, now: u64) -> Option<Binding> {
@@ -490,6 +692,8 @@ impl Manager {
             .retain(|path, _| self.paths.contains_key(path));
         self.weights.retain(|path, _| self.paths.contains_key(path));
         self.cooling.retain(|_, until| *until > now);
+        self.aggregate_finish
+            .retain(|path, _| self.paths.contains_key(path));
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
             binding.until > now
@@ -502,6 +706,16 @@ impl Manager {
 /// Strict improvement of at least the hysteresis margin, not just a noisy sample.
 fn better(challenger: &ReadyPath, current: &ReadyPath) -> bool {
     cost(challenger).saturating_add(u64::from(HYSTERESIS_US)) < cost(current)
+}
+
+/// Ceiling service time for one DATA frame: inner IP plus 44 B DATA/HopAuth plus the
+/// outer UDP/IP header, over the frozen local capacity. u128 avoids multiplication overflow.
+fn aggregate_service_us(ip_bytes: usize, outer_bytes: u128, capacity_bps: u128) -> u128 {
+    let bits = (u128::from(ip_bytes as u64))
+        .saturating_add(44)
+        .saturating_add(outer_bytes)
+        .saturating_mul(8);
+    bits.saturating_mul(1_000_000).div_ceil(capacity_bps)
 }
 
 /// Expected per-packet cost in microseconds; loss inflates the RTT estimate.
@@ -1318,5 +1532,294 @@ mod tests {
         m.set_weight(path_id(1), 1).unwrap();
         m.set_weight(path_id(2), 64).unwrap();
         assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, chosen);
+    }
+
+    fn agg_flow() -> FlowKey {
+        flow6(20000)
+    }
+
+    fn aggregate_manager(config: AggregateConfig) -> Manager {
+        let mut m = manager();
+        m.configure_aggregate(config).unwrap();
+        m.set_mode(ScheduleMode::Aggregate).unwrap();
+        m
+    }
+
+    fn aggregate_config(capacity_bps: [u64; 2], latency_us: [u32; 2]) -> AggregateConfig {
+        AggregateConfig {
+            flow: agg_flow(),
+            capacity_bps,
+            latency_us,
+        }
+    }
+
+    fn ready_unknown_rtt(m: &mut Manager) {
+        m.ready(
+            ReadyPath {
+                rtt_us: None,
+                loss_ppm: None,
+                ..view(1, TransportKind::Udp4, 0)
+            },
+            0,
+        )
+        .unwrap();
+        m.ready(
+            ReadyPath {
+                rtt_us: None,
+                loss_ppm: None,
+                ..view(2, TransportKind::Udp6, 0)
+            },
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn aggregate_configuration_is_gated_and_does_not_enable_mode() {
+        let mut m = manager();
+        assert!(matches!(
+            m.set_mode(ScheduleMode::Aggregate),
+            Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))
+        ));
+        assert_eq!(m.mode(), ScheduleMode::Failover);
+        assert_eq!(m.aggregate_config(), None);
+        let good = aggregate_config([1_000_000, 1_000_000], [10_000, 10_000]);
+        m.configure_aggregate(good).unwrap();
+        assert_eq!(m.aggregate_config(), Some(good));
+        // Configuration alone grants no eligibility and enables no mode.
+        assert_eq!(m.mode(), ScheduleMode::Failover);
+        assert!(!m.is_aggregate_flow(agg_flow()));
+        m.set_mode(ScheduleMode::Aggregate).unwrap();
+        assert_eq!(m.mode().as_str(), "aggregate");
+        assert!(m.is_aggregate_flow(agg_flow()));
+        assert!(!m.is_aggregate_flow(flow(20000)));
+    }
+
+    #[test]
+    fn aggregate_configuration_rejects_bad_bounds_and_replay_budget() {
+        let mut m = manager();
+        let base = aggregate_config([1_000_000, 1_000_000], [10_000, 10_000]);
+        m.configure_aggregate(base).unwrap();
+        let bad = [
+            AggregateConfig {
+                flow: FlowKey {
+                    protocol: 17,
+                    ..agg_flow()
+                },
+                ..base
+            },
+            AggregateConfig {
+                flow: FlowKey {
+                    source_port: 0,
+                    ..agg_flow()
+                },
+                ..base
+            },
+            AggregateConfig {
+                flow: FlowKey {
+                    destination_port: 0,
+                    ..agg_flow()
+                },
+                ..base
+            },
+            aggregate_config([63_999, 1_000_000], [0, 0]),
+            aggregate_config([4_000_001, 1_000_000], [0, 0]),
+            aggregate_config([1_000_000, 1_000_000], [1_000_001, 0]),
+            // At 8 Mbit/s the conservative replay estimate exceeds the frozen budget.
+            aggregate_config([4_000_000, 4_000_000], [0, 1_000_000]),
+        ];
+        for config in bad {
+            assert!(matches!(
+                m.configure_aggregate(config),
+                Err(Error::Invalid("BAD_AGGREGATE_CONFIG"))
+            ));
+        }
+        // A rejected configuration never replaces the previously accepted one.
+        assert_eq!(m.aggregate_config(), Some(base));
+    }
+
+    #[test]
+    fn aggregate_same_flow_uses_both_udp_families_by_eta() {
+        let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut m, 10_000);
+        let first = m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        let second = m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        assert_eq!(first.reason, REASON_AGGREGATE);
+        assert_eq!(second.reason, REASON_AGGREGATE);
+        assert_eq!(first.kind, TransportKind::Udp4);
+        assert_eq!(second.kind, TransportKind::Udp6);
+        assert_eq!(m.flow_count(), 1);
+        assert_eq!(m.aggregate_queue(0).len(), 2);
+    }
+
+    #[test]
+    fn aggregate_capacity_ratio_shapes_long_run_bytes() {
+        let mut m = aggregate_manager(aggregate_config([4_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut m, 0);
+        let (mut v4, mut v6) = (0u64, 0u64);
+        // Offer more than the combined capacity, drain each virtual queue refused by
+        // pacing, then advance the clock: both families stay saturated.
+        for now in 0..2_000u64 {
+            loop {
+                match m.select_packet(PEER, agg_flow(), EPOCH, 1_000, now) {
+                    Ok(selected) => {
+                        if selected.path == path_id(1) {
+                            v4 += 1;
+                        } else {
+                            v6 += 1;
+                        }
+                    }
+                    Err(Error::Io(ref io)) if io.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(other) => panic!("unexpected aggregate error: {other:?}"),
+                }
+            }
+        }
+        assert!(v4 > 0 && v6 > 0, "v4={v4} v6={v6}");
+        assert!(v4 >= v6 * 3, "expected roughly 4:1, got {v4}:{v6}");
+        assert!(v4 <= v6 * 5, "expected roughly 4:1, got {v4}:{v6}");
+    }
+
+    #[test]
+    fn aggregate_latency_model_changes_eta_choice() {
+        // The faster path is penalised by its configured one-way latency...
+        let mut slow_v4 = aggregate_manager(aggregate_config([4_000_000, 1_000_000], [30_000, 0]));
+        ready_unknown_rtt(&mut slow_v4);
+        assert_eq!(
+            slow_v4
+                .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
+                .unwrap()
+                .path,
+            path_id(2)
+        );
+        // ...while the same capacity pair without that penalty prefers IPv4.
+        let mut fast_v4 = aggregate_manager(aggregate_config([4_000_000, 1_000_000], [0, 30_000]));
+        ready_unknown_rtt(&mut fast_v4);
+        assert_eq!(
+            fast_v4
+                .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
+                .unwrap()
+                .path,
+            path_id(1)
+        );
+    }
+
+    #[test]
+    fn aggregate_lead_budget_returns_wouldblock_without_advance() {
+        let mut m = aggregate_manager(aggregate_config([64_000, 64_000], [0, 0]));
+        m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
+        m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        let queue = m.aggregate_queue(0);
+        assert_eq!(queue.len(), 1);
+        let flows = m.flow_count();
+        let error = m
+            .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        // The rejected packet neither advanced virtual finish nor made a new binding.
+        assert_eq!(m.aggregate_queue(0), queue);
+        assert_eq!(m.flow_count(), flows);
+    }
+
+    #[test]
+    fn aggregate_state_is_cleared_on_failure_withdraw_and_native_close() {
+        let config = aggregate_config([64_000, 64_000], [0, 0]);
+        let mut m = aggregate_manager(config);
+        m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
+        m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        assert_eq!(m.aggregate_queue(0).len(), 1);
+        assert!(m.invalidate(path_id(1), 0));
+        assert!(m.aggregate_queue(0).is_empty());
+        // A cooling path may re-enter READY but is never an aggregate candidate.
+        m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
+        assert!(matches!(
+            m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
+            Err(Error::Invalid("NO_VALIDATED_PATH"))
+        ));
+        assert!(m.withdraw(path_id(1)));
+        assert!(m.aggregate_queue(0).is_empty());
+
+        let permit = native_permit();
+        let peer = mesh_core::identity::node_id(&[43; 32]);
+        let mut native = Manager::new_native(NET, permit.clone()).unwrap();
+        native.configure_aggregate(config).unwrap();
+        native.set_mode(ScheduleMode::Aggregate).unwrap();
+        native
+            .ready(
+                ReadyPath {
+                    peer,
+                    next_hop: peer,
+                    ..view(0, TransportKind::Udp4, 0)
+                },
+                0,
+            )
+            .unwrap();
+        native
+            .select_packet(peer, agg_flow(), EPOCH, 1_000, 0)
+            .unwrap();
+        assert_eq!(native.aggregate_queue(0).len(), 1);
+        permit.close();
+        assert!(
+            native
+                .select_packet(peer, agg_flow(), EPOCH, 1_000, 0)
+                .is_err()
+        );
+        assert!(native.aggregate_queue(0).is_empty());
+    }
+
+    #[test]
+    fn aggregate_latches_the_whole_session_against_other_data_flows() {
+        let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut m, 0);
+        m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
+        let timing = m.aggregate_queue(0);
+        assert!(matches!(
+            m.select_packet(PEER, flow(3000), EPOCH, 40, 0),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        assert_eq!(m.aggregate_queue(0), timing);
+        assert_eq!(m.flow_count(), 1);
+        for path in [path_id(1), path_id(2)] {
+            m.invalidate(path, 0);
+        }
+        assert!(matches!(
+            m.select(PEER, flow(3001), EPOCH, 1),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
+        m.tick(70_000);
+        assert!(matches!(
+            m.select(PEER, flow(3001), EPOCH, 70_000),
+            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+        ));
+        m.set_mode(ScheduleMode::Failover).unwrap();
+        assert_eq!(m.aggregate_session, None);
+    }
+
+    #[test]
+    fn non_aggregate_flows_keep_failover_and_select_requires_size() {
+        let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
+        ready_pair(&mut m, 10_000);
+        // The size-free selector must not guess a packet length for a controlled flow.
+        assert!(matches!(
+            m.select(PEER, agg_flow(), EPOCH, 0),
+            Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"))
+        ));
+        // An uncontrolled flow keeps the original failover semantics and adds no timing.
+        let other = flow(1234);
+        let selected = m.select_packet(PEER, other, EPOCH, 1_000, 0).unwrap();
+        assert!(selected.reason == REASON_QUALITY || selected.reason == REASON_STICKY);
+        assert!(m.aggregate_queue(0).is_empty());
+        assert!(m.select_packet(PEER, other, EPOCH, 100_000, 0).is_ok());
+        // Controlled packets outside the single-frame bound are refused, never fragmented.
+        for bytes in [0, 39, 1_157, 65_535] {
+            assert!(matches!(
+                m.select_packet(PEER, agg_flow(), EPOCH, bytes, 0),
+                Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"))
+            ));
+        }
+        assert!(m.aggregate_queue(0).is_empty());
     }
 }
