@@ -6,7 +6,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-mesh-lab = { path = "../../../apps/mesh-lab" }
+mesh-lab = { path = "../../../apps/mesh-lab", features = ["connectivity-mapping"] }
 mesh-core = { path = "../../../crates/mesh-core" }
 portmapper = { path = "../../../vendor/portmapper" }
 tokio = { version = "=1.53.3", features = ["rt", "macros", "time"] }

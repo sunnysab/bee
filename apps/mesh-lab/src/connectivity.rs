@@ -4,6 +4,8 @@
 mod candidate;
 #[cfg(all(test, feature = "connectivity"))]
 mod candidate_tests;
+#[cfg(feature = "connectivity-mapping")]
+pub mod mapping;
 #[cfg(feature = "connectivity")]
 mod secret;
 #[cfg(all(test, feature = "connectivity"))]

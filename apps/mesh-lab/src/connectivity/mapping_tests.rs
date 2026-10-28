@@ -1,0 +1,413 @@
+//! Bounded checks: the mapped port is the socket's own, and every gate refuses before any client.
+//!
+//! Each test binds real loopback UDP sockets. Enabled clients are stopped inside the same runtime
+//! before the test ends, so nothing is left for the process to reap. The managed tests build the
+//! same `ManagementView` production code builds, from a root-signed state, and never widen a gate.
+use super::*;
+use crate::{ManagementView, Node, experiment::WALL};
+use mesh_core::{
+    identity::{Identity, Trust, network_id},
+    management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy, State},
+};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    },
+    task::{Context, Poll, Waker},
+};
+
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime")
+}
+
+/// A HopAuth lab Node with `binds` already bound, as every other fixture does.
+fn lab(binds: &[SocketAddr]) -> Node {
+    let identity = Identity::generate().expect("identity");
+    let mut trust = Trust::new(network_id(&identity.public()));
+    trust.add(identity.public(), false, true);
+    Node::bind(identity, trust, binds).expect("bound")
+}
+
+fn binding(local: Ipv4Addr) -> GatewayBinding {
+    GatewayBinding {
+        local_addr: local,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".to_string(),
+    }
+}
+
+/// The view `enable_management` publishes, built from a root-signed state.
+fn view(node: &Node, state: State, ready: bool, wall: u64) -> ManagementView {
+    let mut addresses =
+        mesh_core::ipam::State::new(node.trust.network, node.id(), [1; 16]).expect("ipam state");
+    // The mapping gate never reads the address projection; only the view needs one.
+    let _ = addresses.tick(&state, wall, 0);
+    ManagementView {
+        state: Arc::new(state),
+        ready: Arc::new(AtomicBool::new(ready)),
+        version: Arc::new(AtomicU64::new(1)),
+        addresses: Arc::new(addresses),
+        routes_required: false,
+        routes_version: 0,
+        transport_version: 1,
+        wall,
+        now: 0,
+        observed: std::time::Instant::now(),
+    }
+}
+
+/// A committed member of `node`, and its connectivity policy when `with_policy` is set.
+fn policy_state(node: &Node, mapping_allow: bool, member_expires: u64, with_policy: bool) -> State {
+    let root = Identity::generate().expect("root");
+    let mut state = State::new(node.trust.network, root.public(), 1).expect("state");
+    let mut actions = vec![Action::AddMember(AddMember {
+        node: node.id(),
+        expires: member_expires,
+        relay: true,
+        data: true,
+    })];
+    if with_policy {
+        actions.push(Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: node.id(),
+            mapping_allow,
+            dht_allow: DhtMode::Off,
+        }));
+    }
+    for (index, action) in actions.into_iter().enumerate() {
+        let operation = Op::signed(
+            &root,
+            Claims {
+                network: node.trust.network,
+                epoch: 1,
+                author_seq: index as u64 + 1,
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )
+        .expect("signed op");
+        let commit = state.prepare(operation, &root, WALL).expect("prepared");
+        state.accept(commit).expect("accepted");
+    }
+    state
+}
+
+fn managed(
+    binds: &[SocketAddr],
+    mapping_allow: bool,
+    member_expires: u64,
+    with_policy: bool,
+) -> Node {
+    let mut node = lab(binds);
+    authorize(&mut node, mapping_allow, member_expires, with_policy, WALL);
+    node
+}
+
+/// Publishes the state `enable_management` would publish for this Node.
+fn authorize(
+    node: &mut Node,
+    mapping_allow: bool,
+    member_expires: u64,
+    with_policy: bool,
+    wall: u64,
+) {
+    let state = policy_state(node, mapping_allow, member_expires, with_policy);
+    let view = view(node, state, true, wall);
+    node.management_view = Some(view);
+}
+
+fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
+    future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+
+    node.enable_port_mapping(binding(*local.ip()), &handle)
+        .expect("enabled");
+    let state = node.port_mapping.as_ref().expect("state");
+    assert_eq!(
+        (state.socket, state.local),
+        (0, local),
+        "the backend is asked for this socket's own port, never another"
+    );
+    assert!(state.published && !state.disabled);
+    assert_eq!(state.generation, 1);
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "no mapping answer is no observation, not a guessed one"
+    );
+    assert!(matches!(
+        node.enable_port_mapping(binding(*local.ip()), &handle),
+        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+    ));
+
+    // An authorized poll keeps the slot and still publishes nothing.
+    node.poll(WALL, 0).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+
+    // A revoked self member withdraws publication on the next tick, before the backend is told.
+    let id = node.id();
+    node.revoke_member(id, WALL, 0);
+    node.poll(WALL, 1_000).expect("poll");
+    let state = node.port_mapping.as_ref().expect("state");
+    assert!(
+        !state.published && state.disabled,
+        "no authority, no publication"
+    );
+    assert!(
+        state.generation > 1,
+        "the withdrawn generation cannot be read as current"
+    );
+    assert!(node.port_mapping_observation().is_none());
+
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("the service stops");
+    assert!(
+        node.port_mapping.is_none(),
+        "a confirmed stop takes the client"
+    );
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("closing again is a no-op");
+}
+
+#[test]
+fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::new(127, 0, 0, 9)), &handle),
+        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+    ));
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::UNSPECIFIED), &handle),
+        Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"))
+    ));
+    assert!(
+        node.port_mapping.is_none(),
+        "a refused binding leaves no client"
+    );
+
+    // Two IPv4 sockets are ambiguous: the port is refused, never guessed.
+    let mut dual = lab(&[
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)),
+    ]);
+    assert!(matches!(
+        dual.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+        Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))
+    ));
+    assert!(dual.port_mapping.is_none());
+}
+
+#[test]
+fn a_tcp_only_or_non_member_node_is_refused() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    node.require_tcp();
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
+    ));
+    assert!(node.port_mapping.is_none());
+
+    // An unmanaged Node still needs its own current Trust membership.
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let id = node.id();
+    node.revoke_member(id, WALL, 0);
+    assert!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+            .is_err(),
+        "a Node that is not a current Trust member is refused"
+    );
+    assert!(node.port_mapping.is_none());
+}
+
+#[test]
+fn a_new_enable_never_reuses_the_previous_generation() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+        .expect("enabled");
+    let first = node.port_mapping.as_ref().expect("state").generation;
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("stopped");
+    assert!(node.port_mapping.is_none());
+
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+        .expect("enabled again");
+    let second = node.port_mapping.as_ref().expect("state").generation;
+    assert!(
+        second > first,
+        "a reused generation would let an old observation pass as current"
+    );
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("stopped");
+}
+
+#[test]
+fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
+    let runtime = test_runtime();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .expect("enabled");
+
+    // This thread holds no Tokio context, so the backend's stop deadline is unavailable.
+    let mut closing = Box::pin(node.disable_port_mapping());
+    assert!(matches!(
+        poll_once(&mut closing),
+        Poll::Ready(Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME")))
+    ));
+    drop(closing);
+    assert!(
+        node.port_mapping.is_some(),
+        "a refused stop changes nothing"
+    );
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("stopped");
+}
+
+#[test]
+fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let binds = [SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let mut node = managed(&binds, true, PERMANENT, true);
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+        .expect("a confirmed allow enables the mapping");
+    assert!(node.port_mapping.as_ref().expect("state").published);
+
+    // The authorization is still confirmed, but its projection is not: publication and the
+    // generation go, while the lease a confirmed policy already owns stays. Nothing here is
+    // authorized by the unconfirmed projection itself.
+    {
+        let view = node.management_view.as_mut().expect("view");
+        view.routes_required = true;
+        view.routes_version = 0;
+    }
+    assert!(
+        node.management_ready(),
+        "the configuration is still confirmed"
+    );
+    node.poll(WALL, 0).expect("poll");
+    {
+        let state = node.port_mapping.as_ref().expect("state");
+        assert!(!state.published, "nothing unconfirmed is published");
+        assert!(!state.disabled, "a pending window is not a permanent stop");
+        assert_eq!(
+            state.generation, 2,
+            "the withdrawn generation cannot be reused"
+        );
+    }
+    assert!(node.port_mapping_observation().is_none());
+    assert!(
+        matches!(
+            node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+            Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+        ),
+        "a suspended slot is active, not a cleanup candidate"
+    );
+
+    // The same confirmed allow is projected again: publication resumes without touching the lease.
+    node.management_view.as_mut().expect("view").routes_version = 1;
+    node.poll(WALL, 1_000).expect("poll");
+    {
+        let state = node.port_mapping.as_ref().expect("state");
+        assert!(state.published && !state.disabled);
+        assert_eq!(state.generation, 2, "resuming keeps the newer generation");
+    }
+
+    // A stale route projection cannot conceal a deny in the confirmed configuration.
+    let deny = policy_state(&node, false, PERMANENT, true);
+    {
+        let view = node.management_view.as_mut().expect("view");
+        view.state = Arc::new(deny);
+        view.routes_version = 0;
+    }
+    node.poll(WALL, 2_000).expect("poll");
+    {
+        let state = node.port_mapping.as_ref().expect("state");
+        assert!(state.disabled, "a confirmed deny stops the mapping");
+        assert_eq!(state.generation, 3);
+    }
+    assert!(node.port_mapping_observation().is_none());
+    assert!(
+        matches!(
+            node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+            Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+        ),
+        "a stopped client is never revived"
+    );
+
+    // Nor is it revived by a later allow.
+    let allow = policy_state(&node, true, PERMANENT, true);
+    {
+        let view = node.management_view.as_mut().expect("view");
+        view.state = Arc::new(allow);
+        view.routes_version = 1;
+    }
+    node.poll(WALL, 3_000).expect("poll");
+    assert!(!node.port_mapping.as_ref().expect("state").published);
+    assert!(node.port_mapping_observation().is_none());
+
+    let withdrawn = node.port_mapping.as_ref().expect("state").generation;
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("stopped");
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+        .expect("an explicit new start after cleanup");
+    assert!(node.port_mapping.as_ref().expect("state").generation > withdrawn);
+    runtime
+        .block_on(async { node.disable_port_mapping().await })
+        .expect("stopped again");
+}
+
+#[test]
+fn an_absent_or_expired_policy_is_refused() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let binds = [SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+
+    // A current member without any connectivity policy is denied by default.
+    let mut node = managed(&binds, true, PERMANENT, false);
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+    ));
+    assert!(node.port_mapping.is_none());
+
+    // A member whose term already ended cannot carry a policy, whatever its policy said.
+    let mut node = lab(&binds);
+    let state = policy_state(&node, true, WALL + 1, true);
+    let view = view(&node, state, true, WALL + 5);
+    node.management_view = Some(view);
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
+        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+    ));
+    assert!(node.port_mapping.is_none());
+}

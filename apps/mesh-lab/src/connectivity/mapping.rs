@@ -1,0 +1,379 @@
+//! UDP port mapping of this Node's own bound socket.
+//!
+//! Only the actual tuple of one already bound IPv4 socket is handed to the backend; a mapping
+//! answer is a fact about that tuple, never a reachability proof, a route, a Label or a hint. The
+//! backend owns its service, its socket and its renewal; a poll only re-reads local authority, the
+//! original tuple and the latest published value without any IO, await or join.
+use crate::Node;
+use mesh_core::{Error, Result, transport::NetScope};
+use portmapper::{Client, Config, GatewayBinding, MappingInfo, MappingProtocol};
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    num::NonZeroU16,
+    time::Duration,
+};
+
+/// Latest mapping facts of one exact local socket tuple.
+///
+/// It carries the binding and the generation it came from, so a value from an earlier
+/// authorization can never be read as a current, verified or reachable transport.
+#[derive(Clone, Debug)]
+pub struct MappingObservation {
+    /// Local generation of this slot; it advances whenever publication is withdrawn.
+    pub generation: u64,
+    /// Index of the Node socket the mapping was requested for.
+    pub socket: usize,
+    /// Trusted egress the backend was pinned to.
+    pub binding: GatewayBinding,
+    /// Actual local port the backend was asked to map.
+    pub local: SocketAddrV4,
+    /// External port the gateway granted, never replaced by the local one.
+    pub external: SocketAddrV4,
+    /// Protocol that answered; `None` when the backend did not report one.
+    pub protocol: Option<MappingProtocol>,
+    /// Granted lease, `None` when the router did not report one.
+    pub lease: Option<Duration>,
+    /// A mapping answer is not a reachability proof, so this type has no "reachable" value.
+    pub reachable: Reachability,
+}
+
+/// Reachability of a mapping, which an observation never establishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reachability {
+    Unknown,
+}
+
+/// One bound client, its exact tuple and what it last published.
+pub(crate) struct PortMapping {
+    /// Kept until `Client::shutdown` confirms the teardown, so ownership survives cancellation.
+    client: Option<Client>,
+    info: tokio::sync::watch::Receiver<Option<MappingInfo>>,
+    binding: GatewayBinding,
+    socket: usize,
+    local: SocketAddrV4,
+    generation: u64,
+    /// Publication eligibility of this generation; withdrawn before any control signal.
+    published: bool,
+    /// A deactivated slot never republishes, and its stopped client is never revived.
+    disabled: bool,
+    /// Member term of the last durably confirmed allow, which bounds a suspended window.
+    confirmed: Option<u64>,
+    observation: Option<MappingObservation>,
+}
+
+/// What the durable configuration says about this Node's mapping right now.
+enum Policy {
+    /// A confirmed configuration allows it; `member_expires` bounds a later suspended window.
+    Allow { member_expires: u64 },
+    /// Nothing can be confirmed right now, so only a previous allow may still be in force.
+    Pending { wall: u64 },
+}
+
+impl PortMapping {
+    /// Withdraws the publication of this generation without giving up a lease a confirmed policy
+    /// already produced; a later confirmed allow may publish again under the next generation.
+    fn suspend(&mut self) {
+        if !self.published {
+            return;
+        }
+        self.published = false;
+        self.observation = None;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
+    fn stop(&mut self) {
+        if self.disabled {
+            return;
+        }
+        self.published = false;
+        self.observation = None;
+        self.disabled = true;
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// Copies the latest backend value of this tuple. A released slot or another tuple publishes
+    /// nothing; no lease, port or protocol is invented here.
+    fn refresh(&mut self) {
+        if !self.published {
+            return;
+        }
+        let latest = self.info.borrow_and_update().clone();
+        self.observation = match latest {
+            Some(info) if info.local == self.local => Some(MappingObservation {
+                generation: self.generation,
+                socket: self.socket,
+                binding: self.binding.clone(),
+                local: info.local,
+                external: info.external,
+                protocol: Some(info.protocol),
+                lease: info.lease,
+                reachable: Reachability::Unknown,
+            }),
+            _ => None,
+        };
+    }
+}
+
+impl Node {
+    /// Requests UDP port mapping for this Node's single actual IPv4 socket.
+    ///
+    /// The port is never a caller argument: exactly one already bound IPv4 socket must exist, and
+    /// the backend receives only that socket's actual port, pinned to `binding`. Managed Nodes need
+    /// a currently valid, durable connectivity policy that allows mapping; a policy never grants
+    /// membership, data, relay or admin. `Native` permits and `ControlledPublic` stay refused, and
+    /// an unconfirmed in-flight commit may not create a new lease.
+    ///
+    /// Needs the handle of the runtime that drives this Node, so the backend's service runs on it.
+    /// Only the out-of-band client is created here; nothing is awaited and no thread is started.
+    pub fn enable_port_mapping(
+        &mut self,
+        binding: GatewayBinding,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        if let Some(state) = &self.port_mapping {
+            return Err(Error::Invalid(if state.disabled {
+                // A stopped client may still be owned here; enable never revives it.
+                "PORT_MAPPING_CLEANUP_PENDING"
+            } else {
+                "PORT_MAPPING_ALREADY_ACTIVE"
+            }));
+        }
+        self.port_mapping_scope()?;
+        self.trust.member(&self.id())?;
+        let member_expires = match self.port_mapping_policy(0)? {
+            Policy::Allow { member_expires } => member_expires,
+            // No confirmed authority, so no new lease may be requested for a candidate.
+            Policy::Pending { .. } => return Err(Error::Invalid("PORT_MAPPING_POLICY_PENDING")),
+        };
+        let (socket, local) = self.port_mapping_socket(&binding)?;
+        let port = NonZeroU16::new(local.port()).ok_or(Error::Invalid("PORT_MAPPING_BAD_PORT"))?;
+        let generation = self
+            .port_mapping_serial
+            .checked_add(1)
+            .ok_or(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))?;
+        let _entered = handle.enter();
+        let client = Client::new_bound(Config::default(), binding.clone())
+            .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
+        let info = client.watch_mapping_info();
+        client.update_local_port(port);
+        self.port_mapping_serial = generation;
+        self.port_mapping = Some(PortMapping {
+            client: Some(client),
+            info,
+            binding,
+            socket,
+            local,
+            generation,
+            published: true,
+            disabled: false,
+            confirmed: Some(member_expires),
+            observation: None,
+        });
+        Ok(())
+    }
+
+    /// The latest observation of this Node's mapping slot, if one is still publishable.
+    pub fn port_mapping_observation(&self) -> Option<MappingObservation> {
+        let state = self.port_mapping.as_ref()?;
+        if !state.published {
+            return None;
+        }
+        state.observation.clone()
+    }
+
+    /// Releases the mapping and ends the backend service.
+    ///
+    /// Publication is withdrawn first, then the out-of-band control drops the mapping, and only
+    /// then is the service stopped, so a stopped slot is final and never revives on a later allow.
+    /// The client stays owned by this Node across the await, so a cancelled call keeps a retryable
+    /// slot instead of detaching the service.
+    ///
+    /// Outside a Tokio runtime nothing is stopped and `PORT_MAPPING_NO_RUNTIME` is returned instead
+    /// of panicking. A failed stop keeps the slot disabled: the stopped client is never revived,
+    /// enable reports `PORT_MAPPING_CLEANUP_PENDING`, and a retry cannot be confirmed either because
+    /// the backend folds every stop failure into one error. The only documented recovery is to
+    /// rebuild the Node.
+    pub async fn disable_port_mapping(&mut self) -> Result<()> {
+        if self.port_mapping.is_none() {
+            return Ok(());
+        }
+        // The backend's own stop deadline is a Tokio timer, so an absent runtime is an error.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME"));
+        }
+        let client = {
+            let state = self.port_mapping.as_mut().expect("checked");
+            state.stop();
+            self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+            if let Some(client) = &state.client {
+                client.deactivate();
+            }
+            state.client.clone()
+        };
+        let Some(client) = client else {
+            self.port_mapping = None;
+            return Ok(());
+        };
+        match client.shutdown().await {
+            Ok(()) => {
+                self.port_mapping = None;
+                Ok(())
+            }
+            Err(_) => Err(Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED")),
+        }
+    }
+
+    /// Per-tick re-read: authority, the original tuple and TCP-only mode. A lost authority withdraws
+    /// the local observation and the publication of this generation before the backend is released;
+    /// an ordinary durable commit in flight only suspends publication and keeps the lease a
+    /// confirmed policy already owns. No Session, Counter, Path or Label is touched, nothing is
+    /// awaited and no mapping IO happens here.
+    pub(crate) fn port_mapping_tick(&mut self, now: u64) {
+        let Some(state) = self.port_mapping.as_ref() else {
+            return;
+        };
+        if state.disabled {
+            return;
+        }
+        let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
+        let tuple = self
+            .sockets
+            .get(socket)
+            .and_then(|socket| socket.local_addr().ok());
+        let retained = tuple == Some(SocketAddr::V4(local))
+            && self.port_mapping_scope().is_ok()
+            && self.trust.member(&self.id()).is_ok();
+        if !retained {
+            // Another tuple, a closed scope or a lost membership: nothing keeps the old lease.
+            self.port_mapping_stop();
+            return;
+        }
+        match self.port_mapping_policy(now) {
+            Ok(Policy::Allow { member_expires }) => {
+                let state = self.port_mapping.as_mut().expect("checked");
+                state.confirmed = Some(member_expires);
+                state.published = true;
+                state.refresh();
+            }
+            // Nothing is confirmed right now, so no observation and no publication survives. The
+            // lease stays with the backend only while the previous allow still covers this
+            // window; nothing here is authorized by the unconfirmed candidate itself.
+            Ok(Policy::Pending { wall }) => {
+                if confirmed.is_some_and(|expires| wall < expires) {
+                    let state = self.port_mapping.as_mut().expect("checked");
+                    state.suspend();
+                    self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+                } else {
+                    self.port_mapping_stop();
+                }
+            }
+            Err(_) => self.port_mapping_stop(),
+        }
+    }
+
+    /// Withdraws the publication of this generation, then asks the backend to release the mapping.
+    /// The slot stays disabled, so a later allow cannot revive it.
+    fn port_mapping_stop(&mut self) {
+        let Some(state) = self.port_mapping.as_mut() else {
+            return;
+        };
+        state.stop();
+        self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+        if let Some(client) = &state.client {
+            client.deactivate();
+        }
+    }
+
+    /// The local preconditions of a mapping: an explicit lab scope with per-packet HopAuth and
+    /// neither a Native permit nor a TCP-only fallback.
+    fn port_mapping_scope(&self) -> Result<()> {
+        if self.native.is_some() || matches!(self.scope, NetScope::ControlledPublic) {
+            return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
+        }
+        if !self.require_hop_auth {
+            return Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"));
+        }
+        if self.tcp_only {
+            return Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"));
+        }
+        if !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
+            return Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED"));
+        }
+        Ok(())
+    }
+
+    /// The managed gate: only a healthy, durably confirmed configuration allows mapping, only a
+    /// current member has a policy, and an absent policy denies. `Policy::Pending` is the one
+    /// temporary answer: an ordinary durable commit is in flight, or an authorization that is still
+    /// confirmed has no confirmed projection yet. It never authorizes anything by itself.
+    fn port_mapping_policy(&self, now: u64) -> Result<Policy> {
+        if self.management_view.is_none() && self.management_plane.is_none() {
+            return Ok(Policy::Allow {
+                member_expires: u64::MAX,
+            });
+        }
+        let view = self
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+        // Never a wall-clock zero fallback: an expired member would then still read as active.
+        let wall = view.wall_at(Some(now));
+        // A pending projection must never hide a deny in the last durable state.
+        let state = &view.state;
+        if state.is_unavailable() {
+            return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+        }
+        let member = state
+            .member(&self.id(), wall)
+            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))?;
+        let policy = state
+            .connectivity_policy(&self.id(), wall)
+            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))?;
+        if !policy.mapping_allow {
+            return Err(Error::Invalid("PORT_MAPPING_POLICY_DENIED"));
+        }
+        if !view.active() {
+            if self.management_ready() || self.management_pending() {
+                return Ok(Policy::Pending { wall });
+            }
+            return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+        }
+        self.authorized_config()
+            .map_err(|_| Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+        Ok(Policy::Allow {
+            member_expires: member.expires,
+        })
+    }
+
+    /// The one actual IPv4 socket this mapping belongs to. Two IPv4 sockets are ambiguous, so the
+    /// port is refused instead of guessed, and the address must be the binding's own egress.
+    fn port_mapping_socket(&self, binding: &GatewayBinding) -> Result<(usize, SocketAddrV4)> {
+        if binding.local_addr.is_unspecified() || binding.interface.is_empty() {
+            return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+        }
+        let mut candidates = Vec::new();
+        for (index, socket) in self.sockets.iter().enumerate() {
+            let local = match socket.local_addr()? {
+                SocketAddr::V4(local) => local,
+                SocketAddr::V6(_) => continue,
+            };
+            if local.port() == 0 || local.ip().is_unspecified() {
+                return Err(Error::Invalid("PORT_MAPPING_BAD_PORT"));
+            }
+            candidates.push((index, local));
+        }
+        let (index, local) = match candidates.as_slice() {
+            [(index, local)] => (*index, *local),
+            _ => return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS")),
+        };
+        if *local.ip() != binding.local_addr {
+            return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
+        }
+        Ok((index, local))
+    }
+}
+
+#[cfg(test)]
+#[path = "mapping_tests.rs"]
+mod tests;

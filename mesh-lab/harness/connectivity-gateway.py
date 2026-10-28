@@ -22,6 +22,9 @@ def interrupt(*_):
 
 def main():
     signal.signal(signal.SIGTERM, interrupt)
+    protocols = sys.argv[1:] or ['nat-pmp', 'pcp', 'upnp', 'node']
+    if any(value not in {'nat-pmp', 'pcp', 'upnp', 'node'} for value in protocols):
+        raise ValueError('UNKNOWN_GATEWAY_TEST_PROTOCOL')
     f = fixture_module
     fixture = f.Fixture()
     client_holder = None
@@ -96,7 +99,7 @@ else:raise RuntimeError('real miniupnpd did not answer within 4 seconds')
             report['probe'] = json.loads(result.stdout)
             report['node_socket_mappings'] = []
             artifact = BUILD_ROOT / 'debug/connectivity-node-gateway-probe'
-            for protocol in ['nat-pmp', 'pcp', 'upnp']:
+            for protocol in protocols:
                 result = f.ns(client_holder['pid'], [
                     'env', f'BEE_CONNECTIVITY_FIXTURE_NETNS=net:[{client_holder["inode"]}]',
                     str(artifact), protocol, client, gateway, f.IF_A,

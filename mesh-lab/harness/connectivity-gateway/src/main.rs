@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("EXPECTED_PROTOCOL_LOCAL_GATEWAY_INTERFACE".into());
     }
     let protocol = &args[0];
-    if !matches!(protocol.as_str(), "pcp" | "nat-pmp" | "upnp") {
+    if !matches!(protocol.as_str(), "pcp" | "nat-pmp" | "upnp" | "node") {
         return Err("BAD_PROTOCOL".into());
     }
     let local: Ipv4Addr = args[1].parse()?;
@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let identity = Identity::generate()?;
     let mut trust = Trust::new([0x6a; 32]);
     trust.add(identity.public(), false, true);
-    let node = Node::bind_in_scope(
+    let mut node = Node::bind_in_scope(
         identity,
         trust,
         &[SocketAddr::new(IpAddr::V4(local), 0)],
@@ -50,6 +50,54 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let actual = node.addresses()?[0];
     let mesh_port = NonZeroU16::new(actual.port()).ok_or("NODE_SOCKET_NOT_BOUND")?;
+    if protocol == "node" {
+        node.enable_port_mapping(
+            GatewayBinding {
+                local_addr: local,
+                gateway_addr: gateway,
+                interface: args[3].clone(),
+            },
+            &tokio::runtime::Handle::current(),
+        )?;
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                node.poll(
+                    wall.saturating_add(started.elapsed().as_secs()),
+                    started.elapsed().as_millis() as u64,
+                )?;
+                if let Some(mapping) = node.port_mapping_observation() {
+                    return Ok::<_, mesh_core::Error>(mapping);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let shutdown = node.disable_port_mapping().await;
+        let mapping = result??;
+        shutdown?;
+        if SocketAddr::V4(mapping.local) != actual || node.port_mapping_observation().is_some() {
+            return Err("NODE_LIFECYCLE_OR_SOCKET_MISMATCH".into());
+        }
+        println!(
+            "{}",
+            json!({
+                "status": "PASS_NODE_LIFECYCLE_COMPONENT", "requested_protocol": protocol,
+                "actual_protocol": format!("{:?}", mapping.protocol),
+                "mesh_socket_bound": true, "mesh_protocol_tested": false,
+                "node_lifecycle_tested": true, "local": actual.to_string(),
+                "external": mapping.external.to_string(),
+                "lease_seconds": mapping.lease.map(|value| value.as_secs()),
+                "reachability": "unknown", "generation": mapping.generation,
+                "shutdown_confirmed": true, "observation_cleared": true,
+                "public_deployment_allowed": false, "controlled_public_relay_test_allowed": false,
+            })
+        );
+        return Ok(());
+    }
     let client = Client::new_bound(
         Config {
             enable_upnp: protocol == "upnp",

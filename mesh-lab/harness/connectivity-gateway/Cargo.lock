@@ -1296,14 +1296,18 @@ dependencies = [
 name = "mesh-lab"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "libc",
  "mesh-core",
  "mesh-path",
  "mesh-wire",
  "mimalloc",
+ "portmapper",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

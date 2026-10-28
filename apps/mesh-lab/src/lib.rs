@@ -363,6 +363,11 @@ pub struct Node {
     enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     service_plane: Option<service::Plane>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    port_mapping: Option<connectivity::mapping::PortMapping>,
+    /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
+    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    port_mapping_serial: u64,
     identity: Identity,
     trust: Trust,
     limits: Limits,
@@ -559,6 +564,10 @@ impl Node {
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            port_mapping: None,
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            port_mapping_serial: 0,
             identity,
             trust,
             admission: Admission::new(&limits),
@@ -2893,6 +2902,9 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        // Re-reads local mapping authority only; the backend owns all mapping IO and renewal.
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        self.port_mapping_tick(now);
         if let Some(view) = &mut self.management_view {
             let version = view.version.load(std::sync::atomic::Ordering::Acquire);
             if !view.active() || version != view.transport_version {
