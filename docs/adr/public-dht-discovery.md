@@ -33,7 +33,7 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 1. **DHT 只提供不可信地址提示。** 提示不带 `NodeId`，不得创建候选表之外的授权事实，不写 `configured`，不改变任何已验证路径；感知不到提示也不影响既有 Session。
 2. **身份只走既有认证。** 提示地址与预先信任的种子身份进行有界组合尝试；对应关系必须通过 Cookie、身份+Noise、READY 及成员/ACL 校验，不能由 DHT 声称。不能先使用需要认证上下文的 rebind probe；已落地的组合拨号入口是 `Node::begin_discovered_neighbor(peer, address, wall, now)`（未知身份拒绝，新地址零 deadline）。
 3. **不复用受信主机准入。** 既有 `add_bootstrap`/`admit_member_ticket`/`add_peer`/`seed_bootstrap` 对**可信本地输入**（操作员钉住的邀请或受保护配置）保持原语义，不因本扩展被重新定义为漏洞；DHT 输入不接入这些入口，也不占用 `Directory` 的签名 `sequence` 空间。
-4. **可信种子身份来自邀请/受保护配置。** 宿主配置最多 `MAX_POLL_SEEDS = 4` 个当前可信种子身份，每个地址不携带身份；地址候选与种子尝试共用同一组合上限（沿用 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`、每 hint 3 次尝试的既有预算，不新开第二条拨号预算）。受保护可信 seed 的配置读取入口仍待 D3/D4。
+4. **可信种子身份来自邀请/受保护配置。** 宿主配置最多 `MAX_POLL_SEEDS = 4` 个当前可信种子身份，每个地址不携带身份；地址候选与种子尝试共用同一组合上限（沿用 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`、每 hint 3 次尝试的既有预算，不新开第二条拨号预算）。受保护可信 seed 的宿主 API 已在 D4 提供（见下文，已限定验收），不等于 D3 自动公告已集成。
 5. **公告条件严格。** 只在同时满足：已通过验证的映射外网 tuple（可达验证）、DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 一致、`Some(external_mesh_port)` 而非 `implied_port`、用户/策略允许公告、该节点被标记 `discoverable`（≠ relay/admin）；任一不满足即不公告并记录原因，不写"公告成功"。策略面只有 `dht_allow = Announce` 构成公告许可，`Lookup` 与 `Off` 都不足；不把"不等于 `Off`"当成可公告。
 6. **不充当公共 DHT 路由服务器。** 普通节点可只查询，但必须同时禁止自动成为服务端；后续适配必须显式使用已审核的 `client_only()`，不能误用原始 Adaptive 默认。资源审计、集成及实验许可未完成前不启用公共查询或公告。
 7. **门闩。** 默认关闭；`compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询/公告，除非另行授权；**私有 DHT testnet 与隔离网关必须可以在显式 fixture 授权下测试**（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"）。`PUBLIC_DEPLOYMENT_ALLOWED = false` 不改。
@@ -79,6 +79,82 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 - 无界通道的积压上限尚未证明：库内查询累积/取消/退出已由[actor 证据](../evidence/connectivity/actor-lifecycle/result.json)限定验收，完整峰值容量仍需矩阵支撑。
 - 版本/API 漂移：8.0.1 已固定到 `vendor/` 与 lockfile；供应链漏洞扫描仍未做。
 
+## D4：受保护可信种子（实现，限定验收）
+
+本地显式可选入口是 `connectivity::DiscoverySeeds::{create, load}` 和
+`Node::enable_discovery_with_seeds(seeds, config, runtime, wall, now)`。
+`NetworkName` 只作宿主自己的显示别名，不参与绑定、派生、授权或文件定位。
+这里提供宿主 Rust API，不新增 CLI、运行时或常驻读取任务，也不自动扫描配置目录。
+
+### 格式与文件边界
+
+独立 `MST1` v1 文件为：`MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189] || checksum[32]`。
+`count` 只能为 1–4，因此总长严格为 290、479、668 或 857 字节；没有可变票据长度。
+checksum 是 `SHA256("mesh-discovery-seeds-v1\0" || checksum 前的全部字节)`，用于完整性检测，不替代 Authority 签名。
+拒绝错误网络/宿主、重复 subject、自身、revoked、损坏、尾随及超限输入；票据结构复用既有 `Ticket::decode`。
+不存 Mesh IP、管理权限、TUN/VIP、名字或新的身份；`MDS1` 的 100B 编码、MTK1、Control/DATA、22B hint 与 Noise ABI 均不改。
+
+文件保护直接复用 `secret.rs` 的 `private`、`check_private_file`、`open_lock`、`Temp` 和目录 fsync：
+0600、当前有效 UID、普通文件、`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`、安全父目录以及稳定 `.lock` sidecar。
+创建在受保护临时 inode 写完并 fsync 后，以硬链接原子发布且不覆盖已有路径，再 fsync 目录；文件系统不支持时直接报错，不降级。
+加载只读取已有文件，并持锁至集合被消费或丢弃；缺失或损坏不自动创建、修复或退回无保护模式。
+这是一次性启动快照：启用后不轮询文件，修改文件不会动态替换已启用种子。
+
+### 最小宿主用法
+
+前提：宿主已通过原有 `Node::bind_member` 持有自己的合法 credential 和 pinned roots，
+操作员已从可信邀请渠道选择 1–4 张既有编码票据，并准备好当前 UID 所有、不可被组/其他用户写入的私有父目录。
+票据不要来自 DHT，也不要打印票据、secret 或派生 key。以下函数可由宿主配置入口直接调用：
+
+```rust
+use mesh_core::{NetworkId, NodeId, Result, membership::Ticket};
+use crate::{Node, connectivity::{DiscoverySeeds, discovery::Config}};
+use std::path::Path;
+
+// Provision once, outside the polling loop. encoded comes from operator-selected invitations.
+fn create_seed_file(
+    path: &Path, network: NetworkId, host: NodeId, encoded: &[Vec<u8>],
+) -> Result<()> {
+    let tickets = encoded.iter().map(|bytes| Ticket::decode(bytes))
+        .collect::<Result<Vec<_>>>()?;
+    drop(DiscoverySeeds::create(path, network, host, &tickets)?);
+    Ok(())
+}
+
+// Startup only: network is the raw id already used by this member's credential.
+fn enable_from_seed_file(
+    node: &mut Node, path: &Path, network: NetworkId, config: Config,
+    runtime: &tokio::runtime::Handle, wall: u64, now: u64,
+) -> Result<()> {
+    let seeds = DiscoverySeeds::load(path, network, node.id())?;
+    node.enable_discovery_with_seeds(seeds, config, runtime, wall, now)
+}
+```
+
+`load` 是同步启动期文件 IO，必须在 `Node::poll` 外调用；需要避免阻塞异步调用者时，
+调用者可用自己已有的 `Handle::spawn_blocking` 一次性加载集合，返回后再借用 Node 应用，不另建 runtime。
+`config` 沿用宿主原有 `discovery::Config`（包括独立 `secret` 路径、显式私有 DHT routers 及后续公告选项），
+入口只替换 `seeds`，不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
+默认关闭、实验 scope 及公共部署禁止策略保持原样；文件错误返回给宿主，不应因此关闭独立健康通信。
+
+应用时在 cloned `Members` 上完整预检全部票据，再逐张走原 `Node::admit_member_ticket`，最后调用原 `enable_discovery`。
+预检提取并复用原有验票步骤，重验 roots/签名、有效期、revision/conflict、成员容量和本地 deny；
+自身须为当前成员，managed 网络还须经 `authorized_config` 的当前成员视图与原 discovery policy gate。
+不把诊断 `management_state` 当授权，不直接写 `trust.add`，不预建 Peer/Path/Session。
+任一预检失败不写成员、不启 DHT；若逐张持久化期间发生 IO/授权存储容量故障，之前已合法授权的成员可能保留，
+但不会启动 DHT，也不会留下未授权种子。这里不是新的跨票据磁盘事务，不回滚/重建原授权库。
+
+### 回归入口与明确缺口
+
+`connectivity::join_tests::protected_seeds`（`connectivity/seed_tests.rs`）新增：严格格式/权限/锁/符号链接/FIFO拒绝、
+批预检拒绝错误签名/roots/过期/deny/revision、应用时宿主绑定、managed 空提交视图不因本地票据获得成员授权、无远端信任起步的私有 Testnet → 真实 worker lookup →
+Cookie/签名/Noise/READY → Session/Path → DATA、同 key 陌生 tuple/错 key 负对照，以及坏文件后 Bootstrap/Relay/Session 继续 DATA。
+保留全部原 `secret_tests` 和既有 join/discovery 测试。该入口已在 `connectivity-dht` 下实跑：新增 6 项 6/6（其中 managed 授权拒绝单项 1/1 属子集，不重复累加），既有 join 2/2、secret 6/6、discovery 13/13 回归通过，默认/connectivity/DHT 的 check、`clippy -D warnings`、build 与 `fmt` 全过，见[修复后证据](../evidence/connectivity/d4-seeds/002/result.json)。
+旧 5/1 记录与 42 项回归仍作为历史保留，不抹除那次失败。该证据只覆盖 loopback 与私有 Testnet 的认证→DATA 链路，不证明公共 DHT、真实 NAT/双 WAN 或跨票据事务。
+
+私有 Testnet 测试由现有 `DhtBackend` 显式公告 B 的真实 UDP tuple；未声称覆盖 D3 自动 publisher、公共 DHT、真实 NAT 或双 WAN。
+D1/D3 独立 lane 的安全门闩与公告整合仍需父代理合并后复核，尤其是共享 `enable_discovery` 启动校验提取处。
+
 ## 未冻结 / 开放项
 
-已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码。仍开放：公告资格标记的存储位置与宿主接线、受保护可信 seed 的配置入口、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮矩阵（D3–D5）。
+已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码。仍开放：公告资格标记的存储位置与宿主接线、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮矩阵（D3–D5）。

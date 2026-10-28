@@ -11,7 +11,7 @@ mod secret;
 #[cfg(all(test, feature = "connectivity"))]
 mod secret_tests;
 #[cfg(feature = "connectivity")]
-pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret};
+pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds};
 
 #[cfg(feature = "connectivity-dht")]
 pub mod dht;

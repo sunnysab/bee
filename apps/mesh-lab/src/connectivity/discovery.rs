@@ -12,7 +12,7 @@
 //! waits for the SDK's blocking join. Automatic announcement is deliberately absent: the local
 //! verified reachable mapping it would need is not integrated yet.
 use super::{
-    DiscoverySecret,
+    DiscoverySecret, DiscoverySeeds,
     dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS},
 };
 use crate::{Bucket, Node};
@@ -813,6 +813,63 @@ fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Node {
+    /// Applies operator-selected protected tickets, then uses the ordinary discovery entry point.
+    /// `DiscoverySeeds::load` must have run outside polling; this call reads no seed file.
+    /// All tickets are preflighted before admission. A durable admission failure can retain earlier
+    /// valid admissions, but never starts a worker or creates an endpoint, Session or Path.
+    pub fn enable_discovery_with_seeds(
+        &mut self,
+        seeds: DiscoverySeeds,
+        mut config: Config,
+        runtime: &tokio::runtime::Handle,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if seeds.network != self.trust.network || seeds.owner != self.id() {
+            return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+        }
+        let state = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        state.authorization.ensure_healthy()?;
+        state.members.get(&self.id(), wall, now)?;
+        let mut staged = state.members.clone();
+        let mut ids = Vec::with_capacity(seeds.tickets.len());
+        for ticket in &seeds.tickets {
+            let id = mesh_core::identity::node_id(&ticket.claims.subject);
+            state.preflight_member_ticket(
+                ticket,
+                &mut staged,
+                self.trust.members.contains_key(&id),
+                wall,
+                now,
+            )?;
+            staged.get(&id, wall, now)?;
+            ids.push(id);
+        }
+        config.seeds = ids;
+        // Managed permission must come from the current enforcing view, never diagnostics.
+        if self.management_plane.is_some() || self.management_view.is_some() {
+            let view = self.authorized_config()?;
+            let at = self
+                .management_view
+                .as_ref()
+                .map_or(wall, |view| view.wall_at(Some(now)).max(wall));
+            for id in std::iter::once(self.id()).chain(config.seeds.iter().copied()) {
+                if view.member(&id, at).is_none() {
+                    return Err(Error::Invalid("NOT_AUTHORIZED"));
+                }
+            }
+        }
+        self.reap_discovery();
+        self.validate_discovery_start(&config, &staged.trust(wall, now))?;
+        for ticket in seeds.tickets.iter().cloned() {
+            self.admit_member_ticket(ticket, wall, now)?;
+        }
+        self.enable_discovery(config, runtime)
+    }
+
     /// Start the default-off worker on the caller's runtime handle.
     ///
     /// Refused unless the Node is a real HopAuth member bound to exactly one IPv4 listener in an
@@ -825,6 +882,14 @@ impl Node {
         runtime: &tokio::runtime::Handle,
     ) -> Result<()> {
         self.reap_discovery();
+        let local = self.validate_discovery_start(&config, &self.trust)?;
+        let network = self.trust.network;
+        let scope = self.scope;
+        self.discovery = Some(Discovery::start(config, local, network, scope, runtime));
+        Ok(())
+    }
+
+    fn validate_discovery_start(&self, config: &Config, trust: &Trust) -> Result<Ipv4Addr> {
         if self.discovery.is_some() {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
@@ -844,15 +909,12 @@ impl Node {
         }
         // The actual unique IPv4 local address decides the DHT bind; there is no port parameter.
         let local = self.discovery_local_v4()?;
-        config.validate(&self.trust, self.id())?;
+        config.validate(trust, self.id())?;
         let at = self.management_view.as_ref().map_or(0, |view| view.now);
         if !self.discovery_permitted(at) {
             return Err(Error::Invalid("DISCOVERY_POLICY_DENIED"));
         }
-        let network = self.trust.network;
-        let scope = self.scope;
-        self.discovery = Some(Discovery::start(config, local, network, scope, runtime));
-        Ok(())
+        Ok(local)
     }
 
     /// Signal the worker and hand back a ticket that owns only the SDK and worker handles.

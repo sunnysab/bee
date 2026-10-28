@@ -6,6 +6,8 @@
 //! decision, and no address observation writes `configured`, creates a member or grants a Hop key,
 //! Session, Path or business permission. All fixture values are public dummies.
 use super::{DiscoverySecret, dht::DhtBackend};
+#[path = "seed_tests.rs"]
+mod protected_seeds;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session},

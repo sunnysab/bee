@@ -33,6 +33,32 @@ pub(crate) struct Enrollment {
     pub(crate) controller: crate::controller::State,
 }
 
+impl Enrollment {
+    /// Admission's side-effect-free checks, also used to stage a complete local seed batch.
+    pub(crate) fn preflight_member_ticket(
+        &self,
+        ticket: &Ticket,
+        next: &mut Members,
+        prior: bool,
+        wall: u64,
+        now: u64,
+    ) -> Result<(bool, bool)> {
+        self.authorization.check_ticket(ticket)?;
+        self.autonomy.check_ticket(ticket)?;
+        if self.authorization.denied(ticket) && !ticket.claims.revoked {
+            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+        }
+        let pending = self.authorization.pending_proof(ticket);
+        let changed = next.apply(ticket.clone(), wall, now)?;
+        let id = mesh_core::identity::node_id(&ticket.claims.subject);
+        let active = next.get(&id, wall, now).is_ok();
+        if active && !changed && !prior && !pending {
+            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+        }
+        Ok((changed, active))
+    }
+}
+
 impl Node {
     /// Creates a fresh opt-in member from an offline grant; no peer list or label is injected.
     pub fn bind_member(
@@ -202,18 +228,9 @@ impl Node {
             .enrollment
             .as_mut()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        state.authorization.check_ticket(&ticket)?;
-        state.autonomy.check_ticket(&ticket)?;
-        if state.authorization.denied(&ticket) && !ticket.claims.revoked {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
-        }
-        let pending = state.authorization.pending_proof(&ticket);
         let mut next = state.members.clone();
-        let changed = next.apply(ticket.clone(), wall, now)?;
-        let active = next.get(&id, wall, now).is_ok();
-        if active && !changed && !prior && !pending {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
-        }
+        let (changed, active) =
+            state.preflight_member_ticket(&ticket, &mut next, prior, wall, now)?;
         state
             .authorization
             .remember(ticket.clone(), true, active, false)?;

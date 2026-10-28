@@ -1,9 +1,14 @@
-//! Protected discovery secret (ADR C4): one 100-byte record and the 20-byte keys derived from it.
+//! Protected discovery credentials: the frozen 100-byte secret and local operator seed tickets.
 //!
-//! Neither the secret nor a derived key implements `Debug`, `Display` or serde; the only value
-//! that leaves this module is `DiscoveryKey20::as_bytes`. Nothing here logs, counts or exports.
+//! Secret material, derived keys and the seed collection do not implement `Debug`, `Display` or
+//! serde. Nothing here logs, counts or exports credentials.
 use hmac::{Hmac, KeyInit, Mac};
-use mesh_core::{Error, NetworkId, Result, random};
+use mesh_core::{
+    Error, NetworkId, NodeId, Result,
+    identity::node_id,
+    membership::{TICKET_LEN, Ticket},
+    random,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -156,6 +161,147 @@ impl DiscoverySecret {
         }
         Ok(())
     }
+}
+
+/// Operator-selected membership tickets, never endpoint hints. No `Debug` or serialization.
+///
+/// Loading is synchronous startup IO: call it outside `Node::poll`, before applying to a Node.
+/// Structural loading grants no trust; the Node rechecks the full admission rules at application.
+pub struct DiscoverySeeds {
+    #[cfg(feature = "connectivity-dht")]
+    pub(super) network: NetworkId,
+    #[cfg(feature = "connectivity-dht")]
+    pub(super) owner: NodeId,
+    #[cfg(feature = "connectivity-dht")]
+    pub(super) tickets: Vec<Ticket>,
+    _lock: File,
+}
+
+/// `MST1 || raw NetworkId || host NodeId || count:u8 || count * MTK1 || checksum`.
+/// Tickets retain their existing exact 189-byte encoding; no variable-sized fields exist.
+const SEEDS_PREFIX: usize = 69;
+const SEEDS_MAX: usize = 4;
+const SEEDS_MAX_BYTES: usize = SEEDS_PREFIX + SEEDS_MAX * TICKET_LEN + 32;
+const SEEDS_DOMAIN: &[u8] = b"mesh-discovery-seeds-v1\0";
+
+impl DiscoverySeeds {
+    /// Creates a complete protected file without replacing any existing entry. Input tickets are
+    /// operator-selected existing grants; signature/lease/local-deny checks happen on the Node.
+    pub fn create(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        tickets: &[Ticket],
+    ) -> Result<Self> {
+        check_seeds(network, owner, tickets)?;
+        let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
+        bytes.extend_from_slice(b"MST1");
+        bytes.extend_from_slice(&network);
+        bytes.extend_from_slice(&owner);
+        bytes.push(tickets.len() as u8);
+        for ticket in tickets {
+            bytes.extend_from_slice(&ticket.encode()?);
+        }
+        let sum = seeds_checksum(&bytes);
+        bytes.extend_from_slice(&sum);
+        let (dir, lock) = open_lock(path)?;
+        let mut temp = Temp::create(path)?;
+        check_private_file(&temp.file)?;
+        temp.file.write_all(&bytes)?;
+        temp.file.sync_all()?;
+        // A hard link publishes the complete inode atomically and never replaces an existing path.
+        std::fs::hard_link(&temp.path, path)?;
+        sync_dir(&dir)?;
+        Ok(Self {
+            #[cfg(feature = "connectivity-dht")]
+            network,
+            #[cfg(feature = "connectivity-dht")]
+            owner,
+            #[cfg(feature = "connectivity-dht")]
+            tickets: tickets.to_vec(),
+            _lock: lock,
+        })
+    }
+
+    /// Loads only an existing protected file for this exact network and host; never repairs it.
+    /// Holds the same stable sidecar lock as the secret manager until this collection is dropped.
+    pub fn load(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
+        let (_, lock) = open_lock(path)?;
+        let mut file = private().open(path)?;
+        check_private_file(&file)?;
+        if file.metadata()?.len() > SEEDS_MAX_BYTES as u64 {
+            return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
+        }
+        let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES + 1);
+        Read::by_ref(&mut file)
+            .take((SEEDS_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() < SEEDS_PREFIX + TICKET_LEN + 32 || bytes.len() > SEEDS_MAX_BYTES {
+            return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
+        }
+        let count = usize::from(bytes[68]);
+        if !(1..=SEEDS_MAX).contains(&count)
+            || bytes.len() != SEEDS_PREFIX + count * TICKET_LEN + 32
+        {
+            return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
+        }
+        let end = bytes.len() - 32;
+        if &bytes[..4] != b"MST1" || seeds_checksum(&bytes[..end])[..] != bytes[end..] {
+            return Err(Error::Invalid("CORRUPT_DISCOVERY_SEEDS"));
+        }
+        if bytes[4..36] != network || bytes[36..68] != owner {
+            return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+        }
+        let tickets = bytes[SEEDS_PREFIX..end]
+            .as_chunks::<TICKET_LEN>()
+            .0
+            .iter()
+            .map(|bytes| Ticket::decode(bytes))
+            .collect::<Result<Vec<_>>>()?;
+        check_seeds(network, owner, &tickets)?;
+        Ok(Self {
+            #[cfg(feature = "connectivity-dht")]
+            network,
+            #[cfg(feature = "connectivity-dht")]
+            owner,
+            #[cfg(feature = "connectivity-dht")]
+            tickets,
+            _lock: lock,
+        })
+    }
+}
+
+fn seeds_checksum(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(SEEDS_DOMAIN);
+    hash.update(bytes);
+    hash.finalize().into()
+}
+
+fn check_seeds(network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<()> {
+    if network == [0; 32] || owner == [0; 32] {
+        return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+    }
+    if !(1..=SEEDS_MAX).contains(&tickets.len()) {
+        return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for ticket in tickets {
+        let id = node_id(&ticket.claims.subject);
+        if ticket.claims.network != network {
+            return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+        }
+        if id == owner {
+            return Err(Error::Invalid("DISCOVERY_SEED_SELF"));
+        }
+        if !seen.insert(id) {
+            return Err(Error::Invalid("DISCOVERY_SEED_DUPLICATE"));
+        }
+        if ticket.claims.revoked {
+            return Err(Error::Invalid("DISCOVERY_SEED_REVOKED"));
+        }
+    }
+    Ok(())
 }
 
 /// Unique temporary record. The guard exists only after `create_new` succeeded, so cleanup can
