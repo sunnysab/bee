@@ -413,6 +413,74 @@ fn static_lab() -> (Lab, u64) {
 }
 
 #[test]
+fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
+    let mut lab = lab();
+    let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let dynamic = state
+        .propose(
+            &host(),
+            &lab.gov,
+            allocation(POOL4, lab.host_cap),
+            None,
+            NOW,
+            0,
+        )
+        .unwrap();
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 1);
+    let mut index = 0u64;
+    while state.claims.len() + state.floors.len() < MAX_CLAIMS {
+        let mut node = [0x90; 32];
+        node[..8].copy_from_slice(&index.to_be_bytes());
+        index += 1;
+        state.floors.insert(
+            Key {
+                node,
+                pool: POOL4,
+                family: 4,
+                proof: [0; 32],
+            },
+            Floor {
+                generation: 1,
+                id: node,
+                attempt: 0,
+            },
+        );
+    }
+    let floors = state.floors.len();
+    let mut sequence = 100;
+    seal(
+        &mut lab.gov,
+        &mut sequence,
+        Action::ReserveAddress(ReserveAddress {
+            claim: STATIC_A,
+            realm: REALM,
+            pool: POOL4,
+            node: host().id(),
+            address: STATIC_IP.parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }),
+    );
+    assert!(matches!(
+        state.tick(&lab.gov, NOW, OBSERVE_MS + 1),
+        Err(Error::Invalid("M8_CAPACITY"))
+    ));
+    assert!(state.active().is_empty());
+    assert_eq!(state.floors.len(), floors);
+    assert_eq!(
+        state.floors[&Key::of(&dynamic)].generation,
+        dynamic.generation
+    );
+    let image = state.encode_store().unwrap();
+    assert!(matches!(
+        State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0),
+        Err(Error::Invalid("M8_CAPACITY"))
+    ));
+}
+
+#[test]
 fn two_static_reservations_freeze_until_governance_releases_one() {
     let (mut lab, mut seq) = static_lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();

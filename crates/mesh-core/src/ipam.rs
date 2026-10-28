@@ -1033,8 +1033,7 @@ impl State {
             },
         );
         self.revision = self.revision.wrapping_add(1);
-        self.refresh(governance, self.wall, now);
-        Ok(())
+        self.refresh(governance, self.wall, now)
     }
 
     /// Recomputes statics, expiry, withdrawal, conflicts and the ACTIVE view.
@@ -1049,8 +1048,7 @@ impl State {
             }
             return Err(error);
         }
-        self.refresh(governance, wall, now);
-        Ok(())
+        self.refresh(governance, wall, now)
     }
 
     /// Produces the next local claim and puts it into the local state first. The caller
@@ -1399,7 +1397,7 @@ impl State {
                 },
             );
         }
-        state.refresh(governance, wall, now);
+        state.refresh(governance, wall, now)?;
         state.revision = 1;
         Ok(state)
     }
@@ -1441,10 +1439,17 @@ impl State {
         Ok(())
     }
 
-    fn refresh(&mut self, governance: &management::State, wall: u64, now: u64) {
+    fn refresh(&mut self, governance: &management::State, wall: u64, now: u64) -> Result<()> {
         self.wall = self.wall.max(wall);
         self.clock = self.clock.max(self.clock_base.saturating_add(now));
-        self.materialize(governance);
+        if let Err(error) = self.materialize(governance) {
+            // A confirmed reservation that cannot be retained must fence the whole old view.
+            let ids: Vec<_> = self.claims.keys().copied().collect();
+            for id in ids {
+                self.set(id, Phase::Released, 0);
+            }
+            return Err(error);
+        }
         self.settle(governance);
         self.observe();
         self.arbitrate();
@@ -1482,11 +1487,12 @@ impl State {
         self.promote();
         self.exhaust();
         self.compact();
+        Ok(())
     }
 
     /// Statics only come from root-confirmed reservations that are still valid; a
     /// removed, re-pooled or non-member reservation narrows to `Released`.
-    fn materialize(&mut self, governance: &management::State) {
+    fn materialize(&mut self, governance: &management::State) -> Result<()> {
         let mut live: BTreeMap<ClaimId, Claim> = BTreeMap::new();
         if !governance.is_unavailable() {
             for view in governance.claims() {
@@ -1529,9 +1535,11 @@ impl State {
             self.revision = self.revision.wrapping_add(1);
         }
         for (id, claim) in live {
-            if self.claims.contains_key(&id) || self.claims.len() + self.floors.len() >= MAX_CLAIMS
-            {
+            if self.claims.contains_key(&id) {
                 continue;
+            }
+            if self.claims.len() + self.floors.len() >= MAX_CLAIMS {
+                return Err(Error::Invalid("M8_CAPACITY"));
             }
             self.claims.insert(
                 id,
@@ -1545,6 +1553,7 @@ impl State {
             );
             self.revision = self.revision.wrapping_add(1);
         }
+        Ok(())
     }
 
     fn static_valid(&self, claim: &Claim, governance: &management::State) -> bool {
