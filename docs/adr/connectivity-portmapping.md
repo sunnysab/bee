@@ -19,7 +19,7 @@ Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户�
 - `Config` 只有 `enable_upnp`/`enable_pcp`/`enable_nat_pmp`/`protocol`，不能注入接口、网关或本地地址；`ip_and_gateway()` 依赖 `HomeRouter::new()` 选择网关，所以当前只能表达"单默认网关"。
 - `Client` 只暴露 `probe()`、`procure_mapping()`、`update_local_port(NonZeroU16)`、`deactivate()` 与 `Option<SocketAddrV4>` 的 watch；没有租期、所用协议、释放确认、按请求的失败分类。
 - `on_probe_result` 留有 TODO：网关变化后当前 mapping 仍被视为有效/活动（Tailscale 同样假设）。
-- UPnP 仅用一层手动 1s 超时包住 `igd_next` 搜索（`src/upnp.rs`，注释说明 `igd_next` 不遵守传入超时）；URL/重定向/响应体限制在 `igd-next` 内部，本轮未审计。**既不断言已确认漏洞，也不断言安全。**
+- 上游锁文件选择的 `igd-next 0.17.1` Tokio HTTP 路径直接 `collect`，没有显式字节上限。0.18.0 已提供上限、超时和 URL 约束，但 portmapper 的版本约束及两处构造语法不直接兼容；已在独立临时 workspace 完成最小兼容编译实验，见[网关适配审计](../evidence/connectivity/gateway-adapter-audit/README.md)。未做真实网关实验或攻击性运行，不把静态发现冒充利用结论。
 - 租期在库内固定（UPnP 申请 2h、PMP 假设 1h 半程），调用方无租期回调。
 
 这些是**适配缺口**，不等于每一项都必须改库：原方案允许单默认网关限制（其余明确拒绝）、外部观察与失效（STUN/独立探测）、关闭时尽力释放（不要求库承诺释放成功），固定 2h 租期本身也不否定失败有界。
@@ -56,7 +56,7 @@ Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户�
 
 ## Risks
 
-- 恶意/异常 IGD：响应大小、重定向、URL 目标限制目前只在 `igd-next` 内，未审计；即便恢复实施也需专项限制与超时。
+- 恶意/异常 IGD：旧 0.17.1 的字节限制缺口已定位；正式复用 0.18.0 加固、约束实际目标及完成恶意网关测试仍未完成，生产依赖未改。
 - 网关变化后旧映射可能仍被库视为有效（上游 TODO）：宿主须及时撤销旧候选并重新验证；若无法做到与 socket/出口绑定，则不通过 D0，不能靠等旧租期到期替代验收。
 - 多 WAN/代理出口下库无接口绑定能力，只能拒绝而非支持。
 - CGNAT：本地映射成功不等于公网可达，必须以独立验证为准。
