@@ -183,6 +183,17 @@ impl DhtBuilder {
         self
     }
 
+    /// Refuse outbound requests to targets the filter rejects.
+    ///
+    /// The filter runs before a request is sent or registered inflight, so a refused target
+    /// receives no packet and is not counted as a queried node. It covers every outbound request
+    /// (ping, GET and PUT). Defaults to None, which sends to every target.
+    pub fn request_filter(&mut self, filter: fn(SocketAddrV4) -> bool) -> &mut Self {
+        self.0.request_filter = Some(filter);
+
+        self
+    }
+
     /// Create a Dht node.
     pub fn build(&self) -> Result<Dht, std::io::Error> {
         Dht::new(self.0.clone())

@@ -1,8 +1,13 @@
-//! Connectivity extension contracts, compiled only behind the `connectivity` feature.
-//!
-//! Only the protected `DiscoverySecret` record and its derived mainline query keys live here so
-//! far; file IO stays out of `Node::poll` and is driven by the caller's background task.
+//! Opt-in connectivity backends; all file and DHT IO stays off the Node polling path.
+//! Address observations never grant identity, membership or path authorization.
+#[cfg(feature = "connectivity")]
 mod secret;
-#[cfg(test)]
+#[cfg(all(test, feature = "connectivity"))]
 mod secret_tests;
+#[cfg(feature = "connectivity")]
 pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret};
+
+#[cfg(feature = "connectivity-dht")]
+pub mod dht;
+#[cfg(all(test, feature = "connectivity-dht"))]
+mod dht_tests;

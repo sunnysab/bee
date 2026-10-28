@@ -41,6 +41,8 @@ pub struct KrpcSocket {
     /// Target of the iterative query currently driving this socket, if any.
     /// Requests sent while it is set are tagged so cancelling that query can drop them.
     scope: Option<Id>,
+    /// Outbound target filter, checked before a request is sent or registered.
+    request_filter: Option<fn(SocketAddrV4) -> bool>,
     // poll_interval: Duration,
 }
 
@@ -80,6 +82,7 @@ impl KrpcSocket {
             local_addr,
             request_budget: config.client_only.then(RequestBudget::new),
             scope: None,
+            request_filter: config.request_filter,
         })
     }
 
@@ -167,13 +170,23 @@ impl KrpcSocket {
 
     /// Send a request to the given address, returning its transaction id.
     ///
-    /// Returns `None` when a strict socket refused the request: nothing was sent and nothing was
-    /// registered as inflight, so the caller must not count it as a queried node.
+    /// Returns `None` when the socket refused the request, either because the target is rejected
+    /// by the configured request filter or because a strict socket is out of budget: nothing was
+    /// sent and nothing was registered as inflight, so the caller must not count it as a queried
+    /// node.
     pub(crate) fn try_request(
         &mut self,
         address: SocketAddrV4,
         request: RequestSpecific,
     ) -> Option<u32> {
+        if self.request_filter.is_some_and(|filter| !filter(address)) {
+            trace!(
+                context = "socket_validation",
+                message = "Request target refused by the request filter"
+            );
+            return None;
+        }
+
         let message = self.request_message(request);
         trace!(context = "socket_message_sending", message = ?message);
 
@@ -860,5 +873,60 @@ mod test {
 
         let default = KrpcSocket::client().unwrap();
         assert_eq!(default.socket.write_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn request_filter_refuses_before_sending_and_registers_nothing() {
+        fn refuse(_: SocketAddrV4) -> bool {
+            false
+        }
+        fn permit(_: SocketAddrV4) -> bool {
+            true
+        }
+
+        let (listener, listener_addr) = loopback_listener();
+        listener
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0u8; MTU];
+
+        let mut refused = KrpcSocket::new(&Config {
+            request_filter: Some(refuse),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            refused.try_request(listener_addr, ping()),
+            None,
+            "a refused target must get no transaction id"
+        );
+        assert_eq!(
+            refused.inflight_requests.len(),
+            0,
+            "a refused target must not be registered inflight"
+        );
+        assert!(
+            listener.recv_from(&mut buffer).is_err(),
+            "a refused target must receive no packet"
+        );
+
+        // Positive control: the identical target is reached once the filter permits it.
+        let mut permitted = KrpcSocket::new(&Config {
+            request_filter: Some(permit),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let tid = permitted
+            .try_request(listener_addr, ping())
+            .expect("permitted target");
+        assert!(permitted.inflight(tid));
+        assert!(listener.recv_from(&mut buffer).is_ok());
+
+        // No filter keeps the previous behaviour: every target is sent to.
+        let mut unfiltered = KrpcSocket::client().unwrap();
+        assert!(unfiltered.try_request(listener_addr, ping()).is_some());
+        assert!(listener.recv_from(&mut buffer).is_ok());
     }
 }

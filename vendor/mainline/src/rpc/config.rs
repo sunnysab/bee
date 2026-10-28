@@ -49,6 +49,14 @@ pub struct Config {
     ///
     /// Defaults to 0.0.0.0 (all interfaces)
     pub bind_address: Option<Ipv4Addr>,
+    /// Optional filter for outbound request targets.
+    ///
+    /// A target the filter refuses is neither sent a request nor registered as inflight, so a
+    /// poisoned routing table cannot make this node probe an address the caller disallows. It
+    /// applies to every outbound request (ping, GET and PUT) and to nothing else.
+    ///
+    /// Defaults to None, which sends to every target like before.
+    pub request_filter: Option<fn(SocketAddrV4) -> bool>,
 }
 
 impl Default for Config {
@@ -62,6 +70,7 @@ impl Default for Config {
             client_only: false,
             public_ip: None,
             bind_address: None,
+            request_filter: None,
         }
     }
 }

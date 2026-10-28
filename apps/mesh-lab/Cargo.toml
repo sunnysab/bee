@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [features]
 connectivity = ["dep:hmac", "dep:zeroize"]
+connectivity-dht = ["dep:mainline"]
 native-acceptance = []
 isolated-kernel-fixture = ["mesh-core/isolated-kernel-fixture"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
@@ -14,6 +15,7 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 mesh-core = { path = "../../crates/mesh-core" }
 mesh-wire = { path = "../../crates/mesh-wire" }
 mesh-path = { path = "../../crates/mesh-path" }
+mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 mimalloc = "0.1.52"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
