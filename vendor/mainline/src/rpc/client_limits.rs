@@ -51,3 +51,45 @@ pub(crate) const REQUEST_REFILL_INTERVAL: Duration =
 
 /// Bounded UDP write timeout, so a blocked send cannot stall the tick loop.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Capacity of an actor's work queue.
+pub(crate) const ACTOR_WORK_QUEUE: usize = 8;
+
+/// Capacity of an actor's priority control queue.
+pub(crate) const ACTOR_CONTROL_QUEUE: usize = 4;
+
+/// Work messages handled per actor round.
+pub(crate) const ACTOR_WORK_PER_ROUND: usize = 16;
+
+/// Control messages handled per actor round.
+pub(crate) const ACTOR_CONTROL_PER_ROUND: usize = 4;
+
+/// Minimum wall-clock duration of one actor round.
+pub(crate) const ACTOR_MIN_ROUND: Duration = Duration::from_millis(10);
+
+/// Stop-flag polling slice inside one actor round.
+pub(crate) const ACTOR_STOP_POLL: Duration = Duration::from_millis(5);
+
+/// Waiters kept per target and per query class (GET / PUT).
+pub(crate) const MAX_WAITERS: usize = 4;
+
+/// Capacity of one result stream channel.
+pub(crate) const RESULT_STREAM: usize = 64;
+
+/// Active GET + PUT entries, dependent queries included.
+pub(crate) const MAX_ACTIVE_QUERIES: usize = 4;
+
+/// Explicit bootstrap addresses.
+pub(crate) const MAX_BOOTSTRAP: usize = 8;
+
+/// Nodes accepted from one explicit seeding message.
+pub(crate) const MAX_SEED_NODES: usize = 8;
+
+/// Nodes one strict PUT may address, closest and extra together.
+pub(crate) const MAX_PUT_NODES: usize = 128;
+
+/// Whole strict PUT lifetime, including the token lookup it may wait for.
+pub(crate) const PUT_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Distinct KRPC error codes tracked by one strict PUT.
+pub(crate) const MAX_PUT_ERROR_KINDS: usize = 8;

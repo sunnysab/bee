@@ -1,6 +1,6 @@
 //! K-RPC implementation.
 
-mod client_limits;
+pub(crate) mod client_limits;
 mod closest_nodes;
 pub(crate) mod config;
 mod info;
@@ -32,7 +32,9 @@ use crate::common::{
 };
 use server::Server;
 
-use self::messages::{GetPeersRequestArguments, PutMutableRequestArguments};
+#[cfg(test)]
+use self::messages::GetPeersRequestArguments;
+use self::messages::PutMutableRequestArguments;
 use server::ServerSettings;
 use socket::KrpcSocket;
 
@@ -104,6 +106,9 @@ pub struct Rpc {
     firewalled: bool,
     /// Never switch to server mode, regardless of the configured `server_mode`.
     client_only: bool,
+    /// Admissions refused for this node's own lookups (bootstrap, rebootstrap, token queries).
+    /// The actor never sees those refusals, so they are counted here and folded into its counters.
+    rejected_internal_admissions: u64,
 }
 
 impl Rpc {
@@ -129,11 +134,23 @@ impl Rpc {
             MAX_CACHED_ITERATIVE_QUERIES
         };
 
+        let bootstrap = config
+            .bootstrap
+            .unwrap_or_else(|| to_socket_address(&DEFAULT_BOOTSTRAP_NODES));
+
+        // A strict node keeps a fixed, small bootstrap list. Its callers are expected to hand
+        // over addresses that are already resolved, so this never waits on a resolver here.
+        let bootstrap = if config.client_only {
+            bootstrap
+                .into_iter()
+                .take(client_limits::MAX_BOOTSTRAP)
+                .collect::<Vec<_>>()
+        } else {
+            bootstrap
+        };
+
         Ok(Rpc {
-            bootstrap: config
-                .bootstrap
-                .unwrap_or_else(|| to_socket_address(&DEFAULT_BOOTSTRAP_NODES))
-                .into(),
+            bootstrap: bootstrap.into(),
             socket,
 
             routing_table: RoutingTable::new(id),
@@ -159,6 +176,7 @@ impl Rpc {
             public_address: None,
             firewalled: true,
             client_only: config.client_only,
+            rejected_internal_admissions: 0,
         })
     }
 
@@ -313,8 +331,9 @@ impl Rpc {
                     if *cas == inflight_request.seq {
                         // The user is aware of the inflight query and whiches to overrides it.
                         //
-                        // Remove the inflight request, and create a new one.
-                        self.put_queries.remove(&target);
+                        // Remove the inflight request, and create a new one. Its transaction ids
+                        // are released here so the replaced query cannot hold socket slots.
+                        self.cancel_put(target);
                     } else {
                         return Err(PutError::Concurrency(ConcurrencyError::CasFailed));
                     }
@@ -324,31 +343,64 @@ impl Rpc {
             };
         }
 
-        let mut query = PutQuery::new(target, request.clone(), extra_nodes);
+        // A strict node keeps the PUT it already has for this target: an identical request is
+        // served by the running query (whose deadline is therefore left alone), and a different
+        // one is refused rather than replacing it, which would orphan the transaction ids the
+        // running query still holds.
+        if self.client_only {
+            if let Some(existing) = self.put_queries.get(&target) {
+                if existing.request == request {
+                    return Ok(());
+                }
 
-        if let Some(closest_nodes) = self
+                return Err(PutError::Query(PutQueryError::Busy));
+            }
+        }
+
+        let mut query = PutQuery::new(target, request.clone(), extra_nodes, self.client_only);
+
+        let cached_closest = self
             .cached_iterative_queries
             .get(&target)
             .map(|cached| cached.closest_responding_nodes.clone())
             .filter(|closest_nodes| {
                 !closest_nodes.is_empty() && closest_nodes.iter().any(Node::valid_token)
-            })
-        {
-            query.start(&mut self.socket, &closest_nodes)?
-        } else {
-            let salt = match request {
-                PutRequestSpecific::PutMutable(args) => args.salt,
-                _ => None,
-            };
+            });
 
-            self.get(
-                GetRequestSpecific::GetValue(GetValueRequestArguments {
-                    target,
-                    seq: None,
-                    salt,
-                }),
-                None,
-            );
+        // Admission happens before anything is registered, so a PUT can never be left waiting
+        // for a token query that was itself refused. A lookup that already runs for this target
+        // is reused, so it must not reserve a second slot.
+        if self.client_only {
+            let creates_get =
+                cached_closest.is_none() && !self.iterative_queries.contains_key(&target);
+            let needed = 1 + usize::from(creates_get);
+
+            if self.active_queries() + needed > client_limits::MAX_ACTIVE_QUERIES {
+                return Err(PutError::Query(PutQueryError::Busy));
+            }
+        }
+
+        match cached_closest {
+            Some(closest_nodes) => query.start(&mut self.socket, &closest_nodes)?,
+            None => {
+                let salt = match &request {
+                    PutRequestSpecific::PutMutable(args) => args.salt.clone(),
+                    _ => None,
+                };
+
+                let admission = self.admit_get(
+                    GetRequestSpecific::GetValue(GetValueRequestArguments {
+                        target,
+                        seq: None,
+                        salt,
+                    }),
+                    None,
+                );
+
+                if self.client_only && matches!(admission, GetAdmission::Rejected) {
+                    return Err(PutError::Query(PutQueryError::Busy));
+                }
+            }
         };
 
         self.put_queries.insert(target, query);
@@ -371,20 +423,49 @@ impl Rpc {
     ///   [RequestTypeSpecific::Put] which will be ignored.
     /// - `extra_nodes` option allows the query to visit specific nodes, that won't necessesarily be visited
     ///   through the query otherwise.
+    ///
+    /// A client-only node refuses a new query when its fixed query budget is full; the refusal is
+    /// visible as `None` too, so actor integrations must use the crate-private admission entry
+    /// point to tell "created" from "refused".
     pub fn get(
         &mut self,
         request: GetRequestSpecific,
         extra_nodes: Option<&[SocketAddrV4]>,
     ) -> Option<Vec<Response>> {
-        let target = match request {
-            GetRequestSpecific::FindNode(FindNodeRequestArguments { target }) => target,
-            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash, .. }) => info_hash,
-            GetRequestSpecific::GetValue(GetValueRequestArguments { target, .. }) => target,
-        };
+        match self.admit_get(request, extra_nodes) {
+            GetAdmission::Existing(responses) => Some(responses),
+            GetAdmission::Started => None,
+            GetAdmission::Rejected => {
+                // No sender and no actor message here: record the refusal so the fixed counters
+                // can tell "budget full" from "nothing found".
+                self.rejected_internal_admissions += 1;
+
+                None
+            }
+        }
+    }
+
+    /// Take the number of internal lookups refused since the last call.
+    pub(crate) fn take_rejected_internal_admissions(&mut self) -> u64 {
+        std::mem::take(&mut self.rejected_internal_admissions)
+    }
+
+    /// Admit a GET request, creating the query only when the admission rules allow it.
+    pub(crate) fn admit_get(
+        &mut self,
+        request: GetRequestSpecific,
+        extra_nodes: Option<&[SocketAddrV4]>,
+    ) -> GetAdmission {
+        let target = *request.target();
 
         // If query is still active, no need to create a new one.
+        // A duplicate request never resets the deadline of the running query.
         if let Some(query) = self.iterative_queries.get(&target) {
-            return Some(query.responses().to_vec());
+            return GetAdmission::Existing(query.responses().to_vec());
+        }
+
+        if self.client_only && self.active_queries() >= client_limits::MAX_ACTIVE_QUERIES {
+            return GetAdmission::Rejected;
         }
 
         let node_id = self.routing_table.id();
@@ -403,6 +484,12 @@ impl Rpc {
             self.responders_based_dht_size_estimate(),
             self.average_subnets(),
         );
+
+        // Tag everything this query sends, so cancelling it can drop exactly its requests.
+        // The tag must be cleared again before returning: every statement up to the reset below
+        // sends only this query's requests, and a PUT or ping that ran inside the window would
+        // inherit the tag and be dropped by a later cancel.
+        self.socket.set_scope(Some(target));
 
         // If we don't have enough or any closest nodes, call the bootstrapping nodes.
         if routing_table_closest.is_empty() || routing_table_closest.len() < self.bootstrap.len() {
@@ -435,9 +522,55 @@ impl Rpc {
         // After adding the nodes, we need to start the query.
         query.start(&mut self.socket);
 
+        // End of the tagged window opened above.
+        self.socket.set_scope(None);
+
         self.iterative_queries.insert(target, query);
 
-        None
+        GetAdmission::Started
+    }
+
+    /// Number of active GET and PUT entries, dependent queries included.
+    pub(crate) fn active_queries(&self) -> usize {
+        self.iterative_queries.len() + self.put_queries.len()
+    }
+
+    /// Drop a GET query and every socket request it still has inflight.
+    pub(crate) fn cancel_get(&mut self, target: Id) -> bool {
+        let removed = self.iterative_queries.remove(&target).is_some();
+        self.socket.cancel_scope(target);
+        removed
+    }
+
+    /// Drop a PUT query and every socket request it still has inflight.
+    pub(crate) fn cancel_put(&mut self, target: Id) -> bool {
+        match self.put_queries.remove(&target) {
+            Some(mut query) => {
+                for transaction_id in query.take_inflight() {
+                    self.socket.forget(transaction_id);
+                }
+
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a registered PUT still waits for its token lookup to finish.
+    pub(crate) fn put_awaits_get(&self, target: Id) -> bool {
+        self.put_queries
+            .get(&target)
+            .is_some_and(|query| !query.started())
+    }
+
+    /// Whether `target` is this node's own internal bootstrap lookup.
+    pub(crate) fn is_self_bootstrap_query(&self, target: Id) -> bool {
+        self.iterative_queries.get(&target).is_some_and(|query| {
+            matches!(
+                &query.request.request_type,
+                RequestTypeSpecific::FindNode(arguments) if arguments.target == target
+            )
+        })
     }
 
     // === Private Methods ===
@@ -892,8 +1025,11 @@ impl Rpc {
     }
 
     /// Send a ping request to a node.
+    ///
+    /// Best effort: a refused send registers nothing, so it can never look like a pending
+    /// request that will time out.
     fn ping(&mut self, address: SocketAddrV4) {
-        self.socket.request(
+        let _ = self.socket.try_request(
             address,
             RequestSpecific {
                 requester_id: *self.id(),
@@ -1003,7 +1139,7 @@ impl Rpc {
         let mut done_put_queries = Vec::with_capacity(self.put_queries.len());
 
         for (id, query) in self.put_queries.iter_mut() {
-            match query.poll_completion(&self.socket) {
+            match query.poll_completion(&mut self.socket) {
                 Ok(Some(outcome)) => done_put_queries.push((*id, Ok(outcome))),
                 Ok(None) => (),
                 Err(error) => done_put_queries.push((*id, Err(error))),
@@ -1023,7 +1159,13 @@ impl Rpc {
         let mut finished_self_findnode = false;
 
         for (id, query) in self.iterative_queries.iter_mut() {
-            if !query.tick(&mut self.socket) {
+            // Tag whatever this query sends during the round with its own target, and clear the
+            // tag right after: the two calls are a pair and nothing else may run in between.
+            self.socket.set_scope(Some(*id));
+            let query_done = query.tick(&mut self.socket);
+            self.socket.set_scope(None);
+
+            if !query_done {
                 continue;
             }
 
@@ -1122,6 +1264,17 @@ impl Rpc {
             debug!(?self_id, table_size, "Populated the routing table");
         }
     }
+}
+
+/// Outcome of admitting a GET request.
+#[derive(Debug)]
+pub(crate) enum GetAdmission {
+    /// The target already had an active query; these are its responses so far.
+    Existing(Vec<Response>),
+    /// A new query was created and must be ticked.
+    Started,
+    /// The fixed query budget of a client-only node is full; nothing was created.
+    Rejected,
 }
 
 struct CachedIterativeQuery {

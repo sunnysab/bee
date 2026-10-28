@@ -1,15 +1,13 @@
 //! Dht node.
 
 use std::{
-    collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs},
+    sync::{atomic::Ordering, Arc},
     thread,
     time::Duration,
 };
 
-use flume::{Receiver, Sender, TryRecvError};
-
-use tracing::info;
+use flume::{Receiver, Sender};
 
 use crate::{
     common::{
@@ -18,17 +16,57 @@ use crate::{
         MutableItem, PutImmutableRequestArguments, PutMutableRequestArguments, PutRequestSpecific,
     },
     rpc::{
-        to_socket_address, ConcurrencyError, GetMutableOutcome, GetRequestSpecific, Info, PutError,
-        PutOutcome, PutQueryError, Response, Rpc,
+        client_limits, config::Config, to_socket_address, ConcurrencyError, GetMutableOutcome,
+        GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError,
     },
     Node, ServerSettings,
 };
 
-use crate::rpc::config::Config;
+mod lifecycle;
 
-#[derive(Debug, Clone)]
+#[cfg(test)]
+mod client_tests;
+
+pub use lifecycle::ActorCounters;
+pub(crate) use lifecycle::{ControlMessage, CounterSet, Shutdown};
+
+/// A fallible request to the [Dht] actor.
+///
+/// The deprecated, non-`Result` accessors keep their upstream signatures and can therefore only
+/// end a request early (an empty stream, an empty closest-node list or a `Cancelled` query error)
+/// or panic when the actor is already gone. Backends must use the `try_*` methods below instead.
+#[derive(thiserror::Error, Debug, Clone)]
+pub enum RequestError {
+    /// A bounded queue or the fixed client query budget is full; retry later.
+    #[error("dht actor or client query budget is at capacity")]
+    Busy,
+
+    /// The actor thread has shut down; nothing was enqueued.
+    #[error("dht actor is shut down")]
+    Closed,
+
+    /// The request was cancelled before normal completion.
+    #[error("dht request was cancelled")]
+    Cancelled,
+
+    /// The PUT query itself failed.
+    #[error(transparent)]
+    Query(#[from] PutError),
+}
+
+#[derive(Debug)]
 /// Mainline Dht node.
-pub struct Dht(pub(crate) Sender<ActorMessage>);
+pub struct Dht {
+    /// Bounded work queue on client-only nodes, unbounded on default ones.
+    work: Sender<ActorMessage>,
+    /// Priority control queue: info, bootstrap listing, cancellation and the start probe.
+    control: Sender<ControlMessage>,
+    /// Fixed, low-cardinality actor counters shared with the actor thread.
+    counters: Arc<CounterSet>,
+    shutdown: Arc<Shutdown>,
+    /// Fixed profile of an explicit client-only node.
+    strict: bool,
+}
 
 #[derive(Debug, Default, Clone)]
 /// A builder for the [Dht] node.
@@ -48,6 +86,11 @@ impl DhtBuilder {
     /// switches to server mode on its own. Takes precedence over [Self::server_mode],
     /// whatever the order they are called in.
     ///
+    /// A client-only node also runs the fixed resource profile (bounded queues, query budget and
+    /// query deadlines) and therefore needs an explicit bootstrap list: [Self::build] refuses a
+    /// node that would otherwise fall back to the default DNS bootstrap nodes. Use
+    /// [Self::no_bootstrap] for an isolated node.
+    ///
     /// Defaults to false.
     pub fn client_only(&mut self) -> &mut Self {
         self.0.client_only = true;
@@ -65,6 +108,15 @@ impl DhtBuilder {
     }
 
     /// Set bootstrapping nodes.
+    ///
+    /// Addresses are resolved on the calling thread, through [ToSocketAddrs]. Resolution can
+    /// block on a slow or unreachable resolver, and this crate does no validation of the hosts
+    /// it is given, so a caller that needs bounded construction time must pass literals such as
+    /// `"1.2.3.4:6881"` that are already resolved.
+    ///
+    /// A [client-only][Self::client_only] node must set an explicit list: [Self::build] rejects a
+    /// node that would otherwise fall back to the default [(DNS backed) bootstrap
+    /// nodes][crate::DEFAULT_BOOTSTRAP_NODES]. Use [Self::no_bootstrap] for an isolated node.
     pub fn bootstrap<T: ToSocketAddrs>(&mut self, bootstrap: &[T]) -> &mut Self {
         self.0.bootstrap = Some(to_socket_address(bootstrap));
 
@@ -142,22 +194,179 @@ impl Dht {
     ///
     /// Could return an error if it failed to bind to the specified
     /// port or other io errors while binding the udp socket.
+    ///
+    /// A [client-only][DhtBuilder::client_only] config must carry an explicit bootstrap list and
+    /// is rejected, before any thread is spawned, when it does not. `Some(vec![])` is a valid
+    /// explicit list and builds an isolated node that never resolves the default DNS names.
     pub fn new(config: Config) -> Result<Self, std::io::Error> {
-        let (sender, receiver) = flume::unbounded();
+        let strict = config.client_only;
 
-        thread::Builder::new()
+        if strict && config.bootstrap.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client_only needs an explicit bootstrap list; call no_bootstrap() for an isolated node",
+            ));
+        }
+
+        let (work, work_receiver) = if strict {
+            flume::bounded(client_limits::ACTOR_WORK_QUEUE)
+        } else {
+            flume::unbounded()
+        };
+
+        let (control, control_receiver) = if strict {
+            flume::bounded(client_limits::ACTOR_CONTROL_QUEUE)
+        } else {
+            flume::unbounded()
+        };
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counters = Arc::new(CounterSet::default());
+
+        let handle = thread::Builder::new()
             .name("Mainline Dht actor thread".to_string())
-            .spawn(move || run(config, receiver))?;
+            .spawn({
+                let stop = Arc::clone(&stop);
+                let finished = Arc::clone(&finished);
+                let counters = Arc::clone(&counters);
 
-        let (tx, rx) = flume::bounded(1);
+                move || {
+                    lifecycle::run(config, work_receiver, control_receiver, &stop, &counters);
+                    counters.close();
+                    finished.store(true, Ordering::Release);
+                }
+            })?;
 
-        sender
-            .send(ActorMessage::Check(tx))
-            .expect("actor thread unexpectedly shutdown");
+        let dht = Dht {
+            work,
+            control,
+            counters,
+            shutdown: Arc::new(Shutdown::new(handle, stop, finished)),
+            strict,
+        };
 
-        rx.recv().expect("actor thread unexpectedly shutdown")?;
+        let (sender, receiver) = flume::bounded(1);
 
-        Ok(Dht(sender))
+        dht.send_control(ControlMessage::Check(sender))
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "dht actor thread unexpectedly shutdown",
+                )
+            })?;
+
+        receiver.recv().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "dht actor thread unexpectedly shutdown",
+            )
+        })??;
+
+        Ok(dht)
+    }
+
+    /// Stop the actor thread and wait up to `timeout` for it to finish.
+    ///
+    /// Returns `Ok` only after the thread has ended, so its socket is already closed and the port
+    /// can be bound again. When the timeout expires the handle is kept, so a later call - or the
+    /// final [Drop] - continues reaping the same thread. Nothing is detached and no early success
+    /// is reported.
+    pub fn shutdown_timeout(&self, timeout: Duration) -> Result<(), RequestError> {
+        self.shutdown.request_stop();
+
+        if !self.shutdown.wait_finished(timeout) {
+            return Err(RequestError::Busy);
+        }
+
+        self.shutdown.join();
+
+        Ok(())
+    }
+
+    /// Cancel every in-flight GET and PUT query for `target` and end their waiters.
+    ///
+    /// Uses the priority control channel, so a full work queue cannot defer it. Returns after the
+    /// actor dropped the queries, released their socket requests and answered them.
+    pub fn cancel(&self, target: Id) -> Result<(), RequestError> {
+        let (ack, receiver) = flume::bounded(1);
+
+        self.send_control(ControlMessage::Cancel { target, ack })?;
+
+        receiver.recv().map_err(|_| RequestError::Closed)
+    }
+
+    /// A fixed, low-cardinality snapshot of this actor's counters.
+    ///
+    /// Counters only: no keys, addresses or other high-cardinality labels.
+    pub fn counters(&self) -> ActorCounters {
+        self.counters.snapshot()
+    }
+
+    // === Fallible requests ===
+
+    /// Fallible [Self::info].
+    ///
+    /// Returns [RequestError::Closed] once the actor is gone, and [RequestError::Busy] when the
+    /// priority channel is full, instead of panicking or inventing an [Info].
+    pub fn try_info(&self) -> Result<Info, RequestError> {
+        let (sender, receiver) = flume::bounded(1);
+
+        self.send_control(ControlMessage::Info(sender))?;
+
+        receiver.recv().map_err(|_| RequestError::Closed)
+    }
+
+    /// Fallible [Self::get_peers].
+    ///
+    /// Returns [RequestError::Busy] when the bounded work queue is full, so a caller is never
+    /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
+    /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
+    #[allow(deprecated)]
+    pub fn try_get_peers(
+        &self,
+        info_hash: Id,
+    ) -> Result<(GetIterator<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
+        let (peers, receiver) = self.result_channel::<Vec<SocketAddrV4>>();
+        let (status, status_receiver) = flume::bounded(1);
+
+        self.try_send_work(ActorMessage::Get(
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            ResponseSender::PeersWithStatus { peers, status },
+        ))?;
+
+        Ok((
+            GetIterator(receiver.into_iter()),
+            PeersStatus(status_receiver),
+        ))
+    }
+
+    /// Fallible [Self::announce_peer].
+    ///
+    /// Returns [RequestError::Busy] for a full work queue or a full client query budget, and
+    /// [RequestError::Closed] once the actor is gone, instead of panicking.
+    pub fn try_announce_peer(&self, info_hash: Id, port: Option<u16>) -> Result<Id, RequestError> {
+        let (port, implied_port) = match port {
+            Some(port) => (port, None),
+            None => (0, Some(true)),
+        };
+
+        let (sender, receiver) = flume::bounded(1);
+
+        self.try_send_work(ActorMessage::Put(
+            PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+                info_hash,
+                port,
+                implied_port,
+            }),
+            sender,
+            None,
+        ))?;
+
+        match receiver.recv().map_err(|_| RequestError::Closed)? {
+            Ok(outcome) => Ok(outcome.target),
+            Err(error) => Err(put_error(error)),
+        }
     }
 
     /// Returns a builder to edit settings before creating a Dht node.
@@ -186,19 +395,26 @@ impl Dht {
     // === Getters ===
 
     /// Information and statistics about this [Dht] node.
+    ///
+    /// Panics when the actor is already gone: this deprecated accessor has no way to report a
+    /// failure. Use [Self::try_info] where that matters.
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
     pub fn info(&self) -> Info {
         let (tx, rx) = flume::bounded::<Info>(1);
-        self.send(ActorMessage::Info(tx));
+        self.send_control(ControlMessage::Info(tx))
+            .expect("actor thread unexpectedly shutdown");
 
         rx.recv().expect("actor thread unexpectedly shutdown")
     }
 
     /// Turn this node's routing table to a list of bootstrapping nodes.   
+    ///
+    /// Panics when the actor is already gone, like [Self::info].
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
     pub fn to_bootstrap(&self) -> Vec<String> {
         let (tx, rx) = flume::bounded::<Vec<String>>(1);
-        self.send(ActorMessage::ToBootstrap(tx));
+        self.send_control(ControlMessage::ToBootstrap(tx))
+            .expect("actor thread unexpectedly shutdown");
 
         rx.recv().expect("actor thread unexpectedly shutdown")
     }
@@ -258,7 +474,7 @@ impl Dht {
     #[allow(deprecated)]
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
     pub fn get_peers(&self, info_hash: Id) -> GetIterator<Vec<SocketAddrV4>> {
-        let (tx, rx) = flume::unbounded::<Vec<SocketAddrV4>>();
+        let (tx, rx) = self.result_channel::<Vec<SocketAddrV4>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
             ResponseSender::Peers(tx),
@@ -301,7 +517,7 @@ impl Dht {
     /// Get an Immutable data by its sha1 hash.
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
     pub fn get_immutable(&self, target: Id) -> Option<Box<[u8]>> {
-        let (tx, rx) = flume::unbounded::<Box<[u8]>>();
+        let (tx, rx) = self.result_channel::<Box<[u8]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
                 target,
@@ -359,7 +575,7 @@ impl Dht {
     ) -> GetIterator<MutableItem> {
         let salt = salt.map(|s| s.into());
         let target = MutableItem::target_from_key(public_key, salt.as_deref());
-        let (tx, rx) = flume::unbounded::<MutableItem>();
+        let (tx, rx) = self.result_channel::<MutableItem>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
                 target,
@@ -500,16 +716,121 @@ impl Dht {
         request: PutRequestSpecific,
         extra_nodes: Option<Box<[Node]>>,
     ) -> flume::Receiver<Result<PutOutcome, PutError>> {
+        // Bound what enters the actor before it is queued.
+        let extra_nodes = match (self.strict, extra_nodes) {
+            (true, Some(nodes)) => Some(
+                nodes
+                    .into_vec()
+                    .into_iter()
+                    .take(client_limits::MAX_PUT_NODES)
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            ),
+            (_, nodes) => nodes,
+        };
+
         let (tx, rx) = flume::bounded::<Result<PutOutcome, PutError>>(1);
         self.send(ActorMessage::Put(request, tx, extra_nodes));
 
         rx
     }
 
+    /// Queue a work message.
+    ///
+    /// Never blocks the caller and never panics: a full queue or a closed actor ends the request
+    /// with an honest negative result (an empty result set, or a cancelled PUT query).
     pub(crate) fn send(&self, message: ActorMessage) {
-        self.0
-            .send(message)
-            .expect("actor thrread unexpectedly shutdown");
+        match self.work.try_send(message) {
+            Ok(()) => {}
+            Err(flume::TrySendError::Full(message)) => lifecycle::reject(message, true),
+            Err(flume::TrySendError::Disconnected(message)) => lifecycle::reject(message, false),
+        }
+    }
+
+    /// Queue a work message, reporting the refusal to the caller.
+    pub(crate) fn try_send_work(&self, message: ActorMessage) -> Result<(), RequestError> {
+        match self.work.try_send(message) {
+            Ok(()) => Ok(()),
+            Err(flume::TrySendError::Full(_)) => Err(RequestError::Busy),
+            Err(flume::TrySendError::Disconnected(_)) => Err(RequestError::Closed),
+        }
+    }
+
+    /// Queue a priority control message.
+    pub(crate) fn send_control(&self, message: ControlMessage) -> Result<(), RequestError> {
+        match self.control.try_send(message) {
+            Ok(()) => Ok(()),
+            Err(flume::TrySendError::Full(_)) => Err(RequestError::Busy),
+            Err(flume::TrySendError::Disconnected(_)) => Err(RequestError::Closed),
+        }
+    }
+
+    /// Result channel for one query.
+    ///
+    /// Bounded on a client-only node, so a slow or dropped consumer cannot grow the actor's
+    /// buffers; unbounded (upstream behaviour) everywhere else.
+    pub(crate) fn result_channel<T>(&self) -> (Sender<T>, Receiver<T>) {
+        if self.strict {
+            flume::bounded(client_limits::RESULT_STREAM)
+        } else {
+            flume::unbounded()
+        }
+    }
+
+    /// Seed the routing table from a fixed peer list, bounded before it is queued.
+    pub(crate) fn seed_routing(&self, nodes: Vec<Node>) -> flume::Receiver<()> {
+        let nodes = if self.strict {
+            nodes
+                .into_iter()
+                .take(client_limits::MAX_SEED_NODES)
+                .collect()
+        } else {
+            nodes
+        };
+
+        let (sender, receiver) = flume::bounded(1);
+        self.send(ActorMessage::SeedRouting(nodes, sender));
+
+        receiver
+    }
+
+    /// Test hook: the id of the thread running this actor.
+    #[cfg(test)]
+    pub(crate) fn actor_thread_id(&self) -> std::thread::ThreadId {
+        self.shutdown.thread_id()
+    }
+}
+
+impl Clone for Dht {
+    fn clone(&self) -> Self {
+        self.shutdown.add_owner();
+
+        Self {
+            work: self.work.clone(),
+            control: self.control.clone(),
+            counters: Arc::clone(&self.counters),
+            shutdown: Arc::clone(&self.shutdown),
+            strict: self.strict,
+        }
+    }
+}
+
+impl Drop for Dht {
+    fn drop(&mut self) {
+        // Only the last clone owns the thread; the owner counter makes that race free.
+        if !self.shutdown.release_owner() {
+            return;
+        }
+
+        self.shutdown.stop_and_join();
+    }
+}
+
+/// Map a PUT failure onto the fallible request error.
+fn put_error(error: PutError) -> RequestError {
+    match error {
+        PutError::Query(PutQueryError::Busy) => RequestError::Busy,
+        error => RequestError::Query(error),
     }
 }
 
@@ -525,149 +846,14 @@ impl<T> Iterator for GetIterator<T> {
     }
 }
 
-fn run(config: Config, receiver: Receiver<ActorMessage>) {
-    match Rpc::new(config) {
-        Ok(mut rpc) => {
-            let address = rpc.local_addr();
-            info!(?address, "Mainline DHT listening");
-
-            let mut put_senders = HashMap::new();
-            let mut get_senders = HashMap::new();
-
-            loop {
-                match receiver.try_recv() {
-                    Ok(actor_message) => match actor_message {
-                        ActorMessage::Check(sender) => {
-                            let _ = sender.send(Ok(()));
-                        }
-                        ActorMessage::Info(sender) => {
-                            let _ = sender.send(rpc.info());
-                        }
-                        ActorMessage::Put(request, sender, extra_nodes) => {
-                            let target = *request.target();
-
-                            match rpc.put(request, extra_nodes) {
-                                Ok(()) => {
-                                    let senders = put_senders.entry(target).or_insert(vec![]);
-
-                                    senders.push(sender);
-                                }
-                                Err(error) => {
-                                    let _ = sender.send(Err(error));
-                                }
-                            };
-                        }
-                        ActorMessage::Get(request, sender) => {
-                            let target = *request.target();
-
-                            if let Some(responses) = rpc.get(request, None) {
-                                for response in responses {
-                                    send(&sender, response);
-                                }
-                            };
-
-                            let senders = get_senders.entry(target).or_insert(vec![]);
-
-                            senders.push(sender);
-                        }
-                        ActorMessage::ToBootstrap(sender) => {
-                            let _ = sender.send(rpc.routing_table().to_bootstrap());
-                        }
-                        ActorMessage::SeedRouting(nodes, sender) => {
-                            for node in nodes {
-                                rpc.routing_table_mut().add(node);
-                            }
-                            let _ = sender.send(());
-                        }
-                    },
-                    Err(TryRecvError::Disconnected) => {
-                        // Node was dropped, kill this thread.
-                        tracing::debug!("mainline::Dht's actor thread was shutdown after Drop.");
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        // No op
-                    }
-                }
-
-                let report = rpc.tick();
-
-                // Response for an ongoing GET query
-                if let Some((target, response)) = report.new_query_response {
-                    if let Some(senders) = get_senders.get(&target) {
-                        for sender in senders {
-                            send(sender, response.clone());
-                        }
-                    }
-                }
-
-                // Cleanup done GET queries
-                for done in report.done_get_queries {
-                    if let Some(senders) = get_senders.remove(&done.id) {
-                        for sender in senders {
-                            match sender {
-                                ResponseSender::ClosestNodes(sender) => {
-                                    let _ = sender.send(done.closest_nodes.clone());
-                                }
-                                ResponseSender::MutableDetailed { outcome, .. } => {
-                                    let _ = outcome
-                                        .send(done.mutable_outcome.clone().unwrap_or_default());
-                                }
-                                ResponseSender::Peers(_)
-                                | ResponseSender::Mutable(_)
-                                | ResponseSender::Immutable(_) => {}
-                            }
-                        }
-                    }
-                }
-
-                // Cleanup done PUT query and send its final result.
-                for (id, result) in report.done_put_queries {
-                    if let Some(senders) = put_senders.remove(&id) {
-                        for sender in senders {
-                            let _ = sender.send(result.clone());
-                        }
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            if let Ok(ActorMessage::Check(sender)) = receiver.try_recv() {
-                let _ = sender.send(Err(err));
-            }
-        }
-    };
-}
-
-fn send(sender: &ResponseSender, response: Response) {
-    match (sender, response) {
-        (ResponseSender::Peers(s), Response::Peers(r)) => {
-            let _ = s.send(r);
-        }
-        (ResponseSender::Mutable(s), Response::Mutable(r)) => {
-            let _ = s.send(r);
-        }
-        (ResponseSender::MutableDetailed { values, .. }, Response::Mutable(r)) => {
-            let _ = values.send(r);
-        }
-        (ResponseSender::Immutable(s), Response::Immutable(r)) => {
-            let _ = s.send(r);
-        }
-        _ => {}
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum ActorMessage {
-    Info(Sender<Info>),
     Put(
         PutRequestSpecific,
         Sender<Result<PutOutcome, PutError>>,
         Option<Box<[Node]>>,
     ),
     Get(GetRequestSpecific, ResponseSender),
-    Check(Sender<Result<(), std::io::Error>>),
-    ToBootstrap(Sender<Vec<String>>),
     SeedRouting(Vec<Node>, Sender<()>),
 }
 
@@ -675,12 +861,73 @@ pub(crate) enum ActorMessage {
 pub enum ResponseSender {
     ClosestNodes(Sender<Box<[Node]>>),
     Peers(Sender<Vec<SocketAddrV4>>),
+    /// Peers plus the terminal status of the query, used by the fallible API only.
+    PeersWithStatus {
+        peers: Sender<Vec<SocketAddrV4>>,
+        status: Sender<Result<(), RequestError>>,
+    },
     Mutable(Sender<MutableItem>),
+    #[cfg_attr(
+        not(feature = "async"),
+        allow(
+            dead_code,
+            reason = "Only the async API constructs detailed response channels"
+        )
+    )]
     MutableDetailed {
         values: Sender<MutableItem>,
         outcome: Sender<GetMutableOutcome>,
     },
     Immutable(Sender<Box<[u8]>>),
+}
+
+impl ResponseSender {
+    /// Whether every receiver of this response was dropped.
+    pub(crate) fn is_disconnected(&self) -> bool {
+        match self {
+            ResponseSender::ClosestNodes(sender) => sender.is_disconnected(),
+            ResponseSender::Peers(sender) => sender.is_disconnected(),
+            ResponseSender::PeersWithStatus { peers, status } => {
+                peers.is_disconnected() && status.is_disconnected()
+            }
+            ResponseSender::Mutable(sender) => sender.is_disconnected(),
+            ResponseSender::MutableDetailed { values, outcome } => {
+                values.is_disconnected() && outcome.is_disconnected()
+            }
+            ResponseSender::Immutable(sender) => sender.is_disconnected(),
+        }
+    }
+}
+
+/// Terminal status of one [Dht::try_get_peers] query.
+///
+/// Tells a normal end (the query finished on its own, possibly without peers) apart from a refusal
+/// or a cancellation, which the legacy stream API cannot express.
+#[derive(Debug)]
+pub struct PeersStatus(pub(crate) flume::Receiver<Result<(), RequestError>>);
+
+impl PeersStatus {
+    /// Block until the query ends and report how it ended.
+    ///
+    /// `Ok(())` means the query ran to completion, which may well have produced no peers;
+    /// [RequestError::Busy] that the actor refused it for its fixed query budget, and
+    /// [RequestError::Cancelled] that it was cancelled explicitly, by a dropped receiver or by
+    /// shutdown. [RequestError::Closed] means the actor was gone before it answered.
+    ///
+    /// A query that reaches its 15s deadline ends like a normal one, so an expired deadline is
+    /// not distinguished from a complete traversal here.
+    pub fn recv(self) -> Result<(), RequestError> {
+        self.0.recv().map_err(|_| RequestError::Closed)?
+    }
+
+    /// Async variant of [Self::recv].
+    #[cfg(feature = "async")]
+    pub async fn recv_async(self) -> Result<(), RequestError> {
+        self.0
+            .recv_async()
+            .await
+            .map_err(|_| RequestError::Closed)?
+    }
 }
 
 /// Builder for creating a [Testnet] with custom configuration.
@@ -877,9 +1124,7 @@ impl Testnet {
                 .filter(|peer| peer.id() != info.id())
                 .cloned()
                 .collect::<Vec<_>>();
-            let (tx, rx) = flume::bounded(1);
-            node.send(ActorMessage::SeedRouting(peers, tx));
-            let _ = rx.recv();
+            let _ = node.seed_routing(peers).recv();
         }
 
         Ok(Self { bootstrap, nodes })
@@ -1120,10 +1365,7 @@ mod test {
         let older = MutableItem::new(signer, b"older", 1000, None);
         let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
         let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(older, None));
-        client
-            .0
-            .send(ActorMessage::Put(request, sender, None))
-            .unwrap();
+        client.send(ActorMessage::Put(request, sender, None));
 
         let most_recent = client
             .get_mutable_most_recent(newer.key(), None)
@@ -1294,10 +1536,7 @@ mod test {
             let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
             let request =
                 PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
-            client
-                .0
-                .send(ActorMessage::Put(request, sender, None))
-                .unwrap();
+            client.send(ActorMessage::Put(request, sender, None));
         }
 
         std::thread::sleep(Duration::from_millis(100));

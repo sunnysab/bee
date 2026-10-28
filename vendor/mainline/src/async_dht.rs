@@ -15,7 +15,10 @@ use crate::{
         MutableItem, Node, PutImmutableRequestArguments, PutMutableRequestArguments,
         PutRequestSpecific,
     },
-    dht::{ActorMessage, Dht, PutMutableError, ResponseSender},
+    dht::{
+        ActorMessage, ControlMessage, Dht, PeersStatus, PutMutableError, RequestError,
+        ResponseSender,
+    },
     rpc::{GetMutableOutcome, GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError},
 };
 
@@ -32,23 +35,49 @@ pub struct AsyncDht(Dht);
 
 impl AsyncDht {
     /// Information and statistics about this [Dht] node.
+    ///
+    /// Panics when the actor is already gone; use [Self::try_info] where that matters.
     pub async fn info(&self) -> Info {
         let (tx, rx) = flume::bounded::<Info>(1);
-        self.send(ActorMessage::Info(tx));
+        let _ = self.0.send_control(ControlMessage::Info(tx));
 
         rx.recv_async()
             .await
             .expect("actor thread unexpectedly shutdown")
     }
 
+    /// Fallible [Self::info].
+    pub async fn try_info(&self) -> Result<Info, RequestError> {
+        let (tx, rx) = flume::bounded::<Info>(1);
+        self.0.send_control(ControlMessage::Info(tx))?;
+
+        rx.recv_async().await.map_err(|_| RequestError::Closed)
+    }
+
     /// Turn this node's routing table to a list of bootstrapping nodes.   
+    ///
+    /// Panics when the actor is already gone, like [Self::info].
     pub async fn to_bootstrap(&self) -> Vec<String> {
         let (tx, rx) = flume::bounded::<Vec<String>>(1);
-        self.send(ActorMessage::ToBootstrap(tx));
+        let _ = self.0.send_control(ControlMessage::ToBootstrap(tx));
 
         rx.recv_async()
             .await
             .expect("actor thread unexpectedly shutdown")
+    }
+
+    /// Cancel every in-flight GET and PUT query for `target` and end their waiters.
+    ///
+    /// Uses the actor's priority control channel, so a full work queue cannot defer it.
+    pub async fn cancel(&self, target: Id) -> Result<(), RequestError> {
+        let (ack, receiver) = flume::bounded(1);
+        self.0
+            .send_control(ControlMessage::Cancel { target, ack })?;
+
+        receiver
+            .recv_async()
+            .await
+            .map_err(|_| RequestError::Closed)
     }
 
     // === Public Methods ===
@@ -102,13 +131,36 @@ impl AsyncDht {
     /// so if you are implementing something different from Bittorrent, you might want
     /// to implement your own logic for gossipping more peers after you discover the first ones.
     pub fn get_peers(&self, info_hash: Id) -> GetStream<Vec<SocketAddrV4>> {
-        let (tx, rx) = flume::unbounded::<Vec<SocketAddrV4>>();
+        let (tx, rx) = self.0.result_channel::<Vec<SocketAddrV4>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
             ResponseSender::Peers(tx),
         ));
 
         GetStream(rx.into_stream())
+    }
+
+    /// Fallible [Self::get_peers].
+    ///
+    /// Returns [RequestError::Busy] when the bounded work queue is full, so a caller is never
+    /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
+    /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
+    pub fn try_get_peers(
+        &self,
+        info_hash: Id,
+    ) -> Result<(GetStream<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
+        let (peers, receiver) = self.0.result_channel::<Vec<SocketAddrV4>>();
+        let (status, status_receiver) = flume::bounded(1);
+
+        self.0.try_send_work(ActorMessage::Get(
+            GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash }),
+            ResponseSender::PeersWithStatus { peers, status },
+        ))?;
+
+        Ok((
+            GetStream(receiver.into_stream()),
+            PeersStatus(status_receiver),
+        ))
     }
 
     /// Announce a peer for a given infohash.
@@ -144,11 +196,50 @@ impl AsyncDht {
         })
     }
 
+    /// Fallible [Self::announce_peer].
+    ///
+    /// Returns [RequestError::Busy] for a full work queue or a full client query budget, and
+    /// [RequestError::Closed] once the actor is gone, instead of panicking.
+    pub async fn try_announce_peer(
+        &self,
+        info_hash: Id,
+        port: Option<u16>,
+    ) -> Result<Id, RequestError> {
+        let (port, implied_port) = match port {
+            Some(port) => (port, None),
+            None => (0, Some(true)),
+        };
+
+        let (sender, receiver) = flume::bounded(1);
+
+        self.0.try_send_work(ActorMessage::Put(
+            PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+                info_hash,
+                port,
+                implied_port,
+            }),
+            sender,
+            None,
+        ))?;
+
+        match receiver
+            .recv_async()
+            .await
+            .map_err(|_| RequestError::Closed)?
+        {
+            Ok(outcome) => Ok(outcome.target),
+            Err(error) => Err(match error {
+                PutError::Query(PutQueryError::Busy) => RequestError::Busy,
+                error => RequestError::Query(error),
+            }),
+        }
+    }
+
     // === Immutable data ===
 
     /// Get an Immutable data by its sha1 hash.
     pub async fn get_immutable(&self, target: Id) -> Option<Box<[u8]>> {
-        let (tx, rx) = flume::unbounded::<Box<[u8]>>();
+        let (tx, rx) = self.0.result_channel::<Box<[u8]>>();
         self.send(ActorMessage::Get(
             GetRequestSpecific::GetValue(GetValueRequestArguments {
                 target,
@@ -218,7 +309,7 @@ impl AsyncDht {
     ) -> GetMutableDetailed {
         let salt = salt.map(Into::into);
         let target = MutableItem::target_from_key(public_key, salt.as_deref());
-        let (values_tx, values_rx) = flume::unbounded::<MutableItem>();
+        let (values_tx, values_rx) = self.0.result_channel::<MutableItem>();
         let (outcome_tx, outcome_rx) = flume::bounded::<GetMutableOutcome>(1);
 
         self.send(ActorMessage::Get(
@@ -778,10 +869,7 @@ mod test {
             let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
             let request =
                 PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(older, None));
-            dht.0
-                 .0
-                .send(ActorMessage::Put(request, sender, None))
-                .unwrap();
+            dht.0.send(ActorMessage::Put(request, sender, None));
 
             let most_recent = dht
                 .get_mutable_most_recent(newer.key(), None)
@@ -978,10 +1066,7 @@ mod test {
                 let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
                 let request =
                     PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
-                dht.0
-                     .0
-                    .send(ActorMessage::Put(request, sender, None))
-                    .unwrap();
+                dht.0.send(ActorMessage::Put(request, sender, None));
             }
 
             std::thread::sleep(Duration::from_millis(100));

@@ -1,7 +1,7 @@
 //! UDP socket layer managing incoming/outgoing requests and responses.
 
 mod inflight_requests;
-use crate::common::{ErrorSpecific, Message, MessageType, RequestSpecific, ResponseSpecific};
+use crate::common::{ErrorSpecific, Id, Message, MessageType, RequestSpecific, ResponseSpecific};
 use inflight_requests::InflightRequests;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -38,6 +38,9 @@ pub struct KrpcSocket {
     local_addr: SocketAddrV4,
     /// Outbound request budget; present only on explicit client-only sockets.
     request_budget: Option<RequestBudget>,
+    /// Target of the iterative query currently driving this socket, if any.
+    /// Requests sent while it is set are tagged so cancelling that query can drop them.
+    scope: Option<Id>,
     // poll_interval: Duration,
 }
 
@@ -76,6 +79,7 @@ impl KrpcSocket {
             last_cleanup: Instant::now(),
             local_addr,
             request_budget: config.client_only.then(RequestBudget::new),
+            scope: None,
         })
     }
 
@@ -129,11 +133,31 @@ impl KrpcSocket {
         self.inflight_requests.contains(transaction_id)
     }
 
+    /// Tag the requests sent until the next call with the iterative query for `scope`.
+    ///
+    /// `Some(target)` and the following `None` are a pair: only the statements between them may
+    /// run while the tag is set, because every request sent in that window is attributed to
+    /// `target` and would be dropped by [`Self::cancel_scope`].
+    pub(crate) fn set_scope(&mut self, scope: Option<Id>) {
+        self.scope = scope;
+    }
+
+    /// Drop every request the query for `target` still has inflight.
+    pub(crate) fn cancel_scope(&mut self, target: Id) {
+        self.inflight_requests.remove_scope(target);
+    }
+
+    /// Drop one inflight request, e.g. because its PUT query was cancelled.
+    pub(crate) fn forget(&mut self, transaction_id: u32) {
+        self.inflight_requests.forget(transaction_id);
+    }
+
     /// Send a request to the given address and return the transaction_id.
     ///
-    /// Kept for callers that cannot act on a refusal (PUT queries, pings): a strict socket may
-    /// refuse the send, and the returned id is then an unregistered transaction id. Phase B
-    /// migrates those callers to [`Self::try_request`].
+    /// Kept for callers that cannot act on a refusal. A strict socket may refuse the send, and
+    /// the returned id is then an unregistered transaction id (a hole in the tid sequence), so
+    /// the caller must treat it as done immediately. In-crate query and ping code uses
+    /// [`Self::try_request`] instead.
     pub fn request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> u32 {
         match self.try_request(address, request) {
             Some(tid) => tid,
@@ -160,6 +184,9 @@ impl KrpcSocket {
         }
 
         self.inflight_requests.add(tid, address);
+        if let Some(scope) = self.scope {
+            self.inflight_requests.tag(tid, scope);
+        }
         let _ = self.send(address, message).map_err(|e| {
             debug!(?e, "Error sending request message");
         });

@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
+use crate::common::Id;
+
 #[derive(Debug, Clone)]
 pub struct InflightRequest {
     pub to: SocketAddrV4,
     pub sent_at: Instant,
+    /// Target of the iterative query that issued this request, when one did.
+    pub scope: Option<Id>,
 }
 
 impl InflightRequest {
@@ -44,8 +48,27 @@ impl InflightRequests {
             InflightRequest {
                 to,
                 sent_at: Instant::now(),
+                scope: None,
             },
         );
+    }
+
+    /// Tag an inflight request with the query scope that issued it.
+    pub fn tag(&mut self, transaction_id: u32, scope: Id) {
+        if let Some(request) = self.requests.get_mut(&transaction_id) {
+            request.scope = Some(scope);
+        }
+    }
+
+    /// Drop one inflight request without waiting for its timeout O(log n)
+    pub fn forget(&mut self, transaction_id: u32) {
+        self.requests.remove(&transaction_id);
+    }
+
+    /// Drop every inflight request issued by the query for `scope` O(n)
+    pub fn remove_scope(&mut self, scope: Id) {
+        self.requests
+            .retain(|_, request| request.scope != Some(scope));
     }
 
     /// Check if a transaction_id is still inflight and not expired O(log n)

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use tracing::{debug, trace};
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
     Node,
 };
 
-use super::socket::KrpcSocket;
+use super::{client_limits, socket::KrpcSocket};
 
 /// Stores data at the closest nodes after an [super::IterativeQuery] is done,
 /// or when a previous cached query is available.
@@ -22,10 +24,22 @@ pub struct PutQuery {
     pub request: PutRequestSpecific,
     errors: Vec<(u8, ErrorSpecific)>,
     extra_nodes: Box<[Node]>,
+    /// Candidates the strict transport refused, retried on later polls.
+    pending: Vec<Node>,
+    /// Set once [Self::start] ran, even when every first attempt was refused.
+    started: bool,
+    /// Whole-query deadline; only set for the strict profile.
+    deadline: Option<Instant>,
+    strict: bool,
 }
 
 impl PutQuery {
-    pub fn new(target: Id, request: PutRequestSpecific, extra_nodes: Option<Box<[Node]>>) -> Self {
+    pub fn new(
+        target: Id,
+        request: PutRequestSpecific,
+        extra_nodes: Option<Box<[Node]>>,
+        strict: bool,
+    ) -> Self {
         Self {
             target,
             stored_at: 0,
@@ -33,6 +47,11 @@ impl PutQuery {
             request,
             errors: Vec::new(),
             extra_nodes: extra_nodes.unwrap_or_default(),
+            pending: Vec::new(),
+            started: false,
+            // The deadline covers the token lookup this query may have to wait for.
+            deadline: strict.then(|| Instant::now() + client_limits::PUT_DEADLINE),
+            strict,
         }
     }
 
@@ -41,7 +60,7 @@ impl PutQuery {
         socket: &mut KrpcSocket,
         closest_nodes: &[Node],
     ) -> Result<(), PutError> {
-        assert!(!self.started(), "should not call PutQuery::start() twice");
+        assert!(!self.started, "should not call PutQuery::start() twice");
 
         let target = self.target;
         trace!(?target, "PutQuery start");
@@ -50,34 +69,75 @@ impl PutQuery {
             Err(PutQueryError::NoClosestNodes)?;
         }
 
+        if self.strict {
+            // Closest and extra nodes share one fixed budget.
+            let nodes = closest_nodes
+                .iter()
+                .chain(self.extra_nodes.iter())
+                .take(client_limits::MAX_PUT_NODES)
+                .cloned()
+                .collect::<Vec<_>>();
+
+            self.started = true;
+            self.dispatch(socket, nodes);
+
+            return Ok(());
+        }
+
         assert!(
             closest_nodes.len() <= u8::MAX as usize,
             "should not send PUT query to more than 256 nodes"
         );
 
-        for node in closest_nodes.iter().chain(self.extra_nodes.iter()) {
-            // Set correct values to the request placeholders
-            if let Some(token) = node.token() {
-                let tid = socket.request(
-                    node.address(),
-                    RequestSpecific {
-                        requester_id: Id::random(),
-                        request_type: RequestTypeSpecific::Put(PutRequest {
-                            token,
-                            put_request_type: self.request.clone(),
-                        }),
-                    },
-                );
-
-                self.inflight_requests.push(tid);
-            }
-        }
+        self.started = true;
+        self.dispatch(
+            socket,
+            closest_nodes
+                .iter()
+                .chain(self.extra_nodes.iter())
+                .cloned()
+                .collect(),
+        );
 
         Ok(())
     }
 
+    /// Send the PUT request to every node that carries a valid token.
+    ///
+    /// A refusal (throttled transport) is kept as a pending candidate instead of being dropped,
+    /// so no candidate is lost and nothing is counted as sent when it was not.
+    fn dispatch(&mut self, socket: &mut KrpcSocket, nodes: Vec<Node>) {
+        for node in nodes {
+            let Some(token) = node.token() else {
+                continue;
+            };
+
+            let request = RequestSpecific {
+                requester_id: Id::random(),
+                request_type: RequestTypeSpecific::Put(PutRequest {
+                    token,
+                    put_request_type: self.request.clone(),
+                }),
+            };
+
+            match socket.try_request(node.address(), request) {
+                Some(tid) => self.inflight_requests.push(tid),
+                None => {
+                    if self.pending.len() < client_limits::MAX_PUT_NODES {
+                        self.pending.push(node);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Take the transaction ids this query still holds on the socket.
+    pub fn take_inflight(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.inflight_requests)
+    }
+
     pub fn started(&self) -> bool {
-        !self.inflight_requests.is_empty()
+        self.started
     }
 
     pub fn inflight(&self, tid: u32) -> bool {
@@ -98,7 +158,7 @@ impl PutQuery {
             .position(|(_, err)| error.code == err.code)
         {
             // Increment the count of the existing error
-            self.errors[pos].0 += 1;
+            self.errors[pos].0 = self.errors[pos].0.saturating_add(1);
 
             // Move the updated element to maintain the order (highest count first)
             let mut i = pos;
@@ -106,14 +166,36 @@ impl PutQuery {
                 self.errors.swap(i, i - 1);
                 i -= 1;
             }
-        } else {
-            // Add the new error with a count of 1
+        } else if !self.strict || self.errors.len() < client_limits::MAX_PUT_ERROR_KINDS {
+            // Add the new error with a count of 1. A strict query keeps a fixed number of
+            // distinct codes so a hostile peer set cannot grow this array.
             self.errors.push((1, error));
         }
     }
 
     /// Check if the query has completed, returning the PUT outcome when complete.
-    pub fn poll_completion(&self, socket: &KrpcSocket) -> Result<Option<PutOutcome>, PutError> {
+    pub fn poll_completion(
+        &mut self,
+        socket: &mut KrpcSocket,
+    ) -> Result<Option<PutOutcome>, PutError> {
+        if self.deadline_reached() {
+            // Release the inflight slots only: the outbound token credit for these requests was
+            // already spent when they were sent and is not refunded. A late acknowledgement is
+            // worthless now.
+            for transaction_id in self.take_inflight() {
+                socket.forget(transaction_id);
+            }
+            self.pending.clear();
+
+            debug!(
+                target = ?self.target,
+                stored_at = self.stored_at,
+                "PutQuery deadline reached"
+            );
+
+            return self.finish();
+        }
+
         if !self.started() {
             return Ok(None);
         }
@@ -129,34 +211,51 @@ impl PutQuery {
             return Err(PutError::from(most_common_error));
         }
 
+        if !self.pending.is_empty() {
+            // Retry candidates the outbound budget refused, as far as it allows now.
+            let pending = std::mem::take(&mut self.pending);
+            self.dispatch(socket, pending);
+        }
+
         // And all queries got responses or timed out.
-        if self.is_done(socket) {
-            let target = self.target;
-
-            if self.stored_at == 0 {
-                let most_common_error = self.most_common_error();
-
-                debug!(
-                    ?target,
-                    ?most_common_error,
-                    nodes_count = self.inflight_requests.len(),
-                    "Put Query: failed"
-                );
-
-                return Err(most_common_error
-                    .map(|(_, error)| error)
-                    .unwrap_or(PutQueryError::Timeout.into()));
-            }
-
-            debug!(?target, stored_at = ?self.stored_at, "PutQuery Done successfully");
-
-            return Ok(Some(PutOutcome {
-                target: self.target,
-                stored_at: self.stored_at,
-            }));
+        if self.is_done(socket) && self.pending.is_empty() {
+            return self.finish();
         }
 
         Ok(None)
+    }
+
+    /// Whether the whole-query deadline of the strict profile has passed.
+    fn deadline_reached(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Turn a finished query into its outcome, without inventing a success.
+    fn finish(&self) -> Result<Option<PutOutcome>, PutError> {
+        let target = self.target;
+
+        if self.stored_at == 0 {
+            let most_common_error = self.most_common_error();
+
+            debug!(
+                ?target,
+                ?most_common_error,
+                nodes_count = self.inflight_requests.len(),
+                "Put Query: failed"
+            );
+
+            return Err(most_common_error
+                .map(|(_, error)| error)
+                .unwrap_or(PutQueryError::Timeout.into()));
+        }
+
+        debug!(?target, stored_at = ?self.stored_at, "PutQuery Done successfully");
+
+        Ok(Some(PutOutcome {
+            target: self.target,
+            stored_at: self.stored_at,
+        }))
     }
 
     fn is_done(&self, socket: &KrpcSocket) -> bool {
@@ -235,6 +334,14 @@ pub enum PutQueryError {
     /// PutQuery timed out with no responses neither success or errors
     #[error("PutQuery timed out with no responses neither success or errors")]
     Timeout,
+
+    /// The bounded client query budget is full; nothing was sent. Retry later.
+    #[error("Client query budget is exhausted")]
+    Busy,
+
+    /// The query was cancelled before it finished.
+    #[error("Query was cancelled")]
+    Cancelled,
 }
 
 /// PutQuery for [crate::MutableItem] errors
@@ -265,14 +372,30 @@ pub enum ConcurrencyError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::time::Instant;
+
     use crate::{
-        common::{PutMutableRequestArguments, PutRequestSpecific},
-        MutableItem, SigningKey,
+        common::{
+            AnnouncePeerRequestArguments, Id, PutMutableRequestArguments, PutRequestSpecific,
+        },
+        MutableItem, Node, SigningKey,
     };
 
-    use super::{ConcurrencyError, PutError, PutQuery};
+    use super::{ConcurrencyError, PutError, PutQuery, PutQueryError};
     use crate::common::ErrorSpecific;
+    use crate::rpc::client_limits;
+    use crate::rpc::config::Config;
     use crate::rpc::socket::KrpcSocket;
+
+    fn strict_socket() -> KrpcSocket {
+        KrpcSocket::new(&Config {
+            client_only: true,
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            ..Default::default()
+        })
+        .unwrap()
+    }
 
     #[test]
     fn mutable_majority_cas_failure_wins_over_completed_success() {
@@ -285,19 +408,129 @@ mod tests {
             item.clone(),
             Some(1000),
         ));
-        let mut query = PutQuery::new(*item.target(), request, None);
+        let mut query = PutQuery::new(*item.target(), request, None, false);
 
+        query.started = true;
         query.inflight_requests = vec![1, 2, 3];
         query.success();
         query.error(cas_failed());
         query.error(cas_failed());
 
-        let socket = KrpcSocket::client().unwrap();
+        let mut socket = KrpcSocket::client().unwrap();
 
         assert!(matches!(
-            query.poll_completion(&socket),
+            query.poll_completion(&mut socket),
             Err(PutError::Concurrency(ConcurrencyError::CasFailed))
         ));
+    }
+
+    fn announce_request(info_hash: Id) -> PutRequestSpecific {
+        PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+            info_hash,
+            port: 45_555,
+            implied_port: None,
+        })
+    }
+
+    fn token_node() -> Node {
+        Node::new_with_token(
+            Id::random(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45_555),
+            b"token".as_ref().into(),
+        )
+    }
+
+    #[test]
+    fn actor_bound_put_throttled_candidates_retry_after_refill() {
+        let request = announce_request(Id::random());
+        let mut query = PutQuery::new(*request.target(), request, None, true);
+        let mut socket = strict_socket();
+
+        socket.drain_request_budget();
+        query
+            .start(&mut socket, std::slice::from_ref(&token_node()))
+            .unwrap();
+
+        assert!(
+            query.inflight_requests.is_empty(),
+            "a refused send must not be counted as inflight"
+        );
+        assert_eq!(query.pending.len(), 1, "the refused candidate is kept");
+        assert!(
+            query.started(),
+            "start() ran, so it must not be started again"
+        );
+
+        assert!(query.poll_completion(&mut socket).unwrap().is_none());
+        assert_eq!(query.pending.len(), 1, "no budget means no send");
+
+        socket.grant_request_credit(1);
+
+        assert!(query.poll_completion(&mut socket).unwrap().is_none());
+        assert!(
+            query.pending.is_empty(),
+            "a retried candidate leaves the pending set"
+        );
+        assert_eq!(query.inflight_requests.len(), 1);
+    }
+
+    #[test]
+    fn actor_bound_put_deadline_fails_instead_of_hanging() {
+        let request = announce_request(Id::random());
+        let target = *request.target();
+        let mut socket = strict_socket();
+
+        // The token lookup this PUT waits for must not extend its deadline.
+        let mut waiting = PutQuery::new(target, request.clone(), None, true);
+        waiting.deadline = Some(
+            Instant::now()
+                .checked_sub(client_limits::PUT_DEADLINE)
+                .expect("monotonic clock must allow backdating the deadline"),
+        );
+
+        assert!(matches!(
+            waiting.poll_completion(&mut socket),
+            Err(PutError::Query(PutQueryError::Timeout))
+        ));
+
+        // A started query with a spent budget also ends at the deadline.
+        let mut query = PutQuery::new(target, request, None, true);
+        socket.drain_request_budget();
+        query
+            .start(&mut socket, std::slice::from_ref(&token_node()))
+            .unwrap();
+        assert_eq!(query.pending.len(), 1);
+
+        query.deadline = Some(
+            Instant::now()
+                .checked_sub(client_limits::PUT_DEADLINE)
+                .expect("monotonic clock must allow backdating the deadline"),
+        );
+
+        assert!(matches!(
+            query.poll_completion(&mut socket),
+            Err(PutError::Query(PutQueryError::Timeout))
+        ));
+        assert!(
+            query.pending.is_empty(),
+            "a finished query keeps no pending work"
+        );
+    }
+
+    #[test]
+    fn actor_bound_put_error_kinds_are_capped() {
+        let request = announce_request(Id::random());
+        let mut query = PutQuery::new(*request.target(), request, None, true);
+        query.inflight_requests = vec![1];
+
+        for code in 0..(client_limits::MAX_PUT_ERROR_KINDS as i32 + 20) {
+            query.error(ErrorSpecific {
+                code,
+                description: "error".to_string(),
+            });
+        }
+
+        assert_eq!(query.errors.len(), client_limits::MAX_PUT_ERROR_KINDS);
     }
 
     fn cas_failed() -> ErrorSpecific {
