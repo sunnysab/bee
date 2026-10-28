@@ -224,6 +224,18 @@ cda 静审指出：先前 worker 用 lookup 开始时刻判断新鲜，Admission
 
 115＋782 当前语义合流已按新 SOURCE 完成 [001 fresh QA](../evidence/connectivity/diagnostic-host-integration/001/README.md)：16 条测试命令、82 次 passed、49 个宿主 unique、0 failed/ignored；autoExact 1/1（18.22s）达到 Empty drop 恰一次→生产 guarded PUT→受保护 seed 自动认证→首 DATA→显式 cleanup→第二 DATA。两 feature 的 wait 各6、dense/Pending/frozen-stop exact 各1、真实 offlineSeed/Relay 均通过；双 feature check/Clippy/build 6/6、default all-target check、fmt、Node26 note 三脚本通过。独审结论 `ACCEPT_DIAGNOSTIC_HOST_INTEGRATION_SCOPED`，无必须修复项；原文及交付范围见 [002 delivery](../evidence/connectivity/diagnostic-host-integration/002-delivery/README.md)。Root 编辑时点仍为 `115b804`；本次诊断提交/Root fast-forward 与真实小门禁另留交付回执，不冒充已完成。115 的002、782 的007及各自 ACCEPT 仍仅属原历史范围；secret6/rotation2 仅按相同源 hash carry-forward，不算本次新测。没有加入 SDK events/perf 或另一树故障矩阵 WIP，不证明真实 NAT、公网或完整 D4/D5；LOOKUP_EMPTY 不等同双 key 轮次或 JOIN 终局失败。
 
+### D6 冷发现计量（开发验证通过，最终 HEAD 待测，不重置上述验收）
+
+在既有 `automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data` 内追加只读采样，不另建 cold harness、不改原流程或断言。测试体入口的真实 `Instant` 包含本例 runtime 构建、保护文件/私有 Testnet/映射 fixture 与 B 自动发布准备，不含进程及 libtest 启动；`elapsed_ms_from_test_body_start` 在实际观察到 A enable、首个 hint 批次、双方 Neighbor READY、双方端到端 Noise READY 和首个完整 DATA 时分别取样。因此 Noise READY/首 DATA 字段也是测试体 setup→对应事件的连接总耗时，不使用 cleanup 结束时间替代连接事件。
+
+`lookup_completion_observed_upper_bound_ms` 从 A 调用 `enable_discovery_with_seeds` 前取样，截止于测试在生产 poll 后首次读到已由 Node take 观察的非空、当前 generation/sequence、未过期 snapshot。它含原 poll/sleep 间隔、pump 批处理与测试状态/WAN 只读 getter 开销，是查询完成被观察的上界，不是 SDK 后端精确请求耗时，也不声称测到了首个请求的精确排程时刻。getter 仅在 cfg(test) 返回该批次计数，不更新 Node 时钟、首次观察起点或 TTL，锁忙为缺样而非零。
+
+分母为同一实际批次的 `received_unique_hints`：生产 DhtBackend 已按地址去重，只采首个非空批次一次，不把重复 poll、重试或 READY 重复计入。`attempted_unique_hints_in_observed_batch` 是该批次地址与现有非零 Admission 尝试表的交集；该表本来累计，本冷 fixture 仅使用全新 A enable 后的首个非空批次，因此没有旧批次尝试混入，不将其泛化为任意后续批次的独立选择计数。两个转换分别为实际 0→认证 Neighbor READY、实际 0→端到端 Session READY 的次数除以该分母；另列首 DATA 确认的新 Session 次数，不以预准入、placeholder、邻居 Hop READY 冒充业务 Session，也不写死预期 1/1。零分母的比例为 JSON null/`NOT_APPLICABLE`；缺少真实 hint 采样直接报错，不伪造零值或 completed。
+
+原全部认证/DATA、stop/cleanup、第二 DATA、release 与 runtime 归还走到底后，才输出一次独立 JSON 行：`schema_version=1`、`phase=cold_protected_seed_auto_join`、`status=completed`、毫秒单位、原点/边界说明、批次 ordinal/计数、两种转换和阶段时刻，不输出地址、私有 ID、key 或凭据。新增计量自检覆盖零分母及 received→attempted→READY→DATA 计数关系；原 panic/Err 不隐藏，失败不输出 completed。executor 应在最终集成 HEAD 的独立新进程 exact＋nocapture 运行，要求退出成功且恰一条可解析 completed JSON；缺记录或非零退出都是 Gate 失败，保留失败样本。
+
+本冷计量已完成[开发 QA](../evidence/connectivity/cold-discovery-metrics/001/README.md)与限定独审 `ACCEPT_COLD_DISCOVERY_METRIC_SCOPED`，原文及交付边界见[002 delivery](../evidence/connectivity/cold-discovery-metrics/002-delivery/README.md)：5 条测试命令、10/10 个实际宿主用例（auto1、wait6、dense1、Pending1、frozen-stop1），原认证、两次 DATA 与显式清理链完整通过；恰一条 completed JSON 的实际单批候选、A 侧新增 Neighbor 与业务 Session 均为 1，两个比例为实际 1/1。combined check/Clippy/build、DHT-only cfgcheck 与 fmt 已通过；首次 Clippy101 及历史路径探查 FAIL 均保留，cfg(test) 返回类型等价 alias 的修正不改变行为。上述是未提交源码的开发验证，不将434或其他旧 PASS 冒充本次测量，最终集成 HEAD 仍须独立新进程重测。该私有 LoopbackLab 冷发现 phase 与 OFF/ON steady CPU/RSS/UDP fixture 不同，既不是两组对比值，也不能由单批候选推出性能改善或公网成功概率；最终 D6 未验收。
+
 ## 未冻结 / 开放项
 
 已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root 编辑时点 `115b804` 已含 D4 seed、SDK guard、D3 与自动链路；当前诊断合流 fresh QA/限定独审通过，提交/Root 门禁见新交付回执。仍开放：真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。

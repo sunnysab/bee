@@ -876,6 +876,19 @@ impl Drop for Discovery {
     }
 }
 
+#[cfg(all(test, feature = "connectivity-mapping"))]
+type ObservedBatchMetadata = (u64, u64, usize, usize);
+#[cfg(all(test, feature = "connectivity-mapping"))]
+type TestDiscoveryStatus = (
+    bool,
+    bool,
+    bool,
+    Option<&'static str>,
+    Option<&'static str>,
+    Result<bool>,
+    Option<ObservedBatchMetadata>,
+);
+
 /// Fixture hooks of the announcement side: they enqueue exactly the control messages the Node
 /// would, so the worker path stays the production one and no entry point is widened for tests.
 #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -908,21 +921,41 @@ impl Discovery {
     }
 
     /// Safe fixture diagnostics only; busy reads remain errors, never a false WAN observation.
-    pub(super) fn test_status(
-        &self,
-    ) -> (
-        bool,
-        bool,
-        bool,
-        Option<&'static str>,
-        Option<&'static str>,
-        Result<bool>,
-    ) {
-        let (lookup, announce) = match self.results.try_lock() {
-            Ok(slot) => slot.as_ref().map_or((None, None), |snapshot| {
-                (snapshot.error, snapshot.announce_error)
+    /// Final metadata is a current, observed, unexpired batch: generation, sequence, unique hint
+    /// count and attempted_unique_hints_in_observed_batch (addresses, never retry counts).
+    /// Attempts intersect the cumulative Admission table; cold metrics use only its first nonempty
+    /// batch after enable, when no earlier hint could have populated that table.
+    pub(super) fn test_status(&self) -> TestDiscoveryStatus {
+        let (lookup, announce, observed_batch) = match self.results.try_lock() {
+            Ok(slot) => slot.as_ref().map_or((None, None, None), |snapshot| {
+                let observed_batch = (snapshot.generation
+                    == self.generation.load(Ordering::Acquire)
+                    && snapshot.sequence == self.admission.seen
+                    && snapshot.observed.is_some_and(|(_, expired)| !expired))
+                .then(|| {
+                    // DhtBackend already de-duplicates the addresses of a production batch.
+                    let attempted_unique_hints_in_observed_batch = snapshot
+                        .hints
+                        .iter()
+                        .filter(|address| {
+                            self.seeds.iter().any(|seed| {
+                                self.admission
+                                    .attempts
+                                    .get(&(*seed, **address))
+                                    .is_some_and(|attempts| *attempts > 0)
+                            })
+                        })
+                        .count();
+                    (
+                        snapshot.generation,
+                        snapshot.sequence,
+                        snapshot.hints.len(),
+                        attempted_unique_hints_in_observed_batch,
+                    )
+                });
+                (snapshot.error, snapshot.announce_error, observed_batch)
             }),
-            Err(_) => (Some("DISCOVERY_STATUS_BUSY"), None),
+            Err(_) => (Some("DISCOVERY_STATUS_BUSY"), None, None),
         };
         let wan = match self.backend.try_lock() {
             Ok(slot) => match slot.as_ref() {
@@ -938,6 +971,7 @@ impl Discovery {
             lookup,
             announce,
             wan,
+            observed_batch,
         )
     }
 

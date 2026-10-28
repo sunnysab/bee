@@ -41,6 +41,7 @@ fn wait_for_batch(nodes: &mut [Node], index: usize, previous: u64) -> Result<()>
 
 #[test]
 fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> Result<()> {
+    let test_body_started = Instant::now();
     // Keep the runtime alive until Node owners have signalled their workers, even on unwinding.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -122,7 +123,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     }
     assert!(
         published,
-        "production worker never published its actual mesh socket: batches={:?}, mapping={}, member={}, socket={}, drops={:?}, status(approved,queued,clock,lookup,announce,wan)={:?}",
+        "production worker never published its actual mesh socket: batches={:?}, mapping={}, member={}, socket={}, drops={:?}, status(approved,queued,clock,lookup,announce,wan,observed_batch)={:?}",
         nodes[1]
             .discovery
             .as_ref()
@@ -152,23 +153,41 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let seeds = DiscoverySeeds::load(&seeds_path, network, a_id)?;
     let lookup = config(&a_files, bootstrap);
     assert!(!lookup.announce && !lookup.allow_unverified_announce);
+    let neighbor_before = nodes[0].neighbor_epoch(b_id);
+    let session_before = nodes[0].session_epoch(b_id);
+    let a_enable_started = Instant::now();
     nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, 0)?;
     assert_eq!(nodes[0].member_count(), Some(2));
     assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
     assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
     assert_eq!(nodes[0].paths.path_count(), 0);
     assert!(nodes[0].neighbor_epoch(b_id).is_none());
+    let mut first_hint_sample = None;
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline
         && (nodes[0].neighbor_epoch(b_id).is_none() || nodes[1].neighbor_epoch(a_id).is_none())
     {
         pump(&mut nodes, 0)?;
+        if first_hint_sample.is_none()
+            && let Some(batch) = nodes[0]
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.test_status().6)
+            && batch.2 > 0
+        {
+            // Sample only after production take marked this actual batch observed. The elapsed
+            // bound includes polling and the read-only status/WAN getter, not just SDK query time.
+            first_hint_sample = Some((Instant::now(), batch));
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     let hop = nodes[0]
         .neighbor_epoch(b_id)
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_NOT_READY"))?;
     assert_eq!(nodes[1].neighbor_epoch(a_id), Some(hop));
+    let neighbor_ready_observed = Instant::now();
+    let new_authenticated_neighbors =
+        usize::from(neighbor_before.is_none() && nodes[0].neighbor_epoch(b_id).is_some());
     assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
     assert!(nodes[0].stats.signature_checks > 0 && nodes[1].stats.signature_checks > 0);
     assert!(nodes[1].stats.noise_started > 0);
@@ -183,6 +202,9 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         .session_epoch(b_id)
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_SESSION_NOT_READY"))?;
     assert_eq!(nodes[1].session_epoch(a_id), Some(epoch));
+    let session_ready_observed = Instant::now();
+    let new_e2e_ready_sessions =
+        usize::from(session_before.is_none() && nodes[0].session_epoch(b_id).is_some());
     let route = path(&mut nodes, &[0, 1], 0)?;
     let transport = nodes[0].path_transport(route, false, 0)?;
     assert_eq!(transport.remote_addr, SocketAddr::V4(mesh));
@@ -198,6 +220,10 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert_eq!(
         (received.peer, received.ingress, received.epoch),
         (a_id, a_id, epoch)
+    );
+    let first_data_observed = Instant::now();
+    let new_e2e_sessions_with_first_data = usize::from(
+        session_before.is_none() && nodes[0].session_epoch(b_id) == Some(received.epoch),
     );
     assert!(nodes[1].receive_ip().is_none());
     assert_eq!(
@@ -248,5 +274,69 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     pump(&mut nodes, 0)?;
     drop(nodes);
     runtime.shutdown_timeout(Duration::from_secs(5));
+
+    let (hint_observed, (generation, sequence, unique_hints, attempted_unique_hints)) =
+        first_hint_sample.ok_or(Error::Invalid(
+            "AUTOMATIC_JOIN_METRIC_NO_OBSERVED_HINT_BATCH",
+        ))?;
+    let elapsed_ms = |at: Instant| at.duration_since(test_body_started).as_secs_f64() * 1000.0;
+    let conversion = |numerator: usize, denominator: usize| {
+        (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    };
+    assert!(conversion(new_authenticated_neighbors, 0).is_none());
+    assert!(attempted_unique_hints <= unique_hints);
+    assert!(new_authenticated_neighbors <= attempted_unique_hints);
+    assert!(new_e2e_ready_sessions <= new_authenticated_neighbors);
+    assert!(new_e2e_sessions_with_first_data <= new_e2e_ready_sessions);
+    let neighbor_ratio = conversion(new_authenticated_neighbors, unique_hints)
+        .map_or_else(|| "null".to_string(), |ratio| ratio.to_string());
+    let session_ratio = conversion(new_e2e_ready_sessions, unique_hints)
+        .map_or_else(|| "null".to_string(), |ratio| ratio.to_string());
+    let conversion_status = if unique_hints == 0 {
+        "NOT_APPLICABLE"
+    } else {
+        "MEASURED"
+    };
+    // Emit exactly once, after every original assertion and explicit cleanup. A failed test emits
+    // no completed record; this cold phase is not the separate OFF/ON steady-state comparison.
+    println!(
+        concat!(
+            "\n{{\"schema_version\":1,\"phase\":\"cold_protected_seed_auto_join\",",
+            "\"status\":\"completed\",\"time_unit\":\"ms\",\"clock\":\"std_instant\",",
+            "\"timing_scope\":\"test_body_including_runtime_and_fixture_setup_excluding_process_and_libtest_startup\",",
+            "\"lookup_scope\":\"a_enable_to_observed_nonempty_batch_including_poll_and_status_wan_read_overhead\",",
+            "\"candidate_count_scope\":\"single_observed_batch_unique_addresses_not_retries_or_repeated_polls\",",
+            "\"elapsed_ms_from_test_body_start\":{{\"a_enable\":{},\"first_hint_snapshot_observed\":{},",
+            "\"authenticated_neighbor_ready\":{},\"e2e_noise_ready\":{},\"first_data\":{}}},",
+            "\"lookup_completion_observed_upper_bound_ms\":{},",
+            "\"batch\":{{\"generation\":{},\"sequence\":{},\"received_unique_hints\":{},",
+            "\"attempted_unique_hints_in_observed_batch\":{}}},",
+            "\"transitions\":{{\"new_authenticated_neighbors\":{},\"new_e2e_ready_sessions\":{},",
+            "\"new_e2e_sessions_with_first_data\":{}}},",
+            "\"candidate_to_authenticated_neighbor\":{{\"numerator\":{},\"denominator\":{},\"ratio\":{},\"status\":\"{}\"}},",
+            "\"candidate_to_e2e_session\":{{\"numerator\":{},\"denominator\":{},\"ratio\":{},\"status\":\"{}\"}}}}"
+        ),
+        elapsed_ms(a_enable_started),
+        elapsed_ms(hint_observed),
+        elapsed_ms(neighbor_ready_observed),
+        elapsed_ms(session_ready_observed),
+        elapsed_ms(first_data_observed),
+        hint_observed.duration_since(a_enable_started).as_secs_f64() * 1000.0,
+        generation,
+        sequence,
+        unique_hints,
+        attempted_unique_hints,
+        new_authenticated_neighbors,
+        new_e2e_ready_sessions,
+        new_e2e_sessions_with_first_data,
+        new_authenticated_neighbors,
+        unique_hints,
+        neighbor_ratio,
+        conversion_status,
+        new_e2e_ready_sessions,
+        unique_hints,
+        session_ratio,
+        conversion_status,
+    );
     Ok(())
 }
