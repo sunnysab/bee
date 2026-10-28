@@ -624,7 +624,6 @@ impl Sync {
         can_commit: bool,
     ) -> Result<Effects> {
         let mut effects = Effects::default();
-        self.expire_waiting(now);
         let due = self
             .last_hello
             .is_none_or(|last| now >= last.saturating_add(HELLO_INTERVAL));
@@ -649,6 +648,12 @@ impl Sync {
         if !can_commit {
             return Ok(effects);
         }
+        // Reconcile against the durable head before TTL cleanup can discard fork evidence.
+        if let Some(candidate) = self.retire_published(state)? {
+            effects.candidate = Some(candidate);
+            return Ok(effects);
+        }
+        self.expire_waiting(now);
         if self.transfer.is_some() {
             self.expire_chunks(now);
             effects.candidate = self.finish(state, now)?.candidate;
@@ -785,7 +790,34 @@ impl Sync {
         )
     }
 
+    fn retire_published(&mut self, state: &State) -> Result<Option<State>> {
+        while let Some((&sequence, item)) = self.waiting.first_key_value() {
+            if sequence > state.head().0 {
+                break;
+            }
+            let commit = item.commit.clone();
+            if state.commit_id(sequence) == Some(commit.id()?) {
+                self.remove(sequence);
+                continue;
+            }
+            let mut probe = state.clone();
+            match probe.accept(commit) {
+                Ok(_) => {}
+                Err(_) if probe.is_unavailable() => {
+                    self.remove(sequence);
+                    return Ok(Some(probe));
+                }
+                Err(_) => return Err(Error::Invalid("M8_BAD_RECORD")),
+            }
+            self.remove(sequence);
+        }
+        Ok(None)
+    }
+
     fn drain(&mut self, state: &State) -> Result<Option<State>> {
+        if let Some(candidate) = self.retire_published(state)? {
+            return Ok(Some(candidate));
+        }
         let mut candidate = state.clone();
         let mut accepted = 0;
         while accepted < MAX_RECORDS {

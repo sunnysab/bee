@@ -313,6 +313,68 @@ fn fake_progress_only_triggers_a_bounded_fetch() {
 }
 
 #[test]
+fn pending_store_duplicate_is_retired_against_the_durable_head() {
+    let root = Identity::generate().unwrap();
+    let (_, commits) = history(&root, 1);
+    let state = State::new(NET, root.public(), EPOCH).unwrap();
+    let mut sync = Sync::new(NET, EPOCH).unwrap();
+    let record = packet(Message::Record(commits[0].clone()));
+    let published = sync
+        .receive(PEER_A, &record, &state, NOW, 0, true)
+        .unwrap()
+        .candidate
+        .unwrap();
+    sync.receive(PEER_B, &record, &state, NOW, 1, false)
+        .unwrap();
+    assert_eq!(sync.resources().0, 1);
+    let effects = sync.tick(&[], &published, 2, true).unwrap();
+    assert!(effects.candidate.is_none());
+    assert_eq!(sync.resources(), (0, 0));
+}
+
+#[test]
+fn pending_store_conflicting_seal_is_not_lost_after_publish() {
+    let root = Identity::generate().unwrap();
+    let (_, commits) = history(&root, 1);
+    let state = State::new(NET, root.public(), EPOCH).unwrap();
+    let mut sync = Sync::new(NET, EPOCH).unwrap();
+    let published = sync
+        .receive(
+            PEER_A,
+            &packet(Message::Record(commits[0].clone())),
+            &state,
+            NOW,
+            0,
+            true,
+        )
+        .unwrap()
+        .candidate
+        .unwrap();
+    let alternate = Op::signed(&root, claims(1), add_member([0xfe; 32])).unwrap();
+    let fork = state.prepare(alternate, &root, NOW).unwrap();
+    sync.receive(
+        PEER_B,
+        &packet(Message::Record(fork)),
+        &state,
+        NOW,
+        1,
+        false,
+    )
+    .unwrap();
+    // Busy storage must not expire a verified seal before the durable head can classify it.
+    sync.tick(&[], &state, 60_001, false).unwrap();
+    assert_eq!(sync.resources().0, 1);
+    let effects = sync.tick(&[], &published, 60_002, true).unwrap();
+    assert!(
+        effects
+            .candidate
+            .expect("buffered root fork must fail closed")
+            .is_unavailable()
+    );
+    assert_eq!(sync.resources(), (0, 0));
+}
+
+#[test]
 fn busy_host_buffers_without_publishing() {
     let root = Identity::generate().unwrap();
     let (_, commits) = history(&root, 40);
