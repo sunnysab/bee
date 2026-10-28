@@ -7,6 +7,7 @@
 //! mapping remains readable data. Only a broken fixture invariant is an error. Mapping-only
 //! answers remain `unknown`. `owned-node` additionally drives real authenticated DATA in a
 //! private three-namespace WAN fixture, without promoting mapping observations to Verified.
+//! `preferred-node` only controls local bind/enable stages while the SDK renews on its real timer.
 use mesh_core::{
     identity::{Identity, Trust, node_id},
     transport::NetScope,
@@ -36,6 +37,7 @@ const WITNESS: Ipv4Addr = Ipv4Addr::new(172, 31, 254, 2);
 const OWNED_PORT: u16 = 47880;
 const WITNESS_PORT: u16 = 47881;
 const OWNED_BOUND: Duration = Duration::from_secs(100);
+const PREFERRED_BOUND: Duration = Duration::from_secs(MAX_LEASE_SECONDS + 90);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -64,11 +66,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let (local, gateway, interface) = endpoints(&rest[1..])?;
             staged(rest[0].as_str(), local, gateway, interface).await?
         }
-        "owned-node" => {
+        "owned-node" | "preferred-node" => {
             if rest.len() != 1 {
                 return Err("EXPECTED_OWNED_NODE_ROLE".into());
             }
-            owned_node(&rest[0]).await?
+            owned_node(&rest[0], verb == "preferred-node").await?
         }
         "mismatch" => {
             if rest.len() != 5 {
@@ -613,8 +615,23 @@ fn owned_packet(role: &str, sequence: u64) -> Vec<u8> {
     packet
 }
 
-async fn owned_node(role: &str) -> Result<Value, Box<dyn Error>> {
-    let actual = owned_address(role)?;
+fn preferred_bind(role: &str, configuration: &Value) -> Result<SocketAddrV4, Box<dyn Error>> {
+    let mut actual = owned_address(role)?;
+    if role == "a" {
+        let port = configuration["local_port"]
+            .as_u64()
+            .filter(|port| (1024..=65535).contains(port))
+            .ok_or("EXPECTED_ACTUAL_PREFERRED_LOCAL_PORT")?;
+        actual.set_port(port as u16);
+    } else if configuration.get("local_port").is_some() {
+        return Err("PREFERRED_LOCAL_PORT_ONLY_FOR_A".into());
+    }
+    Ok(actual)
+}
+
+async fn owned_node(role: &str, preferred: bool) -> Result<Value, Box<dyn Error>> {
+    let process_started = Instant::now();
+    let mut actual = owned_address(role)?;
     owned_namespace()?;
     let identity = Identity::generate()?;
     emit(
@@ -630,7 +647,17 @@ async fn owned_node(role: &str) -> Result<Value, Box<dyn Error>> {
         }
     });
     // The witness waits for both clients' actual mapping tuples before its public peer setup.
-    let configuration: Value = serde_json::from_str(&commands.recv_timeout(MAPPING_BOUND * 3)??)?;
+    let configuration_bound = if preferred {
+        PREFERRED_BOUND.saturating_sub(process_started.elapsed())
+    } else {
+        MAPPING_BOUND * 3
+    };
+    let configuration: Value = serde_json::from_str(&commands.recv_timeout(configuration_bound)??)?;
+    if preferred {
+        actual = preferred_bind(role, &configuration)?;
+    } else if configuration.get("local_port").is_some() {
+        return Err("OWNED_LOCAL_PORT_IS_FIXED".into());
+    }
     let entries = configuration["peers"]
         .as_array()
         .ok_or("EXPECTED_OWNED_PEERS")?;
@@ -678,14 +705,23 @@ async fn owned_node(role: &str) -> Result<Value, Box<dyn Error>> {
     for peer in &peers {
         node.add_peer(peer.id, vec![peer.address.into()])?;
     }
-    let mapped = role != "witness";
+    let mapped = role != "witness" && !(preferred && role == "a");
     if mapped {
         node.enable_port_mapping(
             binding(*actual.ip(), GATEWAY, "veth-a"),
             &tokio::runtime::Handle::current(),
         )?;
     }
-    let result = drive_owned_node(&mut node, role, actual, &mut peers, &commands, mapped).await;
+    let result = drive_owned_node(
+        &mut node,
+        role,
+        actual,
+        &mut peers,
+        &commands,
+        mapped,
+        preferred.then_some(process_started),
+    )
+    .await;
     // Even a failed stage cancels and deletes only this Node's mapping while the other polls.
     let shutdown = node.disable_port_mapping().await;
     let cleared = node.port_mapping_observation().is_none();
@@ -701,9 +737,15 @@ async fn drive_owned_node(
     actual: SocketAddrV4,
     peers: &mut [OwnedPeer],
     commands: &std::sync::mpsc::Receiver<std::io::Result<String>>,
-    mapped: bool,
+    mut mapped: bool,
+    preferred_started: Option<Instant>,
 ) -> Result<Value, Box<dyn Error>> {
+    let preferred = preferred_started.is_some();
+    let bound = preferred_started.map_or(OWNED_BOUND, |started| {
+        PREFERRED_BOUND.saturating_sub(started.elapsed())
+    });
     let started = Instant::now();
+    let mut mapping_started = started;
     let base_wall = wall()?;
     let mut published = false;
     let mut ready = false;
@@ -713,7 +755,7 @@ async fn drive_owned_node(
         let elapsed = started.elapsed();
         let now = elapsed.as_millis() as u64;
         let wall = base_wall + elapsed.as_secs();
-        if elapsed >= OWNED_BOUND {
+        if elapsed >= bound {
             return Err("OWNED_NODE_STAGE_TIMEOUT".into());
         }
         node.poll(wall, now)?;
@@ -741,7 +783,7 @@ async fn drive_owned_node(
                         "wire_same_nonzero_suggestion_proven": false}),
                     );
                     published = true;
-                } else if elapsed >= MAPPING_BOUND {
+                } else if mapping_started.elapsed() >= MAPPING_BOUND {
                     return Err("OWNED_NODE_MAPPING_TIMEOUT".into());
                 }
             } else {
@@ -795,6 +837,43 @@ async fn drive_owned_node(
             Ok(line) => {
                 let command: Value = serde_json::from_str(&line?)?;
                 match command["op"].as_str() {
+                    Some("lan-peer") if preferred && role == "b" => {
+                        let address: SocketAddrV4 = command["address"]
+                            .as_str()
+                            .ok_or("EXPECTED_PREFERRED_LAN_TUPLE")?
+                            .parse()?;
+                        let peer = peers
+                            .iter_mut()
+                            .find(|peer| peer.name == "a")
+                            .ok_or("PREFERRED_LAN_PEER_MISSING")?;
+                        if *address.ip() != LOCAL
+                            || address.port() < 1024
+                            || node.neighbor_epoch(peer.id).is_some()
+                            || node.session_epoch(peer.id).is_some()
+                        {
+                            return Err("PREFERRED_LAN_SETUP_TOO_LATE_OR_BAD_TUPLE".into());
+                        }
+                        if address != peer.address {
+                            node.add_peer(peer.id, vec![address.into()])?;
+                            peer.address = address;
+                        }
+                        emit(
+                            &json!({"stage": "lan-peer", "local": actual.to_string(), "remote": address.to_string()}),
+                        );
+                    }
+                    Some("map") if preferred && role == "a" && !mapped && ready => {
+                        node.enable_port_mapping(
+                            binding(*actual.ip(), GATEWAY, "veth-a"),
+                            &tokio::runtime::Handle::current(),
+                        )?;
+                        mapped = true;
+                        published = false;
+                        mapping_started = Instant::now();
+                    }
+                    Some("observation") if preferred && mapped => {
+                        emit(&json!({"stage": "observation", "role": role,
+                            "local": actual.to_string(), "observation": seen(node).as_ref().map(Seen::json)}));
+                    }
                     Some("stop") => {
                         return Ok(json!({"stage": "stopped", "role": role,
                         "status": "PASS_OWNED_NODE_STOPPED", "sent": sent, "received": received,
@@ -874,6 +953,32 @@ mod tests {
         mesh_core::session::validate_ip(&first).unwrap();
         assert_eq!(&first[20..], b"owned-wan:witness:1");
         assert_ne!(first, owned_packet("witness", 2));
+    }
+
+    #[test]
+    fn preferred_ports_only_change_as_actual_local_bind_for_a() {
+        assert_eq!(
+            preferred_bind("a", &json!({"local_port": 40001})).unwrap(),
+            SocketAddrV4::new(LOCAL, 40001)
+        );
+        assert_eq!(
+            preferred_bind("b", &json!({})).unwrap(),
+            owned_address("b").unwrap()
+        );
+        assert_eq!(PREFERRED_BOUND, Duration::from_secs(270));
+        for bad in [
+            json!(0),
+            json!(1023),
+            json!(65536),
+            json!(true),
+            json!("40001"),
+            json!(null),
+        ] {
+            assert!(preferred_bind("a", &json!({"local_port": bad})).is_err());
+        }
+        for role in ["b", "witness", "other"] {
+            assert!(preferred_bind(role, &json!({"local_port": 40001})).is_err());
+        }
     }
 
     #[test]
