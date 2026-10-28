@@ -33,7 +33,7 @@ Status: proposed —— D0 BLOCKED（本地基线 PASS；`portmapper` 属适配�
 3. **单 IPv4 网关闭环。** 网关/出口不唯一或不一致时拒绝（计划错误码 `PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射；native 部署保持静态白名单（`NativePermit::check_peer`），动态映射在 native 返回明确错误，不放宽 permit。
 4. **生命周期以适配为主，不自研协议。** 续租与协议探测优先由库负责；未从 API 取得的协议和租期必须标为未知，不能把探测支持的协议当作实际所用协议，也不能把本地重验证期限冒充网关租期。外部验证、本地失效与网络变更处理由宿主补充；关闭时调用 `deactivate` 并在限定时间内尽力释放，不承诺释放成功；`SIGKILL` 后依赖网关实际租约，重启必须重新确认。
 5. **门闩：默认关闭。** `compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止公共外网操作；但显式 fixture 授权的隔离网关必须可测（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"，fixture 授权不覆盖公共地址与生产许可）。M8 的策略动作若需要新增，必须独立 ABI/恢复 ADR 批准后实现；治理扩展未完成的 managed 模式拒绝启用（判定点单独设计，不是常量开关）。
-6. **后台隔离。** 独立 worker 线程 + 固定容量通道；只传小体积纯数据（地址、协议、租约、错误枚举、来源）；不持有 `&mut Node`、`Secret`、`Identity`。`Node::poll` 每次最多 drain 固定条数，超出丢弃并计数；worker 故障不向 `poll` 返回错误、不阻塞收发。
+6. **后台隔离。** 独立 worker 线程 + 固定容量通道；portmapper 在创建 `Client` 时会调用 `tokio::spawn`，因此 worker 必须先建立具备所需 I/O、定时器能力的 Tokio 运行时；其直接依赖只由可选 feature 引入，默认依赖树不变，并需验证任务取消和运行时关闭。只传小体积纯数据（地址、协议、租约、错误枚举、来源）；不持有 `&mut Node`、`Secret`、`Identity`。`Node::poll` 每次最多 drain 固定条数，超出丢弃并计数；worker 故障不向 `poll` 返回错误、不阻塞收发。
 7. **预算独立。** socket/FD/线程/通道长度/单次 drain/丢弃计数全为定值，不占业务 DATA 的 `Bucket`（`NODE_IO_BUDGET_BYTES`/`PEER_IO_BUDGET_BYTES` 不变）。
 8. **可观测但脱敏。** 复用 `apps/mesh-lab/src/telemetry.rs` 固定标签枚举（协议 pcp/nat-pmp/upnp，结果 ok/unsupported/refused/timeout/renew_failed）；不导出完整公网 IP、网关凭据或任何 secret（沿用 [M8 观测 ADR](m8-observability.md) 的有限枚举、无高基数）。
 9. **不改协议。** 不动 DATA/Control envelope/Noise/Counter/Label/HopAuth；不恢复外层 TLS（[M6 纯 TCP 承载](m6-raw-tcp.md)）。

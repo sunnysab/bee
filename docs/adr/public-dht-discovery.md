@@ -1,6 +1,6 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: proposed —— D0 BLOCKED（本地基线 PASS，依赖适配能力不足）
+Status: proposed —— D0 BLOCKED（本地基线 PASS；`mainline` 缺少严格客户端模式是已确认的依赖硬阻塞）
 
 本 ADR 记录已批准原则与依赖阻塞，不冻结可实现接口。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；尚未编译 DHT 依赖或运行 DHT 实验。建议数值均待 D0 冻结。
 
