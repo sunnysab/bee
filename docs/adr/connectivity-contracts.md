@@ -93,7 +93,7 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 3. mainline 永久 client-only、查询/缓存/传输及 actor 取消/退出已分别验收，原失败保留。可选 `connectivity-dht` 后端已入主线；4 个私有 testnet 用例和 1 个 KRPC 发包前过滤用例通过，见[后端证据](../evidence/connectivity/dht-adapter/result.json)。其阻塞 API 只能在后台使用，不能放进 `Node::poll`；这不是公网或完整 D3 Gate。
 4. tag11 策略与 checkpoint 已通过 34 个相关用例，见[M8 证据](../evidence/connectivity/policy/result.json)。保护秘密文件、原子轮换和固定向量已通过 6 个用例，见[秘密文件证据](../evidence/connectivity/secret/result.json)。两者不等于宿主已消费策略或完成双 key 后台调度。
 5. 首次发现地址认证入口及[跨 DHT→保护记录→可信身份→业务](../evidence/connectivity/join-component/result.json)的组件实验已验收；持续后台正在收口取消、旧代与候选消费，不把初验通过写成完整 JOIN。Node 自动映射/M8 门禁和[真实隔离网关](../evidence/connectivity/node-mapping/result.json)已过限定验收；daemon 配置、网络变化与完整矩阵仍未通过。
-6. `refactor/tokio-runtime` 仍无可合流的新提交；作者未提交 WIP 不得接管或称为已合入。已读实现保留同步 `Node::poll`、协议独占所有者并提供现有 Tokio Handle，但最终接口、任务归属/取消/退出与合流验证仍属 `d0-runtime`。
+6. 操作者确认停笔后，指定运行时已按来源提交1a55e05 → rebase → 快进3a06819合流，原分支/工作树已安全删除。保留同步 `Node::poll` 与协议独占所有者，新增ready驱动并复用现有Tokio Handle；普通回归965通过/13忽略、连接组合39通过和无警告Clippy见[正式合流证据](../evidence/tokio-runtime/merge/result.json)。这关闭运行时交接项，不自动关闭扩展其余D0–D6 Gate。
 
 ## Alternatives considered
 
