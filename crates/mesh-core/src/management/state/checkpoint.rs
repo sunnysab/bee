@@ -257,6 +257,13 @@ impl State {
                 .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
+        for (id, old) in &previous.connectivity {
+            let new = self
+                .connectivity
+                .get(id)
+                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+            self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
+        }
         if self.head.0 == previous.head.0 {
             ensure(self.material_data()? == previous.material_data()?)?;
         }
@@ -468,6 +475,14 @@ impl State {
                 [0; 32],
             )?;
         }
+        for entry in self.connectivity.values() {
+            add(
+                entry.op,
+                Action::SetConnectivityPolicy(entry.policy.clone()),
+                zero,
+                [0; 32],
+            )?;
+        }
         count(&mut out, facts.len())?;
         for (_, (id, action, author, proof)) in facts {
             out.extend(id);
@@ -577,7 +592,8 @@ impl State {
                 && self.rules.len() <= MAX_RULES
                 && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
-                && self.guests.len() <= MAX_GUEST_POLICIES,
+                && self.guests.len() <= MAX_GUEST_POLICIES
+                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;

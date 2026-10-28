@@ -55,6 +55,12 @@ struct GuestEntry {
     op: OpId,
 }
 
+#[derive(Clone)]
+struct ConnectivityEntry {
+    policy: SetConnectivityPolicy,
+    op: OpId,
+}
+
 /// In-memory governance state. Fields stay private; callers only read materialized views
 /// and submit commits through [`State::prepare`] / [`State::accept`].
 #[derive(Clone)]
@@ -78,6 +84,7 @@ pub struct State {
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<ClaimId, ClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
+    connectivity: BTreeMap<NodeId, ConnectivityEntry>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -112,6 +119,7 @@ impl State {
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
+            connectivity: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
     }
@@ -206,6 +214,21 @@ impl State {
             resource: *resource,
             enabled: entry.policy.enabled,
             max_lease_secs: entry.policy.max_lease_secs,
+            op: entry.op,
+        })
+    }
+
+    /// One node's connectivity policy, only while that node is a currently valid member.
+    /// Managed networks deny by default; a policy grants no membership, data, relay or admin.
+    pub fn connectivity_policy(&self, node: &NodeId, at: u64) -> Option<ConnectivityPolicyView> {
+        if self.unavailable || !self.member_active(node, at) {
+            return None;
+        }
+        let entry = self.connectivity.get(node)?;
+        Some(ConnectivityPolicyView {
+            node: *node,
+            mapping_allow: entry.policy.mapping_allow,
+            dht_allow: entry.policy.dht_allow,
             op: entry.op,
         })
     }
@@ -746,6 +769,12 @@ impl State {
                     return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
                 }
             }
+            Action::SetConnectivityPolicy(policy) => {
+                require(mask, MANAGE_PEERING)?;
+                if !covers(scope, Scope::Resource(node_resource(&policy.node))) {
+                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                }
+            }
         }
         Ok(())
     }
@@ -793,6 +822,11 @@ impl State {
                 self.guests.len(),
                 MAX_GUEST_POLICIES,
                 self.guests.contains_key(&policy.resource),
+            ),
+            Action::SetConnectivityPolicy(policy) => (
+                self.connectivity.len(),
+                MAX_CONNECTIVITY_POLICIES,
+                self.connectivity.contains_key(&policy.node),
             ),
             Action::RemoveMember(_) | Action::RemoveAclRule(_) | Action::ReleaseAddress(_) => {
                 (0, usize::MAX, true)
@@ -881,6 +915,15 @@ impl State {
                 self.guests.insert(
                     policy.resource,
                     GuestEntry {
+                        policy: policy.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::SetConnectivityPolicy(policy) => {
+                self.connectivity.insert(
+                    policy.node,
+                    ConnectivityEntry {
                         policy: policy.clone(),
                         op: id,
                     },

@@ -8,6 +8,8 @@
 //! stops new governance writes.
 
 mod codec;
+#[cfg(test)]
+mod connectivity_tests;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -44,6 +46,8 @@ pub const MAX_RULES: usize = 1024;
 pub const MAX_POOLS: usize = 16;
 pub const MAX_CLAIMS: usize = 1024;
 pub const MAX_GUEST_POLICIES: usize = 64;
+/// One connectivity policy per node, never more nodes than members.
+pub const MAX_CONNECTIVITY_POLICIES: usize = MAX_MEMBERS;
 pub const MAX_REVOCATIONS: usize = 512;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
@@ -106,6 +110,15 @@ pub enum Effect {
 pub enum PoolKind {
     Member = 1,
     Guest = 2,
+}
+
+/// DHT participation of one policy node; `Off` is the managed default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DhtMode {
+    Off = 0,
+    Lookup = 1,
+    Announce = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +207,14 @@ pub struct SetGuestPolicy {
     pub max_lease_secs: u32,
 }
 
-/// The ten frozen action tags; no opaque bytes and no arbitrary JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetConnectivityPolicy {
+    pub node: NodeId,
+    pub mapping_allow: bool,
+    pub dht_allow: DhtMode,
+}
+
+/// The frozen action tags (1..=11); no opaque bytes and no arbitrary JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     GrantCapability(GrantCapability),
@@ -207,6 +227,7 @@ pub enum Action {
     ReserveAddress(ReserveAddress),
     ReleaseAddress(ReleaseAddress),
     SetGuestPolicy(SetGuestPolicy),
+    SetConnectivityPolicy(SetConnectivityPolicy),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,6 +311,15 @@ pub struct GuestPolicyView {
     pub resource: ResourceId,
     pub enabled: bool,
     pub max_lease_secs: u32,
+    pub op: OpId,
+}
+
+/// Committed connectivity policy of one node; a host intersects it with local opt-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectivityPolicyView {
+    pub node: NodeId,
+    pub mapping_allow: bool,
+    pub dht_allow: DhtMode,
     pub op: OpId,
 }
 

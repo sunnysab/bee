@@ -36,6 +36,66 @@ fn policy(value: u32) -> Action {
         max_lease_secs: value,
     })
 }
+fn connectivity(node: [u8; 32]) -> Action {
+    Action::SetConnectivityPolicy(SetConnectivityPolicy {
+        node,
+        mapping_allow: true,
+        dht_allow: DhtMode::Announce,
+    })
+}
+
+#[test]
+fn compaction_keeps_connectivity_policy_and_a_missing_row_stays_denied() {
+    let member = Action::AddMember(AddMember {
+        node: [5; 32],
+        expires: PERMANENT,
+        relay: true,
+        data: true,
+    });
+    let mut state = fresh();
+    append(&mut state, member.clone());
+    let committed = append(&mut state, connectivity([5; 32]));
+    let op = committed.op.id().unwrap();
+    let digest = state.digest().unwrap();
+    let snapshot = state.compact(&root()).unwrap();
+    assert_eq!(state.digest().unwrap(), digest);
+    // The policy survives as an ordinary action fact, not a side table.
+    let action = connectivity([5; 32]).encode().unwrap();
+    let at = snapshot
+        .windows(action.len())
+        .position(|window| window == action)
+        .expect("policy fact in snapshot");
+    let restored =
+        State::decode_store(&state.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    assert_eq!(restored.digest().unwrap(), digest);
+    let view = restored.connectivity_policy(&[5; 32], NOW + 500).unwrap();
+    assert!(view.mapping_allow);
+    assert_eq!(view.dht_allow, DhtMode::Announce);
+    assert_eq!(view.op, op);
+
+    // A member without a policy row is denied; nothing may default to allow.
+    let mut plain = fresh();
+    append(&mut plain, member);
+    let image = plain.encode_store().unwrap();
+    let plain = State::decode_store(&image, NET, root().public(), 1).unwrap();
+    assert!(plain.member(&[5; 32], NOW + 500).is_some());
+    assert!(plain.connectivity_policy(&[5; 32], NOW + 500).is_none());
+
+    // The same facts restore through the signed snapshot path.
+    let mut peer = fresh();
+    peer.install_snapshot(&snapshot).unwrap();
+    assert_eq!(
+        peer.connectivity_policy(&[5; 32], NOW + 500).unwrap().op,
+        op
+    );
+
+    // An edited policy fact breaks the root signature instead of restoring a wider policy.
+    let mut tampered = snapshot.clone();
+    tampered[at + action.len() - 1] = 0;
+    let mut other = fresh();
+    assert!(other.install_snapshot(&tampered).is_err());
+    assert_eq!(other.head(), (0, [0; 32]));
+}
 
 #[test]
 fn compaction_is_signed_smaller_and_keeps_facts_fingerprints_and_continuity() {

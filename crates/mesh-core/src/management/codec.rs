@@ -162,7 +162,7 @@ impl Action {
         Ok(bytes)
     }
 
-    /// Tag 1..=10 plus fixed fields; unknown tag, wrong length and illegal values fail.
+    /// Tag 1..=11 plus fixed fields; unknown tag, wrong length and illegal values fail.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (tag, body) = bytes.split_first().ok_or(Error::Invalid("M8_BAD_ACTION"))?;
         match *tag {
@@ -297,6 +297,19 @@ impl Action {
                     max_lease_secs,
                 }))
             }
+            11 => {
+                exact(body.len(), 34)?;
+                Ok(Self::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_NODE")?,
+                    mapping_allow: flag(body[32])?,
+                    dht_allow: match body[33] {
+                        0 => DhtMode::Off,
+                        1 => DhtMode::Lookup,
+                        2 => DhtMode::Announce,
+                        _ => return Err(Error::Invalid("M8_BAD_DHT_MODE")),
+                    },
+                }))
+            }
             _ => Err(Error::Invalid("M8_BAD_ACTION_TAG")),
         }
     }
@@ -369,6 +382,12 @@ impl Action {
                 out.extend_from_slice(&policy.resource);
                 out.push(u8::from(policy.enabled));
                 out.extend_from_slice(&policy.max_lease_secs.to_be_bytes());
+            }
+            Self::SetConnectivityPolicy(policy) => {
+                out.push(11);
+                out.extend_from_slice(&policy.node);
+                out.push(u8::from(policy.mapping_allow));
+                out.push(policy.dht_allow as u8);
             }
         }
         out

@@ -428,6 +428,11 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             enabled: true,
             max_lease_secs: 60,
         }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: [0x21; 32],
+            mapping_allow: true,
+            dht_allow: DhtMode::Lookup,
+        }),
     ];
     for action in &actions {
         let op = Op::signed(&author, claims(1, NOW, [0; 32], vec![]), action.clone()).unwrap();
@@ -612,7 +617,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
         Err(Error::Invalid("M8_ZERO_AUTHOR_SEQ"))
     ));
     let mut tag = bytes.clone();
-    tag[action_at] = 11;
+    tag[action_at] = 12;
     assert!(matches!(
         Op::decode(&tag),
         Err(Error::Invalid("M8_BAD_ACTION_TAG"))
