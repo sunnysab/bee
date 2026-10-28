@@ -27,6 +27,8 @@ mod mapping;
 mod metrics;
 mod nat_pmp;
 mod pcp;
+#[cfg(test)]
+mod retry_tests;
 mod upnp;
 mod util;
 
@@ -62,6 +64,10 @@ const MAX_PROBE_WAITERS: usize = 8;
 
 /// Upper bound for one mapping attempt.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound retries stay in the service's single timer slot, never in its work queue.
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// Upper bound for releasing one mapping.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -708,6 +714,10 @@ pub struct Service {
     mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
     /// Local port the in-flight mapping task was started for.
     mapping_task_port: Option<NonZeroU16>,
+    /// One cancellable retry deadline; only bound clients retry automatically.
+    retry_at: Option<tokio::time::Instant>,
+    retry_delay: Duration,
+    retry_external: Option<(Ipv4Addr, NonZeroU16)>,
     /// Task probing the necessary protocols.
     ///
     /// Requests for a probe that arrive while this task is still in progress will receive the same
@@ -760,6 +770,9 @@ impl Service {
             full_probe,
             mapping_task: None,
             mapping_task_port: None,
+            retry_at: None,
+            retry_delay: RETRY_MIN,
+            retry_external: None,
             probing_task: None,
             description,
             metrics,
@@ -800,6 +813,7 @@ impl Service {
     async fn run(mut self) {
         debug!("portmap starting");
         loop {
+            let retry_at = self.retry_at;
             tokio::select! {
                 // control comes first, so a full work queue or a busy service cannot delay it
                 biased;
@@ -845,6 +859,12 @@ impl Service {
                     let probe_result = probe_result.map_err(|e| e!(ProbeError::Join { is_panic: e.is_panic(), is_cancelled: e.is_cancelled() }));
                     self.on_probe_result(probe_result, receivers);
                 }
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.retry_mapping(),
                 Some(event) = self.current_mapping.next() => {
                     trace!("tick: mapping event {event:?}");
                     match event {
@@ -913,6 +933,41 @@ impl Service {
             // ignore the error. If the receiver is no longer there we don't really care
             let _ = tx.send(result.clone());
         }
+        if self.bound.is_some()
+            && self.local_port.is_some()
+            && self.current_mapping.current().is_none()
+            && self.mapping_task.is_none()
+            && self.retry_at.is_none()
+        {
+            if result.is_err() {
+                self.schedule_retry();
+            } else {
+                self.get_mapping(self.retry_external);
+            }
+        }
+    }
+
+    /// Retry in this service, not a detached task or another queued message.
+    fn schedule_retry(&mut self) {
+        if self.bound.is_some() && self.local_port.is_some() && self.retry_at.is_none() {
+            self.retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
+            self.retry_delay = (self.retry_delay * 2).min(RETRY_MAX);
+        }
+    }
+
+    fn retry_mapping(&mut self) {
+        self.retry_at = None;
+        if let Some((ip, port)) = self.current_mapping.external() {
+            // Keep the existing mapping's protocol and nonce until its lease really expires.
+            self.renew_mapping(ip, port);
+        } else {
+            // Failed availability is not permanent; re-probe the same immutable binding.
+            self.full_probe = Probe::empty();
+            self.full_probe.last_probe = Instant::now()
+                .checked_sub(AVAILABILITY_TRUST_DURATION)
+                .unwrap_or_else(Instant::now);
+            self.get_mapping(self.retry_external);
+        }
     }
 
     async fn on_mapping_result(
@@ -923,7 +978,10 @@ impl Service {
         // generation, so it is not published
         let port = self.mapping_task_port.take();
         match result {
-            Ok(Ok(mapping)) if port == self.local_port => {
+            Ok(Ok(mapping)) if port == self.local_port && port.is_some() => {
+                self.retry_at = None;
+                self.retry_delay = RETRY_MIN;
+                self.retry_external = Some(mapping::PortMapped::external(&mapping));
                 self.info_tx.send_replace(Some(mapping.info()));
                 self.current_mapping.update(Some(mapping));
             }
@@ -934,10 +992,12 @@ impl Service {
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                self.schedule_retry();
             }
             Err(e) => {
-                debug!("failed to get a port mapping {e}");
+                debug!("failed to join a port mapping attempt {e}");
                 self.metrics.mapping_failures.inc();
+                self.schedule_retry();
             }
         }
     }
@@ -951,12 +1011,8 @@ impl Service {
         let Some(local_port) = self.local_port else {
             return;
         };
-        if self
-            .mapping_task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            trace!("mapping task already in flight, skipping renewal");
+        if self.mapping_task.is_some() || self.retry_at.is_some() {
+            trace!("mapping task or retry already pending, skipping renewal");
             return;
         }
 
@@ -975,6 +1031,16 @@ impl Service {
 
     async fn handle_msg(&mut self, msg: Message) {
         match msg {
+            Message::ProcureMapping
+            | Message::UpdateLocalPort {
+                local_port: Some(_),
+            } if self
+                .control
+                .as_ref()
+                .is_some_and(|control| *control.borrow() == Control::Deactivate) =>
+            {
+                // Queued work predating deactivate cannot revive a bound client.
+            }
             Message::ProcureMapping => self.update_local_port(self.local_port).await,
             Message::UpdateLocalPort { local_port } => self.update_local_port(local_port).await,
             Message::Probe { result_tx } => self.probe_request(result_tx),
@@ -990,6 +1056,18 @@ impl Service {
         if local_port != self.local_port {
             self.metrics.local_port_updates.inc();
             let old_port = std::mem::replace(&mut self.local_port, local_port);
+            self.retry_at = None;
+            self.retry_delay = RETRY_MIN;
+            self.retry_external = None;
+            if self.bound.is_some()
+                && let Some((task, waiters)) = self.probing_task.take()
+            {
+                task.abort_handle().abort();
+                let _ = task.await;
+                for tx in waiters {
+                    let _ = tx.send(Err(e!(ProbeError::ChannelClosed)));
+                }
+            }
 
             // clear the current mapping task if any
             let dropped_task = self.mapping_task.take();
@@ -1003,10 +1081,16 @@ impl Service {
                         self.release_discarded(mapping).await;
                     }
                 }
-                Some(_) => debug!(
-                    "canceled mapping task due to local port update. Old: {:?} New: {:?}",
-                    old_port, self.local_port
-                ),
+                Some(task) => {
+                    debug!(
+                        "canceling mapping task: {old_port:?} -> {:?}",
+                        self.local_port
+                    );
+                    task.abort_handle().abort();
+                    if let Ok(Ok(mapping)) = task.await {
+                        self.release_discarded(mapping).await;
+                    }
+                }
                 None => {}
             }
 
@@ -1043,13 +1127,9 @@ impl Service {
         let Some(local_port) = self.local_port else {
             return;
         };
-        if self
-            .mapping_task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            // a task is already looking for a mapping, so do not start a second one
-            trace!("mapping task already in flight");
+        if self.mapping_task.is_some() || self.retry_at.is_some() {
+            // Finished results still belong to the service and must not be overwritten.
+            trace!("mapping task or retry already pending");
             return;
         }
 
@@ -1064,6 +1144,15 @@ impl Service {
         let recently_probed =
             self.full_probe.last_probe + UNAVAILABILITY_TRUST_DURATION > Instant::now();
         let protocol = self.config.protocol;
+        if self.bound.is_some() && !upnp && !pcp && !nat_pmp {
+            if recently_probed {
+                self.schedule_retry();
+            } else {
+                let (tx, _rx) = oneshot::channel();
+                self.probe_request(tx);
+            }
+            return;
+        }
         // strategy:
         // 1. check the available services and prefer pcp, then nat_pmp then upnp since it's
         //    the most unreliable, but possibly the most deployed one
@@ -1075,7 +1164,7 @@ impl Service {
         } else if nat_pmp {
             // next nat_pmp if available
             Strategy::NatPmp
-        } else if upnp || self.config.enable_upnp {
+        } else if upnp || (self.bound.is_none() && self.config.enable_upnp) {
             // next upnp if available or enabled
             Strategy::Upnp {
                 gateway: self

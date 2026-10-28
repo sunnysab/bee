@@ -166,6 +166,14 @@ impl<M: Mapping> CurrentMapping<M> {
             .map(|mapping| mapping.mapping.external())
     }
 
+    /// Makes one lifetime event ready without a wall-clock sleep in service regression tests.
+    #[cfg(test)]
+    pub(super) fn ready_deadline(&mut self, expired: bool) {
+        let active = self.mapping.as_mut().expect("an active test mapping");
+        active.deadline = Box::pin(time::sleep(Duration::ZERO));
+        active.expire_after = expired;
+    }
+
     /// The active mapping, if there is one.
     pub(super) fn current(&self) -> Option<&M> {
         self.mapping.as_ref().map(|active| &active.mapping)

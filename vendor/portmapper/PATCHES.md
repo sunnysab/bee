@@ -71,6 +71,10 @@ client.shutdown().await?;                                    // 显式收尾
   绝对 deadline**（`TEARDOWN_BUDGET` 3s），不会出现 3×2s 超过外层 `SHUTDOWN_TIMEOUT`(5s) 的情况；
   release 被截断时日志会写明，不会伪装成功。
 - 每次映射尝试有 10s 总超时，单次释放有 2s 超时。
+- D1 恢复补丁（本轮尚未运行验证）：仅 bound 客户端自动重试。首次申请、续租、到期重建失败后，在**同一个 Service 任务**内保留一个 timer 槽，不向工作队列追加消息、不 spawn retry loop；250ms 起指数退避，封顶 2s，成功后重置。已有 grant 未到期时沿用原协议/PCP nonce 续租，到期后清除事实并重新探测同一绑定，再申请映射。
+- bound 首次申请与重建先走现有 probe，优先 PCP、PMP、最后真实发现的 UPnP，不再把“UPnP 开关开启”等同于“路由器支持”；普通 `Client::new` / `with_metrics` 仍保留原策略与外部触发语义，不自动重试。
+- pending retry、未消费的已完成 mapping 结果也算占用单槽，`procure_mapping` 不会覆盖它们或绕过退避。端口变化/停用先清 retry，再取消并 await 旧 mapping/probe；已完成的成功结果仍限时释放。停用前积压的端口更新不能绕过 `Control::Deactivate` 重新申请，只有显式更新把控制状态改回 Run 才恢复。shutdown 的单调 stop 优先于已到期 retry。
+- 绑定仍是不可变的 `GatewayBinding`：重试从不重新找默认网关，也不跨 WAN；缺失网卡/网关会失败或继续有界退避，不作未绑定 socket 回退。没有新增接口/网关事件监听，宿主旧观测的即时失效仍是独立缺口。
 
 ## 租约安全
 
@@ -124,6 +128,14 @@ loopback 地址；需要固定端口 5351 的用例各用不同 loopback IP，�
 - 工作队列打满后 `shutdown` 仍然及时结束、clone 共享关闭、重复 `shutdown` 不报错、unbound 客户端拒绝
   `shutdown`。
 
+新增 `src/retry_tests.rs` 复用上述 loopback stub，新增非平凡分支均有小型回归，尚待父代理执行：
+
+- 网关起初不可用、首次映射被拒绝后恢复，无需再次更新端口；其中一例驱动真实 Service retry timer，其他用例直接触发单槽 deadline，避免长 sleep。
+- 续租失败后恢复、到期重建失败后恢复，保留实际返回 external port 与 lease；`CurrentMapping::ready_deadline` 只在测试编译，让现有生命周期事件可立即就绪，不修改生产 timer。
+- 单 pending、退避封顶、重复 procure 不产生第二个 mapping、停用取消 in-flight 与 pending retry、积压工作不能复活停用状态、stop 优先于已就绪 retry。
+- 错误绑定和不可用网关不向另一个 loopback WAN 发包；普通非 bound Client 失败后不自动重试的正控。
+- 这些是确定性 SDK 回归，不替代真实 miniupnpd 的短租约授权、物理续租/到期与 10 轮重启证据；既有失败证据保持不变。
+
 运行需要 `CAP_NET_RAW`（`SO_BINDTODEVICE`）且只有 `lo` 的网络命名空间：
 
 ```sh
@@ -132,6 +144,8 @@ unshare --user --map-root-user --net sh -c \
 ```
 
 ## 验证状态与范围
+
+以下为既有补丁的历史验收记录，不包含本轮 D1 retry/harness 修复。当前实现代理未运行任何命令、构建、lint 或测试；新增回归、编译和真实矩阵全部交由父代理重新验证，不能沿用下述历史成功作为本轮通过依据。
 
 - 父代理已验证：生产 check、all-targets/all-features Clippy 零警告、依赖审计零漏洞/零告警。原 22 例为 21 PASS + 修正 TCP stub 后单例 PASS；本轮相关 17 例为 16 PASS + 修正旧代删除 fixture 的 UDP opcode 后单例 PASS。保留分段原日志，不伪造一次性全绿结果。
 - high 独立复核最终 `ACCEPT_PORTMAPPER_SCOPED`。含并发关闭、单调 stop、旧代回收，以及父补充的“取消 shutdown future 仍保留 join 所有权”回归。

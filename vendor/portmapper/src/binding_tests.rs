@@ -18,7 +18,7 @@ use super::*;
 /// Port both PCP and NAT-PMP servers listen on.
 const SERVER_PORT: u16 = 5351;
 
-fn bound_lo(local: Ipv4Addr, gateway: Ipv4Addr) -> GatewayBinding {
+pub(super) fn bound_lo(local: Ipv4Addr, gateway: Ipv4Addr) -> GatewayBinding {
     GatewayBinding {
         local_addr: local,
         gateway_addr: gateway,
@@ -27,13 +27,16 @@ fn bound_lo(local: Ipv4Addr, gateway: Ipv4Addr) -> GatewayBinding {
 }
 
 /// Stub server that plays the router on its loopback address.
-async fn stub(gateway: Ipv4Addr) -> UdpSocket {
+pub(super) async fn stub(gateway: Ipv4Addr) -> UdpSocket {
     UdpSocket::bind((gateway, SERVER_PORT))
         .await
         .expect("the stub server can bind the port mapping port")
 }
 
-async fn next_request(server: &UdpSocket, buf: &mut [u8]) -> (usize, std::net::SocketAddr) {
+pub(super) async fn next_request(
+    server: &UdpSocket,
+    buf: &mut [u8],
+) -> (usize, std::net::SocketAddr) {
     tokio::time::timeout(Duration::from_secs(2), server.recv_from(buf))
         .await
         .expect("the stub receives a request in time")
@@ -41,7 +44,11 @@ async fn next_request(server: &UdpSocket, buf: &mut [u8]) -> (usize, std::net::S
 }
 
 /// NAT-PMP map response, 16 bytes.
-fn pmp_map_response(private_port: u16, external_port: u16, lifetime_seconds: u32) -> Vec<u8> {
+pub(super) fn pmp_map_response(
+    private_port: u16,
+    external_port: u16,
+    lifetime_seconds: u32,
+) -> Vec<u8> {
     let mut buf = vec![0u8, 0x80 | 1, 0, 0];
     buf.extend_from_slice(&0u32.to_be_bytes());
     buf.extend_from_slice(&private_port.to_be_bytes());
@@ -51,7 +58,7 @@ fn pmp_map_response(private_port: u16, external_port: u16, lifetime_seconds: u32
 }
 
 /// NAT-PMP external address response, 12 bytes.
-fn pmp_address_response(public_ip: Ipv4Addr) -> Vec<u8> {
+pub(super) fn pmp_address_response(public_ip: Ipv4Addr) -> Vec<u8> {
     let mut buf = vec![0u8, 0x80, 0, 0];
     buf.extend_from_slice(&0u32.to_be_bytes());
     buf.extend_from_slice(&public_ip.octets());
