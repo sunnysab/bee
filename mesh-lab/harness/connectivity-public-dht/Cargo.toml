@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "connectivity-public-dht-probe"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+mainline = { path = "../../../vendor/mainline", default-features = false, features = ["node"] }
+serde_json = "1"
