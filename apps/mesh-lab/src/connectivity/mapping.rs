@@ -3,7 +3,9 @@
 //! Only the actual tuple of one already bound IPv4 socket is handed to the backend; a mapping
 //! answer is a fact about that tuple, never a reachability proof, a route, a Label or a hint. The
 //! backend owns its service, its socket and its renewal; a poll only re-reads local authority, the
-//! original tuple and the latest published value without any IO, await or join.
+//! original tuple and the latest published value without any IO, await or join. An answer is also
+//! bounded in time: only a genuinely new backend value refreshes it, and a poll that re-reads the
+//! same value never extends that window.
 use crate::Node;
 use mesh_core::{Error, Result, transport::NetScope};
 use portmapper::{Client, Config, GatewayBinding, MappingInfo, MappingProtocol};
@@ -18,10 +20,18 @@ use std::{
     time::Duration,
 };
 
+/// How long an answer stays published when the backend reports no lease.
+///
+/// UPnP requests a lease but never confirms one, so a finite window is used instead of trusting the
+/// fact forever. It is this Node's own revalidation bound, never presented as a gateway lease.
+const UNKNOWN_LEASE_TTL_MS: u64 = 30_000;
+
 /// Latest mapping facts of one exact local socket tuple.
 ///
 /// It carries the binding and the generation it came from, so a value from an earlier
-/// authorization can never be read as a current, verified or reachable transport.
+/// authorization can never be read as a current, verified or reachable transport. The facts are
+/// only current until [`Self::validation_deadline_ms`]; from then on the tick withdraws the
+/// observation and advances the generation, so a stale answer cannot be read as current.
 #[derive(Clone, Debug)]
 pub struct MappingObservation {
     /// Local generation of this slot; it advances whenever publication is withdrawn.
@@ -40,6 +50,13 @@ pub struct MappingObservation {
     pub lease: Option<Duration>,
     /// A mapping answer is not a reachability proof, so this type has no "reachable" value.
     pub reachable: Reachability,
+    /// Local monotonic milliseconds at which this answer was actually observed.
+    pub observed_ms: u64,
+    /// Local monotonic milliseconds until which this answer may be published.
+    ///
+    /// A reported lease bounds it at the gateway's own deadline; an unknown lease gets one
+    /// conservative window. Re-reading the same backend value never moves it.
+    pub validation_deadline_ms: u64,
 }
 
 /// Reachability of a mapping, which an observation never establishes.
@@ -67,6 +84,8 @@ pub(crate) struct PortMapping {
     /// flag, so a late confirmation of an older generation can never free a newer slot.
     done: Arc<AtomicBool>,
     observation: Option<MappingObservation>,
+    /// Local monotonic time of the previous watch read, which lower-bounds an answer seen only now.
+    looked_at: Option<u64>,
 }
 
 /// What the durable configuration says about this Node's mapping right now.
@@ -100,24 +119,70 @@ impl PortMapping {
         self.generation = self.generation.saturating_add(1);
     }
 
-    /// Copies the latest backend value of this tuple. A released slot or another tuple publishes
-    /// nothing; no lease, port or protocol is invented here.
-    fn refresh(&mut self) {
+    /// Consumes a backend value that arrived while this slot published nothing.
+    ///
+    /// Its age is unknown: it may already be past the gateway's lease, so it is dropped instead of
+    /// being re-read as an answer of its own once publication resumes. Only a notification after the
+    /// resume may publish again. Nothing here is awaited, spawned or written.
+    fn discard(&mut self) {
+        if matches!(self.info.has_changed(), Ok(true)) {
+            let _ = self.info.borrow_and_update();
+        }
+    }
+
+    /// Publishes at most one genuinely new backend value of this tuple. A released slot or another
+    /// tuple publishes nothing; no lease, port or protocol is invented here.
+    ///
+    /// An answer that reached its own deadline is withdrawn first, so neither the same value nor
+    /// its generation can be read as current again. Only a new watch notification is a new fact:
+    /// re-reading the same value neither republishes nor extends anything, while a renewal that
+    /// keeps the external port still counts as one.
+    fn refresh(&mut self, now: u64, since: u64) {
         if !self.published {
+            // A value that waited out a suspension is not a fact of this slot on resume.
+            self.discard();
+            return;
+        }
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|observation| now >= observation.validation_deadline_ms)
+        {
+            // The slot keeps its client: an answer expiring is not a revoked gateway lease.
+            self.observation = None;
+            self.generation = self.generation.saturating_add(1);
+        }
+        if !matches!(self.info.has_changed(), Ok(true)) {
             return;
         }
         let latest = self.info.borrow_and_update().clone();
         self.observation = match latest {
-            Some(info) if info.local == self.local => Some(MappingObservation {
-                generation: self.generation,
-                socket: self.socket,
-                binding: self.binding.clone(),
-                local: info.local,
-                external: info.external,
-                protocol: Some(info.protocol),
-                lease: info.lease,
-                reachable: Reachability::Unknown,
-            }),
+            Some(info) if info.local == self.local => {
+                // A reported lease bounds the answer at the gateway's own deadline, an unknown one
+                // gets one conservative window. Either way the window starts at the previous read:
+                // a value read only now may already be that old, so a poll cannot extend it.
+                let ttl = info.lease.map_or(UNKNOWN_LEASE_TTL_MS, |lease| {
+                    u64::try_from(lease.as_millis()).unwrap_or(u64::MAX)
+                });
+                let deadline = since.saturating_add(ttl);
+                if deadline <= now {
+                    // Seen only after the window it was granted could have ended: no fact at all.
+                    None
+                } else {
+                    Some(MappingObservation {
+                        generation: self.generation,
+                        socket: self.socket,
+                        binding: self.binding.clone(),
+                        local: info.local,
+                        external: info.external,
+                        protocol: Some(info.protocol),
+                        lease: info.lease,
+                        reachable: Reachability::Unknown,
+                        observed_ms: now,
+                        validation_deadline_ms: deadline,
+                    })
+                }
+            }
             _ => None,
         };
     }
@@ -180,11 +245,13 @@ impl Node {
             confirmed: Some(member_expires),
             done: Arc::new(AtomicBool::new(false)),
             observation: None,
+            looked_at: None,
         });
         Ok(())
     }
 
-    /// The latest observation of this Node's mapping slot, if one is still publishable.
+    /// The latest observation of this Node's mapping slot, if one is still publishable and its own
+    /// deadline has not been withdrawn by the tick.
     pub fn port_mapping_observation(&self) -> Option<MappingObservation> {
         let state = self.port_mapping.as_ref()?;
         if !state.published {
@@ -259,11 +326,14 @@ impl Node {
         self.port_mapping = None;
     }
 
-    /// Per-tick re-read: authority, the original tuple and TCP-only mode. A lost authority withdraws
-    /// the local observation and the publication of this generation before the backend is released;
-    /// an ordinary durable commit in flight only suspends publication and keeps the lease a
-    /// confirmed policy already owns. No Session, Counter, Path or Label is touched, nothing is
-    /// awaited and no mapping IO happens here.
+    /// Per-tick re-read: authority, the original tuple, TCP-only mode and the observation's own
+    /// deadline. A lost authority withdraws the local observation and the publication of this
+    /// generation before the backend is released; an ordinary durable commit in flight only suspends
+    /// publication and keeps the lease a confirmed policy already owns, and an answer that arrives
+    /// while nothing may be published is dropped instead of being republished on resume. An expired
+    /// observation is withdrawn with its generation while the slot, its client and every Session stay
+    /// as they are: this is a local revalidation bound, not a gateway lease revocation. No Session,
+    /// Counter, Path or Label is touched, nothing is awaited and no mapping IO happens here.
     pub(crate) fn port_mapping_tick(&mut self, now: u64) {
         self.port_mapping_reap();
         let Some(state) = self.port_mapping.as_ref() else {
@@ -272,6 +342,8 @@ impl Node {
         if state.disabled {
             return;
         }
+        // The previous read lower-bounds how long a value seen only now can already have existed.
+        let since = state.looked_at.unwrap_or(now);
         let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
         let tuple = self
             .sockets
@@ -290,7 +362,7 @@ impl Node {
                 let state = self.port_mapping.as_mut().expect("checked");
                 state.confirmed = Some(member_expires);
                 state.published = true;
-                state.refresh();
+                state.refresh(now, since);
             }
             // Nothing is confirmed right now, so no observation and no publication survives. The
             // lease stays with the backend only while the previous allow still covers this
@@ -299,12 +371,18 @@ impl Node {
                 if confirmed.is_some_and(|expires| wall < expires) {
                     let state = self.port_mapping.as_mut().expect("checked");
                     state.suspend();
+                    // Every suspended tick drops what arrived meanwhile, so a resume can never
+                    // re-read it as an answer whose window starts at this tick's `since`.
+                    state.discard();
                     self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
                 } else {
                     self.port_mapping_stop();
                 }
             }
             Err(_) => self.port_mapping_stop(),
+        }
+        if let Some(state) = self.port_mapping.as_mut() {
+            state.looked_at = Some(now);
         }
     }
 

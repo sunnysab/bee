@@ -3,6 +3,8 @@
 //! Each test binds real loopback UDP sockets. Enabled clients are stopped inside the same runtime
 //! before the test ends, so nothing is left for the process to reap. The managed tests build the
 //! same `ManagementView` production code builds, from a root-signed state, and never widen a gate.
+//! The expiry tests drive their own watch channel, so a backend answer and its timing are injected
+//! instead of awaited, and no test sleeps.
 use super::*;
 use crate::{
     ManagementView, Node,
@@ -14,14 +16,16 @@ use mesh_core::{
 };
 use std::{
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::Duration,
 };
+use tokio::sync::watch;
 
 fn test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -509,4 +513,296 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
         .expect("the retry stops the service");
     nodes[0].poll(WALL, 3_000).expect("poll");
     assert!(nodes[0].port_mapping.is_none());
+}
+
+/// Replaces the slot's backend watcher with one this test drives, so an answer and its timing are
+/// injected instead of awaited from a real gateway.
+fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInfo>> {
+    let (answer, watch) = watch::channel(None);
+    let state = node.port_mapping.as_mut().expect("state");
+    state.info = watch;
+    state.observation = None;
+    answer
+}
+
+/// One answer for the slot's own tuple, exactly as the backend would publish it.
+fn announced(
+    answer: &watch::Sender<Option<MappingInfo>>,
+    local: SocketAddrV4,
+    external: SocketAddrV4,
+    lease: Option<Duration>,
+) {
+    answer.send_replace(Some(MappingInfo {
+        protocol: MappingProtocol::Pcp,
+        transport: portmapper::Protocol::Udp,
+        local,
+        external,
+        lease,
+        gateway_binding: None,
+    }));
+}
+
+/// One enabled slot on the Node's only IPv4 socket, with a watcher this test drives.
+fn mapped(
+    runtime: &tokio::runtime::Runtime,
+) -> (Node, SocketAddrV4, watch::Sender<Option<MappingInfo>>) {
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    node.enable_port_mapping(binding(*local.ip()), runtime.handle())
+        .expect("enabled");
+    let answer = injected_watch(&mut node);
+    (node, local, answer)
+}
+
+#[test]
+fn an_unknown_lease_expires_at_its_bound_and_a_poll_never_revives_it() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+
+    // A lease the backend never confirmed is kept for one conservative, finite window only.
+    announced(&answer, local, external, None);
+    node.poll(WALL, 0).expect("poll");
+    let first = node.port_mapping_observation().expect("published");
+    assert_eq!(first.observed_ms, 0);
+    assert_eq!(first.validation_deadline_ms, UNKNOWN_LEASE_TTL_MS);
+
+    // Re-reading the same answer neither republishes it nor moves its deadline.
+    node.poll(WALL, UNKNOWN_LEASE_TTL_MS - 1).expect("poll");
+    let kept = node.port_mapping_observation().expect("kept");
+    assert_eq!(kept.validation_deadline_ms, first.validation_deadline_ms);
+    assert_eq!(kept.generation, first.generation);
+
+    // At the bound the answer and its generation go, while the slot keeps its client: an expired
+    // observation is not a revoked gateway lease.
+    node.poll(WALL, UNKNOWN_LEASE_TTL_MS).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published && !state.disabled);
+    assert_eq!(state.generation, first.generation + 1);
+
+    // Not even a later poll revives the same old value.
+    node.poll(WALL, UNKNOWN_LEASE_TTL_MS + 1).expect("poll");
+    node.poll(WALL, UNKNOWN_LEASE_TTL_MS * 2).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    let after = node.port_mapping.as_ref().expect("still owned");
+    assert_eq!(after.generation, first.generation + 1);
+    assert!(matches!(
+        node.enable_port_mapping(binding(*local.ip()), &handle),
+        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+    ));
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_millis(2_000));
+
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).expect("poll");
+    let first = node.port_mapping_observation().expect("published");
+    assert_eq!(first.observed_ms, 0, "a reported lease bounds the answer");
+    assert_eq!(first.validation_deadline_ms, 2_000);
+
+    // A poll inside the window re-reads the same value: neither the answer nor its deadline moves.
+    node.poll(WALL, 1_500).expect("poll");
+    let kept = node.port_mapping_observation().expect("still current");
+    assert_eq!(kept.observed_ms, 0, "polling cannot extend a deadline");
+    assert_eq!(kept.validation_deadline_ms, 2_000);
+
+    // A renewal that keeps the external port is still a new backend fact, so it does renew it. The
+    // window starts at the previous read, never later, so it never outlives the gateway's lease.
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 1_600).expect("poll");
+    let renewed = node.port_mapping_observation().expect("renewed");
+    assert_eq!(renewed.observed_ms, 1_600);
+    assert_eq!(renewed.validation_deadline_ms, 3_500);
+
+    // Past the lease the answer is withdrawn and the value is never republished.
+    node.poll(WALL, 3_499).expect("poll");
+    assert!(node.port_mapping_observation().is_some());
+    node.poll(WALL, 3_500).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    node.poll(WALL, 3_600).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn an_expired_observation_does_not_touch_a_healthy_session() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut nodes = setup_hop(2, &[(0, 1)], true).expect("hop auth");
+    session(&mut nodes, 0, 1, 0).expect("session");
+    let link = path(&mut nodes, &[0, 1], 0).expect("path");
+    let peer = nodes[1].id();
+    let epoch = nodes[0].session_epoch(peer);
+    let SocketAddr::V4(local) = nodes[0].addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    nodes[0]
+        .enable_port_mapping(binding(*local.ip()), &handle)
+        .expect("enabled");
+    let answer = injected_watch(&mut nodes[0]);
+    announced(
+        &answer,
+        local,
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000),
+        Some(Duration::from_millis(500)),
+    );
+    nodes[0].poll(WALL, 0).expect("poll");
+    let published = nodes[0].port_mapping_observation().expect("published");
+    let generation = published.generation;
+
+    // Only the answer expires: the slot, its client, the Session and its Counter stay untouched.
+    nodes[0].poll(WALL, 1_000).expect("poll");
+    assert!(nodes[0].port_mapping_observation().is_none());
+    let state = nodes[0]
+        .port_mapping
+        .as_ref()
+        .expect("the client stays owned");
+    assert!(state.published && !state.disabled);
+    assert_eq!(state.generation, generation + 1);
+    let packet = ipv4(b"business after an expired observation");
+    let frames = nodes[0]
+        .send_ip(link, &packet, 8, Some(false), 1_000)
+        .expect("still sends");
+    assert!(!frames.is_empty());
+    pump(&mut nodes, 1_000).expect("pump");
+    assert_eq!(
+        nodes[1]
+            .receive_ip()
+            .expect("the peer receives data")
+            .packet,
+        packet
+    );
+    assert_eq!(
+        nodes[0].session_epoch(peer),
+        epoch,
+        "the Session is untouched"
+    );
+    assert_eq!(nodes[0].session_count(), 1);
+    runtime
+        .block_on(nodes[0].disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let binds = [SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let mut node = managed(&binds, true, PERMANENT, true);
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
+        .expect("a confirmed allow enables the mapping");
+    let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    let answer = injected_watch(&mut node);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+
+    // An ordinary durable commit in flight only suspends publication; the slot stays owned.
+    {
+        let view = node.management_view.as_mut().expect("view");
+        view.routes_required = true;
+        view.routes_version = 0;
+    }
+    node.poll(WALL, 0).expect("poll");
+    assert!(!node.port_mapping.as_ref().expect("state").published);
+
+    // The backend answer arrives while nothing may be published, and the pending ticks outlive the
+    // lease it reported: by the resume it can only be a stale fact.
+    announced(&answer, local, external, Some(Duration::from_millis(1_000)));
+    node.poll(WALL, 1_000).expect("poll");
+    node.poll(WALL, 1_500).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+
+    // Resuming publishes nothing of its own: the value that waited is not a fresh lease.
+    node.management_view.as_mut().expect("view").routes_version = 1;
+    node.poll(WALL, 2_100).expect("poll");
+    assert!(node.port_mapping.as_ref().expect("state").published);
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "a value that waited out a suspension is never published on resume"
+    );
+
+    // Only a notification after the resume publishes, bounded by the previous read plus its lease.
+    announced(&answer, local, external, Some(Duration::from_millis(2_000)));
+    node.poll(WALL, 2_600).expect("poll");
+    let resumed = node
+        .port_mapping_observation()
+        .expect("a new answer publishes");
+    assert_eq!(resumed.observed_ms, 2_600);
+    assert_eq!(resumed.validation_deadline_ms, 4_100);
+    assert!(resumed.validation_deadline_ms <= 2_600 + 2_000);
+    let slot = node.port_mapping.as_ref().expect("state").generation;
+    assert_eq!(resumed.generation, slot);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn an_expiry_and_a_new_value_in_one_tick_keep_the_new_generation() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_millis(2_000));
+
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).expect("poll");
+    let first = node.port_mapping_observation().expect("published");
+    assert_eq!(first.validation_deadline_ms, 2_000);
+
+    // The expired answer goes and the new value of the same tick is published under its own
+    // generation, never as a continuation of the withdrawn one.
+    node.poll(WALL, 1_500).expect("poll");
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 2_000).expect("poll");
+    let next = node.port_mapping_observation().expect("the new value");
+    assert_eq!(next.generation, first.generation + 1);
+    assert_eq!(next.observed_ms, 2_000);
+    assert_eq!(next.validation_deadline_ms, 3_500);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn a_closed_backend_watch_never_revives_the_last_answer() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+
+    announced(&answer, local, external, Some(Duration::from_millis(2_000)));
+    node.poll(WALL, 0).expect("poll");
+    let first = node.port_mapping_observation().expect("published");
+
+    // The backend stops publishing: a poll neither panics nor invents a new fact.
+    drop(answer);
+    node.poll(WALL, 1_000).expect("poll");
+    let kept = node.port_mapping_observation().expect("still current");
+    assert_eq!(kept.validation_deadline_ms, first.validation_deadline_ms);
+
+    node.poll(WALL, 2_000).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    node.poll(WALL, 3_000).expect("poll");
+    assert!(node.port_mapping_observation().is_none());
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published && !state.disabled);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
 }

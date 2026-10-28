@@ -1,10 +1,10 @@
 # ADR：连通性扩展跨模块契约（Connectivity Contracts）
 
-Status: partially implemented —— 已验收依赖适配、M8、秘密文件与首次发现地址认证入口；宿主后台交接和指定运行时合流仍未通过 D0
+Status: partially implemented —— 当前契约已按实现对齐；期限补丁限定独审通过（`ACCEPT_MAPPING_EXPIRY_SCOPED`），契约最终归档/冻结裁决待收口，D1–D6 未整体通过
 
 本 ADR 只冻结跨模块契约与稳定名称，不复述[实施说明](../connectivity-extension-implementation.md)的完整计划；原则分别见
 [公共 DHT 发现](public-dht-discovery.md)、[端口映射](connectivity-portmapping.md)、[M8 治理](m8-governance.md)。
-与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式和首次认证入口已有实现与限定证据；后台宿主周期及交接尚未实现，不能把局部通过当成完整 D0。
+与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式、首次认证入口、单槽映射观测和发现后台 worker 已有实现与限定证据；宿主公告资格与接线、完整后台矩阵仍待实现，不能把局部通过当成完整 D0。
 
 ## Problem
 
@@ -21,22 +21,43 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 
 ### C1 观测与提示分开
 
-| 类型 | 必填绑定字段 | 未知即 `None` | 时间/状态 |
-| --- | --- | --- | --- |
-| `MappingObservation` | `socket_id`、`local_addr`、`interface_index`、`gateway`、`generation` | `external_v4`、`protocol`（pcp/nat-pmp/upnp）、`actual_lease_ms` | 单一单调 `observed_ms`、`validation_deadline_ms`；`reachable` 为独立状态，不并入时间戳 |
-| `DiscoveryHint` | `network`、`addr: SocketAddr`、`source`、`expires_ms` | 无 `NodeId` 字段可填 | 过期即丢弃，不参与任何授权判定 |
+映射观测是 `apps/mesh-lab/src/connectivity/mapping.rs` 已落地的单槽类型，字段即契约：
 
-容量：`MAPPING_OBSERVATIONS_MAX = 8`、`DISCOVERY_HINTS_MAX = 64`、`TRUSTED_SEEDS_MAX = 4`（建议值，待冻结）；不影响 `Directory` 的 128 peer × 4 hint。**本机映射不能作为远端拨号目标；DHT 提示经过来源过滤与预算检查后，只能作为与可信种子身份组合的尝试地址。** 两者都不能直接写入 `configured`、标为已验证或改变成员授权；不改现有 22B hint ABI。
+| 字段 | 类型/含义 |
+| --- | --- |
+| `generation` | 本槽本地代号，每次撤回观测或资格时递增 |
+| `socket` | 该映射所属的 Node socket 索引 |
+| `binding` | `GatewayBinding`：本地 IPv4、网关与接口字符串，后端被钉住的出口 |
+| `local` / `external` | 实际被映射的本地 `SocketAddrV4`，和网关授予的外部 `SocketAddrV4` |
+| `protocol` | `Option<MappingProtocol>`，后端未报告即 `None` |
+| `lease` | `Option<Duration>`，路由器未报告即 `None` |
+| `reachable` | 只有 `Reachability::Unknown`：观测永远不是可达证明 |
+| `observed_ms`、`validation_deadline_ms` | Node 逻辑单调毫秒；后者是本机发布上界 |
+
+一个 Node 只有一个实际 IPv4 socket 可映射，槽位就是 `Option<MappingObservation>`：`None` 表示当前没有可发布观测，不另设 `external_v4: Option<...>` 或 8 槽观测表。远端地址提示没有独立类型，它是私有 `Snapshot` 里的 `Vec<SocketAddrV4>`：不带 `NodeId`、来源或 `expires_ms`，本地 30s 窗由 `Admission` 记录首次观察时刻实现。
+
+期限语义（代码与测试同步）：
+
+- 已知 `lease`：`validation_deadline_ms = 上次读取时刻 + lease`，只用本机已观测的事实，不越过网关自己给出的期限，因此不保证等于 `now + lease`。
+- 未知 `lease`：`UNKNOWN_LEASE_TTL_MS = 30_000` 的有限窗，代替"永远相信"。
+- 重复读到同一旧 watch 值不续命；同值但新的通知（如续租后外部端口不变）算新事实，可重新验证。
+- 未发布或 M8 `Pending`/`suspend` 的每个 tick 都非阻塞消费并丢弃 watch 变更（`discard`）；`looked_at` 照旧前进，恢复时不会给悬挂的旧值一个新租期，必须等恢复后的新有效通知才发布。
+- 撤回/暂停后若后端不再发新的 watch 事实，恢复也不会重新发布，可能一直等到 SDK 下一次续租；未知 lease 的 30s 到期只撤回本机观测，不伪造再验证，持续重验证与网关事件仍属 D1/D2。
+- 到期只在下一 Node tick 撤回观测并推进 `generation`，不关闭正常 lease、不动健康 Session/Counter/Path/Label。
+- 失效粒度因此是 tick；快照消费者必须自己校验 `validation_deadline_ms`。getter 不读系统时钟，时间 0 也是合法的 Node 逻辑时刻。
+
+容量与上限按实现常量：单槽观测、每 batch 至多 `MAX_RESULTS = 64` 个地址、每 poll `MAX_POLL_HINTS = 4` 与 `MAX_POLL_SEEDS = 4`、尝试记录 `MAX_CONTAINER = 64`、前缀 `MAX_PREFIXES = 16`、提示本地期 `HINT_TTL_MS = 30_000`、查询周期 `LOOKUP_PERIOD_MS = 60_000`、控制队列 `CONTROL_QUEUE = 8`；这些已不是待冻结建议值，也不影响 `Directory` 的 128 peer × 4 hint。**本机映射不能作为远端拨号目标；DHT 提示经过来源过滤与预算检查后，只能作为与可信种子身份组合的尝试地址。** 两者都不能直接写入 `configured`、标为已验证或改变成员授权；不改现有 22B hint ABI。
 
 可信种子身份只来自邀请/受保护状态，地址与身份的组合必须有界并复用既有预算；严格沿用 Cookie、签名身份与当前成员/ACL 校验、Noise、双向 READY 的已有准入流程，不能把权限校验推迟到 READY 之后。任一环失败即丢候选。禁止把提示写成 `trusted configured`，禁止用已认证 rebind probe 冒充初次发现；`add_bootstrap`/`admit_member_ticket` 仅保留可信本地身份材料的原语义，不由 DHT 输入触发成员准入。
 
 ### C2 后台命令、快照与预算
 
-- 命令通道固定 `CONNECTIVITY_CMD_QUEUE = 8`；结果走 latest-value 单槽 `ConnectivitySnapshot`（`watch`），不排队，避免队列满时丢 invalidate。
-- 每次写入携带 `epoch`/`generation`，迟到结果按值拒绝；取消/disable 走独立高优先信号，不排在命令队列后面。
+- 没有 `DiscoveryHint`/`ConnectivitySnapshot`/`ConnectivityCommand` 这些实体：现有实现是私有 `Snapshot`（`sequence`、`generation`、`hints: Vec<SocketAddrV4>`、`error`）放在 `Arc<Mutex<Option<Snapshot>>>` 的 latest-value 单槽，不排队，所以队列满也不会丢最终状态。
+- 控制面是固定的 `sync_channel(CONTROL_QUEUE = 8)`，只有 `Stop` 与 `Rotate(overlap)`；`try_send` 满即返回 `DISCOVERY_QUEUE_FULL`，不阻塞 `Node::poll`。每次发布携带 `sequence`/`generation`，查询启动代次与当前代次不同的批次直接作废（`batch_valid`），迟到结果不会被改写成新代次。
 - 关闭顺序：Node 先撤发布/公告资格，再停后台 worker；不清理健康 Session。映射关闭现返回不借用 Node 的拥有式 Future，等待 SDK 回收时同 Node 仍可 poll/收发；成功标志仅属于本 slot，取消保留原 Client/JoinHandle，见[并行业务关闭证据](../evidence/connectivity/node-mapping-stop/result.json)。
-- 库内部限额与退出已分别通过 [mainline actor](../evidence/connectivity/actor-lifecycle/result.json)、[portmapper](../evidence/connectivity/portmapper-bound/result.json) 限定验收：strict actor 工作队列 8、控制队列 4、活动目标 4、每目标等待者 4、结果通道 64；portmapper 工作队列/等待者各 8、释放 3s、总关闭 5s。宿主命令/快照与迟到代次的组合测试仍待完成，库通过不是宿主通过。
-- 至多 1 个主动查询（`MAX_ACTIVE_LOOKUPS = 1`），双 key 共用该预算；hint 拨号复用既有 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`，并追加每网段/每 Network 上限。
+- 库内部限额与退出已分别通过 [mainline actor](../evidence/connectivity/actor-lifecycle/result.json)、[portmapper](../evidence/connectivity/portmapper-bound/result.json) 限定验收：strict actor 工作队列 8、控制队列 4、活动目标 4、每目标等待者 4、结果通道 64；portmapper 工作队列/等待者各 8、释放 3s、总关闭 5s。
+- 发现关闭的 5s（`DiscoveryCleanup::WAIT_BUDGET`）是**调用者等待上界**，不是强杀承诺：预算过期报 `DISCOVERY_CLOSE_TIMEOUT` 并保留真实未退出的 owner（`JoinHandle` 留在槽里，可重试），SDK 的阻塞 drop 始终留在 blocking 线程上，因此不宣称线程被强杀。宿主代次/预算的单测已覆盖，完整宿主矩阵仍待 D1–D4。
+- 同一时刻只有一个主动查询，当前 key 与轮换出的旧 key 在同一条查询上轮流使用同一预算；hint 拨号复用既有 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`，另加每 /24 前缀与每 seed 上限。
 - 周期性查询与后台上限在审计后冻结；地址过滤拒绝 loopback/私有/保留/组播/本机地址并限速，杜绝内网扫描面；私有 testnet fixture 需显式授权。
 
 ### C3 M8 策略动作 `SetConnectivityPolicy`
@@ -82,7 +103,7 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 
 ### C6 稳定 ASCII 名（实现者直接使用）
 
-`MappingObservation`、`DiscoveryHint`、`HintSource`、`MappingProtocol`、`ConnectivitySnapshot`、`ConnectivityCommand`、`SetConnectivityPolicy`、`ConnectivityPolicyView`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX`、`TRUSTED_SEEDS_MAX`、`CONNECTIVITY_CMD_QUEUE`、`MAX_ACTIVE_LOOKUPS`、`DISCOVERY_OVERLAP_MS_MAX`；`mapping_allow` 直接使用 bool，不另设包装类型；错误码沿用 `M8_*` 与计划内 `PORT_MAPPING_*`。其中宿主观测/快照名称仍是待实现契约，不代表对应类型已存在。
+`MappingObservation`、`Reachability`、`MappingProtocol`、`GatewayBinding`、`SetConnectivityPolicy`、`ConnectivityPolicyView`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`Snapshot`（私有）、`Admission`、`DiscoveryCleanup`、`UNKNOWN_LEASE_TTL_MS`、`HINT_TTL_MS`、`LOOKUP_PERIOD_MS`、`MAX_POLL_HINTS`、`MAX_POLL_SEEDS`、`MAX_CONTAINER`、`MAX_PREFIXES`、`CONTROL_QUEUE`、`DISCOVERY_OVERLAP_MS_MAX`；`mapping_allow` 直接使用 bool，不另设包装类型；错误码沿用 `M8_*` 与 `PORT_MAPPING_*`/`DISCOVERY_*`。`MappingObservation` 的其余字段以上表为准；不再保留 `DiscoveryHint`、`HintSource`、`ConnectivitySnapshot`、`ConnectivityCommand`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX` 这些没有对应代码的名字。
 
 已落地的首次认证入口为 `Node::begin_discovered_neighbor(peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId>`（Linux、feature `connectivity`、显式 lab scope）。仅已信任身份可创建零 deadline 的临时尝试；不写 `configured`，不提前发布 route、validated tuple、Hop key 或 Session，成功仍由既有 READY 安装路径完成。见[入口限定证据](../evidence/connectivity/discovered-neighbor/result.json)。双向同时发现与健康邻居重复发现的连通性角落另在修复，不扩大此处通过范围。
 
@@ -93,7 +114,8 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 3. mainline 永久 client-only、查询/缓存/传输及 actor 取消/退出已分别验收，原失败保留。可选 `connectivity-dht` 后端已入主线；4 个私有 testnet 用例和 1 个 KRPC 发包前过滤用例通过，见[后端证据](../evidence/connectivity/dht-adapter/result.json)。其阻塞 API 只能在后台使用，不能放进 `Node::poll`；这不是公网或完整 D3 Gate。
 4. tag11 策略与 checkpoint 已通过 34 个相关用例，见[M8 证据](../evidence/connectivity/policy/result.json)。保护秘密文件、原子轮换和固定向量已通过 6 个用例，见[秘密文件证据](../evidence/connectivity/secret/result.json)。两者不等于宿主已消费策略或完成双 key 后台调度。
 5. 首次发现地址认证入口及[跨 DHT→保护记录→可信身份→业务](../evidence/connectivity/join-component/result.json)的组件实验已验收；持续后台正在收口取消、旧代与候选消费，不把初验通过写成完整 JOIN。Node 自动映射/M8 门禁和[真实隔离网关](../evidence/connectivity/node-mapping/result.json)已过限定验收；daemon 配置、网络变化与完整矩阵仍未通过。
-6. 操作者确认停笔后，指定运行时已按来源提交1a55e05 → rebase → 快进3a06819合流，原分支/工作树已安全删除。保留同步 `Node::poll` 与协议独占所有者，新增ready驱动并复用现有Tokio Handle；普通回归965通过/13忽略、连接组合39通过和无警告Clippy见[正式合流证据](../evidence/tokio-runtime/merge/result.json)。这关闭运行时交接项，不自动关闭扩展其余D0–D6 Gate。
+6. 映射观测期限在 `f38858e` 工作树上机械通过：14 个 `connectivity::mapping::tests` + 1 个 real-plane 管理连通性用例、默认 `cargo check`、组合 workspace 全目标 Clippy（`-D warnings`）与 fmt；独立审查结论 `ACCEPT_MAPPING_EXPIRY_SCOPED`：原 P1 关闭、无新 P0/P1（报告在父会话产物目录，不入库）。这只让期限补丁限定通过，不做 D0 冻结；代价是 pending 撤回后无新 watch 事实就不会重新发布，可能等到 SDK 下一次续租，且真实网关下的悬挂/恢复只有注入 watch 覆盖。见[映射期限证据](../evidence/connectivity/mapping-expiry/result.json)。
+7. 操作者确认停笔后，指定运行时按来源提交 1a55e05 → rebase → 快进 3a06819 合流，原分支/工作树已删除。保留同步 `Node::poll` 与协议独占所有者，新增 ready 驱动并复用现有 Tokio Handle；普通回归 965 通过/13 忽略（分次运行）、连接组合 39 通过和无警告 Clippy 见[正式合流证据](../evidence/tokio-runtime/merge/result.json)，初次 `/tmp` 配额不足导致的 60 个失败日志原样保留。这关闭运行时交接项，不自动关闭扩展其余 D0–D6 Gate。
 
 ## Alternatives considered
 
@@ -107,8 +129,9 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 
 | ID | 判据 | 状态 |
 | --- | --- | --- |
-| C-01 | `MappingObservation` 与 `DiscoveryHint` 无类型互转；DHT 提示不产生 `configured` 写入、不生成 `NodeId`；未认证候选打满时拒绝增长且不驱逐活项 | 待验证 |
-| C-02 | 命令队列灌满后 `poll` 不阻塞、不丢 invalidate；迟到 `generation` 被拒；disable 后推进若干 tick 查询/公告计数不增 | 待验证 |
+| C-01 | `MappingObservation` 与提示无类型互转（提示就是私有 `Snapshot` 的地址列表）；DHT 提示不产生 `configured` 写入、不生成 `NodeId`；未认证候选打满时拒绝增长且不驱逐活项 | 实现与 14+1 用例覆盖，独审限定通过 |
+| C-02 | 控制队列灌满后 `poll` 不阻塞；迟到 `generation` 的批次作废；disable 后推进若干 tick 查询/公告计数不增 | 代次/预算单测覆盖；宿主矩阵待验 |
+| C-08 | 暂停/恢复不继承悬挂旧值：恢复后需新有效通知才发布，旧 deadline 不被重置；时间 0 的逻辑时刻不被当成"未知" | 14+1 用例覆盖，独审限定通过 |
 | C-03 | tag 11 往返时 body 精确 34B（含 tag 共 35B）；未知 tag 与 `dht_allow=3` 拒绝；managed 默认 deny、本地 opt-in 不能绕过成员失效；checkpoint/恢复后策略不降级 | Core 限定通过；宿主启停待验 |
 | C-04 | 固定向量 20B key 一致，错密钥/错网络不同；文件长度/权限/UID/符号链接/特殊文件/锁冲突全部拒绝；`Debug`、日志、证据无 secret | 秘密文件限定通过 |
 | C-05 | 轮换 fsync 失败不发布新 key；重叠 ≤600000ms 单调且重启后旧 key 不可用 | 秘密文件限定通过；双 key 后台待验 |
