@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [features]
 connectivity = ["dep:hmac", "dep:zeroize"]
-connectivity-dht = ["dep:mainline", "connectivity", "dep:tokio"]
+connectivity-dht = ["dep:mainline", "connectivity", "dep:tokio", "tokio/time"]
 connectivity-mapping = ["connectivity", "dep:portmapper", "dep:tokio", "tokio/net", "tokio/time"]
 native-acceptance = []
 isolated-kernel-fixture = ["mesh-core/isolated-kernel-fixture"]
@@ -18,7 +18,7 @@ mesh-wire = { path = "../../crates/mesh-wire" }
 mesh-path = { path = "../../crates/mesh-path" }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 portmapper = { path = "../../vendor/portmapper", optional = true }
-# Mapping adds net/time through its feature; both backends reuse the supplied runtime.
+# Both backends reuse the supplied runtime; only mapping needs Tokio network IO.
 tokio = { version = "=1.53.3", default-features = false, features = ["rt", "sync"], optional = true }
 mimalloc = "0.1.52"
 serde_json = "1"

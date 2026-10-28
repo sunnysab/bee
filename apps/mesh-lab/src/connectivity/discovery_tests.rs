@@ -286,7 +286,10 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
     let b_id = b.id();
     let _key = protected_key(&scratch, network)?;
     let mut nodes = pair(a, b)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    // The bounded wait needs a time driver.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -334,7 +337,9 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     announcer.announce(key, mesh)?;
     announcer.close()?;
 
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -401,7 +406,9 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
 
 #[test]
 fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let handle = runtime.handle().clone();
     let (_testnet, bootstrap) = testnet();
 
@@ -470,7 +477,9 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     let searched_key = protected_key(&searched, network)?;
     assert_ne!(announced_key, searched_key);
 
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -496,7 +505,9 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
 
 #[test]
 fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let handle = runtime.handle().clone();
     let scratch = Scratch::new()?;
     let (_testnet, bootstrap) = testnet();

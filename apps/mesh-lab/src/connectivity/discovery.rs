@@ -303,12 +303,16 @@ impl Outcome {
 struct Completion {
     outcome: Arc<Outcome>,
     worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    /// A wait that ran out of its budget stays an error forever: it never turns a later, untimed
+    /// join into a success, and it never counts as "finished".
+    wait_timeout: AtomicBool,
 }
 impl Completion {
     fn new(outcome: Arc<Outcome>, worker: tokio::task::JoinHandle<bool>) -> Arc<Self> {
         Arc::new(Self {
             outcome,
             worker: tokio::sync::Mutex::new(Some(worker)),
+            wait_timeout: AtomicBool::new(false),
         })
     }
 
@@ -319,10 +323,15 @@ impl Completion {
         Arc::new(Self {
             outcome,
             worker: tokio::sync::Mutex::new(None),
+            wait_timeout: AtomicBool::new(false),
         })
     }
 
     fn result(&self) -> Result<()> {
+        // A bounded wait that expired is reported as such even once the join really completes.
+        if self.wait_timeout.load(Ordering::Acquire) {
+            return Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"));
+        }
         self.outcome.result()
     }
 }
@@ -336,15 +345,43 @@ pub struct DiscoveryCleanup {
     completion: Arc<Completion>,
 }
 impl DiscoveryCleanup {
-    /// Await the confirmed close. `Ok` means the actor thread and its socket are gone.
+    /// Total budget of one [`Self::wait`], shared by the lock and the join.
+    const WAIT_BUDGET: Duration = Duration::from_secs(5);
+
+    /// Await the confirmed close, within a fixed five-second budget.
     ///
-    /// The join handle is only taken once the join really returned, so a cancelled wait keeps the
-    /// owner and a retry awaits the same task. A panicking task is an error, never a quiet exit.
+    /// `Ok` means the actor thread and its socket are gone. The join handle is only taken once the
+    /// join really returned, so a cancellation or an expiring budget keeps the owner and a retry
+    /// awaits the same task. An expired budget is reported as `DISCOVERY_CLOSE_TIMEOUT` and stays
+    /// an error for every later result, even when the join eventually completes.
+    ///
+    /// Needs a Tokio context with the time driver enabled; without a context this returns
+    /// `DISCOVERY_WAIT_NO_TIMER` and keeps the owner instead of building a timer.
     pub async fn wait(&self) -> Result<()> {
-        {
-            let mut slot = self.completion.worker.lock().await;
-            if let Some(worker) = slot.as_mut() {
-                let joined = worker.await;
+        self.wait_for(Self::WAIT_BUDGET).await
+    }
+
+    /// One absolute deadline for both the lock and the join.
+    async fn wait_for(&self, budget: Duration) -> Result<()> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::Invalid("DISCOVERY_WAIT_NO_TIMER"));
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await {
+            Ok(slot) => slot,
+            Err(_) => return self.timed_out(),
+        };
+        if slot.is_none() {
+            // Nothing to join: the result was already settled.
+            return self.completion.result();
+        }
+        let joined = {
+            let worker = slot.as_mut().expect("checked above");
+            tokio::time::timeout_at(deadline, worker).await
+        };
+        match joined {
+            Ok(joined) => {
+                // Only a real join frees the slot.
                 slot.take();
                 self.completion.outcome.set(match joined {
                     Ok(true) => Outcome::CLEAN,
@@ -352,8 +389,16 @@ impl DiscoveryCleanup {
                     Err(_) => Outcome::PANIC,
                 });
             }
+            // The handle stays in its slot: the task still owns the last close.
+            Err(_) => return self.timed_out(),
         }
         self.completion.result()
+    }
+
+    /// Sticky: an expired budget is an error, and it is not a finished task.
+    fn timed_out(&self) -> Result<()> {
+        self.completion.wait_timeout.store(true, Ordering::Release);
+        Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
     }
 
     /// Whether the worker task has really ended; checked with `try_lock`, never awaited.
@@ -919,16 +964,29 @@ impl Node {
                 }
                 // A published address is never this Node's own listener: only the exact tuples this
                 // Node bound are skipped, so another Node on the same loopback address stays a
-                // legitimate target.
-                let own = self.addresses().unwrap_or_default();
-                for (seed, address) in hints {
-                    // The seed is the identity and the address is only a destination; a refusal
-                    // here leaves the ordinary Neighbor heuristics untouched.
-                    if own_tuple(&own, address) {
-                        continue;
+                // legitimate target. A failed read skips this round instead of filtering nothing.
+                if !hints.is_empty() {
+                    match self.addresses() {
+                        Ok(own) => {
+                            for (seed, address) in hints {
+                                // The seed is the identity and the address is only a destination; a
+                                // refusal here leaves the ordinary Neighbor heuristics untouched.
+                                if own_tuple(&own, address) {
+                                    continue;
+                                }
+                                let _ = self.begin_discovered_neighbor(
+                                    seed,
+                                    SocketAddr::V4(address),
+                                    wall,
+                                    now,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            self.stats.control_errors += 1;
+                            self.record_drop(error);
+                        }
                     }
-                    let _ =
-                        self.begin_discovered_neighbor(seed, SocketAddr::V4(address), wall, now);
                 }
             }
         }
@@ -968,5 +1026,88 @@ impl Node {
                 .connectivity_policy(&self.id(), at)
                 .map(|policy| policy.dht_allow),
         )))
+    }
+}
+
+/// A tiny budget needs no public option: the private `wait_for` is enough to prove the bound, and
+/// the ticket is built here so no production entry point is widened for tests.
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::{Node, experiment::WALL};
+    use mesh_core::identity::{Identity, Trust, network_id};
+
+    #[test]
+    fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        // A blocking task that cannot finish until the test releases it.
+        let (release, gate) = mpsc::channel::<()>();
+        let outcome = Arc::new(Outcome::default());
+        let worker = runtime.handle().spawn_blocking(move || {
+            let _ = gate.recv();
+            true
+        });
+        let completion = Completion::new(outcome, worker);
+        let cleanup = DiscoveryCleanup {
+            completion: Arc::clone(&completion),
+        };
+
+        // A ten-millisecond budget, so the test never waits the public five seconds.
+        let expired = runtime.block_on(async { cleanup.wait_for(Duration::from_millis(10)).await });
+        assert!(matches!(
+            expired,
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        // The owner is kept: the handle is still in its slot and the task really is unfinished.
+        assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_some()));
+        assert!(!cleanup.is_finished());
+
+        // A business Node keeps polling with that ticket parked in its slot.
+        let identity = Identity::generate()?;
+        let mut trust = Trust::new(network_id(&identity.public()));
+        trust.add(identity.public(), true, true);
+        let mut node = Node::bind(
+            identity,
+            trust,
+            &[SocketAddr::from(([127, 0, 0, 1], 0))],
+        )?;
+        node.discovery_cleanup = Some(cleanup.clone());
+        node.poll(WALL, 0)?;
+        assert!(node.discovery_cleanup_pending());
+        // An expired wait is not a finished task, so a second worker stays refused.
+        let handle = runtime.handle().clone();
+        assert!(matches!(
+            node.enable_discovery(
+                Config {
+                    secret: PathBuf::from("unused"),
+                    seeds: Vec::new(),
+                    bootstrap: Vec::new(),
+                },
+                &handle,
+            ),
+            Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"))
+        ));
+
+        // Releasing the worker lets the same owner join for real.
+        release.send(()).expect("blocking worker still parked");
+        assert!(matches!(
+            runtime.block_on(async { cleanup.wait_for(Duration::from_secs(1)).await }),
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        assert!(cleanup.is_finished());
+
+        // The sticky timeout is recorded once and the finished cleanup is reaped.
+        node.poll(WALL, 0)?;
+        assert!(!node.discovery_cleanup_pending());
+        assert!(
+            node.stats
+                .drop_reasons
+                .contains_key("DISCOVERY_CLOSE_TIMEOUT")
+        );
+        // Nothing is left behind: the real join consumed the handle and no thread survives it.
+        assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_none()));
+        Ok(())
     }
 }
