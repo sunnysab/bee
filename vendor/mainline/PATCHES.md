@@ -8,6 +8,12 @@
   已与 sparse index 中登记的 checksum 核对一致。
 - 本补丁只是在该副本上做最小改动；上游源码与协议实现均未改写。
 
+## 宿主适配增补：出站目的过滤
+
+可选 `DhtBuilder::request_filter(fn(SocketAddrV4) -> bool)` 默认 `None`，不改变普通调用方。`KrpcSocket::try_request` 在创建 tid、登记 inflight 和发送 UDP **之前**拒绝不允许的目的地址，覆盖显式 bootstrap 和响应中学到的后续节点，避免被投毒的路由表绕过宿主范围限制。过滤不是身份认证，也不是第二套 BEP5 实现。
+
+私有 testnet 的相关 4 个后端用例和发包前过滤正/负对照通过，证据见 `docs/evidence/connectivity/dht-adapter/`；不代表公共 DHT 或完整宿主生命周期已开放。`Cargo.toml` 的空 `[workspace]` 仅使包在隔离工作树中可独立验证，原始 `Cargo.toml.orig` 保留不改。
+
 ## 为什么需要补丁
 
 上游 8.0.1 只有两种模式：

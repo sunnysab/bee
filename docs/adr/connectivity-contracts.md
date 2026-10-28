@@ -1,10 +1,10 @@
 # ADR：连通性扩展跨模块契约（Connectivity Contracts）
 
-Status: proposed —— D0 契约草案；未闭环项未验证，本文不产生任何 PASS 结论
+Status: partially implemented —— 已验收依赖适配、M8、秘密文件与首次发现地址认证入口；宿主后台交接和指定运行时合流仍未通过 D0
 
 本 ADR 只冻结跨模块契约与稳定名称，不复述[实施说明](../connectivity-extension-implementation.md)的完整计划；原则分别见
 [公共 DHT 发现](public-dht-discovery.md)、[端口映射](connectivity-portmapping.md)、[M8 治理](m8-governance.md)。
-与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。下述 M8 action tag 11 是已获准的最小配置格式扩展提案，尚未实现；后台数值在审计完成前不视为冻结。
+与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式和首次认证入口已有实现与限定证据；后台宿主周期及交接尚未实现，不能把局部通过当成完整 D0。
 
 ## Problem
 
@@ -35,7 +35,7 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 - 命令通道固定 `CONNECTIVITY_CMD_QUEUE = 8`；结果走 latest-value 单槽 `ConnectivitySnapshot`（`watch`），不排队，避免队列满时丢 invalidate。
 - 每次写入携带 `epoch`/`generation`，迟到结果按值拒绝；取消/disable 走独立高优先信号，不排在命令队列后面。
 - 关闭顺序：Node 先撤发布/公告资格，再停后台 worker；不清理健康 Session。
-- 库内部队列/FD/字节/关闭上限**尚未审计完**，本文不声称已界定；由适配层限制在途查询数与消费速率补证。
+- 库内部限额与退出已分别通过 [mainline actor](../evidence/connectivity/actor-lifecycle/result.json)、[portmapper](../evidence/connectivity/portmapper-bound/result.json) 限定验收：strict actor 工作队列 8、控制队列 4、活动目标 4、每目标等待者 4、结果通道 64；portmapper 工作队列/等待者各 8、释放 3s、总关闭 5s。宿主命令/快照与迟到代次的组合测试仍待完成，库通过不是宿主通过。
 - 至多 1 个主动查询（`MAX_ACTIVE_LOOKUPS = 1`），双 key 共用该预算；hint 拨号复用既有 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`，并追加每网段/每 Network 上限。
 - 周期性查询与后台上限在审计后冻结；地址过滤拒绝 loopback/私有/保留/组播/本机地址并限速，杜绝内网扫描面；私有 testnet fixture 需显式授权。
 
@@ -51,7 +51,7 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 
 恢复面同步扩展：`prepare`/`accept`、rootseal 先持久后发布、checkpoint/压缩/反熵、容量不足 fail-closed、恢复时禁止降级为 M6 平权或"策略缺失即 allow"。
 
-### C3.1 M8 修改闭环（源码落点已核对，尚未实现）
+### C3.1 M8 修改闭环（Core 已实现并限定验收，宿主消费待集成）
 
 | 落点 | 必须同步的内容 |
 | --- | --- |
@@ -82,15 +82,18 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 
 ### C6 稳定 ASCII 名（实现者直接使用）
 
-`MappingObservation`、`DiscoveryHint`、`HintSource`、`MappingProtocol`、`ConnectivitySnapshot`、`ConnectivityCommand`、`SetConnectivityPolicy`、`ConnectivityPolicy`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX`、`TRUSTED_SEEDS_MAX`、`CONNECTIVITY_CMD_QUEUE`、`MAX_ACTIVE_LOOKUPS`、`DISCOVERY_OVERLAP_MS_MAX`；`mapping_allow` 直接使用 bool，不另设包装类型；错误码沿用 `M8_*` 与计划内 `PORT_MAPPING_*`。
+`MappingObservation`、`DiscoveryHint`、`HintSource`、`MappingProtocol`、`ConnectivitySnapshot`、`ConnectivityCommand`、`SetConnectivityPolicy`、`ConnectivityPolicyView`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX`、`TRUSTED_SEEDS_MAX`、`CONNECTIVITY_CMD_QUEUE`、`MAX_ACTIVE_LOOKUPS`、`DISCOVERY_OVERLAP_MS_MAX`；`mapping_allow` 直接使用 bool，不另设包装类型；错误码沿用 `M8_*` 与计划内 `PORT_MAPPING_*`。其中宿主观测/快照名称仍是待实现契约，不代表对应类型已存在。
 
-### C7 未闭环项（实现前必须报父代理，不得写成 PASS）
+已落地的首次认证入口为 `Node::begin_discovered_neighbor(peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId>`（Linux、feature `connectivity`、显式 lab scope）。仅已信任身份可创建零 deadline 的临时尝试；不写 `configured`，不提前发布 route、validated tuple、Hop key 或 Session，成功仍由既有 READY 安装路径完成。见[入口限定证据](../evidence/connectivity/discovered-neighbor/result.json)。双向同时发现与健康邻居重复发现的连通性角落另在修复，不扩大此处通过范围。
 
-1. `portmapper` 0.20 只收 `local_port`，网关由 `HomeRouter` 内部选择，无法注入受控 gateway/interface。
-2. `igd-next` 0.17.1 的 `collect` 无显式上限；0.18.0 已有加固。临时兼容实验及原始缺口保留在[网关审计](../evidence/connectivity/gateway-adapter-audit/README.md)；用户现已批准最小 portmapper/IGD 安全补丁，正在独立工作树验证，不能误读历史授权请求为仍待同意。
-3. mainline 已通过两笔限定验收：client-only 模式，以及[单查询/缓存/传输限额](../evidence/connectivity/query-bounds/result.json)。actor 准入、取消、退出及 PUT 限流语义仍未收口，用户已批准继续；历史审计和主裁决保留在[资源审计](../evidence/connectivity/mainline-resources/README.md)，不覆盖旧结论。
-4. 组合拨号入口：`lib begin_neighbor_at` 要求已配置 endpoint，故仍需最小新入口；名称与签名未冻结。
-5. 后台周期、通道与 drain 数值在审计后冻结；本文数值均为建议。
+### C7 已闭环与剩余项（不得把局部验收写成完整 D0）
+
+1. 可信本地 IP/设备/网关绑定已由 `Client::new_bound` 与 `GatewayBinding` 落地；PCP/PMP/IGD 的真实 socket 绑定、映射所有权、关闭和观测已通过[限定验收](../evidence/connectivity/portmapper-bound/result.json)。真实 Node socket 到 miniupnpd 的三协议样例只证明组件映射，不证明自动宿主、NAT 数据可达或 M8 集成。
+2. IGD 已固定为 `igd-next 0.18.0` 并补足受控传输绑定，保留原始失败。见[IGD 证据](../evidence/connectivity/igd-binding/result.json)；历史 `0.17.1 collect` 缺口不是仍待授权的请求。
+3. mainline 永久 client-only、查询/缓存/传输及 actor 取消/退出已分别验收，原失败保留。可选 `connectivity-dht` 后端已入主线；4 个私有 testnet 用例和 1 个 KRPC 发包前过滤用例通过，见[后端证据](../evidence/connectivity/dht-adapter/result.json)。其阻塞 API 只能在后台使用，不能放进 `Node::poll`；这不是公网或完整 D3 Gate。
+4. tag11 策略与 checkpoint 已通过 34 个相关用例，见[M8 证据](../evidence/connectivity/policy/result.json)。保护秘密文件、原子轮换和固定向量已通过 6 个用例，见[秘密文件证据](../evidence/connectivity/secret/result.json)。两者不等于宿主已消费策略或完成双 key 后台调度。
+5. 首次发现地址认证入口已验收，跨 DHT→保护凭据→认证的组合实验仍待验；可信种子加载、预算及后台周期尚未收口。
+6. `refactor/tokio-runtime` 仍无可合流的新提交；作者未提交 WIP 不得接管或称为已合入。已读实现保留同步 `Node::poll`、协议独占所有者并提供现有 Tokio Handle，但最终接口、任务归属/取消/退出与合流验证仍属 `d0-runtime`。
 
 ## Alternatives considered
 
@@ -104,9 +107,9 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 | --- | --- | --- |
 | C-01 | `MappingObservation` 与 `DiscoveryHint` 无类型互转；DHT 提示不产生 `configured` 写入、不生成 `NodeId`；未认证候选打满时拒绝增长且不驱逐活项 | 待验证 |
 | C-02 | 命令队列灌满后 `poll` 不阻塞、不丢 invalidate；迟到 `generation` 被拒；disable 后推进若干 tick 查询/公告计数不增 | 待验证 |
-| C-03 | tag 11 往返时 body 精确 34B（含 tag 共 35B）；未知 tag 与 `dht_allow=3` 拒绝；managed 默认 deny、本地 opt-in 不能绕过成员失效；checkpoint/恢复后策略不降级 | 待验证 |
-| C-04 | 固定向量 20B key 一致，错密钥/错网络不同；文件长度/权限/UID/符号链接/特殊文件/锁冲突全部拒绝；`Debug`、日志、证据无 secret | 待验证 |
-| C-05 | 轮换 fsync 失败不发布新 key；重叠 ≤600000ms 单调且重启后旧 key 不可用 | 待验证 |
+| C-03 | tag 11 往返时 body 精确 34B（含 tag 共 35B）；未知 tag 与 `dht_allow=3` 拒绝；managed 默认 deny、本地 opt-in 不能绕过成员失效；checkpoint/恢复后策略不降级 | Core 限定通过；宿主启停待验 |
+| C-04 | 固定向量 20B key 一致，错密钥/错网络不同；文件长度/权限/UID/符号链接/特殊文件/锁冲突全部拒绝；`Debug`、日志、证据无 secret | 秘密文件限定通过 |
+| C-05 | 轮换 fsync 失败不发布新 key；重叠 ≤600000ms 单调且重启后旧 key 不可用 | 秘密文件限定通过；双 key 后台待验 |
 | C-06 | 诊断 unknown 不伪造协议/租期；feature off 时依赖树与行为不变 | 待验证 |
 | C-07 | C7 各项有书面结论前，公共查询/公告与真实网关映射保持关闭 | 未满足 |
 
