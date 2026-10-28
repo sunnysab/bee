@@ -158,6 +158,27 @@ impl DhtBackend {
         }
     }
 
+    /// Ask the actor thread to stop without waiting for it.
+    ///
+    /// Never blocks the caller: a busy state table (`DHT_BUSY`) or a short critical section is
+    /// reported instead, so a Node that holds only a shared pointer can interrupt a lookup that is
+    /// already running on another thread. The owner of this backend still confirms the close on
+    /// its own thread; nothing is joined here.
+    pub fn request_stop(&self) -> Result<()> {
+        let guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(Error::Invalid("DHT_BUSY")),
+        };
+        match &*guard {
+            State::Open(client) => {
+                client.request_shutdown();
+                Ok(())
+            }
+            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+        }
+    }
+
     /// Stop the actor and confirm its thread and UDP socket are gone.
     ///
     /// Bounded: when the deadline expires the actor is still owned here, so nothing is detached,

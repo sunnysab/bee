@@ -17,5 +17,9 @@ pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret};
 pub mod dht;
 #[cfg(all(test, feature = "connectivity-dht"))]
 mod dht_tests;
+#[cfg(feature = "connectivity-dht")]
+pub mod discovery;
+#[cfg(all(test, feature = "connectivity-dht"))]
+mod discovery_tests;
 #[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
 mod join_tests;

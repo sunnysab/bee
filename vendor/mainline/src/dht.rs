@@ -295,6 +295,16 @@ impl Dht {
         Ok(())
     }
 
+    /// Ask the actor thread to stop, without waiting for it.
+    ///
+    /// Sets the stop flag and wakes nothing else: the actor ends its current round, cancels every
+    /// in-flight query (so a blocked caller in this or another thread returns at once) and exits.
+    /// No thread is joined here, so this cannot block a reactor; a later [Self::shutdown_timeout]
+    /// or the final [Drop] still reaps the same thread.
+    pub fn request_shutdown(&self) {
+        self.shutdown.request_stop();
+    }
+
     /// Cancel every in-flight GET and PUT query for `target` and end their waiters.
     ///
     /// Uses the priority control channel, so a full work queue cannot defer it. Returns after the

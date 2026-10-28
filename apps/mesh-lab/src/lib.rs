@@ -368,6 +368,12 @@ pub struct Node {
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
     port_mapping_serial: u64,
+    /// Default-off background discovery; a shared pointer and a join slot only, never an actor.
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    discovery: Option<connectivity::discovery::Discovery>,
+    /// Outstanding shutdown of the worker above; it borrows no Node state, so a poll can reap it.
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    discovery_cleanup: Option<connectivity::discovery::DiscoveryCleanup>,
     identity: Identity,
     trust: Trust,
     limits: Limits,
@@ -568,6 +574,10 @@ impl Node {
             port_mapping: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             port_mapping_serial: 0,
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            discovery: None,
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            discovery_cleanup: None,
             identity,
             trust,
             admission: Admission::new(&limits),
@@ -721,6 +731,12 @@ impl Node {
         self.enrollment = None;
         self.service_plane = None;
         self.management_plane = None;
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        {
+            // Dropping the handle only signals; the worker closes its own actor thread.
+            self.discovery = None;
+            self.discovery_cleanup = None;
+        }
         if let Some(view) = &self.management_view {
             view.ready
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -3029,6 +3045,12 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.controller_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        // Discovery never fails the poll: a refused hint keeps every other heuristic intact.
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        if let Err(error) = self.discovery_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
