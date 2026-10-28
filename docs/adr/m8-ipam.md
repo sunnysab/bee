@@ -50,6 +50,10 @@ Guest按[已批准的per-cap地址ADR](m8-guest-addressing.md)实现：proof引�
 
 双栈候选与租约；有效签名但池/能力/Node不匹配拒绝；并发动态声明及分区合并先撤冲突路由再收敛；静态冲突冻结；Guest到期和旧租约重放拒绝；真实owned TUN地址变更、旧路由清理、排队包失效及原身份/Session/Counter语义不变。容量/attempt耗尽显式拒绝，不无限等待。
 
+## 容量失败与恢复
+
+M8-05补齐静态保留物化的边界：Root已经确认的有效静态保留若因payload+floor总额1024无法留存，必须返回M8_CAPACITY并撤下旧ACTIVE视图，而不是静默跳过并报告正常。refresh保留全部安全floor，tick/accept/decode_store均传播错误；宿主沿用materialization_failed关闭允许视图，饱和镜像重启也拒绝。新增RED/green与恢复拒绝断言见最终证据。永久floor不为继续分配而回收，长期运维必须考虑Epoch/容量上限，未实现自动迁移。
+
 ## Consequences
 
 观察窗口不是严格唯一性证明；业务如需严格唯一必须另选独占地址块或在线仲裁ADR，不伪称本模式满足。内核地址/路由不是跨多对象事务，适配器以先撤销和失败关闭补偿，不把纯内存视图测试冒充内核成功。

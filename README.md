@@ -12,6 +12,10 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 
 正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。已运行的测试、实验原始输出和未覆盖场景见 [`docs/e4-results.md`](docs/e4-results.md)。
 
+## M8 管理平面
+
+M8 已完成开发与本地验收：独立管理员/能力、签名配置日志、持久反熵、普通/Guest per-cap 双栈IPAM、内建统计及可选OTel。见[交付结论与限制](docs/m8-closeout.md)和[最终Gate](docs/evidence/m8-final/gate.json)。这不改变项目的实验定位或 `public_deployment_allowed=false`；历史M6缺口、M7原生聚合收益失败仍保留，不宣称物理全网/生产部署通过。
+
 ## 构建与运行
 
 使用当前 Rust stable（本机验证 Rust 1.99.1），提交的 `Cargo.lock` 固定已验证依赖：

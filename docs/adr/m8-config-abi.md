@@ -1,8 +1,8 @@
 # ADR M8：独立配置操作与 CONTROL 编码
 
-Status: proposed
+Status: implemented
 
-接口冻结：用户确认长期有效/显式撤销后，由主Agent采纳；实现未完成。
+已按用户确认的长期有效/显式撤销语义冻结并实现；源码与限定验收见M8各阶段及最终Gate。
 
 ## Problem
 

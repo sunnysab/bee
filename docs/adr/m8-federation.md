@@ -1,8 +1,8 @@
 # ADR M8：Federation 仅预留授权边界
 
-Status: proposed
+Status: accepted / boundary only
 
-接口冻结：用户确认长期有效/显式撤销后，由主Agent采纳；实现未完成。
+本阶段只冻结身份、Realm与授权导出边界，不实现跨网转发或完整Peering运行时；不得把边界文档接受说成Federation功能完成。
 
 ## Problem
 
