@@ -1,6 +1,6 @@
 # ADR：端口映射（Port Mapping）
 
-Status: proposed —— D0 BLOCKED（本地基线 PASS；`portmapper` 属适配缺口待验证，整体 D0 因 `mainline` 严格客户端缺失而阻塞）
+Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户端补丁通过限定 Gate；portmapper 适配仍待验证）
 
 本 ADR 记录已批准原则与待验证的适配问题，不冻结可实现接口。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；尚未编译映射依赖或运行网关实验。建议数值均待 D0 冻结。
 
@@ -24,7 +24,7 @@ Status: proposed —— D0 BLOCKED（本地基线 PASS；`portmapper` 属适配�
 
 这些是**适配缺口**，不等于每一项都必须改库：原方案允许单默认网关限制（其余明确拒绝）、外部观察与失效（STUN/独立探测）、关闭时尽力释放（不要求库承诺释放成功），固定 2h 租期本身也不否定失败有界。
 
-待验证的是：**受控出口限制 + 生命周期封装（本地租期估计、外部重新验证、`deactivate` 与尽力释放、超时分类）能否补齐到可验收程度；补不了才阻塞。** 本 ADR 不进入实现，是因 D0 整体被 `mainline` 严格客户端缺失硬阻塞（见 [公共 DHT 发现 ADR](public-dht-discovery.md)）且上述补齐尚未验证；解锁路径见实施说明 §6（上游小型补丁、另选依赖或缩小范围）；不 fork、不降级要求。
+待验证的是：**受控出口限制 + 生命周期封装（外部重新验证、本地失效、`deactivate` 与尽力释放、超时分类）能否补齐到可验收程度；补不了才阻塞。** 原 mainline 严格客户端缺口已有获准补丁通过限定验收，但不能据此省略 portmapper 的出口、生命周期和 IGD HTTP 审查。继续按[实施说明 §6](../connectivity-extension-implementation.md#6-已批准的依赖补丁路线)推进，不降级要求。
 
 ## Decision（原则，已批准）
 

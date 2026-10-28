@@ -1,6 +1,6 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: proposed —— D0 BLOCKED（本地基线 PASS；`mainline` 缺少严格客户端模式是已确认的依赖硬阻塞）
+Status: proposed —— D0 IN_PROGRESS（mainline 严格客户端最小补丁已通过限定 Gate，资源与集成接口待冻结）
 
 本 ADR 记录已批准原则与依赖阻塞，不冻结可实现接口。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；尚未编译 DHT 依赖或运行 DHT 实验。建议数值均待 D0 冻结。
 
@@ -26,7 +26,7 @@ Status: proposed —— D0 BLOCKED（本地基线 PASS；`mainline` 缺少严格
 - 澄清：该库提供**同步 `Dht` actor 接口**（部分方法标 deprecated 并指向 `as_async()`），所以不能断言"库只能异步"；问题在自动升级，不在 async 与否。
 - 索引校验：官方 sparse index 校验通过（两档案 checksum 与 index 一致、均非 yanked、index 最新版本恰为 8.0.1）；`crates.io` REST metadata 返回 403，失败保留，不影响 sparse 校验。
 
-结论：**无法保证只做 DHT 客户端是已确认硬阻塞**；即便仅 lookup 也可能自动转入服务端，因此公共查询与公告均不启用，本 ADR 停在 proposed。解锁路径见[实施说明 §6](../connectivity-extension-implementation.md#6-解锁条件需用户决策)；不自行维护 fork，不降级要求。
+结论：原始 8.0.1 不能保证只做客户端，查询和公告都会受影响。用户已批准最小补丁，固定来源的 `vendor/mainline` 新增 `client_only()`，8 个新增测试、隔离网络内全部 92 个库测试及独立复核均通过，见[补丁证据](../evidence/connectivity/client-only/result.json)。这解决了原始库的严格客户端能力问题，但不等于资源、关闭和 Mesh 集成已验收；本 ADR 仍是 proposed，公共查询与公告仍不启用。路线见[实施说明 §6](../connectivity-extension-implementation.md#6-已批准的依赖补丁路线)。
 
 ## Decision（原则，已批准）
 
@@ -35,7 +35,7 @@ Status: proposed —— D0 BLOCKED（本地基线 PASS；`mainline` 缺少严格
 3. **不复用受信主机准入。** 既有 `add_bootstrap`/`admit_member_ticket`/`add_peer`/`seed_bootstrap` 对**可信本地输入**（操作员钉住的邀请或受保护配置）保持原语义，不因本扩展被重新定义为漏洞；DHT 输入不接入这些入口，也不占用 `Directory` 的签名 `sequence` 空间。
 4. **可信种子身份来自邀请/受保护配置。** 预存最多 4 个可信种子身份（建议上限，**待冻结**，需与 `MAX_HINTS = 4` 的关系一并写明）；地址候选与种子尝试共用同一组合上限（沿用 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`、每 hint 3 次尝试的既有预算，不新开第二条拨号预算）。
 5. **公告条件严格。** 只在同时满足：已通过验证的映射外网 tuple（可达验证）、DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 一致、`Some(external_mesh_port)` 而非 `implied_port`、用户/策略允许公告、该节点被标记 `discoverable`（≠ relay/admin）；任一不满足即不公告并记录原因，不写"公告成功"。
-6. **不充当公共 DHT 路由服务器。** 普通节点可只查询，但“只查询”必须同时保证不会自动成为服务端；当前库尚不能保证，公共查询与公告在解锁前都不启用。
+6. **不充当公共 DHT 路由服务器。** 普通节点可只查询，但必须同时禁止自动成为服务端；后续适配必须显式使用已审核的 `client_only()`，不能误用原始 Adaptive 默认。资源审计、集成及实验许可未完成前不启用公共查询或公告。
 7. **门闩。** 默认关闭；`compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询/公告，除非另行授权；**私有 DHT testnet 与隔离网关必须可以在显式 fixture 授权下测试**（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"）。`PUBLIC_DEPLOYMENT_ALLOWED = false` 不改。
 8. **秘密面。** `DiscoverySecret` 独立受保护文件（参照 [ADR-0013](0013-private-identity-files.md) 的 `create_new`/0600/`O_NOFOLLOW`/`O_CLOEXEC`/UID 与长度检查/锁/checksum 范式，但**不新建身份**），用 `Zeroizing` 持有；不进普通事件、`Debug`、日志、metrics、证据 JSON。派生的 `DiscoveryKey20` 可以由必要的 DHT 后端持有，但必须脱敏：不得出现在 `Debug`/日志/metrics/证据里。
 9. **派生规则（已批准）。** `DiscoveryKey20 = HMAC-SHA256(key = DiscoverySecret[32B], data = "mesh-mainline-discovery-v1\0" || NetworkId[32B])` 的前 20 字节；`NetworkId` 用现有原始 32 字节（`crates/mesh-core/src/identity.rs`：`network_id`，域 `mesh-network-v1\0`），不转十六进制/不哈希名字。禁止 `SHA256(name)` 作为查询键。
@@ -68,10 +68,10 @@ Status: proposed —— D0 BLOCKED（本地基线 PASS；`mainline` 缺少严格
 - 公共 DHT 对 IP 与查询行为不保密；稳定 key 可被第三方观察，不能宣称匿名。
 - 投毒与放大：所有接入仍依赖既有 Cookie/准入/ACL，但候选过滤失败会变成对内的端口探测面，必须限速与拒绝内网地址。
 - 困难 NAT 双方无 rendezvous 时 DHT 无法保证连通，必须显式报错而非无限重试。
-- 依赖库无法禁止服务端升级，可能把节点变成第三方可查询的 DHT 节点；这是当前硬阻塞。
+- 上游默认 Adaptive 可升级为服务端；本地补丁已解决显式 client-only 模式，后续接入必须测试未漏设该标志，不能把初始状态检查当长期保证。
 - 无界通道的积压上限尚未证明，需由适配层在途查询上限与消费速率限制补上证据。
 - 版本/API 漂移：8.0.1 仅是候选，未进入 `Cargo.lock`，未做供应链漏洞扫描。
 
 ## 未冻结 / 开放项
 
-严格客户端能力与补丁策略（用户决策）、可信种子身份与地址的组合拨号入口、未认证地址表结构与容量、可信种子上限与组合预算分配、`DiscoverySecret` 文件格式与测试向量、双 key 窗口、公告资格标记的存储位置、managed 模式拒绝启用的判定点，以及已批准纳入范围的最小 M8 策略扩展之具体编码与恢复契约。
+已批准的补丁后续依赖接入、可信种子身份与地址的组合拨号入口、未认证地址表结构与容量、可信种子上限与组合预算分配、`DiscoverySecret` 文件格式与测试向量、双 key 窗口、公告资格标记的存储位置、managed 模式拒绝启用的判定点，以及已批准纳入范围的最小 M8 策略扩展之具体编码与恢复契约。
