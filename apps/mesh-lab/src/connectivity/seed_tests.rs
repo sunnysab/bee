@@ -53,6 +53,8 @@ fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config {
         secret: scratch.record(),
         seeds: Vec::new(),
         bootstrap,
+        announce: false,
+        allow_unverified_announce: false,
     }
 }
 
@@ -229,6 +231,48 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
             .is_err()
     );
     assert_eq!(other_host.member_count(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn protected_seed_start_validation_precedes_admission() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    for case in 0..3 {
+        let scratch = Scratch::new()?;
+        let root = Identity::generate()?;
+        let (mut node, _) = member(&root, &scratch, "a")?;
+        let (_, ticket) = member(&root, &scratch, "b")?;
+        let remote = mesh_core::identity::node_id(&ticket.claims.subject);
+        let file = seed_file(&scratch, &node, &[ticket])?;
+        let seeds = DiscoverySeeds::load(&file, node.trust.network, node.id())?;
+        let mut options = config(&scratch, Vec::new());
+        let expected = match case {
+            0 => {
+                options.secret = PathBuf::new();
+                "DISCOVERY_SECRET_PATH"
+            }
+            1 => {
+                options
+                    .bootstrap
+                    .push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                "DISCOVERY_BOOTSTRAP_PORT"
+            }
+            _ => {
+                node.require_tcp();
+                "DISCOVERY_UNSUPPORTED"
+            }
+        };
+        assert!(matches!(
+            node.enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0),
+            Err(mesh_core::Error::Invalid(code)) if code == expected
+        ));
+        assert!(node.trust.member(&remote).is_err());
+        assert_eq!(node.member_count(), Some(1));
+        assert!(!node.discovery_enabled());
+        assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+    }
     Ok(())
 }
 

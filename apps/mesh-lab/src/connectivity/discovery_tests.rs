@@ -30,9 +30,9 @@ use std::{
 };
 
 /// One caller-owned private directory, removed when the fixture ends.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!(
             "bee-discovery-{}-{:032x}",
             std::process::id(),
@@ -42,7 +42,7 @@ impl Scratch {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         Ok(Self(dir))
     }
-    fn record(&self) -> PathBuf {
+    pub(super) fn record(&self) -> PathBuf {
         self.0.join("discovery")
     }
 }
@@ -52,14 +52,15 @@ impl Drop for Scratch {
     }
 }
 
-fn protected_key(scratch: &Scratch, network: NetworkId) -> Result<[u8; 20]> {
+pub(super) fn protected_key(scratch: &Scratch, network: NetworkId) -> Result<[u8; 20]> {
     let secret = DiscoverySecret::create(&scratch.record(), network)?;
     let key = *secret.current()?.as_bytes();
     drop(secret);
     Ok(key)
 }
 
-fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
+/// One private three-node testnet; its bootstrap entries are literal loopback DHT routers.
+pub(super) fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
     let testnet = Testnet::builder(3).build().expect("private testnet");
     let bootstrap = testnet
         .bootstrap
@@ -69,7 +70,7 @@ fn testnet() -> (Testnet, Vec<SocketAddrV4>) {
     (testnet, bootstrap)
 }
 
-fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
+pub(super) fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
     let mut trust = Trust::new(network_id(&a.public()));
     trust.add(a.public(), true, true);
     trust.add(b.public(), true, true);
@@ -85,7 +86,7 @@ fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
         .collect()
 }
 
-fn mesh_addr(node: &Node) -> Result<SocketAddrV4> {
+pub(super) fn mesh_addr(node: &Node) -> Result<SocketAddrV4> {
     match node.addresses()?.as_slice() {
         [SocketAddr::V4(address)] => Ok(*address),
         _ => Err(Error::Invalid("DISCOVERY_FIXTURE_NOT_IPV4")),
@@ -101,6 +102,7 @@ fn snapshot(sequence: u64, generation: u64, hints: &[&str]) -> Snapshot {
             .map(|hint| hint.parse().expect("literal IPv4 hint"))
             .collect(),
         error: None,
+        announce_error: None,
     }
 }
 
@@ -296,6 +298,8 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
             secret: scratch.record(),
             seeds: vec![b_id],
             bootstrap,
+            announce: false,
+            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -346,6 +350,8 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
             secret: scratch.record(),
             seeds: vec![b_id],
             bootstrap,
+            announce: false,
+            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -427,6 +433,8 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
                 secret: scratch.record(),
                 seeds: vec![b_id],
                 bootstrap: bootstrap.clone(),
+                announce: false,
+                allow_unverified_announce: false,
             },
             &handle,
         )?;
@@ -475,7 +483,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     announcer.close()?;
     // A second, never-announced key: the worker searches it and can only find nothing.
     let searched_key = protected_key(&searched, network)?;
-    assert_ne!(announced_key, searched_key);
+    assert!(announced_key != searched_key);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -486,6 +494,8 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
             secret: searched.record(),
             seeds: vec![b_id],
             bootstrap,
+            announce: false,
+            allow_unverified_announce: false,
         },
         &handle,
     )?;
@@ -520,6 +530,8 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
         secret: scratch.record(),
         seeds,
         bootstrap,
+        announce: false,
+        allow_unverified_announce: false,
     };
     // A stranger is not a seed, and the Node itself never is one.
     assert!(
@@ -562,5 +574,41 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
             .is_err()
     );
     assert!(!lab.discovery_enabled());
+    Ok(())
+}
+
+#[cfg(not(feature = "connectivity-mapping"))]
+#[test]
+fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let b_id = b.id();
+    let _key = protected_key(&scratch, network_id(&a.public()))?;
+    let mut nodes = pair(a, b)?;
+    let mut config = Config {
+        secret: scratch.record(),
+        seeds: vec![b_id],
+        bootstrap: Vec::new(),
+        announce: true,
+        allow_unverified_announce: true,
+    };
+    assert!(matches!(
+        nodes[0].enable_discovery(config, runtime.handle()),
+        Err(Error::Invalid("DISCOVERY_ANNOUNCE_UNSUPPORTED"))
+    ));
+    assert!(!nodes[0].discovery_enabled());
+    config = Config {
+        secret: scratch.record(),
+        seeds: vec![b_id],
+        bootstrap: Vec::new(),
+        announce: false,
+        allow_unverified_announce: false,
+    };
+    nodes[0].enable_discovery(config, runtime.handle())?;
+    assert!(nodes[0].discovery_enabled());
+    runtime.block_on(nodes[0].disable_discovery())?;
     Ok(())
 }

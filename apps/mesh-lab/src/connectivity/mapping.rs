@@ -84,6 +84,8 @@ pub(crate) struct PortMapping {
     /// flag, so a late confirmation of an older generation can never free a newer slot.
     done: Arc<AtomicBool>,
     observation: Option<MappingObservation>,
+    /// Real watch notifications remain distinct even when the Node's logical clock is frozen.
+    observation_revision: u64,
     /// Local monotonic time of the previous watch read, which lower-bounds how long a value seen
     /// only now may already have waited. Inherited from the Node at enable, never reset to `now`.
     looked_at: u64,
@@ -98,6 +100,11 @@ enum Policy {
 }
 
 impl PortMapping {
+    #[cfg(feature = "connectivity-dht")]
+    pub(super) fn observation_revision(&self) -> u64 {
+        self.observation_revision
+    }
+
     /// Withdraws the publication of this generation without giving up a lease a confirmed policy
     /// already produced; a later confirmed allow may publish again under the next generation.
     fn suspend(&mut self) {
@@ -169,7 +176,8 @@ impl PortMapping {
                 if deadline <= now {
                     // Seen only after the window it was granted could have ended: no fact at all.
                     None
-                } else {
+                } else if let Some(revision) = self.observation_revision.checked_add(1) {
+                    self.observation_revision = revision;
                     Some(MappingObservation {
                         generation: self.generation,
                         socket: self.socket,
@@ -182,6 +190,9 @@ impl PortMapping {
                         observed_ms: now,
                         validation_deadline_ms: deadline,
                     })
+                } else {
+                    // An exhausted identity cannot be reused as a new observation.
+                    None
                 }
             }
             _ => None,
@@ -251,6 +262,7 @@ impl Node {
             confirmed: Some(member_expires),
             done: Arc::new(AtomicBool::new(false)),
             observation: None,
+            observation_revision: 0,
             looked_at,
         });
         Ok(())
@@ -285,6 +297,8 @@ impl Node {
     /// the backend folds every stop failure into one error. The only documented recovery is to
     /// rebuild the Node.
     pub fn disable_port_mapping(&mut self) -> impl Future<Output = Result<()>> + Send + use<> {
+        #[cfg(feature = "connectivity-dht")]
+        self.discovery_revoke_announcement();
         let mut stopped = None;
         let cleanup = match self.port_mapping.as_mut() {
             None => None,
@@ -350,6 +364,16 @@ impl Node {
         if state.disabled {
             return;
         }
+        #[cfg(feature = "connectivity-dht")]
+        let previous = state.observation.as_ref().map(|answer| {
+            (
+                answer.generation,
+                state.observation_revision,
+                answer.observed_ms,
+                answer.external,
+                answer.validation_deadline_ms,
+            )
+        });
         // The previous read lower-bounds how long a value seen only now can already have existed.
         let since = state.looked_at;
         let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
@@ -392,6 +416,23 @@ impl Node {
         if let Some(state) = self.port_mapping.as_mut() {
             state.looked_at = now;
         }
+        #[cfg(feature = "connectivity-dht")]
+        {
+            let current = self.port_mapping.as_ref().and_then(|state| {
+                state.observation.as_ref().map(|answer| {
+                    (
+                        answer.generation,
+                        state.observation_revision,
+                        answer.observed_ms,
+                        answer.external,
+                        answer.validation_deadline_ms,
+                    )
+                })
+            });
+            if previous != current {
+                self.discovery_revoke_announcement();
+            }
+        }
     }
 
     /// The tightest trusted logical-time lower bound for a value the backend publishes after an
@@ -409,6 +450,8 @@ impl Node {
     /// Withdraws the publication of this generation, then asks the backend to release the mapping.
     /// The slot stays disabled, so a later allow cannot revive it.
     fn port_mapping_stop(&mut self) {
+        #[cfg(feature = "connectivity-dht")]
+        self.discovery_revoke_announcement();
         let Some(state) = self.port_mapping.as_mut() else {
             return;
         };
@@ -506,6 +549,35 @@ impl Node {
         }
         Ok((index, local))
     }
+}
+
+/// Same watch injection as the mapping fixtures, after the ordinary owner and gates are created.
+#[cfg(all(test, feature = "connectivity-dht"))]
+pub(super) fn injected_discovery_watch(
+    node: &mut Node,
+    handle: &tokio::runtime::Handle,
+) -> Result<tokio::sync::watch::Sender<Option<MappingInfo>>> {
+    let local_addr = node
+        .addresses()?
+        .into_iter()
+        .find_map(|address| match address {
+            SocketAddr::V4(address) => Some(*address.ip()),
+            SocketAddr::V6(_) => None,
+        })
+        .ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
+    node.enable_port_mapping(
+        GatewayBinding {
+            local_addr,
+            gateway_addr: local_addr,
+            interface: "lo".to_string(),
+        },
+        handle,
+    )?;
+    let (answer, watch) = tokio::sync::watch::channel(None);
+    let state = node.port_mapping.as_mut().expect("enabled mapping");
+    state.info = watch;
+    state.observation = None;
+    Ok(answer)
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@
 use mainline::{Dht, Id, RequestError};
 use mesh_core::{Error, Result, transport::NetScope};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// Bootstrap nodes accepted per backend; the host resolves them before opening.
@@ -20,6 +20,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline of the close handshake; on expiry the owner is kept, never dropped.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+type LookupPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 /// One client-only DHT actor, one active query and one lab address scope.
 pub struct DhtBackend {
     state: Mutex<State>,
@@ -27,6 +30,8 @@ pub struct DhtBackend {
     active: Mutex<()>,
     scope: NetScope,
     local: SocketAddrV4,
+    #[cfg(test)]
+    pub(super) lookup_pause: Mutex<Option<LookupPause>>,
 }
 
 /// Ownership of the actor thread: only the open state owns it.
@@ -81,6 +86,8 @@ impl DhtBackend {
             active: Mutex::new(()),
             scope,
             local,
+            #[cfg(test)]
+            lookup_pause: Mutex::new(None),
         })
     }
 
@@ -105,6 +112,11 @@ impl DhtBackend {
         let _active = self.enter()?;
         let client = self.client()?;
         let (peers, status) = client.try_get_peers(Id::from(key)).map_err(request_error)?;
+        #[cfg(test)]
+        if let Some((entered, release)) = lock(&self.lookup_pause).take() {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(15));
+        }
 
         let mut found = Vec::new();
         for batch in peers {
@@ -130,6 +142,16 @@ impl DhtBackend {
     /// Blocks the calling thread until the library ends the announce query; run it on a blocking
     /// thread, never on the reactor.
     pub fn announce(&self, key: [u8; 20], external: SocketAddrV4) -> Result<()> {
+        self.announce_guarded(key, external, None)
+    }
+
+    /// The optional fence covers actor registration, token wait and every PUT send attempt.
+    pub(super) fn announce_guarded(
+        &self,
+        key: [u8; 20],
+        external: SocketAddrV4,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<()> {
         let _active = self.enter()?;
         let client = self.client()?;
         let info = client.try_info().map_err(request_error)?;
@@ -140,7 +162,7 @@ impl DhtBackend {
             self.scope,
         )?;
         client
-            .try_announce_peer(Id::from(key), Some(external.port()))
+            .try_announce_peer_guarded(Id::from(key), Some(external.port()), guard)
             .map_err(request_error)?;
 
         Ok(())

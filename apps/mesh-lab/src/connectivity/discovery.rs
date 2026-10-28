@@ -2,15 +2,20 @@
 //! and the protected secret, runs one lookup every 60 s and publishes at most 64 addresses.
 //!
 //! The Node pairs each published address with an already trusted seed and hands the pair to the
-//! existing authenticated Neighbor entry (`begin_discovered_neighbor`). Nothing here announces,
-//! configures a peer, creates a route, or turns an address into an identity; a refused or expired
-//! hint is dropped and the ordinary PROBE/PEX/Relay/Session heuristics stay untouched.
+//! existing authenticated Neighbor entry (`begin_discovered_neighbor`). An address never becomes an
+//! identity, a route or a permission; a refused or expired hint is dropped and the ordinary
+//! PROBE/PEX/Relay/Session heuristics stay untouched.
+//!
+//! Announcement is never the worker's own idea. The Node captures at most one approval per tick —
+//! the exact external tuple of its own mapped mesh socket, the generation it was captured in and an
+//! absolute deadline — and the worker publishes it only with the same key it just queried, while
+//! that generation and deadline still hold. A mapping answer is not a reachability proof, so the
+//! whole side stays default-off twice: the local opt-in and the strict `Announce` policy.
 //!
 //! Lifecycle: only the worker owns the DHT actor, the secret and the last close, and it does so on
-//! its own blocking thread. A stop is signalled synchronously (hints of the old generation are void
-//! at once) and the caller gets a ticket that owns nothing of the Node, so business polling never
-//! waits for the SDK's blocking join. Automatic announcement is deliberately absent: the local
-//! verified reachable mapping it would need is not integrated yet.
+//! its own blocking thread. A stop is signalled synchronously (hints and approvals of the old
+//! generation are void at once) and the caller gets a ticket that owns nothing of the Node, so
+//! business polling never waits for the SDK's blocking join.
 use super::{
     DiscoverySecret, DiscoverySeeds,
     dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS},
@@ -48,6 +53,8 @@ const PARK_MS: u64 = 500;
 const RETRY_MS: u64 = 5_000;
 /// One extra close attempt, then the failure is reported instead of a fake success.
 const CLOSE_RETRY_MS: u64 = 250;
+/// Worker clock before its first sample; a deadline is never converted with an unknown origin.
+const CLOCK_UNKNOWN: u64 = u64::MAX;
 
 /// Automatic attempts allowed per (seed, address) and per address before a new batch is needed.
 const HINT_ATTEMPTS: u8 = 3;
@@ -71,6 +78,11 @@ pub struct Config {
     pub seeds: Vec<NodeId>,
     /// At most [`MAX_BOOTSTRAP`] literal IPv4 routers; never resolved and never a mesh endpoint.
     pub bootstrap: Vec<SocketAddrV4>,
+    /// Local opt-in of the announcement side; the lookup side never needs it.
+    pub announce: bool,
+    /// Independent opt-in for publishing a mapping answer, which is never a reachability proof:
+    /// without a verified source every announcement would be an unverified hint.
+    pub allow_unverified_announce: bool,
 }
 impl Config {
     fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
@@ -97,6 +109,13 @@ impl Config {
             // Identity is asserted here, from `Trust`; a lookup result never creates a member.
             trust.member(seed)?;
         }
+        // An announce opt-in without the mapping backend has no tuple to publish at all.
+        #[cfg(not(feature = "connectivity-mapping"))]
+        {
+            if self.announce {
+                return Err(Error::Invalid("DISCOVERY_ANNOUNCE_UNSUPPORTED"));
+            }
+        }
         Ok(())
     }
 }
@@ -117,12 +136,93 @@ pub(super) fn managed_policy_allows(gate: Option<(bool, Option<DhtMode>)>) -> bo
     }
 }
 
+/// Announcement is stricter than participation: only the committed `Announce` mode publishes, while
+/// `Lookup` and `Off` never do — "not `Off`" is not an announcement permit.
+#[cfg(feature = "connectivity-mapping")]
+pub(super) fn announce_policy_allows(healthy: bool, dht: Option<DhtMode>) -> bool {
+    healthy && matches!(dht, Some(DhtMode::Announce))
+}
+
+/// Three-state variant of [`announce_policy_allows`]; `None` is a Node with no management plane.
+#[cfg(feature = "connectivity-mapping")]
+pub(super) fn managed_announce_allows(gate: Option<(bool, Option<DhtMode>)>) -> bool {
+    match gate {
+        None => true,
+        Some((healthy, dht)) => announce_policy_allows(healthy, dht),
+    }
+}
+
+/// The host-side conditions of one announcement; each field is its own authorization.
+#[cfg(feature = "connectivity-mapping")]
+#[derive(Clone, Copy)]
+pub(super) struct AnnounceGate {
+    /// Local opt-in from [`Config`]; the announcement side stays default-off.
+    pub(super) enabled: bool,
+    /// Independent opt-in for publishing an answer that no reachability proof backs.
+    pub(super) unverified: bool,
+    /// `(healthy, committed mode)`; `None` means the Node has no management plane at all.
+    pub(super) policy: Option<(bool, Option<DhtMode>)>,
+    /// The answer still belongs to this Node's own bound socket tuple.
+    pub(super) exact: bool,
+    /// A current member term, so a policy record never outlives its member.
+    pub(super) member: bool,
+}
+
+/// The one external mesh tuple this tick may publish, or nothing at all.
+///
+/// Every condition is checked on its own and none is inferred from another: the local opt-in, the
+/// strict `Announce` policy, a current member term, the exact own tuple and an answer whose own
+/// window has not ended. This never upgrades a mapping answer to a verified transport.
+#[cfg(feature = "connectivity-mapping")]
+pub(super) fn announce_candidate(
+    gate: AnnounceGate,
+    answer: Option<(SocketAddrV4, u64)>,
+    now: u64,
+) -> Option<SocketAddrV4> {
+    if !gate.enabled || !gate.unverified || !gate.exact || !gate.member {
+        return None;
+    }
+    if !managed_announce_allows(gate.policy) {
+        return None;
+    }
+    let (external, deadline) = answer?;
+    (now < deadline).then_some(external)
+}
+
 /// One bounded poll's worth of paired dials.
 pub(super) type DialAttempts = Vec<(NodeId, SocketAddrV4)>;
 
 /// A batch is only publishable while the generation its query started in is still current.
 pub(super) fn batch_valid(start: u64, current: u64) -> bool {
     start == current
+}
+
+/// The single key of one cycle and whether it is the rotated-out one.
+#[derive(Clone, Copy)]
+pub(super) struct CycleKey {
+    pub(super) bytes: [u8; 20],
+    /// The rotated-out key must still be inside its window when the announcement runs.
+    pub(super) rotated: bool,
+}
+
+/// The one key of a cycle: the current key, and on every other cycle the rotated-out key while its
+/// window is open.
+///
+/// Both keys share the same period, the same single active query and the same attempt budget, so a
+/// rotation never doubles the query rate or the announcement rate.
+pub(super) fn cycle_key(secret: &DiscoverySecret, cycle: u64, now: u64) -> Option<CycleKey> {
+    if cycle % 2 == 1
+        && let Ok(Some(key)) = secret.previous(now)
+    {
+        return Some(CycleKey {
+            bytes: *key.as_bytes(),
+            rotated: true,
+        });
+    }
+    secret.current().ok().map(|key| CycleKey {
+        bytes: *key.as_bytes(),
+        rotated: false,
+    })
 }
 
 /// One published lookup batch: the latest value only, replaced in place.
@@ -132,11 +232,63 @@ pub(super) struct Snapshot {
     pub(super) generation: u64,
     pub(super) hints: Vec<SocketAddrV4>,
     pub(super) error: Option<&'static str>,
+    /// Announcement outcome of the same batch; it never replaces the hints of that batch.
+    pub(super) announce_error: Option<&'static str>,
+}
+
+/// One host-approved announcement, captured by the Node and never re-stamped by the worker.
+#[derive(Clone, Copy)]
+struct Approval {
+    generation: u64,
+    epoch: u64,
+    external: SocketAddrV4,
+    /// Absolute deadline in this worker's own clock.
+    expires: u64,
+}
+
+/// Identity of a mapping observation, kept independently of discovery's generation.
+#[derive(Clone, Copy)]
+struct Candidate {
+    mapping_generation: u64,
+    observed_ms: u64,
+    revision: u64,
+    socket: usize,
+    local: SocketAddrV4,
+    external: SocketAddrV4,
+    deadline: u64,
+}
+
+impl Candidate {
+    fn stamp(self) -> (u64, u64) {
+        (self.mapping_generation, self.revision)
+    }
+
+    fn same_fact(self, other: Self) -> bool {
+        self.stamp() == other.stamp()
+            && self.observed_ms == other.observed_ms
+            && self.socket == other.socket
+            && self.local == other.local
+            && self.external == other.external
+    }
+}
+
+/// Node-owned single slot: stopping a worker never resets a mapping fact's real-time window.
+pub(crate) struct AnnouncementWindow {
+    fact: Candidate,
+    expires: Instant,
 }
 
 enum Command {
     Stop,
     Rotate(u64),
+    /// Host decision: publish `external` for the generation it was captured in until it expires.
+    Approve(Approval),
+    /// Void the current approval at once, so a pending or revoked authorization is never handed
+    /// back by a later cycle.
+    Revoke,
+    /// Test-only: run one cycle instead of waiting out the production period.
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    Cycle,
 }
 
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
@@ -246,7 +398,7 @@ impl Admission {
     }
 }
 
-/// Node-side control, snapshot slot and admission table of one running worker.
+/// Node-side control, snapshot slot, admission table and the latest host decision of one worker.
 pub(crate) struct Discovery {
     control: SyncSender<Command>,
     results: Arc<Mutex<Option<Snapshot>>>,
@@ -258,6 +410,23 @@ pub(crate) struct Discovery {
     generation: Arc<AtomicU64>,
     seeds: Vec<NodeId>,
     admission: Admission,
+    /// Local opt-in of the announcement side, from [`Config`].
+    #[cfg(feature = "connectivity-mapping")]
+    announce: bool,
+    /// Independent opt-in for an answer that no reachability proof backs.
+    #[cfg(feature = "connectivity-mapping")]
+    allow_unverified_announce: bool,
+    /// The latest offered host decision; `queued` tracks whether its notification was accepted.
+    /// The worker generation is independent of the mapping observation identity.
+    approved: Option<(u64, SocketAddrV4, u64)>,
+    queued: bool,
+    /// Synchronous announcement-only fence, independent of the lookup generation and queue.
+    permit_epoch: Arc<AtomicU64>,
+    /// The worker's own clock, published by that thread once per loop. The Node converts its
+    /// deadlines with it instead of assuming the two clocks share an origin.
+    clock: Arc<AtomicU64>,
+    /// Stable origin also lets the Node retain the exact first conservative worker deadline.
+    started: Instant,
     /// Sequence whose published error was already reported, so one failure is not counted per poll.
     reported: u64,
     completion: Arc<Completion>,
@@ -448,7 +617,10 @@ impl Discovery {
         let allowed = Arc::new(AtomicBool::new(true));
         let stopping = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(1));
+        let clock = Arc::new(AtomicU64::new(CLOCK_UNKNOWN));
+        let permit_epoch = Arc::new(AtomicU64::new(1));
         let outcome = Arc::new(Outcome::default());
+        let started = Instant::now();
         let worker = Worker {
             secret: config.secret,
             network,
@@ -461,9 +633,17 @@ impl Discovery {
             allowed: Arc::clone(&allowed),
             stopping: Arc::clone(&stopping),
             generation: Arc::clone(&generation),
+            clock: Arc::clone(&clock),
             outcome: Arc::clone(&outcome),
+            started,
             clean: true,
             sequence: 0,
+            cycles: 0,
+            rotation_deadline: None,
+            approval: None,
+            permit_epoch: Arc::clone(&permit_epoch),
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            forced: false,
         };
         let completion = Completion::new(outcome, runtime.spawn_blocking(move || worker.run()));
         Self {
@@ -475,6 +655,15 @@ impl Discovery {
             generation,
             seeds: config.seeds,
             admission: Admission::new(),
+            #[cfg(feature = "connectivity-mapping")]
+            announce: config.announce,
+            #[cfg(feature = "connectivity-mapping")]
+            allow_unverified_announce: config.allow_unverified_announce,
+            approved: None,
+            queued: false,
+            permit_epoch,
+            clock,
+            started,
             reported: 0,
             completion,
         }
@@ -493,6 +682,8 @@ impl Discovery {
     fn withdraw(&mut self) {
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        // The worker voids the approval by generation; this mirror owns nothing any more either.
+        self.revoke();
         self.request_stop();
     }
 
@@ -501,8 +692,104 @@ impl Discovery {
         self.stopping.store(true, Ordering::Release);
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.revoke();
         let _ = self.control.try_send(Command::Stop);
         self.request_stop();
+    }
+
+    /// Invalidate synchronously; queue traffic is only a worker notification.
+    fn revoke(&mut self) {
+        if self.approved.take().is_some() {
+            self.permit_epoch.fetch_add(1, Ordering::AcqRel);
+            self.queued = false;
+            let _ = self.control.try_send(Command::Revoke);
+        }
+    }
+
+    /// The Node retains the first absolute window even across worker stop and reconstruction.
+    fn approve(
+        &mut self,
+        now: u64,
+        candidate: Option<Candidate>,
+        window: &mut Option<AnnouncementWindow>,
+    ) {
+        let Some(candidate) = candidate else {
+            self.revoke();
+            return;
+        };
+        let at = Instant::now();
+        // Overflow denies instead of inventing an unlimited window; time zero remains valid.
+        let converted = at
+            .checked_add(Duration::from_millis(
+                candidate.deadline.saturating_sub(now),
+            ))
+            .unwrap_or(at);
+        let expires = match window.as_ref() {
+            Some(old) if old.fact.same_fact(candidate) => old.expires.min(converted),
+            Some(old) if candidate.stamp() <= old.fact.stamp() => {
+                self.revoke();
+                return;
+            }
+            _ => converted,
+        };
+        *window = Some(AnnouncementWindow {
+            fact: candidate,
+            expires,
+        });
+        let Some(sample) = self.worker_clock() else {
+            self.revoke();
+            return;
+        };
+        // A stale worker sample and flooring to milliseconds can only shorten the absolute bound.
+        let expires = sample.saturating_add(
+            u64::try_from(
+                expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        if let Some(window) = window.as_mut() {
+            window.expires = window.expires.min(
+                self.started
+                    .checked_add(Duration::from_millis(expires))
+                    .unwrap_or(at),
+            );
+        }
+        if now >= candidate.deadline
+            || sample >= expires
+            || window
+                .as_ref()
+                .is_some_and(|window| Instant::now() >= window.expires)
+        {
+            self.revoke();
+            return;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let approval = (generation, candidate.external, expires);
+        if self.approved != Some(approval) {
+            // Replacement invalidates the old tuple even when the control queue is full.
+            self.permit_epoch.fetch_add(1, Ordering::AcqRel);
+            self.approved = Some(approval);
+            self.queued = false;
+        }
+        if !self.queued {
+            self.queued = self
+                .control
+                .try_send(Command::Approve(Approval {
+                    generation,
+                    epoch: self.permit_epoch.load(Ordering::Acquire),
+                    external: candidate.external,
+                    expires,
+                }))
+                .is_ok();
+        }
+    }
+
+    /// The worker's own clock as last published by that thread; `None` before its first sample.
+    fn worker_clock(&self) -> Option<u64> {
+        let sample = self.clock.load(Ordering::Acquire);
+        (sample != CLOCK_UNKNOWN).then_some(sample)
     }
 
     fn request_stop(&self) {
@@ -531,11 +818,10 @@ impl Discovery {
         let generation = self.generation.load(Ordering::Acquire);
         let hints = self.admission.poll(snapshot, &self.seeds, generation, now);
         let mut error = None;
-        if let Some(code) = snapshot.error
-            && self.reported != snapshot.sequence
-        {
+        if self.reported != snapshot.sequence {
             self.reported = snapshot.sequence;
-            error = Some(code);
+            // The batch outcome is primary, so one sequence never reports two codes.
+            error = snapshot.error.or(snapshot.announce_error);
         }
         if hints.is_empty() && error.is_none() {
             return None;
@@ -555,6 +841,44 @@ impl Drop for Discovery {
     }
 }
 
+/// Fixture hooks of the announcement side: they enqueue exactly the control messages the Node
+/// would, so the worker path stays the production one and no entry point is widened for tests.
+#[cfg(all(test, feature = "connectivity-mapping"))]
+impl Discovery {
+    /// Offer the approval a mapping answer would produce. `generation` is explicit so a stale one
+    /// can be exercised; the worker starts at generation 1.
+    fn test_approve(&mut self, external: SocketAddrV4, generation: Option<u64>, lease_ms: u64) {
+        let generation = generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
+        let expires = self.worker_clock().unwrap_or(0).saturating_add(lease_ms);
+        self.permit_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.permit_epoch.load(Ordering::Acquire);
+        self.approved = Some((generation, external, expires));
+        self.queued = true;
+        let _ = self.control.try_send(Command::Approve(Approval {
+            generation,
+            epoch,
+            external,
+            expires,
+        }));
+    }
+
+    /// Withdraw the approval through the same command the Node sends.
+    fn test_revoke(&mut self) {
+        self.revoke();
+    }
+
+    /// Run one cycle instead of waiting out the production period.
+    fn test_cycle(&self) {
+        let _ = self.control.try_send(Command::Cycle);
+    }
+
+    /// Batches this worker published so far, so a fixture can wait for a real cycle.
+    fn test_batches(&self) -> Option<u64> {
+        let slot = self.results.try_lock().ok()?;
+        slot.as_ref().map(|snapshot| snapshot.sequence)
+    }
+}
+
 /// The single blocking worker. Every file access, DHT query and close happens on this thread.
 struct Worker {
     secret: PathBuf,
@@ -568,11 +892,23 @@ struct Worker {
     allowed: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    clock: Arc<AtomicU64>,
     outcome: Arc<Outcome>,
+    /// Own monotonic origin of this worker; the Node never shares its own clock domain.
+    started: Instant,
     /// Sticky close state: one-way to `false`, so a failed close can never be reported as a later
     /// success just because the slot it was taken from is now empty.
     clean: bool,
     sequence: u64,
+    /// Cycles this worker ran; the parity of this counter, never of `sequence`, picks the key.
+    cycles: u64,
+    rotation_deadline: Option<u64>,
+    /// The latest host decision; `None` means this cycle announces nothing at all.
+    approval: Option<Approval>,
+    permit_epoch: Arc<AtomicU64>,
+    /// Test-only: run the next loop iteration as if the period had elapsed.
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    forced: bool,
 }
 
 enum Woke {
@@ -602,7 +938,6 @@ impl Worker {
 
     /// Runs until an explicit stop or a disconnected control queue, then confirms the close.
     fn work(&mut self) -> bool {
-        let start = Instant::now();
         let mut secret: Option<DiscoverySecret> = None;
         let mut open = false;
         let mut pending_rotate: Option<u64> = None;
@@ -610,6 +945,14 @@ impl Worker {
         loop {
             if self.stopping.load(Ordering::Acquire) {
                 break;
+            }
+            // The Node converts its own deadlines with this sample, so every iteration publishes it.
+            self.clock.store(self.now(), Ordering::Release);
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            {
+                if std::mem::take(&mut self.forced) {
+                    due = 0;
+                }
             }
             if !self.allowed.load(Ordering::Acquire) {
                 // Withdrawn policy: confirm the actor is gone, then park until it is allowed again.
@@ -629,12 +972,14 @@ impl Worker {
                 due = 0;
                 continue;
             }
-            let now = elapsed(start);
+            let now = self.now();
             if let Some(overlap) = pending_rotate.take() {
                 match secret.as_mut() {
                     Some(secret) => {
                         if secret.rotate(now, overlap).is_err() {
                             self.publish(Vec::new(), Some("DISCOVERY_ROTATE_FAILED"));
+                        } else {
+                            self.rotation_deadline = Some(now.saturating_add(overlap));
                         }
                     }
                     // No record loaded yet: keep the request until one is.
@@ -675,12 +1020,10 @@ impl Worker {
                 }
             }
             if now >= due {
-                self.lookup(secret.as_ref().expect("loaded"), now);
-                due = elapsed(start).saturating_add(LOOKUP_PERIOD_MS);
+                self.cycle(secret.as_ref().expect("loaded"));
+                due = self.now().saturating_add(LOOKUP_PERIOD_MS);
             }
-            let wait = due
-                .saturating_sub(elapsed(start))
-                .clamp(1, LOOKUP_PERIOD_MS);
+            let wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
             match self.wait(wait) {
                 Woke::Stop | Woke::Gone => break,
                 Woke::Rotate(overlap) => pending_rotate = Some(overlap),
@@ -690,22 +1033,29 @@ impl Worker {
         self.close()
     }
 
-    /// One blocking lookup of the current or rotated-out key; both share this single query.
-    fn lookup(&mut self, secret: &DiscoverySecret, now: u64) {
+    /// This worker's monotonic clock, the domain of the secret window and of every approval.
+    fn now(&self) -> u64 {
+        elapsed(self.started)
+    }
+
+    /// One blocking cycle: the key is chosen once here and then used by both the query and the
+    /// announcement, so publishing a batch can never make the two disagree about the key.
+    fn cycle(&mut self, secret: &DiscoverySecret) {
         // The batch belongs to the generation the query started in, never to whatever generation
         // happens to be current when the reply arrives.
         let generation = self.generation.load(Ordering::Acquire);
-        // The current key is always queried; a rotated-out key takes only the alternate cycle, so
-        // both share this single active query and its budget.
-        let key = (self.sequence % 2 == 1)
-            .then(|| secret.previous(now).ok().flatten())
-            .flatten()
-            .or_else(|| secret.current().ok())
-            .map(|key| *key.as_bytes());
-        let Some(key) = key else {
+        let Some(key) = cycle_key(secret, self.cycles, self.now()) else {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_SECRET_UNPUBLISHED"));
             return;
         };
+        self.cycles = self.cycles.wrapping_add(1);
+        self.lookup(generation, key.bytes);
+        self.announce(secret, generation, key);
+    }
+
+    /// One blocking lookup of `key`; the rotated-out key takes only its alternate cycle, so both
+    /// keys share this single active query and its budget.
+    fn lookup(&mut self, generation: u64, key: [u8; 20]) {
         let backend = lock(&self.backend).as_ref().cloned();
         let Some(backend) = backend else {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_DHT_CLOSED"));
@@ -728,6 +1078,64 @@ impl Worker {
         }
     }
 
+    /// Announce this cycle's key under the approval the host captured, or publish nothing.
+    ///
+    /// A failure never blocks the lookup or the batch it already published: it is recorded on the
+    /// same snapshot instead. The approval keeps the generation it was captured in and is never
+    /// re-stamped, and the rotated-out key is re-checked here, so a query that outlived its window
+    /// announces nothing.
+    fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) {
+        let Some(approval) = self.approval else {
+            return;
+        };
+        let now = self.now();
+        if approval.generation != generation
+            || generation != self.generation.load(Ordering::Acquire)
+            || !self.allowed.load(Ordering::Acquire)
+            || self.stopping.load(Ordering::Acquire)
+            || approval.epoch != self.permit_epoch.load(Ordering::Acquire)
+            || now >= approval.expires
+        {
+            // A dead approval is dropped once and never revived by a later generation.
+            self.approval = None;
+            return;
+        }
+        if key.rotated && !matches!(secret.previous(now), Ok(Some(_))) {
+            // The query outlived its window: this key is not published, the approval is kept for
+            // the next cycle's current key.
+            return;
+        }
+        let backend = lock(&self.backend).as_ref().cloned();
+        let Some(backend) = backend else {
+            return;
+        };
+        let epoch = Arc::clone(&self.permit_epoch);
+        let current = Arc::clone(&self.generation);
+        let allowed = Arc::clone(&self.allowed);
+        let stopping = Arc::clone(&self.stopping);
+        let started = self.started;
+        let expires = if key.rotated {
+            approval.expires.min(self.rotation_deadline.unwrap_or(0))
+        } else {
+            approval.expires
+        };
+        let guard = Arc::new(move || {
+            current.load(Ordering::Acquire) == approval.generation
+                && allowed.load(Ordering::Acquire)
+                && !stopping.load(Ordering::Acquire)
+                && elapsed(started) < expires
+                && epoch.load(Ordering::Acquire) == approval.epoch
+        });
+        let outcome = backend.announce_guarded(key.bytes, approval.external, Some(guard));
+        // A record that really left this Node stays counted even if the generation moved meanwhile;
+        // an already published BEP5 record cannot be retracted, and claiming otherwise would lie.
+        if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
+            return;
+        }
+        let error = outcome.err().map(|_| "DISCOVERY_ANNOUNCE_FAILED");
+        self.publish_announce(error);
+    }
+
     fn publish(&mut self, hints: Vec<SocketAddrV4>, error: Option<&'static str>) {
         let generation = self.generation.load(Ordering::Acquire);
         self.publish_at(generation, hints, error);
@@ -746,16 +1154,43 @@ impl Worker {
             generation,
             hints,
             error,
+            announce_error: None,
         };
         // Latest value only; the Node reads it with `try_lock` and never waits here.
         *lock(&self.results) = Some(snapshot);
     }
 
+    /// Record the announcement outcome on the batch this cycle already published; its hints stay.
+    fn publish_announce(&mut self, error: Option<&'static str>) {
+        let mut slot = lock(&self.results);
+        if let Some(snapshot) = slot.as_mut()
+            && snapshot.sequence == self.sequence
+        {
+            snapshot.announce_error = error;
+        }
+    }
+
     /// Wait for control traffic without blocking the stop path longer than `ms`.
-    fn wait(&self, ms: u64) -> Woke {
+    ///
+    /// Approval changes are applied here so the worker always holds the latest host decision; a
+    /// cycle is only forced by the test-only command.
+    fn wait(&mut self, ms: u64) -> Woke {
         match self.control.recv_timeout(Duration::from_millis(ms.max(1))) {
             Ok(Command::Stop) => Woke::Stop,
             Ok(Command::Rotate(overlap)) => Woke::Rotate(overlap),
+            Ok(Command::Approve(approval)) => {
+                self.approval = Some(approval);
+                Woke::Timeout
+            }
+            Ok(Command::Revoke) => {
+                self.approval = None;
+                Woke::Timeout
+            }
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            Ok(Command::Cycle) => {
+                self.forced = true;
+                Woke::Timeout
+            }
             Err(RecvTimeoutError::Timeout) => Woke::Timeout,
             Err(RecvTimeoutError::Disconnected) => Woke::Gone,
         }
@@ -870,12 +1305,24 @@ impl Node {
         self.enable_discovery(config, runtime)
     }
 
+    /// Mapping withdrawal invalidates only announcement permission, never lookup or sessions.
+    #[cfg(feature = "connectivity-mapping")]
+    pub(crate) fn discovery_revoke_announcement(&mut self) {
+        if let Some(discovery) = self.discovery.as_mut() {
+            discovery.revoke();
+        }
+    }
+
     /// Start the default-off worker on the caller's runtime handle.
     ///
     /// Refused unless the Node is a real HopAuth member bound to exactly one IPv4 listener in an
     /// explicit lab scope, and — when a management plane is present — its committed connectivity
     /// policy allows lookups and the view is healthy. The call itself does no IO: the record, the
     /// DHT actor and every query stay on the blocking thread.
+    ///
+    /// `Config::announce` only opts in the local side: the worker publishes nothing unless the host
+    /// captures a fresh mapping answer of this Node's own socket and the committed policy is
+    /// strictly `DhtMode::Announce`.
     pub fn enable_discovery(
         &mut self,
         config: Config,
@@ -1006,7 +1453,8 @@ impl Node {
             })
     }
 
-    /// One bounded poll of the published batch; never fails the surrounding poll.
+    /// One bounded poll of the published batch and of the host's own announcement decision; never
+    /// fails the surrounding poll.
     pub(crate) fn discovery_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_discovery();
         let permitted = self.discovery_permitted(now);
@@ -1014,12 +1462,19 @@ impl Node {
             return Ok(());
         };
         if !permitted {
-            // One withdrawal per policy change, not per poll: the generation is a hint watermark.
+            // One withdrawal per policy change, not per poll: the generation is a hint watermark and
+            // voids the approval as well, so no separate revoke command is needed here.
             if discovery.is_allowed() {
                 discovery.withdraw();
             }
         } else {
             discovery.allow();
+            #[cfg(feature = "connectivity-mapping")]
+            let candidate = self.discovery_announcement(&discovery, now);
+            #[cfg(not(feature = "connectivity-mapping"))]
+            let candidate = None;
+            // Nothing is announced without a decision of this very tick.
+            discovery.approve(now, candidate, &mut self.discovery_announcement_window);
             if let Some((error, hints)) = discovery.take(now) {
                 if let Some(code) = error {
                     self.stats.control_errors += 1;
@@ -1071,26 +1526,84 @@ impl Node {
         found.ok_or(Error::Invalid("DISCOVERY_LOCAL_IPV4"))
     }
 
+    /// The one external mesh tuple this tick may announce, with its own deadline in this Node's
+    /// clock; the worker converts it into its own domain.
+    ///
+    /// The answer is read from this Node's single mapping slot, so its external port is the one the
+    /// gateway granted for this exact bound socket — never a caller port, the DHT socket, a TUN or an
+    /// administrative endpoint. Nothing here creates a verified tuple: a mapping stays an
+    /// unverified hint.
+    #[cfg(feature = "connectivity-mapping")]
+    fn discovery_announcement(&self, discovery: &Discovery, now: u64) -> Option<Candidate> {
+        let observation = self.port_mapping_observation()?;
+        // The answer belongs to one exact socket tuple; a rebound or replaced tuple is not this
+        // Node's mesh endpoint any more.
+        let exact = self
+            .sockets
+            .get(observation.socket)
+            .and_then(|socket| socket.local_addr().ok())
+            == Some(SocketAddr::V4(observation.local));
+        let policy = self.discovery_gate(now);
+        // A policy record never outlives its member term, so neither does an approval.
+        let member = self.management_view.as_ref().is_none_or(|view| {
+            let at = view.wall_at(Some(now));
+            view.state
+                .member(&self.id(), at)
+                .is_some_and(|member| at < member.expires)
+        });
+        let gate = AnnounceGate {
+            enabled: discovery.announce,
+            unverified: discovery.allow_unverified_announce,
+            policy,
+            exact,
+            member,
+        };
+        let revision = self.port_mapping.as_ref()?.observation_revision();
+        announce_candidate(
+            gate,
+            Some((observation.external, observation.validation_deadline_ms)),
+            now,
+        )
+        .map(|external| Candidate {
+            mapping_generation: observation.generation,
+            observed_ms: observation.observed_ms,
+            revision,
+            socket: observation.socket,
+            local: observation.local,
+            external,
+            deadline: observation.validation_deadline_ms,
+        })
+    }
+
     /// Managed networks deny by default; only a Node with no management plane at all is unmanaged.
     ///
     /// An enabled plane without a published view has no committed policy, so it denies instead of
-    /// silently falling back to the local opt-in.
-    fn discovery_permitted(&self, now: u64) -> bool {
+    /// silently falling back to the local opt-in. Both the lookup and the announcement gate read
+    /// this one value, so they can never disagree about the committed mode.
+    fn discovery_gate(&self, now: u64) -> Option<(bool, Option<DhtMode>)> {
         if self.management_plane.is_none() && self.management_view.is_none() {
-            return managed_policy_allows(None);
+            return None;
         }
         let Some(view) = &self.management_view else {
-            return managed_policy_allows(Some((false, None)));
+            return Some((false, None));
         };
         let at = view.wall_at(Some(now));
-        managed_policy_allows(Some((
+        Some((
             view.active(),
             view.state
                 .connectivity_policy(&self.id(), at)
                 .map(|policy| policy.dht_allow),
-        )))
+        ))
+    }
+
+    fn discovery_permitted(&self, now: u64) -> bool {
+        managed_policy_allows(self.discovery_gate(now))
     }
 }
+
+#[cfg(test)]
+#[path = "announce_tests.rs"]
+mod announce_tests;
 
 /// A tiny budget needs no public option: the private `wait_for` is enough to prove the bound, and
 /// the ticket is built here so no production entry point is widened for tests.
@@ -1148,6 +1661,8 @@ mod wait_tests {
                     secret: PathBuf::from("unused"),
                     seeds: Vec::new(),
                     bootstrap: Vec::new(),
+                    announce: false,
+                    allow_unverified_announce: false,
                 },
                 &handle,
             ),

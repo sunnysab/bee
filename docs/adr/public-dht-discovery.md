@@ -1,8 +1,8 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）
+Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，尚未合入 Root。
 
-本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收，公告侧尚未接线。
+本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告修复的最新结论是 `ACCEPT_HOST_ANNOUNCE_SCOPED`，仅覆盖源提交 `39e3cc1` 的宿主 delta；Root 当前 `3f0c9af` 已包含 D4 与 SDK 补丁，尚未合入 D3 宿主。当前仅在隔离 integration 树解决 D3/D4 冲突并完成限定合流门禁，未合入 Root；本轮 source SHA、逐命令日志与精确计数见[隔离合流证据](../evidence/connectivity/host-integration/001/README.md)，不代表 D3/D5 NAT 或最终 D6 全部通过。实现理由与原验证范围见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)，其中 Root `91b` 是原记录时点。
 
 ## Problem
 
@@ -26,7 +26,7 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 - 澄清：该库提供**同步 `Dht` actor 接口**（部分方法标 deprecated 并指向 `as_async()`），所以不能断言"库只能异步"；问题在自动升级，不在 async 与否。
 - 索引校验：官方 sparse index 校验通过（两档案 checksum 与 index 一致、均非 yanked、index 最新版本恰为 8.0.1）；`crates.io` REST metadata 返回 403，失败保留，不影响 sparse 校验。
 
-结论：原始 8.0.1 不能保证只做客户端，查询和公告都会受影响。用户已批准最小补丁，固定来源的 `vendor/mainline` 新增 `client_only()`，8 个新增测试、隔离网络内全部 92 个库测试及独立复核均通过，见[补丁证据](../evidence/connectivity/client-only/result.json)。查询累积/取消/退出另有 [actor 证据](../evidence/connectivity/actor-lifecycle/result.json) 限定验收；但这不等于 Mesh 集成和公告已验收：当前实现故意不提供自动公告。路线见[实施说明 §6](../connectivity-extension-implementation.md#6-已批准的依赖补丁路线)。
+结论：原始 8.0.1 不能保证只做客户端，查询和公告都会受影响。用户已批准最小补丁，固定来源的 `vendor/mainline` 新增 `client_only()`，8 个新增测试、隔离网络内全部 92 个库测试及独立复核均通过，见[补丁证据](../evidence/connectivity/client-only/result.json)。查询累积/取消/退出另有 [actor 证据](../evidence/connectivity/actor-lifecycle/result.json) 限定验收；以上是早期依赖证据，不等于 Mesh 集成和公告整体验收。早期实现不提供自动公告；现有宿主受 guard 约束的公告 delta 及其边界见下文。路线见[实施说明 §6](../connectivity-extension-implementation.md#6-已批准的依赖补丁路线)。
 
 ## Decision（原则，已批准）
 
@@ -50,6 +50,27 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 
 建议数值（**待冻结**）：公告频率、未启用路径的双 key 公告顺序、每 Network 配额；已落地常量见上文与[跨模块契约 C1/C2](connectivity-contracts.md)。
 
+## D3 公告撤销与稳定期限（宿主限定验证与静态接受）
+
+- 公告资格同时要求两个显式默认 `false` 的本地 opt-in、严格 M8 `Announce`，以及本 Node socket、当前成员/实验范围、已验证的实际 external mesh tuple、DHT socket 出口 WAN IPv4 一致和未过期的期限；必须使用 `Some(external_mesh_port)`，不能用 DHT socket 端口或 `implied_port`。lookup 与公告权限独立。
+- 撤销/替换先同步推进共享原子 permit epoch/fence，再尝试入队；队满失败关闭，queue 不是授权。SDK guard 在登记、token/预算等待和每个候选 PUT dispatch 前复查，默认 `None` 不附带宿主 guard，也不新增默认模式资源滞留。取消不依赖控制队列一定有空位，释放 PUT 及其依赖 GET，保留另有独立 waiter 的 GET。
+- 一个映射事实的首次实时时限保存在 **Node 私有单槽**，使用 `Instant`，而非某一 worker 的 elapsed 毫秒。相同事实只能保留或缩短此绝对期限；revoke、stop、cleanup 与重新 enable 均不清空它。投影到新 worker 时只取剩余时间，并将保守缩短后的绝对期限写回单槽；未知 worker 原点拒绝公告，已捕获窗口仍自然流逝，过界立即拒绝；零逻辑时间不是“未知”，时间加法溢出失败关闭。
+- 稳定身份包含 mapping slot generation、仅真实新 watch 观测才递增的私有 revision，以及 socket/local/external tuple；因此冻结逻辑时间下，同端口真实续约仍可获得新的有限窗口，重复 poll 不行。revision 溢出拒绝新观测，不回绕复用身份，公开 `MappingObservation` DTO 不变。
+- 废弃仅在 `Discovery` 缓存、每次恢复重新计算 TTL、直接继承旧 worker elapsed 值和只靠异步 revoke 命令的方案：它们分别会在重建或队满时恢复过期权限。冷启动无时间样本和保守投影可能形成暂不公告的空窗，不为可用性延长旧事实。
+- caller 5s cleanup 仅限制等待；超时保留真实未退出 owner/`JoinHandle` 并允许重试，不强杀 blocking drop，旧 owner 未释放时不启动第二个 worker。
+- **线性化边界**是逐候选 `try_request` 前最后一次 guard 判定。此前同步撤销可阻止后续新派发；已提交的单次 packet 和远端已有 BEP5 记录无法收回。
+
+回归 `a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable` 经生产 mapping watch/approve、stop→cleanup→enable，保持 `now=0` 和旧观测，使用单节点私有 SDK testnet 的透明 UDP 观察器检查后续 PUT 不增长，并以同端口新通知产生真实 PUT 作正对照。fixture 保留真实 Client owner，仅替换 watch 输入；观察器原样转发、不造协议回复。最新执行回执为该指定 case 1 passed / 0 failed，属于下述 announce 10 的子集。
+
+已收到的限定验证（以下为源提交 `39e3cc1` 对应的历史证据，不是当前 D3/D4 合流结果）：
+
+- SDK 独立 commit `6c1cffe`：全 `--lib` 139 passed / 0 failed，包含此前 guard 7、client 17，不叠加计数；doc tests 此前 4 passed，不声称本轮重跑。SDK fmt、clippy PASS。
+- 宿主 DHT-only：announce 1、discovery 14、wait 1、secret 6 均 PASS；DHT+Mapping：announce 10、discovery 13、wait 1、secret 6、mapping 17 均 PASS。502/528 是各组合 listed tests 数，不代表全部执行，不把可能重叠的模块筛选结果合计。
+- 两个宿主组合 check、build、all-target clippy、fmt 均 PASS。最新独审 `ACCEPT_HOST_ANNOUNCE_SCOPED` 在源码层关闭最后一个 stop→cleanup→enable 续期 P1，未发现新 P0/P1；执行回执中的“未 review”是并行时态，现已完成静审，静审本身不代签实验。
+- 原 3 个 P1、后续剩余 P1、旧 feature cfg 失败及原 logs/证据原样保留，不将历史失败回写为成功，也不据此关闭旧 wire-count 缺口。编辑前 note tree/archived PASS、format FAIL；本次修正文档后的三项门禁交 executor 重验，未预称本笔记重验通过。
+
+最新执行与静审回执分别为 `51e46f76-24cd-42f3-b567-4fd36e41a58f_worker_output.md`、`40c93aa5-bf24-4ea9-a3e5-f1ca974604de_file-reviewer_output.md`；证据归属为 `docs/evidence/connectivity/d3-host/` 与 `docs/evidence/connectivity/mainline-put-permit/`。这些结果仅支持宿主限定验证/静态接受；宿主尚未合入 Root，真实 gateway、双 WAN、完整 D3/D5 NAT 矩阵和最终 D6 仍待验证，公共部署仍关闭。
+
 ## Alternatives considered
 
 - 把 DHT 命中直接写进 `Directory`：需要伪造 `NodeId`，破坏"hint 属于当前成员"的不变式，拒绝。
@@ -68,7 +89,7 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 - `Debug`/日志/证据快照不出现真实 secret 或 key；固定公开测试向量不含真实凭据，可单独归档；metrics 标签与白名单一致。
 - 关闭开关后推进若干 tick：查询/公告计数不增、无新 RPC。
 
-现状：[DHT-01](../evidence/connectivity/secret/result.json)、私有 testnet 查询、双 key 轮换与“持有 key 不等于授权”已限定通过，见[剩余 Gate](../evidence/connectivity/remaining-gates/result.json)；DHT-04（双出口公告 0 次）与公告接线未实现，属 D3/D5 剩余项。
+现状：[DHT-01](../evidence/connectivity/secret/result.json)、私有 testnet 查询、双 key 轮换与“持有 key 不等于授权”已限定通过，见[剩余 Gate](../evidence/connectivity/remaining-gates/result.json)。该证据保留历史阶段结论，不以本次结果覆盖旧失败；宿主公告 delta 已有上述限定验证和静态接受，但 DHT-04 的真实双 WAN 公告 0 次负对照及完整 D3/D5 验收仍待，不以单节点私有 testnet 替代。
 
 ## Risks
 
@@ -133,11 +154,13 @@ fn enable_from_seed_file(
 
 `load` 是同步启动期文件 IO，必须在 `Node::poll` 外调用；需要避免阻塞异步调用者时，
 调用者可用自己已有的 `Handle::spawn_blocking` 一次性加载集合，返回后再借用 Node 应用，不另建 runtime。
-`config` 沿用宿主原有 `discovery::Config`（包括独立 `secret` 路径、显式私有 DHT routers 及后续公告选项），
-入口只替换 `seeds`，不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
+`config` 沿用宿主原有 `discovery::Config`（包括独立 `secret` 路径、显式私有 DHT routers 及公告选项），
+入口只替换 `seeds`，不自动打开 `announce` 或 `allow_unverified_announce`；普通 lookup 构造明确将两者设为 `false`。
+不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
 默认关闭、实验 scope 及公共部署禁止策略保持原样；文件错误返回给宿主，不应因此关闭独立健康通信。
 
-应用时在 cloned `Members` 上完整预检全部票据，再逐张走原 `Node::admit_member_ticket`，最后调用原 `enable_discovery`。
+应用时在 cloned `Members` 上完整预检全部票据，并在任何准入前复用纯 `validate_discovery_start` 校验宿主/实验 scope、IPv4、secret 路径、配置与 M8 lookup 资格，再逐张走原 `Node::admit_member_ticket`，最后调用原 `enable_discovery`，只启动一次 worker。
+实际 secret 加载仍在 worker，seed 文件加载仍在 poll 外；严格 M8 `Announce`、本地双开关、真实 mesh tuple/WAN/期限等动态公告门闩沿用 D3 tick/worker 路径，不因 seed 加载变为默认许可。
 预检提取并复用原有验票步骤，重验 roots/签名、有效期、revision/conflict、成员容量和本地 deny；
 自身须为当前成员，managed 网络还须经 `authorized_config` 的当前成员视图与原 discovery policy gate。
 不把诊断 `management_state` 当授权，不直接写 `trust.add`，不预建 Peer/Path/Session。
@@ -153,8 +176,9 @@ Cookie/签名/Noise/READY → Session/Path → DATA、同 key 陌生 tuple/错 k
 旧 5/1 记录与 42 项回归仍作为历史保留，不抹除那次失败。该证据只覆盖 loopback 与私有 Testnet 的认证→DATA 链路，不证明公共 DHT、真实 NAT/双 WAN 或跨票据事务。
 
 私有 Testnet 测试由现有 `DhtBackend` 显式公告 B 的真实 UDP tuple；未声称覆盖 D3 自动 publisher、公共 DHT、真实 NAT 或双 WAN。
-D1/D3 独立 lane 的安全门闩与公告整合仍需父代理合并后复核，尤其是共享 `enable_discovery` 启动校验提取处。
+D4 上述 6/6 及既有回归只属于原 D4 证据；当前另补 `protected_seed_start_validation_precedes_admission`，检查空 secret 路径、零 router 端口及 TCP-only 宿主在 seed 准入/worker 启动前拒绝，本轮两个 feature 组合均为 seed 7/7（包含此新增用例）。
+隔离树保留共享启动校验、D3 公告撤销与 Node-held `Instant`/新观测 revision；D3/D4 合流的限定双 feature 回归与四 feature 编译/Clippy 门禁已执行，精确范围见[本轮证据](../evidence/connectivity/host-integration/001/README.md)，不复用旧 source SHA 作为新合流通过凭据，仍待独立审查与父代理提交裁决。
 
 ## 未冻结 / 开放项
 
-已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码。仍开放：公告资格标记的存储位置与宿主接线、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮矩阵（D3–D5）。
+已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root `3f0c9af` 仅含 D4 与 SDK，当前隔离合流已有上述限定门禁回执但未合入 Root。仍开放：合流独立审查与提交裁决、真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。

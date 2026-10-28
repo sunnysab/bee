@@ -383,6 +383,9 @@ pub struct Node {
     /// Outstanding shutdown of the worker above; it borrows no Node state, so a poll can reap it.
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     discovery_cleanup: Option<connectivity::discovery::DiscoveryCleanup>,
+    /// One mapping fact's first real-time deadline, retained across discovery reconstruction.
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    discovery_announcement_window: Option<connectivity::discovery::AnnouncementWindow>,
     identity: Identity,
     trust: Trust,
     limits: Limits,
@@ -589,6 +592,8 @@ impl Node {
             discovery: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
             discovery_cleanup: None,
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            discovery_announcement_window: None,
             identity,
             trust,
             admission: Admission::new(&limits),
