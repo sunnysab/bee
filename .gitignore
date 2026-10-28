@@ -1,3 +1,9 @@
 target/
 target-m6-identity/
 target-tmp/
+
+# Local experiment build outputs, tool process state and Python caches
+.pi/
+target-m6-isolated/
+target-m7-native/
+__pycache__/
