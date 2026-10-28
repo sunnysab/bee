@@ -542,6 +542,9 @@ def owned_setup_commands(witness_pid):
         ('witness', ['ip', 'link', 'set', 'lo', 'up']),
         ('client', ['ip', 'route', 'add', OWNED_WAN_SUBNET, 'via', '10.77.0.2',
                     'dev', fixture_module.IF_A]),
+        # The current SDK kernel binding accepts exactly one trusted default in the Node namespace.
+        ('client', ['ip', 'route', 'add', 'default', 'via', '10.77.0.2',
+                    'dev', fixture_module.IF_A]),
     ]
 
 
@@ -2348,6 +2351,13 @@ def owned_self_checks():
     if not any(role == 'client' and argv == ['ip', 'route', 'add', OWNED_WAN_SUBNET,
                'via', '10.77.0.2', 'dev', fixture_module.IF_A] for role, argv in plan):
         failures.append('the client WAN return route is missing')
+    owned_default = ['ip', 'route', 'add', 'default', 'via', '10.77.0.2',
+                     'dev', fixture_module.IF_A]
+    defaults = [(role, argv) for role, argv in plan if argv[3:4] == owned_default[3:4]]
+    if defaults != [('client', owned_default)]:
+        failures.append('the owned client default gateway is not exactly one client route')
+    if {role for role, _ in plan} - {'client', 'router', 'witness'}:
+        failures.append('an owned setup command targets a namespace outside the owned fixture')
     rules = owned_nft_rules()
     if ('type veth' not in ' '.join(' '.join(argv) for _, argv in plan)
             or 'owned_wan_prerouting' not in rules or 'owned_wan_forward' not in rules

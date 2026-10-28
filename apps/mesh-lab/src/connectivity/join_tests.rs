@@ -9,6 +9,13 @@ use super::{DiscoverySecret, dht::DhtBackend};
 #[cfg(all(test, feature = "connectivity-mapping"))]
 #[path = "automatic_join_tests.rs"]
 mod automatic_join_tests;
+#[cfg(all(
+    test,
+    feature = "connectivity-mapping",
+    feature = "isolated-kernel-fixture"
+))]
+#[path = "perf_tests.rs"]
+mod perf;
 #[path = "seed_tests.rs"]
 mod protected_seeds;
 use crate::{
