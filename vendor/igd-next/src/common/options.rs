@@ -39,8 +39,9 @@ pub struct GatewayBinding {
 
 impl GatewayBinding {
     /// Check the binding is usable. `Err` carries the reason and must be raised before any I/O.
-    #[allow(dead_code)] // only the tokio transport can enforce a binding
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    ///
+    /// Public so a caller can reject a binding before it creates any socket.
+    pub fn validate(&self) -> Result<(), &'static str> {
         if !cfg!(target_os = "linux") {
             return Err("a gateway binding is only supported on Linux");
         }

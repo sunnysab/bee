@@ -1,0 +1,141 @@
+# portmapper 补丁说明
+
+本目录是 crates.io 上 `portmapper 0.20.0` 的 vendored 副本（仓库 <https://github.com/n0-computer/net-tools>，
+许可证 MIT OR Apache-2.0），用于 connectivity 网关 lane 的 bound 端口映射。
+
+## 依赖变化
+
+- `igd-next`：由 registry 的 `0.17.0` 改为固定 path `../igd-next`（`=0.18.0`），复用该目录已审查的
+  `GatewayBinding`、带绑定的 SSDP/SOAP 传输，以及 `get_generic_port_mapping_entry`。不新增第二个
+  “绑定上下文”框架，也不复制网关发现逻辑。
+- `socket2`：显式启用 `all` 特性（`SockRef::bind_device` 由它门控），不新增依赖，不使用 `unsafe`。
+- `Cargo.lock`：**未手改**，由 `cargo` 重算：`igd-next` 现在是无 `source`/无 `checksum` 的 path 包
+  （0.18），`tokio` 为 1.53.3。锁已由父代理生成并验证，后续构建使用 `--locked`，不手改依赖条目。
+- 清单 lint：`[lints.clippy] unused-async` 是不再被识别的旧名，已改为 `unused_async`（保留原意图，
+  不改 lint 级别）。
+
+## 新增 API（默认路径行为不变）
+
+`Client::new` / `Client::with_metrics` / `Config` / `watch_external_address` 的行为与上游一致：仍然按
+`HomeRouter` 找默认出口，仍然在最后一个 client 被 drop 时 abort 服务任务。
+
+新增的只有显式入口：
+
+```rust
+let binding = GatewayBinding {
+    local_addr: Ipv4Addr::new(192, 0, 2, 10),
+    gateway_addr: Ipv4Addr::new(192, 0, 2, 1),
+    interface: "eth0".to_string(),
+};
+let client = Client::new_bound(Config::default(), binding)?; // 失败可处理，不 panic
+let info = client.watch_mapping_info();                      // 单槽 watch
+client.update_local_port(port);
+client.shutdown().await?;                                    // 显式收尾
+```
+
+- `Client::new_bound(config, GatewayBinding)`：fallible。创建任何 socket 之前先 `validate()`；只支持
+  Linux IPv4 UDP（其他配置直接报错，不做静默降级）；不在 tokio runtime 内时返回错误而不是 panic。
+- `Client::shutdown`：只在 bound 客户端上可用，其他情况返回 `BindingError::NotBound`。
+- `Client::watch_mapping_info`：`watch::Receiver<Option<MappingInfo>>`。
+- `MappingInfo { protocol, transport, local, external, lease, gateway_binding }`：只汇报协议实际告诉
+  我们的信息。它**不是**可达性、不是 VERIFIED、也不是“端口已经能从外网访问”。
+- `GatewayBinding` 直接从 `igd-next` 重导出，`BindingError` 说明失败原因。
+- 没有新增可选配置项、没有引入新的 Peer/Path/Node 结构，也没有自动映射任何端口：把
+  `NonZeroU16` 交给 lib 是宿主的决定，映射当前 Mesh socket 的授权检查留在宿主。
+
+## bound 客户端的行为约定
+
+- 出口只看不可变上下文：`local_ip`/`gateway` 来自 `GatewayBinding`，完全绕过 `HomeRouter::new`，
+  没有默认路由回退。请求与绑定不一致时在发包前就被拒绝（`binding::check`）。
+- PCP / NAT-PMP 的 probe、create、renew、release 全部走同一个 UDP helper；该 helper 用
+  `BindOptions::configure_socket` 在**每次 bind/rebind**（含 netwatch 的重绑）上用
+  `socket2::SockRef::bind_device` 把 socket 固定到 `binding.interface`，并绑定具体的 `local_addr`。
+- UPnP 只在 `SearchOptions` 默认值上赋值（该结构非穷尽，不能用 `..Default::default()`），设置
+  `gateway_binding`；复用已知 `Gateway` 时必须携带同一 binding，否则报 `BindingMismatch`，不会改用
+  默认或别的网关。
+
+## 生命周期与超时
+
+- 工作队列容量 8；同一个 probe 任务最多 8 个 waiter，超出直接回 `ChannelFull`。
+- `procure_mapping` 不会在已有 in-flight 任务时再 spawn 一个；映射结果若属于旧的 `local_port`
+  代次不会当成新事实发布，但**已经建立成功**的映射会带着 `RELEASE_TIMEOUT` 立刻释放，不会被
+  丢弃后留在网关上等租约到期。`update_local_port` 取消旧任务时同理：任务已完成就拿走它的
+  `Ok(mapping)` 并限时释放；任务还在跑才 abort。
+- `stop` 与 `deactivate` 走独立 watch 通道并放在 `select!` 的 `biased` 首位，工作队列满或服务正忙
+  都不会压住它们。`stop` 是一个**单调**的 `watch<bool>`，不是 `Control` 的一个值：`shutdown` 之后
+  任何 `update_local_port` / `deactivate` 都不会把它改回去，服务不可能被复活。
+- `Client::shutdown` 在 `tokio::sync::Mutex` 的 guard 内 await 服务的 `JoinHandle`，因此并发/重复
+  调用会等**同一次**收尾；handle 在 slot 中借用，只有任务已结束才 take，取消等待 future 也不会 detach。取锁与 join 共用一个绝对截止；超时保留 handle 供再次 join，并以 sticky 失败标记避免后续调用把失败清理报成干净成功。
+- 收尾顺序：先清掉 watch 里的旧事实 → 取消并 await 子任务 → 限时尽力 release → 服务任务结束后
+  `shutdown` 才返回成功。服务内的三段收尾（abort 映射任务、abort probe 任务、release）共用**同一个
+  绝对 deadline**（`TEARDOWN_BUDGET` 3s），不会出现 3×2s 超过外层 `SHUTDOWN_TIMEOUT`(5s) 的情况；
+  release 被截断时日志会写明，不会伪装成功。
+- 每次映射尝试有 10s 总超时，单次释放有 2s 超时。
+
+## 租约安全
+
+- PCP / NAT-PMP 收到的 lease 为 0 时直接失败（`ZeroLifetime`），否则续租会变成空转。
+- PCP 续租复用旧 nonce，release 用同一个 nonce，因此是修改/删除同一个映射，而不是留下一条孤儿。
+- NAT-PMP release 使用映射自身的 transport（不再硬编码 UDP）。
+- UPnP：每个 bound client 生成一个随机 128bit 所有权 tag 作为 description。release 与“沿用原外网
+  端口”的续租之前，先用现有 `get_generic_port_mapping_entry` 有界枚举（最多 128 条 + 1s deadline）
+  核对 internal IP / port / protocol / tag：
+  - 只有完全匹配（`Ours`）才删除或复用该端口；
+  - 枚举到表尾（`Free`）只当“本轮没看到”，不作为所有权证明，不据此删除，新分配优先走
+    `add_any_port` 而不是盲目占用 preferred 端口；
+  - 他人（`Foreign`）或无法确认（`Unknown`）时一律不删不覆盖，分别报 `NotOwned` /
+    `OwnershipUnknown`。
+  - 续租（`renew`）先做一次所有权判定：`Foreign` / `Unknown` 直接失败，**不会**退化成
+    `add_any_port` 去申请一个新外部端口（那会把旧租约留在网关上并让外部地址静默变更）；
+    `Ours` / `Free` 仍走原有的安全路径。
+  - 扫描预算固定 1s，明显小于单次 release 的 2s 预算：扫描不会把 release 的预算吃光，使
+    `DeletePortMapping` 根本发不出去。
+  - 没有 get-specific API，也没有手写 SOAP。
+- 所有权校验是 best-effort：SIGKILL 无法保证释放；残留取决于网关实际租期，UPnP 未核实租期不能承诺何时过期。
+
+## 不伪装的字段
+
+- `MappingInfo.lease`：PCP / NAT-PMP 用响应里真实得到的 lifetime；UPnP 永远是 `None`（路由器不回报
+  实际租期，不能把请求的 1h/2h 当成已授予）。
+- 不输出 nonce、所有权 tag、密钥或无限长度的 label。
+- UPnP 的 `half_lifetime` 仍按请求的 2h 估算续租时机，这是调度用的估计，不是已确认的租约。
+
+## 测试
+
+`src/binding_tests.rs`（`#[cfg(test)]` 内部模块，`cargo test --lib` 覆盖），只用 `127.0.0.0/8` 的
+loopback 地址；需要固定端口 5351 的用例各用不同 loopback IP，因此可以并行。没有真实路由、公网或
+环境 skip：
+
+- 绑定 socket 的真实 UDP 源 IP 等于 `local_addr`（内核 `SO_BINDTODEVICE` 生效）；
+- 未知网卡名创建 socket 真实失败且不回退；
+- local/gateway 与绑定不一致时在发包前拒绝；
+- `new_bound` 拒绝 TCP 配置、非法绑定，以及在非 tokio runtime 下返回错误；
+- NAT-PMP 请求/响应：local/gateway 绑定、external port 与 local 不同时保真、真实 lease、lease=0 拒绝、
+  release 保留原 transport 并清零 lifetime；
+- PCP 续租与释放复用同一 nonce（stub 只校验请求字节，不冒充真实路由器）；
+- UPnP 所有权 tag 随机且长度受限；
+- 旧代次已建成的映射会被限时 release（NAT-PMP stub 只能看到一条 lifetime=0 的删除请求，不新增大
+  框架）；
+- UPnP 所有权判定：`Ours` / `Free` 允许、`Foreign` / `Unknown` 拒绝（未知续租不会去申请新外部端口）；
+- 未完成收尾时两个并发 `shutdown` 都不会成功（测试自己拿住 join guard，不靠睡 5s），返回后服务确实
+  已结束；
+- `stop` 之后再 `update_local_port` / `deactivate` 不会把服务重新拉起来（测试把 join handle 拿出来
+  等它自己结束）；
+- 工作队列打满后 `shutdown` 仍然及时结束、clone 共享关闭、重复 `shutdown` 不报错、unbound 客户端拒绝
+  `shutdown`。
+
+运行需要 `CAP_NET_RAW`（`SO_BINDTODEVICE`）且只有 `lo` 的网络命名空间：
+
+```sh
+unshare --user --map-root-user --net sh -c \
+  'set -eu; ip link set lo up; exec cargo test --manifest-path vendor/portmapper/Cargo.toml --lib'
+```
+
+## 验证状态与范围
+
+- 父代理已验证：生产 check、all-targets/all-features Clippy 零警告、依赖审计零漏洞/零告警。原 22 例为 21 PASS + 修正 TCP stub 后单例 PASS；本轮相关 17 例为 16 PASS + 修正旧代删除 fixture 的 UDP opcode 后单例 PASS。保留分段原日志，不伪造一次性全绿结果。
+- high 独立复核最终 `ACCEPT_PORTMAPPER_SCOPED`。含并发关闭、单调 stop、旧代回收，以及父补充的“取消 shutdown future 仍保留 join 所有权”回归。
+- 实际 Node socket 组件：`mesh-lab/harness/connectivity-gateway.py` 驱动真实 `Node::bind_in_scope`，从 `Node::addresses()` 取得端口，分别经 NAT-PMP、PCP、UPnP 映射到隔离 namespace 中的 miniupnpd 2.3.11；三者成功、关闭确认、观测清除且进程全部回收。UPnP 外部端口与 Node 本地端口不同仍正确保留。
+- 原始日志/JSON、源码及二进制 pin 见 `docs/evidence/connectivity/portmapper-bound/`。这是实际 Mesh socket 的库适配组件，不是守护进程自动启用、完整 Mesh 数据传输、M8 策略或公网可达验收；两个公共许可仍 false。
+- PCP 的受控真实网关映射已运行，单元级 nonce/续租/释放仍保留原 byte-level stub；UPnP Unknown 分支只做规则级用例与静态接线复核，完整故障矩阵由 D5 执行。
+- 正在释放旧代映射时收到 stop 可能接近 5s 上限，超时返回错误；请求已被网关应用但响应丢失时，无法承诺发现/释放未知外部租约。

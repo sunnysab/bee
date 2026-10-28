@@ -1,0 +1,608 @@
+//! Tests for bound port mapping clients.
+//!
+//! They use only the `lo` device: the client and the stub server are plain loopback addresses in
+//! `127.0.0.0/8`, on the fixed port mapping port 5351. Each test that needs that port uses its own
+//! loopback address, so the tests can run in parallel. No real router, gateway or public address is
+//! involved, and nothing here is skipped depending on the environment.
+
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
+    time::Duration,
+};
+
+use tokio::net::UdpSocket;
+
+use super::*;
+
+/// Port both PCP and NAT-PMP servers listen on.
+const SERVER_PORT: u16 = 5351;
+
+fn bound_lo(local: Ipv4Addr, gateway: Ipv4Addr) -> GatewayBinding {
+    GatewayBinding {
+        local_addr: local,
+        gateway_addr: gateway,
+        interface: "lo".to_string(),
+    }
+}
+
+/// Stub server that plays the router on its loopback address.
+async fn stub(gateway: Ipv4Addr) -> UdpSocket {
+    UdpSocket::bind((gateway, SERVER_PORT))
+        .await
+        .expect("the stub server can bind the port mapping port")
+}
+
+async fn next_request(server: &UdpSocket, buf: &mut [u8]) -> (usize, std::net::SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(2), server.recv_from(buf))
+        .await
+        .expect("the stub receives a request in time")
+        .expect("the stub can receive")
+}
+
+/// NAT-PMP map response, 16 bytes.
+fn pmp_map_response(private_port: u16, external_port: u16, lifetime_seconds: u32) -> Vec<u8> {
+    let mut buf = vec![0u8, 0x80 | 1, 0, 0];
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&private_port.to_be_bytes());
+    buf.extend_from_slice(&external_port.to_be_bytes());
+    buf.extend_from_slice(&lifetime_seconds.to_be_bytes());
+    buf
+}
+
+/// NAT-PMP external address response, 12 bytes.
+fn pmp_address_response(public_ip: Ipv4Addr) -> Vec<u8> {
+    let mut buf = vec![0u8, 0x80, 0, 0];
+    buf.extend_from_slice(&0u32.to_be_bytes());
+    buf.extend_from_slice(&public_ip.octets());
+    buf
+}
+
+#[tokio::test]
+async fn bound_socket_uses_the_bound_source_and_device() {
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback server binds");
+    let server_addr = server.local_addr().expect("has a local address");
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 5), Ipv4Addr::LOCALHOST);
+
+    let client = binding::udp(Some(&bound), bound.local_addr).expect("a bound socket binds on lo");
+    client.connect(server_addr).expect("the socket connects");
+    client.send(b"ping").await.expect("the request is sent");
+
+    let mut buf = [0u8; 8];
+    let (read, from) = next_request(&server, &mut buf).await;
+    assert_eq!(&buf[..read], b"ping");
+    assert_eq!(
+        from.ip(),
+        bound.local_addr,
+        "the request leaves from the bound address, not the default route"
+    );
+}
+
+#[test]
+fn unknown_interface_fails_instead_of_falling_back() {
+    let bound = GatewayBinding {
+        local_addr: Ipv4Addr::new(127, 0, 0, 6),
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "no-such-device".to_string(),
+    };
+    assert!(
+        bound.validate().is_ok(),
+        "the name is well formed, so the kernel is what rejects it"
+    );
+    assert!(
+        binding::udp(Some(&bound), bound.local_addr).is_err(),
+        "a socket that cannot be pinned to its device must not be created"
+    );
+}
+
+#[test]
+fn mismatched_egress_is_rejected_before_io() {
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 7), Ipv4Addr::new(127, 0, 0, 8));
+    let other = Ipv4Addr::new(127, 0, 0, 9);
+
+    assert!(binding::check(Some(&bound), bound.local_addr, bound.gateway_addr).is_ok());
+    assert!(binding::check(Some(&bound), other, bound.gateway_addr).is_err());
+    assert!(binding::check(Some(&bound), bound.local_addr, other).is_err());
+    // without a binding there is nothing to enforce
+    assert!(binding::check(None, other, other).is_ok());
+}
+
+#[tokio::test]
+async fn new_bound_rejects_unsupported_configuration() {
+    let tcp = Config {
+        protocol: Protocol::Tcp,
+        ..Config::default()
+    };
+    let err = Client::new_bound(
+        tcp,
+        bound_lo(Ipv4Addr::new(127, 0, 0, 10), Ipv4Addr::LOCALHOST),
+    )
+    .expect_err("bound clients are UDP only");
+    assert!(matches!(err, BindingError::UnsupportedTransport { .. }));
+
+    let invalid = GatewayBinding {
+        local_addr: Ipv4Addr::UNSPECIFIED,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".to_string(),
+    };
+    let err = Client::new_bound(Config::default(), invalid)
+        .expect_err("an unspecified local address is not a binding");
+    assert!(matches!(err, BindingError::InvalidBinding { .. }));
+}
+
+#[test]
+fn new_bound_outside_a_runtime_returns_an_error() {
+    let err = Client::new_bound(
+        Config::default(),
+        bound_lo(Ipv4Addr::new(127, 0, 0, 11), Ipv4Addr::LOCALHOST),
+    )
+    .expect_err("a bound client needs a runtime");
+    assert!(matches!(err, BindingError::NoRuntime { .. }));
+}
+
+#[test]
+fn ownership_tag_is_random_and_bounded() {
+    let first = upnp::ownership_tag();
+    let second = upnp::ownership_tag();
+    assert_ne!(first, second, "each client gets its own tag");
+    assert!(first.is_ascii(), "a description stays ASCII");
+    assert!(first.len() <= 64, "a description fits what gateways accept");
+}
+
+#[tokio::test]
+async fn pmp_maps_through_the_bound_egress() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 1);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 2), gateway);
+    let server = stub(gateway).await;
+    let local_port = NonZeroU16::new(45_000).expect("not zero");
+
+    let stub_bound = bound.clone();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        let (read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[1], 1, "a UDP map request");
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45_000);
+        assert_eq!(
+            from.ip(),
+            stub_bound.local_addr,
+            "sent from the bound address"
+        );
+        assert_eq!(read, 12, "a NAT-PMP map request has no extra payload");
+        server
+            .send_to(&pmp_map_response(45_000, 42_424, 7_200), from)
+            .await
+            .expect("the stub answers");
+
+        let (_read, from) = next_request(&server, &mut buf).await;
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)), from)
+            .await
+            .expect("the stub answers");
+    });
+
+    let mapping = nat_pmp::Mapping::new(
+        Protocol::Udp,
+        bound.local_addr,
+        local_port,
+        gateway,
+        None,
+        Some(&bound),
+    )
+    .await
+    .expect("the stub grants a mapping");
+    server_task.await.expect("the stub task ends");
+
+    let info = mapping.info();
+    assert_eq!(info.protocol, MappingProtocol::NatPmp);
+    assert_eq!(info.transport, Protocol::Udp);
+    assert_eq!(info.local, SocketAddrV4::new(bound.local_addr, 45_000));
+    assert_eq!(
+        info.external,
+        SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 42_424),
+        "the external port the server granted is kept, not replaced by the local one"
+    );
+    assert_eq!(info.lease, Some(Duration::from_secs(7_200)));
+    assert_eq!(info.gateway_binding.as_ref(), Some(&bound));
+}
+
+#[tokio::test]
+async fn pmp_rejects_a_zero_lifetime_lease() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 3);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 4), gateway);
+    let server = stub(gateway).await;
+    let local_port = NonZeroU16::new(45_001).expect("not zero");
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        let (_read, from) = next_request(&server, &mut buf).await;
+        server
+            .send_to(&pmp_map_response(45_001, 42_425, 0), from)
+            .await
+            .expect("the stub answers");
+    });
+
+    let err = nat_pmp::Mapping::new(
+        Protocol::Udp,
+        bound.local_addr,
+        local_port,
+        gateway,
+        None,
+        Some(&bound),
+    )
+    .await
+    .expect_err("a lease of zero seconds would make every renewal a no-op");
+    assert!(matches!(err, nat_pmp::Error::ZeroLifetime { .. }));
+    server_task.await.expect("the stub task ends");
+}
+
+#[tokio::test]
+async fn pmp_release_keeps_the_transport_and_uses_the_bound_egress() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 5);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 6), gateway);
+    let server = stub(gateway).await;
+    let local_port = NonZeroU16::new(45_002).expect("not zero");
+
+    let stub_bound = bound.clone();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        let (_read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[1], 2, "a TCP map request, as asked for");
+        assert_eq!(from.ip(), stub_bound.local_addr);
+        let mut response = pmp_map_response(45_002, 42_426, 7_200);
+        response[1] = 0x80 | 2;
+        server
+            .send_to(&response, from)
+            .await
+            .expect("the stub answers");
+
+        let (_read, from) = next_request(&server, &mut buf).await;
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)), from)
+            .await
+            .expect("the stub answers");
+
+        let (_read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[1], 2, "the release keeps the TCP opcode of the mapping");
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45_002);
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 0, "no suggested port");
+        assert_eq!(
+            u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            0,
+            "a zero lifetime deletes the mapping"
+        );
+        assert_eq!(from.ip(), stub_bound.local_addr);
+    });
+
+    // a mapping only ever uses the transport it was created with, so a bound client that was
+    // asked for TCP must release with the TCP opcode
+    let mapping = nat_pmp::Mapping::new(
+        Protocol::Tcp,
+        bound.local_addr,
+        local_port,
+        gateway,
+        None,
+        Some(&bound),
+    )
+    .await
+    .expect("the stub grants a mapping");
+    mapping
+        .release(Some(&bound))
+        .await
+        .expect("the release is sent");
+    server_task.await.expect("the stub task ends");
+}
+
+#[tokio::test]
+async fn pcp_renew_and_release_reuse_the_nonce() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 7);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 8), gateway);
+    let server = stub(gateway).await;
+    let local_port = NonZeroU16::new(45_003).expect("not zero");
+    let nonce = [7u8; 12];
+
+    let mapping = pcp::test_support::mapping(
+        Protocol::Udp,
+        bound.local_addr,
+        local_port,
+        gateway,
+        nonce,
+        Some(bound.clone()),
+    );
+
+    let stub_bound = bound.clone();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[0], 2, "PCP version");
+        assert_eq!(buf[1], 1, "a MAP request");
+        assert_ne!(
+            u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            0,
+            "a renewal asks for a lifetime"
+        );
+        assert_eq!(
+            &buf[24..36],
+            nonce.as_slice(),
+            "the renewal keeps the nonce, so it modifies the same mapping"
+        );
+        assert!(read > 36, "the map request carries its payload");
+        assert_eq!(
+            from.ip(),
+            stub_bound.local_addr,
+            "sent from the bound address"
+        );
+        // an announce response is not a mapping, which is enough to end the renewal attempt
+        server
+            .send_to(
+                &[
+                    2u8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+                from,
+            )
+            .await
+            .expect("the stub answers");
+
+        let (read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[1], 1, "a MAP request");
+        assert_eq!(
+            u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            0,
+            "a release deletes the mapping"
+        );
+        assert_eq!(
+            &buf[24..36],
+            nonce.as_slice(),
+            "the release uses the nonce of the mapping"
+        );
+        assert!(read > 36);
+        assert_eq!(from.ip(), stub_bound.local_addr);
+    });
+
+    assert!(
+        mapping.renew(Some(&bound)).await.is_err(),
+        "an announce response is not a mapping"
+    );
+    mapping
+        .release(Some(&bound))
+        .await
+        .expect("the release is sent");
+    server_task.await.expect("the stub task ends");
+}
+
+#[tokio::test]
+async fn cancelled_shutdown_keeps_the_join_handle() {
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 41), Ipv4Addr::new(127, 0, 0, 42));
+    let client = Client::new_bound(Config::default(), bound).expect("valid binding");
+    client.shutdown().await.expect("the real service stops");
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let task_gate = gate.clone();
+    *client.service.join.lock().await = Some(tokio::spawn(async move {
+        task_gate.notified().await;
+    }));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), client.shutdown())
+            .await
+            .is_err()
+    );
+    assert!(
+        client.service.join.lock().await.is_some(),
+        "cancelling the waiter must not detach the service"
+    );
+    gate.notify_one();
+    client
+        .shutdown()
+        .await
+        .expect("a later caller still joins the task");
+}
+
+#[tokio::test]
+async fn concurrent_shutdowns_join_the_same_teardown() {
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 31), Ipv4Addr::new(127, 0, 0, 32));
+    let client = Client::new_bound(Config::default(), bound).expect("the binding is usable");
+    let clone = client.clone();
+
+    // hold the join guard, so neither shutdown can return before the teardown is confirmed
+    let held = client.service.join.lock().await;
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { client.shutdown().await }
+    });
+    let second = tokio::spawn(async move { clone.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(
+        !first.is_finished(),
+        "a shutdown waits for the teardown it started"
+    );
+    assert!(
+        !second.is_finished(),
+        "a second shutdown cannot report a service that is still running as stopped"
+    );
+    drop(held);
+
+    first
+        .await
+        .expect("the task ends")
+        .expect("the service stops");
+    second
+        .await
+        .expect("the task ends")
+        .expect("the shared service is stopped");
+
+    // both returned only once the service task had ended, which is when the info sender goes away
+    let mut info = client.watch_mapping_info();
+    let ended = tokio::time::timeout(Duration::from_secs(1), async {
+        while info.changed().await.is_ok() {}
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "shutdown returns only after the service ended"
+    );
+
+    // a stopped service stays stopped
+    client.deactivate();
+    client.procure_mapping();
+}
+
+#[tokio::test]
+async fn a_stop_is_not_overridden_by_later_control() {
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 33), Ipv4Addr::new(127, 0, 0, 34));
+    let client = Client::new_bound(Config::default(), bound).expect("the binding is usable");
+
+    // the service has not been polled yet, so these writes are all it sees on its first tick
+    client
+        .service
+        .stop
+        .as_ref()
+        .expect("a bound client has a stop channel")
+        .send_replace(true);
+    client.update_local_port(NonZeroU16::new(45_030).expect("not zero"));
+    client.deactivate();
+
+    let handle = client
+        .service
+        .join
+        .lock()
+        .await
+        .take()
+        .expect("the service task is owned by the client");
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("a stop is final, so later Run/Deactivate cannot keep the service alive")
+        .expect("the service task ends without a panic");
+}
+
+#[tokio::test]
+async fn shutdown_survives_a_full_work_queue_and_is_shared() {
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 9), Ipv4Addr::new(127, 0, 0, 10));
+    let client = Client::new_bound(Config::default(), bound).expect("the binding is usable");
+    let clone = client.clone();
+
+    // keep the service busy and its work queue full
+    for port in 45_010..45_040u16 {
+        let port = NonZeroU16::new(port).expect("not zero");
+        client.update_local_port(port);
+        clone.update_local_port(port);
+    }
+
+    let started = std::time::Instant::now();
+    client.shutdown().await.expect("the service stops");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stopping is not delayed by the work queue"
+    );
+
+    // the clone shares the service, which is already stopped
+    clone
+        .shutdown()
+        .await
+        .expect("a stopped service is not an error");
+    // and it can still be used without panicking
+    clone.deactivate();
+    clone.procure_mapping();
+}
+
+#[tokio::test]
+async fn a_mapping_of_an_older_generation_is_released() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 36);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 35), gateway);
+    let server = stub(gateway).await;
+    let local_port = NonZeroU16::new(45_040).expect("not zero");
+
+    let stub_bound = bound.clone();
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        let (_read, from) = next_request(&server, &mut buf).await;
+        server
+            .send_to(&pmp_map_response(45_040, 42_440, 7_200), from)
+            .await
+            .expect("the stub answers");
+        let (_read, from) = next_request(&server, &mut buf).await;
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)), from)
+            .await
+            .expect("the stub answers");
+
+        // the finished mapping of the older generation must not stay on the gateway
+        let (_read, from) = next_request(&server, &mut buf).await;
+        assert_eq!(buf[1], 1, "the release keeps the UDP opcode");
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45_040);
+        assert_eq!(
+            u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            0,
+            "a discarded mapping is released with a zero lifetime"
+        );
+        assert_eq!(
+            from.ip(),
+            stub_bound.local_addr,
+            "sent from the bound address"
+        );
+    });
+
+    let mapping = nat_pmp::Mapping::new(
+        Protocol::Udp,
+        bound.local_addr,
+        local_port,
+        gateway,
+        None,
+        Some(&bound),
+    )
+    .await
+    .expect("the stub grants a mapping");
+
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let (mut service, _addr, _info) = Service::new(
+        Config::default(),
+        Some(std::sync::Arc::new(bound.clone())),
+        rx,
+        None,
+        None,
+        Default::default(),
+    );
+    // the service already works for a newer local port than the finished mapping
+    service.local_port = NonZeroU16::new(45_041);
+    service.mapping_task_port = Some(local_port);
+    service
+        .on_mapping_result(Ok(Ok(mapping::Mapping::NatPmp(mapping))))
+        .await;
+
+    server_task.await.expect("the stub task ends");
+}
+
+#[test]
+fn upnp_renew_takes_no_new_port_when_ownership_is_unknown() {
+    assert!(
+        upnp::Ownership::Ours.allowed().is_ok(),
+        "an entry that matches ours may be reused"
+    );
+    assert!(
+        upnp::Ownership::Free.allowed().is_ok(),
+        "an entry the scan did not see may be reused"
+    );
+    assert!(
+        matches!(
+            upnp::Ownership::Foreign.allowed(),
+            Err(upnp::Error::NotOwned { .. })
+        ),
+        "another client's entry is not ours to take"
+    );
+    assert!(
+        matches!(
+            upnp::Ownership::Unknown.allowed(),
+            Err(upnp::Error::OwnershipUnknown { .. })
+        ),
+        "an unknown renewal fails instead of asking for a second external port"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_is_rejected_for_unbound_clients() {
+    let client = Client::new(Config::default());
+    assert!(matches!(
+        client.shutdown().await,
+        Err(BindingError::NotBound { .. })
+    ));
+}

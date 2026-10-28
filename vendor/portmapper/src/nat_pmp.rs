@@ -1,0 +1,305 @@
+//! Definitions and utilities to interact with a NAT-PMP server.
+
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
+    time::Duration,
+};
+
+use n0_error::{e, stack_error};
+use tracing::{debug, trace};
+
+use self::protocol::{MapProtocol, Request, Response};
+use crate::{
+    Protocol,
+    binding::{self, GatewayBinding},
+    defaults::NAT_PMP_RECV_TIMEOUT as RECV_TIMEOUT,
+    mapping::{MappingInfo, MappingProtocol},
+};
+
+mod protocol;
+
+/// Recommended lifetime is 2 hours. See [RFC 6886 Requesting a
+/// Mapping](https://datatracker.ietf.org/doc/html/rfc6886#section-3.3).
+const MAPPING_REQUESTED_LIFETIME_SECONDS: u32 = 60 * 60 * 2;
+
+/// A mapping successfully registered with a NAT-PMP server.
+#[derive(Debug, Clone)]
+pub struct Mapping {
+    /// Transport this mapping was requested for.
+    protocol: MapProtocol,
+    /// Local ip used to create this mapping.
+    local_ip: Ipv4Addr,
+    /// Local port used to create this mapping.
+    local_port: NonZeroU16,
+    /// Gateway address used to registered this mapping.
+    gateway: Ipv4Addr,
+    /// External port of the mapping.
+    external_port: NonZeroU16,
+    /// External address of the mapping.
+    external_addr: Ipv4Addr,
+    /// Allowed time for this mapping as informed by the server.
+    lifetime_seconds: u32,
+    /// Trusted egress the mapping was created through, `None` for the default route.
+    binding: Option<GatewayBinding>,
+}
+
+#[allow(missing_docs)]
+#[stack_error(derive, add_meta, from_sources)]
+#[non_exhaustive]
+pub enum Error {
+    #[error("server returned unexpected response for mapping request")]
+    UnexpectedServerResponse {},
+    #[error("received 0 port from server as external port")]
+    ZeroExternalPort {},
+    #[error("server granted a mapping with a zero lifetime")]
+    ZeroLifetime {},
+    #[error(transparent)]
+    Io {
+        #[error(std_err)]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Protocol { source: protocol::Error },
+}
+
+impl super::mapping::PortMapped for Mapping {
+    fn external(&self) -> (Ipv4Addr, NonZeroU16) {
+        (self.external_addr, self.external_port)
+    }
+
+    fn half_lifetime(&self) -> Duration {
+        Duration::from_secs((self.lifetime_seconds / 2).into())
+    }
+}
+
+fn map_protocol(protocol: Protocol) -> MapProtocol {
+    match protocol {
+        Protocol::Udp => MapProtocol::Udp,
+        Protocol::Tcp => MapProtocol::Tcp,
+    }
+}
+
+fn transport(protocol: MapProtocol) -> Protocol {
+    match protocol {
+        MapProtocol::Udp => Protocol::Udp,
+        MapProtocol::Tcp => Protocol::Tcp,
+    }
+}
+
+impl Mapping {
+    /// Attempt to register a new mapping with the NAT-PMP server on the provided gateway.
+    pub async fn new(
+        protocol: Protocol,
+        local_ip: Ipv4Addr,
+        local_port: NonZeroU16,
+        gateway: Ipv4Addr,
+        external_port: Option<NonZeroU16>,
+        binding: Option<&GatewayBinding>,
+    ) -> Result<Self, Error> {
+        Self::map(
+            map_protocol(protocol),
+            local_ip,
+            local_port,
+            gateway,
+            external_port,
+            binding,
+        )
+        .await
+    }
+
+    /// Renews this mapping before the server drops it, keeping the transport it was created with.
+    pub(crate) async fn renew(&self, binding: Option<&GatewayBinding>) -> Result<Self, Error> {
+        Self::map(
+            self.protocol,
+            self.local_ip,
+            self.local_port,
+            self.gateway,
+            Some(self.external_port),
+            binding,
+        )
+        .await
+    }
+
+    async fn map(
+        proto: MapProtocol,
+        local_ip: Ipv4Addr,
+        local_port: NonZeroU16,
+        gateway: Ipv4Addr,
+        external_port: Option<NonZeroU16>,
+        binding: Option<&GatewayBinding>,
+    ) -> Result<Self, Error> {
+        binding::check(binding, local_ip, gateway)?;
+
+        // create the socket and send the request
+        let socket = binding::udp(binding, local_ip)?;
+        socket.connect((gateway, protocol::SERVER_PORT).into())?;
+
+        let req = Request::Mapping {
+            proto,
+            local_port: local_port.into(),
+            external_port: external_port.map(Into::into).unwrap_or_default(),
+            lifetime_seconds: MAPPING_REQUESTED_LIFETIME_SECONDS,
+        };
+
+        socket.send(&req.encode()).await?;
+
+        // wait for the response and decode it
+        let mut buffer = vec![0; Response::MAX_SIZE];
+        let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
+            })??;
+        let response = Response::decode(&buffer[..read])?;
+
+        let (external_port, lifetime_seconds) = match response {
+            Response::PortMap {
+                proto: proto_rcvd,
+                epoch_time: _,
+                private_port,
+                external_port,
+                lifetime_seconds,
+            } if private_port == Into::<u16>::into(local_port) && proto == proto_rcvd => {
+                (external_port, lifetime_seconds)
+            }
+            _ => return Err(e!(Error::UnexpectedServerResponse)),
+        };
+
+        // a zero lifetime would turn every renewal into a no-op
+        if lifetime_seconds == 0 {
+            return Err(e!(Error::ZeroLifetime));
+        }
+
+        let external_port = external_port
+            .try_into()
+            .map_err(|_| e!(Error::ZeroExternalPort))?;
+
+        // now send the second request to get the external address
+        let req = Request::ExternalAddress;
+        socket.send(&req.encode()).await?;
+
+        // wait for the response and decode it
+        let mut buffer = vec![0; Response::MAX_SIZE];
+        let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
+            })??;
+        let response = Response::decode(&buffer[..read])?;
+
+        let external_addr = match response {
+            Response::PublicAddress {
+                epoch_time: _,
+                public_ip,
+            } => public_ip,
+            _ => return Err(e!(Error::UnexpectedServerResponse)),
+        };
+
+        Ok(Mapping {
+            protocol: proto,
+            external_port,
+            external_addr,
+            lifetime_seconds,
+            local_ip,
+            local_port,
+            gateway,
+            binding: binding.cloned(),
+        })
+    }
+
+    /// Releases the mapping.
+    pub(crate) async fn release(self, binding: Option<&GatewayBinding>) -> Result<(), Error> {
+        // A client requests explicit deletion of a mapping by sending a message to the NAT gateway
+        // requesting the mapping, with the Requested Lifetime in Seconds set to zero. The
+        // Suggested External Port MUST be set to zero by the client on sending
+
+        let Mapping {
+            protocol,
+            local_ip,
+            local_port,
+            gateway,
+            ..
+        } = self;
+
+        binding::check(binding, local_ip, gateway)?;
+
+        // create the socket and send the request
+        let socket = binding::udp(binding, local_ip)?;
+        socket.connect((gateway, protocol::SERVER_PORT).into())?;
+
+        let req = Request::Mapping {
+            proto: protocol,
+            local_port: local_port.into(),
+            external_port: 0,
+            lifetime_seconds: 0,
+        };
+
+        socket.send(&req.encode()).await?;
+
+        // mapping deletion is a notification, no point in waiting for the response
+        Ok(())
+    }
+
+    /// What is known about this mapping.
+    pub(crate) fn info(&self) -> MappingInfo {
+        MappingInfo {
+            protocol: MappingProtocol::NatPmp,
+            transport: transport(self.protocol),
+            local: SocketAddrV4::new(self.local_ip, self.local_port.into()),
+            external: SocketAddrV4::new(self.external_addr, self.external_port.into()),
+            lease: Some(Duration::from_secs(self.lifetime_seconds.into())),
+            gateway_binding: self.binding.clone(),
+        }
+    }
+}
+
+/// Probes the local gateway for NAT-PMP support.
+pub async fn probe_available(
+    local_ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    binding: Option<&GatewayBinding>,
+) -> bool {
+    match probe_available_fallible(local_ip, gateway, binding).await {
+        Ok(response) => {
+            trace!("probe response: {response:?}");
+            match response {
+                Response::PublicAddress { .. } => true,
+                _ => {
+                    debug!("server returned an unexpected response type for probe");
+                    // missbehaving server is not useful
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            debug!("probe failed: {e}");
+            false
+        }
+    }
+}
+
+async fn probe_available_fallible(
+    local_ip: Ipv4Addr,
+    gateway: Ipv4Addr,
+    binding: Option<&GatewayBinding>,
+) -> Result<Response, Error> {
+    binding::check(binding, local_ip, gateway)?;
+
+    // create the socket and send the request
+    let socket = binding::udp(binding, local_ip)?;
+    socket.connect((gateway, protocol::SERVER_PORT).into())?;
+    let req = Request::ExternalAddress;
+    socket.send(&req.encode()).await?;
+
+    // wait for the response and decode it
+    let mut buffer = vec![0; Response::MAX_SIZE];
+    let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
+        })??;
+    let response = Response::decode(&buffer[..read])?;
+
+    Ok(response)
+}

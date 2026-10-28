@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/mesh-wire", "crates/mesh-core", "crates/mesh-path", "apps/mesh-lab"]
-exclude = ["vendor/mainline", "vendor/igd-next"]
+exclude = ["vendor/mainline", "vendor/igd-next", "vendor/portmapper", "mesh-lab/harness/connectivity-gateway"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,1271 @@
+//! Port mapping client and service.
+
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use current_mapping::CurrentMapping;
+use n0_error::{e, stack_error};
+use n0_future::StreamExt;
+use netwatch::interfaces::HomeRouter;
+use tokio::{
+    sync::{Mutex, mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::{Instrument, debug, info_span, trace};
+
+mod binding;
+#[cfg(test)]
+#[path = "binding_tests.rs"]
+mod binding_tests;
+mod current_mapping;
+mod mapping;
+mod metrics;
+mod nat_pmp;
+mod pcp;
+mod upnp;
+mod util;
+
+pub use binding::GatewayBinding;
+pub use mapping::{MappingInfo, MappingProtocol};
+mod defaults {
+    use std::time::Duration;
+
+    /// Maximum duration a UPnP search can take before timing out.
+    pub(crate) const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Timeout to receive a response from a PCP server.
+    pub(crate) const PCP_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// Timeout to receive a response from a NAT-PMP server.
+    pub(crate) const NAT_PMP_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+}
+
+pub use metrics::Metrics;
+
+/// If a port mapping service has been seen within the last [`AVAILABILITY_TRUST_DURATION`] it will
+/// not be probed again.
+const AVAILABILITY_TRUST_DURATION: Duration = Duration::from_secs(60 * 10); // 10 minutes
+
+/// Capacity of the channel to communicate with the long-running service.
+const SERVICE_CHANNEL_CAPACITY: usize = 32; // should be plenty
+
+/// Capacity of the work queue of a bound client. Out-of-band control does not use it.
+const BOUND_CHANNEL_CAPACITY: usize = 8;
+
+/// Maximum number of probe requests waiting for one running probe.
+const MAX_PROBE_WAITERS: usize = 8;
+
+/// Upper bound for one mapping attempt.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound for releasing one mapping.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound for the service to end after being asked to stop.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Budget of the teardown inside the service.
+///
+/// It is one deadline shared by the cancelled tasks and the release, so the whole teardown always
+/// fits in [`SHUTDOWN_TIMEOUT`].
+const TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
+
+/// If a port mapping service has not been seen within the last [`UNAVAILABILITY_TRUST_DURATION`]
+/// we allow trying a mapping using said protocol.
+const UNAVAILABILITY_TRUST_DURATION: Duration = Duration::from_secs(5);
+
+/// Output of a port mapping probe.
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("portmap={{ UPnP: {upnp}, PMP: {nat_pmp}, PCP: {pcp} }}")]
+pub struct ProbeOutput {
+    /// If UPnP can be considered available.
+    pub upnp: bool,
+    /// If PCP can be considered available.
+    pub pcp: bool,
+    /// If PMP can be considered available.
+    pub nat_pmp: bool,
+}
+
+impl ProbeOutput {
+    /// Indicates if all port mapping protocols are available.
+    pub fn all_available(&self) -> bool {
+        self.upnp && self.pcp && self.nat_pmp
+    }
+}
+
+#[allow(missing_docs)]
+#[stack_error(derive, add_meta)]
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum ProbeError {
+    #[error("Mapping channel is full")]
+    ChannelFull,
+    #[error("Mapping channel is closed")]
+    ChannelClosed,
+    #[error("No gateway found for probe")]
+    NoGateway,
+    #[error("gateway found is ipv6, ignoring")]
+    Ipv6Gateway,
+    #[error("Probe task stopped. is_panic: {is_panic}, is_cancelled: {is_cancelled}")]
+    Join { is_panic: bool, is_cancelled: bool },
+}
+
+/// Why a bound client could not be created, or could not stop.
+#[allow(missing_docs)]
+#[stack_error(derive, add_meta)]
+#[non_exhaustive]
+pub enum BindingError {
+    #[error("invalid gateway binding: {reason}")]
+    InvalidBinding { reason: &'static str },
+    #[error("a bound port mapping client only supports UDP")]
+    UnsupportedTransport {},
+    #[error("a bound port mapping client needs a tokio runtime")]
+    NoRuntime {},
+    #[error("shutdown is only supported for bound clients")]
+    NotBound {},
+    #[error("the port mapping service did not stop in time")]
+    ShutdownTimeout {},
+}
+
+#[derive(derive_more::Debug)]
+enum Message {
+    /// Attempt to get a mapping if the local port is set but there is no mapping.
+    ProcureMapping,
+    /// Request to update the local port.
+    ///
+    /// The resulting external address can be obtained subscribing using
+    /// [`Client::watch_external_address`].
+    /// A value of `None` will deactivate port mapping.
+    UpdateLocalPort { local_port: Option<NonZeroU16> },
+    /// Request to probe the port mapping protocols.
+    ///
+    /// The requester should wait for the result at the [`oneshot::Receiver`] counterpart of the
+    /// [`oneshot::Sender`].
+    Probe {
+        /// Sender side to communicate the result of the probe.
+        #[debug("_")]
+        result_tx: oneshot::Sender<Result<ProbeOutput, ProbeError>>,
+    },
+}
+
+/// Configuration for UDP or TCP network protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// UDP protocol.
+    Udp,
+    /// TCP protocol.
+    Tcp,
+}
+
+/// Configures which port mapping protocols are enabled in the [`Service`].
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Whether UPnP is enabled.
+    pub enable_upnp: bool,
+    /// Whether PCP is enabled.
+    pub enable_pcp: bool,
+    /// Whether PMP is enabled.
+    pub enable_nat_pmp: bool,
+    /// Whether to use UDP or TCP.
+    pub protocol: Protocol,
+}
+
+impl Default for Config {
+    /// By default all port mapping protocols are enabled for UDP.
+    fn default() -> Self {
+        Config {
+            enable_upnp: true,
+            enable_pcp: true,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        }
+    }
+}
+
+/// Out-of-band control of a bound client.
+///
+/// It uses its own channel, so neither a full work queue nor a busy service can delay it. Ending
+/// the service is not one of its values: it is a separate, monotonic flag, so no later control can
+/// revive a service that was asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    /// Keep working.
+    Run,
+    /// Release the mapping, but keep serving.
+    Deactivate,
+}
+
+/// Owns the service task and how it is torn down.
+#[derive(derive_more::Debug)]
+struct ServiceHandle {
+    /// Aborts the service once the last unbound client is dropped.
+    #[debug(skip)]
+    _abort_on_drop: Option<AbortOnDropHandle<()>>,
+    /// The service task of a bound client, kept so [`Client::shutdown`] can join it.
+    ///
+    /// The lock is held across the await of the join, so a second call cannot mistake a service
+    /// that is still being torn down for a stopped one.
+    #[debug(skip)]
+    join: Mutex<Option<JoinHandle<()>>>,
+    /// Remember a failed teardown so later callers cannot report it as a clean stop.
+    shutdown_failed: std::sync::atomic::AtomicBool,
+    /// Monotonic stop flag of a bound client, [`None`] for the default route.
+    #[debug(skip)]
+    stop: Option<watch::Sender<bool>>,
+    /// Control channel of a bound client.
+    #[debug(skip)]
+    control: Option<watch::Sender<Control>>,
+}
+
+/// Port mapping client.
+#[derive(Debug, Clone)]
+pub struct Client {
+    /// A watcher over the most recent external address obtained from port mapping.
+    ///
+    /// See [`watch::Receiver`].
+    port_mapping: watch::Receiver<Option<SocketAddrV4>>,
+    /// A watcher over the most recent mapping details.
+    ///
+    /// See [`Client::watch_mapping_info`].
+    mapping_info: watch::Receiver<Option<MappingInfo>>,
+    /// Channel used to communicate with the port mapping service.
+    service_tx: mpsc::Sender<Message>,
+    /// Metrics collected by the service.
+    metrics: Arc<Metrics>,
+    /// How the service ends.
+    service: Arc<ServiceHandle>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
+impl Client {
+    /// Create a new port mapping client.
+    pub fn new(config: Config) -> Self {
+        Self::with_metrics(config, Default::default())
+    }
+
+    /// Creates a new port mapping client with a previously created metrics collector.
+    pub fn with_metrics(config: Config, metrics: Arc<Metrics>) -> Self {
+        let (service_tx, service_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
+
+        let (service, watcher, info) =
+            Service::new(config, None, service_rx, None, None, metrics.clone());
+
+        let handle = AbortOnDropHandle::new(tokio::spawn(
+            async move { service.run().await }.instrument(info_span!("portmapper.service")),
+        ));
+
+        Client {
+            port_mapping: watcher,
+            mapping_info: info,
+            service_tx,
+            metrics,
+            service: Arc::new(ServiceHandle {
+                _abort_on_drop: Some(handle),
+                join: Mutex::new(None),
+                shutdown_failed: Default::default(),
+                stop: None,
+                control: None,
+            }),
+        }
+    }
+
+    /// Creates a client whose port mapping traffic is pinned to `binding`.
+    ///
+    /// The binding is checked before any I/O. Such a client only sends from
+    /// [`GatewayBinding::local_addr`] on [`GatewayBinding::interface`] to
+    /// [`GatewayBinding::gateway_addr`]: it never searches for another gateway, never uses the
+    /// default route and never falls back to an unbound socket. Only Linux IPv4 UDP is supported.
+    ///
+    /// A bound client keeps the task of its service, so [`Client::shutdown`] can end it and
+    /// release the mapping. It also needs a tokio runtime.
+    pub fn new_bound(config: Config, binding: GatewayBinding) -> Result<Self, BindingError> {
+        // validate before any socket exists
+        if let Err(report) = binding.validate() {
+            return Err(e!(BindingError::InvalidBinding { reason: report }));
+        }
+
+        if !matches!(config.protocol, Protocol::Udp) {
+            return Err(e!(BindingError::UnsupportedTransport));
+        }
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(e!(BindingError::NoRuntime));
+        }
+
+        let (service_tx, service_rx) = mpsc::channel(BOUND_CHANNEL_CAPACITY);
+        let (control, control_rx) = watch::channel(Control::Run);
+        let (stop, stop_rx) = watch::channel(false);
+        let metrics: Arc<Metrics> = Default::default();
+
+        let (service, watcher, info) = Service::new(
+            config,
+            Some(Arc::new(binding)),
+            service_rx,
+            Some(control_rx),
+            Some(stop_rx),
+            metrics.clone(),
+        );
+
+        let handle = tokio::spawn(
+            async move { service.run().await }.instrument(info_span!("portmapper.service.bound")),
+        );
+
+        Ok(Client {
+            port_mapping: watcher,
+            mapping_info: info,
+            service_tx,
+            metrics,
+            service: Arc::new(ServiceHandle {
+                _abort_on_drop: None,
+                join: Mutex::new(Some(handle)),
+                shutdown_failed: Default::default(),
+                stop: Some(stop),
+                control: Some(control),
+            }),
+        })
+    }
+
+    /// Request a probe to the port mapping protocols.
+    ///
+    /// Returns the [`oneshot::Receiver`] used to obtain the result of the probe.
+    pub fn probe(&self) -> oneshot::Receiver<Result<ProbeOutput, ProbeError>> {
+        let (result_tx, result_rx) = oneshot::channel();
+
+        if let Err(e) = self.service_tx.try_send(Message::Probe { result_tx }) {
+            use mpsc::error::TrySendError::*;
+
+            // recover the sender and return the error there
+            let (result_tx, e) = match e {
+                Full(Message::Probe { result_tx }) => (result_tx, e!(ProbeError::ChannelFull)),
+                Closed(Message::Probe { result_tx }) => (result_tx, e!(ProbeError::ChannelClosed)),
+                Full(_) | Closed(_) => unreachable!("Sent value is a probe."),
+            };
+
+            // sender was just created. If it's dropped we have two send error and are likely
+            // shutting down
+            // NOTE: second Err is infallible match due to being the sent value
+            if let Err(Err(e)) = result_tx.send(Err(e)) {
+                trace!("Failed to request probe: {e}")
+            }
+        }
+        result_rx
+    }
+
+    /// Try to get a mapping for the last local port if there isn't one already.
+    pub fn procure_mapping(&self) {
+        // requester can't really do anything with this error if returned, so we log it
+        if let Err(e) = self.service_tx.try_send(Message::ProcureMapping) {
+            trace!("Failed to request mapping {e}")
+        }
+    }
+
+    /// Update the local port.
+    ///
+    /// If the port changes, this will trigger a port mapping attempt.
+    pub fn update_local_port(&self, local_port: NonZeroU16) {
+        if let Some(control) = self.service.control.as_ref() {
+            // a deactivated bound client has to leave its control state again
+            control.send_replace(Control::Run);
+        }
+        let local_port = Some(local_port);
+        // requester can't really do anything with this error if returned, so we log it
+        if let Err(e) = self
+            .service_tx
+            .try_send(Message::UpdateLocalPort { local_port })
+        {
+            trace!("Failed to update local port {e}")
+        }
+    }
+
+    /// Deactivate port mapping.
+    pub fn deactivate(&self) {
+        // a bound client releases out of band, so a full work queue cannot delay it
+        if let Some(control) = self.service.control.as_ref() {
+            control.send_replace(Control::Deactivate);
+            return;
+        }
+        // requester can't really do anything with this error if returned, so we log it
+        if let Err(e) = self
+            .service_tx
+            .try_send(Message::UpdateLocalPort { local_port: None })
+        {
+            trace!("Failed to deactivate port mapping {e}")
+        }
+    }
+
+    /// Watch the external address for changes in the mappings.
+    pub fn watch_external_address(&self) -> watch::Receiver<Option<SocketAddrV4>> {
+        self.port_mapping.clone()
+    }
+
+    /// Watch what is known about the current mapping.
+    ///
+    /// The slot is cleared as soon as the mapping is being released, so a stale mapping is never
+    /// reported as current.
+    pub fn watch_mapping_info(&self) -> watch::Receiver<Option<MappingInfo>> {
+        self.mapping_info.clone()
+    }
+
+    /// Stops the service of a bound client and releases its mapping.
+    ///
+    /// Returns once the service task and its work have ended. Clones share the same service, so a
+    /// call that arrives while the service is still being torn down waits for the same teardown
+    /// instead of reporting a service that is still running as stopped. If the service does not
+    /// end within its deadline it is aborted and an error is returned; the task is never detached
+    /// and `Ok` is never faked.
+    pub async fn shutdown(&self) -> Result<(), BindingError> {
+        let Some(stop) = self.service.stop.as_ref() else {
+            return Err(e!(BindingError::NotBound));
+        };
+        // a stop is final: no later control write can revive the service
+        stop.send_replace(true);
+
+        // Keep ownership in the slot while awaiting: cancellation of this future must not detach.
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        let mut join = tokio::time::timeout_at(deadline, self.service.join.lock())
+            .await
+            .map_err(|_| e!(BindingError::ShutdownTimeout))?;
+        let Some(handle) = join.as_mut() else {
+            return if self
+                .service
+                .shutdown_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(e!(BindingError::ShutdownTimeout))
+            } else {
+                Ok(())
+            };
+        };
+
+        match tokio::time::timeout_at(deadline, &mut *handle).await {
+            Ok(Ok(())) => {
+                join.take();
+                if self
+                    .service
+                    .shutdown_failed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    Err(e!(BindingError::ShutdownTimeout))
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(Err(err)) => {
+                debug!("the port mapping service ended with {err}");
+                join.take();
+                self.service
+                    .shutdown_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e!(BindingError::ShutdownTimeout))
+            }
+            Err(_) => {
+                handle.abort();
+                self.service
+                    .shutdown_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(e!(BindingError::ShutdownTimeout))
+            }
+        }
+    }
+
+    /// Returns the metrics collected by the service.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+}
+
+/// Port mapping protocol information obtained during a probe.
+#[derive(Debug)]
+struct Probe {
+    /// When was the probe last updated.
+    last_probe: Instant,
+    /// The last [`upnp::Gateway`] and when was it last seen.
+    last_upnp_gateway_addr: Option<(upnp::Gateway, Instant)>,
+    /// Last time PCP was seen.
+    last_pcp: Option<Instant>,
+    /// Last time NAT-PMP was seen.
+    last_nat_pmp: Option<Instant>,
+}
+
+impl Probe {
+    /// An empty probe set to `now`.
+    fn empty() -> Self {
+        Self {
+            last_probe: Instant::now(),
+            last_upnp_gateway_addr: None,
+            last_pcp: None,
+            last_nat_pmp: None,
+        }
+    }
+    /// Create a new probe based on a previous output.
+    async fn from_output(
+        config: Config,
+        output: ProbeOutput,
+        local_ip: Ipv4Addr,
+        gateway: Ipv4Addr,
+        bound: Option<Arc<GatewayBinding>>,
+        metrics: Arc<Metrics>,
+    ) -> Probe {
+        let ProbeOutput { upnp, pcp, nat_pmp } = output;
+        let Config {
+            enable_upnp,
+            enable_pcp,
+            enable_nat_pmp,
+            protocol: _,
+        } = config;
+        let mut upnp_probing_task = util::MaybeFuture {
+            inner: (enable_upnp && !upnp).then(|| {
+                let metrics = metrics.clone();
+                let bound = bound.clone();
+                Box::pin(async move {
+                    upnp::probe_available(&metrics, bound.as_deref())
+                        .await
+                        .map(|addr| (addr, Instant::now()))
+                })
+            }),
+        };
+
+        let mut pcp_probing_task = util::MaybeFuture {
+            inner: (enable_pcp && !pcp).then(|| {
+                let metrics = metrics.clone();
+                let bound = bound.clone();
+                Box::pin(async move {
+                    metrics.pcp_probes.inc();
+                    pcp::probe_available(local_ip, gateway, bound.as_deref())
+                        .await
+                        .then(Instant::now)
+                })
+            }),
+        };
+
+        let mut nat_pmp_probing_task = util::MaybeFuture {
+            inner: (enable_nat_pmp && !nat_pmp).then(|| {
+                let bound = bound.clone();
+                Box::pin(async move {
+                    nat_pmp::probe_available(local_ip, gateway, bound.as_deref())
+                        .await
+                        .then(Instant::now)
+                })
+            }),
+        };
+
+        if upnp_probing_task.inner.is_some() {
+            metrics.upnp_probes.inc();
+        }
+
+        let mut upnp_done = upnp_probing_task.inner.is_none();
+        let mut pcp_done = pcp_probing_task.inner.is_none();
+        let mut nat_pmp_done = nat_pmp_probing_task.inner.is_none();
+
+        let mut probe = Probe::empty();
+
+        while !upnp_done || !pcp_done || !nat_pmp_done {
+            tokio::select! {
+                last_upnp_gateway_addr = &mut upnp_probing_task, if !upnp_done => {
+                    trace!("tick: upnp probe ready");
+                    probe.last_upnp_gateway_addr = last_upnp_gateway_addr;
+                    upnp_done = true;
+                },
+                last_nat_pmp = &mut nat_pmp_probing_task, if !nat_pmp_done => {
+                    trace!("tick: nat_pmp probe ready");
+                    probe.last_nat_pmp = last_nat_pmp;
+                    nat_pmp_done = true;
+                },
+                last_pcp = &mut pcp_probing_task, if !pcp_done => {
+                    trace!("tick: pcp probe ready");
+                    probe.last_pcp = last_pcp;
+                    pcp_done = true;
+                },
+            }
+        }
+
+        probe
+    }
+
+    /// Returns a [`ProbeOutput`] indicating which services can be considered available.
+    fn output(&self) -> ProbeOutput {
+        let now = Instant::now();
+
+        // check if the last UPnP gateway is valid
+        let upnp = self
+            .last_upnp_gateway_addr
+            .as_ref()
+            .map(|(_gateway_addr, last_probed)| *last_probed + AVAILABILITY_TRUST_DURATION > now)
+            .unwrap_or_default();
+
+        let pcp = self
+            .last_pcp
+            .as_ref()
+            .map(|last_probed| *last_probed + AVAILABILITY_TRUST_DURATION > now)
+            .unwrap_or_default();
+
+        let nat_pmp = self
+            .last_nat_pmp
+            .as_ref()
+            .map(|last_probed| *last_probed + AVAILABILITY_TRUST_DURATION > now)
+            .unwrap_or_default();
+
+        ProbeOutput { upnp, pcp, nat_pmp }
+    }
+
+    /// Updates a probe with the `Some` values of another probe that is _assumed_ newer.
+    fn update(&mut self, probe: Probe, metrics: &Arc<Metrics>) {
+        let Probe {
+            last_probe,
+            last_upnp_gateway_addr,
+            last_pcp,
+            last_nat_pmp,
+        } = probe;
+        if last_upnp_gateway_addr.is_some() {
+            metrics.upnp_available.inc();
+            let new_gateway = last_upnp_gateway_addr
+                .as_ref()
+                .map(|(addr, _last_seen)| addr);
+            let old_gateway = self
+                .last_upnp_gateway_addr
+                .as_ref()
+                .map(|(addr, _last_seen)| addr);
+            if new_gateway != old_gateway {
+                metrics.upnp_gateway_updated.inc();
+                debug!(
+                    "upnp gateway changed {:?} -> {:?}",
+                    old_gateway
+                        .map(|gw| gw.to_string())
+                        .unwrap_or("None".into()),
+                    new_gateway
+                        .map(|gw| gw.to_string())
+                        .unwrap_or("None".into())
+                )
+            };
+            self.last_upnp_gateway_addr = last_upnp_gateway_addr;
+        }
+        if last_pcp.is_some() {
+            metrics.pcp_available.inc();
+            self.last_pcp = last_pcp;
+        }
+        if last_nat_pmp.is_some() {
+            self.last_nat_pmp = last_nat_pmp;
+        }
+
+        self.last_probe = last_probe;
+    }
+}
+
+// mainly to make clippy happy
+type ProbeResult = Result<ProbeOutput, ProbeError>;
+
+/// Which protocol a mapping task should use.
+// the UPnP variant lives for one mapping attempt only
+#[allow(clippy::large_enum_variant)]
+enum Strategy {
+    /// PCP.
+    Pcp,
+    /// NAT-PMP.
+    NatPmp,
+    /// UPnP, with the gateway and external port to prefer.
+    Upnp {
+        gateway: Option<upnp::Gateway>,
+        external_port: Option<NonZeroU16>,
+    },
+}
+
+/// A port mapping client.
+#[derive(derive_more::Debug)]
+pub struct Service {
+    config: Config,
+    /// Trusted egress of a bound client. It never changes while the client exists.
+    bound: Option<Arc<GatewayBinding>>,
+    /// Local port to map.
+    local_port: Option<NonZeroU16>,
+    /// Channel over which the service is informed of messages.
+    ///
+    /// The service will stop when all senders are gone.
+    rx: mpsc::Receiver<Message>,
+    /// Out-of-band control of a bound client.
+    control: Option<watch::Receiver<Control>>,
+    /// Monotonic stop flag of a bound client.
+    stop: Option<watch::Receiver<bool>>,
+    /// Currently active mapping.
+    current_mapping: CurrentMapping,
+    /// The most recent mapping details, kept for subscribers.
+    info_tx: watch::Sender<Option<MappingInfo>>,
+    /// Last updated probe.
+    full_probe: Probe,
+    /// Task attempting to get a port mapping.
+    ///
+    /// This task will be cancelled if a request to set the local port arrives before it's
+    /// finished.
+    mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
+    /// Local port the in-flight mapping task was started for.
+    mapping_task_port: Option<NonZeroU16>,
+    /// Task probing the necessary protocols.
+    ///
+    /// Requests for a probe that arrive while this task is still in progress will receive the same
+    /// result.
+    probing_task: Option<(AbortOnDropHandle<Probe>, Vec<oneshot::Sender<ProbeResult>>)>,
+    /// Description registered with UPnP.
+    #[debug(skip)]
+    description: String,
+    metrics: Arc<Metrics>,
+}
+
+impl Service {
+    fn new(
+        config: Config,
+        bound: Option<Arc<GatewayBinding>>,
+        rx: mpsc::Receiver<Message>,
+        control: Option<watch::Receiver<Control>>,
+        stop: Option<watch::Receiver<bool>>,
+        metrics: Arc<Metrics>,
+    ) -> (
+        Self,
+        watch::Receiver<Option<SocketAddrV4>>,
+        watch::Receiver<Option<MappingInfo>>,
+    ) {
+        let (current_mapping, watcher) = CurrentMapping::new(metrics.clone());
+        let (info_tx, info) = watch::channel(None);
+        let mut full_probe = Probe::empty();
+        if let Some(in_the_past) = full_probe
+            .last_probe
+            .checked_sub(AVAILABILITY_TRUST_DURATION)
+        {
+            // we want to do a first full probe, so set is as expired on start-up
+            full_probe.last_probe = in_the_past;
+        }
+        // a bound client tags its UPnP entries, so it never touches an entry of another client
+        let description = if bound.is_some() {
+            upnp::ownership_tag()
+        } else {
+            upnp::PORT_MAPPING_DESCRIPTION.to_string()
+        };
+        let service = Service {
+            config,
+            bound,
+            local_port: None,
+            rx,
+            control,
+            stop,
+            current_mapping,
+            info_tx,
+            full_probe,
+            mapping_task: None,
+            mapping_task_port: None,
+            probing_task: None,
+            description,
+            metrics,
+        };
+
+        (service, watcher, info)
+    }
+
+    /// Clears the current mapping and releases it before `deadline`.
+    async fn invalidate_mapping(&mut self, deadline: Instant) {
+        // the published facts go first: nobody may act on a mapping that is being released
+        self.info_tx.send_replace(None);
+        let bound = self.bound.clone();
+        if let Some(old_mapping) = self.current_mapping.update(None) {
+            match tokio::time::timeout_at(deadline.into(), old_mapping.release(bound.as_deref()))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!("failed to release mapping {e}"),
+                Err(_) => debug!("timed out releasing mapping"),
+            }
+        }
+    }
+
+    /// Releases a mapping that will not be used, with a deadline.
+    ///
+    /// Such a mapping already exists on the gateway, so it is released instead of leaking there
+    /// until its lease runs out.
+    async fn release_discarded(&self, mapping: mapping::Mapping) {
+        let bound = self.bound.clone();
+        match tokio::time::timeout(RELEASE_TIMEOUT, mapping.release(bound.as_deref())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!("failed to release an unused mapping {e}"),
+            Err(_) => debug!("timed out releasing an unused mapping"),
+        }
+    }
+
+    async fn run(mut self) {
+        debug!("portmap starting");
+        loop {
+            tokio::select! {
+                // control comes first, so a full work queue or a busy service cannot delay it
+                biased;
+                stopped = wait_stop(&mut self.stop) => {
+                    if stopped {
+                        trace!("tick: stop");
+                        break;
+                    }
+                }
+                control = wait_control(&mut self.control) => {
+                    trace!("tick: control {control:?}");
+                    match control {
+                        Some(Control::Deactivate) => self.update_local_port(None).await,
+                        Some(Control::Run) => {}
+                        // every client is gone, so there is nothing left to do
+                        None => break,
+                    }
+                }
+                msg = self.rx.recv() => {
+                    trace!("tick: msg {msg:?}");
+                    match msg {
+                        Some(msg) => {
+                            self.handle_msg(msg).await;
+                        },
+                        None => {
+                            debug!("portmap service channel dropped. Likely shutting down.");
+                            break;
+                        }
+                    }
+                }
+                mapping_result = util::MaybeFuture{ inner: self.mapping_task.as_mut() } => {
+                    trace!("tick: mapping ready");
+                    // regardless of outcome, the task is finished, clear it
+                    self.mapping_task = None;
+                    // there isn't really a way to react to a join error here. Flatten it to make
+                    // it easier to work with
+                    self.on_mapping_result(mapping_result).await;
+                }
+                probe_result = util::MaybeFuture{ inner: self.probing_task.as_mut().map(|(fut, _rec)| fut) } => {
+                    trace!("tick: probe ready");
+                    // retrieve the receivers and clear the task
+                    let receivers = self.probing_task.take().expect("is some").1;
+                    let probe_result = probe_result.map_err(|e| e!(ProbeError::Join { is_panic: e.is_panic(), is_cancelled: e.is_cancelled() }));
+                    self.on_probe_result(probe_result, receivers);
+                }
+                Some(event) = self.current_mapping.next() => {
+                    trace!("tick: mapping event {event:?}");
+                    match event {
+                        current_mapping::Event::Renew { external_ip, external_port } => {
+                            self.renew_mapping(external_ip, external_port);
+                        },
+                        current_mapping::Event::Expired { external_ip, external_port } => {
+                            // the mapping is gone, so the published facts are gone too
+                            self.info_tx.send_replace(None);
+                            self.get_mapping(Some((external_ip, external_port)));
+                        },
+                    }
+                }
+            }
+        }
+        self.shutdown().await;
+    }
+
+    /// Ends the service for good.
+    ///
+    /// The published facts are cleared first, then the work tasks are cancelled and awaited, and
+    /// only then is the mapping released. All three steps share one deadline, so the teardown
+    /// cannot outlast [`SHUTDOWN_TIMEOUT`]. All request sockets are dropped when their futures end,
+    /// which is before this returns.
+    async fn shutdown(mut self) {
+        let deadline = Instant::now() + TEARDOWN_BUDGET;
+        self.info_tx.send_replace(None);
+
+        if let Some(task) = self.mapping_task.take() {
+            task.abort_handle().abort();
+            if let Ok(Ok(Ok(mapping))) = tokio::time::timeout_at(deadline.into(), task).await {
+                let _ = tokio::time::timeout_at(
+                    deadline.into(),
+                    mapping.release(self.bound.as_deref()),
+                )
+                .await;
+            }
+        }
+
+        if let Some((task, waiters)) = self.probing_task.take() {
+            task.abort_handle().abort();
+            let _ = tokio::time::timeout_at(deadline.into(), task).await;
+            for tx in waiters {
+                let _ = tx.send(Err(e!(ProbeError::ChannelClosed)));
+            }
+        }
+
+        self.invalidate_mapping(deadline).await;
+    }
+
+    fn on_probe_result(
+        &mut self,
+        result: Result<Probe, ProbeError>,
+        receivers: Vec<oneshot::Sender<ProbeResult>>,
+    ) {
+        let result = result.map(|probe| {
+            self.full_probe.update(probe, &self.metrics);
+            // TODO(@divma): the gateway of the current mapping could have changed. Tailscale
+            // still assumes the current mapping is valid/active and will return it even after
+            // this
+            let output = self.full_probe.output();
+            trace!(?output, "probe output");
+            output
+        });
+        for tx in receivers {
+            // ignore the error. If the receiver is no longer there we don't really care
+            let _ = tx.send(result.clone());
+        }
+    }
+
+    async fn on_mapping_result(
+        &mut self,
+        result: Result<Result<mapping::Mapping, mapping::Error>, tokio::task::JoinError>,
+    ) {
+        // a result of a task that was started for an older local port is not a fact of the current
+        // generation, so it is not published
+        let port = self.mapping_task_port.take();
+        match result {
+            Ok(Ok(mapping)) if port == self.local_port => {
+                self.info_tx.send_replace(Some(mapping.info()));
+                self.current_mapping.update(Some(mapping));
+            }
+            Ok(Ok(mapping)) => {
+                debug!("releasing a mapping that was created for an older local port");
+                self.release_discarded(mapping).await;
+            }
+            Ok(Err(e)) => {
+                debug!("failed to get a port mapping {e}");
+                self.metrics.mapping_failures.inc();
+            }
+            Err(e) => {
+                debug!("failed to get a port mapping {e}");
+                self.metrics.mapping_failures.inc();
+            }
+        }
+    }
+
+    /// Renews the current mapping, keeping its external address when the protocol can.
+    fn renew_mapping(&mut self, external_ip: Ipv4Addr, external_port: NonZeroU16) {
+        let Some(current) = self.current_mapping.current().cloned() else {
+            // there is nothing to renew, so ask for a mapping again
+            return self.get_mapping(Some((external_ip, external_port)));
+        };
+        let Some(local_port) = self.local_port else {
+            return;
+        };
+        if self
+            .mapping_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            trace!("mapping task already in flight, skipping renewal");
+            return;
+        }
+
+        self.metrics.mapping_attempts.inc();
+        let bound = self.bound.clone();
+        self.mapping_task_port = Some(local_port);
+        self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                tokio::time::timeout(OPERATION_TIMEOUT, current.renew(bound.as_deref()))
+                    .await
+                    .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
+            }
+            .instrument(info_span!("portmap.renew")),
+        )));
+    }
+
+    async fn handle_msg(&mut self, msg: Message) {
+        match msg {
+            Message::ProcureMapping => self.update_local_port(self.local_port).await,
+            Message::UpdateLocalPort { local_port } => self.update_local_port(local_port).await,
+            Message::Probe { result_tx } => self.probe_request(result_tx),
+        }
+    }
+
+    /// Updates the local port of the port mapping service.
+    ///
+    /// If the port changed, any port mapping task is cancelled. If the new port is some, it will
+    /// start a new port mapping task.
+    async fn update_local_port(&mut self, local_port: Option<NonZeroU16>) {
+        // ignore requests to update the local port in a way that does not produce a change
+        if local_port != self.local_port {
+            self.metrics.local_port_updates.inc();
+            let old_port = std::mem::replace(&mut self.local_port, local_port);
+
+            // clear the current mapping task if any
+            let dropped_task = self.mapping_task.take();
+            self.mapping_task_port = None;
+
+            match dropped_task {
+                // a task that had already finished created a mapping, so that mapping is released
+                // instead of being left on the gateway
+                Some(task) if task.is_finished() => {
+                    if let Ok(Ok(mapping)) = task.await {
+                        self.release_discarded(mapping).await;
+                    }
+                }
+                Some(_) => debug!(
+                    "canceled mapping task due to local port update. Old: {:?} New: {:?}",
+                    old_port, self.local_port
+                ),
+                None => {}
+            }
+
+            // get the current external port if any to try to get it again
+            let external_addr = self.current_mapping.external();
+
+            // since the port has changed, the current mapping is no longer valid and should be
+            // released
+
+            if external_addr.is_some() {
+                self.invalidate_mapping(Instant::now() + RELEASE_TIMEOUT)
+                    .await;
+            }
+
+            // start a new mapping task to account for the new port if necessary
+            self.get_mapping(external_addr);
+        } else if self.current_mapping.external().is_none() {
+            // if the local port has not changed, but there is no active mapping try to get one
+            self.get_mapping(None)
+        }
+    }
+
+    /// Gets the local ip and gateway the service may use.
+    ///
+    /// A bound client answers from its own context and never looks at the default route.
+    fn ip_and_gateway(&self) -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
+        if let Some(binding) = self.bound.as_deref() {
+            return Ok((binding.local_addr, binding.gateway_addr));
+        }
+        home_router()
+    }
+
+    fn get_mapping(&mut self, external_addr: Option<(Ipv4Addr, NonZeroU16)>) {
+        let Some(local_port) = self.local_port else {
+            return;
+        };
+        if self
+            .mapping_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            // a task is already looking for a mapping, so do not start a second one
+            trace!("mapping task already in flight");
+            return;
+        }
+
+        let (local_ip, gateway) = match self.ip_and_gateway() {
+            Ok(ip_and_gw) => ip_and_gw,
+            Err(e) => return debug!("can't get mapping: {e}"),
+        };
+
+        let ProbeOutput { upnp, pcp, nat_pmp } = self.full_probe.output();
+
+        debug!("getting a port mapping for {local_ip}:{local_port} -> {external_addr:?}");
+        let recently_probed =
+            self.full_probe.last_probe + UNAVAILABILITY_TRUST_DURATION > Instant::now();
+        let protocol = self.config.protocol;
+        // strategy:
+        // 1. check the available services and prefer pcp, then nat_pmp then upnp since it's
+        //    the most unreliable, but possibly the most deployed one
+        // 2. if no service was available, fallback to upnp if enabled, followed by pcp and
+        //    nat_pmp
+        let strategy = if pcp {
+            // try pcp if available first
+            Strategy::Pcp
+        } else if nat_pmp {
+            // next nat_pmp if available
+            Strategy::NatPmp
+        } else if upnp || self.config.enable_upnp {
+            // next upnp if available or enabled
+            Strategy::Upnp {
+                gateway: self
+                    .full_probe
+                    .last_upnp_gateway_addr
+                    .as_ref()
+                    .map(|(gateway, _last_seen)| gateway.clone()),
+                external_port: external_addr.map(|(_addr, port)| port),
+            }
+        } else if !recently_probed && self.config.enable_pcp {
+            // if no service is available and the default fallback (upnp) is disabled, try pcp
+            // first
+            Strategy::Pcp
+        } else if !recently_probed && self.config.enable_nat_pmp {
+            // finally try nat_pmp if enabled
+            Strategy::NatPmp
+        } else {
+            // give up
+            return;
+        };
+
+        self.metrics.mapping_attempts.inc();
+        let bound = self.bound.clone();
+        let description = self.description.clone();
+        self.mapping_task_port = Some(local_port);
+        self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                let mapping = async {
+                    match strategy {
+                        Strategy::Pcp => {
+                            mapping::Mapping::new_pcp(
+                                protocol,
+                                local_ip,
+                                local_port,
+                                gateway,
+                                external_addr,
+                                bound.as_deref(),
+                            )
+                            .await
+                        }
+                        Strategy::NatPmp => {
+                            mapping::Mapping::new_nat_pmp(
+                                protocol,
+                                local_ip,
+                                local_port,
+                                gateway,
+                                external_addr,
+                                bound.as_deref(),
+                            )
+                            .await
+                        }
+                        Strategy::Upnp {
+                            gateway,
+                            external_port,
+                        } => {
+                            mapping::Mapping::new_upnp(
+                                protocol,
+                                local_ip,
+                                local_port,
+                                gateway,
+                                external_port,
+                                bound.as_deref(),
+                                &description,
+                            )
+                            .await
+                        }
+                    }
+                };
+                tokio::time::timeout(OPERATION_TIMEOUT, mapping)
+                    .await
+                    .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
+            }
+            .instrument(info_span!("portmap.mapping")),
+        )));
+    }
+
+    /// Handles a probe request.
+    ///
+    /// If there is a task getting a probe, the receiver will be added with any other waiting for a
+    /// result. If no probe is underway, a result can be returned immediately if it's still
+    /// considered valid. Otherwise, a new probe task will be started.
+    fn probe_request(&mut self, result_tx: oneshot::Sender<Result<ProbeOutput, ProbeError>>) {
+        match self.probing_task.as_mut() {
+            Some((_task_handle, receivers)) => {
+                if receivers.len() >= MAX_PROBE_WAITERS {
+                    // do not let waiters pile up behind one slow probe
+                    let _ = result_tx.send(Err(e!(ProbeError::ChannelFull)));
+                } else {
+                    receivers.push(result_tx);
+                }
+            }
+            None => {
+                let probe_output = self.full_probe.output();
+                if probe_output.all_available() {
+                    // we don't care if the requester is no longer there
+                    let _ = result_tx.send(Ok(probe_output));
+                } else {
+                    self.metrics.probes_started.inc();
+
+                    let (local_ip, gateway) = match self.ip_and_gateway() {
+                        Ok(ip_and_gw) => ip_and_gw,
+                        Err(e) => {
+                            // there is no guarantee this will be displayed, so log it anyway
+                            debug!("could not start probe: {e}");
+                            let _ = result_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    let config = self.config.clone();
+                    let metrics = self.metrics.clone();
+                    let bound = self.bound.clone();
+                    let handle = tokio::spawn(
+                        async move {
+                            Probe::from_output(
+                                config,
+                                probe_output,
+                                local_ip,
+                                gateway,
+                                bound,
+                                metrics,
+                            )
+                            .await
+                        }
+                        .instrument(info_span!("portmapper.probe")),
+                    );
+                    let receivers = vec![result_tx];
+                    self.probing_task = Some((AbortOnDropHandle::new(handle), receivers));
+                }
+            }
+        }
+    }
+}
+
+/// Resolves to `true` once the service is asked to stop.
+///
+/// A stop is final: it is a separate flag and not a value of [`Control`], so no later control write
+/// can revive the service.
+async fn wait_stop(stop: &mut Option<watch::Receiver<bool>>) -> bool {
+    let Some(stop) = stop else {
+        // unbound clients have no stop flag and end through their message channel
+        return std::future::pending().await;
+    };
+    // a stop is final, so it wins even if it was set while the service was busy
+    if *stop.borrow_and_update() {
+        return true;
+    }
+    if stop.changed().await.is_err() {
+        // every client is gone, so there is nothing left to do
+        return true;
+    }
+    *stop.borrow_and_update()
+}
+
+/// Resolves to the next out-of-band control message of a bound client, or [`None`] when every
+/// client is gone.
+async fn wait_control(control: &mut Option<watch::Receiver<Control>>) -> Option<Control> {
+    let Some(control) = control else {
+        // unbound clients have no control channel and end through their message channel
+        return std::future::pending().await;
+    };
+    // only a change moves the service, so every control value is handled exactly once
+    if control.changed().await.is_err() {
+        // every client is gone, so there is nothing left to do
+        return None;
+    }
+    Some(*control.borrow_and_update())
+}
+
+/// Gets the local ip and gateway address of the default route.
+fn home_router() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
+    let Some(HomeRouter { gateway, my_ip }) = HomeRouter::new() else {
+        return Err(e!(ProbeError::NoGateway));
+    };
+
+    let local_ip = match my_ip {
+        Some(std::net::IpAddr::V4(ip))
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() =>
+        {
+            ip
+        }
+        other => {
+            debug!("no address suitable for port mapping found ({other:?}), using localhost");
+            Ipv4Addr::LOCALHOST
+        }
+    };
+
+    let std::net::IpAddr::V4(gateway) = gateway else {
+        return Err(e!(ProbeError::Ipv6Gateway));
+    };
+
+    Ok((local_ip, gateway))
+}

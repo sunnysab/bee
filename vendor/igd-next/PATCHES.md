@@ -112,3 +112,16 @@ skip 逻辑。
 - HTTP/XML fixture 只验证客户端绑定/过滤，**不是**真实受控网关映射样例，也不证明 NAT 可达、续租或释放。
 - 未接入生产依赖：`portmapper` 仍依赖其自身的 `igd-next`；Mesh 运行时尚未使用本补丁。
 - 后续升级 `igd-next` 时需重评；上游无此字段，增加公开结构体字段属于 API 增补，完整字面量调用者需要更新。
+
+## 增量：`GatewayBinding::validate` 开放为 `pub`
+
+`vendor/portmapper` 的 bound 客户端必须在创建任何 socket 之前拒绝非法绑定，因此需要留在这个
+类型上做校验，而不是在调用方复刻一份规则：
+
+- `src/common/options.rs`：`GatewayBinding::validate` 由 `pub(crate)` 改为 `pub`，文档注明“供调用方
+  在任何 I/O 之前拒绝绑定”。校验规则、错误信息和行为完全不变。
+- 这是相对 e76e63a 快照的唯一增量（e76e63a 的 40 个库测试、Clippy 与 audit 结论仍然对应那个快照）；
+  不涉及 `Cargo.toml.orig`、协议编解码或现有 SSDP/HTTP 绑定逻辑，也没有新增公开类型或字段。
+- `vendor/portmapper` 改为 `path = "../igd-next"` 并复用该绑定类型；`portmapper` 侧的改动与其
+  验证状态以该目录自己的 `PATCHES.md` 为准，本轮未在此重新跑测试。
+
