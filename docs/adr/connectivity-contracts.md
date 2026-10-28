@@ -34,7 +34,7 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 
 - 命令通道固定 `CONNECTIVITY_CMD_QUEUE = 8`；结果走 latest-value 单槽 `ConnectivitySnapshot`（`watch`），不排队，避免队列满时丢 invalidate。
 - 每次写入携带 `epoch`/`generation`，迟到结果按值拒绝；取消/disable 走独立高优先信号，不排在命令队列后面。
-- 关闭顺序：Node 先撤发布/公告资格，再停后台 worker；不清理健康 Session。
+- 关闭顺序：Node 先撤发布/公告资格，再停后台 worker；不清理健康 Session。映射关闭现返回不借用 Node 的拥有式 Future，等待 SDK 回收时同 Node 仍可 poll/收发；成功标志仅属于本 slot，取消保留原 Client/JoinHandle，见[并行业务关闭证据](../evidence/connectivity/node-mapping-stop/result.json)。
 - 库内部限额与退出已分别通过 [mainline actor](../evidence/connectivity/actor-lifecycle/result.json)、[portmapper](../evidence/connectivity/portmapper-bound/result.json) 限定验收：strict actor 工作队列 8、控制队列 4、活动目标 4、每目标等待者 4、结果通道 64；portmapper 工作队列/等待者各 8、释放 3s、总关闭 5s。宿主命令/快照与迟到代次的组合测试仍待完成，库通过不是宿主通过。
 - 至多 1 个主动查询（`MAX_ACTIVE_LOOKUPS = 1`），双 key 共用该预算；hint 拨号复用既有 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`，并追加每网段/每 Network 上限。
 - 周期性查询与后台上限在审计后冻结；地址过滤拒绝 loopback/私有/保留/组播/本机地址并限速，杜绝内网扫描面；私有 testnet fixture 需显式授权。
@@ -92,7 +92,7 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 2. IGD 已固定为 `igd-next 0.18.0` 并补足受控传输绑定，保留原始失败。见[IGD 证据](../evidence/connectivity/igd-binding/result.json)；历史 `0.17.1 collect` 缺口不是仍待授权的请求。
 3. mainline 永久 client-only、查询/缓存/传输及 actor 取消/退出已分别验收，原失败保留。可选 `connectivity-dht` 后端已入主线；4 个私有 testnet 用例和 1 个 KRPC 发包前过滤用例通过，见[后端证据](../evidence/connectivity/dht-adapter/result.json)。其阻塞 API 只能在后台使用，不能放进 `Node::poll`；这不是公网或完整 D3 Gate。
 4. tag11 策略与 checkpoint 已通过 34 个相关用例，见[M8 证据](../evidence/connectivity/policy/result.json)。保护秘密文件、原子轮换和固定向量已通过 6 个用例，见[秘密文件证据](../evidence/connectivity/secret/result.json)。两者不等于宿主已消费策略或完成双 key 后台调度。
-5. 首次发现地址认证入口已验收，跨 DHT→保护凭据→认证的组合实验仍待验；可信种子加载、预算及后台周期尚未收口。
+5. 首次发现地址认证入口及[跨 DHT→保护记录→可信身份→业务](../evidence/connectivity/join-component/result.json)的组件实验已验收；持续后台正在收口取消、旧代与候选消费，不把初验通过写成完整 JOIN。Node 自动映射/M8 门禁和[真实隔离网关](../evidence/connectivity/node-mapping/result.json)已过限定验收；daemon 配置、网络变化与完整矩阵仍未通过。
 6. `refactor/tokio-runtime` 仍无可合流的新提交；作者未提交 WIP 不得接管或称为已合入。已读实现保留同步 `Node::poll`、协议独占所有者并提供现有 Tokio Handle，但最终接口、任务归属/取消/退出与合流验证仍属 `d0-runtime`。
 
 ## Alternatives considered
@@ -100,6 +100,8 @@ Status: partially implemented —— 已验收依赖适配、M8、秘密文件�
 - 事件队列 + 可丢 invalidate：可保留事件顺序，但队满必丢关键失效且难判新鲜度；改用 latest-value 单槽快照，牺牲中间态换取"永不丢最终状态"。
 - 签名 M8 策略 vs 仅本地开关：仅本地开关实现最小，但 managed 网络无法表达统一策略、也无法审计"谁允许公告"；选 M8 动作，代价是恢复面同步扩展。
 - 旧 key 持久化 vs 内存限定窗口：持久化能在重启后继续应答旧 key，但会延长旧密钥暴露窗口并新增第二份秘密文件；选内存限定窗口，重启即停止旧 key。
+- M8 提交 pending 不等于确认撤权：一律永久 stop 会让普通持久化提交停掉映射；保留旧发布资格又不能表达暂时未确认。选择清观测/发布并推进代次，仅保留此前确认允许、当前成员未过期的已拥有 lease；新建仍需健康确认，当前确认 deny/过期/不可用不能被旧路由投影遮住。PERMANENT 成员下 lease 可持续维护，但不因此获得发布或可达资格。
+- 清理 Future 不借 Node：持 `&mut Node` 等关闭会妨碍同 Node 业务 poll；另包 `Arc<Mutex<Node>>` 会破坏独占协议所有者。选择拥有 Client clone 与本 slot 完成标志的 Future，成功后下一 tick/enable reap，取消仍可重试。
 
 ## Acceptance criteria
 
