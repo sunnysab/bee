@@ -1,0 +1,67 @@
+# ADR：端口映射（Port Mapping）
+
+Status: proposed —— D0 BLOCKED（本地基线 PASS；`portmapper` 属适配缺口待验证，整体 D0 因 `mainline` 严格客户端缺失而阻塞）
+
+本 ADR 记录已批准原则与待验证的适配问题，不冻结可实现接口。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；尚未编译映射依赖或运行网关实验。建议数值均待 D0 冻结。
+
+## Problem
+
+现有 Node 没有任何公网端口映射能力：workspace 依赖树中无 `portmapper`、无 NAT-PMP/PCP/UPnP 实现（`Cargo.toml`、`crates/mesh-core/Cargo.toml`、`apps/mesh-lab/Cargo.toml`）。STUN 已确立"只观测、绝不作为目的地址"的范式（`apps/mesh-lab/src/stun.rs`），但网关侧没有对应能力：
+
+- 现有 STUN 已有独立的本机外部地址观测表，但没有网关映射的来源、所有权及生命周期信息；不能用需要 peer 上下文的 `transport::Candidate` 代替本机映射记录。
+- `configured` 保存可信本地配置的对端地址；不能把网关返回的本机映射或公共 DHT 提示写进去。
+- `poll` 是同步驱动，不使用 Tokio 作为业务运行时；映射库的异步操作必须在后台执行，不能让 `poll` 等待网络。
+
+## 依赖审计结论（适配缺口）
+
+候选 `portmapper` 0.20.0（MIT OR Apache-2.0，`rust-version = "1.91"`）源码审计：
+
+- `Config` 只有 `enable_upnp`/`enable_pcp`/`enable_nat_pmp`/`protocol`，不能注入接口、网关或本地地址；`ip_and_gateway()` 依赖 `HomeRouter::new()` 选择网关，所以当前只能表达"单默认网关"。
+- `Client` 只暴露 `probe()`、`procure_mapping()`、`update_local_port(NonZeroU16)`、`deactivate()` 与 `Option<SocketAddrV4>` 的 watch；没有租期、所用协议、释放确认、按请求的失败分类。
+- `on_probe_result` 留有 TODO：网关变化后当前 mapping 仍被视为有效/活动（Tailscale 同样假设）。
+- UPnP 仅用一层手动 1s 超时包住 `igd_next` 搜索（`src/upnp.rs`，注释说明 `igd_next` 不遵守传入超时）；URL/重定向/响应体限制在 `igd-next` 内部，本轮未审计。**既不断言已确认漏洞，也不断言安全。**
+- 租期在库内固定（UPnP 申请 2h、PMP 假设 1h 半程），调用方无租期回调。
+
+这些是**适配缺口**，不等于每一项都必须改库：原方案允许单默认网关限制（其余明确拒绝）、外部观察与失效（STUN/独立探测）、关闭时尽力释放（不要求库承诺释放成功），固定 2h 租期本身也不否定失败有界。
+
+待验证的是：**受控出口限制 + 生命周期封装（本地租期估计、外部重新验证、`deactivate` 与尽力释放、超时分类）能否补齐到可验收程度；补不了才阻塞。** 本 ADR 不进入实现，是因 D0 整体被 `mainline` 严格客户端缺失硬阻塞（见 [公共 DHT 发现 ADR](public-dht-discovery.md)）且上述补齐尚未验证；解锁路径见实施说明 §6（上游小型补丁、另选依赖或缩小范围）；不 fork、不降级要求。
+
+## Decision（原则，已批准）
+
+1. **映射结果是本机观测。** 它不是 remote candidate、不是可达性证明、不是 membership、不是 relay 权限。没有真实 peer 上下文时写入独立本机观测表（键拟 `(socket, local_addr, family, protocol, gateway)`，字段拟含 external tuple、租约截止、协议、错误分类）；**不强行写入** `transport::Candidate`/rebind 的 `observed_external_addr`，也不改 `transport.rs` 类型与 22 字节 hint 编码。
+2. **观测永不作拨号目标。** 不写 `configured`，不因映射成功改变任何 validated path；`endpoint()` 选择逻辑不动。这与 `stun.rs` 的既有语义一致。
+3. **单 IPv4 网关闭环。** 网关/出口不唯一或不一致时拒绝（计划错误码 `PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射；native 部署保持静态白名单（`NativePermit::check_peer`），动态映射在 native 返回明确错误，不放宽 permit。
+4. **生命周期以适配为主，不自研协议。** 续租与协议探测优先由库负责；未从 API 取得的协议和租期必须标为未知，不能把探测支持的协议当作实际所用协议，也不能把本地重验证期限冒充网关租期。外部验证、本地失效与网络变更处理由宿主补充；关闭时调用 `deactivate` 并在限定时间内尽力释放，不承诺释放成功；`SIGKILL` 后依赖网关实际租约，重启必须重新确认。
+5. **门闩：默认关闭。** `compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止公共外网操作；但显式 fixture 授权的隔离网关必须可测（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"，fixture 授权不覆盖公共地址与生产许可）。M8 的策略动作若需要新增，必须独立 ABI/恢复 ADR 批准后实现；治理扩展未完成的 managed 模式拒绝启用（判定点单独设计，不是常量开关）。
+6. **后台隔离。** 独立 worker 线程 + 固定容量通道；只传小体积纯数据（地址、协议、租约、错误枚举、来源）；不持有 `&mut Node`、`Secret`、`Identity`。`Node::poll` 每次最多 drain 固定条数，超出丢弃并计数；worker 故障不向 `poll` 返回错误、不阻塞收发。
+7. **预算独立。** socket/FD/线程/通道长度/单次 drain/丢弃计数全为定值，不占业务 DATA 的 `Bucket`（`NODE_IO_BUDGET_BYTES`/`PEER_IO_BUDGET_BYTES` 不变）。
+8. **可观测但脱敏。** 复用 `apps/mesh-lab/src/telemetry.rs` 固定标签枚举（协议 pcp/nat-pmp/upnp，结果 ok/unsupported/refused/timeout/renew_failed）；不导出完整公网 IP、网关凭据或任何 secret（沿用 [M8 观测 ADR](m8-observability.md) 的有限枚举、无高基数）。
+9. **不改协议。** 不动 DATA/Control envelope/Noise/Counter/Label/HopAuth；不恢复外层 TLS（[M6 纯 TCP 承载](m6-raw-tcp.md)）。
+
+建议数值（**待冻结**，不是契约）：通道容量 8、单次 drain 4、worker 退出等待 ≤2s、观测表容量 8、续租提前量按库租期比例加有界 jitter。
+
+## Alternatives considered
+
+- 直接复用现有 STUN 观测表能减少类型，但会丢失网关映射的所有权、来源和生命周期；保留必要的本机映射记录。通过发布策略选中的地址仍可用现有签名 hint 编码发布，不必修改 22B ABI。
+- 自研 PCP/NAT-PMP/UPnP 或 fork 库长期私有维护：维护面与协议正确性成本过高，拒绝。
+- 引入全量 Tokio 运行时改造 `Node`：污染既有预算与热路径，且与 [M8 观测 ADR](m8-observability.md) 的"不增加业务异步运行时"冲突，拒绝。
+
+## Acceptance criteria（恢复实施后生效）
+
+- PM-01..04、PM-07、PM-08 在隔离网关 fixture 通过：协议/接口/端口正确、外部端口不被本地端口顶替、不支持/拒绝/超时分类明确且不影响既有数据路径、关闭后不新增请求并尽力释放。
+- PM-05、PM-06：CGNAT/网关变化不被计为 direct，不跨 WAN 复用。
+- 默认（feature off）构建的依赖树与行为不变；映射全失败时仅减少候选，不改变 UDP 直连/TCP/Relay/IPv6 用例与统计口径。
+- 关闭开关后推进若干 tick：映射尝试与续租计数不增，观测进入释放流程。
+- 通道灌满时 `poll` 不阻塞、丢弃计数增加、单次 drain 不超过上限。
+
+## Risks
+
+- 恶意/异常 IGD：响应大小、重定向、URL 目标限制目前只在 `igd-next` 内，未审计；即便恢复实施也需专项限制与超时。
+- 网关变化后旧映射可能仍被库视为有效（上游 TODO）：宿主须及时撤销旧候选并重新验证；若无法做到与 socket/出口绑定，则不通过 D0，不能靠等旧租期到期替代验收。
+- 多 WAN/代理出口下库无接口绑定能力，只能拒绝而非支持。
+- CGNAT：本地映射成功不等于公网可达，必须以独立验证为准。
+- 版本/API 漂移：0.20.0 仅是候选，未进入 `Cargo.lock`，未做供应链漏洞扫描。
+
+## 未冻结 / 开放项
+
+库选型与补丁策略（用户决策；先验证适配层能否补齐，补不了才谈上游）、观测表结构与容量、错误码全集、通道与 drain 数值、managed 判定点位置与错误码、M8 策略动作是否需要独立 ADR、native 下映射的显式拒绝错误码。
