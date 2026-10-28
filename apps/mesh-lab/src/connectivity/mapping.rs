@@ -316,6 +316,7 @@ impl Node {
         if let Some(generation) = stopped {
             self.port_mapping_serial = self.port_mapping_serial.max(generation);
         }
+        self.sync_mapping_publication(self.port_mapping_epoch());
         async move {
             let Some((client, done)) = cleanup else {
                 return Ok(());
@@ -407,6 +408,7 @@ impl Node {
                     // re-read it as an answer whose window starts at this tick's `since`.
                     state.discard();
                     self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+                    self.sync_mapping_publication(now);
                 } else {
                     self.port_mapping_stop();
                 }
@@ -460,6 +462,7 @@ impl Node {
         if let Some(client) = &state.client {
             client.deactivate();
         }
+        self.sync_mapping_publication(self.port_mapping_epoch());
     }
 
     /// The local preconditions of a mapping: an explicit lab scope with per-packet HopAuth and
@@ -582,4 +585,4 @@ pub(super) fn injected_discovery_watch(
 
 #[cfg(test)]
 #[path = "mapping_tests.rs"]
-mod tests;
+pub(crate) mod tests;

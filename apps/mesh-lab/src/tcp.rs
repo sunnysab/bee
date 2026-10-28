@@ -58,6 +58,36 @@ impl Carrier {
             Self::Native { frames, .. } => frames.poll_tracked(now, written),
         }
     }
+    pub(crate) fn enqueue_local_publication(
+        &mut self,
+        sequence: u64,
+        frame: &[u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Lab(frames) => frames.enqueue_local_publication(sequence, frame),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.enqueue_local_publication(sequence, frame),
+        }
+    }
+    pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
+        match self {
+            Self::Lab(frames) => frames.discard_local_publications(current),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.discard_local_publications(current),
+        }
+    }
+    pub(crate) fn poll_tracked_publication(
+        &mut self,
+        now: u64,
+        current: Option<u64>,
+        written: impl FnMut(mesh_core::PathId, usize, bool),
+    ) -> io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Lab(frames) => frames.poll_tracked_publication(now, current, written),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.poll_tracked_publication(now, current, written),
+        }
+    }
     pub(crate) fn queued_path(&self, path: mesh_core::PathId) -> (usize, usize) {
         match self {
             Self::Lab(frames) => frames.queued_path(path),

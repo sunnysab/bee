@@ -13,10 +13,17 @@ pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
 const IDLE_MS: u64 = 15000;
 
+struct Outbound {
+    bytes: Vec<u8>,
+    offset: usize,
+    path: Option<mesh_core::PathId>,
+    publication: Option<u64>,
+}
+
 pub struct Framed<S> {
     io: S,
     input: Vec<u8>,
-    output: VecDeque<(Vec<u8>, usize, Option<mesh_core::PathId>)>,
+    output: VecDeque<Outbound>,
     clock: u64,
     activity: u64,
     partial: Option<u64>,
@@ -95,13 +102,31 @@ impl<S: Read + Write> Framed<S> {
         Ok(())
     }
     pub fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.enqueue_tagged(frame, None)
+        self.enqueue_tagged(frame, None, None)
     }
     /// Local accounting tag only; it is never serialized in the TCP frame.
     pub(crate) fn enqueue_path(&mut self, path: mesh_core::PathId, frame: &[u8]) -> io::Result<()> {
-        self.enqueue_tagged(frame, Some(path))
+        self.enqueue_tagged(frame, Some(path), None)
     }
-    fn enqueue_tagged(&mut self, frame: &[u8], path: Option<mesh_core::PathId>) -> io::Result<()> {
+    /// Local own-Node provenance only; no tag is serialized or granted to ordinary frames.
+    pub(crate) fn enqueue_local_publication(
+        &mut self,
+        sequence: u64,
+        frame: &[u8],
+    ) -> io::Result<()> {
+        self.enqueue_tagged(frame, None, Some(sequence))
+    }
+    pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
+        self.output.retain(|frame| {
+            frame.offset > 0 || frame.publication.is_none() || frame.publication == current
+        });
+    }
+    fn enqueue_tagged(
+        &mut self,
+        frame: &[u8],
+        path: Option<mesh_core::PathId>,
+        publication: Option<u64>,
+    ) -> io::Result<()> {
         self.check_native()?;
         if !(28..=MAX_FRAME).contains(&frame.len()) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
@@ -113,13 +138,18 @@ impl<S: Read + Write> Framed<S> {
         let mut out = Vec::with_capacity(frame.len() + 2);
         out.extend((frame.len() as u16).to_be_bytes());
         out.extend(frame);
-        self.output.push_back((out, 0, path));
+        self.output.push_back(Outbound {
+            bytes: out,
+            offset: 0,
+            path,
+            publication,
+        });
         Ok(())
     }
     pub(crate) fn has_queued_data(&self) -> bool {
         self.output
             .iter()
-            .any(|(frame, _, _)| mesh_wire::classify(&frame[2..]) == mesh_wire::FrameKind::Data)
+            .any(|frame| mesh_wire::classify(&frame.bytes[2..]) == mesh_wire::FrameKind::Data)
     }
     pub fn queued_frames(&self) -> usize {
         self.output.len()
@@ -127,23 +157,23 @@ impl<S: Read + Write> Framed<S> {
     pub(crate) fn queued_path(&self, path: mesh_core::PathId) -> (usize, usize) {
         self.output
             .iter()
-            .filter(|(_, _, tag)| *tag == Some(path))
-            .fold((0, 0), |(frames, bytes), (frame, offset, _)| {
-                (frames + 1, bytes + frame.len() - offset)
+            .filter(|frame| frame.path == Some(path))
+            .fold((0, 0), |(frames, bytes), frame| {
+                (frames + 1, bytes + frame.bytes.len() - frame.offset)
             })
     }
     pub(crate) fn retain_path_ids(
         &self,
         paths: &mut std::collections::BTreeSet<mesh_core::PathId>,
     ) {
-        paths.extend(self.output.iter().filter_map(|(_, _, path)| *path));
+        paths.extend(self.output.iter().filter_map(|frame| frame.path));
     }
     pub fn retained_bytes(&self) -> usize {
         self.input.capacity()
             + self
                 .output
                 .iter()
-                .map(|(b, _, _)| b.capacity())
+                .map(|frame| frame.bytes.capacity())
                 .sum::<usize>()
     }
 
@@ -163,11 +193,19 @@ impl<S: Read + Write> Framed<S> {
     pub(crate) fn poll_tracked(
         &mut self,
         now: u64,
+        written: impl FnMut(mesh_core::PathId, usize, bool),
+    ) -> io::Result<Vec<Vec<u8>>> {
+        self.poll_tracked_publication(now, None, written)
+    }
+    pub(crate) fn poll_tracked_publication(
+        &mut self,
+        now: u64,
+        current: Option<u64>,
         mut written: impl FnMut(mesh_core::PathId, usize, bool),
     ) -> io::Result<Vec<Vec<u8>>> {
         // Check before consuming output or delivering cached frames.
         self.check_native()?;
-        let result = self.poll_inner(now, &mut written);
+        let result = self.poll_inner(now, current, &mut written);
         #[cfg(target_os = "linux")]
         if result.is_err()
             && let Some(shutdown) = self.shutdown
@@ -179,6 +217,7 @@ impl<S: Read + Write> Framed<S> {
     fn poll_inner(
         &mut self,
         now: u64,
+        current: Option<u64>,
         written: &mut impl FnMut(mesh_core::PathId, usize, bool),
     ) -> io::Result<Vec<Vec<u8>>> {
         if let Some(error) = self.terminal.take() {
@@ -195,18 +234,23 @@ impl<S: Read + Write> Framed<S> {
         }
         // A bounded writer never waits for the kernel or a reader that stopped making progress.
         for _ in 0..16 {
-            let Some((bytes, offset, path)) = self.output.front_mut() else {
+            let Some(frame) = self.output.front_mut() else {
                 break;
             };
-            match self.io.write(&bytes[*offset..]) {
+            // First-byte commit: a partial length prefix already belongs to the stream.
+            if frame.offset == 0 && frame.publication.is_some() && frame.publication != current {
+                self.output.pop_front();
+                continue;
+            }
+            match self.io.write(&frame.bytes[frame.offset..]) {
                 Ok(0) => return Err(error(io::ErrorKind::WriteZero, "STREAM_WRITE_ZERO")),
                 Ok(n) => {
-                    *offset += n;
+                    frame.offset += n;
                     self.activity = now;
-                    if let Some(path) = path {
-                        written(*path, n, *offset == bytes.len());
+                    if let Some(path) = frame.path {
+                        written(path, n, frame.offset == frame.bytes.len());
                     }
-                    if *offset == bytes.len() {
+                    if frame.offset == frame.bytes.len() {
                         self.output.pop_front();
                         self.sent_frames += 1;
                     }
@@ -473,6 +517,7 @@ mod tests {
         blocked: bool,
         eof: bool,
         write_error_after: Option<usize>,
+        write_limit: Option<usize>,
         flush_error: bool,
         read_error: bool,
     }
@@ -503,10 +548,17 @@ mod tests {
             {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            if self.blocked {
+            if self.blocked
+                || self
+                    .write_limit
+                    .is_some_and(|limit| self.writes.len() >= limit)
+            {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            let n = b.len().min(self.step);
+            let n = b.len().min(self.step).min(
+                self.write_limit
+                    .map_or(usize::MAX, |limit| limit - self.writes.len()),
+            );
             self.writes.extend(&b[..n]);
             Ok(n)
         }
@@ -527,12 +579,77 @@ mod tests {
                 blocked: false,
                 eof: false,
                 write_error_after: None,
+                write_limit: None,
                 flush_error: false,
                 read_error: false,
             },
             0,
         )
     }
+    #[test]
+    fn local_publication_fence_rechecks_blocked_frames_without_dropping_other_work() {
+        let mut stream = mock(Vec::new(), MAX_FRAME + 2);
+        stream.io.blocked = true;
+        stream.enqueue_local_publication(1, &[0x11; 28]).unwrap();
+        stream.enqueue_local_publication(2, &[0x22; 28]).unwrap();
+        stream.enqueue(&[0x33; 28]).unwrap();
+        let path = [7; 16];
+        stream.enqueue_path(path, &[0x44; 28]).unwrap();
+        stream
+            .poll_tracked_publication(0, Some(1), |_, _, _| unreachable!())
+            .unwrap();
+        assert_eq!(stream.queued_frames(), 4);
+        stream.discard_local_publications(Some(2));
+        assert_eq!(
+            stream.queued_frames(),
+            3,
+            "only the revoked unstarted version goes"
+        );
+        stream.io.blocked = false;
+        let mut accounted = 0;
+        stream
+            .poll_tracked_publication(1, None, |id, bytes, complete| {
+                assert_eq!(id, path);
+                assert!(complete);
+                accounted += bytes;
+            })
+            .unwrap();
+        assert_eq!(accounted, 30);
+        assert_eq!(stream.sent_frames, 2);
+        let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
+        assert_eq!(
+            receiver.poll(1).unwrap(),
+            vec![vec![0x33; 28], vec![0x44; 28]]
+        );
+    }
+
+    #[test]
+    fn publication_withdrawal_finishes_even_a_partial_prefix_but_not_the_next_stale_frame() {
+        for committed in [1, 2, 3, 16] {
+            let mut stream = mock(Vec::new(), MAX_FRAME + 2);
+            stream.io.write_limit = Some(committed);
+            stream.enqueue_local_publication(1, &[0x11; 28]).unwrap();
+            stream.enqueue_local_publication(1, &[0x22; 28]).unwrap();
+            stream.enqueue(&[0x33; 28]).unwrap();
+            stream
+                .poll_tracked_publication(0, Some(1), |_, _, _| unreachable!())
+                .unwrap();
+            assert_eq!(stream.io.writes.len(), committed);
+            stream.discard_local_publications(None);
+            assert_eq!(stream.queued_frames(), 2);
+            stream.io.write_limit = None;
+            stream
+                .poll_tracked_publication(1, None, |_, _, _| unreachable!())
+                .unwrap();
+            assert_eq!(stream.queued_frames(), 0);
+            let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
+            assert_eq!(
+                receiver.poll(1).unwrap(),
+                vec![vec![0x11; 28], vec![0x33; 28]]
+            );
+        }
+    }
+
     #[test]
     fn complete_frames_are_delivered_before_eof_and_truncated_tail_is_reported_next() {
         let frame = vec![0x42; 28];
@@ -731,7 +848,12 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
-            frames.output.push_back((vec![0; 30], 0, None));
+            frames.output.push_back(Outbound {
+                bytes: vec![0; 30],
+                offset: 0,
+                path: None,
+                publication: None,
+            });
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);
             frames.native = Some(permit.clone());
@@ -745,7 +867,7 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
             assert_eq!(frames.queued_frames(), 1);
-            assert_eq!(frames.output.front().unwrap().1, 0);
+            assert_eq!(frames.output.front().unwrap().offset, 0);
             assert_eq!(frames.input.len(), 30);
             assert!(frames.io.writes.is_empty());
             assert_eq!(frames.received_frames, 0);

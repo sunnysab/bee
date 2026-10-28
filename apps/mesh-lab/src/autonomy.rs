@@ -12,7 +12,7 @@ use mesh_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
 // Conservative maximum, including tree/Vec slack, the directory, queue, and a temporary graph.
@@ -38,7 +38,21 @@ struct Flood {
     expires: u64,
     deadline: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MappingFingerprint {
+    generation: u64,
+    socket: usize,
+    local: SocketAddrV4,
+    binding: (Ipv4Addr, Ipv4Addr, String),
+    external: SocketAddrV4,
+    observed: u64,
+    deadline: u64,
+}
+
 pub(crate) struct State {
+    // Local publication provenance only; never a remote candidate or a wire field.
+    mapping: Option<MappingFingerprint>,
+    own_node: Option<(u64, Option<MappingFingerprint>, u64)>,
     pub(crate) topology: Topology,
     directory: Directory,
     tickets: BTreeMap<NodeId, Ticket>,
@@ -100,6 +114,8 @@ impl State {
     }
     fn from_parts(topology: Topology, directory: Directory) -> Result<Self> {
         Ok(Self {
+            mapping: None,
+            own_node: None,
             topology,
             directory,
             tickets: BTreeMap::new(),
@@ -143,6 +159,145 @@ pub struct Resources {
     pub queue_dropped: u64,
 }
 impl Node {
+    fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
+        #[cfg(feature = "connectivity-mapping")]
+        {
+            if self.tcp_only
+                || self.native.is_some()
+                || !self.require_hop_auth
+                || !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab)
+                || self.trust.member(&self.id()).is_err()
+            {
+                return None;
+            }
+            let observation = self.port_mapping_observation()?;
+            let locals: Vec<_> = self
+                .sockets
+                .iter()
+                .map(|s| s.local_addr())
+                .collect::<std::io::Result<_>>()
+                .ok()?;
+            if observation.validation_deadline_ms <= now
+                || locals.get(observation.socket) != Some(&SocketAddr::V4(observation.local))
+                || locals.iter().filter(|a| a.is_ipv4()).count() != 1
+                || *observation.local.ip() != observation.binding.local_addr
+                || observation.binding.interface.is_empty()
+            {
+                return None;
+            }
+            Some(MappingFingerprint {
+                generation: observation.generation,
+                socket: observation.socket,
+                local: observation.local,
+                binding: (
+                    observation.binding.local_addr,
+                    observation.binding.gateway_addr,
+                    observation.binding.interface,
+                ),
+                external: observation.external,
+                observed: observation.observed_ms,
+                deadline: observation.validation_deadline_ms,
+            })
+        }
+        #[cfg(not(feature = "connectivity-mapping"))]
+        {
+            let _ = now;
+            None
+        }
+    }
+
+    /// Invalidate queued local provenance before retrying a signed replacement on the normal budget.
+    pub(crate) fn sync_mapping_publication(&mut self, now: u64) {
+        let mapping = self.local_mapping_fingerprint(now);
+        let own = self.id();
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let s = &mut e.autonomy;
+        if s.mapping != mapping {
+            s.mapping = mapping;
+            s.queue.retain(|f| f.key != Key::Node(own));
+            s.request_refresh();
+            for (_, carrier) in self.tcp.values_mut() {
+                carrier.discard_local_publications(None);
+            }
+        }
+    }
+
+    pub(crate) fn current_local_publication(&self, now: u64) -> Option<u64> {
+        let e = self.enrollment.as_ref()?;
+        let (sequence, mapping, deadline) = e.autonomy.own_node.as_ref()?;
+        (*deadline > now
+            && *mapping == self.local_mapping_fingerprint(now)
+            && *mapping == e.autonomy.mapping
+            && self.check_member_lease(self.id(), now, false).is_ok())
+        .then_some(*sequence)
+    }
+
+    pub(crate) fn local_publication_tag(&self, bytes: &[u8], now: u64) -> Result<Option<u64>> {
+        let Ok(record) = Record::decode(bytes) else {
+            return Ok(None);
+        };
+        let key = record_key(&record);
+        if key != Key::Node(self.id()) {
+            return Ok(None);
+        }
+        if !self.current_local_record(&key, bytes, now) {
+            return Err(Error::Invalid("STALE_LOCAL_PUBLICATION"));
+        }
+        Ok(Some(record.sequence))
+    }
+
+    fn current_local_record(&self, key: &Key, bytes: &[u8], now: u64) -> bool {
+        if *key != Key::Node(self.id()) {
+            return true;
+        }
+        self.current_local_publication(now).is_some_and(|sequence| {
+            Record::decode(bytes).is_ok_and(|r| r.sequence == sequence && record_key(&r) == *key)
+        })
+    }
+
+    fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
+        let mut endpoints: Vec<_> = self
+            .addresses()?
+            .into_iter()
+            .take(2)
+            .filter(|a| !a.ip().is_unspecified())
+            .map(|address| EndpointHint {
+                address,
+                transport: if address.is_ipv6() {
+                    TransportKind::Udp6
+                } else {
+                    TransportKind::Udp4
+                },
+                priority: 0,
+            })
+            .collect();
+        let observed = self
+            .stun_observations(now)
+            .into_iter()
+            .find(|o| o.expires_at > now)
+            .map(|o| o.external_addr);
+        let mapped = self
+            .local_mapping_fingerprint(now)
+            .map(|m| SocketAddr::V4(m.external));
+        // Observations are only signed hints, never local dial targets or reachability proofs.
+        for address in observed.into_iter().chain(mapped) {
+            if endpoints.len() < 4 && !endpoints.iter().any(|h| h.address == address) {
+                endpoints.push(EndpointHint {
+                    address,
+                    transport: if address.is_ipv6() {
+                        TransportKind::Udp6
+                    } else {
+                        TransportKind::Udp4
+                    },
+                    priority: 1,
+                });
+            }
+        }
+        Ok(endpoints)
+    }
+
     pub fn autonomy_resources(&self) -> Option<Resources> {
         let e = self.enrollment.as_ref()?;
         let s = &e.autonomy;
@@ -444,6 +599,9 @@ impl Node {
         wall: u64,
         now: u64,
     ) {
+        if !self.current_local_record(&key, &bytes, now) {
+            return;
+        }
         let mut targets = self.gossip_peers(now);
         targets.retain(|peer| Some(*peer) != skip);
         if targets.is_empty() {
@@ -509,10 +667,18 @@ impl Node {
         e.autonomy
             .topology
             .insert(record.clone(), &e.members, wall, now)?;
+        if matches!(record.body, Body::Node { .. }) {
+            e.autonomy.own_node = Some((
+                sequence,
+                e.autonomy.mapping.clone(),
+                now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
+            ));
+        }
         self.flood(record_key(&record), bytes, expires, None, wall, now);
         Ok(())
     }
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.sync_mapping_publication(now);
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
         } else {
@@ -535,6 +701,8 @@ impl Node {
         }
         let refresh = now >= e.autonomy.next_publish;
         if refresh {
+            // Failures retain the same bounded retry, including sequence persistence failures.
+            e.autonomy.next_publish = now.saturating_add(REFRESH);
             let boot = e.autonomy.boot;
             let relay = e.own.claims.relay;
             let ticket = e.own.encode()?;
@@ -543,45 +711,7 @@ impl Node {
                 .certificate(self.trust.network, wall, wall + 30)[64..96]
                 .try_into()
                 .expect("certificate width");
-            let mut endpoints: Vec<EndpointHint> = self
-                .addresses()?
-                .into_iter()
-                .take(2)
-                .filter(|a| !a.ip().is_unspecified())
-                .map(|address| EndpointHint {
-                    address,
-                    transport: if address.is_ipv6() {
-                        TransportKind::Udp6
-                    } else {
-                        TransportKind::Udp4
-                    },
-                    priority: 0,
-                })
-                .collect();
-            // Behind NAT a local bind address is useless to a peer. Publish the externally
-            // observed tuple as one extra candidate hint; it grants nothing, and each receiver
-            // still applies its own permit, Cookie, Noise and return validation.
-            let observed = self
-                .stun_observations(now)
-                .into_iter()
-                .find(|observation| observation.expires_at > now)
-                .map(|observation| EndpointHint {
-                    address: observation.external_addr,
-                    transport: if observation.external_addr.is_ipv6() {
-                        TransportKind::Udp6
-                    } else {
-                        TransportKind::Udp4
-                    },
-                    priority: 1,
-                });
-            if let Some(observed) = observed
-                && !endpoints
-                    .iter()
-                    .any(|hint| hint.address == observed.address)
-                && endpoints.len() < 4
-            {
-                endpoints.push(observed);
-            }
+            let endpoints = self.local_node_endpoints(now)?;
             let published = self.publish_record(
                 Body::Node {
                     noise_static,
@@ -598,11 +728,6 @@ impl Node {
                 self.stats.control_errors += 1;
                 self.record_drop(error);
             }
-            self.enrollment
-                .as_mut()
-                .expect("present")
-                .autonomy
-                .next_publish = now.saturating_add(REFRESH);
         }
         if let Err(error) = self.publish_links(refresh, wall, now) {
             self.stats.control_errors += 1;
@@ -649,12 +774,15 @@ impl Node {
             }
             let f = s.queue.front_mut().expect("nonempty");
             let peer = f.targets.pop_front().expect("pruned");
+            let key = f.key.clone();
             let bytes = f.bytes.clone();
             if f.targets.is_empty() {
                 s.queue.pop_front();
             }
-            // Expired or withdrawn recipients are dropped, never force-validated to flush a queue.
-            if !self.gossip_peers(now).contains(&peer) {
+            // Never flush stale local provenance or force-validate withdrawn recipients.
+            if !self.current_local_record(&key, &bytes, now)
+                || !self.gossip_peers(now).contains(&peer)
+            {
                 continue;
             }
             match self.send_new(peer, peer, &Payload::Autonomy { record: bytes }, wall, now) {
@@ -1660,6 +1788,10 @@ pub(crate) mod native_tests {
         ));
     }
 }
+
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[path = "autonomy/mapping_tests.rs"]
+mod mapping_tests;
 
 #[cfg(test)]
 #[path = "boundary_tests.rs"]

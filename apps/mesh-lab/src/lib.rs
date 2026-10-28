@@ -1688,14 +1688,30 @@ impl Node {
         let address = endpoint.address;
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
-        if classify(bytes) == FrameKind::Control {
+        let publication = if classify(bytes) == FrameKind::Control {
             let frame = mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX)?;
             if frame.network != &self.trust.network {
                 return Err(Error::Invalid("NETWORK_DENIED"));
             }
             self.trust
                 .member(&mesh_core::identity::node_id(frame.origin_public))?;
-        }
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(Payload::Autonomy { record }) =
+                    Payload::decode(frame.header.message_type, frame.payload)
+                {
+                    self.local_publication_tag(&record, now)?
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        } else {
+            None
+        };
         let budget = self.egress_budget(next, endpoint)?;
         if classify(bytes) == FrameKind::Data && bytes.len() > budget {
             return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
@@ -1724,6 +1740,8 @@ impl Node {
             }
             if let Some(path) = path {
                 stream.enqueue_path(path, bytes)?;
+            } else if let Some(sequence) = publication {
+                stream.enqueue_local_publication(sequence, bytes)?;
             } else {
                 stream.enqueue(bytes)?;
             }
@@ -2998,6 +3016,13 @@ impl Node {
             && self.management_relay_allowed(now);
         let connections: Vec<_> = self.tcp.keys().copied().collect();
         for key in connections {
+            // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
+            #[cfg(target_os = "linux")]
+            self.sync_mapping_publication(now);
+            #[cfg(target_os = "linux")]
+            let publication = self.current_local_publication(now);
+            #[cfg(not(target_os = "linux"))]
+            let publication = None;
             let Some((owner, transport)) = self.tcp.get_mut(&key) else {
                 continue;
             };
@@ -3009,14 +3034,15 @@ impl Node {
             };
             let metrics = &mut self.path_metrics;
             let telemetry = &self.telemetry;
-            let result = transport.poll_tracked(now, |path, bytes, complete| {
-                telemetry.tx(kind, bytes, complete);
-                if let Some(metrics) = metrics.get_mut(&path) {
-                    metrics.record_tcp_write(kind, bytes, complete);
-                    metrics.first_tx_ms.get_or_insert(now);
-                    metrics.last_tx_ms = Some(now);
-                }
-            });
+            let result =
+                transport.poll_tracked_publication(now, publication, |path, bytes, complete| {
+                    telemetry.tx(kind, bytes, complete);
+                    if let Some(metrics) = metrics.get_mut(&path) {
+                        metrics.record_tcp_write(kind, bytes, complete);
+                        metrics.first_tx_ms.get_or_insert(now);
+                        metrics.last_tx_ms = Some(now);
+                    }
+                });
             match result {
                 Ok(frames) => {
                     for mut frame in frames {

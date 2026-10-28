@@ -50,6 +50,26 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 
 已落地常量：单槽观测、后端固定 0.20.0、`Client::new_bound` + `GatewayBinding`、拥有式关闭 Future。仍待定：续租提前量与 jitter、单次 drain 上限（当前宿主 poll 无独立 drain）。
 
+## D2 本机 Mapping → 既有私有 hint（局部实现与命令验收通过，不代表阶段通过）
+
+`autonomy_tick` 在 refresh 判断前比较仅本机发布用的完整指纹：Mapping generation、socket、local、可信 binding（本地 IPv4/网关/接口）、external、observed/deadline。只有 `deadline > now`、当前唯一 IPv4 socket/local 与 binding 匹配且非 TCP-only、当前本地资格仍有效时，才将 `external` 作为 `Udp4`、`priority: 1` hint 追加到 Node endpoints。保留最多两个 local 与既有 STUN，按地址去重，总数不超过四项；`Reachability::Unknown` 不变。
+
+发送复用 `Body::Node.endpoints → publish_record` 签名/sequence → 有界 `flood` queue → `send_new(Payload::Autonomy)`。`gossip_peers` 只选已有 Hop、存活且当前授权的邻居；“私有信令”不表示另有加密保密保证。不向本机 directory、neighbors/configured、validated、controller.ready 写入本机 Mapping，也不由此拨号或创建 Active/Verified Path。
+
+出现、改变、同端口新通知、到期或消失均触发既有有界 refresh。disable/stop/suspend 的本地通知同步清掉队列中旧 `Key::Node(own)`，并清除 TCP carrier 中尚未写出第一字节的旧本机公告；成功重签的较新 sequence 才成为可发送版本。重签或 sequence 持久化失败时，旧 own topology 可以保留，但不允许经反熵重新入队，发送前也检查当前指纹与签名版本；失败沿既有 10 秒预算重试，不每 poll 重签。其他节点的记录、IPv6/Relay/TCP 与健康 Session/Counter 不因提示撤回而被清除。
+
+撤回只保证本机不继续发送旧来源。收到新 sequence 的远端可以替换旧提示；掉线或丢包时仍依赖既有最长 30 秒 TTL，不能承诺即时全网撤销。既有 `discover_peers` 仍可能把收到的已签名私有 hint 写入 `configured`，本次没有重构它，也不把所有远端 hint 声称为纯临时；公共 DHT 继续使用不得写 configured 的 `begin_discovered_neighbor`，不是本机 Mapping 发布入口。
+
+没有新增 gateway/interface 事件订阅或 netwatch：宿主必须显式 stop、等清理确认、按新的可信 binding 重启。多个 IPv4 socket 或无法确定唯一可信 WAN 时拒绝，不能自动检测相同 local IP 下的网关变化；D1 SDK 事件后续合流，不在此重做 lease/clock/cleanup。
+
+新增 `autonomy/mapping_tests.rs` 原六个组合回归的旧执行结果保存在 [D2 原始执行证据](../evidence/connectivity/d2-publication/result.json)，只对应其原源码清单；旧 note-format FAIL 与 123 次执行/103 唯一结果原字节保留，不能用于证明本次 P1 修复。
+
+独审随后发现 TCP 排队公告未覆盖撤回的 P1：公告从 autonomy.queue 进入 carrier 后仍可能在撤回后写出。现以仅本地的可选 own Node sequence 标记补齐：普通帧默认无标记；每次 Node carrier poll 都重新取得当前完整指纹/sequence/记录期限资格，并在第一字节写出前拒绝旧版本。撤回同步清理未开始的标记帧；只要已写出任一字节（包括部分长度前缀），就按已提交在途帧完成，避免破坏 TCP framing，不清健康 stream、Session 或 Counter。队列仍为 64 帧，单次写循环仍限 16 步，不改线上格式或添加通用发送框架。
+
+本次另增一个 enrollment + 真实 TCP 回归：签名映射公告先入 carrier 未写，撤回后故意让替换签名失败，检查接收端收不到该旧帧、其他控制帧仍到达，恢复的合法记录及 TCP+Noise DATA 继续且 epoch/label/counter 不变；另增两个 Framed 单测覆盖跨 poll 首字节 fence、1/2/3/16 字节部分写的帧边界。新三项 exact 各 1 passed，Mapping 公告 7、stream 16、TCP 常规 71 passed/2 ignored，两个 ignored 随后在独立进程精确补跑各 1 passed；相关回归合计 217 次 passed 执行/182 unique/0 failed，子集不重复累计。默认、Mapping、DHT+Mapping 的 all-target check、Clippy `-D warnings`、build，workspace build/fmt 及 Node 26 note 三门禁均通过（4 notes、0 archived）；见 [002 命令证据](../evidence/connectivity/d2-publication/002/README.md)。
+
+新独审结论 `ACCEPT_TCP_PUBLICATION_FENCE_SCOPED` 在静态源码层关闭旧 932 的 TCP 撤回 P1，未发现新增 P0/P1；[003 交付证据](../evidence/connectivity/d2-publication/003/README.md) 绑定复用的七 Rust SHA 并归档两轮审查原文。这不是完整 D2 或真实网络验收。sequence 持久化 I/O 失败由相同“成功后才提交本机发布版本”门禁处理，但未在单测中注入实际磁盘故障；真实 NAT/CGNAT/WAN 与网关事件矩阵仍待验证。
+
 ## Alternatives considered
 
 - 直接复用现有 STUN 观测表能减少类型，但会丢失网关映射的所有权、来源和生命周期；保留必要的本机映射记录。通过发布策略选中的地址仍可用现有签名 hint 编码发布，不必修改 22B ABI。

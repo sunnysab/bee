@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-fn test_runtime() -> tokio::runtime::Runtime {
+pub(crate) fn test_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -42,7 +42,7 @@ fn lab(binds: &[SocketAddr]) -> Node {
     Node::bind(identity, trust, binds).expect("bound")
 }
 
-fn binding(local: Ipv4Addr) -> GatewayBinding {
+pub(crate) fn binding(local: Ipv4Addr) -> GatewayBinding {
     GatewayBinding {
         local_addr: local,
         gateway_addr: Ipv4Addr::LOCALHOST,
@@ -120,7 +120,7 @@ fn managed(
 }
 
 /// Publishes the state `enable_management` would publish for this Node.
-fn authorize(
+pub(crate) fn authorize(
     node: &mut Node,
     mapping_allow: bool,
     member_expires: u64,
@@ -517,7 +517,7 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
 
 /// Replaces the slot's backend watcher with one this test drives, so an answer and its timing are
 /// injected instead of awaited from a real gateway.
-fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInfo>> {
+pub(crate) fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInfo>> {
     let (answer, watch) = watch::channel(None);
     let state = node.port_mapping.as_mut().expect("state");
     state.info = watch;
@@ -526,7 +526,7 @@ fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInfo>> {
 }
 
 /// One answer for the slot's own tuple, exactly as the backend would publish it.
-fn announced(
+pub(crate) fn announced(
     answer: &watch::Sender<Option<MappingInfo>>,
     local: SocketAddrV4,
     external: SocketAddrV4,
