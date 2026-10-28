@@ -8,8 +8,13 @@ use crate::Node;
 use mesh_core::{Error, Result, transport::NetScope};
 use portmapper::{Client, Config, GatewayBinding, MappingInfo, MappingProtocol};
 use std::{
+    future::Future,
     net::{SocketAddr, SocketAddrV4},
     num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -58,6 +63,9 @@ pub(crate) struct PortMapping {
     disabled: bool,
     /// Member term of the last durably confirmed allow, which bounds a suspended window.
     confirmed: Option<u64>,
+    /// Set by the cleanup future only after the backend confirmed its stop. This slot owns its own
+    /// flag, so a late confirmation of an older generation can never free a newer slot.
+    done: Arc<AtomicBool>,
     observation: Option<MappingObservation>,
 }
 
@@ -131,6 +139,8 @@ impl Node {
         binding: GatewayBinding,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
+        // A confirmed stop frees its slot first; an unconfirmed one keeps it and stays refused.
+        self.port_mapping_reap();
         if let Some(state) = &self.port_mapping {
             return Err(Error::Invalid(if state.disabled {
                 // A stopped client may still be owned here; enable never revives it.
@@ -168,6 +178,7 @@ impl Node {
             published: true,
             disabled: false,
             confirmed: Some(member_expires),
+            done: Arc::new(AtomicBool::new(false)),
             observation: None,
         });
         Ok(())
@@ -182,46 +193,70 @@ impl Node {
         state.observation.clone()
     }
 
-    /// Releases the mapping and ends the backend service.
+    /// Requests the release of the mapping and returns an owned future that only waits for the
+    /// backend's own stop.
     ///
-    /// Publication is withdrawn first, then the out-of-band control drops the mapping, and only
-    /// then is the service stopped, so a stopped slot is final and never revives on a later allow.
-    /// The client stays owned by this Node across the await, so a cancelled call keeps a retryable
-    /// slot instead of detaching the service.
+    /// The call itself withdraws publication and the generation and asks the backend to release the
+    /// mapping, so the published facts change before anything is awaited. The returned future
+    /// borrows nothing from this Node, so a driver can keep polling and sending the same Node while
+    /// the backend shuts down. This Node keeps its client until the confirmed stop is reaped by a
+    /// later poll or enable.
     ///
-    /// Outside a Tokio runtime nothing is stopped and `PORT_MAPPING_NO_RUNTIME` is returned instead
-    /// of panicking. A failed stop keeps the slot disabled: the stopped client is never revived,
+    /// Cancelling the future keeps the slot and its client, so the stop can be requested again and
+    /// no service is detached. Outside a Tokio runtime it resolves to
+    /// `PORT_MAPPING_NO_RUNTIME` and keeps the owner, although publication already went away.
+    /// Without a slot nothing is closed and it resolves to `Ok(())`.
+    ///
+    /// A failed stop keeps the slot disabled and unconfirmed: the stopped client is never revived,
     /// enable reports `PORT_MAPPING_CLEANUP_PENDING`, and a retry cannot be confirmed either because
     /// the backend folds every stop failure into one error. The only documented recovery is to
     /// rebuild the Node.
-    pub async fn disable_port_mapping(&mut self) -> Result<()> {
-        if self.port_mapping.is_none() {
-            return Ok(());
-        }
-        // The backend's own stop deadline is a Tokio timer, so an absent runtime is an error.
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME"));
-        }
-        let client = {
-            let state = self.port_mapping.as_mut().expect("checked");
-            state.stop();
-            self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
-            if let Some(client) = &state.client {
-                client.deactivate();
+    pub fn disable_port_mapping(&mut self) -> impl Future<Output = Result<()>> + Send + use<> {
+        let mut stopped = None;
+        let cleanup = match self.port_mapping.as_mut() {
+            None => None,
+            Some(state) => {
+                state.stop();
+                stopped = Some(state.generation);
+                let client = state.client.clone();
+                let done = state.done.clone();
+                if let Some(client) = &client {
+                    client.deactivate();
+                }
+                client.map(|client| (client, done))
             }
-            state.client.clone()
         };
-        let Some(client) = client else {
-            self.port_mapping = None;
-            return Ok(());
-        };
-        match client.shutdown().await {
-            Ok(()) => {
-                self.port_mapping = None;
-                Ok(())
-            }
-            Err(_) => Err(Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED")),
+        if let Some(generation) = stopped {
+            self.port_mapping_serial = self.port_mapping_serial.max(generation);
         }
+        async move {
+            let Some((client, done)) = cleanup else {
+                return Ok(());
+            };
+            // The backend's stop deadline is its own Tokio timer, so it needs a runtime at poll
+            // time. This is checked here, never when the future is created.
+            if tokio::runtime::Handle::try_current().is_err() {
+                return Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME"));
+            }
+            client
+                .shutdown()
+                .await
+                .map_err(|_| Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED"))?;
+            done.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// Frees a slot whose backend stop is confirmed. Every slot owns its client and its flag, so a
+    /// late confirmation of an older generation can never free a newer slot.
+    fn port_mapping_reap(&mut self) {
+        let Some(state) = self.port_mapping.as_ref() else {
+            return;
+        };
+        if !state.disabled || !state.done.load(Ordering::Acquire) {
+            return;
+        }
+        self.port_mapping = None;
     }
 
     /// Per-tick re-read: authority, the original tuple and TCP-only mode. A lost authority withdraws
@@ -230,6 +265,7 @@ impl Node {
     /// confirmed policy already owns. No Session, Counter, Path or Label is touched, nothing is
     /// awaited and no mapping IO happens here.
     pub(crate) fn port_mapping_tick(&mut self, now: u64) {
+        self.port_mapping_reap();
         let Some(state) = self.port_mapping.as_ref() else {
             return;
         };

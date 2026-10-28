@@ -4,7 +4,10 @@
 //! before the test ends, so nothing is left for the process to reap. The managed tests build the
 //! same `ManagementView` production code builds, from a root-signed state, and never widen a gate.
 use super::*;
-use crate::{ManagementView, Node, experiment::WALL};
+use crate::{
+    ManagementView, Node,
+    experiment::{WALL, ipv4, path, pump, session, setup_hop},
+};
 use mesh_core::{
     identity::{Identity, Trust, network_id},
     management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy, State},
@@ -15,7 +18,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
 };
@@ -126,7 +129,9 @@ fn authorize(
 }
 
 fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
-    future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
 }
 
 #[test]
@@ -177,14 +182,19 @@ fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
     assert!(node.port_mapping_observation().is_none());
 
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("the service stops");
     assert!(
+        node.port_mapping.is_some(),
+        "a confirmed stop keeps the owner until the next tick reaps it"
+    );
+    node.poll(WALL, 2_000).expect("poll");
+    assert!(
         node.port_mapping.is_none(),
-        "a confirmed stop takes the client"
+        "a confirmed stop is reaped, and only then is the client gone"
     );
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("closing again is a no-op");
 }
 
@@ -252,8 +262,11 @@ fn a_new_enable_never_reuses_the_previous_generation() {
         .expect("enabled");
     let first = node.port_mapping.as_ref().expect("state").generation;
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("stopped");
+    // A confirmed stop is only freed by the next tick, so the slot still owns the client here.
+    assert!(node.port_mapping.is_some());
+    node.poll(WALL, 0).expect("poll");
     assert!(node.port_mapping.is_none());
 
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
@@ -264,7 +277,7 @@ fn a_new_enable_never_reuses_the_previous_generation() {
         "a reused generation would let an old observation pass as current"
     );
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("stopped");
 }
 
@@ -282,13 +295,25 @@ fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
         Poll::Ready(Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME")))
     ));
     drop(closing);
+    let state = node.port_mapping.as_ref().expect("the owner stays");
+    assert!(
+        state.disabled && !state.published,
+        "an explicit request already withdrew publication"
+    );
+    assert!(
+        !state.done.load(Ordering::Acquire),
+        "an unconfirmed stop must not be reaped"
+    );
+    node.poll(WALL, 0).expect("poll");
     assert!(
         node.port_mapping.is_some(),
-        "a refused stop changes nothing"
+        "an unconfirmed stop keeps the owner"
     );
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("stopped");
+    node.poll(WALL, 1_000).expect("poll");
+    assert!(node.port_mapping.is_none(), "the confirmed stop is reaped");
 }
 
 #[test]
@@ -376,13 +401,13 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
 
     let withdrawn = node.port_mapping.as_ref().expect("state").generation;
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("stopped");
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
         .expect("an explicit new start after cleanup");
     assert!(node.port_mapping.as_ref().expect("state").generation > withdrawn);
     runtime
-        .block_on(async { node.disable_port_mapping().await })
+        .block_on(node.disable_port_mapping())
         .expect("stopped again");
 }
 
@@ -410,4 +435,78 @@ fn an_absent_or_expired_policy_is_refused() {
         Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
     ));
     assert!(node.port_mapping.is_none());
+}
+
+#[test]
+fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut nodes = setup_hop(2, &[(0, 1)], true).expect("hop auth");
+    session(&mut nodes, 0, 1, 0).expect("session");
+    let link = path(&mut nodes, &[0, 1], 0).expect("path");
+    let peer = nodes[1].id();
+    let epoch = nodes[0].session_epoch(peer);
+    let SocketAddr::V4(local) = nodes[0].addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    nodes[0]
+        .enable_port_mapping(binding(*local.ip()), &handle)
+        .expect("enabled");
+
+    // Taking the cleanup handle borrows nothing: this Node still polls, sends and is received.
+    let closing = nodes[0].disable_port_mapping();
+    let packet = ipv4(b"business during cleanup");
+    let frames = nodes[0]
+        .send_ip(link, &packet, 8, Some(false), 0)
+        .expect("still sends while the backend stops");
+    assert!(!frames.is_empty());
+    pump(&mut nodes, 0).expect("pump");
+    let received = nodes[1].receive_ip().expect("the peer receives real data");
+    assert_eq!(received.packet, packet);
+    assert_eq!(
+        nodes[0].session_epoch(peer),
+        epoch,
+        "the Session and its epoch are untouched"
+    );
+    assert_eq!(nodes[0].session_count(), 1);
+
+    // The backend stops on its own; the confirmed stop is freed by the next tick.
+    runtime.block_on(closing).expect("the service stops");
+    nodes[0].poll(WALL, 1_000).expect("poll");
+    assert!(
+        nodes[0].port_mapping.is_none(),
+        "the confirmed stop is reaped"
+    );
+    let frames = nodes[0]
+        .send_ip(link, &packet, 8, Some(false), 1_000)
+        .expect("business continues after the cleanup");
+    assert!(!frames.is_empty());
+    pump(&mut nodes, 1_000).expect("pump");
+    assert_eq!(
+        nodes[1]
+            .receive_ip()
+            .expect("the peer receives data after cleanup")
+            .packet,
+        packet
+    );
+    assert_eq!(nodes[0].session_epoch(peer), epoch);
+
+    // A cancelled stop keeps the owner and stays retryable; the Node keeps working meanwhile.
+    nodes[0]
+        .enable_port_mapping(binding(*local.ip()), &handle)
+        .expect("enabled again");
+    let cancelled = nodes[0].disable_port_mapping();
+    drop(cancelled);
+    nodes[0]
+        .poll(WALL, 2_000)
+        .expect("poll after a cancelled stop");
+    assert!(
+        nodes[0].port_mapping.is_some(),
+        "an unconfirmed stop keeps the owner"
+    );
+    runtime
+        .block_on(nodes[0].disable_port_mapping())
+        .expect("the retry stops the service");
+    nodes[0].poll(WALL, 3_000).expect("poll");
+    assert!(nodes[0].port_mapping.is_none());
 }
