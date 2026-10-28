@@ -98,6 +98,85 @@ fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAdd
 
 #[cfg(feature = "connectivity-mapping")]
 #[test]
+fn binding_fence_requires_live_matching_nonterminal_revision() {
+    // Synthetic channel only: this tests the send-time predicate, not OS monitoring or mapping.
+    let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+        revision: 11,
+        valid: true,
+    });
+    let fence = super::BindingFence {
+        reader,
+        expected_revision: 11,
+        _synthetic_source: None,
+    };
+    assert!(fence.current());
+    assert!(
+        !None::<super::BindingFence>
+            .as_ref()
+            .is_some_and(super::BindingFence::current)
+    );
+    source.send_replace(portmapper::BindingState {
+        revision: 11,
+        valid: false,
+    });
+    assert!(!fence.current());
+    source.send_replace(portmapper::BindingState {
+        revision: 12,
+        valid: true,
+    });
+    assert!(
+        !fence.current(),
+        "kernel recovery cannot revive an old approval"
+    );
+    let fresh = super::BindingFence {
+        reader: fence.reader.clone(),
+        expected_revision: 12,
+        _synthetic_source: None,
+    };
+    assert!(fresh.current());
+    source.send_replace(portmapper::BindingState {
+        revision: u64::MAX,
+        valid: true,
+    });
+    assert!(!fresh.current());
+    let terminal = super::BindingFence {
+        reader: fresh.reader.clone(),
+        expected_revision: u64::MAX,
+        _synthetic_source: None,
+    };
+    assert!(!terminal.current());
+}
+
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+fn binding_fence_reader_does_not_keep_a_closed_source_authorized() {
+    let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+        revision: 3,
+        valid: true,
+    });
+    let fence = super::BindingFence {
+        reader,
+        expected_revision: 3,
+        _synthetic_source: None,
+    };
+    assert!(fence.current());
+    let retained = fence.clone();
+    drop(source);
+    assert!(!fence.current());
+    assert!(!retained.current());
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "connectivity-mapping",
+    feature = "isolated-kernel-fixture"
+))]
+#[path = "binding_announce_tests.rs"]
+mod binding_announce_tests;
+
+#[cfg(feature = "connectivity-mapping")]
+#[test]
 fn only_the_strict_announce_mode_permits_an_announcement() {
     assert!(announce_policy_allows(true, Some(DhtMode::Announce)));
     // "Not `Off`" is enough for a lookup and never for an announcement.
@@ -415,6 +494,8 @@ fn candidate(external: SocketAddrV4, observed_ms: u64, deadline: u64) -> super::
         local: external,
         external,
         deadline,
+        // Synthetic live source only for pure clock/permission fixtures, never Node capture.
+        binding: Some(super::BindingFence::synthetic()),
     }
 }
 
@@ -466,7 +547,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             .discovery
             .as_mut()
             .expect("worker")
-            .approve(0, Some(fact), &mut window);
+            .approve(0, Some(fact.clone()), &mut window);
         let first = window.as_ref().expect("converted").expires;
         let first_sample = nodes[0]
             .discovery
@@ -487,13 +568,13 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
                 first_sample.saturating_sub(100).saturating_add(tick * 100),
                 super::Ordering::Release,
             );
-            discovery.approve(if slow { tick } else { 0 }, Some(fact), &mut window);
+            discovery.approve(if slow { tick } else { 0 }, Some(fact.clone()), &mut window);
             assert!(window.as_ref().expect("retained fact").expires <= first);
         }
         {
             let discovery = nodes[0].discovery.as_mut().expect("worker");
             discovery.revoke();
-            discovery.approve(0, Some(fact), &mut window);
+            discovery.approve(0, Some(fact.clone()), &mut window);
             assert!(window.as_ref().expect("fact survives withdrawal").expires <= first);
         }
         release.send(()).expect("lookup still parked");
@@ -528,6 +609,7 @@ struct ObservedRouter {
     client: Option<std::net::SocketAddr>,
     puts: usize,
     requests: usize,
+    responses: usize,
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -541,6 +623,7 @@ impl ObservedRouter {
             client: None,
             puts: 0,
             requests: 0,
+            responses: 0,
         })
     }
 
@@ -559,6 +642,7 @@ impl ObservedRouter {
             match self.socket.recv_from(&mut bytes) {
                 Ok((len, source)) => {
                     let target = if source == self.server {
+                        self.responses += 1;
                         self.client.expect("response follows a client request")
                     } else {
                         self.client = Some(source);
@@ -622,7 +706,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let answer = crate::connectivity::mapping::injected_discovery_watch(node, runtime.handle())?;
+    let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
         announcing_config(&scratch, b_id, bootstrap.clone()),
         runtime.handle(),
@@ -636,15 +720,19 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         assert!(Instant::now() < until, "worker clock did not advance");
         router.pump_for(Duration::from_millis(5))?;
     }
-    let notification = |lease_ms| portmapper::MappingInfo {
-        protocol: portmapper::MappingProtocol::Pcp,
-        transport: portmapper::Protocol::Udp,
-        local: own,
-        external: own,
-        lease: Some(Duration::from_millis(lease_ms)),
-        gateway_binding: None,
+    let revision = answer.borrow().revision;
+    let notification = |lease_ms| portmapper::MappingSnapshot {
+        revision,
+        info: Some(portmapper::MappingInfo {
+            protocol: portmapper::MappingProtocol::Pcp,
+            transport: portmapper::Protocol::Udp,
+            local: own,
+            external: own,
+            lease: Some(Duration::from_millis(lease_ms)),
+            gateway_binding: None,
+        }),
     };
-    answer.send_replace(Some(notification(200)));
+    answer.send_replace(notification(200));
     node.port_mapping_tick(0);
     node.discovery_tick(crate::experiment::WALL, 0)?;
     let original = node.port_mapping_observation().expect("time-zero fact");
@@ -704,7 +792,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     );
 
     // Even at the same logical time and external port, a real notification is a new fact.
-    answer.send_replace(Some(notification(10_000)));
+    answer.send_replace(notification(10_000));
     node.port_mapping_tick(0);
     node.discovery_tick(crate::experiment::WALL, 0)?;
     let renewed = node.port_mapping_observation().expect("new notification");
@@ -750,21 +838,19 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
     let own = mesh_addr(node)?;
-    let answer = crate::connectivity::mapping::injected_discovery_watch(node, runtime.handle())?;
+    let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
         announcing_config(&scratch, b_id, vec![router.address()?]),
         runtime.handle(),
     )?;
     router.cycle(node)?;
     let (entered, release) = pause_next_lookup(node);
-    answer.send_replace(Some(portmapper::MappingInfo {
-        protocol: portmapper::MappingProtocol::Pcp,
-        transport: portmapper::Protocol::Udp,
-        local: own,
-        external: own,
-        lease: Some(Duration::from_secs(30)),
-        gateway_binding: None,
-    }));
+    crate::connectivity::mapping::tests::announced(
+        &answer,
+        own,
+        own,
+        Some(Duration::from_secs(30)),
+    );
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
     let approved = discovery.approved.expect("production approval");
@@ -842,21 +928,19 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
     let own = mesh_addr(node)?;
-    let answer = crate::connectivity::mapping::injected_discovery_watch(node, runtime.handle())?;
+    let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
         announcing_config(&scratch, b_id, vec![router.address()?]),
         runtime.handle(),
     )?;
     router.cycle(node)?;
     let (entered, release) = pause_next_lookup(node);
-    answer.send_replace(Some(portmapper::MappingInfo {
-        protocol: portmapper::MappingProtocol::Pcp,
-        transport: portmapper::Protocol::Udp,
-        local: own,
-        external: own,
-        lease: Some(Duration::from_secs(30)),
-        gateway_binding: None,
-    }));
+    crate::connectivity::mapping::tests::announced(
+        &answer,
+        own,
+        own,
+        Some(Duration::from_secs(30)),
+    );
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
     assert!(discovery.approved.is_some());
@@ -952,12 +1036,13 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
                 external,
                 expires,
                 epoch: discovery.permit_epoch.load(super::Ordering::Acquire),
+                binding: Some(super::BindingFence::synthetic()),
             };
             for _ in 0..super::CONTROL_QUEUE {
                 assert!(
                     discovery
                         .control
-                        .try_send(super::Command::Approve(stale))
+                        .try_send(super::Command::Approve(stale.clone()))
                         .is_ok()
                 );
             }

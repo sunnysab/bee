@@ -45,6 +45,19 @@ struct DiscoveredDevice {
 pub struct Tokio;
 
 impl Provider for Tokio {
+    async fn send_async_guarded(
+        url: &str,
+        action: &str,
+        body: &str,
+        binding: Option<&GatewayBinding>,
+        guard: Option<&super::RequestGuard>,
+    ) -> Result<String, RequestError> {
+        if let Some(guard) = guard {
+            guard.check()?;
+        }
+        Self::send_async_bound(url, action, body, binding).await
+    }
+
     async fn send_async(url: &str, action: &str, body: &str) -> Result<String, RequestError> {
         send_request(url, action, body, None).await
     }
@@ -133,6 +146,7 @@ async fn send_request(
 /// Search for a gateway with the provided options.
 pub async fn search_gateway(options: SearchOptions) -> Result<Gateway<Tokio>, SearchError> {
     let gateway_binding = options.gateway_binding.clone();
+    let request_guard = options.request_guard.clone();
     let discovered = search_device(options, SearchTarget::Wan).await?;
     let wan = discovered.urls.wan.ok_or(SearchError::InvalidResponse)?;
     let control_schema = discovered.control_schema.ok_or(SearchError::InvalidResponse)?;
@@ -147,6 +161,7 @@ pub async fn search_gateway(options: SearchOptions) -> Result<Gateway<Tokio>, Se
         ipv6_firewall_control_url: discovered.urls.ipv6_firewall_control_url,
         provider: Tokio,
         gateway_binding,
+        request_guard,
     })
 }
 
@@ -156,7 +171,7 @@ pub async fn search_gateway(options: SearchOptions) -> Result<Gateway<Tokio>, Se
 #[cfg(feature = "ipv6")]
 pub async fn search_ipv6_firewall_gateway(options: SearchOptions) -> Result<Ipv6FirewallGateway<Tokio>, SearchError> {
     // The firewall handle carries no transport context, so a binding can not be propagated.
-    if options.gateway_binding.is_some() {
+    if options.gateway_binding.is_some() || options.request_guard.is_some() {
         return Err(unsupported("the IPv6 firewall search does not support a gateway binding").into());
     }
     let discovered = search_device(options, SearchTarget::Firewall).await?;
@@ -201,7 +216,7 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
         Some(binding) => SocketAddr::new(IpAddr::V4(binding.gateway_addr), options.broadcast_address.port()),
         None => options.broadcast_address,
     };
-    send_search_request(&mut socket, search_addr).await?;
+    send_search_request(&mut socket, search_addr, options.request_guard.as_ref()).await?;
     let response_timeout = options.single_search_timeout.unwrap_or(RESPONSE_TIMEOUT);
 
     // A bound search trusts exactly one gateway, and `allowed_gateway_ips` must not widen it.
@@ -253,7 +268,15 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
             continue;
         }
 
-        let urls = match get_control_urls(&addr, &root_url, &allowed, binding.as_ref()).await {
+        let urls = match get_control_urls(
+            &addr,
+            &root_url,
+            &allowed,
+            binding.as_ref(),
+            options.request_guard.as_ref(),
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => {
                 debug!("error getting control URLs: {}", e);
@@ -266,7 +289,14 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
                 let Some(wan) = urls.wan.as_ref() else {
                     continue;
                 };
-                match get_control_schemas(&addr, &wan.control_schema_url, binding.as_ref()).await {
+                match get_control_schemas(
+                    &addr,
+                    &wan.control_schema_url,
+                    binding.as_ref(),
+                    options.request_guard.as_ref(),
+                )
+                .await
+                {
                     Ok(schema) => Some(schema),
                     Err(e) => {
                         debug!("error getting control schemas: {}", e);
@@ -329,7 +359,11 @@ fn bind_to_device(_socket: &std::net::UdpSocket, _interface: &str) -> std::io::R
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-async fn send_search_request(socket: &mut UdpSocket, addr: SocketAddr) -> Result<(), SearchError> {
+async fn send_search_request(
+    socket: &mut UdpSocket,
+    addr: SocketAddr,
+    guard: Option<&super::RequestGuard>,
+) -> Result<(), SearchError> {
     debug!(
         "sending broadcast request to: {} on interface: {:?}",
         addr,
@@ -338,6 +372,9 @@ async fn send_search_request(socket: &mut UdpSocket, addr: SocketAddr) -> Result
     let mut sent_any = false;
     let mut last_send_error: Option<std::io::Error> = None;
     for request in search_requests(&addr) {
+        if let Some(guard) = guard {
+            guard.check()?;
+        }
         match socket.send_to(request.as_bytes(), &addr).await {
             Ok(_) => sent_any = true,
             Err(e) => {
@@ -380,7 +417,11 @@ async fn get_control_urls(
     path: &str,
     allowed: &[IpAddr],
     binding: Option<&GatewayBinding>,
+    guard: Option<&super::RequestGuard>,
 ) -> Result<parsing::DeviceUrls, SearchError> {
+    if let Some(guard) = guard {
+        guard.check()?;
+    }
     let target = endpoint::target(*addr, path)?;
     let resp = if crate::common::linklocal::is_scoped_link_local(&target.addr) {
         raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
@@ -414,7 +455,11 @@ async fn get_control_schemas(
     addr: &SocketAddr,
     control_schema_url: &str,
     binding: Option<&GatewayBinding>,
+    guard: Option<&super::RequestGuard>,
 ) -> Result<HashMap<String, Vec<String>>, SearchError> {
+    if let Some(guard) = guard {
+        guard.check()?;
+    }
     let target = endpoint::target(*addr, control_schema_url)?;
     let resp = if crate::common::linklocal::is_scoped_link_local(&target.addr) {
         raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)

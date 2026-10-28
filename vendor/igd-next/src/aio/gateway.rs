@@ -37,6 +37,8 @@ pub struct Gateway<P> {
     ///
     /// It is the binding configured in the [`crate::SearchOptions`] that found the gateway.
     pub gateway_binding: Option<GatewayBinding>,
+    /// Authorization rechecked by every SOAP action, including retries and fallbacks.
+    pub request_guard: Option<super::RequestGuard>,
 }
 
 #[cfg(feature = "ipv6")]
@@ -68,7 +70,17 @@ impl<P: Provider> Gateway<P> {
     async fn perform_request(&self, action: &str, body: &str, ok: &str) -> Result<RequestReponse, RequestError> {
         let url = self.control_target()?.transport_url();
         let header = messages::soap_action(&self.service_type, action);
-        let text = P::send_async_bound(&url, &header, body, self.gateway_binding.as_ref()).await?;
+        if let Some(guard) = &self.request_guard {
+            guard.check()?;
+        }
+        let text = P::send_async_guarded(
+            &url,
+            &header,
+            body,
+            self.gateway_binding.as_ref(),
+            self.request_guard.as_ref(),
+        )
+        .await?;
         parsing::parse_response(text, ok)
     }
 
@@ -339,7 +351,7 @@ impl<P: Provider> Gateway<P> {
     /// A handle carries no transport context, so a bound gateway has none: its pinhole helpers fail
     /// with `FirewallControlUnavailable` instead of silently dropping the binding.
     pub fn ipv6_firewall(&self) -> Option<Ipv6FirewallGateway<P>> {
-        if self.gateway_binding.is_some() {
+        if self.gateway_binding.is_some() || self.request_guard.is_some() {
             return None;
         }
         self.ipv6_firewall_control_url

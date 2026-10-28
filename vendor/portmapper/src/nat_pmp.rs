@@ -96,6 +96,7 @@ impl Mapping {
         gateway: Ipv4Addr,
         external_port: Option<NonZeroU16>,
         binding: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
         Self::map(
             map_protocol(protocol),
@@ -104,12 +105,17 @@ impl Mapping {
             gateway,
             external_port,
             binding,
+            guard,
         )
         .await
     }
 
     /// Renews this mapping before the server drops it, keeping the transport it was created with.
-    pub(crate) async fn renew(&self, binding: Option<&GatewayBinding>) -> Result<Self, Error> {
+    pub(crate) async fn renew(
+        &self,
+        binding: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
+    ) -> Result<Self, Error> {
         Self::map(
             self.protocol,
             self.local_ip,
@@ -117,6 +123,7 @@ impl Mapping {
             self.gateway,
             Some(self.external_port),
             binding,
+            guard,
         )
         .await
     }
@@ -128,7 +135,9 @@ impl Mapping {
         gateway: Ipv4Addr,
         external_port: Option<NonZeroU16>,
         binding: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
+        crate::check_request(binding, guard)?;
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
@@ -142,6 +151,7 @@ impl Mapping {
             lifetime_seconds: MAPPING_REQUESTED_LIFETIME_SECONDS,
         };
 
+        crate::check_request(binding, guard)?;
         socket.send(&req.encode()).await?;
 
         // wait for the response and decode it
@@ -177,6 +187,20 @@ impl Mapping {
 
         // now send the second request to get the external address
         let req = Request::ExternalAddress;
+        if let Err(error) = crate::check_request(binding, guard) {
+            let owned = Self {
+                protocol: proto,
+                local_ip,
+                local_port,
+                gateway,
+                external_port,
+                external_addr: Ipv4Addr::UNSPECIFIED,
+                lifetime_seconds,
+                binding: binding.cloned(),
+            };
+            let _ = tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
+            return Err(error.into());
+        }
         socket.send(&req.encode()).await?;
 
         // wait for the response and decode it
@@ -259,8 +283,9 @@ pub async fn probe_available(
     local_ip: Ipv4Addr,
     gateway: Ipv4Addr,
     binding: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
 ) -> bool {
-    match probe_available_fallible(local_ip, gateway, binding).await {
+    match probe_available_fallible(local_ip, gateway, binding, guard).await {
         Ok(response) => {
             trace!("probe response: {response:?}");
             match response {
@@ -283,13 +308,16 @@ async fn probe_available_fallible(
     local_ip: Ipv4Addr,
     gateway: Ipv4Addr,
     binding: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
 ) -> Result<Response, Error> {
+    crate::check_request(binding, guard)?;
     binding::check(binding, local_ip, gateway)?;
 
     // create the socket and send the request
     let socket = binding::udp(binding, local_ip)?;
     socket.connect((gateway, protocol::SERVER_PORT).into())?;
     let req = Request::ExternalAddress;
+    crate::check_request(binding, guard)?;
     socket.send(&req.encode()).await?;
 
     // wait for the response and decode it

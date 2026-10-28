@@ -14,6 +14,7 @@ use mesh_core::{
     identity::{Identity, Trust, network_id},
     management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy, State},
 };
+use portmapper::MappingInfo;
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -517,9 +518,39 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
 
 /// Replaces the slot's backend watcher with one this test drives, so an answer and its timing are
 /// injected instead of awaited from a real gateway.
-pub(crate) fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInfo>> {
-    let (answer, watch) = watch::channel(None);
+pub(crate) fn injected_watch(
+    node: &mut Node,
+    runtime: &tokio::runtime::Runtime,
+) -> watch::Sender<MappingSnapshot> {
+    let reader = node
+        .port_mapping
+        .as_ref()
+        .expect("state")
+        .client
+        .as_ref()
+        .expect("real client")
+        .watch_binding_state();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = *reader.borrow();
+                assert!(reader.has_changed().is_ok(), "real binding monitor closed");
+                if state.valid && state.revision != u64::MAX {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real loopback kernel binding validates");
+    });
+    let revision = reader.borrow().revision;
+    let (answer, watch) = watch::channel(MappingSnapshot {
+        revision,
+        info: None,
+    });
     let state = node.port_mapping.as_mut().expect("state");
+    state.binding_revision = revision;
     state.info = watch;
     state.observation = None;
     answer
@@ -527,32 +558,36 @@ pub(crate) fn injected_watch(node: &mut Node) -> watch::Sender<Option<MappingInf
 
 /// One answer for the slot's own tuple, exactly as the backend would publish it.
 pub(crate) fn announced(
-    answer: &watch::Sender<Option<MappingInfo>>,
+    answer: &watch::Sender<MappingSnapshot>,
     local: SocketAddrV4,
     external: SocketAddrV4,
     lease: Option<Duration>,
 ) {
-    answer.send_replace(Some(MappingInfo {
-        protocol: MappingProtocol::Pcp,
-        transport: portmapper::Protocol::Udp,
-        local,
-        external,
-        lease,
-        gateway_binding: None,
-    }));
+    let revision = answer.borrow().revision;
+    answer.send_replace(MappingSnapshot {
+        revision,
+        info: Some(MappingInfo {
+            protocol: MappingProtocol::Pcp,
+            transport: portmapper::Protocol::Udp,
+            local,
+            external,
+            lease,
+            gateway_binding: None,
+        }),
+    });
 }
 
 /// One enabled slot on the Node's only IPv4 socket, with a watcher this test drives.
 fn mapped(
     runtime: &tokio::runtime::Runtime,
-) -> (Node, SocketAddrV4, watch::Sender<Option<MappingInfo>>) {
+) -> (Node, SocketAddrV4, watch::Sender<MappingSnapshot>) {
     let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
     let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
         panic!("an IPv4 socket was bound");
     };
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .expect("enabled");
-    let answer = injected_watch(&mut node);
+    let answer = injected_watch(&mut node, runtime);
     (node, local, answer)
 }
 
@@ -655,7 +690,7 @@ fn an_expired_observation_does_not_touch_a_healthy_session() {
     nodes[0]
         .enable_port_mapping(binding(*local.ip()), &handle)
         .expect("enabled");
-    let answer = injected_watch(&mut nodes[0]);
+    let answer = injected_watch(&mut nodes[0], &runtime);
     announced(
         &answer,
         local,
@@ -710,7 +745,7 @@ fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
     let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
         panic!("an IPv4 socket was bound");
     };
-    let answer = injected_watch(&mut node);
+    let answer = injected_watch(&mut node, &runtime);
     let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
 
     // An ordinary durable commit in flight only suspends publication; the slot stays owned.
@@ -868,7 +903,7 @@ fn an_enable_on_a_long_polled_node_still_publishes_a_new_answer() {
     };
     node.enable_port_mapping(binding(*local.ip()), &handle)
         .expect("enabled");
-    let answer = injected_watch(&mut node);
+    let answer = injected_watch(&mut node, &runtime);
     announced(
         &answer,
         local,
@@ -882,4 +917,195 @@ fn an_enable_on_a_long_polled_node_still_publishes_a_new_answer() {
     runtime
         .block_on(node.disable_port_mapping())
         .expect("stopped");
+}
+
+/// Exercise the real Client lifecycle fence without pretending this is an OS event injection.
+fn recheck_real_binding(runtime: &tokio::runtime::Runtime, node: &Node) -> u64 {
+    let state = node.port_mapping.as_ref().expect("state");
+    let client = state.client.as_ref().expect("real client").clone();
+    let old = client.binding_state().revision;
+    client.deactivate();
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.binding_state().revision == old {
+                tokio::task::yield_now().await;
+            }
+            client.update_local_port(NonZeroU16::new(state.local.port()).unwrap());
+            while !client.binding_state().valid {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real listener is stopped and the same kernel binding is rechecked");
+    });
+    client.binding_state().revision
+}
+
+#[test]
+fn coalesced_none_and_some_withdraw_first_and_getter_rejects_before_tick() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, Some(Duration::from_millis(2_000)));
+    node.poll(WALL, 0).unwrap();
+    let old = node.port_mapping_observation().unwrap();
+    let revision = recheck_real_binding(&runtime, &node);
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "known epoch changes fence the getter before poll"
+    );
+    answer.send_replace(MappingSnapshot {
+        revision,
+        info: None,
+    });
+    announced(&answer, local, external, Some(Duration::from_millis(2_000)));
+    node.poll(WALL, 500).unwrap();
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "the withdrawal is visible for one tick"
+    );
+    node.poll(WALL, 600).unwrap();
+    let new = node.port_mapping_observation().unwrap();
+    assert!(new.generation > old.generation);
+    assert_eq!(
+        new.validation_deadline_ms, 2_000,
+        "the withdrawal tick cannot extend a queued lease"
+    );
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn an_old_epoch_some_cannot_be_dated_as_a_new_lease() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, None);
+    node.poll(WALL, 0).unwrap();
+    recheck_real_binding(&runtime, &node);
+    announced(&answer, local, external, None); // the injected watcher still carries the old epoch
+    node.poll(WALL, 100).unwrap();
+    node.poll(WALL, 200).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let local = node.port_mapping.as_ref().unwrap().local;
+    let answer = injected_watch(&mut node, &runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, None);
+    node.poll(WALL, 0).unwrap();
+    let view = node.management_view.as_mut().unwrap();
+    view.routes_required = true;
+    view.routes_version = 0;
+    let revision = recheck_real_binding(&runtime, &node);
+    answer.send_replace(MappingSnapshot {
+        revision,
+        info: None,
+    });
+    announced(&answer, local, external, None);
+    node.poll(WALL, 100).unwrap();
+    assert!(!node.port_mapping.as_ref().unwrap().published);
+    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.poll(WALL, 200).unwrap();
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "the event tick must not hide policy suspension"
+    );
+    announced(&answer, local, external, None);
+    node.poll(WALL, 300).unwrap();
+    assert!(node.port_mapping_observation().is_some());
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn generation_exhaustion_on_expiry_cannot_publish_a_waiting_answer() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, Some(Duration::from_millis(100)));
+    node.poll(WALL, 0).unwrap();
+    node.port_mapping.as_mut().unwrap().generation = u64::MAX;
+    announced(&answer, local, external, None);
+    node.poll(WALL, 100).unwrap();
+    let state = node.port_mapping.as_ref().unwrap();
+    assert!(state.disabled && state.client.is_some());
+    assert_eq!(node.port_mapping_serial, u64::MAX);
+    assert!(node.port_mapping_observation().is_none());
+    node.poll(WALL, 101).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
+        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+    ));
+}
+
+#[test]
+fn generation_exhaustion_during_pending_never_resumes_publication() {
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let local = node.port_mapping.as_ref().unwrap().local;
+    let answer = injected_watch(&mut node, &runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, None);
+    node.poll(WALL, 0).unwrap();
+    node.port_mapping.as_mut().unwrap().generation = u64::MAX - 1;
+    let view = node.management_view.as_mut().unwrap();
+    view.routes_required = true;
+    view.routes_version = 0;
+    node.poll(WALL, 1).unwrap();
+    assert!(node.port_mapping.as_ref().unwrap().disabled);
+    assert_eq!(node.port_mapping_serial, u64::MAX);
+    node.management_view.as_mut().unwrap().routes_version = 1;
+    announced(&answer, local, external, None);
+    node.poll(WALL, 2).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    assert!(node.port_mapping.as_ref().unwrap().client.is_some());
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn generation_overflow_is_terminal_and_an_old_cleanup_ack_cannot_free_a_new_slot() {
+    let runtime = test_runtime();
+    let (mut node, _, _) = mapped(&runtime);
+    node.port_mapping.as_mut().unwrap().generation = u64::MAX;
+    recheck_real_binding(&runtime, &node);
+    node.poll(WALL, 1).unwrap();
+    assert!(node.port_mapping.as_ref().unwrap().disabled);
+    assert!(node.port_mapping_observation().is_none());
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
+        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+    ));
+
+    let (mut node, _, _) = mapped(&runtime);
+    let late = node.disable_port_mapping();
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let generation = node.port_mapping.as_ref().unwrap().generation;
+    runtime.block_on(late).unwrap();
+    node.poll(WALL, 1).unwrap();
+    assert_eq!(node.port_mapping.as_ref().unwrap().generation, generation);
+    assert!(!node.port_mapping.as_ref().unwrap().disabled);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
 }

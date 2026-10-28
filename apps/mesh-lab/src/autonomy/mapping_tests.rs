@@ -72,7 +72,7 @@ fn mapping_is_a_deduplicated_fourth_hint_not_a_local_target_or_path() {
     observe_stun(node, "127.0.0.9:41000".parse().unwrap(), 0);
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(node);
+    let answer = injected_watch(node, &runtime);
     announced(&answer, local, external, None);
     tick(node, 0);
     let record = own_record(node, 0);
@@ -143,7 +143,7 @@ fn expiry_pending_recovery_and_same_port_notifications_refresh_signed_provenance
     authorize(node, true, mesh_core::management::PERMANENT, true, WALL);
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(node);
+    let answer = injected_watch(node, &runtime);
     announced(&answer, local, external, Some(Duration::from_millis(2000)));
     tick(node, 0);
     let first = own_record(node, 0);
@@ -205,7 +205,7 @@ fn disabled_generations_and_changed_bindings_cannot_return_from_an_old_watch() {
     let external: SocketAddrV4 = "127.0.0.8:40000".parse().unwrap();
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let old_answer = injected_watch(node);
+    let old_answer = injected_watch(node, &runtime);
     announced(&old_answer, local, external, None);
     tick(node, 0);
     let old = own_record(node, 0);
@@ -223,11 +223,17 @@ fn disabled_generations_and_changed_bindings_cannot_return_from_an_old_watch() {
     next_binding.gateway_addr = "127.0.0.2".parse().unwrap();
     node.enable_port_mapping(next_binding.clone(), runtime.handle())
         .unwrap();
+    let old_revision = old_answer.borrow().revision;
     assert!(
-        old_answer.send(None).is_err(),
+        old_answer
+            .send(portmapper::MappingSnapshot {
+                revision: old_revision,
+                info: None,
+            })
+            .is_err(),
         "the old watch no longer owns a receiver"
     );
-    let answer = injected_watch(node);
+    let answer = injected_watch(node, &runtime);
     tick(node, 2);
     assert!(!has_mapping(node, external, 2));
     announced(&answer, local, external, None);
@@ -265,7 +271,7 @@ fn failed_replacement_blocks_residual_queue_and_topology_anti_entropy_with_bound
     let external: SocketAddrV4 = "127.0.0.8:40000".parse().unwrap();
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(node);
+    let answer = injected_watch(node, &runtime);
     announced(&answer, local, external, None);
     node.enrollment.as_mut().unwrap().autonomy.output = Bucket::new(0, 0);
     tick(node, 1000);
@@ -456,7 +462,7 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     lab.nodes[0]
         .enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(&mut lab.nodes[0]);
+    let answer = injected_watch(&mut lab.nodes[0], &runtime);
     announced(
         &answer,
         local,
@@ -511,7 +517,7 @@ fn tcp_only_withdrawal_keeps_noise_authenticated_tcp_and_session_counter() {
     nodes[0]
         .enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(&mut nodes[0]);
+    let answer = injected_watch(&mut nodes[0], &runtime);
     announced(&answer, local, "127.0.0.8:40000".parse().unwrap(), None);
     nodes[0].port_mapping_tick(0);
     assert!(nodes[0].port_mapping_observation().is_some());
@@ -621,7 +627,7 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
     lab.nodes[0]
         .enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
-    let answer = injected_watch(&mut lab.nodes[0]);
+    let answer = injected_watch(&mut lab.nodes[0], &runtime);
     announced(&answer, local, external, None);
     // Autonomy enqueues into a real TCP carrier, but no carrier poll may write it yet.
     tick(&mut lab.nodes[0], 1500);

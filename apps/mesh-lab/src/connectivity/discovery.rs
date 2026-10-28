@@ -238,18 +238,56 @@ pub(super) struct Snapshot {
     pub(super) observed: Option<(u64, bool)>,
 }
 
+/// A non-owner SDK fence tied to the mapping snapshot that authorized this announcement.
+#[cfg(feature = "connectivity-mapping")]
+#[derive(Clone)]
+struct BindingFence {
+    reader: tokio::sync::watch::Receiver<portmapper::BindingState>,
+    expected_revision: u64,
+    // Pure control/clock fixtures only; production Node capture always leaves this empty.
+    #[cfg(test)]
+    _synthetic_source: Option<tokio::sync::watch::Sender<portmapper::BindingState>>,
+}
+
+#[cfg(feature = "connectivity-mapping")]
+impl BindingFence {
+    fn current(&self) -> bool {
+        let state = *self.reader.borrow();
+        self.reader.has_changed().is_ok()
+            && state.valid
+            && state.revision != u64::MAX
+            && state.revision == self.expected_revision
+    }
+
+    /// Synthetic source for legacy control/clock units only, never for a Node/kernel fixture.
+    #[cfg(test)]
+    fn synthetic() -> Self {
+        let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+            revision: 7,
+            valid: true,
+        });
+        Self {
+            reader,
+            expected_revision: 7,
+            _synthetic_source: Some(source),
+        }
+    }
+}
+
 /// One host-approved announcement, captured by the Node and never re-stamped by the worker.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Approval {
     generation: u64,
     epoch: u64,
     external: SocketAddrV4,
     /// Absolute deadline in this worker's own clock.
     expires: u64,
+    #[cfg(feature = "connectivity-mapping")]
+    binding: Option<BindingFence>,
 }
 
 /// Identity of a mapping observation, kept independently of discovery's generation.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Candidate {
     mapping_generation: u64,
     observed_ms: u64,
@@ -258,19 +296,26 @@ struct Candidate {
     local: SocketAddrV4,
     external: SocketAddrV4,
     deadline: u64,
+    #[cfg(feature = "connectivity-mapping")]
+    binding: Option<BindingFence>,
 }
 
 impl Candidate {
-    fn stamp(self) -> (u64, u64) {
+    fn stamp(&self) -> (u64, u64) {
         (self.mapping_generation, self.revision)
     }
 
-    fn same_fact(self, other: Self) -> bool {
-        self.stamp() == other.stamp()
+    fn same_fact(&self, other: &Self) -> bool {
+        let same = self.stamp() == other.stamp()
             && self.observed_ms == other.observed_ms
             && self.socket == other.socket
             && self.local == other.local
-            && self.external == other.external
+            && self.external == other.external;
+        #[cfg(feature = "connectivity-mapping")]
+        let same = same
+            && self.binding.as_ref().map(|fence| fence.expected_revision)
+                == other.binding.as_ref().map(|fence| fence.expected_revision);
+        same
     }
 }
 
@@ -743,8 +788,11 @@ impl Discovery {
                 candidate.deadline.saturating_sub(now),
             ))
             .unwrap_or(at);
+        let new_fact = window
+            .as_ref()
+            .is_none_or(|old| !old.fact.same_fact(&candidate));
         let expires = match window.as_ref() {
-            Some(old) if old.fact.same_fact(candidate) => old.expires.min(converted),
+            Some(old) if old.fact.same_fact(&candidate) => old.expires.min(converted),
             Some(old) if candidate.stamp() <= old.fact.stamp() => {
                 self.revoke();
                 return;
@@ -752,7 +800,7 @@ impl Discovery {
             _ => converted,
         };
         *window = Some(AnnouncementWindow {
-            fact: candidate,
+            fact: candidate.clone(),
             expires,
         });
         let Some(sample) = self.worker_clock() else {
@@ -781,7 +829,7 @@ impl Discovery {
         }
         let generation = self.generation.load(Ordering::Acquire);
         let approval = (generation, candidate.external, expires);
-        if self.approved != Some(approval) {
+        if self.approved != Some(approval) || new_fact {
             // Replacement invalidates the old tuple even when the control queue is full.
             self.permit_epoch.fetch_add(1, Ordering::AcqRel);
             self.approved = Some(approval);
@@ -795,6 +843,8 @@ impl Discovery {
                     epoch: self.permit_epoch.load(Ordering::Acquire),
                     external: candidate.external,
                     expires,
+                    #[cfg(feature = "connectivity-mapping")]
+                    binding: candidate.binding.clone(),
                 }))
                 .is_ok();
         }
@@ -894,7 +944,8 @@ type TestDiscoveryStatus = (
 #[cfg(all(test, feature = "connectivity-mapping"))]
 impl Discovery {
     /// Offer the approval a mapping answer would produce. `generation` is explicit so a stale one
-    /// can be exercised; the worker starts at generation 1.
+    /// can be exercised; the worker starts at generation 1. The binding here is synthetic too:
+    /// production Node/kernel fixtures must capture the real SDK reader instead.
     fn test_approve(&mut self, external: SocketAddrV4, generation: Option<u64>, lease_ms: u64) {
         let generation = generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
         let expires = self.worker_clock().unwrap_or(0).saturating_add(lease_ms);
@@ -907,6 +958,7 @@ impl Discovery {
             epoch,
             external,
             expires,
+            binding: Some(BindingFence::synthetic()),
         }));
     }
 
@@ -1225,7 +1277,7 @@ impl Worker {
     /// re-stamped, and the rotated-out key is re-checked here, so a query that outlived its window
     /// announces nothing.
     fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) {
-        let Some(approval) = self.approval else {
+        let Some(approval) = self.approval.clone() else {
             return;
         };
         let now = self.now();
@@ -1259,12 +1311,24 @@ impl Worker {
         } else {
             approval.expires
         };
+        #[cfg(feature = "connectivity-mapping")]
+        let binding = approval.binding.clone();
         let guard = Arc::new(move || {
             current.load(Ordering::Acquire) == approval.generation
                 && allowed.load(Ordering::Acquire)
                 && !stopping.load(Ordering::Acquire)
                 && elapsed(started) < expires
                 && epoch.load(Ordering::Acquire) == approval.epoch
+                && {
+                    #[cfg(feature = "connectivity-mapping")]
+                    {
+                        binding.as_ref().is_some_and(BindingFence::current)
+                    }
+                    #[cfg(not(feature = "connectivity-mapping"))]
+                    {
+                        false
+                    }
+                }
         });
         let outcome = backend.announce_guarded(key.bytes, approval.external, Some(guard));
         // A record that really left this Node stays counted even if the generation moved meanwhile;
@@ -1724,7 +1788,9 @@ impl Node {
             exact,
             member,
         };
-        let revision = self.port_mapping.as_ref()?.observation_revision();
+        let state = self.port_mapping.as_ref()?;
+        let revision = state.observation_revision();
+        let (reader, expected_revision) = state.announcement_binding()?;
         announce_candidate(
             gate,
             Some((observation.external, observation.validation_deadline_ms)),
@@ -1738,6 +1804,12 @@ impl Node {
             local: observation.local,
             external,
             deadline: observation.validation_deadline_ms,
+            binding: Some(BindingFence {
+                reader,
+                expected_revision,
+                #[cfg(test)]
+                _synthetic_source: None,
+            }),
         })
     }
 

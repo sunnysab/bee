@@ -79,10 +79,10 @@ pub fn search_ipv6_firewall_gateway(options: SearchOptions) -> Result<Ipv6Firewa
 fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDevice, SearchError> {
     // The synchronous transport can not bind its sockets to a device, so honouring the option
     // would silently weaken it.
-    if options.gateway_binding.is_some() {
+    if options.gateway_binding.is_some() || options.request_guard.is_some() {
         return Err(SearchError::IoError(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "the synchronous search does not support a gateway binding",
+            "the synchronous search does not support a gateway binding or request guard",
         )));
     }
 

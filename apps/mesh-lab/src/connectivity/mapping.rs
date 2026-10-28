@@ -8,7 +8,7 @@
 //! same value never extends that window.
 use crate::Node;
 use mesh_core::{Error, Result, transport::NetScope};
-use portmapper::{Client, Config, GatewayBinding, MappingInfo, MappingProtocol};
+use portmapper::{Client, Config, GatewayBinding, MappingProtocol, MappingSnapshot};
 use std::{
     future::Future,
     net::{SocketAddr, SocketAddrV4},
@@ -69,7 +69,8 @@ pub enum Reachability {
 pub(crate) struct PortMapping {
     /// Kept until `Client::shutdown` confirms the teardown, so ownership survives cancellation.
     client: Option<Client>,
-    info: tokio::sync::watch::Receiver<Option<MappingInfo>>,
+    info: tokio::sync::watch::Receiver<MappingSnapshot>,
+    binding_revision: u64,
     binding: GatewayBinding,
     socket: usize,
     local: SocketAddrV4,
@@ -107,6 +108,43 @@ impl PortMapping {
         self.observation_revision
     }
 
+    /// Non-owner reader paired with the revision of this slot's accepted mapping snapshot.
+    #[cfg(feature = "connectivity-dht")]
+    pub(super) fn announcement_binding(
+        &self,
+    ) -> Option<(tokio::sync::watch::Receiver<portmapper::BindingState>, u64)> {
+        if !self.published || self.observation.is_none() || !self.binding_current() {
+            return None;
+        }
+        Some((
+            self.client.as_ref()?.watch_binding_state(),
+            self.binding_revision,
+        ))
+    }
+
+    fn advance(&mut self) -> bool {
+        match self
+            .generation
+            .checked_add(1)
+            .filter(|next| *next != u64::MAX)
+        {
+            Some(next) => {
+                self.generation = next;
+                true
+            }
+            None => {
+                self.generation = u64::MAX;
+                self.published = false;
+                self.observation = None;
+                self.disabled = true;
+                if let Some(client) = &self.client {
+                    client.deactivate();
+                }
+                false
+            }
+        }
+    }
+
     /// Withdraws the publication of this generation without giving up a lease a confirmed policy
     /// already produced; a later confirmed allow may publish again under the next generation.
     fn suspend(&mut self) {
@@ -123,7 +161,7 @@ impl PortMapping {
         }
         self.published = false;
         self.observation = None;
-        self.generation = self.generation.saturating_add(1);
+        self.advance();
     }
 
     /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
@@ -148,6 +186,13 @@ impl PortMapping {
         }
     }
 
+    fn binding_current(&self) -> bool {
+        self.client.as_ref().is_some_and(|client| {
+            let state = client.binding_state();
+            state.valid && state.revision == self.binding_revision && state.revision != u64::MAX
+        })
+    }
+
     /// Publishes at most one genuinely new backend value of this tuple. A released slot or another
     /// tuple publishes nothing; no lease, port or protocol is invented here.
     ///
@@ -156,6 +201,11 @@ impl PortMapping {
     /// re-reading the same value neither republishes nor extends anything, while a renewal that
     /// keeps the external port still counts as one.
     fn refresh(&mut self, now: u64, since: u64) {
+        if !self.binding_current() {
+            self.observation = None;
+            self.discard();
+            return;
+        }
         if !self.published {
             // A value that waited out a suspension is not a fact of this slot on resume.
             self.discard();
@@ -168,13 +218,19 @@ impl PortMapping {
         {
             // The slot keeps its client: an answer expiring is not a revoked gateway lease.
             self.observation = None;
-            self.generation = self.generation.saturating_add(1);
+            if !self.advance() {
+                return;
+            }
         }
         if !matches!(self.info.has_changed(), Ok(true)) {
             return;
         }
         let latest = self.info.borrow_and_update().clone();
-        self.observation = match latest {
+        if latest.revision != self.binding_revision || !self.binding_current() {
+            self.observation = None;
+            return;
+        }
+        self.observation = match latest.info {
             Some(info) if info.local == self.local => {
                 // A reported lease bounds the answer at the gateway's own deadline, an unknown one
                 // gets one conservative window. Either way the window starts at the previous read:
@@ -247,14 +303,19 @@ impl Node {
         };
         let (socket, local) = self.port_mapping_socket(&binding)?;
         let port = NonZeroU16::new(local.port()).ok_or(Error::Invalid("PORT_MAPPING_BAD_PORT"))?;
-        let generation = self
+        let Some(generation) = self
             .port_mapping_serial
             .checked_add(1)
-            .ok_or(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))?;
+            .filter(|generation| *generation != u64::MAX)
+        else {
+            self.port_mapping_serial = u64::MAX;
+            return Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"));
+        };
         let _entered = handle.enter();
         let client = Client::new_bound(Config::default(), binding.clone())
             .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
-        let info = client.watch_mapping_info();
+        let info = client.watch_mapping_snapshot();
+        let binding_revision = client.binding_state().revision;
         client.update_local_port(port);
         // The first tick must not date a value that waited out this enable as fresh, and `enable`
         // has no clock of its own, so the slot inherits this Node's latest logical time.
@@ -263,6 +324,7 @@ impl Node {
         self.port_mapping = Some(PortMapping {
             client: Some(client),
             info,
+            binding_revision,
             binding,
             socket,
             local,
@@ -284,7 +346,7 @@ impl Node {
     /// deadline has not been withdrawn by the tick.
     pub fn port_mapping_observation(&self) -> Option<MappingObservation> {
         let state = self.port_mapping.as_ref()?;
-        if !state.published {
+        if !state.published || !state.binding_current() {
             return None;
         }
         state.observation.clone()
@@ -387,7 +449,7 @@ impl Node {
                 answer.validation_deadline_ms,
             )
         });
-        // The previous read lower-bounds how long a value seen only now can already have existed.
+        // Preserve tuple/authority checks and the previous time bound on an event-withdrawal tick.
         let since = state.looked_at;
         let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
         let tuple = self
@@ -398,8 +460,54 @@ impl Node {
             && self.port_mapping_scope().is_ok()
             && self.trust.member(&self.id()).is_ok();
         if !retained {
-            // Another tuple, a closed scope or a lost membership: nothing keeps the old lease.
             self.port_mapping_stop();
+            return;
+        }
+        let kernel = state.client.as_ref().expect("owned client").binding_state();
+        if kernel.revision != state.binding_revision {
+            #[cfg(feature = "connectivity-dht")]
+            self.discovery_revoke_announcement();
+            let state = self.port_mapping.as_mut().expect("checked");
+            state.observation = None;
+            let delta = kernel.revision.checked_sub(state.binding_revision);
+            match delta.and_then(|delta| state.generation.checked_add(delta)) {
+                Some(generation) if kernel.revision != u64::MAX && generation != u64::MAX => {
+                    state.generation = generation
+                }
+                _ => {
+                    state.generation = u64::MAX;
+                    state.stop();
+                    if let Some(client) = &state.client {
+                        client.deactivate();
+                    }
+                }
+            }
+            state.binding_revision = kernel.revision;
+            self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+            // Keep the previous time bound: a new-epoch Some may already be waiting in the watch.
+            let stopped = state.disabled;
+            let confirmed = state.confirmed;
+            if stopped
+                || self.port_mapping_scope().is_err()
+                || self.trust.member(&self.id()).is_err()
+            {
+                self.port_mapping_stop();
+            } else {
+                match self.port_mapping_policy(now) {
+                    Ok(Policy::Allow { .. }) => {}
+                    Ok(Policy::Pending { wall })
+                        if confirmed.is_some_and(|expires| wall < expires) =>
+                    {
+                        let state = self.port_mapping.as_mut().expect("checked");
+                        state.suspend();
+                        state.discard();
+                        self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+                    }
+                    _ => self.port_mapping_stop(),
+                }
+            }
+            // Always expose withdrawal, including D2 own frames, before the event early return.
+            self.sync_mapping_publication(now);
             return;
         }
         match self.port_mapping_policy(now) {
@@ -430,6 +538,7 @@ impl Node {
             Err(_) => self.port_mapping_stop(),
         }
         if let Some(state) = self.port_mapping.as_mut() {
+            self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
             state.looked_at = now;
         }
         #[cfg(feature = "connectivity-dht")]
@@ -572,8 +681,8 @@ impl Node {
 #[cfg(all(test, feature = "connectivity-dht"))]
 pub(super) fn injected_discovery_watch(
     node: &mut Node,
-    handle: &tokio::runtime::Handle,
-) -> Result<tokio::sync::watch::Sender<Option<MappingInfo>>> {
+    runtime: &tokio::runtime::Runtime,
+) -> Result<tokio::sync::watch::Sender<MappingSnapshot>> {
     let local_addr = node
         .addresses()?
         .into_iter()
@@ -588,13 +697,9 @@ pub(super) fn injected_discovery_watch(
             gateway_addr: local_addr,
             interface: "lo".to_string(),
         },
-        handle,
+        runtime.handle(),
     )?;
-    let (answer, watch) = tokio::sync::watch::channel(None);
-    let state = node.port_mapping.as_mut().expect("enabled mapping");
-    state.info = watch;
-    state.observation = None;
-    Ok(answer)
+    Ok(tests::injected_watch(node, runtime))
 }
 
 #[cfg(test)]

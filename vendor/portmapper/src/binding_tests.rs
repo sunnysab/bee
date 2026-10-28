@@ -26,6 +26,18 @@ pub(super) fn bound_lo(local: Ipv4Addr, gateway: Ipv4Addr) -> GatewayBinding {
     }
 }
 
+pub(super) fn request_guard() -> RequestGuard {
+    let (tx, _) = watch::channel(BindingState {
+        revision: 0,
+        valid: true,
+    });
+    RequestGuard::new(move || {
+        let state = *tx.borrow();
+        assert!(state.valid && state.revision == 0);
+        Ok(())
+    })
+}
+
 /// Stub server that plays the router on its loopback address.
 pub(super) async fn stub(gateway: Ipv4Addr) -> UdpSocket {
     UdpSocket::bind((gateway, SERVER_PORT))
@@ -63,6 +75,37 @@ pub(super) fn pmp_address_response(public_ip: Ipv4Addr) -> Vec<u8> {
     buf.extend_from_slice(&0u32.to_be_bytes());
     buf.extend_from_slice(&public_ip.octets());
     buf
+}
+
+#[tokio::test]
+async fn closing_the_binding_state_reader_revokes_the_last_valid_value() {
+    let mut client = Client::new(Config {
+        enable_upnp: false,
+        enable_pcp: false,
+        enable_nat_pmp: false,
+        protocol: Protocol::Udp,
+    });
+    let (sender, reader) = watch::channel(BindingState {
+        revision: 8,
+        valid: true,
+    });
+    client.binding_state = reader;
+    let live = client.watch_binding_state();
+    assert!(client.binding_state().valid);
+    sender.send_replace(BindingState {
+        revision: 9,
+        valid: true,
+    });
+    drop(sender);
+    assert!(
+        !client.binding_state().valid,
+        "closure revokes before any Node tick"
+    );
+    assert_eq!(client.binding_state().revision, 9);
+    assert!(
+        !read_binding(&live).valid,
+        "an unseen last valid update is not authority after closure"
+    );
 }
 
 #[tokio::test]
@@ -114,6 +157,14 @@ fn mismatched_egress_is_rejected_before_io() {
     assert!(binding::check(Some(&bound), bound.local_addr, other).is_err());
     // without a binding there is nothing to enforce
     assert!(binding::check(None, other, other).is_ok());
+    assert!(
+        check_request(None, None).is_ok(),
+        "ordinary requests keep the default path"
+    );
+    assert!(
+        check_request(Some(&bound), None).is_err(),
+        "bound requests cannot omit the live guard"
+    );
 }
 
 #[tokio::test]
@@ -196,6 +247,7 @@ async fn pmp_maps_through_the_bound_egress() {
         gateway,
         None,
         Some(&bound),
+        Some(&request_guard()),
     )
     .await
     .expect("the stub grants a mapping");
@@ -237,6 +289,7 @@ async fn pmp_rejects_a_zero_lifetime_lease() {
         gateway,
         None,
         Some(&bound),
+        Some(&request_guard()),
     )
     .await
     .expect_err("a lease of zero seconds would make every renewal a no-op");
@@ -291,6 +344,7 @@ async fn pmp_release_keeps_the_transport_and_uses_the_bound_egress() {
         gateway,
         None,
         Some(&bound),
+        Some(&request_guard()),
     )
     .await
     .expect("the stub grants a mapping");
@@ -368,7 +422,10 @@ async fn pcp_renew_and_release_reuse_the_nonce() {
     });
 
     assert!(
-        mapping.renew(Some(&bound)).await.is_err(),
+        mapping
+            .renew(Some(&bound), Some(&request_guard()))
+            .await
+            .is_err(),
         "an announce response is not a mapping"
     );
     mapping
@@ -376,6 +433,39 @@ async fn pcp_renew_and_release_reuse_the_nonce() {
         .await
         .expect("the release is sent");
     server_task.await.expect("the stub task ends");
+}
+
+#[tokio::test]
+async fn a_coalesced_deactivate_and_run_revalidates_before_resuming() {
+    let client = Client::new_bound(
+        Config {
+            enable_upnp: false,
+            enable_pcp: false,
+            enable_nat_pmp: false,
+            protocol: Protocol::Udp,
+        },
+        bound_lo(Ipv4Addr::new(127, 0, 0, 130), Ipv4Addr::new(127, 0, 0, 131)),
+    )
+    .unwrap();
+    let revision = client.binding_state().revision;
+    client.deactivate();
+    client.update_local_port(NonZeroU16::new(45_130).unwrap());
+    assert!(
+        !client.binding_state().valid,
+        "Run cannot reuse the old active epoch"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let state = client.binding_state();
+            if state.valid && state.revision > revision {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("coalesced control resumes only after a new kernel validation");
+    client.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -556,6 +646,7 @@ async fn a_mapping_of_an_older_generation_is_released() {
         gateway,
         None,
         Some(&bound),
+        Some(&request_guard()),
     )
     .await
     .expect("the stub grants a mapping");

@@ -152,16 +152,23 @@ impl Mapping {
         port: NonZeroU16,
         gateway: Option<Gateway>,
         preferred_port: Option<NonZeroU16>,
-        bound: Option<&GatewayBinding>,
+        request: crate::RequestContext<'_>,
         description: &str,
     ) -> Result<Self, Error> {
+        let crate::RequestContext {
+            binding: bound,
+            guard,
+        } = request;
+        crate::check_request(bound, guard)?;
         // search for a gateway if there is not one already
         let gateway = match gateway {
             // a reused gateway must be bound the same way, or its requests leave the binding
             Some(known) if known.gateway_binding.as_ref() == bound => known,
             Some(_) => return Err(e!(Error::BindingMismatch)),
-            None => search(bound).await?,
+            None => search(bound, guard).await?,
         };
+        let mut gateway = gateway;
+        gateway.request_guard = guard.cloned();
 
         let std::net::IpAddr::V4(external_ip) = gateway.get_external_ip().await? else {
             return Err(e!(Error::NotIpv4));
@@ -232,12 +239,19 @@ impl Mapping {
     ///
     /// The registration is repeated with the same description, so the entry stays recognisable as
     /// ours for the eventual release.
-    pub(crate) async fn renew(&self, bound: Option<&GatewayBinding>) -> Result<Self, Error> {
+    pub(crate) async fn renew(
+        &self,
+        bound: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
+    ) -> Result<Self, Error> {
+        crate::check_request(bound, guard)?;
+        let mut gateway = self.gateway.clone();
+        gateway.request_guard = guard.cloned();
         if bound.is_some() {
             // a renewal keeps its external port: taking a new one would leave the old lease on the
             // gateway and silently change the external address
             ownership(
-                &self.gateway,
+                &gateway,
                 self.protocol,
                 self.external_port,
                 self.local_ip,
@@ -251,9 +265,12 @@ impl Mapping {
             transport(self.protocol),
             self.local_ip,
             self.local_port,
-            Some(self.gateway.clone()),
+            Some(gateway),
             Some(self.external_port),
-            bound,
+            crate::RequestContext {
+                binding: bound,
+                guard,
+            },
             &self.description,
         )
         .await
@@ -269,7 +286,7 @@ impl Mapping {
     /// protocol and description. Anything else is left untouched.
     pub(crate) async fn release(self, bound: Option<&GatewayBinding>) -> Result<(), Error> {
         let Mapping {
-            gateway,
+            mut gateway,
             external_port,
             protocol,
             local_ip,
@@ -278,6 +295,8 @@ impl Mapping {
             ..
         } = self;
 
+        // Only this owned, bounded release path may operate after revocation.
+        gateway.request_guard = None;
         if bound.is_some() {
             let scan = ownership(
                 &gateway,
@@ -322,10 +341,15 @@ impl Mapping {
 /// Searches for one UPnP gateway, pinned to the binding when there is one.
 // SearchOptions is non-exhaustive, so a struct literal or an update of the default is impossible
 #[allow(clippy::field_reassign_with_default)]
-async fn search(bound: Option<&GatewayBinding>) -> Result<Gateway, Error> {
+async fn search(
+    bound: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
+) -> Result<Gateway, Error> {
+    crate::check_request(bound, guard)?;
     let mut options = SearchOptions::default();
     options.timeout = Some(SEARCH_TIMEOUT);
     options.gateway_binding = bound.cloned();
+    options.request_guard = guard.cloned();
 
     // Wrap in manual timeout, because igd_next doesn't respect the set timeout
     let gateway = tokio::time::timeout(SEARCH_TIMEOUT, aigd::tokio::search_gateway(options))
@@ -397,10 +421,11 @@ fn is_ours(
 pub async fn probe_available(
     metrics: &Arc<Metrics>,
     bound: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
 ) -> Option<Gateway> {
     metrics.upnp_probes.inc();
 
-    match search(bound).await {
+    match search(bound, guard).await {
         Ok(gateway) => Some(gateway),
         Err(err) => {
             metrics.upnp_probes_failed.inc();

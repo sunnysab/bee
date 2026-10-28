@@ -85,6 +85,7 @@ impl Mapping {
         gateway: Ipv4Addr,
         external_addr: Option<(Ipv4Addr, NonZeroU16)>,
         bound: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
         pcp::Mapping::new(
             protocol,
@@ -93,6 +94,7 @@ impl Mapping {
             gateway,
             external_addr,
             bound,
+            guard,
         )
         .await
         .map(Self::Pcp)
@@ -107,6 +109,7 @@ impl Mapping {
         gateway: Ipv4Addr,
         external_addr: Option<(Ipv4Addr, NonZeroU16)>,
         bound: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
         nat_pmp::Mapping::new(
             protocol,
@@ -115,6 +118,7 @@ impl Mapping {
             gateway,
             external_addr.map(|(_addr, port)| port),
             bound,
+            guard,
         )
         .await
         .map(Self::NatPmp)
@@ -128,7 +132,7 @@ impl Mapping {
         local_port: NonZeroU16,
         gateway: Option<upnp::Gateway>,
         external_port: Option<NonZeroU16>,
-        bound: Option<&GatewayBinding>,
+        request: crate::RequestContext<'_>,
         description: &str,
     ) -> Result<Self, Error> {
         upnp::Mapping::new(
@@ -137,7 +141,7 @@ impl Mapping {
             local_port,
             gateway,
             external_port,
-            bound,
+            request,
             description,
         )
         .await
@@ -146,11 +150,27 @@ impl Mapping {
     }
 
     /// Renew the mapping before the server drops it.
-    pub(crate) async fn renew(&self, bound: Option<&GatewayBinding>) -> Result<Self, Error> {
+    pub(crate) async fn renew(
+        &self,
+        bound: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
+    ) -> Result<Self, Error> {
         match self {
-            Mapping::Upnp(m) => m.renew(bound).await.map(Self::Upnp).map_err(Error::from),
-            Mapping::Pcp(m) => m.renew(bound).await.map(Self::Pcp).map_err(Error::from),
-            Mapping::NatPmp(m) => m.renew(bound).await.map(Self::NatPmp).map_err(Error::from),
+            Mapping::Upnp(m) => m
+                .renew(bound, guard)
+                .await
+                .map(Self::Upnp)
+                .map_err(Error::from),
+            Mapping::Pcp(m) => m
+                .renew(bound, guard)
+                .await
+                .map(Self::Pcp)
+                .map_err(Error::from),
+            Mapping::NatPmp(m) => m
+                .renew(bound, guard)
+                .await
+                .map(Self::NatPmp)
+                .map_err(Error::from),
         }
     }
 

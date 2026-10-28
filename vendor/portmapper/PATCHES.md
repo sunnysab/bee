@@ -1,5 +1,7 @@
 # portmapper 补丁说明
 
+003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。
+
 本目录是 crates.io 上 `portmapper 0.20.0` 的 vendored 副本（仓库 <https://github.com/n0-computer/net-tools>，
 许可证 MIT OR Apache-2.0），用于 connectivity 网关 lane 的 bound 端口映射。
 
@@ -9,8 +11,7 @@
   `GatewayBinding`、带绑定的 SSDP/SOAP 传输，以及 `get_generic_port_mapping_entry`。不新增第二个
   “绑定上下文”框架，也不复制网关发现逻辑。
 - `socket2`：显式启用 `all` 特性（`SockRef::bind_device` 由它门控），不新增依赖，不使用 `unsafe`。
-- `Cargo.lock`：**未手改**，由 `cargo` 重算：`igd-next` 现在是无 `source`/无 `checksum` 的 path 包
-  （0.18），`tokio` 为 1.53.3。锁已由父代理生成并验证，后续构建使用 `--locked`，不手改依赖条目。
+- 既有 `Cargo.lock` 的 path IGD / Tokio 选择来自父代理生成和验证。本次仅同步本 tree 两份 lock 中 portmapper 对既有 `netlink-sys = 0.9.0`、`netlink-packet-core = 0.9.0`、`netlink-packet-route = 0.33.0` 的 dependency graph 边；清单仅在 Linux target 添加这些直接依赖，没有新增 package/version/checksum，也没有下载或升版。交 executor 用 offline/locked 工具核定。
 - 清单 lint：`[lints.clippy] unused-async` 是不再被识别的旧名，已改为 `unused_async`（保留原意图，
   不改 lint 级别）。
 
@@ -74,7 +75,35 @@ client.shutdown().await?;                                    // 显式收尾
 - D1 恢复补丁（本轮尚未运行验证）：仅 bound 客户端自动重试。首次申请、续租、到期重建失败后，在**同一个 Service 任务**内保留一个 timer 槽，不向工作队列追加消息、不 spawn retry loop；250ms 起指数退避，封顶 2s，成功后重置。已有 grant 未到期时沿用原协议/PCP nonce 续租，到期后清除事实并重新探测同一绑定，再申请映射。
 - bound 首次申请与重建先走现有 probe，优先 PCP、PMP、最后真实发现的 UPnP，不再把“UPnP 开关开启”等同于“路由器支持”；普通 `Client::new` / `with_metrics` 仍保留原策略与外部触发语义，不自动重试。
 - pending retry、未消费的已完成 mapping 结果也算占用单槽，`procure_mapping` 不会覆盖它们或绕过退避。端口变化/停用先清 retry，再取消并 await 旧 mapping/probe；已完成的成功结果仍限时释放。停用前积压的端口更新不能绕过 `Control::Deactivate` 重新申请，只有显式更新把控制状态改回 Run 才恢复。shutdown 的单调 stop 优先于已到期 retry。
-- 绑定仍是不可变的 `GatewayBinding`：重试从不重新找默认网关，也不跨 WAN；缺失网卡/网关会失败或继续有界退避，不作未绑定 socket 回退。没有新增接口/网关事件监听，宿主旧观测的即时失效仍是独立缺口。
+- 绑定仍是不可变的 `GatewayBinding`：重试从不选择另一个默认网关，也不跨 WAN。bound Service 现在持有真实 Linux RTNETLINK 监听与累计 revision fence；绑定不再匹配内核时暂停映射与 retry，同一绑定恢复后才走既有 bounded retry。普通 unbound Client 不创建监听，详见下节。
+
+## 真实网络事件与累计栅栏（003 runtime／004 lint已验，OS矩阵未测）
+
+- Linux bound Service 独占一个 netlink-sys/AsyncFd 事件 fd 和一个受管 listener task；AsyncFd 使用已锁两版 Tokio 的非弃用 unsafe register，调用处证明 Socket fd 的独占、稳定生命周期，不压弃用警告。订阅 LINK、IPv4 ADDR/ROUTE/RULE，事件到达先累计 `BindingState { revision, valid: false }`，不依赖消息队列或 None 通知能否被消费。多播按真实 sender/group 识别，不拿通知携带的非零 sequence 当 dump 回包。
+- 新增 `Client::binding_state()`、`watch_binding_state()` 与 `watch_mapping_snapshot()`；后者原子配对 `MappingSnapshot { revision, info }`。live binding watch 可 clone、只读、不持有 Service owner；D3 后台每次 PUT 必须直接检查 watcher 未关闭、valid、批准时 revision 仍相同且不为 MAX，不能只等 Node.poll 或 lease deadline。原 `MappingInfo`、watch API 与默认 Client 行为不变；旧 Some 不能当新通知延租。
+- 恢复用新鲜 netwatch 接口快照及有界 `/proc/net/route`，精确核对 UP、local IP、interface、唯一默认 GW；LAN 不接受仅同子网。lo 除 UP/已配置前缀外，必须在同 fd 串行对 local/gateway 精确 RTM_GETROUTE 得到对应设备的 RTN_LOCAL；保留地址但删除/替换 local route 不授权，不要求全局默认网关。
+- 同 fd、单 pending sequence 的 IPv4 rule dump 先排除非默认 policy routing：只认 local/main/default 三条无 selector 规则，最多三条/64KiB/1s deadline；中途事件使 dump epoch 过期，250ms 后再查。复杂策略路由明确 failclosed，不用 main table 猜实际出口。
+- 每轮一个最大64KiB datagram；接收缓冲申请256KiB，无应用层事件队列。kernel sender 校验、截断/ENOBUFS/解码错误/dump中断或超时均终态 failclosed；revision 饱和到 `u64::MAX` 不复活。非 Linux bound 明确返回 `BindingError::UnsupportedPlatform`，不做不安全回退。
+- Service 显式传递只读 RequestGuard 至 probe/create/renew；PCP/PMP 每 send、UPnP SSDP/描述/schema/SOAP 及内部 fallback/SamePort 每逻辑请求前检查 live/closed/valid/expected revision/active，bound 缺 guard 拒绝、unbound None 保持。检查通过线性化一个已开始请求，无法召回在途包；后续请求必须重新守卫。结果也核 active 与请求 revision。失效仅允许原有 bounded-owned release；UPnP 只在 release 副本清 guard 且保留所有权扫描，PMP 两步间撤销释放第一步 lease。
+- 保留实际 validated revision，在同次 send_modify 比较 epoch 与 active 才写 valid；停用/停止不能被旧验证重授权。binding_state getter 先读 state 再查 closed，最后 valid 值关闭即无效；D3 必须采用同样读序，不能先查 open 再读缓存。
+- Service 先撤事实再取消旧 probe/map；请求 revision 不符的晚到成功只尽力 release，不能回灌。deactivate/shutdown 撤事实并 abort/join listener、回收 fd，再走原有清理；caller5s、retained owner、取消安全和 sticky errors 不变。
+- `src/network_events_tests.rs` 补 kernel 边界、累计合并、旧 RPC fence、规则拒绝、暂停/恢复、停止与溢出回归。普通 Node 注入 watch 测试仍保留真实 Client，并先等待真实 lo 核验；生命周期 fence 回归不是 OS 事件注入证据。
+- 当时源码交付未运行任何测试、fmt、lint 或真实命名空间注入；父代理须用 owned user/netns 验证 IPdel、ifdown、同接口 GW 换/恢复与停止后无新请求，D3 合流后必须实测 Node 冻结而 SDK 已观察真事件时旧批准 PUT 不再增长。设计理由见[正式 note](../../.agents/notes/implemented/architecture/2026-10-29-mapping-binding-invalidation.md)。
+
+## 第一轮独审修复状态
+
+001 原证据不变：SDK 首编译失败实际 0 tests，Node 21 项 8 PASS/13 FAIL，全部失败停在真实 lo 初始化核验；不沿用历史35 PASS。本轮修 cfgtest NetlinkPayload 嵌套、AsyncFd 弃用与 P1/P2 接线，新增受控验证 race、排队/两步 UDP、UPnP 下一 fallback 实 HTTP、BindingState reader 关闭及 Node MAX expiry/pending-resume 回归；当时源码交付执行数为 **0**，所有编译/fmt/lint/测试交 executor。
+
+001 Node 命令在 host 跑，日志没有确切 kernel 拒绝原因，不能静态认定 timeout 根因。mapping-only 应在 owned user/netns（仅 UP lo 与默认三规则）重跑并记录判据，秘密权限用例保持 UID1000；不放行未知 policy、不改13条验收断言。local route 删除而地址仍在、IPdel/ifdown/GW/rule/短暂事件/FD回收及 D3 合流后的冻结 Node/旧批准 PUT 均未实测。IGD 本轮仅加可选 guard，sync/IPv6/默认 Provider 无法兑现时显式拒绝，未新增协议或运行时。
+
+## 002 后的终态停止／canonical-lo 修复（当时未运行，现见003/004验证）
+
+002 保留 FAIL：SDK编译通过、owned49项46 PASS/3 FAIL；Node host/owned各23项8 PASS/15 FAIL，不能归为host额外规则唯一原因。IGD default19/19、aio31/31与Clippy通过，逐RPC guard独审限定接受；本轮不改协议/IGD、清单或锁。
+
+- `lib.rs`/`network.rs` 复用同一原子为 ACTIVE/INACTIVE/STOPPED：shutdown/owner退出写终态，Deactivate的fetch_max不能降级，Run在listener.stop await之后仅CAS(INACTIVE→ACTIVE)；getter/网络验证/逐RPC guard全只认ACTIVE，不覆盖新revision。通道控制的回归同时卡住Run和真实Client.shutdown，验证两边未完成时及恢复分支完成后仍不授权、不发新RPC，owned release与5s生命周期不变。
+- 父代理owned raw参考确定canonical三规则有 `FRA_SUPPRESS_PREFIXLEN=0xffffffff`，旧default_rule拒绝它并使state进入MAX。现在仅接纳crate0.33的 `SuppressPrefixLen(u32::MAX)` 禁用sentinel，实际抑制值、FwMark和未知selector仍拒绝，默认三规则不变。`network.rs` 回归保留192B真实dump与两104B单RTN_LOCAL回复：sender sockaddr=0、header pid=client307673，后者不是kernel来源判据；单NewRoute没有Done，不强制reply.table255/scopeHost。netwatch源码并未过滤lo，未为它新增替代查询。
+- 仅SDK revision与已disabled Node stop的三个等价饱和点消除manual_saturating_arithmetic；可发布generation的checked耗尽保护未放宽。
+- 003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。原2s与原失败断言不改，不预授权生产state；真实OS事件/FD矩阵及D3冻结Node PUT仍待后续。
 
 ## 租约安全
 
@@ -128,7 +157,7 @@ loopback 地址；需要固定端口 5351 的用例各用不同 loopback IP，�
 - 工作队列打满后 `shutdown` 仍然及时结束、clone 共享关闭、重复 `shutdown` 不报错、unbound 客户端拒绝
   `shutdown`。
 
-新增 `src/retry_tests.rs` 复用上述 loopback stub，新增非平凡分支均有小型回归，尚待父代理执行：
+新增 `src/retry_tests.rs` 复用上述 loopback stub，新增非平凡分支均有小型回归，已由003执行：
 
 - 网关起初不可用、首次映射被拒绝后恢复，无需再次更新端口；其中一例驱动真实 Service retry timer，其他用例直接触发单槽 deadline，避免长 sleep。
 - 续租失败后恢复、到期重建失败后恢复，保留实际返回 external port 与 lease；`CurrentMapping::ready_deadline` 只在测试编译，让现有生命周期事件可立即就绪，不修改生产 timer。
@@ -145,7 +174,7 @@ unshare --user --map-root-user --net sh -c \
 
 ## 验证状态与范围
 
-以下为既有补丁的历史验收记录，不包含本轮 D1 retry/harness 修复。当前实现代理未运行任何命令、构建、lint 或测试；新增回归、编译和真实矩阵全部交由父代理重新验证，不能沿用下述历史成功作为本轮通过依据。
+以下为既有补丁的历史验收记录，不包含本轮 retry/真实网络事件修复。当时实现代理未运行任何命令、构建、lint 或测试；新增回归、编译和真实矩阵全部交由父代理重新验证，不能沿用下述历史成功作为本轮通过依据。
 
 - 父代理已验证：生产 check、all-targets/all-features Clippy 零警告、依赖审计零漏洞/零告警。原 22 例为 21 PASS + 修正 TCP stub 后单例 PASS；本轮相关 17 例为 16 PASS + 修正旧代删除 fixture 的 UDP opcode 后单例 PASS。保留分段原日志，不伪造一次性全绿结果。
 - high 独立复核最终 `ACCEPT_PORTMAPPER_SCOPED`。含并发关闭、单调 stop、旧代回收，以及父补充的“取消 shutdown future 仍保留 join 所有权”回归。

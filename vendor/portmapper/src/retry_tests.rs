@@ -21,6 +21,8 @@ fn service(binding: Option<GatewayBinding>) -> Service {
         None,
         Default::default(),
     );
+    // Direct service tests supply a checked epoch; the live Client test uses the real listener.
+    service.binding_tx.send_modify(|state| state.valid = true);
     service.local_port = NonZeroU16::new(PORT);
     service
 }

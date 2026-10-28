@@ -1,5 +1,7 @@
 # ADR：端口映射（Port Mapping）
 
+003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。
+
 Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）
 
 本 ADR 记录已批准原则与待验证的适配问题，不把局部依赖验收当成完整 D0。基线见[实施说明](../connectivity-extension-implementation.md)；IGD 控制 I/O、单槽映射观测与 Node 自动映射已限定验收，剩余是宿主接线与多 WAN/网络变化矩阵。
@@ -100,6 +102,42 @@ integration 新增组合 feature 回归 `connectivity::join_tests::automatic_joi
 - 多 WAN/代理出口下库无接口绑定能力，只能拒绝而非支持。
 - CGNAT：本地映射成功不等于公网可达，必须以独立验证为准。
 - 版本/API 漂移：0.20.0 已固定到 `vendor/` 与 lockfile；供应链漏洞扫描仍未做。
+
+## 网络绑定事件实现更新（003 runtime／004 lint已验，OS矩阵未测）
+
+bound SDK Service 现在独占一个 Linux RTNETLINK 事件 fd/受管 listener，LINK、IPv4 地址、路由与规则事件在任何恢复检查前累计 `BindingState.revision` 并撤有效资格，不依赖可被合并掉的 None。真实 kernel sender、报文界限/截断、ENOBUFS 和解析错误都被检查；错误与 revision 溢出终态 failclosed。普通 unbound Client 行为不变。
+
+恢复先在同 fd 有界 dump IPv4 规则，只认可默认 local/main/default、拒绝复杂 policy routing；中途事件不能让旧 dump 授权新 epoch。之后用新的 netwatch 接口快照和有界 kernel route 快照，精确核对接口 UP、LAN local IP、唯一默认网关；loopback 除配置前缀外须同 fd 对 local/gateway 精确 RTM_GETROUTE 核实真实 RTN_LOCAL，不要求全局 default GW。旧网关仍可达不构成恢复，也不自动迁移 WAN。
+
+SDK 新 `watch_mapping_snapshot()` 原子关联请求 revision 与 `MappingInfo`，`binding_state()` 可无 I/O 读取当前累计 fence，`watch_binding_state()` 可 clone 现有 live 只读 watch 且不持有 Service owner。D3 后台每次 PUT 前必须直接核对 live watcher 未关闭、valid 且 revision 等于批准时 epoch（不是 MAX），不能只依赖 Node.poll 刷新批准样本或旧 lease deadline；后续必须实测“Node 冻结 + 真事件被 SDK 观察后旧批准 PUT 不增长”。Node getter 遇到已知无效或新修订立即 None；tick 先清 observation/推进 generation 并保留旧读取时间下界，这一 tick 不发布合并后的新 Some；后续只消费有效同 epoch 的快照。旧 RPC 成功不会回灌。deactivate/shutdown 回收 listener/订阅/fd 与原 lease，原5s caller 上界、retained owner、sticky failure 不变；非 Linux bound 返回 `UnsupportedPlatform`，unbound 不变。
+
+这仅补实现与小回归，不把 PM-05/06 或 D1/D2/D5 标为通过。Node.poll 无内核查询/I/O/join，公开 Observation DTO、22B hint、12B DATA、认证和业务 Session 不变。与 D3 `39e` 的 private revision/Instant、D2 `a60` 的 publisher 接线需后续按 getter/正常 withdraw 合流，未复制其它 lane。详细取舍与真实 owned-netns 验证入口见[正式 note](../../.agents/notes/implemented/architecture/2026-10-29-mapping-binding-invalidation.md)。
+
+## 第一轮网络事件独审修复（当时未运行，现见003/004验证）
+
+[001](../evidence/connectivity/mapping-events/001/README.md) 原 FAIL 证据不改：SDK 首编译失败实际 0 tests，Node 21 项 8 PASS/13 FAIL，均在真实 lo 核验初始化超时。当时修复 cfgtest 构造及独审 P1/P2，执行 **0 tests**，不得将历史35 PASS移植到当前源码。Node 原命令运行在 host；日志没有 kernel 拒绝细节，根因尚需 executor 记录实际 rules/判据，mapping-only 在 owned user/netns（仅 UP lo+默认三规则）复验，秘密权限用例仍 UID1000，不修改原验收断言或放行未知 policy。
+
+SDK 显式把 live/closed/valid/expected revision/active 守卫传至 probe/create/renew，每个实际逻辑请求及协议下一阶段前重读，UPnP 内部 fallback/SamePort 也重读。检查通过是该次已开始请求的线性化边界，不能召回在途包；失效只允许原 bounded-owned release，发布再次核 active+期望 revision。旧验证只在同次 send_modify 核实际 validated revision 与 active 后授权；lo 必须同事件 fd 精确查询 local/gateway 的真实 RTN_LOCAL，规则 dump 与查询共用单 pending/64KiB/绝对1s。BindingState getter 先读 state 后查 closed；可发布 generation 增量 checked，已disabled终态stop等价饱和，MAX 终态耗尽 serial/deactivate retained owner。新增受控 race、两阶段/排队 RPC、UPnP 下一 fallback、reader 关闭与 MAX expiry/pending-resume 小回归，均未运行。
+
+D3 宿主 guard 已随本次合流接入并限定验证：每 PUT 先读 live state 再确认未 closed、valid、批准 revision 相等，继续原许可/lease；冻结 Node 后 SDK 已观察真撤销时旧批准 PUT 不增长由真实内核 ignored case 实际 1/1 覆盖（仍是 PUT 注册前 host fence，非已登记 token 等待同测）。普通 unbound 正控已由003验证；完整 OS local-route/IPdel/linkdown/GW/rule/短暂事件/FD仍待验证，接口 DTO、onefd、默认三规则及公网门闩不变。
+
+## 002 后修复：终态停止与 kernel 默认规则（当时未运行，现见003/004验证）
+
+[002](../evidence/connectivity/mapping-events/002/README.md) 仍为FAIL：SDK编译通过、owned49项46 PASS/3 FAIL；Node host与owned都23项8 PASS/15 FAIL，不把额外host policy当作唯一根因。IGD default19/19、aio31/31及Clippy通过、逐RPC guard静态专项接受保持；本轮不再改IGD/协议。
+
+当前源码复用原active原子为 ACTIVE/INACTIVE/STOPPED，Run只CAS(INACTIVE→ACTIVE)，shutdown/owner退出不可逆STOPPED，deactivate不得降级；getter、网络验证完成与每RPC guard都只认ACTIVE，既有revision fence与owned release不变。新增通道卡住listener.stop的并发shutdown回归，在Run/shutdown未完成及Run恢复后仍检查无重授权/无新RPC，不只检查最终关闭。
+
+owned raw参考与crate0.33解码确定旧default_rule拒绝三条canonical rule共同携带的 `SuppressPrefixLen(u32::MAX)`，从而错误进入MAX终态。只接纳这个禁用抑制sentinel，所有实际抑制与未知selector仍拒绝；192B完整dump+两104B单RTN_LOCAL回复作为原字节回归，不改正确的sockaddr kernel来源、header client pid和非multipart完成逻辑，不要求route reply table255/scopeHost。netwatch源码不滤lo，未增替代接口查询。三个manual-saturating点做等价修正，可发布generation仍checked/failclosed。003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。 旧2s/断言/锁均不变，OS事件矩阵与D3冻结PUT未验收。
+
+## SDK live binding 与宿主公告合流（限定通过，最终 Gate 待）
+
+本 integration 合流保留原 observation revision/首次绝对窗/shared started、早 Pending 与同步 permit epoch，同时把实际已消费 MappingSnapshot 的 SDK revision 和非 owner BindingState receiver 传到每次公告 PUT 的原 guard。先读 state 再查 closed，拒 invalid/MAX/不匹配及缺 reader；原 generation、双 opt-in/M8/current member、WAN/actual meshport、key期限及60s/op1不放宽。相同事实不因 reader clone 刷新 epoch 或授时；新事实明确替换许可。事件 early-return 先同步 revoke，再改槽并撤 D2 own publication，不再遗漏原末尾比较之前的返回路径。
+
+真实 Client watch fixtures 已统一带 SDK validated revision 的 MappingSnapshot，保留 autonomy 五个共享 helper 的可见性、旧 receiver 释放/同 sender 续约和冷计量元数据。新增纯 guard 正负例与默认 ignored 的 `owned_kernel_rule_invalidation_fences_frozen_node_announcements`：仅 Linux+mapping+isolated-kernel-fixture，强校 euid/uid_map0→1000/1/netns owner inode、UP lo/canonical三规则；只加删固定不影响priority0可达的 rule，真实 SDK runtime 在 Node 不 poll 时继续驱动。给定映射事实下以先生产 PUT、内核失效后 GET/响应健康但无新 PUT、删rule旧reader不复活、真实新 owner/新generation/fresh snapshot再 PUT 作为正负对照，且检查非owner旧reader关闭。
+
+该 case 暂停的是生产 lookup，诚实限定为 PUT 注册前 host fence；不是 SDK 已登记 PUT/token 等待同测，后者仍需原 SDK独立回归。MappingInfo 注入也不等于真实网关租约/NAT。
+
+上述源码现已在 integration 限定验证：254 文件 SOURCE 聚合 `df6c610f6a65f1a17501895f8768c454ea0d817794cf9e8ad05f08c4b6356e9d` 逐文件重算 254/254 一致；46 条记录命令全 exit0，104 次 passed／81 unique（纯 guard 2、非纯 79）、0 failed，ignored 1 且执行 0；该 ignored 内核用例另行授权实际 1/1（exit0、14.312s、namespace 净 delta 0）。静态独审 `ACCEPT_LIVE_BINDING_HOST_GUARD_SCOPED`（仅限宿主合流），内核执行独审 `ACCEPT_LIVE_BINDING_KERNEL_EXECUTION_WITH_LIMITS`。原始 host 元数据守卫仍 `DIFF_UNATTRIBUTED`：只有独立 stable topology 比较相等，新样本 IPv6 隐私地址 lifetime 变化与 RA/OS 刷新一致、来源未验证（003 交付 errata），不得当作 raw_guard PASS 引用。历史001–004与原Node/DHT/cold ACCEPT不覆盖本次合流，真实OS/FD矩阵、双WAN、完整D6 与公开部署仍开放。
 
 ## 未冻结 / 开放项
 

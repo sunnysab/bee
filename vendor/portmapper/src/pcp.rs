@@ -108,6 +108,7 @@ impl Mapping {
         gateway: Ipv4Addr,
         preferred_external_address: Option<(Ipv4Addr, NonZeroU16)>,
         binding: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
         let mut nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce);
@@ -119,7 +120,7 @@ impl Mapping {
             local_port,
             gateway,
             preferred_external_address,
-            binding,
+            crate::RequestContext { binding, guard },
         )
         .await
     }
@@ -128,7 +129,11 @@ impl Mapping {
     ///
     /// The nonce is reused, so the server extends the same mapping instead of creating a second
     /// one that a release would leave behind.
-    pub(crate) async fn renew(&self, binding: Option<&GatewayBinding>) -> Result<Self, Error> {
+    pub(crate) async fn renew(
+        &self,
+        binding: Option<&GatewayBinding>,
+        guard: Option<&crate::RequestGuard>,
+    ) -> Result<Self, Error> {
         Self::map(
             self.nonce,
             self.protocol,
@@ -136,7 +141,7 @@ impl Mapping {
             self.local_port,
             self.gateway,
             Some((self.external_address, self.external_port)),
-            binding,
+            crate::RequestContext { binding, guard },
         )
         .await
     }
@@ -148,8 +153,10 @@ impl Mapping {
         local_port: NonZeroU16,
         gateway: Ipv4Addr,
         preferred_external_address: Option<(Ipv4Addr, NonZeroU16)>,
-        binding: Option<&GatewayBinding>,
+        request: crate::RequestContext<'_>,
     ) -> Result<Self, Error> {
+        let crate::RequestContext { binding, guard } = request;
+        crate::check_request(binding, guard)?;
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
@@ -171,6 +178,7 @@ impl Mapping {
             MAPPING_REQUESTED_LIFETIME_SECONDS,
         );
 
+        crate::check_request(binding, guard)?;
         socket.send(&req.encode()).await?;
 
         // wait for the response and decode it
@@ -283,8 +291,9 @@ pub async fn probe_available(
     local_ip: Ipv4Addr,
     gateway: Ipv4Addr,
     binding: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
 ) -> bool {
-    match probe_available_fallible(local_ip, gateway, binding).await {
+    match probe_available_fallible(local_ip, gateway, binding, guard).await {
         Ok(response) => {
             trace!("probe response: {response:?}");
             let protocol::Response {
@@ -312,13 +321,16 @@ async fn probe_available_fallible(
     local_ip: Ipv4Addr,
     gateway: Ipv4Addr,
     binding: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
 ) -> Result<protocol::Response, Error> {
+    crate::check_request(binding, guard)?;
     binding::check(binding, local_ip, gateway)?;
 
     // create the socket and send the request
     let socket = binding::udp(binding, local_ip)?;
     socket.connect((gateway, protocol::SERVER_PORT).into())?;
     let req = protocol::Request::announce(local_ip.to_ipv6_mapped());
+    crate::check_request(binding, guard)?;
     socket.send(&req.encode()).await?;
 
     // wait for the response and decode it

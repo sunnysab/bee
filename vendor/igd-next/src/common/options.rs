@@ -1,5 +1,28 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
+use std::{fmt, io, sync::Arc};
+
+/// Read-only authorization checked before each logical discovery or control request.
+#[derive(Clone)]
+pub struct RequestGuard(Arc<dyn Fn() -> io::Result<()> + Send + Sync>);
+
+impl RequestGuard {
+    /// Creates a guard; `None` preserves the original unguarded behavior.
+    pub fn new(check: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    /// Authorizes one request; an already started request cannot be recalled.
+    pub fn check(&self) -> io::Result<()> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for RequestGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestGuard")
+    }
+}
 
 use crate::GatewayIpVersion;
 
@@ -99,6 +122,9 @@ pub struct SearchOptions {
     /// Only the tokio transport on Linux IPv4 honours this; anything else fails instead of being
     /// silently ignored.
     pub gateway_binding: Option<GatewayBinding>,
+    /// Per-request authorization, currently supported only by async Tokio discovery.
+    /// Other discovery providers must reject this option rather than silently ignore it.
+    pub request_guard: Option<RequestGuard>,
 }
 
 impl Default for SearchOptions {
@@ -111,6 +137,7 @@ impl Default for SearchOptions {
             gateway_ip_version: GatewayIpVersion::Both,
             allowed_gateway_ips: Vec::new(),
             gateway_binding: None,
+            request_guard: None,
         }
     }
 }

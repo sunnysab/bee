@@ -171,6 +171,15 @@ features = [
     "rt-multi-thread",
 ]
 
+[target.'cfg(target_os = "linux")'.dependencies.netlink-sys]
+version = "=0.9.0"
+
+[target.'cfg(target_os = "linux")'.dependencies.netlink-packet-core]
+version = "=0.9.0"
+
+[target.'cfg(target_os = "linux")'.dependencies.netlink-packet-route]
+version = "=0.33.0"
+
 [lints.clippy]
 unused_async = "warn"
 

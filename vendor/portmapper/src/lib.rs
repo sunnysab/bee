@@ -23,6 +23,53 @@ mod binding;
 #[path = "binding_tests.rs"]
 mod binding_tests;
 mod current_mapping;
+mod network;
+use igd_next::aio::RequestGuard;
+pub use network::BindingState;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+// Run may only leave INACTIVE; STOPPED is terminal for every reader and work task.
+const ACTIVE: u8 = 0;
+const INACTIVE: u8 = 1;
+const STOPPED: u8 = 2;
+
+fn read_binding(reader: &watch::Receiver<BindingState>) -> BindingState {
+    let mut state = *reader.borrow();
+    // The closed check follows the snapshot: a successful read linearizes before later closure.
+    if reader.has_changed().is_err() {
+        state.valid = false;
+    }
+    state
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestContext<'a> {
+    binding: Option<&'a GatewayBinding>,
+    guard: Option<&'a RequestGuard>,
+}
+
+fn check_request(
+    binding: Option<&GatewayBinding>,
+    guard: Option<&RequestGuard>,
+) -> std::io::Result<()> {
+    match (binding, guard) {
+        (_, Some(guard)) => guard.check(),
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "bound request has no live authorization",
+        )),
+    }
+}
+
+/// Mapping details paired with the kernel revision that authorized their request.
+#[derive(Debug, Clone)]
+pub struct MappingSnapshot {
+    /// Kernel binding epoch of this publication.
+    pub revision: u64,
+    /// The current mapping, if any.
+    pub info: Option<MappingInfo>,
+}
 mod mapping;
 mod metrics;
 mod nat_pmp;
@@ -132,6 +179,10 @@ pub enum BindingError {
     UnsupportedTransport {},
     #[error("a bound port mapping client needs a tokio runtime")]
     NoRuntime {},
+    #[error("bound network events require Linux")]
+    UnsupportedPlatform {},
+    #[error("network event subscription failed")]
+    NetworkEvents {},
     #[error("shutdown is only supported for bound clients")]
     NotBound {},
     #[error("the port mapping service did not stop in time")]
@@ -226,6 +277,13 @@ struct ServiceHandle {
     /// Control channel of a bound client.
     #[debug(skip)]
     control: Option<watch::Sender<Control>>,
+    active: Arc<AtomicU8>,
+}
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        self.active.store(STOPPED, Ordering::Release);
+    }
 }
 
 /// Port mapping client.
@@ -239,6 +297,8 @@ pub struct Client {
     ///
     /// See [`Client::watch_mapping_info`].
     mapping_info: watch::Receiver<Option<MappingInfo>>,
+    binding_state: watch::Receiver<BindingState>,
+    mapping_snapshot: watch::Receiver<MappingSnapshot>,
     /// Channel used to communicate with the port mapping service.
     service_tx: mpsc::Sender<Message>,
     /// Metrics collected by the service.
@@ -266,6 +326,8 @@ impl Client {
         let (service, watcher, info) =
             Service::new(config, None, service_rx, None, None, metrics.clone());
 
+        let binding_state = service.binding_tx.subscribe();
+        let mapping_snapshot = service.snapshot_tx.subscribe();
         let handle = AbortOnDropHandle::new(tokio::spawn(
             async move { service.run().await }.instrument(info_span!("portmapper.service")),
         ));
@@ -275,12 +337,15 @@ impl Client {
             mapping_info: info,
             service_tx,
             metrics,
+            binding_state,
+            mapping_snapshot,
             service: Arc::new(ServiceHandle {
                 _abort_on_drop: Some(handle),
                 join: Mutex::new(None),
                 shutdown_failed: Default::default(),
                 stop: None,
                 control: None,
+                active: Arc::new(AtomicU8::new(ACTIVE)),
             }),
         }
     }
@@ -295,6 +360,9 @@ impl Client {
     /// A bound client keeps the task of its service, so [`Client::shutdown`] can end it and
     /// release the mapping. It also needs a tokio runtime.
     pub fn new_bound(config: Config, binding: GatewayBinding) -> Result<Self, BindingError> {
+        if !cfg!(target_os = "linux") {
+            return Err(e!(BindingError::UnsupportedPlatform));
+        }
         // validate before any socket exists
         if let Err(report) = binding.validate() {
             return Err(e!(BindingError::InvalidBinding { reason: report }));
@@ -313,7 +381,7 @@ impl Client {
         let (stop, stop_rx) = watch::channel(false);
         let metrics: Arc<Metrics> = Default::default();
 
-        let (service, watcher, info) = Service::new(
+        let (mut service, watcher, info) = Service::new(
             config,
             Some(Arc::new(binding)),
             service_rx,
@@ -322,6 +390,18 @@ impl Client {
             metrics.clone(),
         );
 
+        let binding_state = service.binding_tx.subscribe();
+        let mapping_snapshot = service.snapshot_tx.subscribe();
+        service.listener = Some(
+            network::start(
+                service.bound.as_ref().expect("bound client").clone(),
+                service.binding_tx.clone(),
+                service.active.clone(),
+            )
+            .map_err(|_| e!(BindingError::NetworkEvents))?,
+        );
+        service.network_managed = true;
+        let active = service.active.clone();
         let handle = tokio::spawn(
             async move { service.run().await }.instrument(info_span!("portmapper.service.bound")),
         );
@@ -331,12 +411,15 @@ impl Client {
             mapping_info: info,
             service_tx,
             metrics,
+            binding_state,
+            mapping_snapshot,
             service: Arc::new(ServiceHandle {
                 _abort_on_drop: None,
                 join: Mutex::new(Some(handle)),
                 shutdown_failed: Default::default(),
                 stop: Some(stop),
                 control: Some(control),
+                active,
             }),
         })
     }
@@ -397,6 +480,7 @@ impl Client {
     pub fn deactivate(&self) {
         // a bound client releases out of band, so a full work queue cannot delay it
         if let Some(control) = self.service.control.as_ref() {
+            self.service.active.fetch_max(INACTIVE, Ordering::AcqRel);
             control.send_replace(Control::Deactivate);
             return;
         }
@@ -422,6 +506,30 @@ impl Client {
         self.mapping_info.clone()
     }
 
+    /// Latest binding fence. This getter does not query the OS or wait for the service.
+    pub fn binding_state(&self) -> BindingState {
+        let mut state = read_binding(&self.binding_state);
+        if self.service.active.load(Ordering::Acquire) != ACTIVE {
+            state.valid = false;
+        }
+        state
+    }
+
+    /// Clones the live binding fence without retaining the service owner.
+    ///
+    /// Background publishers must read the state immediately before each PUT, then check that the
+    /// watcher is not closed: reject an invalid state or a revision different from the approved
+    /// mapping snapshot. Checking open before reading the cached state is not sufficient.
+    /// A Node sample or a lease deadline alone is not an event fence.
+    pub fn watch_binding_state(&self) -> watch::Receiver<BindingState> {
+        self.binding_state.clone()
+    }
+
+    /// Watch mapping facts atomically paired with their request's binding revision.
+    pub fn watch_mapping_snapshot(&self) -> watch::Receiver<MappingSnapshot> {
+        self.mapping_snapshot.clone()
+    }
+
     /// Stops the service of a bound client and releases its mapping.
     ///
     /// Returns once the service task and its work have ended. Clones share the same service, so a
@@ -434,6 +542,7 @@ impl Client {
             return Err(e!(BindingError::NotBound));
         };
         // a stop is final: no later control write can revive the service
+        self.service.active.store(STOPPED, Ordering::Release);
         stop.send_replace(true);
 
         // Keep ownership in the slot while awaiting: cancellation of this future must not detach.
@@ -520,6 +629,7 @@ impl Probe {
         local_ip: Ipv4Addr,
         gateway: Ipv4Addr,
         bound: Option<Arc<GatewayBinding>>,
+        guard: Option<RequestGuard>,
         metrics: Arc<Metrics>,
     ) -> Probe {
         let ProbeOutput { upnp, pcp, nat_pmp } = output;
@@ -533,8 +643,9 @@ impl Probe {
             inner: (enable_upnp && !upnp).then(|| {
                 let metrics = metrics.clone();
                 let bound = bound.clone();
+                let guard = guard.clone();
                 Box::pin(async move {
-                    upnp::probe_available(&metrics, bound.as_deref())
+                    upnp::probe_available(&metrics, bound.as_deref(), guard.as_ref())
                         .await
                         .map(|addr| (addr, Instant::now()))
                 })
@@ -545,9 +656,10 @@ impl Probe {
             inner: (enable_pcp && !pcp).then(|| {
                 let metrics = metrics.clone();
                 let bound = bound.clone();
+                let guard = guard.clone();
                 Box::pin(async move {
                     metrics.pcp_probes.inc();
-                    pcp::probe_available(local_ip, gateway, bound.as_deref())
+                    pcp::probe_available(local_ip, gateway, bound.as_deref(), guard.as_ref())
                         .await
                         .then(Instant::now)
                 })
@@ -557,8 +669,9 @@ impl Probe {
         let mut nat_pmp_probing_task = util::MaybeFuture {
             inner: (enable_nat_pmp && !nat_pmp).then(|| {
                 let bound = bound.clone();
+                let guard = guard.clone();
                 Box::pin(async move {
-                    nat_pmp::probe_available(local_ip, gateway, bound.as_deref())
+                    nat_pmp::probe_available(local_ip, gateway, bound.as_deref(), guard.as_ref())
                         .await
                         .then(Instant::now)
                 })
@@ -705,6 +818,15 @@ pub struct Service {
     current_mapping: CurrentMapping,
     /// The most recent mapping details, kept for subscribers.
     info_tx: watch::Sender<Option<MappingInfo>>,
+    snapshot_tx: watch::Sender<MappingSnapshot>,
+    binding_tx: watch::Sender<BindingState>,
+    binding_rx: watch::Receiver<BindingState>,
+    listener: Option<network::Listener>,
+    network_managed: bool,
+    active: Arc<AtomicU8>,
+    probe_task_revision: u64,
+    binding_revision: u64,
+    mapping_task_revision: u64,
     /// Last updated probe.
     full_probe: Probe,
     /// Task attempting to get a port mapping.
@@ -729,6 +851,15 @@ pub struct Service {
     metrics: Arc<Metrics>,
 }
 
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.bound.is_some() {
+            self.active.store(STOPPED, Ordering::Release);
+            self.binding_tx.send_modify(BindingState::invalidate);
+        }
+    }
+}
+
 impl Service {
     fn new(
         config: Config,
@@ -744,6 +875,14 @@ impl Service {
     ) {
         let (current_mapping, watcher) = CurrentMapping::new(metrics.clone());
         let (info_tx, info) = watch::channel(None);
+        let (snapshot_tx, _) = watch::channel(MappingSnapshot {
+            revision: 0,
+            info: None,
+        });
+        let (binding_tx, binding_rx) = watch::channel(BindingState {
+            revision: 0,
+            valid: bound.is_none(),
+        });
         let mut full_probe = Probe::empty();
         if let Some(in_the_past) = full_probe
             .last_probe
@@ -767,6 +906,15 @@ impl Service {
             stop,
             current_mapping,
             info_tx,
+            snapshot_tx,
+            binding_tx,
+            binding_rx,
+            listener: None,
+            network_managed: false,
+            active: Arc::new(AtomicU8::new(ACTIVE)),
+            probe_task_revision: 0,
+            binding_revision: 0,
+            mapping_task_revision: 0,
             full_probe,
             mapping_task: None,
             mapping_task_port: None,
@@ -781,10 +929,80 @@ impl Service {
         (service, watcher, info)
     }
 
+    fn publish_info(&self, info: Option<MappingInfo>) {
+        self.snapshot_tx.send_replace(MappingSnapshot {
+            revision: self.binding_revision,
+            info: info.clone(),
+        });
+        self.info_tx.send_replace(info);
+    }
+
+    fn binding_valid(&self) -> bool {
+        let state = *self.binding_tx.borrow();
+        self.bound.is_none()
+            || (self.active.load(Ordering::Acquire) == ACTIVE
+                && state.valid
+                && state.revision == self.binding_revision
+                && state.revision != u64::MAX)
+    }
+
+    fn request_guard(&self) -> Option<RequestGuard> {
+        self.bound.as_ref()?;
+        let reader = self.binding_tx.subscribe();
+        let active = self.active.clone();
+        let revision = self.binding_revision;
+        Some(RequestGuard::new(move || {
+            let state = read_binding(&reader);
+            if state.valid
+                && state.revision == revision
+                && revision != u64::MAX
+                && active.load(Ordering::Acquire) == ACTIVE
+            {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "binding authorization was revoked",
+                ))
+            }
+        }))
+    }
+
+    async fn binding_changed(&mut self) {
+        let state = *self.binding_rx.borrow_and_update();
+        if state.revision != self.binding_revision || !state.valid {
+            // The listener already fenced readers; clear publication before any cancellation/release.
+            self.binding_revision = state.revision;
+            self.publish_info(None);
+            self.retry_at = None;
+            self.retry_delay = RETRY_MIN;
+            self.full_probe = Probe::empty();
+            if let Some(task) = self.mapping_task.take() {
+                task.abort_handle().abort();
+                if let Ok(Ok(mapping)) = task.await {
+                    self.release_discarded(mapping).await;
+                }
+            }
+            self.mapping_task_port = None;
+            if let Some((task, waiters)) = self.probing_task.take() {
+                task.abort_handle().abort();
+                let _ = task.await;
+                for tx in waiters {
+                    let _ = tx.send(Err(e!(ProbeError::NoGateway)));
+                }
+            }
+            self.invalidate_mapping(Instant::now() + RELEASE_TIMEOUT)
+                .await;
+        }
+        if self.binding_valid() && self.local_port.is_some() {
+            self.schedule_retry();
+        }
+    }
+
     /// Clears the current mapping and releases it before `deadline`.
     async fn invalidate_mapping(&mut self, deadline: Instant) {
         // the published facts go first: nobody may act on a mapping that is being released
-        self.info_tx.send_replace(None);
+        self.publish_info(None);
         let bound = self.bound.clone();
         if let Some(old_mapping) = self.current_mapping.update(None) {
             match tokio::time::timeout_at(deadline.into(), old_mapping.release(bound.as_deref()))
@@ -832,6 +1050,10 @@ impl Service {
                         None => break,
                     }
                 }
+                changed = self.binding_rx.changed(), if self.bound.is_some() => {
+                    if changed.is_err() { break; }
+                    self.binding_changed().await;
+                }
                 msg = self.rx.recv() => {
                     trace!("tick: msg {msg:?}");
                     match msg {
@@ -873,7 +1095,7 @@ impl Service {
                         },
                         current_mapping::Event::Expired { external_ip, external_port } => {
                             // the mapping is gone, so the published facts are gone too
-                            self.info_tx.send_replace(None);
+                            self.publish_info(None);
                             self.get_mapping(Some((external_ip, external_port)));
                         },
                     }
@@ -891,7 +1113,14 @@ impl Service {
     /// which is before this returns.
     async fn shutdown(mut self) {
         let deadline = Instant::now() + TEARDOWN_BUDGET;
-        self.info_tx.send_replace(None);
+        if self.bound.is_some() {
+            self.active.store(STOPPED, Ordering::Release);
+            self.binding_tx.send_modify(BindingState::invalidate);
+        }
+        self.publish_info(None);
+        if let Some(listener) = self.listener.take() {
+            listener.stop().await;
+        }
 
         if let Some(task) = self.mapping_task.take() {
             task.abort_handle().abort();
@@ -920,11 +1149,14 @@ impl Service {
         result: Result<Probe, ProbeError>,
         receivers: Vec<oneshot::Sender<ProbeResult>>,
     ) {
+        let result = if !self.binding_valid() || self.probe_task_revision != self.binding_revision {
+            Err(e!(ProbeError::NoGateway))
+        } else {
+            result
+        };
         let result = result.map(|probe| {
             self.full_probe.update(probe, &self.metrics);
-            // TODO(@divma): the gateway of the current mapping could have changed. Tailscale
-            // still assumes the current mapping is valid/active and will return it even after
-            // this
+            // Unbound clients retain the upstream gateway assumptions; bound epochs are fenced above.
             let output = self.full_probe.output();
             trace!(?output, "probe output");
             output
@@ -949,7 +1181,11 @@ impl Service {
 
     /// Retry in this service, not a detached task or another queued message.
     fn schedule_retry(&mut self) {
-        if self.bound.is_some() && self.local_port.is_some() && self.retry_at.is_none() {
+        if self.bound.is_some()
+            && self.binding_valid()
+            && self.local_port.is_some()
+            && self.retry_at.is_none()
+        {
             self.retry_at = Some(tokio::time::Instant::now() + self.retry_delay);
             self.retry_delay = (self.retry_delay * 2).min(RETRY_MAX);
         }
@@ -978,11 +1214,16 @@ impl Service {
         // generation, so it is not published
         let port = self.mapping_task_port.take();
         match result {
-            Ok(Ok(mapping)) if port == self.local_port && port.is_some() => {
+            Ok(Ok(mapping))
+                if port == self.local_port
+                    && port.is_some()
+                    && self.binding_valid()
+                    && self.mapping_task_revision == self.binding_revision =>
+            {
                 self.retry_at = None;
                 self.retry_delay = RETRY_MIN;
                 self.retry_external = Some(mapping::PortMapped::external(&mapping));
-                self.info_tx.send_replace(Some(mapping.info()));
+                self.publish_info(Some(mapping.info()));
                 self.current_mapping.update(Some(mapping));
             }
             Ok(Ok(mapping)) => {
@@ -1004,6 +1245,9 @@ impl Service {
 
     /// Renews the current mapping, keeping its external address when the protocol can.
     fn renew_mapping(&mut self, external_ip: Ipv4Addr, external_port: NonZeroU16) {
+        if !self.binding_valid() {
+            return;
+        }
         let Some(current) = self.current_mapping.current().cloned() else {
             // there is nothing to renew, so ask for a mapping again
             return self.get_mapping(Some((external_ip, external_port)));
@@ -1018,12 +1262,17 @@ impl Service {
 
         self.metrics.mapping_attempts.inc();
         let bound = self.bound.clone();
+        let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
+        self.mapping_task_revision = self.binding_revision;
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
-                tokio::time::timeout(OPERATION_TIMEOUT, current.renew(bound.as_deref()))
-                    .await
-                    .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
+                tokio::time::timeout(
+                    OPERATION_TIMEOUT,
+                    current.renew(bound.as_deref(), guard.as_ref()),
+                )
+                .await
+                .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
             }
             .instrument(info_span!("portmap.renew")),
         )));
@@ -1052,6 +1301,40 @@ impl Service {
     /// If the port changed, any port mapping task is cancelled. If the new port is some, it will
     /// start a new port mapping task.
     async fn update_local_port(&mut self, local_port: Option<NonZeroU16>) {
+        if self.network_managed {
+            if local_port.is_none() {
+                // Remove the subscription before cancelling work; reactivation needs a fresh check.
+                self.active.fetch_max(INACTIVE, Ordering::AcqRel);
+                self.binding_tx.send_modify(BindingState::invalidate);
+                self.publish_info(None);
+                if let Some(listener) = self.listener.take() {
+                    listener.stop().await;
+                }
+            } else if self.listener.is_none() || self.active.load(Ordering::Acquire) != ACTIVE {
+                self.binding_tx.send_modify(BindingState::invalidate);
+                if let Some(listener) = self.listener.take() {
+                    listener.stop().await;
+                }
+                self.active.fetch_max(INACTIVE, Ordering::AcqRel);
+                if self
+                    .active
+                    .compare_exchange(INACTIVE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let binding = self.bound.as_ref().expect("managed bound service").clone();
+                match network::start(binding, self.binding_tx.clone(), self.active.clone()) {
+                    Ok(listener) => self.listener = Some(listener),
+                    Err(_) => {
+                        self.binding_tx.send_modify(|state| {
+                            state.revision = u64::MAX;
+                            state.valid = false;
+                        });
+                    }
+                }
+            }
+        }
         // ignore requests to update the local port in a way that does not produce a change
         if local_port != self.local_port {
             self.metrics.local_port_updates.inc();
@@ -1118,6 +1401,9 @@ impl Service {
     /// A bound client answers from its own context and never looks at the default route.
     fn ip_and_gateway(&self) -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
         if let Some(binding) = self.bound.as_deref() {
+            if !self.binding_valid() {
+                return Err(e!(ProbeError::NoGateway));
+            }
             return Ok((binding.local_addr, binding.gateway_addr));
         }
         home_router()
@@ -1189,7 +1475,9 @@ impl Service {
         self.metrics.mapping_attempts.inc();
         let bound = self.bound.clone();
         let description = self.description.clone();
+        let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
+        self.mapping_task_revision = self.binding_revision;
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
                 let mapping = async {
@@ -1202,6 +1490,7 @@ impl Service {
                                 gateway,
                                 external_addr,
                                 bound.as_deref(),
+                                guard.as_ref(),
                             )
                             .await
                         }
@@ -1213,6 +1502,7 @@ impl Service {
                                 gateway,
                                 external_addr,
                                 bound.as_deref(),
+                                guard.as_ref(),
                             )
                             .await
                         }
@@ -1226,7 +1516,10 @@ impl Service {
                                 local_port,
                                 gateway,
                                 external_port,
-                                bound.as_deref(),
+                                RequestContext {
+                                    binding: bound.as_deref(),
+                                    guard: guard.as_ref(),
+                                },
                                 &description,
                             )
                             .await
@@ -1247,6 +1540,10 @@ impl Service {
     /// result. If no probe is underway, a result can be returned immediately if it's still
     /// considered valid. Otherwise, a new probe task will be started.
     fn probe_request(&mut self, result_tx: oneshot::Sender<Result<ProbeOutput, ProbeError>>) {
+        if !self.binding_valid() {
+            let _ = result_tx.send(Err(e!(ProbeError::NoGateway)));
+            return;
+        }
         match self.probing_task.as_mut() {
             Some((_task_handle, receivers)) => {
                 if receivers.len() >= MAX_PROBE_WAITERS {
@@ -1277,6 +1574,8 @@ impl Service {
                     let config = self.config.clone();
                     let metrics = self.metrics.clone();
                     let bound = self.bound.clone();
+                    let guard = self.request_guard();
+                    self.probe_task_revision = self.binding_revision;
                     let handle = tokio::spawn(
                         async move {
                             Probe::from_output(
@@ -1285,6 +1584,7 @@ impl Service {
                                 local_ip,
                                 gateway,
                                 bound,
+                                guard,
                                 metrics,
                             )
                             .await

@@ -236,6 +236,18 @@ cda 静审指出：先前 worker 用 lookup 开始时刻判断新鲜，Admission
 
 本冷计量已完成[开发 QA](../evidence/connectivity/cold-discovery-metrics/001/README.md)与限定独审 `ACCEPT_COLD_DISCOVERY_METRIC_SCOPED`，原文及交付边界见[002 delivery](../evidence/connectivity/cold-discovery-metrics/002-delivery/README.md)：5 条测试命令、10/10 个实际宿主用例（auto1、wait6、dense1、Pending1、frozen-stop1），原认证、两次 DATA 与显式清理链完整通过；恰一条 completed JSON 的实际单批候选、A 侧新增 Neighbor 与业务 Session 均为 1，两个比例为实际 1/1。combined check/Clippy/build、DHT-only cfgcheck 与 fmt 已通过；首次 Clippy101 及历史路径探查 FAIL 均保留，cfg(test) 返回类型等价 alias 的修正不改变行为。上述是未提交源码的开发验证，不将434或其他旧 PASS 冒充本次测量，最终集成 HEAD 仍须独立新进程重测。该私有 LoopbackLab 冷发现 phase 与 OFF/ON steady CPU/RSS/UDP fixture 不同，既不是两组对比值，也不能由单批候选推出性能改善或公网成功概率；最终 D6 未验收。
 
+### SDK live binding 合流与冻结 Node 公告（限定通过，最终 Gate 待）
+
+本轮仅 integration 接入真实 SDK BindingState receiver＋该 MappingSnapshot 的 expected revision，不改 SDK/IGD/mainline。内部 Clone BindingFence 经 Candidate/首次窗口/Approval 到原逐 PUT guard，不 clone Client owner；先读 state 再查 closed，拒 invalid/MAX/旧 revision/None，并保留原许可、旧 key、deadline、M8双opt-in、WAN/实际meshport与共享预算。Candidate.revision 仍是 host observation revision，same-fact 保留首次绝对窗/shared started；新事实即使 tuple/毫秒期限相同也更新 permit，重复 dense poll 不更新。mapping 事件 early-return 先 revoke 并撤 own publication，保留原 Pending/末尾比较/取消安全。
+
+原生产 Mapping fixtures 均改为真实 kernel binding valid 后的 MappingSnapshot，包含同 sender 第二通知、autonomy所有共享 helper、old receiver释放断言；测试只读冷计量 TestDiscoveryStatus 形状/末字段及所有原链路断言保持。两条纯 guard 回归覆盖 valid/None/invalid/revision/MAX/closed，旧纯时钟/队满控制 fixture 可用明确 cfg(test) synthetic channel，但生产 Node.capture、frozen/dense/AutoJOIN 与真实 kernelcase 不使用synthetic许可。
+
+新增私有单文件 `binding_announce_tests.rs` 的 kernel case 默认 ignored，仅 Linux+mapping+isolated-kernel-fixture；外层真 uid_map0→1000/1、euid0、netns owner/userns inode证明、仅UP lo与canonical三规则。只修改固定 priority32001→main，不破坏priority0 loopback DHT。原透明observer配合同一个持续驱动的SDK runtime，在Node不poll/逻辑钟冻结时观察真实失效、实际GET响应与独立只读DHT健康，无新PUT；删除自己规则仍不得复活旧reader/批准，原disable+await与真实新Client/host generation/fresh snapshot后恢复PUT，旧非owner receiver须关闭。命令timeout5s，异常/unwind尝试单规则清理与两个生产stop；进程强杀仍需外层owned namespace收尾。
+
+用例阶段是 **生产 lookup in-flight、PUT注册前 host fence**，不是已登记guarded PUT/token等待；mainline per-dispatch/queued-token回归仍是另一层证据，不能将两者冒称为同一用例。MappingInfo是给定fixture事实、SDK kernel监听与DHTwire是真，不是stock真实路由器/NAT证明。
+
+本次合流源码已在 integration 限定验证：254 文件 SOURCE 聚合 `df6c610f6a65f1a17501895f8768c454ea0d817794cf9e8ad05f08c4b6356e9d` 逐文件重算一致；46 条记录命令全 exit0（四 feature check/no-run、Clippy/build、fmt、Node26 三 note 脚本），104 次 passed／81 unique／0 failed，ignored 1 且执行 0；该 ignored 内核用例经单独授权实际 1/1（exit0、14.312s、namespace 净 delta 0）。静态独审 `ACCEPT_LIVE_BINDING_HOST_GUARD_SCOPED`、内核执行独审 `ACCEPT_LIVE_BINDING_KERNEL_EXECUTION_WITH_LIMITS`。原始 host 元数据仍 `DIFF_UNATTRIBUTED`（仅 stable topology 相等；新样本 IPv6 隐私地址 lifetime 变化与 RA/OS 刷新一致、来源未验证，见 003 交付 errata），不构成 raw_guard PASS。旧001–004/冷测/ACCEPT/rawmanifest原字节不改、不套新SHA；真实OS/FD矩阵、双WAN、完整D6 与公开部署仍开放。
+
 ## 未冻结 / 开放项
 
 已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root 编辑时点 `115b804` 已含 D4 seed、SDK guard、D3 与自动链路；当前诊断合流 fresh QA/限定独审通过，提交/Root 门禁见新交付回执。仍开放：真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。

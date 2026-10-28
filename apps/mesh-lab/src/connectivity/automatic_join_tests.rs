@@ -75,15 +75,13 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(nodes[1].trust.member(&a_id).is_err());
 
     // This retains a real Client created by enable_port_mapping; only its watch is replaced.
-    let answer = injected_discovery_watch(&mut nodes[1], runtime.handle())?;
-    answer.send_replace(Some(portmapper::MappingInfo {
-        protocol: portmapper::MappingProtocol::Pcp,
-        transport: portmapper::Protocol::Udp,
-        local: mesh,
-        external: mesh,
-        lease: Some(Duration::from_secs(120)),
-        gateway_binding: None,
-    }));
+    let answer = injected_discovery_watch(&mut nodes[1], &runtime)?;
+    crate::connectivity::mapping::tests::announced(
+        &answer,
+        mesh,
+        mesh,
+        Some(Duration::from_secs(120)),
+    );
     nodes[1].poll(WALL, 0)?;
     let observation = nodes[1]
         .port_mapping_observation()

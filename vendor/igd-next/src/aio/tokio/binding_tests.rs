@@ -292,6 +292,7 @@ fn options_with(binding: GatewayBinding, broadcast: SocketAddr) -> SearchOptions
         gateway_ip_version: GatewayIpVersion::V4,
         allowed_gateway_ips: Vec::new(),
         gateway_binding: Some(binding),
+        request_guard: None,
     }
 }
 
@@ -518,6 +519,85 @@ async fn gateway_bound_rejects_control_url_outside_binding() {
 }
 
 #[tokio::test]
+async fn revocation_between_upnp_fallback_requests_prevents_the_next_send() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
+    let mut gateway = search_gateway(bound_options(&stub, Ipv4Addr::new(127, 0, 0, 90)))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    gateway.control_url = format!("http://{}/ctl", listener.local_addr().unwrap());
+    gateway.control_schema.remove("AddAnyPortMapping");
+    gateway.control_schema.insert(
+        "AddPortMapping".into(),
+        [
+            "NewRemoteHost",
+            "NewExternalPort",
+            "NewProtocol",
+            "NewInternalPort",
+            "NewInternalClient",
+            "NewEnabled",
+            "NewPortMappingDescription",
+            "NewLeaseDuration",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
+    let active = Arc::new(AtomicBool::new(true));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let check_active = active.clone();
+    let check_rejected = rejected.clone();
+    gateway.request_guard = Some(crate::aio::RequestGuard::new(move || {
+        if check_active.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            check_rejected.fetch_add(1, Ordering::AcqRel);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "authorization revoked",
+            ))
+        }
+    }));
+    let router = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the first fallback reaches the router")
+            .unwrap();
+        read_request(&mut stream).await.unwrap();
+        active.store(false, Ordering::Release);
+        let body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        listener
+    });
+    let result = gateway
+        .add_any_port(
+            crate::PortMappingProtocol::UDP,
+            "127.0.0.90:45090".parse().unwrap(),
+            60,
+            "owned",
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(
+        rejected.load(Ordering::Acquire) > 0,
+        "the conflict must reach a newly guarded fallback"
+    );
+    let listener = router.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "no second logical HTTP request is dispatched"
+    );
+}
+
+#[tokio::test]
 async fn gateway_bound_default_none_keeps_upstream_search() {
     let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
     let options = SearchOptions {
@@ -529,6 +609,7 @@ async fn gateway_bound_default_none_keeps_upstream_search() {
         // Without a binding the responder IP is trusted through `allowed_gateway_ips`.
         allowed_gateway_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         gateway_binding: None,
+        request_guard: None,
     };
 
     let gateway = tokio::time::timeout(Duration::from_secs(3), search_gateway(options))
@@ -733,6 +814,7 @@ fn gateway_bound_sync_search_is_unsupported_without_io() {
             gateway_addr: Ipv4Addr::new(127, 0, 0, 2),
             interface: "lo".to_owned(),
         }),
+        request_guard: None,
     };
 
     assert_unsupported("sync search", crate::search::search_gateway(options));
