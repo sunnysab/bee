@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "connectivity-mapping")]
+mod connectivity;
 mod partition;
 use crate::autonomy::tests::Lab;
 use mesh_core::management::{

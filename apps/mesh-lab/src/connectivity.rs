@@ -23,3 +23,5 @@ pub mod discovery;
 mod discovery_tests;
 #[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
 mod join_tests;
+#[cfg(all(test, feature = "connectivity-dht"))]
+mod rotation_tests;
