@@ -180,6 +180,8 @@ struct HalfOpen {
     expected_epoch: Option<EpochId>,
     initiator: bool,
     socket: usize,
+    /// Exact tuple of this attempt, so a not-yet-validated address stays addressable until it ends.
+    address: Option<SocketAddr>,
     cookie_retries: u8,
     expires: u64,
 }
@@ -1549,9 +1551,19 @@ impl Node {
                     .get(peer)
                     .is_some_and(|addresses| addresses.contains(address))
         });
+        // An in-flight handshake keeps its own tuple addressable even when it is neither configured
+        // nor validated yet: `transmit_on` and the reply lookup both key off this table, and the
+        // attempt itself is already bounded by the handshake limits.
+        let mut attempted: BTreeMap<NodeId, BTreeSet<SocketAddr>> = BTreeMap::new();
+        for handshake in self.handshakes.values() {
+            if let Some(address) = handshake.address {
+                attempted.entry(handshake.peer).or_default().insert(address);
+            }
+        }
         for (target, neighbor) in &mut self.neighbors {
-            // Keep the table bounded: configured addresses, live selections and this peer's
-            // pending candidates only, so port churn cannot leave zero-deadline entries.
+            // Keep the table bounded: configured addresses, live selections, this peer's pending
+            // candidates and the tuple of its in-flight handshake only, so port churn cannot leave
+            // zero-deadline entries.
             let keep: BTreeSet<SocketAddr> = neighbor
                 .configured
                 .iter()
@@ -1570,6 +1582,7 @@ impl Node {
                         .map(|(_, address)| *address),
                 )
                 .chain(pending.get(target).into_iter().flatten().copied())
+                .chain(attempted.get(target).into_iter().flatten().copied())
                 .collect();
             neighbor
                 .endpoints
@@ -2075,6 +2088,7 @@ impl Node {
                 expected_epoch: None,
                 initiator: true,
                 socket: target.socket,
+                address: Some(target.address),
                 cookie_retries: 0,
                 expires: now + HALF_OPEN_TTL_MS,
             },
@@ -4089,6 +4103,7 @@ impl Node {
                                 expected_epoch: None,
                                 initiator: false,
                                 socket: address.map_or(0, |target| target.socket),
+                                address: address.map(|target| target.address),
                                 cookie_retries: 0,
                                 expires: now + HALF_OPEN_TTL_MS,
                             },
@@ -4400,11 +4415,14 @@ impl Node {
             .neighbors
             .iter()
             .filter(|(peer, neighbor)| {
+                // An in-flight attempt owns its tuple before that tuple is validated, so the
+                // placeholder lives exactly as long as the attempt does.
+                let attempting = self.handshakes.values().any(|h| h.peer == **peer);
                 neighbor.dynamic
+                    && !attempting
                     && (neighbor.endpoints.values().all(|until| *until <= now)
                         || (!self.hop_preferred.contains_key(*peer)
-                            && !self.preferred.contains_key(*peer)
-                            && !self.handshakes.values().any(|h| h.peer == **peer)))
+                            && !self.preferred.contains_key(*peer)))
             })
             .map(|(peer, _)| *peer)
             .collect();

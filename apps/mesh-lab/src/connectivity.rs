@@ -1,6 +1,10 @@
 //! Opt-in connectivity backends; all file and DHT IO stays off the Node polling path.
 //! Address observations never grant identity, membership or path authorization.
 #[cfg(feature = "connectivity")]
+mod candidate;
+#[cfg(all(test, feature = "connectivity"))]
+mod candidate_tests;
+#[cfg(feature = "connectivity")]
 mod secret;
 #[cfg(all(test, feature = "connectivity"))]
 mod secret_tests;

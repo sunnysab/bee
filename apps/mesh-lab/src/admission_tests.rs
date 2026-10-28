@@ -451,6 +451,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                         expected_epoch: None,
                         initiator: false,
                         socket: 0,
+                        address: None,
                         cookie_retries: 0,
                         expires: 10_000,
                     },
