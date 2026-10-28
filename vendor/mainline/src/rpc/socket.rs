@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 use tracing::{debug, trace, warn};
 
+use super::client_limits;
 use super::config::Config;
 
 const VERSION: [u8; 4] = [82, 83, 0, 5]; // "RS" version 05
@@ -22,6 +23,10 @@ pub const READ_TIMEOUT: Duration = Duration::from_millis(50);
 /// Cleanup interval for expired inflight requests to avoid overhead on every recv
 const INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Refill freeze used by the test hooks, so budget assertions never depend on the wall clock.
+#[cfg(test)]
+const TEST_REFILL_FREEZE: Duration = Duration::from_secs(60);
+
 /// A UdpSocket wrapper that formats and correlates DHT requests and responses.
 #[derive(Debug)]
 pub struct KrpcSocket {
@@ -31,6 +36,8 @@ pub struct KrpcSocket {
     inflight_requests: InflightRequests,
     last_cleanup: Instant,
     local_addr: SocketAddrV4,
+    /// Outbound request budget; present only on explicit client-only sockets.
+    request_budget: Option<RequestBudget>,
     // poll_interval: Duration,
 }
 
@@ -49,12 +56,17 @@ impl KrpcSocket {
             }?
         };
 
+        socket.set_read_timeout(Some(READ_TIMEOUT))?;
+
+        if config.client_only {
+            // A bounded write timeout keeps a blocked send from stalling the tick loop.
+            socket.set_write_timeout(Some(client_limits::WRITE_TIMEOUT))?;
+        }
+
         let local_addr = match socket.local_addr()? {
             SocketAddr::V4(addr) => addr,
             SocketAddr::V6(_) => unimplemented!("KrpcSocket does not support Ipv6"),
         };
-
-        socket.set_read_timeout(Some(READ_TIMEOUT))?;
 
         Ok(Self {
             socket,
@@ -63,6 +75,7 @@ impl KrpcSocket {
             inflight_requests: InflightRequests::new(request_timeout),
             last_cleanup: Instant::now(),
             local_addr,
+            request_budget: config.client_only.then(RequestBudget::new),
         })
     }
 
@@ -83,6 +96,24 @@ impl KrpcSocket {
         })
     }
 
+    /// Test hook: empty the outbound token bucket and freeze refills for a minute.
+    #[cfg(test)]
+    pub(crate) fn drain_request_budget(&mut self) {
+        if let Some(budget) = self.request_budget.as_mut() {
+            budget.tokens = 0;
+            budget.next_refill = Instant::now() + TEST_REFILL_FREEZE;
+        }
+    }
+
+    /// Test hook: add exactly `tokens` outbound credits, with refills frozen for a minute.
+    #[cfg(test)]
+    pub(crate) fn grant_request_credit(&mut self, tokens: u32) {
+        if let Some(budget) = self.request_budget.as_mut() {
+            budget.tokens = budget.tokens.saturating_add(tokens);
+            budget.next_refill = Instant::now() + TEST_REFILL_FREEZE;
+        }
+    }
+
     // === Getters ===
 
     /// Returns the address the server is listening to.
@@ -98,17 +129,41 @@ impl KrpcSocket {
         self.inflight_requests.contains(transaction_id)
     }
 
-    /// Send a request to the given address and return the transaction_id
+    /// Send a request to the given address and return the transaction_id.
+    ///
+    /// Kept for callers that cannot act on a refusal (PUT queries, pings): a strict socket may
+    /// refuse the send, and the returned id is then an unregistered transaction id. Phase B
+    /// migrates those callers to [`Self::try_request`].
     pub fn request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> u32 {
+        match self.try_request(address, request) {
+            Some(tid) => tid,
+            None => self.tid(),
+        }
+    }
+
+    /// Send a request to the given address, returning its transaction id.
+    ///
+    /// Returns `None` when a strict socket refused the request: nothing was sent and nothing was
+    /// registered as inflight, so the caller must not count it as a queried node.
+    pub(crate) fn try_request(
+        &mut self,
+        address: SocketAddrV4,
+        request: RequestSpecific,
+    ) -> Option<u32> {
         let message = self.request_message(request);
         trace!(context = "socket_message_sending", message = ?message);
 
         let tid = message.transaction_id;
+
+        if self.request_budget.is_some() && !self.admit_request() {
+            return None;
+        }
+
         self.inflight_requests.add(tid, address);
         let _ = self.send(address, message).map_err(|e| {
             debug!(?e, "Error sending request message");
         });
-        tid
+        Some(tid)
     }
 
     /// Send a response to the given address.
@@ -223,6 +278,23 @@ impl KrpcSocket {
 
     // === Private Methods ===
 
+    /// Strict client-only admission: global inflight cap plus the outbound token budget.
+    fn admit_request(&mut self) -> bool {
+        if self.inflight_requests.len() >= client_limits::MAX_INFLIGHT_REQUESTS {
+            // Expired entries must not hold budget.
+            self.inflight_requests.cleanup();
+
+            if self.inflight_requests.len() >= client_limits::MAX_INFLIGHT_REQUESTS {
+                return false;
+            }
+        }
+
+        match self.request_budget.as_mut() {
+            Some(budget) => budget.try_acquire(),
+            None => true,
+        }
+    }
+
     fn is_expected_response(&mut self, message: &Message, from: &SocketAddrV4) -> bool {
         // Find and remove the matching inflight request
         if let Some(_request) = self.inflight_requests.remove(message.transaction_id, from) {
@@ -284,6 +356,54 @@ impl KrpcSocket {
     }
 }
 
+/// Token bucket that bounds outbound requests on explicit client-only sockets.
+#[derive(Debug)]
+struct RequestBudget {
+    tokens: u32,
+    /// When the next token becomes available; the sub-interval remainder stays here.
+    next_refill: Instant,
+}
+
+impl RequestBudget {
+    fn new() -> Self {
+        Self {
+            tokens: client_limits::REQUEST_BURST,
+            next_refill: Instant::now() + client_limits::REQUEST_REFILL_INTERVAL,
+        }
+    }
+
+    /// Grant due tokens, then spend one if any is left.
+    fn try_acquire(&mut self) -> bool {
+        let now = Instant::now();
+
+        if now >= self.next_refill {
+            let elapsed = now.duration_since(self.next_refill);
+            let intervals =
+                elapsed.as_nanos() / client_limits::REQUEST_REFILL_INTERVAL.as_nanos() + 1;
+            let intervals = u32::try_from(intervals).unwrap_or(u32::MAX);
+
+            self.tokens = self.tokens.saturating_add(intervals);
+
+            if self.tokens >= client_limits::REQUEST_BURST {
+                // A full bucket banks no credit, so restart the schedule from now.
+                self.tokens = client_limits::REQUEST_BURST;
+                self.next_refill = now + client_limits::REQUEST_REFILL_INTERVAL;
+            } else {
+                // Only whole intervals are consumed; the remainder stays banked. Reaching
+                // here means `intervals` is below the burst, so this cannot overflow.
+                self.next_refill += client_limits::REQUEST_REFILL_INTERVAL * intervals;
+            }
+        }
+
+        if self.tokens == 0 {
+            return false;
+        }
+
+        self.tokens -= 1;
+        true
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 /// Mainline crate error enum.
 pub enum SendMessageError {
@@ -304,6 +424,7 @@ mod test {
         AnnouncePeerRequestArguments, GetPeersRequestArguments, Id, PingResponseArguments,
         PutRequest, PutRequestSpecific, RequestTypeSpecific,
     };
+    use crate::rpc::client_limits;
 
     use super::*;
 
@@ -558,5 +679,159 @@ mod test {
         client.response(server_address, 8, response);
 
         server_thread.join().unwrap();
+    }
+
+    fn strict_socket() -> KrpcSocket {
+        KrpcSocket::new(&Config {
+            client_only: true,
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn loopback_listener() -> (UdpSocket, SocketAddrV4) {
+        let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = match listener.local_addr().unwrap() {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
+        };
+
+        (listener, address)
+    }
+
+    fn ping() -> RequestSpecific {
+        RequestSpecific {
+            requester_id: Id::random(),
+            request_type: RequestTypeSpecific::Ping,
+        }
+    }
+
+    #[test]
+    fn client_bound_socket_request_burst_is_capped() {
+        let (_listener, listener_addr) = loopback_listener();
+        let mut socket = strict_socket();
+
+        // Freeze refills: the burst assertion must not depend on the wall clock.
+        socket.request_budget.as_mut().unwrap().next_refill = Instant::now() + TEST_REFILL_FREEZE;
+
+        let tids = (0..(client_limits::REQUEST_BURST * 4))
+            .map(|_| socket.request(listener_addr, ping()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            socket.inflight_requests.len(),
+            client_limits::REQUEST_BURST as usize,
+            "only the burst may leave the socket"
+        );
+
+        let refused = tids.last().copied().unwrap();
+        assert!(
+            !socket.inflight(refused),
+            "a budget-refused request must not be registered as inflight"
+        );
+    }
+
+    #[test]
+    fn client_bound_socket_token_bucket_keeps_sub_interval_credit() {
+        let mut socket = strict_socket();
+        let budget = socket.request_budget.as_mut().unwrap();
+        let interval = client_limits::REQUEST_REFILL_INTERVAL;
+
+        let start = Instant::now()
+            .checked_sub(interval * 3 / 2)
+            .expect("monotonic clock must allow backdating the refill schedule");
+
+        budget.tokens = 0;
+        budget.next_refill = start;
+
+        assert!(budget.try_acquire());
+        assert_eq!(
+            budget.tokens, 1,
+            "one and a half elapsed intervals grant two tokens, one of which is spent"
+        );
+        assert_eq!(
+            budget.next_refill,
+            start + interval * 2,
+            "only whole intervals are consumed, so the half interval stays banked"
+        );
+
+        // Refusal with a frozen schedule, independent of the wall clock.
+        budget.tokens = 0;
+        budget.next_refill = Instant::now() + TEST_REFILL_FREEZE;
+        assert!(
+            !budget.try_acquire(),
+            "an empty bucket refuses until the next refill interval"
+        );
+    }
+
+    #[test]
+    fn client_bound_socket_refill_caps_at_burst() {
+        let mut socket = strict_socket();
+        let budget = socket.request_budget.as_mut().unwrap();
+        let now = Instant::now();
+
+        budget.tokens = 0;
+        budget.next_refill = now
+            .checked_sub(Duration::from_secs(3600))
+            .expect("monotonic clock must allow backdating the refill schedule");
+
+        assert!(budget.try_acquire());
+        assert_eq!(
+            budget.tokens,
+            client_limits::REQUEST_BURST - 1,
+            "a long idle period must not bank more than the burst"
+        );
+        assert!(
+            budget.next_refill > now,
+            "a full bucket restarts the refill schedule"
+        );
+    }
+
+    #[test]
+    fn client_bound_socket_inflight_cap_refuses_without_registering() {
+        let (_listener, listener_addr) = loopback_listener();
+        let mut socket = strict_socket();
+        socket.next_tid = 10_000;
+
+        // Fill the inflight table directly; the token budget is not the subject here.
+        for tid in 0..client_limits::MAX_INFLIGHT_REQUESTS as u32 {
+            socket.inflight_requests.add(tid, listener_addr);
+        }
+
+        let tid = socket.request(listener_addr, ping());
+
+        assert!(
+            !socket.inflight(tid),
+            "a request refused by the inflight cap must not be registered"
+        );
+        assert_eq!(
+            socket.inflight_requests.len(),
+            client_limits::MAX_INFLIGHT_REQUESTS
+        );
+    }
+
+    #[test]
+    fn client_bound_positive_control_default_socket_is_unbounded() {
+        let (_listener, listener_addr) = loopback_listener();
+        let mut socket = KrpcSocket::client().unwrap();
+
+        for _ in 0..(client_limits::MAX_INFLIGHT_REQUESTS + 8) {
+            socket.request(listener_addr, ping());
+        }
+
+        assert!(socket.inflight_requests.len() > client_limits::MAX_INFLIGHT_REQUESTS);
+    }
+
+    #[test]
+    fn client_bound_socket_sets_write_timeout_only_when_strict() {
+        let strict = strict_socket();
+        assert_eq!(
+            strict.socket.write_timeout().unwrap(),
+            Some(client_limits::WRITE_TIMEOUT)
+        );
+
+        let default = KrpcSocket::client().unwrap();
+        assert_eq!(default.socket.write_timeout().unwrap(), None);
     }
 }

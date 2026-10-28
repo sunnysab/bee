@@ -87,8 +87,8 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 ### C7 未闭环项（实现前必须报父代理，不得写成 PASS）
 
 1. `portmapper` 0.20 只收 `local_port`，网关由 `HomeRouter` 内部选择，无法注入受控 gateway/interface。
-2. `igd-next` 0.17.1 的 `collect` 无显式上限；0.18.0 已有 `Limited`/超时/URL 约束，但 `portmapper` 约束 `<0.18`。临时编译证明升级需修正两处非穷尽结构体构造，不能仅修改版本号；受控网关绑定与完整安全适配仍待解决，详见[审计和决策请求](../evidence/connectivity/gateway-adapter-audit/README.md)。正式依赖修改仍需补充批准。
-3. mainline 严格 client 补丁已通过 8/92 测试与独立复核；后续只读资源审计确认外层封装不足以证明查询内部容量、取消和线程退出上限，见[原审查与主裁决](../evidence/connectivity/mainline-resources/README.md)。资源补丁需要独立于已完成的 strict-client 变更，不能把两者混为一个已验收能力。
+2. `igd-next` 0.17.1 的 `collect` 无显式上限；0.18.0 已有加固。临时兼容实验及原始缺口保留在[网关审计](../evidence/connectivity/gateway-adapter-audit/README.md)；用户现已批准最小 portmapper/IGD 安全补丁，正在独立工作树验证，不能误读历史授权请求为仍待同意。
+3. mainline 已通过两笔限定验收：client-only 模式，以及[单查询/缓存/传输限额](../evidence/connectivity/query-bounds/result.json)。actor 准入、取消、退出及 PUT 限流语义仍未收口，用户已批准继续；历史审计和主裁决保留在[资源审计](../evidence/connectivity/mainline-resources/README.md)，不覆盖旧结论。
 4. 组合拨号入口：`lib begin_neighbor_at` 要求已配置 endpoint，故仍需最小新入口；名称与签名未冻结。
 5. 后台周期、通道与 drain 数值在审计后冻结；本文数值均为建议。
 

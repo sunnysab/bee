@@ -9,6 +9,7 @@ use crate::{common::MAX_BUCKET_SIZE_K, Id, Node};
 pub struct ClosestNodes {
     target: Id,
     nodes: Vec<Node>,
+    limit: usize,
 }
 
 impl ClosestNodes {
@@ -17,6 +18,18 @@ impl ClosestNodes {
         Self {
             target,
             nodes: Vec::with_capacity(200),
+            limit: usize::MAX,
+        }
+    }
+
+    /// Create an instance that keeps at most `limit` nodes, the closest to the target.
+    ///
+    /// Only the strict client-only query profile uses this; routing table queries stay unbounded.
+    pub(crate) fn with_limit(target: Id, limit: usize) -> Self {
+        Self {
+            target,
+            nodes: Vec::with_capacity(limit),
+            limit,
         }
     }
 
@@ -52,7 +65,7 @@ impl ClosestNodes {
             return;
         }
 
-        if let Err(pos) = self.nodes.binary_search_by(|prope| {
+        let pos = match self.nodes.binary_search_by(|prope| {
             if prope.is_secure() && !node.is_secure() {
                 std::cmp::Ordering::Less
             } else if !prope.is_secure() && node.is_secure() {
@@ -63,8 +76,21 @@ impl ClosestNodes {
                 prope.id().xor(&self.target).cmp(&seek)
             }
         }) {
-            self.nodes.insert(pos, node)
+            Ok(_) => return,
+            Err(pos) => pos,
+        };
+
+        if pos >= self.limit {
+            // Not closer than everything already kept: refuse growth instead of inserting.
+            return;
         }
+
+        if self.nodes.len() >= self.limit {
+            // Evict the farthest kept node before inserting, so the buffer never has to grow.
+            self.nodes.pop();
+        }
+
+        self.nodes.insert(pos, node);
     }
 
     /// Take enough nodes closest to the target, until the following are satisfied:
@@ -173,6 +199,7 @@ mod tests {
     use std::{collections::BTreeMap, net::SocketAddrV4, str::FromStr, sync::Arc, time::Instant};
 
     use crate::common::NodeInner;
+    use crate::rpc::client_limits;
 
     use super::*;
 
@@ -293,5 +320,64 @@ mod tests {
             })
             .sum::<usize>()
             / lookups
+    }
+
+    /// Node whose xor distance to `target` is ranked by its first id byte, and which is
+    /// never BEP42-secure, so ordering depends on distance alone.
+    fn ranked_node(target: &Id, rank: u8) -> Node {
+        let mut bytes = [0u8; 20];
+        bytes.copy_from_slice(target.as_bytes());
+        bytes[0] ^= rank;
+        // Unique ips keep `already_exists` from deduplicating the candidates.
+        let address = SocketAddrV4::new(std::net::Ipv4Addr::from(1 + rank as u32), 6881);
+
+        loop {
+            let id = Id::from_bytes(&bytes[..]).expect("20 bytes is a valid id");
+            let node = Node::new(id, address);
+
+            if !node.is_secure() {
+                return node;
+            }
+
+            // Keep the first byte (and with it the distance rank), vary only the far end.
+            bytes[19] = bytes[19].wrapping_add(1);
+        }
+    }
+
+    #[test]
+    fn client_bound_closest_keeps_closer_nodes_without_growing_capacity() {
+        let target = Id::random();
+        let limit = client_limits::MAX_CLOSEST_NODES;
+
+        let nodes = (0..(limit * 2))
+            .map(|rank| ranked_node(&target, rank as u8))
+            .collect::<Vec<_>>();
+
+        let mut closest = ClosestNodes::with_limit(target, limit);
+
+        // Insert worst first, so keeping the closest nodes cannot be insertion order.
+        for node in nodes.iter().rev() {
+            closest.add(node.clone());
+        }
+
+        let mut expected = nodes.clone();
+        expected.sort_by_key(|node| node.id().xor(&target));
+
+        assert_eq!(closest.nodes(), &expected[..limit]);
+        assert!(
+            closest.nodes.capacity() <= limit,
+            "a bounded set must not grow its buffer past the limit"
+        );
+    }
+
+    #[test]
+    fn client_bound_positive_control_default_closest_is_unbounded() {
+        let mut closest = ClosestNodes::new(Id::random());
+
+        for i in 0..(client_limits::MAX_CLOSEST_NODES + 40) {
+            closest.add(Node::unique(i));
+        }
+
+        assert!(closest.len() > client_limits::MAX_CLOSEST_NODES);
     }
 }

@@ -1,5 +1,6 @@
 //! K-RPC implementation.
 
+mod client_limits;
 mod closest_nodes;
 pub(crate) mod config;
 mod info;
@@ -7,6 +8,9 @@ mod iterative_query;
 mod put_query;
 pub(crate) mod server;
 mod socket;
+
+#[cfg(test)]
+mod client_limits_tests;
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
@@ -119,6 +123,12 @@ impl Rpc {
 
         let socket = KrpcSocket::new(&config)?;
 
+        let max_cached_queries = if config.client_only {
+            client_limits::MAX_CACHED_ITERATIVE_QUERIES
+        } else {
+            MAX_CACHED_ITERATIVE_QUERIES
+        };
+
         Ok(Rpc {
             bootstrap: config
                 .bootstrap
@@ -131,8 +141,7 @@ impl Rpc {
             put_queries: HashMap::new(),
 
             cached_iterative_queries: LruCache::new(
-                NonZeroUsize::new(MAX_CACHED_ITERATIVE_QUERIES)
-                    .expect("MAX_CACHED_BUCKETS is NonZeroUsize"),
+                NonZeroUsize::new(max_cached_queries).expect("cache size is NonZeroUsize"),
             ),
 
             last_table_refresh: Instant::now(),
@@ -384,7 +393,7 @@ impl Rpc {
             debug!(?node_id, "Bootstrapping the routing table");
         }
 
-        let mut query = IterativeQuery::new(*self.id(), target, request);
+        let mut query = IterativeQuery::new(*self.id(), target, request, self.client_only);
 
         // Seed the query either with the closest nodes from the routing table, or the
         // bootstrapping nodes if the closest nodes are not enough.
@@ -404,7 +413,7 @@ impl Rpc {
 
         if let Some(extra_nodes) = extra_nodes {
             for extra_node in extra_nodes {
-                query.visit(&mut self.socket, *extra_node)
+                query.visit(&mut self.socket, *extra_node);
             }
         }
 
@@ -917,7 +926,9 @@ impl Rpc {
     }
 
     fn cache_iterative_query(&mut self, query: &IterativeQuery, closest_responding_nodes: &[Node]) {
-        if self.cached_iterative_queries.len() >= MAX_CACHED_ITERATIVE_QUERIES {
+        // Evict against the cap this cache was actually created with: strict clients keep fewer.
+        let cap = self.cached_iterative_queries.cap().get();
+        if self.cached_iterative_queries.len() >= cap {
             let q = self.cached_iterative_queries.pop_lru();
             self.decrement_cached_iterative_query_stats(q.map(|q| q.1));
         }

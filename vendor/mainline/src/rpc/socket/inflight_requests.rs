@@ -74,6 +74,12 @@ impl InflightRequests {
         self.requests.remove(&transaction_id)
     }
 
+    /// Number of tracked requests, including expired ones not yet cleaned up.
+    /// Only used for the strict client-only inflight budget check.
+    pub(crate) fn len(&self) -> usize {
+        self.requests.len()
+    }
+
     /// Cleanup expired requests based on timeout
     /// O(n) scans all requests to remove expired ones
     pub fn cleanup(&mut self) {
