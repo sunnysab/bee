@@ -1,4 +1,5 @@
 use super::*;
+mod partition;
 use crate::autonomy::tests::Lab;
 use mesh_core::management::{
     Action, AddMember, Claims, Effect, OpId, PERMANENT, PutAclRule, RemoveAclRule, node_resource,

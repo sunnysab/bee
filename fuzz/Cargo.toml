@@ -14,6 +14,13 @@ mesh-core = { path = "../crates/mesh-core" }
 mesh-path = { path = "../crates/mesh-path" }
 
 [[bin]]
+name = "management"
+path = "fuzz_targets/management.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "multipath"
 path = "fuzz_targets/multipath.rs"
 test = false

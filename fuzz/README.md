@@ -5,7 +5,8 @@
 | target | 验证范围 |
 |---|---|
 | `wire` | DATA、MCK1、借用式 MCTL Envelope、默认/带已知事务的分流；任意输入不 panic |
-| `control` | 18种Payload直接解析与canonical roundtrip；真实Ed25519签名Envelope及原字节转发 |
+| `control` | 有界Payload直接解析与canonical roundtrip（含M8 Management承载）；真实Ed25519签名Envelope及原字节转发 |
+| `management` | M8O1/M8C1/M8A1解析、M8L1/M8I2恢复；原输入及有界结构变异，公钥fixture/零签名不冒充授权成功 |
 | `autonomy` | MTK1/M5R1解析、规范roundtrip、固定测试Authority/Subject签名验证、拓扑重放及容量边界 |
 | `fragment` | Overlay分片头/边界/任意输入，不绕E2E验证 |
 | `hop` | 固定Label入站验证、任意输入不panic、无效MAC大Counter不移动窗口、有效MAC与重复拒绝 |
@@ -27,7 +28,7 @@ CARGO_TARGET_DIR=/tmp/bee-fuzz cargo +nightly fuzz run control /tmp/bee-control-
 CARGO_TARGET_DIR=/tmp/bee-fuzz cargo +nightly fuzz run hop /tmp/bee-hop-corpus -- -runs=20000 -max_len=4096
 ```
 
-应检查日志实际包含覆盖率计数与PC表。发现crash时保留 `fuzz/artifacts/<target>/` 的输入，再归约并补回归测试；不能删掉crash后宣称通过。20,000次属于短程覆盖引导回归，不是充分的长期安全审计。
+应检查日志实际包含覆盖率计数与PC表。发现crash时保留 `fuzz/artifacts/<target>/` 的输入，再归约并补回归测试；不能删掉crash后宣称通过。20,000次属于短程覆盖引导回归，不是充分的长期安全审计。M8新增入口沿用相同规模：`CARGO_TARGET_DIR=target cargo +nightly fuzz run management <临时空语料目录> -- -runs=20000 -max_len=4096`；harness内含canonical结构变异和有效空恢复图像，不保存私钥。有效签名治理语义另由单测及真实UDP集成验证，不由零签名fixture证明。
 
 ## 构建和 lint
 
