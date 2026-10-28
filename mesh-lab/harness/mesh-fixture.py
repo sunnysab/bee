@@ -284,22 +284,25 @@ def stderr_tail(process):
     return lines[-1] if lines else 'no stderr'
 
 
-def holder_argv(lifetime=HOLDER_LIFETIME):
-    """Prefer the stdlib os.unshare; fall back to util-linux `unshare --net`."""
-    if type(lifetime) is not int or not 1 <= lifetime <= 120:
+def holder_argv(lifetime=HOLDER_LIFETIME, *, case_budget=None):
+    """Prefer stdlib unshare; only the explicit D1 lease case gets a longer bounded holder."""
+    if case_budget not in (None, 'd1-port-mapping'):
+        raise ValueError('UNKNOWN_HOLDER_CASE_BUDGET')
+    maximum = 360 if case_budget == 'd1-port-mapping' else 120
+    if type(lifetime) is not int or not 1 <= lifetime <= maximum:
         raise ValueError('HOLDER_LIFETIME_OUT_OF_RANGE')
     if hasattr(os, 'unshare'):
         return [sys.executable, '-c', HOLDER_SOURCE, 'unshare', str(lifetime)]
     return ['unshare', '--net', sys.executable, '-c', HOLDER_SOURCE, 'keep', str(lifetime)]
 
 
-def start_netns(fixture, own_inode, lifetime=HOLDER_LIFETIME):
+def start_netns(fixture, own_inode, lifetime=HOLDER_LIFETIME, *, case_budget=None):
     """Start an anonymous netns child; return {process, pid, inode}.
 
     The child reports its own pid and netns inode, so this works whether or not
     `unshare` execs the payload, and never guesses a pid from outside.
     """
-    process = fixture.spawn(holder_argv(lifetime), stdin=subprocess.PIPE)
+    process = fixture.spawn(holder_argv(lifetime, case_budget=case_budget), stdin=subprocess.PIPE)
     deadline = time.monotonic() + CMD_TIMEOUT
     line = None
     while line is None:
@@ -603,6 +606,16 @@ def self_test():
             pass
         else:
             failures.append('an invalid holder lifetime was accepted')
+    if holder_argv(360, case_budget='d1-port-mapping')[-1] != '360':
+        failures.append('the explicit D1 holder budget was rejected')
+    for lifetime, budget in ((361, 'd1-port-mapping'), (360, None), (120, 'other'),
+                             (True, 'd1-port-mapping')):
+        try:
+            holder_argv(lifetime, case_budget=budget)
+        except ValueError:
+            pass
+        else:
+            failures.append('an unauthorized or unbounded holder budget was accepted')
     # No process exists: this exercises a real signal only while the teardown is stubbed.
     global teardown
     original = teardown
