@@ -30,6 +30,8 @@ mod audit_tests;
 mod authorization;
 #[cfg(target_os = "linux")]
 pub mod autonomy;
+#[cfg(all(target_os = "linux", feature = "connectivity"))]
+pub mod connectivity;
 #[cfg(target_os = "linux")]
 pub mod controller;
 #[cfg(all(test, target_os = "linux"))]
