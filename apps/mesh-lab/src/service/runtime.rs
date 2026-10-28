@@ -587,6 +587,28 @@ fn management_config(
     ))
 }
 
+fn statistics_config(value: Option<&Value>) -> Result<(&str, Option<&str>)> {
+    let Some(value) = value else {
+        return Ok(("builtin", None));
+    };
+    keys(value, &["mode", "endpoint"])?;
+    let mode = text(value, "mode")?;
+    match mode {
+        "off" | "builtin" if value.get("endpoint").is_none() => Ok((mode, None)),
+        "otel" => {
+            #[cfg(not(feature = "otel"))]
+            {
+                Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
+            }
+            #[cfg(feature = "otel")]
+            {
+                Ok((mode, Some(text(value, "endpoint")?)))
+            }
+        }
+        _ => Err(bad()),
+    }
+}
+
 fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
@@ -610,8 +632,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "path_mode",
             "aggregate",
             "management",
+            "statistics",
         ],
     )?;
+    let (statistics_mode, statistics_endpoint) = statistics_config(cfg.get("statistics"))?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
     let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
     let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
@@ -707,6 +731,15 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    node.set_statistics_enabled(statistics_mode != "off");
+    #[cfg(feature = "otel")]
+    let _exporter = statistics_endpoint
+        .map(|endpoint| {
+            crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint)
+        })
+        .transpose()?;
+    #[cfg(not(feature = "otel"))]
+    let _ = statistics_endpoint;
     if let Some(config) = management {
         if node.management_state().is_none() {
             node.enable_management(config, None, initial, 0)?;
@@ -874,6 +907,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             "topology":topology_view(&node,wall,now)?,
                         }))
                     },
+                    "statistics"=>{
+                        keys(&v,&["op"])?;
+                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
+                    },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
                         if raw.len()>2*mesh_core::management::MAX_OP || raw.len()%2!=0 || !raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(bad());}
@@ -981,6 +1018,38 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
     use mesh_core::membership::TicketClaims;
+    #[test]
+    fn statistics_modes_are_explicit_and_feature_gated() {
+        assert_eq!(statistics_config(None).unwrap(), ("builtin", None));
+        for mode in ["off", "builtin"] {
+            let value = json!({"mode":mode});
+            assert_eq!(statistics_config(Some(&value)).unwrap(), (mode, None));
+            assert!(
+                statistics_config(Some(
+                    &json!({"mode":mode,"endpoint":"http://127.0.0.1:4318"})
+                ))
+                .is_err()
+            );
+        }
+        for value in [
+            json!(null),
+            json!({"mode":"unknown"}),
+            json!({"mode":"builtin","label":"secret"}),
+        ] {
+            assert!(statistics_config(Some(&value)).is_err());
+        }
+        let value = json!({"mode":"otel","endpoint":"http://127.0.0.1:4318"});
+        #[cfg(feature = "otel")]
+        assert_eq!(
+            statistics_config(Some(&value)).unwrap(),
+            ("otel", Some("http://127.0.0.1:4318"))
+        );
+        #[cfg(not(feature = "otel"))]
+        assert!(matches!(
+            statistics_config(Some(&value)),
+            Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
+        ));
+    }
     #[test]
     fn scheduler_mode_is_explicit_and_does_not_enable_aggregation() {
         use mesh_path::manager::ScheduleMode;

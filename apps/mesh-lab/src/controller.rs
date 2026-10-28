@@ -308,6 +308,13 @@ impl Node {
                 }
             }
         }
+        let previous = if self.telemetry.enabled() {
+            self.enrollment
+                .as_ref()
+                .and_then(|e| e.controller.manager.bound_path(flow))
+        } else {
+            None
+        };
         let selected = self
             .enrollment
             .as_mut()
@@ -340,6 +347,10 @@ impl Node {
                 state.targets.get_mut(&peer).expect("intent").rekey_from = Some(epoch);
             }
             return Err(error);
+        }
+        if previous.is_some_and(|path| path != selected.path) {
+            self.telemetry
+                .add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
         Ok(selected)
     }

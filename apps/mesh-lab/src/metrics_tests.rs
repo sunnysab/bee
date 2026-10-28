@@ -30,6 +30,17 @@ fn dual_paths_count_actual_family_bytes_without_counting_replays() {
         assert_eq!(DataHeader::decode(&frame).unwrap().counter, family as u64);
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+        let statistics = nodes[0].statistics_snapshot(WALL, 0);
+        assert_eq!(
+            statistics.counters[crate::telemetry::Counter::PacketsSent as usize],
+            family as u64 + 1
+        );
+        assert_eq!(statistics.transports[family].tx_bytes, frame.len() as u64);
+        assert_eq!(
+            nodes[1].statistics_snapshot(WALL, 0).counters
+                [crate::telemetry::Counter::DeliveredPackets as usize],
+            family as u64 + 1
+        );
         let sent = metrics(&nodes[0], id);
         let received = metrics(&nodes[1], id);
         assert_eq!(sent.udp_sent_frames, 1);
@@ -47,6 +58,16 @@ fn dual_paths_count_actual_family_bytes_without_counting_replays() {
         );
         assert_eq!(metrics(&nodes[1], id).rx_verified_frames, 1);
         assert!(nodes[1].receive_ip().is_none());
+        let destination = nodes[1].addresses().unwrap()[family];
+        nodes[0].sockets[family]
+            .send_to(&frame, destination)
+            .unwrap();
+        pump(&mut nodes, 0).unwrap();
+        assert_eq!(
+            nodes[1].statistics_snapshot(WALL, 0).counters
+                [crate::telemetry::Counter::ReplayRejects as usize],
+            family as u64 + 1
+        );
     }
     assert_eq!((nodes[0].session_count(), nodes[1].session_count()), (1, 1));
     assert_eq!(nodes[0].resources().path_metrics, 2);
@@ -75,6 +96,16 @@ fn relay_bytes_are_per_hop_not_duplicate_business_delivery() {
     assert_eq!(middle.rx_verified_bytes, frame.len() as u64);
     assert_eq!(middle.udp_sent_bytes, frame.len() as u64);
     assert_eq!(nodes[1].stats.forwarded, 1);
+    assert_eq!(
+        nodes[1].statistics_snapshot(WALL, 0).counters
+            [crate::telemetry::Counter::ForwardedPackets as usize],
+        1
+    );
+    assert_eq!(
+        nodes[1].statistics_snapshot(WALL, 0).counters
+            [crate::telemetry::Counter::DeliveredPackets as usize],
+        0
+    );
     assert!(nodes[2].receive_ip().is_none());
 }
 
@@ -108,6 +139,15 @@ fn tcp_enqueue_and_actual_write_are_not_conflated() {
     let queued = metrics(&nodes[0], id);
     assert_eq!((queued.tcp_enqueued_frames, queued.tcp_sent_frames), (1, 0));
     assert_eq!(queued.tcp_written_bytes, 0);
+    let statistics = nodes[0].statistics_snapshot(WALL, 100);
+    assert_eq!(
+        statistics.counters[crate::telemetry::Counter::PacketsSent as usize],
+        0
+    );
+    assert_eq!(
+        statistics.counters[crate::telemetry::Counter::TcpEnqueued as usize],
+        1
+    );
     assert_eq!(
         (queued.queued_frames, queued.queued_bytes),
         (1, frame.len() + 2)
@@ -123,6 +163,16 @@ fn tcp_enqueue_and_actual_write_are_not_conflated() {
     let sent = metrics(&nodes[0], id);
     assert_eq!((sent.tcp_enqueued_frames, sent.tcp_sent_frames), (1, 1));
     assert_eq!(sent.tcp_written_bytes, frame.len() as u64 + 2);
+    let statistics = nodes[0].statistics_snapshot(WALL, 100);
+    assert_eq!(
+        statistics.counters[crate::telemetry::Counter::PacketsSent as usize],
+        1
+    );
+    assert_eq!(statistics.transports[2].tx_bytes, frame.len() as u64 + 2);
+    assert_eq!(
+        nodes[1].statistics_snapshot(WALL, 100).transports[2].rx_bytes,
+        frame.len() as u64 + 2
+    );
     assert_eq!(sent.transports[2].tx_bytes, frame.len() as u64 + 2);
     assert_eq!((sent.queued_frames, sent.queued_bytes), (0, 0));
     assert_eq!(

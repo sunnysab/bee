@@ -187,6 +187,20 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 6)
     });
     let now = 1500 + started.elapsed().as_millis() as u64;
+    let statistics = lab.nodes[0].statistics_snapshot(WALL + now / 1000, now);
+    assert_eq!(
+        statistics.counters[crate::telemetry::Counter::ConfigSubmitAccepted as usize],
+        6
+    );
+    assert_eq!(
+        statistics.counters[crate::telemetry::Counter::ConfigCommitted as usize],
+        6
+    );
+    assert!(
+        statistics.histograms[crate::telemetry::HistogramKind::ManagementPersistMicros as usize]
+            .count
+            > 0
+    );
     for lease in leases {
         lab.nodes[0]
             .submit_config(lease, WALL + now / 1000, now)
@@ -728,6 +742,7 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
         None,
         WALL,
         0,
+        Arc::new(crate::telemetry::Registry::default()),
     )
     .unwrap();
     let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);

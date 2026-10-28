@@ -75,6 +75,7 @@ mod stun_tests;
 mod tcp;
 #[cfg(test)]
 mod tcp_tests;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
@@ -408,6 +409,9 @@ pub struct Node {
     output: Bucket,
     policy: RelayPolicy,
     pub stats: Stats,
+    telemetry: std::sync::Arc<telemetry::Registry>,
+    telemetry_at: u64,
+    telemetry_pending_since: Option<u64>,
 }
 impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
@@ -505,7 +509,13 @@ impl Node {
         let allow_relay = trust.member(&identity.id())?.relay;
         let mut paths = Installer::new(identity.id(), trust.network);
         paths.labels = mesh_core::label::Labels::with_start(u16::from_be_bytes(random()?));
-        let memory_bound = limits.validate(paths.labels.storage_bytes(), trust.members.len())?;
+        let memory_bound = limits
+            .validate(paths.labels.storage_bytes(), trust.members.len())?
+            .checked_add(telemetry::MEMORY_BOUND)
+            .ok_or(Error::Invalid("MEMORY_RESOURCE_LIMITED"))?;
+        if memory_bound > limits.memory_bytes {
+            return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
+        }
         let rebind_config = RebindConfig {
             max_candidates: limits.rebind_candidates,
             max_per_peer: limits.rebind_per_peer,
@@ -601,6 +611,9 @@ impl Node {
                 live_neighbors: BTreeSet::new(),
             },
             stats: Stats::default(),
+            telemetry: std::sync::Arc::new(telemetry::Registry::default()),
+            telemetry_at: 0,
+            telemetry_pending_since: None,
         })
     }
     fn check_native(&mut self) -> Result<()> {
@@ -1673,6 +1686,19 @@ impl Node {
         }
         if classify(bytes) == FrameKind::Data {
             self.stats.wire_sent_data += 1;
+            if is_tcp {
+                self.telemetry.tcp_enqueue(bytes.len() + 2);
+            } else {
+                self.telemetry.tx(
+                    if address.is_ipv6() {
+                        TransportKind::Udp6
+                    } else {
+                        TransportKind::Udp4
+                    },
+                    bytes.len(),
+                    true,
+                );
+            }
         }
         Ok(())
     }
@@ -2659,9 +2685,11 @@ impl Node {
                     })
                     .is_ok()
                 {
+                    node.telemetry.delivered(packet.packet.len());
                     return Ok(Some(packet));
                 }
                 node.stats.dropped += 1;
+                node.telemetry.record_drop("M8_QUEUED_ACCESS_REJECTED");
             }
             Ok(None)
         })
@@ -2881,7 +2909,9 @@ impl Node {
                 TransportKind::Tcp4
             };
             let metrics = &mut self.path_metrics;
+            let telemetry = &self.telemetry;
             let result = transport.poll_tracked(now, |path, bytes, complete| {
+                telemetry.tx(kind, bytes, complete);
                 if let Some(metrics) = metrics.get_mut(&path) {
                     metrics.record_tcp_write(kind, bytes, complete);
                     metrics.first_tx_ms.get_or_insert(now);
@@ -2940,6 +2970,7 @@ impl Node {
                 };
                 if self.tcp.contains_key(&(socket_index, address)) {
                     self.stats.dropped += 1;
+                    self.telemetry.record_drop("UNEXPECTED_TCP_CARRIER");
                     continue;
                 }
                 if let Err(error) = self.datagram_at(
@@ -2970,6 +3001,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        self.statistics_tick(wall, now);
         Ok(())
     }
     fn record_drop(&mut self, error: Error) {
@@ -2981,6 +3013,7 @@ impl Node {
             Error::Noise(_) => "NOISE_INVALID",
             Error::Io(_) => "IO_ERROR",
         };
+        self.telemetry.record_drop(reason);
         self.stats.last_drop = Some(reason);
         *self.stats.drop_reasons.entry(reason).or_default() += 1;
     }
@@ -3272,6 +3305,8 @@ impl Node {
                     (true, true) => TransportKind::Tcp6,
                 };
                 metrics.record_receive(kind, bytes.len());
+                self.telemetry
+                    .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
                 metrics.last_rx_ms = Some(now);
                 if self.management_view.is_some() {
                     self.check_management_hops(
@@ -3312,6 +3347,7 @@ impl Node {
                             }
                         }
                         self.stats.forwarded += 1;
+                        self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
                     }
                     Action::Deliver {
                         peer: source,
@@ -4457,6 +4493,10 @@ impl Node {
                     ..metrics::PathMetrics::default()
                 })
                 .observe_probe(rtt_us);
+            if let Some(sample) = rtt_us {
+                node.telemetry
+                    .observe(telemetry::HistogramKind::PathRttMicros, u64::from(sample));
+            }
             Ok(())
         })
     }

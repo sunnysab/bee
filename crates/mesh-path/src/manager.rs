@@ -612,6 +612,11 @@ impl Manager {
         }
     }
 
+    /// Passive diagnostic lookup; it never chooses or changes a flow binding.
+    pub fn bound_path(&self, flow: FlowKey) -> Option<PathId> {
+        self.flows.get(&flow).map(|binding| binding.path)
+    }
+
     pub fn flow_count(&self) -> usize {
         if self
             .native

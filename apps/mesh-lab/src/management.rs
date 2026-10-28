@@ -96,6 +96,7 @@ impl Plane {
         signer: Option<Identity>,
         wall: u64,
         now: u64,
+        telemetry: Arc<crate::telemetry::Registry>,
     ) -> Result<Self> {
         if config.realm == [0; 16] {
             return Err(Error::Invalid("M8_ZERO_REALM"));
@@ -153,6 +154,7 @@ impl Plane {
             .name("mesh-config-store".into())
             .spawn(move || {
                 while let Ok(candidate) = receiver.recv() {
+                    let started = Instant::now();
                     let result = (|| {
                         if let Some(configuration) = candidate.configuration {
                             store.commit(configuration)?;
@@ -163,6 +165,10 @@ impl Plane {
                             addresses: Arc::new(candidate.addresses),
                         })
                     })();
+                    telemetry.observe(
+                        crate::telemetry::HistogramKind::ManagementPersistMicros,
+                        started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                    );
                     if result.is_err() {
                         shared.store(false, Ordering::Release);
                     }
@@ -690,6 +696,7 @@ impl Node {
             signer,
             wall,
             now,
+            self.telemetry.clone(),
         )?;
         mode::save(
             &self
@@ -730,6 +737,36 @@ impl Node {
             .request_refresh();
         Ok(())
     }
+    pub(crate) fn management_statistics(&self, wall: u64) -> (usize, usize, [u64; 8], u64) {
+        let Some(plane) = &self.management_plane else {
+            return (0, 0, [0; 8], 0);
+        };
+        let mut claims = [0; 8];
+        for entry in plane.addresses.entries() {
+            let index = match entry.phase {
+                ipam::Phase::Unassigned => 0,
+                ipam::Phase::Proposed => 1,
+                ipam::Phase::Tentative => 2,
+                ipam::Phase::Active => 3,
+                ipam::Phase::Conflict => 4,
+                ipam::Phase::Renumbering => 5,
+                ipam::Phase::Released => 6,
+                ipam::Phase::Expired => 7,
+            };
+            claims[index] += 1;
+        }
+        let pending = plane.sync.resources().0
+            + plane.proposals.len()
+            + plane.claims.len()
+            + usize::from(plane.busy);
+        let leases = plane
+            .guest_leases
+            .iter()
+            .filter(|lease| lease.expires() > wall && plane.guest_requests.contains(&lease.proof()))
+            .count();
+        (pending, leases, claims, plane.state.head().0)
+    }
+
     fn collect_guest_leases(
         &mut self,
         wall: u64,
@@ -985,10 +1022,20 @@ impl Node {
     }
     pub fn submit_config(&mut self, op: Op, wall: u64, now: u64) -> Result<()> {
         let peers = self.management_peers(wall, now);
-        self.management_plane
+        let result = self
+            .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?
-            .submit(op, &peers, wall)
+            .ok_or(Error::Invalid("M8_NOT_ENABLED"))
+            .and_then(|plane| plane.submit(op, &peers, wall));
+        self.telemetry.add(
+            if result.is_ok() {
+                crate::telemetry::Counter::ConfigSubmitAccepted
+            } else {
+                crate::telemetry::Counter::ConfigSubmitRejected
+            },
+            1,
+        );
+        result
     }
     pub fn authorized_config(&self) -> Result<&State> {
         let view = self
@@ -1036,6 +1083,33 @@ impl Node {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
             view.state = plane.state.clone();
+            if self.telemetry.enabled() && !Arc::ptr_eq(&view.addresses, &plane.addresses) {
+                let previous: std::collections::BTreeSet<_> = view
+                    .addresses
+                    .entries()
+                    .into_iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.phase,
+                            ipam::Phase::Conflict | ipam::Phase::Renumbering
+                        )
+                    })
+                    .map(|entry| entry.id)
+                    .collect();
+                let conflicts = plane
+                    .addresses
+                    .entries()
+                    .into_iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.phase,
+                            ipam::Phase::Conflict | ipam::Phase::Renumbering
+                        ) && !previous.contains(&entry.id)
+                    })
+                    .count();
+                self.telemetry
+                    .add(crate::telemetry::Counter::IpConflicts, conflicts as u64);
+            }
             view.addresses = plane.addresses.clone();
             view.routes_required = plane.routes_required;
             view.routes_version = plane.routes_version;
