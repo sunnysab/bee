@@ -98,6 +98,23 @@ impl DhtBackend {
         self.local
     }
 
+    /// Test-thread observation only: never runs a lookup or exposes the observed address.
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    pub(super) fn test_wan_observed(&self) -> Result<bool> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(Error::Invalid("DHT_BUSY")),
+        };
+        match &*state {
+            State::Open(client) => client
+                .try_info()
+                .map(|info| info.public_address().is_some())
+                .map_err(request_error),
+            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+        }
+    }
+
     /// Look up peers for one 20-byte discovery key.
     ///
     /// At most [`MAX_RESULTS`] endpoints are accepted, each unicast, non-zero port, inside the

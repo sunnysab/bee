@@ -734,6 +734,190 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
 
 #[cfg(feature = "connectivity-mapping")]
 #[test]
+fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let testnet = mainline::Testnet::builder(1).build()?;
+    let server = testnet.bootstrap[0]
+        .parse()
+        .expect("literal loopback router");
+    let mut router = ObservedRouter::new(server)?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let _key = protected_key(&scratch, network_id(&a.public()))?;
+    let b_id = b.id();
+    let mut nodes = pair(a, b)?;
+    let node = &mut nodes[0];
+    let own = mesh_addr(node)?;
+    let answer = crate::connectivity::mapping::injected_discovery_watch(node, runtime.handle())?;
+    node.enable_discovery(
+        announcing_config(&scratch, b_id, vec![router.address()?]),
+        runtime.handle(),
+    )?;
+    router.cycle(node)?;
+    let (entered, release) = pause_next_lookup(node);
+    answer.send_replace(Some(portmapper::MappingInfo {
+        protocol: portmapper::MappingProtocol::Pcp,
+        transport: portmapper::Protocol::Udp,
+        local: own,
+        external: own,
+        lease: Some(Duration::from_secs(30)),
+        gateway_binding: None,
+    }));
+    node.poll(crate::experiment::WALL, 0)?;
+    let discovery = node.discovery.as_ref().expect("worker");
+    let approved = discovery.approved.expect("production approval");
+    let epoch = discovery.permit_epoch.load(super::Ordering::Acquire);
+    let expires = node
+        .discovery_announcement_window
+        .as_ref()
+        .expect("window")
+        .expires;
+    discovery.test_cycle();
+    entered
+        .recv_timeout(Duration::from_secs(15))
+        .expect("real lookup registered");
+    let sample = node.discovery.as_ref().expect("worker").worker_clock();
+    // Hold a known sample behind real time once, then exercise ordinary dense host polling.
+    std::thread::sleep(Duration::from_millis(10));
+    for _ in 0..128 {
+        node.poll(crate::experiment::WALL, 0)?;
+        let discovery = node.discovery.as_ref().expect("worker");
+        assert_eq!(
+            discovery.worker_clock(),
+            sample,
+            "lookup must remain parked"
+        );
+        assert!(
+            discovery.approved == Some(approved),
+            "one fact changed its approval deadline"
+        );
+        assert_eq!(discovery.permit_epoch.load(super::Ordering::Acquire), epoch);
+        assert!(
+            node.discovery_announcement_window
+                .as_ref()
+                .expect("window")
+                .expires
+                == expires,
+            "one fact changed its absolute window"
+        );
+    }
+    release.send(()).expect("lookup still parked");
+    for _ in 0..2 {
+        router.cycle(node)?;
+        if router.puts > 0 {
+            break;
+        }
+    }
+    assert!(
+        router.puts > 0,
+        "stable production approval sent no PUT: {:?}",
+        node.discovery.as_ref().expect("worker").test_status()
+    );
+    assert_eq!(
+        node.port_mapping_observation().expect("mapping").reachable,
+        crate::connectivity::mapping::Reachability::Unknown
+    );
+    runtime.block_on(node.disable_discovery())?;
+    runtime.block_on(node.disable_port_mapping())?;
+    Ok(())
+}
+
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let testnet = mainline::Testnet::builder(1).build()?;
+    let server = testnet.bootstrap[0]
+        .parse()
+        .expect("literal loopback router");
+    let mut router = ObservedRouter::new(server)?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let _key = protected_key(&scratch, network_id(&a.public()))?;
+    let b_id = b.id();
+    let mut nodes = pair(a, b)?;
+    let node = &mut nodes[0];
+    let own = mesh_addr(node)?;
+    let answer = crate::connectivity::mapping::injected_discovery_watch(node, runtime.handle())?;
+    node.enable_discovery(
+        announcing_config(&scratch, b_id, vec![router.address()?]),
+        runtime.handle(),
+    )?;
+    router.cycle(node)?;
+    let (entered, release) = pause_next_lookup(node);
+    answer.send_replace(Some(portmapper::MappingInfo {
+        protocol: portmapper::MappingProtocol::Pcp,
+        transport: portmapper::Protocol::Udp,
+        local: own,
+        external: own,
+        lease: Some(Duration::from_secs(30)),
+        gateway_binding: None,
+    }));
+    node.poll(crate::experiment::WALL, 0)?;
+    let discovery = node.discovery.as_ref().expect("worker");
+    assert!(discovery.approved.is_some());
+    let fence = discovery.permit_epoch.clone();
+    let previous = fence.load(super::Ordering::Acquire);
+    discovery.test_cycle();
+    entered
+        .recv_timeout(Duration::from_secs(15))
+        .expect("real lookup registered");
+    let puts = router.puts;
+    assert_eq!(puts, 0, "the approved cycle must still be in flight");
+    // This signed durable view denies DHT and has an unconfirmed route projection. Tick only the
+    // mapping owner so discovery_tick's later policy withdrawal cannot hide the suspend ordering.
+    crate::connectivity::mapping::tests::authorize(
+        node,
+        true,
+        mesh_core::management::PERMANENT,
+        true,
+        crate::experiment::WALL,
+    );
+    let view = node.management_view.as_mut().expect("signed view");
+    view.routes_required = true;
+    view.routes_version = 0;
+    assert!(node.management_ready());
+    node.port_mapping
+        .as_mut()
+        .expect("real owner")
+        .suspend_permit_checkpoint = Some((fence, previous));
+    node.port_mapping_tick(0);
+    assert!(
+        node.port_mapping
+            .as_ref()
+            .expect("retained lease owner")
+            .suspend_permit_checkpoint
+            .is_none(),
+        "suspend checkpoint was not reached"
+    );
+    assert!(node.port_mapping_observation().is_none());
+    assert!(matches!(
+        node.enable_port_mapping(
+            crate::connectivity::mapping::tests::binding(*own.ip()),
+            runtime.handle()
+        ),
+        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+    ));
+    assert!(node.discovery.as_ref().expect("worker").approved.is_none());
+    assert!(node.discovery.as_ref().expect("worker").is_allowed());
+    release.send(()).expect("lookup still parked");
+    router.cycle(node)?;
+    assert_eq!(
+        router.puts, puts,
+        "a suspended mapping dispatched a new PUT"
+    );
+    assert!(router.requests > 0, "lookup must still use the real SDK");
+    runtime.block_on(node.disable_discovery())?;
+    runtime.block_on(node.disable_port_mapping())?;
+    Ok(())
+}
+
+#[cfg(feature = "connectivity-mapping")]
+#[test]
 fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<()> {
     for action in ["revoke", "replace", "disable_mapping"] {
         let scratch = Scratch::new()?;

@@ -740,15 +740,10 @@ impl Discovery {
             self.revoke();
             return;
         };
-        // A stale worker sample and flooring to milliseconds can only shorten the absolute bound.
-        let expires = sample.saturating_add(
-            u64::try_from(
-                expires
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-        );
+        // Both owners share this exact origin; re-projecting with an old sample would repeatedly
+        // subtract its lag and replace the permit even though the mapping fact never changed.
+        let expires = u64::try_from(expires.saturating_duration_since(self.started).as_millis())
+            .unwrap_or(u64::MAX);
         if let Some(window) = window.as_mut() {
             window.expires = window.expires.min(
                 self.started
@@ -868,12 +863,46 @@ impl Discovery {
     }
 
     /// Run one cycle instead of waiting out the production period.
-    fn test_cycle(&self) {
+    pub(super) fn test_cycle(&self) {
         let _ = self.control.try_send(Command::Cycle);
     }
 
+    /// Safe fixture diagnostics only; busy reads remain errors, never a false WAN observation.
+    pub(super) fn test_status(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        bool,
+        Option<&'static str>,
+        Option<&'static str>,
+        Result<bool>,
+    ) {
+        let (lookup, announce) = match self.results.try_lock() {
+            Ok(slot) => slot.as_ref().map_or((None, None), |snapshot| {
+                (snapshot.error, snapshot.announce_error)
+            }),
+            Err(_) => (Some("DISCOVERY_STATUS_BUSY"), None),
+        };
+        let wan = match self.backend.try_lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(backend) => backend.test_wan_observed(),
+                None => Err(Error::Invalid("DHT_CLOSED")),
+            },
+            Err(_) => Err(Error::Invalid("DHT_BUSY")),
+        };
+        (
+            self.approved.is_some(),
+            self.queued,
+            self.worker_clock().is_some(),
+            lookup,
+            announce,
+            wan,
+        )
+    }
+
     /// Batches this worker published so far, so a fixture can wait for a real cycle.
-    fn test_batches(&self) -> Option<u64> {
+    pub(super) fn test_batches(&self) -> Option<u64> {
         let slot = self.results.try_lock().ok()?;
         slot.as_ref().map(|snapshot| snapshot.sequence)
     }

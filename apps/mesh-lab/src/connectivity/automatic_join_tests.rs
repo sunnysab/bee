@@ -1,0 +1,243 @@
+//! Unmanaged loopback lab: the production publisher feeds protected-seed discovery and real DATA.
+//! Only the mapping watch and the existing cycle scheduler hook are controlled. No physical NAT,
+//! public DHT or managed M8 authorization is claimed; a mapping remains Reachability::Unknown.
+use super::{
+    Scratch, backend, mesh_addr, protected_key,
+    protected_seeds::{config, member, seed_file},
+    testnet,
+};
+use crate::{
+    Node,
+    connectivity::{
+        DiscoverySecret, DiscoverySeeds,
+        mapping::{Reachability, injected_discovery_watch},
+    },
+    experiment::{WALL, ipv4, path, pump, session},
+};
+use mesh_core::{Error, Result, identity::Identity};
+use std::{
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    time::{Duration, Instant},
+};
+
+/// Wait for one real worker lookup, polling the host so approval comes only from production code.
+fn wait_for_batch(nodes: &mut [Node], index: usize, previous: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        pump(nodes, 0)?;
+        if nodes[index]
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.test_batches())
+            .is_some_and(|sequence| sequence > previous)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(Error::Invalid("AUTOMATIC_JOIN_LOOKUP_TIMEOUT"))
+}
+
+#[test]
+fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> Result<()> {
+    // Keep the runtime alive until Node owners have signalled their workers, even on unwinding.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let a_files = Scratch::new()?;
+    let b_files = Scratch::new()?;
+    let root = Identity::generate()?;
+    let (a, _) = member(&root, &a_files, "a")?;
+    let (b, b_ticket) = member(&root, &b_files, "b")?;
+    let (a_id, b_id) = (a.id(), b.id());
+    let network = a.trust.network;
+    assert_eq!(network, b.trust.network);
+    let mut nodes = vec![a, b];
+    let seeds_path = seed_file(&a_files, &nodes[0], &[b_ticket])?;
+    let key = protected_key(&a_files, network)?;
+    // Independent private copies hold the same MDS1 credential without sharing its exclusive lock.
+    assert_eq!(std::fs::copy(a_files.record(), b_files.record())?, 100);
+    std::fs::set_permissions(b_files.record(), std::fs::Permissions::from_mode(0o600))?;
+    drop(DiscoverySecret::load(&b_files.record(), network)?);
+    let (_testnet, bootstrap) = testnet();
+    let mesh = mesh_addr(&nodes[1])?;
+    assert!(!bootstrap.contains(&mesh));
+    for node in &nodes {
+        assert_eq!(node.member_count(), Some(1));
+        assert!(node.management_view.is_none() && node.management_plane.is_none());
+        assert!(node.neighbors.is_empty() && node.routes.is_empty() && node.sessions.is_empty());
+        assert!(node.hop_keys.is_empty());
+        assert_eq!(node.paths.path_count(), 0);
+    }
+    assert!(nodes[0].trust.member(&b_id).is_err());
+    assert!(nodes[1].trust.member(&a_id).is_err());
+
+    // This retains a real Client created by enable_port_mapping; only its watch is replaced.
+    let answer = injected_discovery_watch(&mut nodes[1], runtime.handle())?;
+    answer.send_replace(Some(portmapper::MappingInfo {
+        protocol: portmapper::MappingProtocol::Pcp,
+        transport: portmapper::Protocol::Udp,
+        local: mesh,
+        external: mesh,
+        lease: Some(Duration::from_secs(120)),
+        gateway_binding: None,
+    }));
+    nodes[1].poll(WALL, 0)?;
+    let observation = nodes[1]
+        .port_mapping_observation()
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_MAPPING"))?;
+    assert_eq!(observation.local, mesh);
+    assert_eq!(observation.external, mesh);
+    assert_eq!(observation.reachable, Reachability::Unknown);
+    // The existing unmanaged lab gate is legitimate, not a fabricated committed M8 view.
+    let mut publisher = config(&b_files, bootstrap.clone());
+    publisher.announce = true;
+    publisher.allow_unverified_announce = true;
+    nodes[1].enable_discovery(publisher, runtime.handle())?;
+    wait_for_batch(&mut nodes, 1, 0)?;
+
+    let searcher = backend(&bootstrap)?;
+    let mut published = false;
+    // Accelerate only the scheduler as existing announcement tests do. Every cycle still shares
+    // the production one-operation budget, WAN check and guarded SDK PUT path.
+    for _ in 0..3 {
+        let discovery = nodes[1].discovery.as_ref().expect("publisher");
+        let previous = discovery.test_batches().unwrap_or(0);
+        discovery.test_cycle();
+        wait_for_batch(&mut nodes, 1, previous)?;
+        if searcher.lookup(key)?.contains(&mesh) {
+            published = true;
+            break;
+        }
+    }
+    assert!(
+        published,
+        "production worker never published its actual mesh socket: batches={:?}, mapping={}, member={}, socket={}, drops={:?}, status(approved,queued,clock,lookup,announce,wan)={:?}",
+        nodes[1]
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.test_batches()),
+        nodes[1].port_mapping_observation().is_some(),
+        nodes[1].check_member_lease(b_id, 0, false).is_ok(),
+        nodes[1]
+            .addresses()
+            .is_ok_and(|addresses| addresses.contains(&SocketAddr::V4(mesh))),
+        nodes[1].stats.drop_reasons,
+        nodes[1]
+            .discovery
+            .as_ref()
+            .map(|discovery| discovery.test_status())
+    );
+    let b_dht = nodes[1]
+        .discovery_local_addr()
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_DHT_SOCKET"))?;
+    assert_ne!(b_dht.port(), mesh.port());
+    let seen = searcher.lookup(key)?;
+    assert!(seen.contains(&mesh));
+    assert!(!seen.contains(&b_dht));
+
+    // No test code gives A the tuple just observed: its only input is a protected identity file
+    // and literal private DHT routers. Enabling is not JOIN, READY or a Session.
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    let seeds = DiscoverySeeds::load(&seeds_path, network, a_id)?;
+    let lookup = config(&a_files, bootstrap);
+    assert!(!lookup.announce && !lookup.allow_unverified_announce);
+    nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, 0)?;
+    assert_eq!(nodes[0].member_count(), Some(2));
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert!(nodes[0].neighbor_epoch(b_id).is_none());
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline
+        && (nodes[0].neighbor_epoch(b_id).is_none() || nodes[1].neighbor_epoch(a_id).is_none())
+    {
+        pump(&mut nodes, 0)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hop = nodes[0]
+        .neighbor_epoch(b_id)
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_NOT_READY"))?;
+    assert_eq!(nodes[1].neighbor_epoch(a_id), Some(hop));
+    assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
+    assert!(nodes[0].stats.signature_checks > 0 && nodes[1].stats.signature_checks > 0);
+    assert!(nodes[1].stats.noise_started > 0);
+    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    assert!(!nodes[0].neighbors[&b_id].validated.is_empty());
+    assert!(nodes[0].port_mapping_observation().is_none());
+    assert!(nodes[0].session_epoch(b_id).is_none());
+    assert_eq!(nodes[0].paths.path_count(), 0);
+
+    session(&mut nodes, 0, 1, 0)?;
+    let epoch = nodes[0]
+        .session_epoch(b_id)
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_SESSION_NOT_READY"))?;
+    assert_eq!(nodes[1].session_epoch(a_id), Some(epoch));
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    let transport = nodes[0].path_transport(route, false, 0)?;
+    assert_eq!(transport.remote_addr, SocketAddr::V4(mesh));
+    assert_eq!(transport.hop_epoch, hop);
+    assert_eq!(transport.epoch, epoch);
+    let packet = ipv4(b"automatic mapping publisher to protected seeds to real Noise DATA");
+    nodes[0].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    let received = nodes[1]
+        .receive_ip()
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_DATA"))?;
+    assert_eq!(received.packet, packet);
+    assert_eq!(
+        (received.peer, received.ingress, received.epoch),
+        (a_id, a_id, epoch)
+    );
+    assert!(nodes[1].receive_ip().is_none());
+    assert_eq!(
+        nodes[1]
+            .port_mapping_observation()
+            .expect("mapping")
+            .reachable,
+        Reachability::Unknown
+    );
+    assert_eq!(nodes[1].member_count(), Some(2));
+    let a_mesh = mesh_addr(&nodes[0])?;
+    let seen = searcher.lookup(key)?;
+    assert!(seen.contains(&mesh));
+    assert!(
+        !seen.contains(&a_mesh),
+        "lookup-only A announced its socket"
+    );
+    searcher.close()?;
+
+    // Stop both real workers, join their actors, and release the real mapping owner on its runtime.
+    for node in &mut nodes {
+        let cleanup = node.stop_discovery();
+        runtime.block_on(cleanup.wait())?;
+        assert!(cleanup.is_finished());
+    }
+    runtime.block_on(nodes[1].disable_port_mapping())?;
+    pump(&mut nodes, 0)?;
+    assert!(nodes[1].port_mapping.is_none());
+    for node in &nodes {
+        assert!(!node.discovery_enabled() && !node.discovery_cleanup_pending());
+    }
+    assert_eq!(nodes[0].neighbor_epoch(b_id), Some(hop));
+    assert_eq!(nodes[0].session_epoch(b_id), Some(epoch));
+    assert!(nodes[0].is_active(route, 0));
+    let packet = ipv4(b"discovery and mapping cleanup preserves the healthy session and counter");
+    nodes[0].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    let received = nodes[1]
+        .receive_ip()
+        .ok_or(Error::Invalid("AUTOMATIC_JOIN_CLEANUP_LOST_DATA"))?;
+    assert_eq!(received.packet, packet);
+    assert_eq!(
+        (received.peer, received.ingress, received.epoch),
+        (a_id, a_id, epoch)
+    );
+    assert!(nodes[0].neighbors[&b_id].configured.is_empty());
+    nodes[0].release(route, WALL, 0)?;
+    pump(&mut nodes, 0)?;
+    drop(nodes);
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    Ok(())
+}

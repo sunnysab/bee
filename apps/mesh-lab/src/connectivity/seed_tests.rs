@@ -8,7 +8,7 @@ use mesh_core::membership::{TICKET_LEN, Ticket, TicketClaims};
 use sha2::Digest;
 use std::time::Instant;
 
-fn member(root: &Identity, scratch: &Scratch, name: &str) -> Result<(Node, Ticket)> {
+pub(super) fn member(root: &Identity, scratch: &Scratch, name: &str) -> Result<(Node, Ticket)> {
     member_with_limits(root, scratch, name, Limits::default())
 }
 
@@ -48,7 +48,7 @@ fn member_with_limits(
     Ok((node, ticket))
 }
 
-fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config {
+pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config {
     Config {
         secret: scratch.record(),
         seeds: Vec::new(),
@@ -58,7 +58,7 @@ fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config {
     }
 }
 
-fn seed_file(scratch: &Scratch, node: &Node, tickets: &[Ticket]) -> Result<PathBuf> {
+pub(super) fn seed_file(scratch: &Scratch, node: &Node, tickets: &[Ticket]) -> Result<PathBuf> {
     let path = scratch.0.join("seeds");
     drop(DiscoverySeeds::create(
         &path,

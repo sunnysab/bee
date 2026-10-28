@@ -70,6 +70,14 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 
 新独审结论 `ACCEPT_TCP_PUBLICATION_FENCE_SCOPED` 在静态源码层关闭旧 932 的 TCP 撤回 P1，未发现新增 P0/P1；[003 交付证据](../evidence/connectivity/d2-publication/003/README.md) 绑定复用的七 Rust SHA 并归档两轮审查原文。这不是完整 D2 或真实网络验收。sequence 持久化 I/O 失败由相同“成功后才提交本机发布版本”门禁处理，但未在单测中注入实际磁盘故障；真实 NAT/CGNAT/WAN 与网关事件矩阵仍待验证。
 
+## 自动发现链路补充（002 已验与限定独审）
+
+integration 新增组合 feature 回归 `connectivity::join_tests::automatic_join_tests::automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data`：复用真实 `Client` owner，仅替换 watch 输入，观测仍为 `Reachability::Unknown`；B 生产轮询批准与后台 publisher 自动公告实际 mesh socket，A 从受保护可信身份文件自动 lookup→Cookie/成员/Noise/READY→Session/Path→DATA。它不直接代发 DHT 公告、不把本机观测写作远端拨号目标；生产 stop/cleanup 与 mapping disable 后再收发 DATA，检查会话 epoch 保留。cycle hook 仅加速测试调度，未改生产预算。
+
+该例使用合法未管理 LoopbackLab 双 opt-in 门，不覆盖真实 managed M8 `Announce` 授权、物理 NAT/网关/公网或多 WAN。首次 [001](../evidence/connectivity/automatic-join-integration/001/first-cause.json) autoExact 0/1 FAIL，未观察到 B 发布；四 feature check/build/Clippy 12/12 通过但 fmt 失败，显式 cleanup 与第二 DATA 未到达。原失败和 source SHA 保留，不能把原 D2 单独证据当成本次自动合流通过。
+
+独审指出 Pending 分支在 suspend/撤 own publication 后才撤 D3 permit 的顺序窗口。本轮将同步撤许可提前到可变借用 mapping state 之前，仍保留末尾观测变化检测及已确认 lease owner，不清健康 DATA/Session。新增 suspend 入口的 cfg(test) 原子 fence checkpoint，配合真实 Client、生产批准及停在真实 lookup 的在途周期，检查暂停开始时旧 permit 已失效、后续没有新 PUT。另修 `approve` 旧样本反复扣窗引起的批准抖动，并补密集生产轮询/真实 PUT 正对照；002 已按新源码验收：dense/Pending/frozen 三个 exact 各 1/1、autoExact 1/1（生产 PUT→认证 DATA、显式 cleanup→第二 DATA 均到达）；相关测试 158 次 passed、141 unique、0 failed、2 ignored，新四 feature check/Clippy/build 12/12、fmt 及 Node26 note 三脚本通过。独审 `4a58b34d` 为 `ACCEPT_APPROVAL_WINDOW_AND_PENDING_SCOPED`，原 ca8 P2 已关闭、无 must-fix；完整原文与范围见[003 交付](../evidence/connectivity/automatic-join-integration/003-delivery/README.md)。001 原 FAIL 与采证器旧误计数失败原样保留；旧 sample 机制不据此认定为 001 唯一运行首因。链路与边界详见[公共 DHT ADR](public-dht-discovery.md#d2d3d4-自动链路回归002-已验与限定独审)。
+
 ## Alternatives considered
 
 - 直接复用现有 STUN 观测表能减少类型，但会丢失网关映射的所有权、来源和生命周期；保留必要的本机映射记录。通过发布策略选中的地址仍可用现有签名 hint 编码发布，不必修改 22B ABI。

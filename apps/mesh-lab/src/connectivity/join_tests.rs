@@ -6,6 +6,9 @@
 //! decision, and no address observation writes `configured`, creates a member or grants a Hop key,
 //! Session, Path or business permission. All fixture values are public dummies.
 use super::{DiscoverySecret, dht::DhtBackend};
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[path = "automatic_join_tests.rs"]
+mod automatic_join_tests;
 #[path = "seed_tests.rs"]
 mod protected_seeds;
 use crate::{

@@ -1,8 +1,8 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，尚未合入 Root。
+Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，Root 编辑时点为 `de263b2`。
 
-本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告修复的最新结论是 `ACCEPT_HOST_ANNOUNCE_SCOPED`，仅覆盖源提交 `39e3cc1` 的宿主 delta；Root 当前 `3f0c9af` 已包含 D4 与 SDK 补丁，尚未合入 D3 宿主。当前仅在隔离 integration 树解决 D3/D4 冲突并完成限定合流门禁，未合入 Root；本轮 source SHA、逐命令日志与精确计数见[隔离合流证据](../evidence/connectivity/host-integration/001/README.md)，不代表 D3/D5 NAT 或最终 D6 全部通过。实现理由与原验证范围见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)，其中 Root `91b` 是原记录时点。
+本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告原结论 `ACCEPT_HOST_ANNOUNCE_SCOPED` 仅覆盖源 `39e3cc1` delta；Root 编辑时点 `de263b2` 已含 D4、SDK guard 与 D3 宿主，integration 父提交 `0644e2e` 另含 D2 publication。当前自动链路修复已完成 002 执行与 4a 限定独审，待本交付提交及 Root fast-forward/真实 Root 门禁（以交付回执为准），不代表 D3/D5 NAT 或最终 D6 全部通过。SDK events 与 diag782 尚未合入。历史隔离验证仍见[原合流证据](../evidence/connectivity/host-integration/001/README.md)，实现理由见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)。
 
 ## Problem
 
@@ -179,6 +179,20 @@ Cookie/签名/Noise/READY → Session/Path → DATA、同 key 陌生 tuple/错 k
 D4 上述 6/6 及既有回归只属于原 D4 证据；当前另补 `protected_seed_start_validation_precedes_admission`，检查空 secret 路径、零 router 端口及 TCP-only 宿主在 seed 准入/worker 启动前拒绝，本轮两个 feature 组合均为 seed 7/7（包含此新增用例）。
 隔离树保留共享启动校验、D3 公告撤销与 Node-held `Instant`/新观测 revision；D3/D4 合流的限定双 feature 回归与四 feature 编译/Clippy 门禁已执行，精确范围见[本轮证据](../evidence/connectivity/host-integration/001/README.md)，不复用旧 source SHA 作为新合流通过凭据，仍待独立审查与父代理提交裁决。
 
+## D2/D3/D4 自动链路回归（002 已验与限定独审）
+
+隔离 integration 树新增 `connectivity::join_tests::automatic_join_tests::automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data`（同时启用 `connectivity-dht,connectivity-mapping`）。两端持有同一 root 的合法成员票据、同 NetworkId/Secret 的独立受保护 MDS1 副本；A 的 MST1 只保存 B 的可信身份，不含 B 的 Mesh IP/tuple、路由或 Session。
+
+B 通过现有真实 `Client` owner 的测试 helper 替换 watch，消费一条新鲜观测并始终断言 `Reachability::Unknown`；生产 `Node::poll` 捕获批准，生产 worker 经 lookup/WAN 校验及 guarded SDK PUT 自动发布 B 的实际 UDP mesh port。测试只用只读 lookup 确认记录，不替 B 发公告、不注入批准；复用的 cycle hook 仅加速测试调度，不改变生产 60 秒周期、单操作预算或 request filter。A 随后经 `enable_discovery_with_seeds(announce=false)` 的首轮后台 lookup 自动进入 Cookie/成员验票/签名/Noise/READY，再走既有 Session/Path/DATA，检查完整 packet、peer、ingress 与 epoch；启用成功本身不算 JOIN。测试还检查 A 未公告，以及生产 stop→cleanup.wait、mapping disable 后健康会话继续 DATA。
+
+本例沿用既有 **unmanaged LoopbackLab 实验门**，B 的两个本地 opt-in 显式开启；它没有伪造管理视图，也不声称验证了真实 managed M8 `Announce` 授权。严格 managed policy 的既有正负门闩测试仍需回归。这里的 watch 注入不是物理 NAT、网关租约、公共 DHT、双 WAN 或外部可达性证据，不替代各阶段验收。
+
+首次 [001 执行](../evidence/connectivity/automatic-join-integration/001/first-cause.json) 为 **FAIL**：autoExact 0/1、15.37 秒，在“production worker never published its actual mesh socket”失败；四 feature 的 check/build/Clippy 12/12 通过但 fmt 失败，相关回归未继续。A 的 JOIN/DATA、显式 cleanup 与第二个 DATA 均未到达，不能以进程退出代签清理。原失败、日志及源码 SHA 保留，不回写为通过。
+
+随后静态定位到 `Discovery::approve` 对同一事实反复以旧 worker sample 加剩余时间投影，并把每次缩短的结果写回 Node，导致密集生产 poll 累计扣窗、批准 deadline/permit epoch 抖动，足以撤掉在途 guard；已过的离散 frozen-stop 测试没有覆盖这种密集轮询。获批最小修复改用 Discovery/Worker 共享的 `started: Instant` 将缓存绝对窗转为该 worker 毫秒期限，毫秒量化保守缩短一次，同一事实后续稳定；未知 clock、逻辑/实时时限、跨 worker 首次窗口与所有门闩继续保留。这是待实跑确认的静态根因，不把它声称为 001 已证实的唯一原因。新增失败断言仅输出资格布尔、计数、静态错误码与测试专用只读 WAN 是否已观测（busy/error 不混作 false），不输出 credential/key/地址或完整 Snapshot。
+
+同时修复 Pending 撤销顺序：保留已确认 lease owner 时，在借用可变 mapping state、suspend/撤 own publication **之前**同步撤 D3 permit，保留末尾观测变化检测。新增 `dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put` 与 `pending_mapping_revokes_the_inflight_permit_before_suspension_starts`，分别以生产批准/真实 SDK PUT 正对照、suspend 入口原子 fence checkpoint 覆盖两个问题。002 已按新源码验收：dense/Pending/frozen 三个 exact 各 1/1、autoExact 1/1（生产 PUT→认证 DATA、显式 cleanup→第二 DATA 均到达）；相关测试 158 次 passed、141 unique、0 failed、2 ignored，新四 feature check/Clippy/build 12/12、fmt 及 Node26 note 三脚本通过。独审 `4a58b34d` 为 `ACCEPT_APPROVAL_WINDOW_AND_PENDING_SCOPED`，原 ca8 P2 已关闭、无 must-fix；完整原文与范围见[003 交付](../evidence/connectivity/automatic-join-integration/003-delivery/README.md)。001 原 FAIL 与采证器旧误计数失败原样保留；旧 sample 机制不据此认定为 001 唯一运行首因。
+
 ## 未冻结 / 开放项
 
-已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root `3f0c9af` 仅含 D4 与 SDK，当前隔离合流已有上述限定门禁回执但未合入 Root。仍开放：合流独立审查与提交裁决、真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。
+已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root 编辑时点 `de263b2` 已含 D4、SDK guard 与 D3；本次自动链路已执行及限定独审，提交/Root 门禁见交付回执。仍开放：真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。

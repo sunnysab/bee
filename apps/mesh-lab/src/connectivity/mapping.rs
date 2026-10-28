@@ -89,6 +89,8 @@ pub(crate) struct PortMapping {
     /// Local monotonic time of the previous watch read, which lower-bounds how long a value seen
     /// only now may already have waited. Inherited from the Node at enable, never reset to `now`.
     looked_at: u64,
+    #[cfg(all(test, feature = "connectivity-dht"))]
+    pub(super) suspend_permit_checkpoint: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 /// What the durable configuration says about this Node's mapping right now.
@@ -108,6 +110,14 @@ impl PortMapping {
     /// Withdraws the publication of this generation without giving up a lease a confirmed policy
     /// already produced; a later confirmed allow may publish again under the next generation.
     fn suspend(&mut self) {
+        #[cfg(all(test, feature = "connectivity-dht"))]
+        if let Some((epoch, previous)) = self.suspend_permit_checkpoint.take() {
+            assert_ne!(
+                epoch.load(Ordering::Acquire),
+                previous,
+                "mapping suspension started before announcement permission was revoked"
+            );
+        }
         if !self.published {
             return;
         }
@@ -264,6 +274,8 @@ impl Node {
             observation: None,
             observation_revision: 0,
             looked_at,
+            #[cfg(all(test, feature = "connectivity-dht"))]
+            suspend_permit_checkpoint: None,
         });
         Ok(())
     }
@@ -402,6 +414,8 @@ impl Node {
             // window; nothing here is authorized by the unconfirmed candidate itself.
             Ok(Policy::Pending { wall }) => {
                 if confirmed.is_some_and(|expires| wall < expires) {
+                    #[cfg(feature = "connectivity-dht")]
+                    self.discovery_revoke_announcement();
                     let state = self.port_mapping.as_mut().expect("checked");
                     state.suspend();
                     // Every suspended tick drops what arrived meanwhile, so a resume can never
