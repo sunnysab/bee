@@ -84,8 +84,9 @@ pub(crate) struct PortMapping {
     /// flag, so a late confirmation of an older generation can never free a newer slot.
     done: Arc<AtomicBool>,
     observation: Option<MappingObservation>,
-    /// Local monotonic time of the previous watch read, which lower-bounds an answer seen only now.
-    looked_at: Option<u64>,
+    /// Local monotonic time of the previous watch read, which lower-bounds how long a value seen
+    /// only now may already have waited. Inherited from the Node at enable, never reset to `now`.
+    looked_at: u64,
 }
 
 /// What the durable configuration says about this Node's mapping right now.
@@ -198,7 +199,9 @@ impl Node {
     /// an unconfirmed in-flight commit may not create a new lease.
     ///
     /// Needs the handle of the runtime that drives this Node, so the backend's service runs on it.
-    /// Only the out-of-band client is created here; nothing is awaited and no thread is started.
+    /// Only the out-of-band client is created here; nothing is awaited and no thread is started. The
+    /// slot inherits this Node's latest logical time, so a value that waited out the enable is bounded
+    /// by that earlier time instead of being dated as fresh by the first tick.
     pub fn enable_port_mapping(
         &mut self,
         binding: GatewayBinding,
@@ -232,6 +235,9 @@ impl Node {
             .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
         let info = client.watch_mapping_info();
         client.update_local_port(port);
+        // The first tick must not date a value that waited out this enable as fresh, and `enable`
+        // has no clock of its own, so the slot inherits this Node's latest logical time.
+        let looked_at = self.port_mapping_epoch();
         self.port_mapping_serial = generation;
         self.port_mapping = Some(PortMapping {
             client: Some(client),
@@ -245,7 +251,7 @@ impl Node {
             confirmed: Some(member_expires),
             done: Arc::new(AtomicBool::new(false)),
             observation: None,
-            looked_at: None,
+            looked_at,
         });
         Ok(())
     }
@@ -335,6 +341,8 @@ impl Node {
     /// as they are: this is a local revalidation bound, not a gateway lease revocation. No Session,
     /// Counter, Path or Label is touched, nothing is awaited and no mapping IO happens here.
     pub(crate) fn port_mapping_tick(&mut self, now: u64) {
+        // The one logical clock this Node stores, so a slot enabled later inherits a trusted bound.
+        self.port_mapping_polled_at = now;
         self.port_mapping_reap();
         let Some(state) = self.port_mapping.as_ref() else {
             return;
@@ -343,7 +351,7 @@ impl Node {
             return;
         }
         // The previous read lower-bounds how long a value seen only now can already have existed.
-        let since = state.looked_at.unwrap_or(now);
+        let since = state.looked_at;
         let (socket, local, confirmed) = (state.socket, state.local, state.confirmed);
         let tuple = self
             .sockets
@@ -382,8 +390,20 @@ impl Node {
             Err(_) => self.port_mapping_stop(),
         }
         if let Some(state) = self.port_mapping.as_mut() {
-            state.looked_at = Some(now);
+            state.looked_at = now;
         }
+    }
+
+    /// The tightest trusted logical-time lower bound for a value the backend publishes after an
+    /// enable.
+    ///
+    /// Such a value can only arrive after the enable, which itself happens after this Node's latest
+    /// poll, so that poll's `now` is what a new slot inherits. A published management view carries
+    /// `now` from the same domain and covers a Node that was configured before it ever polled; a Node
+    /// that never polled starts at zero, the beginning of its own domain. This is never a wall clock.
+    fn port_mapping_epoch(&self) -> u64 {
+        let view = self.management_view.as_ref().map_or(0, |view| view.now);
+        self.port_mapping_polled_at.max(view)
     }
 
     /// Withdraws the publication of this generation, then asks the backend to release the mapping.

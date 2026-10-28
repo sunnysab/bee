@@ -806,3 +806,80 @@ fn a_closed_backend_watch_never_revives_the_last_answer() {
         .block_on(node.disable_port_mapping())
         .expect("stopped");
 }
+
+#[test]
+fn a_known_lease_that_waited_past_its_bound_before_the_first_tick_is_refused() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+
+    // `mapped` enables before any poll, so the slot inherits the start of this Node's time domain.
+    // The value then waited five of its own one-second leases before the first tick read it.
+    announced(&answer, local, external, Some(Duration::from_millis(1_000)));
+    node.poll(WALL, 5_000).expect("poll");
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "a value that waited past its lease is not dated by the tick that read it"
+    );
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published && !state.disabled);
+
+    // A genuine notification after that tick still publishes, so the slot is not wedged.
+    announced(&answer, local, external, Some(Duration::from_millis(2_000)));
+    node.poll(WALL, 5_500).expect("poll");
+    let observed = node.port_mapping_observation().expect("a new answer");
+    assert_eq!(observed.observed_ms, 5_500);
+    assert_eq!(observed.validation_deadline_ms, 7_000);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn an_unknown_lease_that_waited_past_the_conservative_window_is_refused() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+
+    announced(&answer, local, external, None);
+    node.poll(WALL, UNKNOWN_LEASE_TTL_MS + 1).expect("poll");
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "an unknown lease is not granted a window it already outlived"
+    );
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published && !state.disabled);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
+#[test]
+fn an_enable_on_a_long_polled_node_still_publishes_a_new_answer() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+
+    // An unmanaged Node that already polled far into its own domain keeps that time as the bound: a
+    // fallback to zero would date every first answer of such a Node in the past.
+    node.poll(WALL, 60_000).expect("poll");
+    let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    node.enable_port_mapping(binding(*local.ip()), &handle)
+        .expect("enabled");
+    let answer = injected_watch(&mut node);
+    announced(
+        &answer,
+        local,
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000),
+        Some(Duration::from_millis(2_000)),
+    );
+    node.poll(WALL, 60_500).expect("poll");
+    let observed = node.port_mapping_observation().expect("a new answer");
+    assert_eq!(observed.observed_ms, 60_500);
+    assert_eq!(observed.validation_deadline_ms, 62_000);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}

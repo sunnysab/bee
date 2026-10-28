@@ -371,6 +371,12 @@ pub struct Node {
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
     port_mapping_serial: u64,
+    /// Latest logical time this Node was polled with, the bound a new mapping slot inherits.
+    ///
+    /// `enable_port_mapping` has no clock of its own and the backend publishes on its own schedule,
+    /// so without this the first tick would date a value that waited out the enable as fresh.
+    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    port_mapping_polled_at: u64,
     /// Default-off background discovery; a shared pointer and a join slot only, never an actor.
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     discovery: Option<connectivity::discovery::Discovery>,
@@ -577,6 +583,8 @@ impl Node {
             port_mapping: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
             port_mapping_serial: 0,
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            port_mapping_polled_at: 0,
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
             discovery: None,
             #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]

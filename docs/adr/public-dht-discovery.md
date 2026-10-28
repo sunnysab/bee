@@ -1,6 +1,6 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: proposed —— D0 IN_PROGRESS（契约已按实现对齐；期限补丁限定独审通过，契约最终归档/冻结裁决待收口；D1–D6 未整体通过）
+Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）
 
 本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收，公告侧尚未接线。
 

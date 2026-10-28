@@ -1,6 +1,6 @@
 # ADR：端口映射（Port Mapping）
 
-Status: proposed —— D0 IN_PROGRESS（契约已按实现对齐；期限补丁限定独审通过，契约最终归档/冻结裁决待收口；D1–D6 未整体通过）
+Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）
 
 本 ADR 记录已批准原则与待验证的适配问题，不把局部依赖验收当成完整 D0。基线见[实施说明](../connectivity-extension-implementation.md)；IGD 控制 I/O、单槽映射观测与 Node 自动映射已限定验收，剩余是宿主接线与多 WAN/网络变化矩阵。
 
@@ -41,7 +41,7 @@ Status: proposed —— D0 IN_PROGRESS（契约已按实现对齐；期限补丁
 1. **映射结果是本机观测。** 它不是 remote candidate、不是可达性证明、不是 membership、不是 relay 权限。没有真实 peer 上下文时写入独立的本机单槽 `Option<MappingObservation>`（`generation`、`socket`、`binding`、`local`、`external`、`protocol: Option<_>`、`lease: Option<Duration>`、`reachable: Reachability::Unknown`、`observed_ms`、`validation_deadline_ms`；字段与期限语义见[跨模块契约 C1](connectivity-contracts.md)）；`None` 就是当前没有可发布观测，不另设 `external_v4` 或 8 槽观测表。**不强行写入** `transport::Candidate`/rebind 的 `observed_external_addr`，也不改 `transport.rs` 类型与 22 字节 hint 编码。
 2. **观测永不作拨号目标。** 不写 `configured`，不因映射成功改变任何 validated path；`endpoint()` 选择逻辑不动。这与 `stun.rs` 的既有语义一致。
 3. **单 IPv4 网关闭环。** 网关/出口不唯一或不一致时拒绝（计划错误码 `PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射；native 部署保持静态白名单（`NativePermit::check_peer`），动态映射在 native 返回明确错误，不放宽 permit。
-4. **生命周期以适配为主，不自研协议。** 续租与协议探测优先由库负责；未从 API 取得的协议和租期必须标为未知，不能把探测支持的协议当作实际所用协议，也不能把本地重验证期限冒充网关租期。本地发布上界按 `上次读取时刻 + 后端报告的 lease` 计算，不越过后端自己的期限，因此不一定等于 `now + lease`；未知租期用 `UNKNOWN_LEASE_TTL_MS = 30_000` 的保守窗。重复读到同一旧 watch 值不续命，同值但新的通知（如续租后外部端口不变）可以重验证；暂停（M8 `Pending`/撤发布）期间每个 tick 非阻塞丢弃 watch 变更，恢复后无新有效通知不重新发布（可能等到 SDK 下一次续租），不把悬挂旧值当新租期；到期只在下一 Node tick 撤回观测与代次，不关闭正常 lease、不动健康 Session；getter 不读系统时钟，逻辑时刻 0 合法。外部验证、本地失效与网络变更处理由宿主补充；关闭时调用 `deactivate` 并在限定时间内尽力释放，不承诺释放成功；`SIGKILL` 后依赖网关实际租约，重启必须重新确认。
+4. **生命周期以适配为主，不自研协议。** 续租与协议探测优先由库负责；未从 API 取得的协议和租期必须标为未知，不能把探测支持的协议当作实际所用协议，也不能把本地重验证期限冒充网关租期。本地发布上界按 `上次读取时刻 + 后端报告的 lease` 计算，不越过后端自己的期限，因此不一定等于 `now + lease`；未知租期用 `UNKNOWN_LEASE_TTL_MS = 30_000` 的保守窗。重复读到同一旧 watch 值不续命，同值但新的通知（如续租后外部端口不变）可以重验证；暂停（M8 `Pending`/撤发布）期间每个 tick 非阻塞丢弃 watch 变更，恢复后无新有效通知不重新发布（可能等到 SDK 下一次续租），不把悬挂旧值当新租期；到期只在下一 Node tick 撤回观测与代次，不关闭正常 lease、不动健康 Session；getter 不读系统时钟，逻辑时刻 0 合法。`enable` 没有自己的时钟，槽继承 Node 最近 poll 与管理视图 `now` 的最大值（`port_mapping_epoch`）；`port_mapping_polled_at` 当前没有槽也每 tick 记录，首次与后续读取都只用此前可信下界，因此没有 tick 间隔上界；`observed_ms` 是消费通知的读取时刻。代价是冷启动或旧下界可能保守丢掉一条真正新鲜的值，需等下一次 SDK 通知。外部验证、本地失效与网络变更处理由宿主补充；关闭时调用 `deactivate` 并在限定时间内尽力释放，不承诺释放成功；`SIGKILL` 后依赖网关实际租约，重启必须重新确认。
 5. **门闩：默认关闭。** `compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止公共外网操作；但显式 fixture 授权的隔离网关必须可测（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"，fixture 授权不覆盖公共地址与生产许可）。M8 的策略动作若需要新增，必须独立 ABI/恢复 ADR 批准后实现；治理扩展未完成的 managed 模式拒绝启用（判定点单独设计，不是常量开关）。
 6. **后台隔离。** 复用宿主 Tokio Handle（`enable_port_mapping(binding, &Handle)`），不新建运行时，也不再引入第二个运行时库；portmapper 在创建 `Client` 时会调 `tokio::spawn`，任务只跑在该 handle 上。关闭走不借 `Node` 的拥有式 Future（`disable_port_mapping`），所以 SDK 回收期间同 Node 仍可 poll/收发，取消或超时保留原 Client 与本 slot 完成标志；`Node::poll` 每 tick 只重读本地权限、原始 tuple 与观测期限，不等待网络、不做映射 IO。只传小体积纯数据（地址、协议、租约、错误枚举、来源）；不持有 `&mut Node`、`Secret`、`Identity`；worker 故障不向 `poll` 返回错误、不阻塞收发。
 7. **预算独立。** socket/FD/线程/通道长度/丢弃计数全为定值，不占业务 DATA 的 `Bucket`（`NODE_IO_BUDGET_BYTES`/`PEER_IO_BUDGET_BYTES` 不变）。
@@ -59,7 +59,7 @@ Status: proposed —— D0 IN_PROGRESS（契约已按实现对齐；期限补丁
 ## Acceptance criteria（恢复实施后生效）
 
 - PM-01..04、PM-07、PM-08 在隔离网关 fixture 通过：协议/接口/端口正确、外部端口不被本地端口顶替、不支持/拒绝/超时分类明确且不影响既有数据路径、关闭后不新增请求并尽力释放。
-- 现状：单槽观测期限（已知/未知租期、重复旧值不续命、暂停期丢弃 watch 变更、到期只撤观测）已由 14 个 `connectivity::mapping::tests` + 1 个 real-plane 管理用例机械验证，默认 check、组合 workspace 全目标 Clippy 与 fmt 通过，旧 11+1 已被取代；独立审查 `ACCEPT_MAPPING_EXPIRY_SCOPED`（原 P1 关闭、无新 P0/P1）。PM-04 与 PM-05/PM-06 仍未实现，属 D1/D2/D5 剩余项；恢复后无新 watch 事实的空窗、持续重验证与网关事件也仍属 D1/D2。
+- 现状：单槽观测期限（已知/未知租期、重复旧值不续命、暂停期丢弃 watch 变更、首次 tick 继承 `enable` 下界、到期只撤观测）已由 17 个 `connectivity::mapping::tests` + 1 个 real-plane 管理用例机械验证（14 个既有 + 3 个首次 tick 下界：已知租期超界拒绝、未知租期超出保守窗拒绝、长 poll 后 enable 仍发布新值），默认 check、组合 workspace 全目标 Clippy、fmt 与组合构建通过；旧 11+1/14+1 均被取代、不叠加计数；独立审查 `ACCEPT_ENABLE_EPOCH_SCOPED`（原 P1 关闭、无新 P0/P1），归档见 `docs/evidence/connectivity/mapping-expiry/review-enable-epoch-ACCEPT.md`。PM-04 与 PM-05/PM-06 仍未实现，属 D1/D2/D5 剩余项；恢复后无新 watch 事实的空窗、持续重验证与网关事件也仍属 D1/D2。
 - PM-05、PM-06：CGNAT/网关变化不被计为 direct，不跨 WAN 复用。
 - 默认（feature off）构建的依赖树与行为不变；映射全失败时仅减少候选，不改变 UDP 直连/TCP/Relay/IPv6 用例与统计口径。
 - 关闭开关后推进若干 tick：映射尝试与续租计数不增，观测进入释放流程。

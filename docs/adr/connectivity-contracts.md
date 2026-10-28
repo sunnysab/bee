@@ -1,10 +1,10 @@
 # ADR：连通性扩展跨模块契约（Connectivity Contracts）
 
-Status: partially implemented —— 当前契约已按实现对齐；期限补丁限定独审通过（`ACCEPT_MAPPING_EXPIRY_SCOPED`），契约最终归档/冻结裁决待收口，D1–D6 未整体通过
+Status: D0 CONTRACTS FROZEN（scoped）—— 契约与本阶段已限定冻结（`FREEZE_D0_CONTRACTS_SCOPED`）；期限补丁独审通过（`ACCEPT_ENABLE_EPOCH_SCOPED`，原 P1 关闭、无新 P0/P1）；D1–D6 未整体通过
 
 本 ADR 只冻结跨模块契约与稳定名称，不复述[实施说明](../connectivity-extension-implementation.md)的完整计划；原则分别见
 [公共 DHT 发现](public-dht-discovery.md)、[端口映射](connectivity-portmapping.md)、[M8 治理](m8-governance.md)。
-与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式、首次认证入口、单槽映射观测和发现后台 worker 已有实现与限定证据；宿主公告资格与接线、完整后台矩阵仍待实现，不能把局部通过当成完整 D0。
+与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式、首次认证入口、单槽映射观测和发现后台 worker 已有实现与限定证据；宿主公告资格与接线、完整后台矩阵仍待实现，不能把局部通过当成完整 D0。本冻结只覆盖契约面与本阶段；D1–D6 各自的 Gate 仍待验，历史 BLOCKED 与错误断言按已纠正历史保留。
 
 ## Problem
 
@@ -40,6 +40,7 @@ Status: partially implemented —— 当前契约已按实现对齐；期限补�
 
 - 已知 `lease`：`validation_deadline_ms = 上次读取时刻 + lease`，只用本机已观测的事实，不越过网关自己给出的期限，因此不保证等于 `now + lease`。
 - 未知 `lease`：`UNKNOWN_LEASE_TTL_MS = 30_000` 的有限窗，代替"永远相信"。
+- 首次读取的下界：`enable` 没有自己的时钟，槽继承 Node 最近一次 poll 时刻与已发布管理视图 `now` 的最大值（`port_mapping_epoch`）；`port_mapping_polled_at` 是 Node 私有字段，当前没有槽也每 tick 记录。它只要求"值不可能晚于读取才出现"，所以没有 tick ≤30s 的上界；`observed_ms` 是消费通知时的读取时刻，deadline 用此前可信下界，逻辑时刻 0 合法。冷启动或旧下界可能保守丢掉一条真正新鲜的值，必须等下一次 SDK 通知，不能宣传为持续已验证。
 - 重复读到同一旧 watch 值不续命；同值但新的通知（如续租后外部端口不变）算新事实，可重新验证。
 - 未发布或 M8 `Pending`/`suspend` 的每个 tick 都非阻塞消费并丢弃 watch 变更（`discard`）；`looked_at` 照旧前进，恢复时不会给悬挂的旧值一个新租期，必须等恢复后的新有效通知才发布。
 - 撤回/暂停后若后端不再发新的 watch 事实，恢复也不会重新发布，可能一直等到 SDK 下一次续租；未知 lease 的 30s 到期只撤回本机观测，不伪造再验证，持续重验证与网关事件仍属 D1/D2。
@@ -114,7 +115,7 @@ Status: partially implemented —— 当前契约已按实现对齐；期限补�
 3. mainline 永久 client-only、查询/缓存/传输及 actor 取消/退出已分别验收，原失败保留。可选 `connectivity-dht` 后端已入主线；4 个私有 testnet 用例和 1 个 KRPC 发包前过滤用例通过，见[后端证据](../evidence/connectivity/dht-adapter/result.json)。其阻塞 API 只能在后台使用，不能放进 `Node::poll`；这不是公网或完整 D3 Gate。
 4. tag11 策略与 checkpoint 已通过 34 个相关用例，见[M8 证据](../evidence/connectivity/policy/result.json)。保护秘密文件、原子轮换和固定向量已通过 6 个用例，见[秘密文件证据](../evidence/connectivity/secret/result.json)。两者不等于宿主已消费策略或完成双 key 后台调度。
 5. 首次发现地址认证入口及[跨 DHT→保护记录→可信身份→业务](../evidence/connectivity/join-component/result.json)的组件实验已验收；持续后台正在收口取消、旧代与候选消费，不把初验通过写成完整 JOIN。Node 自动映射/M8 门禁和[真实隔离网关](../evidence/connectivity/node-mapping/result.json)已过限定验收；daemon 配置、网络变化与完整矩阵仍未通过。
-6. 映射观测期限在 `f38858e` 工作树上机械通过：14 个 `connectivity::mapping::tests` + 1 个 real-plane 管理连通性用例、默认 `cargo check`、组合 workspace 全目标 Clippy（`-D warnings`）与 fmt；独立审查结论 `ACCEPT_MAPPING_EXPIRY_SCOPED`：原 P1 关闭、无新 P0/P1（报告在父会话产物目录，不入库）。这只让期限补丁限定通过，不做 D0 冻结；代价是 pending 撤回后无新 watch 事实就不会重新发布，可能等到 SDK 下一次续租，且真实网关下的悬挂/恢复只有注入 watch 覆盖。见[映射期限证据](../evidence/connectivity/mapping-expiry/result.json)。
+6. 映射观测期限现以 `948b31b` + 三文件 WIP 为验证对象：17 个 `connectivity::mapping::tests`（14 个既有 + 3 个首次 tick 下界边界用例）+ 1 个 real-plane 管理连通性用例、默认 `cargo check`、组合 workspace 全目标 Clippy（`-D warnings`）、workspace fmt 与一次组合 `--locked` 构建通过，源码以 `sources.sha256` 及随后交付的 commit 绑定，不回写尚未产生的哈希；独立审查结论 `ACCEPT_ENABLE_EPOCH_SCOPED`（原 P1 关闭、无新 P0/P1），审查原文归档 `docs/evidence/connectivity/mapping-expiry/review-enable-epoch-ACCEPT.md`。先前 `f38858e` 工作树的 14+1 门禁只作历史，不得冒充本轮结果。这只让期限补丁限定通过，D0 冻结按 `FREEZE_D0_CONTRACTS_SCOPED` 只覆盖契约与本阶段；代价是 pending 撤回后无新 watch 事实就不会重新发布，可能等到 SDK 下一次续租，且真实网关下的悬挂/恢复只有注入 watch 覆盖。见[映射期限证据](../evidence/connectivity/mapping-expiry/result.json)。
 7. 操作者确认停笔后，指定运行时按来源提交 1a55e05 → rebase → 快进 3a06819 合流，原分支/工作树已删除。保留同步 `Node::poll` 与协议独占所有者，新增 ready 驱动并复用现有 Tokio Handle；普通回归 965 通过/13 忽略（分次运行）、连接组合 39 通过和无警告 Clippy 见[正式合流证据](../evidence/tokio-runtime/merge/result.json)，初次 `/tmp` 配额不足导致的 60 个失败日志原样保留。这关闭运行时交接项，不自动关闭扩展其余 D0–D6 Gate。
 
 ## Alternatives considered
@@ -129,9 +130,9 @@ Status: partially implemented —— 当前契约已按实现对齐；期限补�
 
 | ID | 判据 | 状态 |
 | --- | --- | --- |
-| C-01 | `MappingObservation` 与提示无类型互转（提示就是私有 `Snapshot` 的地址列表）；DHT 提示不产生 `configured` 写入、不生成 `NodeId`；未认证候选打满时拒绝增长且不驱逐活项 | 实现与 14+1 用例覆盖，独审限定通过 |
+| C-01 | `MappingObservation` 与提示无类型互转（提示就是私有 `Snapshot` 的地址列表）；DHT 提示不产生 `configured` 写入、不生成 `NodeId`；未认证候选打满时拒绝增长且不驱逐活项 | 实现与 17+1 用例覆盖，独审限定通过 |
 | C-02 | 控制队列灌满后 `poll` 不阻塞；迟到 `generation` 的批次作废；disable 后推进若干 tick 查询/公告计数不增 | 代次/预算单测覆盖；宿主矩阵待验 |
-| C-08 | 暂停/恢复不继承悬挂旧值：恢复后需新有效通知才发布，旧 deadline 不被重置；时间 0 的逻辑时刻不被当成"未知" | 14+1 用例覆盖，独审限定通过 |
+| C-08 | 暂停/恢复不继承悬挂旧值：恢复后需新有效通知才发布，旧 deadline 不被重置；首次 tick 不给早于 `enable` 的旧值新租期；时间 0 的逻辑时刻不被当成"未知" | 17+1 用例覆盖，独审限定通过 |
 | C-03 | tag 11 往返时 body 精确 34B（含 tag 共 35B）；未知 tag 与 `dht_allow=3` 拒绝；managed 默认 deny、本地 opt-in 不能绕过成员失效；checkpoint/恢复后策略不降级 | Core 限定通过；宿主启停待验 |
 | C-04 | 固定向量 20B key 一致，错密钥/错网络不同；文件长度/权限/UID/符号链接/特殊文件/锁冲突全部拒绝；`Debug`、日志、证据无 secret | 秘密文件限定通过 |
 | C-05 | 轮换 fsync 失败不发布新 key；重叠 ≤600000ms 单调且重启后旧 key 不可用 | 秘密文件限定通过；双 key 后台待验 |
