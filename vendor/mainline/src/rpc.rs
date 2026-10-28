@@ -15,6 +15,7 @@ mod client_limits_tests;
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
@@ -109,6 +110,15 @@ pub struct Rpc {
     /// Admissions refused for this node's own lookups (bootstrap, rebootstrap, token queries).
     /// The actor never sees those refusals, so they are counted here and folded into its counters.
     rejected_internal_admissions: u64,
+}
+
+/// Optional caller-owned fence; callbacks must be nonblocking and must not re-enter the actor.
+pub(crate) struct PutGuard(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for PutGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PutGuard")
+    }
 }
 
 impl Rpc {
@@ -309,7 +319,29 @@ impl Rpc {
         request: PutRequestSpecific,
         extra_nodes: Option<Box<[Node]>>,
     ) -> Result<(), PutError> {
+        self.put_guarded(request, extra_nodes, None)
+    }
+
+    /// A PUT whose registration and every send attempt are fenced by a fast caller check.
+    /// `None` retains the ordinary PUT behavior. A false guard cancels, never pauses the query.
+    pub fn put_guarded(
+        &mut self,
+        request: PutRequestSpecific,
+        extra_nodes: Option<Box<[Node]>>,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), PutError> {
+        if guard.as_ref().is_some_and(|guard| !guard()) {
+            return Err(PutQueryError::Cancelled.into());
+        }
         let target = *request.target();
+        // Guarded queries must not inherit another caller's authorization (or vice versa).
+        if self
+            .put_queries
+            .get(&target)
+            .is_some_and(|query| guard.is_some() || query.guard_is_set())
+        {
+            return Err(PutQueryError::Busy.into());
+        }
 
         if let PutRequestSpecific::PutMutable(PutMutableRequestArguments {
             sig, cas, seq, ..
@@ -358,6 +390,7 @@ impl Rpc {
         }
 
         let mut query = PutQuery::new(target, request.clone(), extra_nodes, self.client_only);
+        query.set_guard(guard);
 
         let cached_closest = self
             .cached_iterative_queries
@@ -554,6 +587,14 @@ impl Rpc {
             }
             None => false,
         }
+    }
+
+    /// Guarded queries that must be cancelled before any further token or PUT work.
+    pub(crate) fn revoked_puts(&self) -> Vec<Id> {
+        self.put_queries
+            .iter()
+            .filter_map(|(id, query)| (!query.permitted()).then_some(*id))
+            .collect()
     }
 
     /// Whether a registered PUT still waits for its token lookup to finish.

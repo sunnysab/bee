@@ -26,6 +26,8 @@ mod lifecycle;
 
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod put_permit_tests;
 
 pub use lifecycle::ActorCounters;
 pub(crate) use lifecycle::{ControlMessage, CounterSet, Shutdown};
@@ -367,25 +369,44 @@ impl Dht {
     /// Returns [RequestError::Busy] for a full work queue or a full client query budget, and
     /// [RequestError::Closed] once the actor is gone, instead of panicking.
     pub fn try_announce_peer(&self, info_hash: Id, port: Option<u16>) -> Result<Id, RequestError> {
+        self.try_announce_peer_guarded(info_hash, port, None)
+    }
+
+    /// Announce with an optional nonblocking fence, checked at registration and before every
+    /// individual PUT send attempt. Callbacks must not block, panic or re-enter this actor.
+    /// A false result cancels the query and releases its transactions; `None` is unchanged.
+    pub fn try_announce_peer_guarded(
+        &self,
+        info_hash: Id,
+        port: Option<u16>,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Id, RequestError> {
+        if guard.as_ref().is_some_and(|guard| !guard()) {
+            return Err(RequestError::Cancelled);
+        }
         let (port, implied_port) = match port {
             Some(port) => (port, None),
             None => (0, Some(true)),
         };
 
         let (sender, receiver) = flume::bounded(1);
+        let guarded = guard.is_some();
 
-        self.try_send_work(ActorMessage::Put(
+        self.try_send_work(ActorMessage::GuardedPut(
             PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
                 info_hash,
                 port,
                 implied_port,
             }),
             sender,
-            None,
+            guard.map(crate::rpc::PutGuard),
         ))?;
 
         match receiver.recv().map_err(|_| RequestError::Closed)? {
             Ok(outcome) => Ok(outcome.target),
+            Err(PutError::Query(PutQueryError::Cancelled)) if guarded => {
+                Err(RequestError::Cancelled)
+            }
             Err(error) => Err(put_error(error)),
         }
     }
@@ -873,6 +894,11 @@ pub(crate) enum ActorMessage {
         PutRequestSpecific,
         Sender<Result<PutOutcome, PutError>>,
         Option<Box<[Node]>>,
+    ),
+    GuardedPut(
+        PutRequestSpecific,
+        Sender<Result<PutOutcome, PutError>>,
+        Option<crate::rpc::PutGuard>,
     ),
     Get(GetRequestSpecific, ResponseSender),
     SeedRouting(Vec<Node>, Sender<()>),

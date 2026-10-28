@@ -431,7 +431,10 @@ impl Actor {
         match message {
             ActorMessage::Get(request, sender) => self.handle_get(request, sender),
             ActorMessage::Put(request, sender, extra_nodes) => {
-                self.handle_put(request, sender, extra_nodes)
+                self.handle_put(request, sender, extra_nodes, None)
+            }
+            ActorMessage::GuardedPut(request, sender, guard) => {
+                self.handle_put(request, sender, None, guard.map(|guard| guard.0))
             }
             ActorMessage::SeedRouting(nodes, sender) => {
                 for node in nodes {
@@ -474,6 +477,7 @@ impl Actor {
         request: PutRequestSpecific,
         sender: Sender<Result<PutOutcome, PutError>>,
         extra_nodes: Option<Box<[Node]>>,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) {
         let target = *request.target();
 
@@ -485,7 +489,7 @@ impl Actor {
             return;
         }
 
-        match self.rpc.put(request, extra_nodes) {
+        match self.rpc.put_guarded(request, extra_nodes, guard) {
             Ok(()) => {
                 self.put_senders.entry(target).or_default().push(sender);
             }
@@ -505,6 +509,9 @@ impl Actor {
     /// a dropped receiver never shortens a query, so its results still reach the cache and the
     /// size estimates.
     fn prune(&mut self) {
+        for target in self.rpc.revoked_puts() {
+            self.cancel_put(target);
+        }
         if !self.strict {
             return;
         }
@@ -584,6 +591,12 @@ impl Actor {
 
         // Cleanup done PUT query and send its final result.
         for (id, result) in report.done_put_queries {
+            if matches!(&result, Err(PutError::Query(PutQueryError::Cancelled))) {
+                self.counters.cancel();
+                if !self.get_senders.contains_key(&id) && !self.rpc.is_self_bootstrap_query(id) {
+                    self.rpc.cancel_get(id);
+                }
+            }
             if let Some(senders) = self.put_senders.remove(&id) {
                 for sender in senders {
                     let _ = sender.try_send(result.clone());
@@ -627,13 +640,20 @@ impl Actor {
     }
 
     fn cancel_put(&mut self, target: Id) {
-        self.put_senders.remove(&target);
+        if let Some(senders) = self.put_senders.remove(&target) {
+            for sender in senders {
+                let _ = sender.try_send(Err(PutQueryError::Cancelled.into()));
+            }
+        }
 
         let mut cancelled = self.rpc.cancel_put(target);
 
         // The token lookup a PUT depends on has no waiter of its own, so the orphaned-GET pass
         // never sees it. Here it is an orphan: nobody else asked for this target.
-        if !self.get_senders.contains_key(&target) && self.rpc.cancel_get(target) {
+        if !self.get_senders.contains_key(&target)
+            && !self.rpc.is_self_bootstrap_query(target)
+            && self.rpc.cancel_get(target)
+        {
             cancelled = true;
         }
 
@@ -723,7 +743,7 @@ pub(crate) fn reject(message: ActorMessage, busy: bool) {
 
     match message {
         ActorMessage::Get(_, sender) => finish_with(sender, Err(end)),
-        ActorMessage::Put(_, sender, _) => {
+        ActorMessage::Put(_, sender, _) | ActorMessage::GuardedPut(_, sender, _) => {
             // The PUT error type has no "actor closed" variant; a cancelled query is the closest
             // honest answer and never a fake success.
             let _ = sender.try_send(Err(PutError::Query(if busy {

@@ -14,6 +14,22 @@
 
 私有 testnet 的相关 4 个后端用例和发包前过滤正/负对照通过，证据见 `docs/evidence/connectivity/dht-adapter/`；不代表公共 DHT 或完整宿主生命周期已开放。`Cargo.toml` 的空 `[workspace]` 仅使包在隔离工作树中可独立验证，原始 `Cargo.toml.orig` 保留不改。
 
+## 宿主公告收口：可撤销的逐 PUT 许可（待验证）
+
+新增 `Dht::try_announce_peer_guarded(Id, Option<u16>, Option<Arc<dyn Fn() -> bool + Send + Sync>>)`
+与对应 `Rpc::put_guarded`。回调只能做非阻塞快检查，不得 panic、等待或重入 actor；不承载 M8 规则。
+`None` 保留普通 PUT 路径、签名与默认 Adaptive 行为，原异步接口不变。带 guard 的同 target 查询不互相合并，
+也不与无 guard 查询合并，避免借用另一调用者的许可。
+
+- 登记前、actor 登记时、等待 token/预算期间及每个 PUT 候选发送前都复核 guard；false 是取消，不是暂停。
+- actor 直接复用 `Rpc::cancel_put` 释放查询与事务，并取消没有用户 waiter 的 token GET；不依赖宿主控制队列。
+- 发送线性化点是每个候选调用 `KrpcSocket::try_request` 前最后一次 guard 判定：true 只提交这一次有界发送尝试，
+  不提交后续候选。并发撤销不承诺撤回已提交的这一个 datagram，更不能撤回远端已保存的 BEP5 记录。
+- 宿主原子 epoch fence 先失效，Node 不等待 actor、join 或网络 IO；actor 下一轮清理取消，期间每次 PUT 仍受 fence 约束。
+- 新增 `src/rpc/put_permit_tests.rs`：None/有效许可正控、发送前撤销、预算待发撤销、逐候选判定与在途事务释放；
+  `src/dht/put_permit_tests.rs`：队列登记前撤销、真实 token 查询等待中撤销/资源回收、独立 lookup 不被连带取消、关闭释放 socket。
+  均只用 loopback 被动计数，不自研响应器、不接触公网。本次未执行测试或格式化，须由执行者验证，不能据此签 D3。
+
 ## 为什么需要补丁
 
 上游 8.0.1 只有两种模式：

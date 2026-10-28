@@ -1,4 +1,8 @@
-use std::time::Instant;
+#[cfg(test)]
+#[path = "put_permit_tests.rs"]
+mod put_permit_tests;
+
+use std::{sync::Arc, time::Instant};
 
 use tracing::{debug, trace};
 
@@ -31,6 +35,8 @@ pub struct PutQuery {
     /// Whole-query deadline; only set for the strict profile.
     deadline: Option<Instant>,
     strict: bool,
+    guard: Option<super::PutGuard>,
+    cancelled: bool,
 }
 
 impl PutQuery {
@@ -52,7 +58,21 @@ impl PutQuery {
             // The deadline covers the token lookup this query may have to wait for.
             deadline: strict.then(|| Instant::now() + client_limits::PUT_DEADLINE),
             strict,
+            guard: None,
+            cancelled: false,
         }
+    }
+
+    pub(crate) fn set_guard(&mut self, guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>) {
+        self.guard = guard.map(super::PutGuard);
+    }
+
+    pub(crate) fn guard_is_set(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    pub(crate) fn permitted(&self) -> bool {
+        !self.cancelled && self.guard.as_ref().is_none_or(|guard| (guard.0)())
     }
 
     pub fn start(
@@ -60,6 +80,10 @@ impl PutQuery {
         socket: &mut KrpcSocket,
         closest_nodes: &[Node],
     ) -> Result<(), PutError> {
+        if !self.permitted() {
+            self.cancelled = true;
+            return Err(PutQueryError::Cancelled.into());
+        }
         assert!(!self.started, "should not call PutQuery::start() twice");
 
         let target = self.target;
@@ -120,6 +144,13 @@ impl PutQuery {
                 }),
             };
 
+            // The last guard decision commits this one nonblocking send attempt. Revocation
+            // cannot retract a committed datagram, but every later candidate checks again.
+            if !self.permitted() {
+                self.cancelled = true;
+                self.pending.clear();
+                break;
+            }
             match socket.try_request(node.address(), request) {
                 Some(tid) => self.inflight_requests.push(tid),
                 None => {
@@ -178,6 +209,14 @@ impl PutQuery {
         &mut self,
         socket: &mut KrpcSocket,
     ) -> Result<Option<PutOutcome>, PutError> {
+        if !self.permitted() {
+            self.cancelled = true;
+            for transaction_id in self.take_inflight() {
+                socket.forget(transaction_id);
+            }
+            self.pending.clear();
+            return Err(PutQueryError::Cancelled.into());
+        }
         if self.deadline_reached() {
             // Release the inflight slots only: the outbound token credit for these requests was
             // already spent when they were sent and is not refunded. A late acknowledgement is
