@@ -1,8 +1,8 @@
 # ADR：端口映射（Port Mapping）
 
-Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户端补丁通过限定 Gate；portmapper 适配仍待验证）
+Status: proposed —— D0 IN_PROGRESS（IGD 可信出口绑定通过限定 Gate；portmapper 生命周期与宿主集成仍待验证）
 
-本 ADR 记录已批准原则与待验证的适配问题，不冻结可实现接口。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；尚未编译映射依赖或运行网关实验。建议数值均待 D0 冻结。
+本 ADR 记录已批准原则与待验证的适配问题，不把局部依赖验收当成完整 D0。基线见[实施说明](../connectivity-extension-implementation.md)；IGD 控制 I/O 已编译并隔离验证，映射服务尚未接入，真实受控网关样例尚未执行。建议数值仍待 D0 冻结。
 
 ## Problem
 
@@ -25,6 +25,14 @@ Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户�
 这些是**适配缺口**，不等于每一项都必须改库：原方案允许单默认网关限制（其余明确拒绝）、外部观察与失效（STUN/独立探测）、关闭时尽力释放（不要求库承诺释放成功），固定 2h 租期本身也不否定失败有界。
 
 待验证的是：**受控出口限制 + 生命周期封装（外部重新验证、本地失效、`deactivate` 与尽力释放、超时分类）能否补齐到可验收程度；补不了才阻塞。** 原 mainline 严格客户端缺口已有获准补丁通过限定验收，但不能据此省略 portmapper 的出口、生命周期和 IGD HTTP 审查。继续按[实施说明 §6](../connectivity-extension-implementation.md#6-已批准的依赖补丁路线)推进，不降级要求。
+
+## 已落地子集：IGD 控制 I/O 的可信绑定
+
+用户已批准最小 portmapper/IGD 安全补丁，不再等待相同授权。固定 `igd-next 0.18.0` 的可选 `GatewayBinding` 同时绑定本地 IPv4、接口和唯一网关；SSDP 错误来源在 HTTP 前丢弃，描述/SCPD/SOAP 共享同一源地址与设备，不能由额外允许列表或改写 URL 扩大目标。不支持的同步/IPv6 绑定路径在 I/O 前拒绝；默认 `None` 保留原行为。
+
+[限定证据](../evidence/connectivity/igd-binding/result.json)：13 个新增回归和原 27 个库测试共 **40 passed**，最小 aio_tokio 特性下 10 个绑定用例通过；真实内核读回设备 pin、HTTP 对端源 IP、未知接口 SOAP 失败和伪造应答零 HTTP 命中均有断言。独立复核接受该子集，原始编译/Clippy 失败保留。选择显式 per-context 绑定而非路由预检查，是因为预检查不能约束随后实际 I/O；同步与 IPv6 不做静默回退。
+
+这不是 NAT 映射或外部可达验证，也不是网关的加密认证。`portmapper` 尚未使用该依赖；下一步仍需绑定其 PMP/PCP/UPnP 全流程、生命周期与实际 Mesh socket。上游 `.orig` 清单保留原样供来源比较，以已补丁的规范化 `Cargo.toml` 为构建依据。
 
 ## Decision（原则，已批准）
 
@@ -56,7 +64,7 @@ Status: proposed —— D0 IN_PROGRESS（本地基线及 mainline 严格客户�
 
 ## Risks
 
-- 恶意/异常 IGD：旧 0.17.1 的字节限制缺口已定位；正式复用 0.18.0 加固、约束实际目标及完成恶意网关测试仍未完成，生产依赖未改。
+- 恶意/异常 IGD：0.18.0 的可选可信出口绑定已完成上述限定验收；完整映射故障矩阵及生产依赖接入仍未完成。旧 0.17.1 的字节限制缺口不能因局部绑定通过而忽略。
 - 网关变化后旧映射可能仍被库视为有效（上游 TODO）：宿主须及时撤销旧候选并重新验证；若无法做到与 socket/出口绑定，则不通过 D0，不能靠等旧租期到期替代验收。
 - 多 WAN/代理出口下库无接口绑定能力，只能拒绝而非支持。
 - CGNAT：本地映射成功不等于公网可达，必须以独立验证为准。

@@ -1,0 +1,742 @@
+//! Regression tests for trusted IPv4 gateway bindings.
+//!
+//! Everything runs on loopback with ephemeral ports, bounded timeouts and stubs that are torn down
+//! when the test ends.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::task::JoinHandle;
+
+use crate::common::options::GatewayBinding;
+use crate::{GatewayIpVersion, SearchError, SearchOptions};
+
+use super::search_gateway;
+
+/// Address the stub gateway reports as its external address.
+const EXTERNAL_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+
+/// Service description of the stub, just enough for `parse_schemas`.
+const SCPD: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<actionList>
+<action>
+<name>GetExternalIPAddress</name>
+<argumentList>
+<argument><name>NewExternalIPAddress</name><direction>out</direction><relatedStateVariable>ExternalIPAddress</relatedStateVariable></argument>
+</argumentList>
+</action>
+</actionList>
+<serviceStateTable></serviceStateTable>
+</scpd>"#;
+
+fn soap_response() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body>
+<u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">
+<NewExternalIPAddress>{}</NewExternalIPAddress>
+</u:GetExternalIPAddressResponse>
+</s:Body>
+</s:Envelope>"#,
+        EXTERNAL_IP
+    )
+}
+
+fn device_description(control_url: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<device>
+<deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+<friendlyName>binding stub</friendlyName>
+<manufacturer>stub</manufacturer>
+<modelName>stub</modelName>
+<serviceList>
+<service>
+<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+<serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId>
+<controlURL>{control_url}</controlURL>
+<eventSubURL>/evt</eventSubURL>
+<SCPDURL>/wan.xml</SCPDURL>
+</service>
+</serviceList>
+</device>
+</root>"#
+    )
+}
+
+fn ssdp_reply(location: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\n\
+         CACHE-CONTROL: max-age=120\r\n\
+         EXT:\r\n\
+         LOCATION: {location}\r\n\
+         SERVER: Linux/1.0 UPnP/1.1 binding-stub/1.0\r\n\
+         ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+         USN: uuid:binding-stub::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+         \r\n"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct HttpHit {
+    method: String,
+    path: String,
+    peer: SocketAddr,
+}
+
+/// One fake gateway: an SSDP responder and an HTTP device on the same loopback address.
+struct Fixture {
+    ip: Ipv4Addr,
+    ssdp_addr: SocketAddr,
+    ssdp_socket: Arc<UdpSocket>,
+    ssdp_sources: Arc<Mutex<Vec<SocketAddr>>>,
+    http_addr: SocketAddr,
+    hits: Arc<Mutex<Vec<HttpHit>>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Fixture {
+    /// Start the stub on `ip`. `answer_ssdp` controls whether a `M-SEARCH` gets an answer, and
+    /// `control_url` is what the device description advertises.
+    async fn start(ip: Ipv4Addr, answer_ssdp: bool, control_url: &str) -> Fixture {
+        Fixture::start_with_device(ip, answer_ssdp, device_description(control_url)).await
+    }
+
+    /// Start the stub on `ip` with a custom device description.
+    async fn start_with_device(ip: Ipv4Addr, answer_ssdp: bool, description: String) -> Fixture {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+        let ssdp_addr = socket.local_addr().unwrap();
+        let socket = Arc::new(socket);
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let ssdp_sources = Arc::new(Mutex::new(Vec::new()));
+
+        let mut tasks = vec![tokio::spawn(http_server(listener, hits.clone(), description))];
+        if answer_ssdp {
+            tasks.push(tokio::spawn(ssdp_responder(
+                socket.clone(),
+                ssdp_reply(&format!("http://{http_addr}/rootDesc.xml")),
+                ssdp_sources.clone(),
+            )));
+        }
+
+        Fixture {
+            ip,
+            ssdp_addr,
+            ssdp_socket: socket,
+            ssdp_sources,
+            http_addr,
+            hits,
+            tasks,
+        }
+    }
+
+    fn binding(&self, local_addr: Ipv4Addr) -> GatewayBinding {
+        GatewayBinding {
+            local_addr,
+            gateway_addr: self.ip,
+            interface: "lo".to_owned(),
+        }
+    }
+
+    fn hits(&self) -> Vec<HttpHit> {
+        self.hits.lock().unwrap().clone()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.hits().into_iter().map(|hit| hit.path).collect()
+    }
+
+    /// Source addresses of the `M-SEARCH` packets the responder actually received.
+    fn ssdp_sources(&self) -> Vec<SocketAddr> {
+        self.ssdp_sources.lock().unwrap().clone()
+    }
+
+    /// Wait for a `M-SEARCH` and return its source address.
+    async fn recv_ssdp(&self) -> SocketAddr {
+        let mut buf = [0u8; 2048];
+        let (_, from) = tokio::time::timeout(Duration::from_secs(2), self.ssdp_socket.recv_from(&mut buf))
+            .await
+            .expect("no M-SEARCH was sent")
+            .unwrap();
+        from
+    }
+
+    /// Send an SSDP answer from this fixture's socket, whatever address it is bound to.
+    async fn send_ssdp(&self, location: &str, to: SocketAddr) {
+        self.ssdp_socket
+            .send_to(ssdp_reply(location).as_bytes(), to)
+            .await
+            .unwrap();
+    }
+}
+
+async fn ssdp_responder(socket: Arc<UdpSocket>, reply: String, sources: Arc<Mutex<Vec<SocketAddr>>>) {
+    let mut buf = [0u8; 2048];
+    while let Ok((_, from)) = socket.recv_from(&mut buf).await {
+        sources.lock().unwrap().push(from);
+        if socket.send_to(reply.as_bytes(), from).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn http_server(listener: TcpListener, hits: Arc<Mutex<Vec<HttpHit>>>, description: String) {
+    while let Ok((mut stream, peer)) = listener.accept().await {
+        let hits = hits.clone();
+        let description = description.clone();
+        tokio::spawn(async move {
+            let Ok((method, path)) = read_request(&mut stream).await else {
+                return;
+            };
+            hits.lock().unwrap().push(HttpHit {
+                method,
+                path: path.clone(),
+                peer,
+            });
+
+            let body = if path.starts_with("/rootDesc.xml") {
+                description
+            } else if path.starts_with("/wan.xml") {
+                SCPD.to_owned()
+            } else if path.starts_with("/ctl") {
+                soap_response()
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.flush().await;
+        });
+    }
+}
+
+/// Read one HTTP request and return its method and path.
+async fn read_request(stream: &mut tokio::net::TcpStream) -> std::io::Result<(String, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(offset) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break offset + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut request_line = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_owned();
+    let path = request_line.next().unwrap_or_default().to_owned();
+
+    let mut content_length: usize = 0;
+    for line in head.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut remaining = content_length.saturating_sub(buf.len() - head_end);
+    while remaining > 0 {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(read);
+    }
+
+    Ok((method, path))
+}
+
+/// Assert a search was rejected as unsupported instead of by a network failure.
+fn assert_unsupported<T: std::fmt::Debug>(case: &str, result: Result<T, SearchError>) {
+    match result {
+        Err(SearchError::IoError(io)) if io.kind() == std::io::ErrorKind::Unsupported => {}
+        other => panic!("{case}: expected an unsupported binding, got {other:?}"),
+    }
+}
+
+/// Search options for a bound search; when bound, `broadcast` only contributes its port.
+fn options_with(binding: GatewayBinding, broadcast: SocketAddr) -> SearchOptions {
+    SearchOptions {
+        bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        broadcast_address: broadcast,
+        timeout: Some(Duration::from_millis(800)),
+        single_search_timeout: Some(Duration::from_millis(200)),
+        gateway_ip_version: GatewayIpVersion::V4,
+        allowed_gateway_ips: Vec::new(),
+        gateway_binding: Some(binding),
+    }
+}
+
+/// Search options that trust `stub` and reach it through the binding.
+fn bound_options(stub: &Fixture, local_addr: Ipv4Addr) -> SearchOptions {
+    options_with(
+        stub.binding(local_addr),
+        SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), stub.ssdp_addr.port())),
+    )
+}
+
+#[tokio::test]
+async fn gateway_bound_rejects_invalid_binding_without_io() {
+    let listener = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+
+    let binding = |local_addr: Ipv4Addr, gateway_addr: Ipv4Addr, interface: &str| GatewayBinding {
+        local_addr,
+        gateway_addr,
+        interface: interface.to_owned(),
+    };
+    let options = |binding: GatewayBinding, bind_addr: SocketAddr| SearchOptions {
+        bind_addr,
+        ..options_with(binding, target)
+    };
+
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+    let gateway = Ipv4Addr::new(127, 0, 0, 2);
+    let cases = [
+        // Unusable addresses.
+        (
+            "unspecified local",
+            options(
+                binding(Ipv4Addr::UNSPECIFIED, gateway, "lo"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        (
+            "multicast gateway",
+            options(
+                binding(local, Ipv4Addr::new(239, 0, 0, 1), "lo"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        (
+            "broadcast gateway",
+            options(
+                binding(local, Ipv4Addr::BROADCAST, "lo"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        // Unusable device names.
+        (
+            "empty interface",
+            options(
+                binding(local, gateway, ""),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        (
+            "interface with slash",
+            options(
+                binding(local, gateway, "eth0/../x"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        (
+            "interface too long",
+            options(
+                binding(local, gateway, "0123456789abcdef"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        (
+            "interface not ascii",
+            options(
+                binding(local, gateway, "ethé"),
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            ),
+        ),
+        // A bind address that contradicts the binding.
+        (
+            "contradicting bind address",
+            options(
+                binding(local, gateway, "lo"),
+                SocketAddr::from((Ipv4Addr::new(127, 0, 0, 9), 0)),
+            ),
+        ),
+    ];
+
+    for (name, options) in cases {
+        let result = tokio::time::timeout(Duration::from_secs(2), search_gateway(options))
+            .await
+            .unwrap_or_else(|_| panic!("{name} must fail without waiting for a response"));
+        assert_unsupported(name, result);
+    }
+
+    let mut buf = [0u8; 64];
+    let received = tokio::time::timeout(Duration::from_millis(200), listener.recv_from(&mut buf)).await;
+    assert!(received.is_err(), "an invalid binding must not send any M-SEARCH");
+}
+
+#[tokio::test]
+async fn gateway_bound_rejects_ssdp_responder_outside_binding() {
+    // The trusted gateway receives the M-SEARCH but never answers itself.
+    let gateway = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), false, "/ctl").await;
+    // A different host forges the answer, with a device of its own.
+    let forger = Fixture::start(Ipv4Addr::new(127, 0, 0, 3), false, "/ctl").await;
+
+    let search = tokio::spawn(search_gateway(bound_options(&gateway, Ipv4Addr::new(127, 0, 0, 2))));
+    let source = gateway.recv_ssdp().await;
+    // The trusted address must also be the real UDP source of the M-SEARCH.
+    assert_eq!(source.ip(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+    forger
+        .send_ssdp(&format!("http://{}/rootDesc.xml", forger.http_addr), source)
+        .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(3), search)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(SearchError::NoResponseWithinTimeout)),
+        "a forged answer must be ignored, got {result:?}"
+    );
+    assert!(
+        forger.paths().is_empty(),
+        "the forged device must never receive HTTP, got {:?}",
+        forger.paths()
+    );
+    assert!(gateway.paths().is_empty());
+}
+
+#[tokio::test]
+async fn gateway_bound_requests_leave_from_local_address() {
+    let stub = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), true, "/ctl").await;
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+
+    let gateway = tokio::time::timeout(Duration::from_secs(3), search_gateway(bound_options(&stub, local)))
+        .await
+        .unwrap()
+        .expect("the stub gateway must be found");
+
+    assert!(gateway.gateway_binding.is_some());
+    // The SSDP responder observed the real UDP source of every M-SEARCH.
+    let sources = stub.ssdp_sources();
+    assert!(!sources.is_empty(), "the stub must have received a M-SEARCH");
+    for source in sources {
+        assert_eq!(source.ip(), IpAddr::V4(local), "M-SEARCH left from {source}");
+    }
+    let paths = stub.paths();
+    assert!(paths.iter().any(|path| path.starts_with("/rootDesc.xml")), "{paths:?}");
+    assert!(paths.iter().any(|path| path.starts_with("/wan.xml")), "{paths:?}");
+    for hit in stub.hits() {
+        assert_eq!(
+            hit.peer.ip(),
+            IpAddr::V4(local),
+            "{} {} left from {}",
+            hit.method,
+            hit.path,
+            hit.peer
+        );
+    }
+
+    let external = gateway
+        .get_external_ip()
+        .await
+        .expect("the bound SOAP request must reach the stub");
+    assert_eq!(external, IpAddr::V4(EXTERNAL_IP));
+
+    let soap = stub
+        .hits()
+        .into_iter()
+        .find(|hit| hit.method == "POST")
+        .expect("a SOAP request must have been made");
+    assert_eq!(soap.peer.ip(), IpAddr::V4(local));
+}
+
+#[tokio::test]
+async fn gateway_bound_rejects_device_urls_outside_binding() {
+    let foreign = Fixture::start(Ipv4Addr::new(127, 0, 0, 4), false, "/ctl").await;
+    let stub = Fixture::start(
+        Ipv4Addr::new(127, 0, 0, 2),
+        true,
+        &format!("http://{}/ctl", foreign.http_addr),
+    )
+    .await;
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        search_gateway(bound_options(&stub, Ipv4Addr::new(127, 0, 0, 2))),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(result, Err(SearchError::NoResponseWithinTimeout)),
+        "a device outside the binding must not be used, got {result:?}"
+    );
+    assert!(foreign.paths().is_empty(), "no fallback to the foreign device");
+}
+
+#[tokio::test]
+async fn gateway_bound_rejects_control_url_outside_binding() {
+    let foreign = Fixture::start(Ipv4Addr::new(127, 0, 0, 4), false, "/ctl").await;
+    let stub = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), true, "/ctl").await;
+
+    let mut gateway = tokio::time::timeout(
+        Duration::from_secs(3),
+        search_gateway(bound_options(&stub, Ipv4Addr::new(127, 0, 0, 2))),
+    )
+    .await
+    .unwrap()
+    .expect("the stub gateway must be found");
+
+    // Both `addr` and `control_url` are public, so a rewritten control URL must stay in the binding.
+    gateway.control_url = format!("http://{}/ctl", foreign.http_addr);
+    let result = tokio::time::timeout(Duration::from_secs(3), gateway.get_external_ip())
+        .await
+        .unwrap();
+
+    assert!(result.is_err(), "a control URL outside the binding must be rejected");
+    assert!(foreign.paths().is_empty());
+}
+
+#[tokio::test]
+async fn gateway_bound_default_none_keeps_upstream_search() {
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
+    let options = SearchOptions {
+        bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        broadcast_address: stub.ssdp_addr,
+        timeout: Some(Duration::from_millis(800)),
+        single_search_timeout: Some(Duration::from_millis(200)),
+        gateway_ip_version: GatewayIpVersion::V4,
+        // Without a binding the responder IP is trusted through `allowed_gateway_ips`.
+        allowed_gateway_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        gateway_binding: None,
+    };
+
+    let gateway = tokio::time::timeout(Duration::from_secs(3), search_gateway(options))
+        .await
+        .unwrap()
+        .expect("the stub gateway must be found without a binding");
+    assert!(gateway.gateway_binding.is_none());
+    assert_eq!(gateway.get_external_ip().await.unwrap(), IpAddr::V4(EXTERNAL_IP));
+    assert!(stub.paths().iter().any(|path| path.starts_with("/rootDesc.xml")));
+}
+
+#[tokio::test]
+async fn gateway_bound_ipv6_options_are_unsupported_without_io() {
+    let listener = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).await.unwrap();
+
+    // `SearchOptions::ipv6` must not be turned into a bound IPv4 search. The listener sits on the
+    // port a silent downgrade would have used, so the downgrade would be observed.
+    let mut options = SearchOptions::ipv6(1);
+    options.broadcast_address =
+        SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), listener.local_addr().unwrap().port()));
+    options.gateway_binding = Some(GatewayBinding {
+        local_addr: Ipv4Addr::new(127, 0, 0, 2),
+        gateway_addr: Ipv4Addr::new(127, 0, 0, 2),
+        interface: "lo".to_owned(),
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(2), search_gateway(options))
+        .await
+        .unwrap();
+    assert_unsupported("ipv6 options", result);
+
+    let mut buf = [0u8; 64];
+    let received = tokio::time::timeout(Duration::from_millis(200), listener.recv_from(&mut buf)).await;
+    assert!(
+        received.is_err(),
+        "an IPv6 search must not be downgraded to a bound IPv4 one"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gateway_bound_search_socket_is_pinned_to_device() {
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+    let binding = GatewayBinding {
+        local_addr: local,
+        gateway_addr: local,
+        interface: "lo".to_owned(),
+    };
+    let options = options_with(
+        binding.clone(),
+        SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), 1900)),
+    );
+
+    // The socket the search actually uses must carry both the local address and the device pin.
+    let socket = super::search_socket(&options, Some(&binding))
+        .await
+        .expect("the bound socket must be created");
+    assert_eq!(socket.local_addr().unwrap().ip(), IpAddr::V4(local));
+    let std_socket = socket.into_std().expect("the UDP socket must convert to std");
+    let device = socket2::SockRef::from(&std_socket)
+        .device()
+        .expect("the device pin must be readable")
+        .expect("the socket must be pinned to a device");
+    let device = device.split(|byte| *byte == 0).next().unwrap_or_default();
+    assert_eq!(device, b"lo".as_slice(), "the SSDP socket must be pinned to lo");
+
+    // An unknown device must fail the kernel call instead of being ignored.
+    let unknown = GatewayBinding {
+        interface: "bindtest0".to_owned(),
+        ..binding
+    };
+    let error = super::search_socket(&options, Some(&unknown))
+        .await
+        .expect_err("an unknown device must fail");
+    assert!(matches!(error, SearchError::IoError(_)), "unexpected error {error:?}");
+}
+
+#[tokio::test]
+async fn gateway_bound_rejects_unknown_device_without_fallback() {
+    // A device description without a WANIPConnection service must not be used.
+    let stub = Fixture::start_with_device(
+        Ipv4Addr::new(127, 0, 0, 2),
+        true,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<device>
+<deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>
+<friendlyName>not a gateway</friendlyName>
+<manufacturer>stub</manufacturer>
+<modelName>stub</modelName>
+</device>
+</root>"#
+            .to_owned(),
+    )
+    .await;
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        search_gateway(bound_options(&stub, Ipv4Addr::new(127, 0, 0, 2))),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(result, Err(SearchError::NoResponseWithinTimeout)),
+        "a device without the WAN service must be rejected, got {result:?}"
+    );
+    let paths = stub.paths();
+    assert!(!paths.is_empty(), "the device description must have been fetched");
+    assert!(
+        paths.iter().all(|path| path == "/rootDesc.xml"),
+        "nothing beyond the device description may be fetched, got {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_bound_soap_rejects_unknown_interface() {
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+    let stub = Fixture::start(local, true, "/ctl").await;
+    let mut gateway = tokio::time::timeout(Duration::from_secs(3), search_gateway(bound_options(&stub, local)))
+        .await
+        .expect("the bound search must finish")
+        .expect("the stub gateway must be found");
+    tokio::time::timeout(Duration::from_secs(3), gateway.get_external_ip())
+        .await
+        .expect("the positive SOAP control must finish")
+        .expect("SOAP must work with the real interface");
+    let hits = stub.hits().len();
+    gateway.gateway_binding.as_mut().unwrap().interface = "bindtest0".to_owned();
+    let result = tokio::time::timeout(Duration::from_secs(3), gateway.get_external_ip())
+        .await
+        .expect("an unknown interface must fail within the deadline");
+    assert!(result.is_err(), "SOAP must not fall back to the default interface");
+    assert_eq!(stub.hits().len(), hits, "no unbound SOAP request may be sent");
+}
+
+#[cfg(feature = "ipv6")]
+#[tokio::test]
+async fn gateway_bound_ipv6_firewall_search_is_unsupported() {
+    let mut options = SearchOptions::ipv6(1);
+    options.gateway_binding = Some(GatewayBinding {
+        local_addr: Ipv4Addr::new(127, 0, 0, 2),
+        gateway_addr: Ipv4Addr::new(127, 0, 0, 2),
+        interface: "lo".to_owned(),
+    });
+
+    let result = super::search_ipv6_firewall_gateway(options).await;
+    assert_unsupported("firewall search", result);
+}
+
+#[cfg(feature = "ipv6")]
+#[tokio::test]
+async fn gateway_bound_hides_ipv6_firewall_helpers() {
+    let stub = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), true, "/ctl").await;
+    let mut gateway = tokio::time::timeout(
+        Duration::from_secs(3),
+        search_gateway(bound_options(&stub, Ipv4Addr::new(127, 0, 0, 2))),
+    )
+    .await
+    .unwrap()
+    .expect("the stub gateway must be found");
+
+    // The gateway does advertise a firewall service; only the binding must keep the helpers away.
+    gateway.ipv6_firewall_control_url = Some("/ctl".to_owned());
+    let hits = stub.hits().len();
+
+    assert!(gateway.ipv6_firewall().is_none());
+    let client = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 1234, 0, 0);
+    let errors = [
+        gateway
+            .add_pinhole(crate::PortMappingProtocol::TCP, client, 3600)
+            .await
+            .err(),
+        gateway.update_pinhole(1, 3600).await.err(),
+        gateway.remove_pinhole(1).await.err(),
+        gateway.get_firewall_status().await.err(),
+    ];
+    for error in errors {
+        assert!(
+            matches!(error, Some(crate::PinholeError::FirewallControlUnavailable)),
+            "a bound gateway must refuse pinholes without I/O, got {error:?}"
+        );
+    }
+    assert_eq!(stub.hits().len(), hits, "no firewall request may be sent");
+}
+
+#[cfg(feature = "io_sync")]
+#[test]
+fn gateway_bound_sync_search_is_unsupported_without_io() {
+    let listener = std::net::UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    listener.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let options = SearchOptions {
+        bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        broadcast_address: listener.local_addr().unwrap(),
+        timeout: Some(Duration::from_millis(200)),
+        single_search_timeout: Some(Duration::from_millis(100)),
+        gateway_ip_version: GatewayIpVersion::V4,
+        allowed_gateway_ips: Vec::new(),
+        gateway_binding: Some(GatewayBinding {
+            local_addr: Ipv4Addr::new(127, 0, 0, 2),
+            gateway_addr: Ipv4Addr::new(127, 0, 0, 2),
+            interface: "lo".to_owned(),
+        }),
+    };
+
+    assert_unsupported("sync search", crate::search::search_gateway(options));
+
+    let mut buf = [0u8; 64];
+    assert!(listener.recv_from(&mut buf).is_err(), "no M-SEARCH may be sent");
+}

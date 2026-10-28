@@ -1,0 +1,114 @@
+# igd-next 补丁说明
+
+本目录是 crates.io 上 `igd-next 0.18.0` 的 vendored 副本，仅打了下面这一处补丁。
+
+## 来源与许可
+
+- 上游：`igd-next 0.18.0`（作者 Darius C、Simon Bernier St-Pierre），
+  <https://github.com/dariusc93/rust-igd>，许可证 MIT。
+- 补丁未提交上游、未开 PR，仅本仓库内部使用；升级到上游新版本时必须重新评估（见文末）。
+- 除下列文件外，其余源码、示例和清单保持 0.18.0 原样。
+
+## 补丁内容：可选的可信 IPv4 绑定
+
+动机：某些场景下必须证明 UPnP 控制报文确实经由某个本机地址、某块网卡发往某台网关，
+而不是被同链路上的另一台设备应答（或伪造 SSDP 应答后把客户端引到别的 host）。
+
+新增的唯一公开类型：
+
+```rust
+pub struct GatewayBinding {
+    pub local_addr: Ipv4Addr,   // 请求必须从该地址发出（显式允许 loopback，便于 fixture）
+    pub gateway_addr: Ipv4Addr, // 唯一可信的网关地址
+    pub interface: String,      // 绑定到的网络设备名，如 eth0
+}
+```
+
+行为约定：
+
+- `SearchOptions::gateway_binding: Option<GatewayBinding>`，默认 `None`。默认路径与上游完全一致，
+  没有任何额外校验、绑定或行为变化。
+- 设置后：
+  - `M-SEARCH` 以单播方式发往 `gateway_addr`，端口沿用 `broadcast_address` 的端口（默认 1900）；
+  - UDP socket 绑定到 `local_addr`，并用 `SO_BINDTODEVICE` 固定在 `interface` 上；
+  - SSDP 应答必须来自 `gateway_addr`，`LOCATION` / 设备 URL / SCPD URL 也只允许指向
+    `gateway_addr`（此时 `allowed_gateway_ips` 不生效，不能扩大信任范围）；
+  - 设备描述 GET、SCPD GET、SOAP POST 都通过同一个本地地址 + 设备发出；
+  - `Gateway::gateway_binding` 保存同一上下文，每次 SOAP 请求都会重新解析 target 并要求其 IP
+    仍等于 `gateway_addr`（`Gateway::addr` / `control_url` 是公开字段，被改写也不会越界）。
+- 只支持 Linux + IPv4。其它平台、`SearchOptions::ipv6()` 搜索、IPv6 防火墙搜索、同步
+  （`io_sync`）搜索都无法传播该绑定，会在任何 I/O 之前返回错误，绝不静默忽略。
+- 绑定后的网关不再提供 IPv6 防火墙句柄（`Gateway::ipv6_firewall()` 返回 `None`），
+  `add_pinhole` / `update_pinhole` / `remove_pinhole` / `get_firewall_status` 统一在 I/O 之前返回
+  `PinholeError::FirewallControlUnavailable`，不会丢下绑定走默认路由。
+
+### 实现要点
+
+- `src/common/options.rs`：新增 `GatewayBinding` 及其校验（`local`/`gateway` 不得为 unspecified、
+  组播、广播；设备名须为 1–15 字节 ASCII 且不含 NUL 与 `/`；Linux 之外直接拒绝）。
+- `src/aio/tokio.rs`：单播 SSDP + 绑定 socket（`socket2::SockRef::bind_device`）；
+  新增 `connector()` helper，用 `hyper_util::client::legacy::connect::HttpConnector` 的
+  `set_local_address` / `set_interface` 复用同一上下文，供设备描述、SCPD、SOAP 三条路径共用。
+  现有的 IPv6 link-local 原生连接分支保持原样，绑定请求不会落入该分支。
+  `bind_addr` 为 IPv6（含 `SearchOptions::ipv6()`）时明确拒绝，不会把 unspecified IPv6 悄悄换成 IPv4。
+- `src/aio/mod.rs`：`Provider` 新增带绑定的发送入口 `send_async_bound`。默认实现：无绑定时委托
+  `send_async`，有绑定时返回 Unsupported，避免自定义 provider 悄悄丢掉约束；`Tokio` override 为真实实现。
+- `src/aio/gateway.rs`：`Gateway` 增加 `gateway_binding` 字段；SOAP 前校验 target 仍在网关内；
+  绑定时 `ipv6_firewall()` 返回 `None`。
+- `src/search.rs`：同步搜索遇到绑定返回 Unsupported（不发起任何报文）。
+- `src/lib.rs`：导出 `GatewayBinding`。
+- `Cargo.toml`：`socket2 0.6` 作为可选依赖，显式 `features = ["all"]`（`bind_device` / `device` 由该特性门控），
+  仅由 `aio_tokio` feature 启用（项目已有该库）。顶层空 `[workspace]` 只是为了在仓库内独立编译，
+  不影响发布内容。
+- `Cargo.lock`：将 Tokio 1.53.2 最小更新到 1.53.3，消除 `RUSTSEC-2026-0386` 的 I/O 安全告警；原始审计输出保留，更新后 40/10 测试、Clippy 与零漏洞/零告警审计重新通过。
+- 所有新增注释为英文。
+
+### 错误表现
+
+绑定校验失败或平台/传输不支持时，使用已有 I/O 变体和 `ErrorKind::Unsupported`；内核 bind、设备不存在等实际 I/O 失败保留底层错误，不能全归为 Unsupported：
+
+- `SearchError::IoError` 且 `kind() == Unsupported`
+- `RequestError::IoError` 且 `kind() == Unsupported`
+- `Gateway` 的越界 target 返回 `RequestError::InvalidResponse`
+
+调用方据此判断“绑定不被支持/配置非法”。
+
+### 测试
+
+`src/aio/tokio/binding_tests.rs`，`--all-features` 下共 13 个测试函数：
+
+- 非法绑定（unspecified/组播/广播地址、设备名空/含 `/`/超长/非 ASCII、与显式 `bind_addr` 冲突）
+  在发出任何 `M-SEARCH` 之前报错；
+- SSDP 接收端断言：`M-SEARCH` 的真实 UDP 源 IP 等于 `binding.local_addr`；
+- 可信网关收到 `M-SEARCH` 后由另一地址伪造应答：伪造方的 HTTP 服务不会收到任何请求；
+- 成功路径下所有 HTTP（描述、SCPD、SOAP）的 peer 源地址等于 `local_addr`；
+- 设备 URL 指向绑外地址、设备描述里没有 WANIPConnection 服务（未知设备）、改写 `control_url`
+  三种情况都失败且不回退；
+- 搜索实际使用的 UDP socket 用 `SockRef::device()` 读回 `lo`（内核态的绑定结果），未知设备名的
+  socket 创建会真实失败；
+- SOAP 正控成功后，将绑定设备改为不存在的名称，真实 HTTP 连接失败且服务端没有新命中，证明 HTTP 也不回退默认设备；
+- 默认 `None` 走旧路径的正向对照；
+- `SearchOptions::ipv6()` + 绑定、IPv6 防火墙搜索、同步搜索均在 I/O 前被拒绝；
+- 绑定网关的 IPv6 防火墙 helper（`add_pinhole` / `update_pinhole` / `remove_pinhole` /
+  `get_firewall_status`）全部返回 `FirewallControlUnavailable`，且 stub 收不到任何新请求。
+
+## 运行测试的环境要求
+
+`SO_BINDTODEVICE` 需要 `CAP_NET_RAW`。测试**必须在带该能力的独立网络命名空间中运行**，父代理已验证：
+
+```sh
+unshare --user --map-root-user --net sh -c \
+  'set -eu; ip link set lo up; exec cargo test --manifest-path vendor/igd-next/Cargo.toml --all-features --locked --offline --lib'
+```
+
+该命名空间内只有 `lo`，测试的 loopback fixture 即可覆盖全部断言。缺权限时测试会**显式失败**
+（`IoError` 而非 Unsupported），**不会**跳过或静默通过：这是环境问题，不是代码问题，不要为此加
+skip 逻辑。
+
+## 验证状态与范围
+
+- 父代理已在上述隔离环境执行：原 27 个加新增 13 个库测试，**40 passed / 0 failed / 0 ignored**；`cargo clippy --all-targets --all-features --locked --offline -- -D warnings` 和格式检查通过。初次两个测试编译错误及 Clippy 错误均保留在证据目录，不覆盖失败。
+- 命令、源码 hash、原始日志和独立复核归档在 `docs/evidence/connectivity/igd-binding/`。
+- HTTP/XML fixture 只验证客户端绑定/过滤，**不是**真实受控网关映射样例，也不证明 NAT 可达、续租或释放。
+- 未接入生产依赖：`portmapper` 仍依赖其自身的 `igd-next`；Mesh 运行时尚未使用本补丁。
+- 后续升级 `igd-next` 时需重评；上游无此字段，增加公开结构体字段属于 API 增补，完整字面量调用者需要更新。
