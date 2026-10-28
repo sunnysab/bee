@@ -19,6 +19,17 @@ pub(crate) enum Carrier {
 }
 
 impl Carrier {
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self {
+            Self::Lab(frames) => frames.poll_ready(cx),
+            #[cfg(target_os = "linux")]
+            Self::Native { frames, .. } => frames.poll_ready(cx),
+        }
+    }
+
     pub(crate) fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue(frame),

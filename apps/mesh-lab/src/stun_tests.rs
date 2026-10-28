@@ -630,7 +630,7 @@ fn a_replaced_local_address_invalidates_the_old_context() {
         .unwrap();
     assert_eq!(node.stun_observations(0).len(), 1);
     // Socket 1 keeps its index but gets a new local address, exactly like a rebind.
-    node.sockets[1] = UdpSocket::bind("127.0.0.3:0").unwrap();
+    node.sockets[1] = UdpSocket::bind("127.0.0.3:0").unwrap().into();
     node.sockets[1].set_nonblocking(true).unwrap();
     let rebound = node.addresses().unwrap()[1];
     assert!(node.stun_observations(0).is_empty());

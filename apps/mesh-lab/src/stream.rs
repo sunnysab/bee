@@ -20,6 +20,7 @@ pub struct Framed<S> {
     clock: u64,
     activity: u64,
     partial: Option<u64>,
+    terminal: Option<io::Error>,
     #[cfg(target_os = "linux")]
     native: Option<crate::permit::HostPermit>,
     #[cfg(target_os = "linux")]
@@ -29,7 +30,7 @@ pub struct Framed<S> {
     pub received_frames: u64,
     pub sent_frames: u64,
 }
-pub type TcpFrames = Framed<TcpStream>;
+pub type TcpFrames = Framed<crate::runtime::Io<TcpStream>>;
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
     io::Error::new(kind, message)
@@ -44,6 +45,7 @@ impl<S: Read + Write> Framed<S> {
             clock: now,
             activity: now,
             partial: None,
+            terminal: None,
             #[cfg(target_os = "linux")]
             native: None,
             #[cfg(target_os = "linux")]
@@ -145,6 +147,16 @@ impl<S: Read + Write> Framed<S> {
                 .sum::<usize>()
     }
 
+    fn buffered(&self) -> bool {
+        if self.terminal.is_some() {
+            return true;
+        }
+        self.input.get(..2).is_some_and(|prefix| {
+            let len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
+            !(28..=MAX_FRAME).contains(&len) || self.input.len() >= len + 2
+        })
+    }
+
     pub fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
         self.poll_tracked(now, |_, _, _| {})
     }
@@ -169,6 +181,9 @@ impl<S: Read + Write> Framed<S> {
         now: u64,
         written: &mut impl FnMut(mesh_core::PathId, usize, bool),
     ) -> io::Result<Vec<Vec<u8>>> {
+        if let Some(error) = self.terminal.take() {
+            return Err(error);
+        }
         let now = now.max(self.clock);
         self.clock = now;
         if now.saturating_sub(self.activity) >= IDLE_MS
@@ -233,7 +248,14 @@ impl<S: Read + Write> Framed<S> {
             let mut buffer = [0u8; MAX_FRAME + 2];
             let room = MAX_FRAME + 2 - self.input.len();
             match self.io.read(&mut buffer[..room]) {
-                Ok(0) => return Err(error(io::ErrorKind::UnexpectedEof, "STREAM_EOF")),
+                Ok(0) => {
+                    let error = error(io::ErrorKind::UnexpectedEof, "STREAM_EOF");
+                    if frames.is_empty() {
+                        return Err(error);
+                    }
+                    self.terminal = Some(error);
+                    return Ok(frames);
+                }
                 Ok(n) => {
                     if self.input.is_empty() {
                         self.partial = Some(now);
@@ -242,13 +264,19 @@ impl<S: Read + Write> Framed<S> {
                     self.activity = now;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if frames.is_empty() {
+                        return Err(e);
+                    }
+                    self.terminal = Some(e);
+                    return Ok(frames);
+                }
             }
         }
         Ok(frames)
     }
 }
-impl Framed<TcpStream> {
+impl Framed<crate::runtime::Io<TcpStream>> {
     /// Explicit Guest-only constructor; both endpoints must remain on loopback.
     pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
         if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
@@ -259,11 +287,26 @@ impl Framed<TcpStream> {
         }
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
-        Ok(Self::new(socket, now))
+        Ok(Self::new(socket.into(), now))
     }
 }
 
 impl TcpFrames {
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.buffered() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let mut readiness = crate::runtime::Readiness::default();
+        readiness.add(self.io.poll_read_ready(cx));
+        if !self.output.is_empty() {
+            readiness.add(self.io.poll_write_ready(cx));
+        }
+        readiness.finish()
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
     }
@@ -281,7 +324,10 @@ pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
     }
-    Ok((Framed::new(tcp, now), Framed::new(server_tcp, now)))
+    Ok((
+        Framed::new(tcp.into(), now),
+        Framed::new(server_tcp.into(), now),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -323,6 +369,21 @@ mod native_tcp {
     }
     pub type NativeTcpFrames = Framed<NativeTcpIo>;
     impl NativeTcpFrames {
+        pub(crate) fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.buffered() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            let mut readiness = crate::runtime::Readiness::default();
+            readiness.add(self.io.socket.poll_read_ready(cx));
+            if !self.output.is_empty() {
+                readiness.add(self.io.socket.poll_write_ready(cx));
+            }
+            readiness.finish()
+        }
+
         fn native(io: NativeTcpIo, permit: HostPermit, now: u64) -> Self {
             let mut frames = Self::new(io, now);
             frames.native = Some(permit);
@@ -378,6 +439,13 @@ mod native_tcp {
         })
     }
     impl NativeTcpListener {
+        pub(crate) fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.listener.poll_read_ready(cx)
+        }
+
         pub fn permit(&self) -> &HostPermit {
             &self.permit
         }
@@ -465,6 +533,40 @@ mod tests {
             0,
         )
     }
+    #[test]
+    fn complete_frames_are_delivered_before_eof_and_truncated_tail_is_reported_next() {
+        let frame = vec![0x42; 28];
+        let mut wire = (frame.len() as u16).to_be_bytes().to_vec();
+        wire.extend(&frame);
+        for tail in [Vec::new(), vec![0, 28, 1, 2]] {
+            let mut bytes = wire.clone();
+            bytes.extend(tail);
+            let mut framed = mock(bytes, MAX_FRAME);
+            framed.io.eof = true;
+            assert_eq!(framed.poll(0).unwrap(), vec![frame.clone()]);
+            assert!(framed.buffered());
+            assert_eq!(
+                framed.poll(1).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn real_tcp_delivers_the_last_frame_when_the_sender_closes() {
+        let (mut sender, mut receiver) = lab_pair(0).unwrap();
+        let frame = vec![0x42; 28];
+        sender.enqueue(&frame).unwrap();
+        sender.poll(0).unwrap();
+        assert_eq!(sender.sent_frames, 1);
+        drop(sender);
+        assert_eq!(receiver.poll(1).unwrap(), vec![frame]);
+        assert_eq!(
+            receiver.poll(2).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
     #[test]
     fn queued_data_detection_keeps_partial_frames_visible_without_changing_bytes() {
         let mut stream = mock(Vec::new(), 1);

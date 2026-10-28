@@ -367,7 +367,8 @@ impl DiscoveryCleanup {
             return Err(Error::Invalid("DISCOVERY_WAIT_NO_TIMER"));
         }
         let deadline = tokio::time::Instant::now() + budget;
-        let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await {
+        let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await
+        {
             Ok(slot) => slot,
             Err(_) => return self.timed_out(),
         };
@@ -1061,18 +1062,19 @@ mod wait_tests {
             Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
         ));
         // The owner is kept: the handle is still in its slot and the task really is unfinished.
-        assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_some()));
+        assert!(
+            completion
+                .worker
+                .try_lock()
+                .is_ok_and(|slot| slot.is_some())
+        );
         assert!(!cleanup.is_finished());
 
         // A business Node keeps polling with that ticket parked in its slot.
         let identity = Identity::generate()?;
         let mut trust = Trust::new(network_id(&identity.public()));
         trust.add(identity.public(), true, true);
-        let mut node = Node::bind(
-            identity,
-            trust,
-            &[SocketAddr::from(([127, 0, 0, 1], 0))],
-        )?;
+        let mut node = Node::bind(identity, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?;
         node.discovery_cleanup = Some(cleanup.clone());
         node.poll(WALL, 0)?;
         assert!(node.discovery_cleanup_pending());
@@ -1107,7 +1109,12 @@ mod wait_tests {
                 .contains_key("DISCOVERY_CLOSE_TIMEOUT")
         );
         // Nothing is left behind: the real join consumed the handle and no thread survives it.
-        assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_none()));
+        assert!(
+            completion
+                .worker
+                .try_lock()
+                .is_ok_and(|slot| slot.is_none())
+        );
         Ok(())
     }
 }

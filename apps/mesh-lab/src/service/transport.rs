@@ -3,7 +3,8 @@ use super::runtime::{decode, emit, keys, text};
 use crate::{Bucket, Node, permit::HostPermit, stream};
 use mesh_core::{Error, NodeId, Result, control::Payload, native::Protocol};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, net::SocketAddr, thread::JoinHandle};
+use std::{collections::BTreeMap, io, net::SocketAddr};
+use tokio::task::{JoinError, JoinHandle};
 
 const WINDOW: u64 = 5_000;
 const BACKOFF: u64 = 5_000;
@@ -227,6 +228,7 @@ struct Job {
     dial: Dial,
     mapping: Mapping,
     thread: JoinHandle<io::Result<stream::NativeTcpFrames>>,
+    completed: Option<std::result::Result<io::Result<stream::NativeTcpFrames>, JoinError>>,
 }
 struct Pending {
     frames: stream::NativeTcpFrames,
@@ -374,17 +376,53 @@ impl Transport {
         )
     }
 
+    pub(super) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::{future::Future, pin::Pin, task::Poll};
+        let mut readiness = crate::runtime::Readiness::default();
+        for job in self.jobs.values_mut() {
+            if job.completed.is_none()
+                && let Poll::Ready(result) = Pin::new(&mut job.thread).poll(cx)
+            {
+                job.completed = Some(result);
+            }
+            if job.completed.is_some() {
+                readiness.add(Poll::Ready(Ok(())));
+            }
+        }
+        if self.pending.len() < MAX_PENDING {
+            for listener in &mut self.listeners {
+                readiness.add(listener.poll_ready(cx));
+            }
+        }
+        for candidate in &mut self.pending {
+            readiness.add(candidate.frames.poll_ready(cx));
+        }
+        readiness.finish()
+    }
+
     pub(super) fn tick(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.permit.check()?;
         self.detect(node, wall, now);
         let completed: Vec<_> = self
             .jobs
             .iter()
-            .filter_map(|(peer, job)| job.thread.is_finished().then_some(*peer))
+            .filter_map(|(peer, job)| {
+                (job.completed.is_some() || job.thread.is_finished()).then_some(*peer)
+            })
             .collect();
         for peer in completed {
-            let job = self.jobs.remove(&peer).expect("completed TCP job");
-            let joined = job.thread.join();
+            let mut job = self.jobs.remove(&peer).expect("completed TCP job");
+            let joined = job.completed.take().unwrap_or_else(|| {
+                use std::future::Future;
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                match std::pin::Pin::new(&mut job.thread).poll(&mut cx) {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => unreachable!("finished TCP task"),
+                }
+            });
             let dial_error = match &joined {
                 Err(_) => Some("thread".to_string()),
                 Ok(Err(io)) => Some(match io.raw_os_error() {
@@ -434,23 +472,22 @@ impl Transport {
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
             let permit = self.permit.clone();
             let requested = dial.clone();
-            let thread = std::thread::Builder::new()
-                .name("mesh-tcp-connect".into())
-                .spawn(move || {
-                    stream::native_client(
-                        &permit,
-                        requested.source,
-                        requested.peer,
-                        requested.endpoint,
-                        now,
-                    )
-                })?;
+            let thread = crate::runtime::handle().spawn_blocking(move || {
+                stream::native_client(
+                    &permit,
+                    requested.source,
+                    requested.peer,
+                    requested.endpoint,
+                    now,
+                )
+            });
             self.jobs.insert(
                 dial.peer,
                 Job {
                     dial: dial.clone(),
                     mapping,
                     thread,
+                    completed: None,
                 },
             );
         }
@@ -521,13 +558,24 @@ impl Transport {
         Ok(())
     }
 
+    pub(super) async fn close_async(&mut self) {
+        let jobs = std::mem::take(&mut self.jobs);
+        self.close();
+        for (_, job) in jobs {
+            if job.completed.is_none() {
+                job.thread.abort();
+                let _ = job.thread.await;
+            }
+        }
+    }
+
     pub(super) fn close(&mut self) {
         self.permit.close();
         self.pending.clear();
         self.listeners.clear();
         for (_, job) in std::mem::take(&mut self.jobs) {
-            // Connect polls the same capability and has its own fixed three-second deadline.
-            drop(job.thread.join());
+            // Started blocking connects recheck this closed capability every <=25 ms.
+            job.thread.abort();
         }
         self.authenticating.clear();
         self.attempts.clear();
@@ -911,7 +959,7 @@ mod tests {
         assert_eq!(nodes[0].paths.phase(ready), Some(mesh_path::Phase::Active));
     }
     #[test]
-    fn drop_closes_shared_capability_and_joins_every_owned_job() {
+    fn async_close_retires_shared_capability_and_waits_for_owned_jobs() {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -922,13 +970,18 @@ mod tests {
             let permit = transport.permit.clone();
             let completed = Arc::new(AtomicBool::new(false));
             let flag = completed.clone();
-            let thread = std::thread::spawn(move || {
+            let (started, running) = std::sync::mpsc::sync_channel(1);
+            let thread = crate::runtime::handle().spawn_blocking(move || {
+                let _ = started.send(());
                 while permit.core().check().is_ok() {
                     std::thread::yield_now();
                 }
                 flag.store(true, Ordering::Release);
                 Err(io::ErrorKind::Interrupted.into())
             });
+            running
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
             let peer = [9; 32];
             let source = "192.0.2.1:49001".parse().unwrap();
             let endpoint = "192.0.2.2:49001".parse().unwrap();
@@ -945,8 +998,10 @@ mod tests {
                         logical: endpoint,
                     },
                     thread,
+                    completed: None,
                 },
             );
+            crate::runtime::handle().block_on(transport.close_async());
             drop(transport);
             assert!(completed.load(Ordering::Acquire));
             assert!(node.native.as_ref().unwrap().check().is_err());

@@ -961,6 +961,11 @@ pub(crate) mod tests {
                 for _ in 0..4 {
                     for n in &mut self.nodes {
                         n.poll(WALL + now / 1000, now).unwrap();
+                        if n.service_pending() {
+                            crate::runtime::handle()
+                                .block_on(n.flush_service())
+                                .unwrap();
+                        }
                     }
                 }
             }

@@ -24,7 +24,7 @@ fn configured(count: usize) -> Lab {
         },
     )
 }
-fn enabled() -> Lab {
+pub(super) fn enabled() -> Lab {
     let mut lab = configured(2);
     lab.pump(0, 1000);
     for i in 0..lab.nodes.len() {
@@ -36,11 +36,13 @@ fn enabled() -> Lab {
     lab
 }
 #[test]
-fn independent_members_administer_and_converge_over_authenticated_udp() {
+fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
     let mut lab = enabled();
-    assert!(!lab.nodes[0].trust.member(&lab.nodes[0].id()).unwrap().data);
-    let allow = lab.nodes[0]
-        .publish_policy(
+    let node = &mut lab.nodes[0];
+    node.service_plane.as_ref().unwrap().store.pause_for_test();
+    let before = node.service_plane.as_ref().unwrap().policy.len();
+    let id = node
+        .submit_policy(
             Event {
                 key: key(),
                 effect: Effect::Allow,
@@ -51,13 +53,132 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
             2000,
         )
         .unwrap();
+    assert!(node.service_pending());
+    assert!(matches!(
+        node.service_policy(key(), WALL + 2, 2000),
+        Err(Error::Invalid("M6_COMMIT_BUSY"))
+    ));
+    let address = node.addresses().unwrap()[0];
+    let sender = std::net::UdpSocket::bind(if address.is_ipv6() {
+        "[::1]:0"
+    } else {
+        "127.0.0.1:0"
+    })
+    .unwrap();
+    let dropped = node.stats.dropped;
+    sender
+        .send_to(b"invalid packet while disk is paused", address)
+        .unwrap();
+    // The latch is still held: a synchronous disk wait here would never return.
+    node.poll(WALL + 2, 2000).unwrap();
+    assert!(node.stats.dropped > dropped);
+    assert_eq!(node.service_plane.as_ref().unwrap().policy.len(), before);
+    assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
+    node.service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .release_for_test();
+    crate::runtime::handle()
+        .block_on(node.flush_service())
+        .unwrap();
+    assert_eq!(
+        node.service_policy(key(), WALL + 2, 2000).unwrap(),
+        Decision::Allow(id)
+    );
+}
+
+#[test]
+fn records_received_during_commit_are_bounded_and_revalidated_before_publication() {
+    let mut lab = enabled();
+    let ingress = lab.nodes[0].id();
+    let first = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        ))
+        .unwrap();
+    let second = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Revoke,
+                parents: vec![first],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        ))
+        .unwrap();
+    let records: Vec<_> = lab.nodes[0]
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .rows()
+        .unwrap()
+        .iter()
+        .filter(|row| [first, second].contains(&row.record.id().unwrap()))
+        .map(|row| row.record.clone())
+        .collect();
+    let node = &mut lab.nodes[1];
+    node.service_plane.as_ref().unwrap().store.pause_for_test();
+    for record in &records {
+        node.receive_service_record(ingress, &record.encode().unwrap(), None, WALL + 2, 2000)
+            .unwrap();
+    }
+    assert_eq!(node.service_plane.as_ref().unwrap().incoming.len(), 1);
+    assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
+    assert!(matches!(
+        node.service_policy(key(), WALL + 2, 2000),
+        Err(Error::Invalid("M6_COMMIT_BUSY"))
+    ));
+    node.service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .release_for_test();
+    lab.pump(2000, 2500);
+    assert_eq!(
+        lab.nodes[1].service_policy(key(), WALL + 2, 2500).unwrap(),
+        Decision::Denied
+    );
+    assert_eq!(
+        lab.nodes[1].policy_frontier(key(), WALL + 2, 2500).unwrap(),
+        vec![second]
+    );
+    assert!(lab.nodes[1].service_resources().unwrap().queued <= QUEUE * 2);
+}
+
+#[test]
+fn independent_members_administer_and_converge_over_authenticated_udp() {
+    let mut lab = enabled();
+    assert!(!lab.nodes[0].trust.member(&lab.nodes[0].id()).unwrap().data);
+    let allow = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Allow,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL + 2,
+            2000,
+        ))
+        .unwrap();
     lab.pump(2000, 3000);
     assert_eq!(
         lab.nodes[1].service_policy(key(), WALL + 3, 3000).unwrap(),
         Decision::Allow(allow)
     );
-    let deny = lab.nodes[1]
-        .publish_policy(
+    let deny = crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Revoke,
@@ -66,7 +187,7 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
             u64::MAX,
             WALL + 3,
             3000,
-        )
+        ))
         .unwrap();
     lab.pump(3000, 4000);
     for n in &mut lab.nodes {
@@ -125,8 +246,8 @@ fn guest_signed_identical_policy_is_rejected_without_admission_or_saved_rows() {
 #[test]
 fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
     let mut lab = enabled();
-    let a = lab.nodes[0]
-        .publish_policy(
+    let a = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Deny,
@@ -135,7 +256,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     let before = lab.nodes[0]
         .service_plane
@@ -150,6 +271,9 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         .record
         .claims
         .sequence;
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].shutdown_service())
+        .unwrap();
     drop(lab.nodes[0].service_plane.take());
     let e = lab.nodes[0].enrollment.as_ref().unwrap();
     let reopened = Plane::open(
@@ -167,8 +291,8 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         lab.nodes[0].service_policy(key(), WALL + 2, 2000).unwrap(),
         Decision::Denied
     );
-    let next = lab.nodes[0]
-        .publish_policy(
+    let next = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Allow,
@@ -177,7 +301,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     let after = lab.nodes[0]
         .service_plane
@@ -209,6 +333,9 @@ fn state_pairing_requires_explicit_initialization_without_reset() {
     );
     lab.nodes[0]
         .enable_service_plane(&dir, true, WALL, 0)
+        .unwrap();
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].shutdown_service())
         .unwrap();
     drop(lab.nodes[0].service_plane.take());
     std::fs::remove_file(dir.join("m6.state")).unwrap();
@@ -267,8 +394,8 @@ fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
         .fail_writes_for_test(&dir.join("m6.state"))
         .unwrap();
     assert!(
-        lab.nodes[0]
-            .publish_policy(
+        crate::runtime::handle()
+            .block_on(lab.nodes[0].publish_policy(
                 Event {
                     key: key(),
                     effect: Effect::Allow,
@@ -277,7 +404,7 @@ fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
                 u64::MAX,
                 WALL + 6,
                 6000
-            )
+            ))
             .is_err()
     );
     assert!(lab.nodes[0].service_policy(key(), WALL + 6, 6000).is_err());
@@ -312,8 +439,8 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     let member = lab.nodes[1].id();
     let service = [0x69; 16];
     let local = [0x73; 16];
-    let epoch = lab.nodes[0]
-        .publish_policy(
+    let epoch = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: Key::guest_epoch(),
                 effect: Effect::Allow,
@@ -322,7 +449,7 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     let forward_key = Key {
         resource_kind: 1,
@@ -340,8 +467,8 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
         action: 1,
         direction: 3,
     };
-    let forward = lab.nodes[0]
-        .publish_policy(
+    let forward = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: forward_key,
                 effect: Effect::Allow,
@@ -350,10 +477,10 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
-    let reverse = lab.nodes[0]
-        .publish_policy(
+    let reverse = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: reverse_key,
                 effect: Effect::Allow,
@@ -362,7 +489,7 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     let mut capabilities = vec![
         Capability {
@@ -395,8 +522,8 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
         byte_budget: 67_108_864,
         capabilities,
     };
-    let id = lab.nodes[0]
-        .publish_guest_grant(grant.clone(), WALL + 900, WALL + 2, 2000)
+    let id = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_grant(grant.clone(), WALL + 900, WALL + 2, 2000))
         .unwrap();
     lab.pump(2000, 3500);
     for node in &mut lab.nodes {
@@ -405,20 +532,23 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
         assert!(!node.trust.members.contains_key(&guest.id()));
     }
     // A different FullMember, not the Grant issuer, may revoke it.
-    lab.nodes[1]
-        .publish_guest_revocation(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_guest_revocation(
             Revocation {
                 target_kind: 1,
                 target: id,
             },
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
     lab.pump(3500, 4500);
     for node in &mut lab.nodes {
         assert!(node.guest_capability(id, 0, WALL + 4, 4500).is_err());
     }
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].shutdown_service())
+        .unwrap();
     drop(lab.nodes[1].service_plane.take());
     let e = lab.nodes[1].enrollment.as_ref().unwrap();
     let fresh = Plane::open(
@@ -439,12 +569,12 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     );
     let mut renewed = grant;
     renewed.nonce = [0x78; 16];
-    let id2 = lab.nodes[0]
-        .publish_guest_grant(renewed, WALL + 900, WALL + 4, 4500)
+    let id2 = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_grant(renewed, WALL + 900, WALL + 4, 4500))
         .unwrap();
     lab.pump(4500, 5500);
-    lab.nodes[1]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_policy(
             Event {
                 key: forward_key,
                 effect: Effect::Revoke,
@@ -453,7 +583,7 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
             u64::MAX,
             WALL + 5,
             5500,
-        )
+        ))
         .unwrap();
     lab.pump(5500, 6500);
     for node in &mut lab.nodes {
@@ -474,15 +604,15 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
     }
     lab.pump(1000, 2000);
     let target = [0x81; 32];
-    lab.nodes[1]
-        .publish_guest_revocation(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_guest_revocation(
             Revocation {
                 target_kind: 1,
                 target,
             },
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 3000);
     let original_issuer = lab.nodes[1].id();
@@ -560,7 +690,12 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
         .unwrap()
         .len();
     assert!(matches!(
-        lab.nodes[0].publish_guest_grant(empty, WALL + 60, WALL + 2, 2000),
+        crate::runtime::handle().block_on(lab.nodes[0].publish_guest_grant(
+            empty,
+            WALL + 60,
+            WALL + 2,
+            2000
+        )),
         Err(Error::Invalid("BAD_GRANT_COUNT"))
     ));
     assert_eq!(
@@ -580,7 +715,13 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
     let mut lab = enabled();
     let p = lab.nodes[0].service_plane.as_mut().unwrap();
     let rows = p.store.rows().unwrap().to_vec();
-    p.store.commit(&rows, true).unwrap();
+    p.store.submit(rows, true).unwrap();
+    crate::runtime::handle().block_on(async {
+        std::future::poll_fn(|cx| p.store.poll_ready(cx))
+            .await
+            .unwrap();
+        p.store.poll().unwrap();
+    });
     assert!(lab.nodes[0].service_resources().unwrap().unavailable);
     assert!(matches!(
         lab.nodes[0].policy_frontier(key(), WALL + 2, 2000),
@@ -591,8 +732,8 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
 #[test]
 fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
     let mut lab = enabled();
-    lab.nodes[0]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Deny,
@@ -601,7 +742,7 @@ fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
             WALL + 3,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 4500);
     for node in &mut lab.nodes {
@@ -631,8 +772,8 @@ fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
 #[test]
 fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_merge() {
     let mut lab = enabled();
-    let a = lab.nodes[0]
-        .publish_policy(
+    let a = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Allow,
@@ -641,10 +782,10 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
-    lab.nodes[1]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Revoke,
@@ -653,7 +794,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
             u64::MAX,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 3500);
     for n in &mut lab.nodes {
@@ -695,8 +836,8 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
         Decision::Denied
     );
     let parents = lab.nodes[0].policy_frontier(key(), WALL + 3, 3750).unwrap();
-    let merged = lab.nodes[0]
-        .publish_policy(
+    let merged = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: key(),
                 effect: Effect::Allow,
@@ -705,7 +846,7 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
             u64::MAX,
             WALL + 3,
             3750,
-        )
+        ))
         .unwrap();
     lab.pump(3750, 4750);
     for n in &mut lab.nodes {
@@ -741,8 +882,8 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
         },
     ];
     delegates.sort();
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -752,13 +893,13 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
     for i in 1..3 {
         let target = lab.nodes[i].id();
-        lab.nodes[i]
-            .publish_service_instance(
+        crate::runtime::handle()
+            .block_on(lab.nodes[i].publish_service_instance(
                 Instance {
                     service,
                     id: [i as u8; 16],
@@ -769,7 +910,7 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
                 },
                 WALL + 2,
                 2500,
-            )
+            ))
             .unwrap();
     }
     lab.pump(2500, 5000);
@@ -794,8 +935,8 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
     }
     drop(lab.nodes.remove(0));
     let target = lab.nodes[0].id();
-    lab.nodes[0]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_instance(
             Instance {
                 service,
                 id: [1; 16],
@@ -806,7 +947,7 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
             },
             WALL + 40,
             40_000,
-        )
+        ))
         .unwrap();
     lab.pump(40_000, 45_000);
     for node in &mut lab.nodes {
@@ -817,6 +958,9 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
             2
         );
     }
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].shutdown_service())
+        .unwrap();
     drop(lab.nodes[0].service_plane.take());
     let e = lab.nodes[0].enrollment.as_ref().unwrap();
     let plane = Plane::open(
@@ -855,8 +999,8 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
     let namespace = [0x63; 16];
     let service = service_id(network, &lab.nodes[0].identity.public(), &namespace);
     let target = lab.nodes[1].id();
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -869,11 +1013,11 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
-    let instance = lab.nodes[1]
-        .publish_service_instance(
+    let instance = crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_service_instance(
             Instance {
                 service,
                 id: [1; 16],
@@ -884,11 +1028,11 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
             },
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     lab.pump(2500, 3500);
-    lab.nodes[0]
-        .withdraw_service_object(5, instance, WALL + 3, 3500)
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].withdraw_service_object(5, instance, WALL + 3, 3500))
         .unwrap();
     lab.pump(3500, 25_000);
     for node in &mut lab.nodes {
@@ -919,8 +1063,8 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         &namespace,
     );
     let target = lab.nodes[1].id();
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -933,11 +1077,11 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
-    lab.nodes[1]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_service_instance(
             Instance {
                 service,
                 id: [1; 16],
@@ -948,12 +1092,12 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
             },
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     lab.pump(2500, 3500);
     let owner = lab.nodes[0].id();
-    lab.nodes[0]
-        .publish_service_definition(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -966,7 +1110,7 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
             WALL + 600,
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
     lab.pump(3500, 15_000);
     assert!(
@@ -1013,8 +1157,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         &lab.nodes[0].identity.public(),
         &namespace,
     );
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -1033,11 +1177,11 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
-    lab.nodes[2]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_service_instance(
             Instance {
                 service,
                 id: [2; 16],
@@ -1048,7 +1192,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             },
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     lab.pump(2500, 3000);
     assert!(
@@ -1077,8 +1221,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         action: 3,
         direction: 1,
     };
-    let deny = lab.nodes[0]
-        .publish_policy(
+    let deny = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: receive,
                 effect: Effect::Deny,
@@ -1087,7 +1231,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             u64::MAX,
             WALL + 3,
             3000,
-        )
+        ))
         .unwrap();
     lab.pump(3000, 3500);
     assert!(
@@ -1107,8 +1251,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .service_tcp_allowed(source, 22, WALL + 3, 3500)
             .unwrap()
     );
-    lab.nodes[0]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: receive,
                 effect: Effect::Allow,
@@ -1117,7 +1261,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             u64::MAX,
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
     lab.pump(3500, 4000);
     let connect = Key {
@@ -1125,8 +1269,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         action: 1,
         ..receive
     };
-    let deny = lab.nodes[0]
-        .publish_policy(
+    let deny = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: connect,
                 effect: Effect::Deny,
@@ -1135,7 +1279,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             u64::MAX,
             WALL + 4,
             4000,
-        )
+        ))
         .unwrap();
     lab.pump(4000, 4500);
     assert!(
@@ -1143,8 +1287,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .service_tcp_allowed(source, 8080, WALL + 4, 4500)
             .unwrap()
     );
-    lab.nodes[0]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: connect,
                 effect: Effect::Allow,
@@ -1153,7 +1297,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             u64::MAX,
             WALL + 4,
             4500,
-        )
+        ))
         .unwrap();
     lab.pump(4500, 5000);
     assert!(
@@ -1175,8 +1319,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .service_tcp_allowed(source, 22, WALL + 40, 40_000)
             .unwrap()
     );
-    lab.nodes[2]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_service_instance(
             Instance {
                 service,
                 id: [2; 16],
@@ -1187,7 +1331,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             },
             WALL + 40,
             40_000,
-        )
+        ))
         .unwrap();
     lab.pump(40_000, 41_000);
     assert!(
@@ -1201,6 +1345,9 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .unwrap()
     );
     let node = &mut lab.nodes[2];
+    crate::runtime::handle()
+        .block_on(node.shutdown_service())
+        .unwrap();
     drop(node.service_plane.take());
     let enrollment = node.enrollment.as_ref().unwrap();
     node.service_plane = Some(
@@ -1254,8 +1401,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         &lab.nodes[0].identity.public(),
         &namespace,
     );
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -1268,11 +1415,11 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
-    lab.nodes[2]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_service_instance(
             Instance {
                 service,
                 id: [2; 16],
@@ -1283,7 +1430,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             },
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     lab.pump(2500, 3000);
     let mut lease = Lease {
@@ -1296,8 +1443,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         policy_head: [9; 32],
         public_bind: false,
     };
-    lab.nodes[0]
-        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 3, 3000)
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_exposure_lease(lease.clone(), WALL + 30, WALL + 3, 3000))
         .unwrap();
     lab.pump(3000, 3500);
     assert!(
@@ -1313,8 +1460,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         action: 1,
         direction: 4,
     };
-    let head = lab.nodes[0]
-        .publish_policy(
+    let head = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: external,
                 effect: Effect::Allow,
@@ -1323,12 +1470,12 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             u64::MAX,
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
     lab.pump(3500, 4000);
     lease.policy_head = head;
-    let object = lab.nodes[0]
-        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 4, 4000)
+    let object = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_exposure_lease(lease.clone(), WALL + 30, WALL + 4, 4000))
         .unwrap();
     lab.pump(4000, 4500);
     let plan = lab.nodes[1]
@@ -1358,15 +1505,15 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     ));
     let mut revoked = [0; 32];
     revoked[..16].copy_from_slice(&lease.id);
-    lab.nodes[2]
-        .publish_guest_revocation(
+    crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_guest_revocation(
             Revocation {
                 target_kind: 3,
                 target: revoked,
             },
             WALL + 4,
             4500,
-        )
+        ))
         .unwrap();
     lab.pump(4500, 5000);
     assert!(
@@ -1375,6 +1522,9 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             .is_err()
     );
     let node = &mut lab.nodes[1];
+    crate::runtime::handle()
+        .block_on(node.shutdown_service())
+        .unwrap();
     drop(node.service_plane.take());
     let e = node.enrollment.as_ref().unwrap();
     node.service_plane = Some(
@@ -1391,8 +1541,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     );
     assert!(node.exposure_plan(lease.id, WALL + 5, 5000).is_err());
     lease.id = [0x62; 16];
-    lab.nodes[0]
-        .publish_exposure_lease(lease.clone(), WALL + 30, WALL + 5, 5000)
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_exposure_lease(lease.clone(), WALL + 30, WALL + 5, 5000))
         .unwrap();
     lab.pump(5000, 5500);
     assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 5, 5500).is_ok());
@@ -1404,8 +1554,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         action: 2,
         direction: 4,
     };
-    let denied = lab.nodes[2]
-        .publish_policy(
+    let denied = crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_policy(
             Event {
                 key: management,
                 effect: Effect::Deny,
@@ -1414,7 +1564,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             u64::MAX,
             WALL + 5,
             5500,
-        )
+        ))
         .unwrap();
     lab.pump(5500, 6000);
     assert!(
@@ -1422,8 +1572,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             .exposure_plan(lease.id, WALL + 6, 6000)
             .is_err()
     );
-    lab.nodes[0]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: management,
                 effect: Effect::Allow,
@@ -1432,7 +1582,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             u64::MAX,
             WALL + 6,
             6000,
-        )
+        ))
         .unwrap();
     lab.pump(6000, 6500);
     assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 6, 6500).is_ok());
@@ -1444,8 +1594,8 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         action: 3,
         direction: 4,
     };
-    lab.nodes[2]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[2].publish_policy(
             Event {
                 key: receive,
                 effect: Effect::Deny,
@@ -1454,7 +1604,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
             u64::MAX,
             WALL + 6,
             6500,
-        )
+        ))
         .unwrap();
     lab.pump(6500, 7000);
     assert!(
@@ -1608,8 +1758,8 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
     let target = lab.nodes[1].id();
     let namespace = [0x91; 16];
     let service = service_id(net, &lab.nodes[0].identity.public(), &namespace);
-    let definition = lab.nodes[0]
-        .publish_service_definition(
+    let definition = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_service_definition(
             Definition {
                 service,
                 namespace,
@@ -1622,11 +1772,11 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             WALL + 600,
             WALL + 2,
             2000,
-        )
+        ))
         .unwrap();
     lab.pump(2000, 2500);
-    lab.nodes[1]
-        .publish_service_instance(
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].publish_service_instance(
             Instance {
                 service,
                 id: [0x92; 16],
@@ -1637,10 +1787,10 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             },
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
-    let epoch = lab.nodes[0]
-        .publish_policy(
+    let epoch = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: Key::guest_epoch(),
                 effect: Effect::Allow,
@@ -1649,7 +1799,7 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             u64::MAX,
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     let key = Key {
         resource_kind: 1,
@@ -1659,8 +1809,8 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
         action: 1,
         direction: 2,
     };
-    let head = lab.nodes[0]
-        .publish_policy(
+    let head = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key,
                 effect: Effect::Allow,
@@ -1669,14 +1819,14 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             u64::MAX,
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     let unrelated = Key {
         resource: [0x93; 16],
         ..key
     };
-    lab.nodes[0]
-        .publish_policy(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: unrelated,
                 effect: Effect::Allow,
@@ -1685,7 +1835,7 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             u64::MAX,
             WALL + 2,
             2500,
-        )
+        ))
         .unwrap();
     let grant = Grant {
         guest_public: guest.public(),
@@ -1705,8 +1855,8 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
             policy_head: head,
         }],
     };
-    let id = lab.nodes[0]
-        .publish_guest_grant(grant, WALL + 60, WALL + 2, 2500)
+    let id = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_grant(grant, WALL + 60, WALL + 2, 2500))
         .unwrap();
     lab.pump(2500, 3500);
     (lab, guest, id, key)
@@ -2045,15 +2195,15 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     );
     assert_eq!(host.total_flows(), 1);
     assert_eq!(host.bindings().len(), 1);
-    lab.nodes[0]
-        .publish_guest_revocation(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_revocation(
             Revocation {
                 target_kind: 1,
                 target: grant,
             },
             wall,
             now,
-        )
+        ))
         .unwrap();
     lab.pump(now, now + 500);
     now += 500;
@@ -2326,8 +2476,8 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         .record;
     let mut descriptor = Grant::decode_body(&old.body, net).unwrap();
     let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
-    let reverse = lab.nodes[0]
-        .publish_policy(
+    let reverse = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: Key {
                     resource_kind: 2,
@@ -2343,17 +2493,17 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
             WALL + 60,
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
-    lab.nodes[0]
-        .publish_guest_revocation(
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_revocation(
             Revocation {
                 target_kind: 1,
                 target: old_grant,
             },
             WALL + 3,
             3500,
-        )
+        ))
         .unwrap();
     descriptor.nonce = [0xa1; 16];
     descriptor.capabilities.push(Capability {
@@ -2366,8 +2516,8 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         policy_head: reverse,
     });
     descriptor.capabilities.sort();
-    let grant = lab.nodes[0]
-        .publish_guest_grant(descriptor, WALL + 60, WALL + 3, 3500)
+    let grant = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_grant(descriptor, WALL + 60, WALL + 3, 3500))
         .unwrap();
     lab.pump(3500, now);
     let grant_bytes = lab.nodes[1]
@@ -2450,9 +2600,16 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         Initial::Accepted(_) => panic!("Cookie must precede Consent admission"),
     };
     for record in [&first, &second] {
-        let Initial::Accepted(accepted) = lab.nodes[1]
-            .guest_initial(peer, &frame(record, retry.cookie), wall, now)
-            .unwrap()
+        let bytes = frame(record, retry.cookie);
+        assert!(matches!(
+            lab.nodes[1].guest_initial(peer, &bytes, wall, now),
+            Err(Error::Invalid("M6_COMMIT_BUSY"))
+        ));
+        crate::runtime::handle()
+            .block_on(lab.nodes[1].flush_service())
+            .unwrap();
+        let Initial::Accepted(accepted) =
+            lab.nodes[1].guest_initial(peer, &bytes, wall, now).unwrap()
         else {
             panic!("Validated Cookie should admit metadata")
         };
@@ -2462,6 +2619,9 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
         Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
     ));
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].shutdown_service())
+        .unwrap();
     lab.nodes[1].service_plane = None;
     let enrollment = lab.nodes[1].enrollment.as_ref().unwrap();
     let reopened = Plane::open(

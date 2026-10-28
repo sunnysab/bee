@@ -4,9 +4,12 @@ pub mod exposure;
 pub mod fixture;
 mod guest;
 pub use guest::runtime::{
-    create_key as create_guest_key, run as run_guest, run_native as run_native_guest,
+    create_key as create_guest_key, run as run_guest, run_async as run_guest_async,
+    run_native as run_native_guest, run_native_async as run_native_guest_async,
 };
 pub mod guest_admission;
+mod output;
+mod persistence;
 pub mod proxy;
 mod registry;
 pub mod runtime;
@@ -40,13 +43,14 @@ use std::{
 };
 
 pub const FEATURE: u64 = 1 << 16;
-const MEMORY_BOUND: usize = 16 * 1024 * 1024;
+pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
 /// Read-only M8 ceiling over the legacy M6 plane; never serialized into the M6 store.
 #[derive(Clone)]
 pub(crate) struct Management {
     state: Arc<management::State>,
     ready: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
 }
 impl Management {
     fn active(&self) -> Result<&management::State> {
@@ -68,6 +72,13 @@ struct Flood {
     row: store::Row,
     targets: VecDeque<NodeId>,
 }
+struct Candidate {
+    policy: policy::State,
+    guests: mesh_core::service::guest::State,
+    registry: mesh_core::service::registry::Registry,
+    exposures: exposure::Table,
+}
+
 pub(crate) struct Plane {
     owner: NodeId,
     policy: policy::State,
@@ -76,8 +87,10 @@ pub(crate) struct Plane {
     registry: mesh_core::service::registry::Registry,
     exposures: exposure::Table,
     local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
-    store: store::Store,
-    journal: Journal,
+    store: persistence::Persistence,
+    pending: Option<Candidate>,
+    incoming: VecDeque<(NodeId, Record, Option<Ticket>)>,
+    deferred: VecDeque<([u8; 32], Vec<NodeId>, Option<NodeId>)>,
     sequence: Range<u64>,
     queue: VecDeque<Flood>,
     input: Bucket,
@@ -92,10 +105,21 @@ pub struct Resources {
     pub policy_events: usize,
     pub unavailable: bool,
     pub healthy: bool,
+    pub pending: bool,
     pub queued: usize,
     pub sent: u64,
 }
 impl Plane {
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.store.busy() && !self.incoming.is_empty() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        self.store.poll_ready(cx)
+    }
+
     fn open(
         path: &Path,
         members: &Members,
@@ -128,7 +152,7 @@ impl Plane {
         if !initialize && existing != (true, true) {
             return Err(Error::Invalid("M6_STATE_REQUIRED"));
         }
-        let journal = Journal::open(&seq, network, owner)?;
+        let mut journal = Journal::open(&seq, network, owner)?;
         if journal.was_created() != initialize {
             return Err(Error::Invalid("M6_STATE_PAIR_MISMATCH"));
         }
@@ -205,6 +229,8 @@ impl Plane {
             now,
         )?;
         let exposures = exposure::Table::restore(network, exposure_rows, members, wall, now)?;
+        let sequence = journal.reserve(64)?;
+        let store = persistence::Persistence::new(store, journal)?;
         Ok(Self {
             owner,
             policy,
@@ -214,8 +240,10 @@ impl Plane {
             exposures,
             local_instances: Default::default(),
             store,
-            journal,
-            sequence: 0..0,
+            pending: None,
+            incoming: VecDeque::new(),
+            deferred: VecDeque::new(),
+            sequence,
             queue: VecDeque::new(),
             input: Bucket::new(32, 32),
             output: Bucket::new(32, 32),
@@ -237,8 +265,12 @@ impl Plane {
         version: Arc<AtomicU64>,
     ) {
         self.guests
-            .set_management_limit(state.clone(), ready.clone(), version);
-        self.management = Some(Management { state, ready });
+            .set_management_limit(state.clone(), ready.clone(), version.clone());
+        self.management = Some(Management {
+            state,
+            ready,
+            version,
+        });
     }
     fn persist_all(
         &mut self,
@@ -259,6 +291,7 @@ impl Plane {
         registry: mesh_core::service::registry::Registry,
         exposures: exposure::Table,
     ) -> Result<()> {
+        self.store.ensure_healthy()?;
         let mut rows: Vec<_> = policy
             .snapshot()
             .into_iter()
@@ -289,17 +322,71 @@ impl Plane {
                 }),
         );
         rows.extend(exposures.snapshot());
-        self.store.commit(
-            &rows,
-            policy.unavailable() || guests.unavailable() || registry.unavailable(),
-        )?;
-        self.policy = policy;
-        self.guests = guests;
-        self.registry = registry;
-        self.exposures = exposures;
+        let unavailable = policy.unavailable() || guests.unavailable() || registry.unavailable();
+        if rows == self.store.rows()? && unavailable == self.store.unavailable()? {
+            self.policy = policy;
+            self.guests = guests;
+            self.registry = registry;
+            self.exposures = exposures;
+            return Ok(());
+        }
+        self.store.submit(rows, unavailable)?;
+        self.pending = Some(Candidate {
+            policy,
+            guests,
+            registry,
+            exposures,
+        });
         Ok(())
     }
+
+    fn complete(&mut self) -> Result<()> {
+        let completed = match self.store.poll() {
+            Ok(completed) => completed,
+            Err(error) => {
+                self.pending = None;
+                self.deferred.clear();
+                self.incoming.clear();
+                return Err(error);
+            }
+        };
+        match completed {
+            Some(persistence::Completion::Committed) => {
+                let candidate = self
+                    .pending
+                    .take()
+                    .ok_or(Error::Invalid("M6_COMMIT_CONTEXT"))?;
+                self.policy = candidate.policy;
+                self.guests = candidate.guests;
+                self.registry = candidate.registry;
+                self.exposures = candidate.exposures;
+                if let Some(limit) = &self.management {
+                    self.guests.set_management_limit(
+                        limit.state.clone(),
+                        limit.ready.clone(),
+                        limit.version.clone(),
+                    );
+                }
+                for (id, peers, skip) in std::mem::take(&mut self.deferred) {
+                    self.enqueue(id, &peers, skip)?;
+                }
+            }
+            Some(persistence::Completion::Reserved(sequence)) => self.sequence = sequence,
+            None => {}
+        }
+        Ok(())
+    }
+
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.advance_state(wall, now)?;
+        if !self.incoming.is_empty() {
+            return Err(Error::Invalid("M6_COMMIT_BUSY"));
+        }
+        Ok(())
+    }
+
+    fn advance_state(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.complete()?;
         self.store.ensure_healthy()?;
         if self.store.unavailable()? {
             return Err(Error::Invalid("M6_STATE_UNAVAILABLE"));
@@ -324,7 +411,7 @@ impl Plane {
             self.registry = registry;
             self.exposures = exposures;
         }
-        Ok(())
+        self.store.ensure_healthy()
     }
     fn accept(
         &mut self,
@@ -334,7 +421,7 @@ impl Plane {
         wall: u64,
         now: u64,
     ) -> Result<Apply> {
-        self.advance(wall, now)?;
+        self.advance_state(wall, now)?;
         self.governance(&r, wall)?;
         if !self.input.take(1, now) {
             return Err(Error::Invalid("M6_RECORD_RATE_LIMITED"));
@@ -530,9 +617,11 @@ impl Plane {
         wall: u64,
         now: u64,
     ) -> Result<Record> {
+        self.store.ensure_healthy()?;
         let member = members.get(&identity.id(), wall, now)?;
         if self.sequence.is_empty() {
-            self.sequence = self.journal.reserve(64)?;
+            self.store.reserve(64)?;
+            return Err(Error::Invalid("M6_COMMIT_BUSY"));
         }
         let sequence = self
             .sequence
@@ -575,6 +664,14 @@ impl Plane {
         Ok(r)
     }
     fn enqueue(&mut self, id: [u8; 32], peers: &[NodeId], skip: Option<NodeId>) -> Result<()> {
+        if self.store.busy() {
+            if self.queue.len() + self.deferred.len() < QUEUE
+                && !self.deferred.iter().any(|(known, _, _)| *known == id)
+            {
+                self.deferred.push_back((id, peers.to_vec(), skip));
+            }
+            return Ok(());
+        }
         if self
             .queue
             .iter()
@@ -684,8 +781,12 @@ impl Plane {
                 || self.guests.unavailable()
                 || self.registry.unavailable()
                 || self.store.unavailable().unwrap_or(true),
-            healthy: self.store.ensure_healthy().is_ok(),
-            queued: self.queue.len(),
+            healthy: match self.store.ensure_healthy() {
+                Ok(()) | Err(Error::Invalid("M6_COMMIT_BUSY")) => true,
+                Err(_) => false,
+            },
+            pending: self.store.busy() || !self.incoming.is_empty(),
+            queued: self.queue.len() + self.deferred.len() + self.incoming.len(),
             sent: self.sent,
         }
     }
@@ -735,6 +836,64 @@ impl Node {
             .request_refresh();
         Ok(())
     }
+    async fn service_write<T>(
+        &mut self,
+        wall: u64,
+        now: u64,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            self.flush_service().await?;
+            match self.service_advance(wall, now) {
+                Ok(()) => {}
+                Err(Error::Invalid("M6_COMMIT_BUSY")) => {}
+                Err(error) => return Err(error),
+            }
+            if !self.service_pending() {
+                break;
+            }
+        }
+        if let Some(plane) = &mut self.service_plane
+            && plane.sequence.is_empty()
+        {
+            plane.store.reserve(64)?;
+            self.flush_service().await?;
+        }
+        let result = operation(self);
+        self.flush_service().await?;
+        result
+    }
+
+    pub fn service_pending(&self) -> bool {
+        self.service_plane
+            .as_ref()
+            .is_some_and(|plane| plane.store.busy() || !plane.incoming.is_empty())
+    }
+
+    /// Waits for already-submitted service writes. Success is a durable acknowledgement,
+    /// not merely admission to the bounded worker queue.
+    pub async fn flush_service(&mut self) -> Result<()> {
+        let Some(plane) = &mut self.service_plane else {
+            return Ok(());
+        };
+        loop {
+            plane.complete()?;
+            if !plane.store.busy() {
+                return plane.store.ensure_healthy();
+            }
+            std::future::poll_fn(|cx| plane.store.poll_ready(cx)).await?;
+        }
+    }
+
+    pub async fn shutdown_service(&mut self) -> Result<()> {
+        let flushed = self.flush_service().await;
+        let closed = match &mut self.service_plane {
+            Some(plane) => plane.store.shutdown().await,
+            None => Ok(()),
+        };
+        flushed.and(closed)
+    }
+
     pub fn service_resources(&self) -> Option<Resources> {
         self.service_plane.as_ref().map(Plane::resources)
     }
@@ -754,8 +913,22 @@ impl Node {
             .copied()
             .collect()
     }
-    /// Publishes a local member's policy only after its complete candidate is fsynced.
-    pub fn publish_policy(
+    /// Publishes only after durable completion. The packet loop uses the private
+    /// submission seam so it can keep processing I/O while this write is in flight.
+    pub async fn publish_policy(
+        &mut self,
+        event: Event,
+        expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_policy(event, expires, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_policy(
         &mut self,
         event: Event,
         expires: u64,
@@ -821,13 +994,46 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_member_lease(ingress, now, false)?;
-        let peers = self.service_peers(wall, now);
         let r = Record::decode(bytes)?;
         if r.claims.kind == Kind::GuestConsent {
             return Err(Error::Invalid("GUEST_CONSENT_NOT_GOSSIP"));
         }
-        let id = r.id()?;
         let ticket = proof.map(Ticket::decode).transpose()?;
+        let p = self
+            .service_plane
+            .as_mut()
+            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+        if p.store.busy() || !p.incoming.is_empty() {
+            if p.incoming.len() >= QUEUE {
+                return Err(Error::Invalid("M6_RECEIVE_QUEUE_FULL"));
+            }
+            p.incoming.push_back((ingress, r, ticket));
+            return Ok(());
+        }
+        match self.accept_service_record(ingress, r.clone(), ticket.clone(), wall, now) {
+            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                self.service_plane
+                    .as_mut()
+                    .expect("checked service")
+                    .incoming
+                    .push_back((ingress, r, ticket));
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn accept_service_record(
+        &mut self,
+        ingress: NodeId,
+        r: Record,
+        ticket: Option<Ticket>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_member_lease(ingress, now, false)?;
+        let peers = self.service_peers(wall, now);
+        let id = r.id()?;
         let e = self
             .enrollment
             .as_ref()
@@ -844,7 +1050,30 @@ impl Node {
     }
     pub(crate) fn service_advance(&mut self, wall: u64, now: u64) -> Result<()> {
         if let Some(p) = self.service_plane.as_mut() {
-            p.advance(wall, now)?;
+            p.advance_state(wall, now)?;
+        } else {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            let plane = self.service_plane.as_mut().expect("checked service");
+            if plane.store.busy() {
+                break;
+            }
+            let Some((ingress, record, ticket)) = plane.incoming.pop_front() else {
+                break;
+            };
+            match self.accept_service_record(ingress, record.clone(), ticket.clone(), wall, now) {
+                Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                    self.service_plane
+                        .as_mut()
+                        .expect("checked service")
+                        .incoming
+                        .push_front((ingress, record, ticket));
+                    break;
+                }
+                Err(error) => self.record_drop(error),
+                Ok(()) => {}
+            }
         }
         Ok(())
     }
@@ -862,7 +1091,13 @@ impl Node {
             .as_ref()
             .expect("enabled requires enrollment");
         p.refresh_negatives(&self.identity, &e.members, &peers, wall, now)?;
+        if p.store.busy() {
+            return Ok(());
+        }
         p.refresh_instances(&self.identity, &e.members, &peers, wall, now)?;
+        if p.store.busy() {
+            return Ok(());
+        }
         if now >= p.next_entropy {
             p.next_entropy = now.saturating_add(200);
             let rows = p.store.rows()?;

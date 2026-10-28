@@ -28,6 +28,7 @@ fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
 }
 pub(in crate::service) struct Member {
     host: Host,
+    reading: bool,
     tun: Tun,
     pid: u32,
     inode: u64,
@@ -53,6 +54,7 @@ impl Member {
         let host = Host::bind(bind, path, node.trust.network, node.id(), initialize)?;
         Ok(Self {
             host,
+            reading: false,
             tun: Tun::open_in_owned_namespace(pid, inode, "m6guest0")?,
             pid,
             inode,
@@ -61,12 +63,30 @@ impl Member {
             networks: BTreeMap::new(),
         })
     }
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.reading {
+            return std::task::Poll::Pending;
+        }
+        let mut readiness = crate::runtime::Readiness::default();
+        readiness.add(self.host.poll_ready(cx));
+        readiness.add(self.tun.poll_ready(cx));
+        readiness.finish()
+    }
+
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        self.reading = false;
         let started = Instant::now();
         self.host.poll(node, wall, now)?;
-        if node.management_pending() {
+        if node.management_pending() || node.service_pending() {
+            for proxy in self.proxies.values() {
+                proxy.pause();
+            }
             return Ok(());
         }
+        self.reading = true;
         let bindings = self.host.bindings();
         let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
         let retired: Vec<_> = self

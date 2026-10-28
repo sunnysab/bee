@@ -67,6 +67,9 @@ mod native;
 mod neighbor_tests;
 #[cfg(target_os = "linux")]
 pub mod permit;
+mod runtime;
+#[cfg(test)]
+mod runtime_tests;
 #[cfg(target_os = "linux")]
 pub mod service;
 #[cfg(test)]
@@ -382,7 +385,7 @@ pub struct Node {
     cookies: CookieKeys,
     cookie_rotated: u64,
     label_rates: BTreeMap<u16, Bucket>,
-    sockets: Vec<UdpSocket>,
+    sockets: Vec<runtime::Io<UdpSocket>>,
     tcp: BTreeMap<(usize, SocketAddr), (NodeId, tcp::Carrier)>,
     tcp_only: bool,
     scope: NetScope,
@@ -560,7 +563,7 @@ impl Node {
                 _ => UdpSocket::bind(address)?,
             };
             socket.set_nonblocking(true)?;
-            sockets.push(socket);
+            sockets.push(socket.into());
         }
         Ok(Self {
             management_view: None,
@@ -763,7 +766,7 @@ impl Node {
     ) -> Result<usize> {
         self.check_native()?;
         let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
-        let result = {
+        let result = socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &self.native {
                 native::send_udp(permit, socket, peer, address, bytes)
@@ -775,7 +778,7 @@ impl Node {
                 let _ = peer;
                 socket.send_to(bytes, address).map_err(Into::into)
             }
-        };
+        });
         if result.is_err() {
             self.check_native()?;
         }
@@ -785,7 +788,7 @@ impl Node {
     fn recv_udp_checked(&mut self, index: usize, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.check_native()?;
         let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
-        let result = {
+        let result = socket.try_core(tokio::io::Interest::READABLE, |socket| {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &self.native {
                 native::recv_udp(permit, socket, buffer)
@@ -796,7 +799,7 @@ impl Node {
             {
                 socket.recv_from(buffer).map_err(Into::into)
             }
-        };
+        });
         if result.is_err() {
             self.check_native()?;
         }
@@ -2903,6 +2906,32 @@ impl Node {
         }
     }
 
+    /// Waits for transport I/O without processing packets. The caller also schedules
+    /// protocol maintenance deadlines and samples both clocks after this wait.
+    pub async fn ready(&mut self) -> Result<()> {
+        std::future::poll_fn(|cx| self.poll_ready(cx)).await
+    }
+
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<()>> {
+        let mut readiness = runtime::Readiness::default();
+        #[cfg(target_os = "linux")]
+        if let Some(plane) = &mut self.service_plane {
+            readiness.add(plane.poll_ready(cx));
+        }
+        if !self.tcp_only {
+            for socket in &mut self.sockets {
+                readiness.add(socket.poll_read_ready(cx));
+            }
+        }
+        for (_, carrier) in self.tcp.values_mut() {
+            readiness.add(carrier.poll_ready(cx));
+        }
+        readiness.finish().map(|result| result.map_err(Into::into))
+    }
+
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
         self.native_operation(|node| node.poll_active(wall, now))
@@ -2914,9 +2943,12 @@ impl Node {
         self.check_native_sockets()?;
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
+        // shortcut: M5 durable floors still commit inline; isolate them before latency-sensitive deployment.
         self.enrollment_tick(wall, now)?;
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.service_advance(wall, now) {
+        if let Err(error) = self.service_advance(wall, now)
+            && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
+        {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
@@ -3041,7 +3073,9 @@ impl Node {
         }
         self.maintain(wall, now)?;
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.service_tick(wall, now) {
+        if let Err(error) = self.service_tick(wall, now)
+            && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
+        {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }

@@ -5,13 +5,13 @@ use mesh_core::{NodeId, identity::Identity, membership::Ticket};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Read},
     net::{SocketAddr, TcpListener},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::mpsc;
 const MAX_JSON: usize = 64 * 1024;
 fn bad() -> Error {
     Error::Invalid("BAD_M6_CONFIG_OR_COMMAND")
@@ -76,10 +76,15 @@ pub(super) fn wall() -> Result<u64> {
         .as_secs())
 }
 pub(super) fn emit(value: Value) -> Result<()> {
-    println!("{value}");
-    std::io::stdout().flush()?;
-    Ok(())
+    super::output::emit(value)
 }
+fn respond(result: Result<Value>) -> Result<()> {
+    match result {
+        Ok(value) => emit(value),
+        Err(error) => emit(json!({"event":"command_error","reason":error.to_string()})),
+    }
+}
+
 fn body(v: &Value) -> Result<Vec<u8>> {
     let h = text(v, "body")?;
     if h.len() > 1250
@@ -97,7 +102,7 @@ fn body(v: &Value) -> Result<Vec<u8>> {
 }
 
 pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
-    let (tx, rx) = mpsc::sync_channel(16);
+    let (tx, rx) = mpsc::channel(16);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut input = stdin.lock();
@@ -109,15 +114,15 @@ pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
                 .read_until(b'\n', &mut b)
             {
                 Ok(0) | Err(_) => {
-                    let _ = tx.send(None);
+                    let _ = tx.blocking_send(None);
                     break;
                 }
                 Ok(_) if b.len() > MAX_JSON => {
-                    let _ = tx.send(None);
+                    let _ = tx.blocking_send(None);
                     break;
                 }
                 Ok(_) => {
-                    if tx.send(Some(b)).is_err() {
+                    if tx.blocking_send(Some(b)).is_err() {
                         break;
                     }
                 }
@@ -127,6 +132,21 @@ pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
     rx
 }
 
+/// Wait for readiness, a command, or maintenance. A received command is retained
+/// until the next bounded command batch; cancelling this wait never drops bytes.
+pub(super) async fn wait(
+    commands: &mut mpsc::Receiver<Option<Vec<u8>>>,
+    commands_enabled: bool,
+    delay: Duration,
+    poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>>,
+) -> Result<Option<Option<Vec<u8>>>> {
+    tokio::select! {
+        command = commands.recv(), if commands_enabled => Ok(Some(command.flatten())),
+        ready = std::future::poll_fn(poll) => { ready?; Ok(None) },
+        _ = tokio::time::sleep(delay) => Ok(None),
+    }
+}
+
 struct ManagedProxy {
     family6: bool,
     proxy: super::tcp::Proxy,
@@ -134,7 +154,8 @@ struct ManagedProxy {
 }
 impl ManagedProxy {
     fn apply(&mut self, plan: super::proxy::Plan, deadline: Instant) {
-        let outcome = if plan == self.plan {
+        let outcome = if plan.listen == self.plan.listen && plan.backends == self.plan.backends {
+            // The new plan is already authorized; a new allow head need not reset a pinned flow.
             self.proxy
                 .renew(deadline)
                 .or_else(|_| self.proxy.authorize(plan.backends.clone(), deadline))
@@ -158,6 +179,7 @@ fn maintain_proxies(
             Ok(plan) if !plan.backends.is_empty() => {
                 managed.apply(plan, Instant::now() + Duration::from_secs(2));
             }
+            Err(Error::Invalid("M6_COMMIT_BUSY")) => managed.proxy.pause(),
             _ => managed.proxy.disable(),
         }
     }
@@ -205,15 +227,33 @@ fn maintain_exposures(
             entry.plan = plan;
             Ok(())
         })();
-        if valid.is_ok() {
-            entries.insert(id, entry);
-        } else {
-            entry.proxy.cancel();
-            retired.push(entry);
+        match valid {
+            Ok(()) => {
+                entries.insert(id, entry);
+            }
+            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                entry.proxy.pause();
+                entries.insert(id, entry);
+            }
+            Err(_) => {
+                entry.proxy.cancel();
+                retired.push(entry);
+            }
         }
     }
-    // All invalid listeners are signalled before any potentially blocking thread join.
     drop(retired);
+}
+
+fn pause_proxies(
+    proxies: &std::collections::BTreeMap<[u8; 16], ManagedProxy>,
+    exposures: &std::collections::BTreeMap<[u8; 16], ManagedExposure>,
+) {
+    for proxy in proxies.values() {
+        proxy.proxy.pause();
+    }
+    for exposure in exposures.values() {
+        exposure.proxy.pause();
+    }
 }
 
 /// The config `scope` must match the entry exactly, so a mislabelled config can never fall back
@@ -256,9 +296,9 @@ fn exposure_proxy(
         return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;
-    crate::tun::in_owned_namespace(pid, inode, move || {
-        Ok(super::tcp::Proxy::start(listener, limits)?)
-    })
+    Ok(super::tcp::Proxy::start_owned(
+        listener, limits, pid, inode,
+    )?)
 }
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
@@ -545,12 +585,24 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
 }
 
 pub fn run(config_path: &Path) -> Result<()> {
-    serve(config_path, None)
+    crate::runtime::handle().block_on(run_async(config_path))
+}
+
+pub async fn run_async(config_path: &Path) -> Result<()> {
+    let result = serve(config_path, None).await;
+    let flushed = super::output::flush().await;
+    result.and(flushed)
 }
 
 /// Explicit native entry: same member behaviour, but the transport needs one host permit.
 pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
-    serve(config_path, Some(permit_path))
+    crate::runtime::handle().block_on(run_native_async(config_path, permit_path))
+}
+
+pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<()> {
+    let result = serve(config_path, Some(permit_path)).await;
+    let flushed = super::output::flush().await;
+    result.and(flushed)
 }
 
 fn management_config(
@@ -609,7 +661,7 @@ fn statistics_config(value: Option<&Value>) -> Result<(&str, Option<&str>)> {
     }
 }
 
-fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
+async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
     keys(
@@ -810,7 +862,9 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
     )?;
-    let rx = commands();
+    let mut rx = commands();
+    let mut queued_command = None;
+    let mut deferred_response = None;
     let start = Instant::now();
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
@@ -831,7 +885,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             }
         },
     };
-    let result = (|| -> Result<()> {
+    let result: Result<()> = async {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
@@ -841,6 +895,10 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
             node.poll(wall, now)?;
+            if node.management_pending() || node.service_pending() {
+                pause_proxies(&proxies, &exposures);
+                next_proxy_refresh = now;
+            }
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
                 let _ = emit(event);
@@ -859,20 +917,27 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 emit(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
             }
 
-            if now >= next_proxy_refresh {
+            if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
                 maintain_proxies(&mut node, &mut proxies, wall, now);
                 maintain_exposures(&mut node, &mut exposures, wall, now);
                 next_proxy_refresh = now.saturating_add(100);
             }
 
+            if !node.service_pending()
+                && let Some(response) = deferred_response.take()
+            {
+                let durable = node.service_plane.as_ref().map(|plane| plane.store.ensure_healthy()).unwrap_or(Ok(()));
+                respond(durable.and(response))?;
+            }
             for _ in 0..16 {
-                let bytes = match rx.try_recv() {
+                if node.service_pending() || deferred_response.is_some() { break; }
+                let bytes = match queued_command.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                     Ok(Some(b)) => b,
                     Ok(None) => {
                         stop = true;
                         break;
                     }
-                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(_) => {
                         stop = true;
                         break;
@@ -929,9 +994,9 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         node.disconnect_mesh(peer,wall,now)?;
                         Ok(json!({"event":"disconnected","peer":hex(&peer)}))
                     },
-                    "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.publish_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
-                    "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.publish_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
-                    "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.publish_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
+                    "definition"=>{keys(&v,&["op","body","expires"])?;let d=mesh_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.submit_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
+                    "instance"=>{keys(&v,&["op","body"])?;let i=mesh_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.submit_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
+                    "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.submit_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
                     "candidates"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let list=node.service_candidates(service,wall,now)?;Ok(json!({"event":"candidates","items":list.iter().map(|c|json!({"node":hex(&c.target),"port":c.port,"definition":hex(&c.definition),"instance":hex(&c.instance)})).collect::<Vec<_>>()}))},
                     "proxy"=>{
                         keys(&v,&["op","service","ipv6"])?;
@@ -942,7 +1007,7 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         let listen=plan.listen;
                         let proxy=crate::tun::in_owned_namespace(pid,inode,move || {
                             let listener=TcpListener::bind(listen)?;
-                            Ok(super::tcp::Proxy::start(listener,super::tcp::Limits::default())?)
+                            Ok(super::tcp::Proxy::start_owned(listener,super::tcp::Limits::default(),pid,inode)?)
                         })?;
                         if !plan.backends.is_empty(){proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2))?;}
                         proxies.insert(service,ManagedProxy {family6,proxy,plan});
@@ -955,12 +1020,12 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         Ok(json!({"event":"proxy_status","active":s.active,"bytes":s.bytes,"accepted":s.accepted,"rejected":s.rejected,"selections":s.backend_selections,"healthy":s.healthy_backends,"backends":s.backends.iter().map(|b|json!({"addr":b.addr,"healthy":b.healthy,"selected":b.selected})).collect::<Vec<_>>()}))
                     }
                     "guest_resource"=>{keys(&v,&["op","guest","local_service"])?;let resource=mesh_core::service::grant::guest_service_id(node.trust.network,&decode::<32>(text(&v,"guest")?)?,&decode::<16>(text(&v,"local_service")?)?);Ok(json!({"event":"guest_resource","id":hex(&resource)}))}
-                    "guest_grant"=>{keys(&v,&["op","body","expires"])?;let grant=mesh_core::service::grant::Grant::decode_body(&body(&v)?,node.trust.network)?;let id=node.publish_guest_grant(grant,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"guest_grant","id":hex(&id)}))}
+                    "guest_grant"=>{keys(&v,&["op","body","expires"])?;let grant=mesh_core::service::grant::Grant::decode_body(&body(&v)?,node.trust.network)?;let id=node.submit_guest_grant(grant,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"guest_grant","id":hex(&id)}))}
                     "guest_bundle"=>{keys(&v,&["op","grant","index"])?;let bundle=node.guest_bundle(decode::<32>(text(&v,"grant")?)?,usize::try_from(number(&v,"index")?).map_err(|_|bad())?,wall,now)?;Ok(json!({"event":"guest_bundle","bundle":bundle}))}
                     "guest_status"=>{keys(&v,&["op"])?;Ok(guest.as_ref().map(|g|g.status()).unwrap_or_else(||json!({"event":"guest_host_status","enabled":false,"bindings":[]})))}
-                    "exposure_lease"=>{keys(&v,&["op","body","expires"])?;let lease=mesh_core::service::exposure::Lease::decode_body(&body(&v)?)?;let id=node.publish_exposure_lease(lease,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"exposure_lease","id":hex(&id)}))}
-                    "withdraw"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.withdraw_service_object(kind,decode::<32>(text(&v,"target")?)?,wall,now)?;Ok(json!({"event":"withdrawn","id":hex(&id)}))}
-                    "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.publish_guest_revocation(mesh_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
+                    "exposure_lease"=>{keys(&v,&["op","body","expires"])?;let lease=mesh_core::service::exposure::Lease::decode_body(&body(&v)?)?;let id=node.submit_exposure_lease(lease,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"exposure_lease","id":hex(&id)}))}
+                    "withdraw"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.submit_service_withdrawal(kind,decode::<32>(text(&v,"target")?)?,wall,now)?;Ok(json!({"event":"withdrawn","id":hex(&id)}))}
+                    "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.submit_guest_revocation(mesh_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
                     "expose"=>{
                         keys(&v,&["op","exposure"])?;
                         if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
@@ -979,20 +1044,40 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
                 }
             });
-                match command {
-                    Ok(value) => emit(value)?,
-                    Err(error) => {
-                        emit(json!({"event":"command_error","reason":error.to_string()}))?
-                    }
+                if node.management_pending() || node.service_pending() {
+                    pause_proxies(&proxies, &exposures);
+                    next_proxy_refresh = now;
                 }
+                if node.service_pending() {
+                    if matches!(&command, Err(Error::Invalid("M6_COMMIT_BUSY"))) {
+                        queued_command = Some(Some(bytes));
+                    } else {
+                        deferred_response = Some(command);
+                    }
+                    break;
+                }
+                respond(command)?;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if stop { break; }
+            let next_command = wait(&mut rx, queued_command.is_none() && deferred_response.is_none() && !node.service_pending(), bridge.maintenance_delay(), |cx| {
+                let mut readiness = crate::runtime::Readiness::default();
+                readiness.add(node.poll_ready(cx).map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))));
+                readiness.add(bridge.poll_ready(cx));
+                if let Some(transport) = &mut transport {
+                    readiness.add(transport.poll_ready(cx));
+                }
+                if let Some(guest) = &mut guest {
+                    readiness.add(guest.poll_ready(cx));
+                }
+                readiness.finish()
+            }).await?;
+            if next_command.is_some() { queued_command = next_command; }
         }
         Ok(())
-    })();
+    }.await;
     if let Some(transport) = &mut transport {
-        transport.close();
-        // Retire native Node state only after every owned connect result and thread is gone.
+        transport.close_async().await;
+        // Retire native Node state only after every owned connect result and task is gone.
         let _ = node.poll(
             wall().unwrap_or(initial),
             start.elapsed().as_millis() as u64,
@@ -1007,8 +1092,15 @@ fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         entry.proxy.cancel();
     }
     drop(exposures);
+    let service_cleanup = node.shutdown_service().await;
+    if let Some(response) = deferred_response
+        && service_cleanup.is_ok()
+    {
+        respond(response)?;
+    }
     result?;
     guest_cleanup?;
+    service_cleanup?;
     emit(
         json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     )
@@ -1332,6 +1424,53 @@ mod tests {
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
     }
+    #[test]
+    fn a_revalidated_allow_head_renews_the_same_pinned_backend() {
+        use std::{io::Write, net::TcpStream};
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = backend.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default())
+            .unwrap();
+        let plan = super::super::proxy::Plan {
+            listen: address,
+            backends: vec![target],
+            policy_head: Some([1; 32]),
+        };
+        proxy
+            .authorize(
+                plan.backends.clone(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        client.write_all(b"before").unwrap();
+        for _ in 0..100 {
+            if proxy.stats().backend_selections == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(proxy.stats().backends[0].selected, 1);
+        proxy.pause();
+        let mut managed = ManagedProxy {
+            family6: false,
+            proxy,
+            plan: plan.clone(),
+        };
+        let mut refreshed = plan;
+        refreshed.policy_head = Some([2; 32]);
+        managed.apply(refreshed.clone(), Instant::now() + Duration::from_secs(3));
+        assert_eq!(managed.plan, refreshed);
+        assert_eq!(
+            managed.proxy.stats().backends[0].selected,
+            1,
+            "renew must not replace the backend generation"
+        );
+        assert_eq!(managed.proxy.stats().active, 1);
+    }
+
     #[test]
     fn rejected_reauthorization_cannot_renew_the_old_backend_table() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1,6 +1,6 @@
 //! A separate same-binary Guest role: private per-cap crypto, never an ordinary Member Node.
 use super::super::{
-    runtime::{commands, decode, emit, hex, keys, number, protected, text, wall},
+    runtime::{commands, decode, emit, hex, keys, number, protected, text, wait, wall},
     tcp,
 };
 use super::{bundle::Proof, mapping, network::Network};
@@ -253,9 +253,16 @@ pub fn create_key(network: &str, file: &Path) -> Result<()> {
         return Err(bad());
     }
     let identity = identity::create(file)?;
-    emit(
-        json!({"event":"guest_key","public":hex(&identity.public()),"guest":hex(&guest_id(network,&identity.public())),"authority_private_exported":false}),
-    )
+    // This one-shot CLI has no packet loop; finish stdout before the process exits.
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
+        "{}",
+        json!({"event":"guest_key","public":hex(&identity.public()),"guest":hex(&guest_id(network,&identity.public())),"authority_private_exported":false})
+    )?;
+    stdout.flush()?;
+    Ok(())
 }
 fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
     if !native {
@@ -274,15 +281,28 @@ fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
 }
 
 pub fn run(path: &Path) -> Result<()> {
-    run_inner(path, None)
+    crate::runtime::handle().block_on(run_async(path))
+}
+
+pub async fn run_async(path: &Path) -> Result<()> {
+    let result = run_inner(path, None).await;
+    let flushed = super::super::output::flush().await;
+    result.and(flushed)
 }
 
 #[cfg(target_os = "linux")]
 pub fn run_native(path: &Path, permit_path: &Path) -> Result<()> {
-    run_inner(path, Some(permit_path))
+    crate::runtime::handle().block_on(run_native_async(path, permit_path))
 }
 
-fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
+#[cfg(target_os = "linux")]
+pub async fn run_native_async(path: &Path, permit_path: &Path) -> Result<()> {
+    let result = run_inner(path, Some(permit_path)).await;
+    let flushed = super::super::output::flush().await;
+    result.and(flushed)
+}
+
+async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg: Value = serde_json::from_slice(&protected(path, 64 * 1024)?).map_err(|_| bad())?;
     keys(
         &cfg,
@@ -348,7 +368,7 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let mut indices = BTreeSet::new();
     let mut current = None;
     for value in values {
-        let result = (|| -> Result<Cap> {
+        let result: Result<Cap> = async {
             let source = cap_source(value, permit_path.is_some())?;
             let mut proof = Proof::read(
                 value.get("bundle").ok_or_else(bad)?,
@@ -419,8 +439,8 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             let peer = ctx.member_id();
             let connect_now = start.elapsed().as_millis() as u64;
             // Bounded setup runs off-thread so live caps keep their original deadlines.
-            let (network, io) = std::thread::scope(|scope| -> Result<(Network, Carrier)> {
-                let connecting = scope.spawn(move || -> Result<(Network, Carrier)> {
+            let connecting =
+                crate::runtime::handle().spawn_blocking(move || -> Result<(Network, Carrier)> {
                     let network = Network::open(pid, inode, mapping, Endpoint::Guest)?;
                     #[cfg(target_os = "linux")]
                     if let Some(permit) = connecting_permit {
@@ -446,6 +466,7 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     let socket = TcpStream::connect_timeout(&endpoint, Duration::from_secs(2))?;
                     Ok((network, Carrier::Lab(Framed::guest(socket, connect_now)?)))
                 });
+            let progress: Result<()> = async {
                 while !connecting.is_finished() {
                     let now = start.elapsed().as_millis() as u64;
                     let wall = wall()?;
@@ -464,12 +485,17 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         }
                         Ok(true)
                     })?;
-                    std::thread::sleep(Duration::from_millis(1));
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                connecting
-                    .join()
-                    .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?
-            })?;
+                Ok(())
+            }
+            .await;
+            // Await even after a live cap fails, so setup cannot leave a namespace job behind.
+            let connected = connecting
+                .await
+                .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?;
+            progress?;
+            let (network, io) = connected?;
             let now = start.elapsed().as_millis() as u64;
             let current_wall = wall()?;
             let ctx = proof.context(current_wall, now)?;
@@ -528,7 +554,8 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 return Err(error);
             }
             Ok(cap)
-        })();
+        }
+        .await;
         match result {
             Ok(cap) => caps.push(cap),
             Err(error) => emit(json!({"event":"guest_cap_error","reason":error.to_string()}))?,
@@ -537,10 +564,11 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     emit(
         json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"m6guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"public_deployment_allowed":false}),
     )?;
-    let input = commands();
+    let mut input = commands();
+    let mut queued_command = None;
     let mut stop = false;
     let mut next_proxy = 0;
-    let result = (|| -> Result<()> {
+    let result: Result<()> = async {
         while !stop && start.elapsed() < Duration::from_secs(duration) {
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
@@ -605,13 +633,13 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 next_proxy = now.saturating_add(100);
             }
             for _ in 0..16 {
-                let bytes = match input.try_recv() {
+                let bytes = match queued_command.take().map(Ok).unwrap_or_else(|| input.try_recv()) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
                         stop = true;
                         break;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(_) => {
                         stop = true;
                         break;
@@ -653,10 +681,18 @@ fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if stop { break; }
+            queued_command = wait(&mut input, true, Duration::from_millis(20), |cx| {
+                let mut readiness = crate::runtime::Readiness::default();
+                readiness.add(tun.poll_ready(cx));
+                for cap in &mut caps {
+                    if let Some(io) = &mut cap.io { readiness.add(io.poll_ready(cx)); }
+                }
+                readiness.finish()
+            }).await?;
         }
         Ok(())
-    })();
+    }.await;
     let now = start.elapsed().as_millis() as u64;
     let mut cleanup_error = None;
     for cap in &mut caps {

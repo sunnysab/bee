@@ -337,7 +337,7 @@ fn rb04_candidate_races() {
 
     // A now owns the tuple R committed to, so real business traffic must flow over it end to end
     // with an unchanged Session, Counter sequence and Label.
-    nodes[0].sockets[0] = racers[winner_index].try_clone().unwrap();
+    nodes[0].sockets[0] = racers[winner_index].try_clone().unwrap().into();
     assert_eq!(nodes[0].addresses().unwrap()[0], published);
     let after = nodes[0].send_ip(forward, &packet, 8, None, AT).unwrap();
     let header = DataHeader::decode(&after).unwrap();
@@ -398,7 +398,7 @@ fn rb06_context_isolation() {
     replacement.set_nonblocking(true).unwrap();
     let moved = replacement.local_addr().unwrap();
     assert_ne!(moved, original);
-    nodes[0].sockets[0] = replacement;
+    nodes[0].sockets[0] = replacement.into();
 
     // A large authenticated frame pays for the ~265B signed Probe and opens one bounded candidate.
     let first = nodes[0]
@@ -499,7 +499,7 @@ fn rb06_context_isolation() {
     let rival = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     rival.set_nonblocking(true).unwrap();
     let rival_tuple = rival.local_addr().unwrap();
-    nodes[0].sockets[0] = rival.try_clone().unwrap();
+    nodes[0].sockets[0] = rival.try_clone().unwrap().into();
     let second = nodes[0]
         .send_ip(forward, &big, 8, Some(false), later)
         .unwrap();
@@ -516,7 +516,7 @@ fn rb06_context_isolation() {
     let stale_ack = ack_payload(&pending, rival_tuple);
 
     // The explicit rekey is a real Neighbor event driven from the verified tuple.
-    nodes[0].sockets[0] = moved_socket.try_clone().unwrap();
+    nodes[0].sockets[0] = moved_socket.try_clone().unwrap().into();
     assert_eq!(nodes[0].addresses().unwrap()[0], moved);
     let old_hop = nodes[0].neighbor_epoch(relay).unwrap();
     assert_eq!(
@@ -569,7 +569,7 @@ fn rb06_context_isolation() {
     // if a future change collects the key first, the same invariant is asserted without a send.
     let third = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     third.set_nonblocking(true).unwrap();
-    nodes[0].sockets[0] = third;
+    nodes[0].sockets[0] = third.into();
     let stale_drops = nodes[1].stats.dropped;
     let stale_frame = nodes[0].send_ip(forward, &big, 8, Some(false), 5_000);
     if let Ok(frame) = &stale_frame {
@@ -591,7 +591,7 @@ fn rb06_context_isolation() {
     );
 
     // Only a new Label on a new Path may open one after the rekey.
-    nodes[0].sockets[0] = moved_socket;
+    nodes[0].sockets[0] = moved_socket.into();
     let fresh = experiment::path(&mut nodes, &[0, 1, 2], 5_000).unwrap();
     assert_ne!(
         nodes[0].paths.route(fresh, 5).unwrap().label,
@@ -605,7 +605,7 @@ fn rb06_context_isolation() {
     );
     let fourth = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     fourth.set_nonblocking(true).unwrap();
-    nodes[0].sockets[0] = fourth;
+    nodes[0].sockets[0] = fourth.into();
     let current = nodes[0]
         .send_ip(fresh, &big, 8, Some(false), 5_000)
         .unwrap();

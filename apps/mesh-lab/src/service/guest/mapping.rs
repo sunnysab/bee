@@ -23,7 +23,12 @@ pub(super) fn proxy(
         ..Default::default()
     };
     let proxy = tun::in_owned_namespace(pid, inode, move || {
-        Ok(tcp::Proxy::start(TcpListener::bind(listen)?, limits)?)
+        Ok(tcp::Proxy::start_owned(
+            TcpListener::bind(listen)?,
+            limits,
+            pid,
+            inode,
+        )?)
     })?;
     proxy.authorize(vec![backend], Instant::now() + Duration::from_millis(500))?;
     Ok(proxy)

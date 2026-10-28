@@ -210,6 +210,7 @@ impl Node {
         if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot() {
             p.persist_all(policy, guests)?;
         }
+        p.store.ensure_healthy()?;
         // This direct admission path must bind the same addresses as the public helper, before
         // any accepted context can reach a leaf mapping.
         self.bind_guest_address_context(&mut context, wall, now)?;

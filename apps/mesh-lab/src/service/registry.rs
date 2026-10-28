@@ -89,6 +89,9 @@ impl Plane {
             .map(|(key, (port, _))| (*key, *port))
             .collect();
         for ((service, id), port) in due {
+            if self.store.busy() {
+                break;
+            }
             if let Some(config) = self.local_instances.get_mut(&(service, id)) {
                 config.1 = now.saturating_add(10_000);
             }
@@ -128,7 +131,20 @@ impl Plane {
     }
 }
 impl Node {
-    pub fn publish_service_definition(
+    pub async fn publish_service_definition(
+        &mut self,
+        definition: Definition,
+        expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_service_definition(definition, expires, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_service_definition(
         &mut self,
         definition: Definition,
         expires: u64,
@@ -157,7 +173,19 @@ impl Node {
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
-    pub fn publish_service_instance(
+    pub async fn publish_service_instance(
+        &mut self,
+        instance: Instance,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_service_instance(instance, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_service_instance(
         &mut self,
         instance: Instance,
         wall: u64,
@@ -196,7 +224,20 @@ impl Node {
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
-    pub fn withdraw_service_object(
+    pub async fn withdraw_service_object(
+        &mut self,
+        target_kind: u8,
+        target: [u8; 32],
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_service_withdrawal(target_kind, target, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_service_withdrawal(
         &mut self,
         target_kind: u8,
         target: [u8; 32],

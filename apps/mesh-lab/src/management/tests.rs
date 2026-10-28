@@ -349,7 +349,9 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         policy::{Effect as LegacyEffect, Event, Key},
     };
     let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND + (16 << 20),
+        memory_bytes: crate::Limits::default().memory_bytes
+            + MEMORY_BOUND
+            + crate::service::MEMORY_BOUND,
         ..Default::default()
     };
     let mut lab = Lab::with_limits(1, true, limits);
@@ -444,8 +446,8 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         .enable_service_plane(&lab.dir.join("guest-service"), true, WALL + now / 1000, now)
         .unwrap();
     let wall = WALL + now / 1000;
-    let epoch = lab.nodes[0]
-        .publish_policy(
+    let epoch = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_policy(
             Event {
                 key: Key::guest_epoch(),
                 effect: LegacyEffect::Allow,
@@ -454,13 +456,13 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             PERMANENT,
             wall,
             now,
-        )
+        ))
         .unwrap();
     let guest_id = guest_id([7; 32], &guest.public());
     let mut capabilities = Vec::new();
     for resource in resources {
-        let head = lab.nodes[0]
-            .publish_policy(
+        let head = crate::runtime::handle()
+            .block_on(lab.nodes[0].publish_policy(
                 Event {
                     key: Key {
                         resource_kind: 1,
@@ -476,7 +478,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
                 PERMANENT,
                 wall,
                 now,
-            )
+            ))
             .unwrap();
         capabilities.push(Capability {
             resource_kind: 1,
@@ -488,8 +490,8 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             policy_head: head,
         });
     }
-    let grant = lab.nodes[0]
-        .publish_guest_grant(
+    let grant = crate::runtime::handle()
+        .block_on(lab.nodes[0].publish_guest_grant(
             Grant {
                 guest_public: guest.public(),
                 guest_id,
@@ -503,7 +505,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             wall + 120,
             wall,
             now,
-        )
+        ))
         .unwrap();
     for index in 0..2 {
         assert!(matches!(
@@ -644,6 +646,11 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
         .unwrap()
         .management_binding
         .clone();
+    for node in &mut lab.nodes {
+        crate::runtime::handle()
+            .block_on(node.shutdown_service())
+            .unwrap();
+    }
     lab.nodes.clear();
     let restore = |limits| {
         Node::bind_member(
@@ -777,7 +784,9 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
     assert!(!default.dir.join("insufficient.state").exists());
     drop(default);
     let limits = crate::Limits {
-        memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND + (16 << 20),
+        memory_bytes: crate::Limits::default().memory_bytes
+            + MEMORY_BOUND
+            + crate::service::MEMORY_BOUND,
         ..Default::default()
     };
     let mut lab = Lab::with_limits(2, true, limits);
@@ -825,7 +834,7 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
             direction: 1,
         };
         assert!(matches!(
-            node.publish_policy(
+            crate::runtime::handle().block_on(node.publish_policy(
                 mesh_core::service::policy::Event {
                     key,
                     effect: mesh_core::service::policy::Effect::Allow,
@@ -834,7 +843,7 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
                 PERMANENT,
                 WALL,
                 0
-            ),
+            )),
             Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
         ));
     }

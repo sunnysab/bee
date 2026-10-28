@@ -19,6 +19,7 @@ impl Plane {
         wall: u64,
         now: u64,
     ) -> Result<mesh_core::ipam::GuestLease> {
+        self.store.ensure_healthy()?;
         self.guests
             .allocation_lease(grant, index, members, &mut self.policy, wall, now)
     }
@@ -141,7 +142,20 @@ impl Plane {
 }
 impl Node {
     /// Issues a bounded Guest descriptor after current ACL/epoch validation; no session is admitted.
-    pub fn publish_guest_grant(
+    pub async fn publish_guest_grant(
+        &mut self,
+        grant: Grant,
+        expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_guest_grant(grant, expires, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_guest_grant(
         &mut self,
         grant: Grant,
         expires: u64,
@@ -165,7 +179,19 @@ impl Node {
     }
     /// Retiring a Grant, Guest identity or Exposure identity needs the matching M8 scope;
     /// without an M8 ceiling any current FullMember keeps the legacy behaviour.
-    pub fn publish_guest_revocation(
+    pub async fn publish_guest_revocation(
+        &mut self,
+        revoke: Revocation,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_guest_revocation(revoke, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_guest_revocation(
         &mut self,
         revoke: Revocation,
         wall: u64,

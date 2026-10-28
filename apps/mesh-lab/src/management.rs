@@ -772,7 +772,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Option<Vec<ipam::GuestLease>>> {
-        if !self.management_ready() {
+        if !self.management_ready() || self.service_pending() {
             return Ok(None);
         }
         let Some(service) = self.service_plane.as_mut() else {

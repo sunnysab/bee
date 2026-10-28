@@ -7,18 +7,28 @@
 //! with the parent. Once active, one accepted TCP connection is pinned to one
 //! backend and its bytes are forwarded unchanged. On Linux the same bounds also
 //! front a permit-guarded native listener; only the accepted socket differs.
+//!
+//! Every unit of work is a task on the process-wide runtime of [`crate::runtime`]:
+//! one accept loop, one monitor and one prober per proxy, plus one task per
+//! admitted flow. An accepted connection never starts an OS thread, the guard
+//! mutex is never held across an await, and a namespace switch only ever runs on
+//! the blocking pool. Dropping or cancelling a proxy shuts the registered sockets
+//! down and abandons its tasks instead of joining them; the slot, the global
+//! permit and the live entry are released by drop guards on every exit path.
 
+use crate::runtime::Io;
 use std::{
     collections::HashMap,
+    future::{Future, poll_fn},
     io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use tokio::io::Interest;
 
 static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static PROBES: AtomicUsize = AtomicUsize::new(0);
@@ -46,8 +56,9 @@ const MAX_BUFFER: usize = 16 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const PROBE_ROUND: Duration = Duration::from_secs(1);
 const PROBE_BATCH: usize = 4;
-const POLL: Duration = Duration::from_millis(20);
 const MONITOR: Duration = Duration::from_millis(50);
+/// Readiness waits are capped, never unbounded: a closed descriptor or a revoked guard that
+/// fails to wake its waiter must not strand a flow task forever.
 const READ_POLL: Duration = Duration::from_millis(200);
 const WRITE_POLL: Duration = Duration::from_millis(500);
 
@@ -171,34 +182,45 @@ impl Rate {
         }
     }
 
-    /// Consume from the one global bucket shared by every direction and flow.
-    fn take(&self, amount: usize, stop: &AtomicBool, cancelled: &AtomicBool) -> io::Result<()> {
+    /// Consume from the one global bucket shared by every direction and flow. A short wait
+    /// keeps the caller responsive: the loop re-checks `stop` and `cancelled` every slice
+    /// instead of parking until the full credit arrives.
+    async fn take(
+        &self,
+        amount: usize,
+        stop: &AtomicBool,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
         let need = amount as u64;
         loop {
             if stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                 return Err(io::Error::new(ErrorKind::Interrupted, "proxy stopped"));
             }
             let now = Instant::now();
-            let mut tokens = lock(&self.tokens);
-            let elapsed = now.saturating_duration_since(tokens.last);
-            if !elapsed.is_zero() {
-                let credit = elapsed
-                    .as_nanos()
-                    .saturating_mul(self.bytes_per_second as u128)
-                    .saturating_add(tokens.fractional);
-                let refill = (credit / 1_000_000_000).min(u64::MAX as u128) as u64;
-                tokens.fractional = credit % 1_000_000_000;
-                tokens.available = tokens.available.saturating_add(refill).min(self.capacity);
-                tokens.last = now;
-            }
-            if tokens.available >= need {
-                tokens.available -= need;
-                return Ok(());
-            }
-            let missing = need - tokens.available;
-            drop(tokens);
-            let nanos = (missing as u128 * 1_000_000_000 / self.bytes_per_second as u128).max(1);
-            thread::sleep(Duration::from_nanos(nanos.min(20_000_000) as u64));
+            // The token mutex is scoped to this block, so it is never held across the await.
+            let wait = {
+                let mut tokens = lock(&self.tokens);
+                let elapsed = now.saturating_duration_since(tokens.last);
+                if !elapsed.is_zero() {
+                    let credit = elapsed
+                        .as_nanos()
+                        .saturating_mul(self.bytes_per_second as u128)
+                        .saturating_add(tokens.fractional);
+                    let refill = (credit / 1_000_000_000).min(u64::MAX as u128) as u64;
+                    tokens.fractional = credit % 1_000_000_000;
+                    tokens.available = tokens.available.saturating_add(refill).min(self.capacity);
+                    tokens.last = now;
+                }
+                if tokens.available >= need {
+                    tokens.available -= need;
+                    return Ok(());
+                }
+                let missing = need - tokens.available;
+                let nanos =
+                    (missing as u128 * 1_000_000_000 / self.bytes_per_second as u128).max(1);
+                Duration::from_nanos(nanos.min(20_000_000) as u64)
+            };
+            tokio::time::sleep(wait).await;
         }
     }
 }
@@ -206,21 +228,23 @@ impl Rate {
 /// One side of a flow. A native end shares one guarded socket, so cloning it never
 /// duplicates the descriptor and never mints a second permit or lease.
 enum End {
-    Std(TcpStream),
+    Std(Io<TcpStream>),
     #[cfg(target_os = "linux")]
     Native(Arc<Mutex<crate::native::tcp::GuardedTcp>>),
 }
 
 impl End {
-    fn set_idle_poll(&self, idle: Duration) {
+    /// Idle, deadline and cancellation are enforced by the monitor and by the readiness
+    /// waits, so the only descriptor option left to set here is `TCP_NODELAY`.
+    fn tune(&self) {
         if let Self::Std(stream) = self {
-            tune(stream, idle);
+            stream.set_nodelay(true).ok();
         }
     }
 
     fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
-            Self::Std(stream) => Self::Std(stream.try_clone()?),
+            Self::Std(stream) => Self::Std(Io::new(stream.try_clone()?)),
             #[cfg(target_os = "linux")]
             Self::Native(socket) => Self::Native(socket.clone()),
         })
@@ -235,13 +259,17 @@ impl End {
         }
     }
 
-    /// Re-verifies that the accepted source still holds its native capability and socket
-    /// facts. A `Std` source carries no guard of its own, so delivery stays unconditional.
-    fn check(&self) -> io::Result<()> {
+    /// A re-verification handle that owns its share of the guard instead of borrowing it, so
+    /// it can be called after an await. A `Std` source carries no guard, so delivery stays
+    /// unconditional there; the write side re-checks itself either way.
+    fn checker(&self) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
         match self {
-            Self::Std(_) => Ok(()),
+            Self::Std(_) => Arc::new(|| Ok(())),
             #[cfg(target_os = "linux")]
-            Self::Native(socket) => lock(socket).check(),
+            Self::Native(socket) => {
+                let socket = socket.clone();
+                Arc::new(move || lock(&socket).check())
+            }
         }
     }
 
@@ -254,6 +282,35 @@ impl End {
             }
             #[cfg(target_os = "linux")]
             Self::Native(socket) => lock(socket).close(),
+        }
+    }
+
+    /// Waits until this end is readable or writable. `Ok(false)` means the bounded wait
+    /// expired, so the caller re-checks cancellation instead of parking on a descriptor that
+    /// may already be gone. The guard lock is taken per poll and released before yielding.
+    async fn ready(&mut self, write: bool, wait: Duration) -> io::Result<bool> {
+        let awaited = poll_fn(|cx| match self {
+            Self::Std(stream) => {
+                if write {
+                    stream.poll_write_ready(cx)
+                } else {
+                    stream.poll_read_ready(cx)
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::Native(socket) => {
+                let mut guard = lock(socket);
+                if write {
+                    guard.poll_write_ready(cx)
+                } else {
+                    guard.poll_read_ready(cx)
+                }
+            }
+        });
+        match tokio::time::timeout(wait, awaited).await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -287,10 +344,26 @@ impl Write for End {
     }
 }
 
+/// A sink whose readiness can be awaited without blocking the runtime.
+trait Writable: Write {
+    /// Resolves once a further write may make progress, or after a bounded wait so the caller
+    /// can re-check cancellation. Never blocks the runtime.
+    fn writable(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl Writable for End {
+    async fn writable(&mut self) -> io::Result<()> {
+        // A bounded wait is not an error: the caller re-checks cancellation and retries.
+        self.ready(true, WRITE_POLL).await.map(|_| ())
+    }
+}
+
 struct Live {
     client: End,
-    backend: Option<TcpStream>,
+    backend: Option<End>,
     generation: u64,
+    activity: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 /// Where backend and health-probe sockets may be created. A failed owned-namespace
@@ -311,6 +384,7 @@ struct Inner {
     scope: BackendScope,
     started: Instant,
     stop: AtomicBool,
+    paused: AtomicBool,
     generation: AtomicU64,
     gate: Mutex<Option<Arc<Session>>>,
     slots: AtomicUsize,
@@ -322,10 +396,9 @@ struct Inner {
     next_id: AtomicU64,
     rate: Rate,
     live: Mutex<HashMap<u64, Live>>,
-    connections: Mutex<Vec<JoinHandle<()>>>,
-    acceptor: Mutex<Option<JoinHandle<()>>>,
-    health: Mutex<Option<JoinHandle<()>>>,
-    prober: Mutex<Option<JoinHandle<()>>>,
+    /// Exactly the proxy-wide tasks (accept, monitor, probe); flow tasks are detached and
+    /// bounded by `slots` instead of being kept here.
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Inner {
@@ -338,6 +411,7 @@ impl Inner {
             scope,
             started: Instant::now(),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             gate: Mutex::new(None),
             slots: AtomicUsize::new(0),
@@ -348,25 +422,59 @@ impl Inner {
             selections: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             live: Mutex::new(HashMap::new()),
-            connections: Mutex::new(Vec::new()),
-            acceptor: Mutex::new(None),
-            health: Mutex::new(None),
-            prober: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
         })
     }
 
-    fn connect(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    /// Opens one backend or probe socket and returns it in non-blocking mode.
+    async fn connect(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         match self.scope {
-            BackendScope::Host => TcpStream::connect_timeout(&addr, timeout),
+            BackendScope::Host => {
+                let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "connect timeout"))??;
+                let stream = stream.into_std()?;
+                stream.set_nonblocking(true)?;
+                Ok(stream)
+            }
             // The backend and probe sockets are created only inside the verified owned
             // namespace; a failure closes this attempt without a host fallback.
             #[cfg(target_os = "linux")]
             BackendScope::Owned { pid, inode } => {
-                crate::tun::in_owned_namespace(pid, inode, move || {
-                    Ok(TcpStream::connect_timeout(&addr, timeout)?)
+                // Entering a namespace is a blocking syscall pair, so it runs on the blocking
+                // pool: no runtime worker thread ever changes its own network namespace.
+                let stream = tokio::task::spawn_blocking(move || {
+                    crate::tun::in_owned_namespace(pid, inode, move || {
+                        Ok(TcpStream::connect_timeout(&addr, timeout)?)
+                    })
+                    .map_err(|error| io::Error::other(error.to_string()))
                 })
-                .map_err(|error| io::Error::other(error.to_string()))
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))??;
+                stream.set_nonblocking(true)?;
+                Ok(stream)
             }
+        }
+    }
+
+    async fn wait_unpaused(&self, cancelled: &AtomicBool) -> io::Result<()> {
+        loop {
+            if self.stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(ErrorKind::Interrupted, "proxy stopped"));
+            }
+            if !self.paused.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let live = lock(&self.gate)
+                .as_ref()
+                .is_some_and(|session| Instant::now() < session.deadline());
+            if !live {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "authorization expired",
+                ));
+            }
+            tokio::time::sleep(MONITOR).await;
         }
     }
 
@@ -387,7 +495,9 @@ impl Inner {
         lock(&self.gate)
             .as_ref()
             .filter(|session| {
-                !self.stop.load(Ordering::SeqCst) && Instant::now() < session.deadline()
+                !self.stop.load(Ordering::SeqCst)
+                    && !self.paused.load(Ordering::Acquire)
+                    && Instant::now() < session.deadline()
             })
             .cloned()
     }
@@ -418,42 +528,78 @@ impl Inner {
         }
     }
 
+    /// Shuts the registered sockets down after the lock is released, so a revoked
+    /// authorization never waits on a pump that is mirroring into the map.
     fn shutdown_live(&self, generation: Option<u64>) {
-        let mut clients = Vec::new();
-        let mut backends = Vec::new();
-        for live in lock(&self.live).values() {
-            if generation.is_some_and(|expected| expected != live.generation) {
-                continue;
-            }
-            if let Ok(client) = live.client.try_clone() {
-                clients.push(client);
-            }
-            if let Some(Ok(backend)) = live.backend.as_ref().map(|stream| stream.try_clone()) {
-                backends.push(backend);
-            }
-        }
-        for client in clients {
+        let stale: Vec<(End, Option<End>)> = {
+            let live = lock(&self.live);
+            live.values()
+                .filter(|live| generation.is_none() || generation == Some(live.generation))
+                .filter_map(|live| {
+                    live.cancelled.store(true, Ordering::SeqCst);
+                    let client = live.client.try_clone().ok()?;
+                    let backend = live
+                        .backend
+                        .as_ref()
+                        .and_then(|backend| backend.try_clone().ok());
+                    Some((client, backend))
+                })
+                .collect()
+        };
+        for (client, backend) in stale {
             client.close();
-        }
-        for backend in backends {
-            backend.shutdown(Shutdown::Both).ok();
+            if let Some(backend) = backend {
+                backend.close();
+            }
         }
     }
 
-    fn reject(&self, id: u64, client: &End, backend: Option<&TcpStream>) {
+    /// Closes flows whose generation, deadline or idle window has expired.
+    fn sweep(&self) {
+        self.expire_current();
+        let stale: Vec<(End, Option<End>)> = {
+            let live = lock(&self.live);
+            live.values()
+                .filter(|live| self.stale(live))
+                .filter_map(|live| {
+                    live.cancelled.store(true, Ordering::SeqCst);
+                    let client = live.client.try_clone().ok()?;
+                    let backend = live
+                        .backend
+                        .as_ref()
+                        .and_then(|backend| backend.try_clone().ok());
+                    Some((client, backend))
+                })
+                .collect()
+        };
+        for (client, backend) in stale {
+            client.close();
+            if let Some(backend) = backend {
+                backend.close();
+            }
+        }
+    }
+
+    fn stale(&self, live: &Live) -> bool {
+        self.stop.load(Ordering::SeqCst)
+            || self.idle_expired(live.activity.load(Ordering::Relaxed))
+            || !lock(&self.gate).as_ref().is_some_and(|session| {
+                session.generation == live.generation && Instant::now() < session.deadline()
+            })
+    }
+
+    /// Ends this flow: the counter and the live entry are released by the caller's guard.
+    fn reject(&self, client: &End, backend: Option<&End>) {
         self.rejected.fetch_add(1, Ordering::Relaxed);
         client.close();
         if let Some(backend) = backend {
-            backend.shutdown(Shutdown::Both).ok();
+            backend.close();
         }
-        let _ = lock(&self.live).remove(&id);
     }
 
+    /// Admission is the only place that mints slots, so the live task count is bounded by
+    /// `max_connections` here and by 64 process-wide in [`CONNECTIONS`].
     fn reserve(self: &Arc<Self>) -> Option<Slot> {
-        self.reap();
-        if lock(&self.connections).len() >= self.limits.max_connections {
-            return None;
-        }
         let global = Permit::take(&CONNECTIONS, 64)?;
         self.slots
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
@@ -466,24 +612,6 @@ impl Inner {
         })
     }
 
-    fn reap(&self) {
-        let mut connections = lock(&self.connections);
-        let mut index = 0;
-        while index < connections.len() {
-            if connections[index].is_finished() {
-                let handle = connections.swap_remove(index);
-                handle.join().ok();
-            } else {
-                index += 1;
-            }
-        }
-    }
-
-    fn store_connection(&self, handle: JoinHandle<()>) {
-        self.reap();
-        lock(&self.connections).push(handle);
-    }
-
     fn idle_expired(&self, last: u64) -> bool {
         let timeout = self.limits.idle_timeout.as_millis().min(u64::MAX as u128) as u64;
         self.now_ms().saturating_sub(last) >= timeout.max(1)
@@ -491,7 +619,7 @@ impl Inner {
 
     /// Probe at most four backends per round with a 1s round budget. Sequentially
     /// probing four dead backends therefore still finishes the round within 1s.
-    fn probe_round(&self, session: &Arc<Session>) {
+    async fn probe_round(&self, session: &Arc<Session>) {
         let (start, batch) = {
             let mut probe = lock(&session.probe);
             let now = Instant::now();
@@ -506,7 +634,7 @@ impl Inner {
         };
         let share = PROBE_ROUND / batch as u32;
         for offset in 0..batch {
-            if !self.usable(session) {
+            if self.paused.load(Ordering::Acquire) || !self.usable(session) {
                 return;
             }
             let now = Instant::now();
@@ -529,7 +657,7 @@ impl Inner {
                 return;
             }
             let backend = &session.backends[(start + offset) % session.backends.len()];
-            match self.connect(backend.addr, budget) {
+            match self.connect(backend.addr, budget).await {
                 Ok(stream) => {
                     stream.shutdown(Shutdown::Both).ok();
                     backend.healthy.store(true, Ordering::Relaxed);
@@ -559,49 +687,46 @@ impl Inner {
         self.stop.store(true, Ordering::SeqCst);
         self.deactivate();
         self.shutdown_live(None);
-    }
-    fn stop(&self) {
-        self.cancel();
-        if let Some(handle) = lock(&self.acceptor).take() {
-            handle.join().ok();
-        }
-        if let Some(handle) = lock(&self.health).take() {
-            handle.join().ok();
-        }
-        if let Some(handle) = lock(&self.prober).take() {
-            handle.join().ok();
-        }
-        let handles = {
-            let mut connections = lock(&self.connections);
-            std::mem::take(&mut *connections)
-        };
-        for handle in handles {
-            handle.join().ok();
+        // Cancellation must also wake an idle accept task, not leave its listener parked.
+        for task in std::mem::take(&mut *lock(&self.tasks)) {
+            task.abort();
         }
     }
 }
 
 /// One owned listener plus its bounded forwarding state. Dropping the proxy
-/// stops new accepts, shuts down registered sockets, and joins this proxy's
-/// threads.
+/// stops new accepts, shuts down registered sockets, and abandons this proxy's
+/// tasks without joining them.
 pub struct Proxy(Arc<Inner>);
 
 impl Proxy {
     /// Start a disabled proxy around a caller-opened listener. This never binds
     /// a public address and never probes a backend until authorization.
     pub fn start(listener: TcpListener, limits: Limits) -> io::Result<Self> {
+        Self::start_scoped(listener, limits, BackendScope::Host)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_owned(
+        listener: TcpListener,
+        limits: Limits,
+        pid: u32,
+        inode: u64,
+    ) -> io::Result<Self> {
+        Self::start_scoped(listener, limits, BackendScope::Owned { pid, inode })
+    }
+
+    fn start_scoped(
+        listener: TcpListener,
+        limits: Limits,
+        scope: BackendScope,
+    ) -> io::Result<Self> {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let inner = Inner::new(limits, listener_addr, BackendScope::Host);
-
-        let accept_inner = inner.clone();
-        let acceptor = thread::Builder::new()
-            .name("m6-tcp-accept".into())
-            .spawn(move || accept_loop(accept_inner, listener))?;
-        *lock(&inner.acceptor) = Some(acceptor);
-
-        start_monitors(inner)
+        let inner = Inner::new(limits, listener_addr, scope);
+        schedule(&inner, accept_loop(inner.clone(), listener));
+        Ok(start_monitors(&inner))
     }
 
     /// Start a disabled proxy around a permit-guarded listener.
@@ -626,14 +751,8 @@ impl Proxy {
                 inode: backend_inode,
             },
         );
-
-        let accept_inner = inner.clone();
-        let acceptor = thread::Builder::new()
-            .name("m6-tcp-accept".into())
-            .spawn(move || accept_native_loop(accept_inner, listener))?;
-        *lock(&inner.acceptor) = Some(acceptor);
-
-        start_monitors(inner)
+        schedule(&inner, accept_native_loop(inner.clone(), listener));
+        Ok(start_monitors(&inner))
     }
 
     /// Activate a fixed backend table. The caller is responsible for authenticating
@@ -674,12 +793,13 @@ impl Proxy {
             }),
         });
         // Install the new gate first, then drop sockets opened under any older
-        // authorization. Workers still holding the old session see the generation
+        // authorization. Flows still holding the old session see the generation
         // mismatch and tear themselves down.
         let old = lock(&self.0.gate).replace(session);
         if let Some(old) = old {
             self.0.shutdown_live(Some(old.generation));
         }
+        self.0.paused.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -696,7 +816,14 @@ impl Proxy {
             return Err(invalid("authorization expired"));
         }
         *current = deadline;
+        self.0.paused.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// Suspends admission and forwarding without extending the existing authorization.
+    /// Only a freshly validated `renew`/`authorize` resumes the retained flows.
+    pub(crate) fn pause(&self) {
+        self.0.paused.store(true, Ordering::Release);
     }
 
     /// Stop accepting new work and shut down every registered socket. A later
@@ -705,7 +832,8 @@ impl Proxy {
         self.0.deactivate();
     }
 
-    /// Stops admission and wakes all sockets without waiting for joins. Drop completes reclamation.
+    /// Stops admission and wakes all sockets without waiting for the tasks to finish.
+    /// The drop guards still release every slot after the flows unwind.
     pub fn cancel(&self) {
         self.0.cancel();
     }
@@ -740,39 +868,24 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        self.0.stop();
+        self.0.cancel();
     }
 }
 
-fn start_monitors(inner: Arc<Inner>) -> io::Result<Proxy> {
-    let health_inner = inner.clone();
-    match thread::Builder::new()
-        .name("m6-tcp-health".into())
-        .spawn(move || health_loop(health_inner))
-    {
-        Ok(handle) => *lock(&inner.health) = Some(handle),
-        Err(error) => {
-            inner.stop();
-            return Err(error);
-        }
-    }
+/// Schedules one of the proxy-wide tasks. A failure to reach the shared runtime is not
+/// recoverable here, so the proxy would be inert rather than half-started.
+fn schedule(inner: &Arc<Inner>, task: impl Future<Output = ()> + Send + 'static) {
+    lock(&inner.tasks).push(crate::runtime::handle().spawn(task));
+}
 
-    let probe_inner = inner.clone();
-    match thread::Builder::new()
-        .name("m6-tcp-probe".into())
-        .spawn(move || probe_loop(probe_inner))
-    {
-        Ok(handle) => *lock(&inner.prober) = Some(handle),
-        Err(error) => {
-            inner.stop();
-            return Err(error);
-        }
-    }
-    Ok(Proxy(inner))
+fn start_monitors(inner: &Arc<Inner>) -> Proxy {
+    schedule(inner, monitor_loop(inner.clone()));
+    schedule(inner, probe_loop(inner.clone()));
+    Proxy(inner.clone())
 }
 
 /// One admission decision shared by both frontends. The accepted socket stays owned
-/// by the caller until a worker takes it.
+/// by the caller until a flow task takes it.
 fn admit(inner: &Arc<Inner>, source: IpAddr) -> Option<(u64, Slot)> {
     if !inner.limits.sources.is_empty()
         && !inner
@@ -798,29 +911,49 @@ fn admit(inner: &Arc<Inner>, source: IpAddr) -> Option<(u64, Slot)> {
     Some((inner.next_id.fetch_add(1, Ordering::Relaxed), slot))
 }
 
-fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
+async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
+    // Wrapped on the runtime thread, so the descriptor is registered where it will be polled.
+    let mut listener = Io::new(listener);
     while !inner.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((client, address)) => {
-                let Some((id, slot)) = admit(&inner, address.ip()) else {
-                    client.shutdown(Shutdown::Both).ok();
-                    continue;
-                };
-                client.set_nonblocking(false).ok();
-                let worker_inner = inner.clone();
-                match thread::Builder::new()
-                    .name("m6-tcp-conn".into())
-                    .spawn(move || serve(worker_inner, End::Std(client), id, slot))
-                {
-                    Ok(handle) => inner.store_connection(handle),
-                    Err(_) => {
+        // Unbounded here: dropping the proxy aborts this task, which closes the listener.
+        match poll_fn(|cx| listener.poll_read_ready(cx)).await {
+            Ok(()) => {}
+            Err(_) => {
+                inner.cancel();
+                return;
+            }
+        }
+        loop {
+            // One yield per socket: a connection flood must not starve the pumps that share
+            // this single-threaded runtime.
+            tokio::task::yield_now().await;
+            match listener.try_io(Interest::READABLE, |listener| listener.accept()) {
+                Ok((client, address)) => {
+                    let Some((id, slot)) = admit(&inner, address.ip()) else {
+                        client.shutdown(Shutdown::Both).ok();
+                        continue;
+                    };
+                    // Readiness, not a timeout, paces the pump; the accepted socket must be
+                    // non-blocking or the first read would stall a runtime worker.
+                    if client.set_nonblocking(true).is_err() {
                         inner.rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
+                    // Detached: the slot this flow owns is its bound, so no handle is kept.
+                    crate::runtime::handle().spawn(serve(
+                        inner.clone(),
+                        End::Std(Io::new(client)),
+                        id,
+                        slot,
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    inner.cancel();
+                    return;
                 }
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(POLL),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => thread::sleep(POLL),
         }
     }
 }
@@ -830,12 +963,11 @@ fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
 #[cfg(target_os = "linux")]
 fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
     match error.kind() {
-        ErrorKind::WouldBlock => {
-            // A full connection budget pauses the loop without dropping the listener.
-            thread::sleep(POLL);
-            true
-        }
-        ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => true,
+        // A full connection budget or a cleared readiness simply pauses admission.
+        ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset => true,
         _ => {
             // A revoked permit or an unexpected listener fault stops the whole proxy, so
             // live flows and the listener are reclaimed instead of reported forever.
@@ -847,62 +979,63 @@ fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp::GuardedListener) {
+async fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp::GuardedListener) {
     while !inner.stop.load(Ordering::SeqCst) {
-        let mut stream = match listener.accept() {
-            Ok(stream) => stream,
-            Err(error) => {
-                if !native_accept_fault(&inner, &error) {
-                    return;
-                }
-                continue;
-            }
-        };
-        // The real kernel tuple is rechecked here; the signed source list still gates
-        // admission, so both policies intersect before any byte is forwarded.
-        let source = match stream.peer_addr() {
-            Ok(remote) => remote.ip(),
+        match poll_fn(|cx| listener.poll_read_ready(cx)).await {
+            Ok(()) => {}
             Err(_) => {
-                // Per-connection: a revoked permit is caught by the next accept instead.
-                inner.rejected.fetch_add(1, Ordering::Relaxed);
+                inner.cancel();
+                return;
+            }
+        }
+        loop {
+            tokio::task::yield_now().await;
+            let mut stream = match listener.accept() {
+                Ok(stream) => stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => {
+                    if !native_accept_fault(&inner, &error) {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            // The real kernel tuple is rechecked here; the signed source list still gates
+            // admission, so both policies intersect before any byte is forwarded.
+            let source = match stream.peer_addr() {
+                Ok(remote) => remote.ip(),
+                Err(_) => {
+                    // Per-connection: a revoked permit is caught by the next accept instead.
+                    inner.rejected.fetch_add(1, Ordering::Relaxed);
+                    stream.close();
+                    continue;
+                }
+            };
+            let Some((id, slot)) = admit(&inner, source) else {
                 stream.close();
                 continue;
-            }
-        };
-        let Some((id, slot)) = admit(&inner, source) else {
-            stream.close();
-            continue;
-        };
-        let client = End::Native(Arc::new(Mutex::new(stream)));
-        let worker_inner = inner.clone();
-        match thread::Builder::new()
-            .name("m6-tcp-conn".into())
-            .spawn(move || serve(worker_inner, client, id, slot))
-        {
-            Ok(handle) => inner.store_connection(handle),
-            Err(_) => {
-                inner.rejected.fetch_add(1, Ordering::Relaxed);
-            }
+            };
+            let client = End::Native(Arc::new(Mutex::new(stream)));
+            crate::runtime::handle().spawn(serve(inner.clone(), client, id, slot));
         }
     }
 }
 
-fn health_loop(inner: Arc<Inner>) {
+async fn monitor_loop(inner: Arc<Inner>) {
     while !inner.stop.load(Ordering::SeqCst) {
-        inner.expire_current();
-        inner.reap();
-        thread::sleep(MONITOR);
+        inner.sweep();
+        tokio::time::sleep(MONITOR).await;
     }
 }
 
-fn probe_loop(inner: Arc<Inner>) {
+async fn probe_loop(inner: Arc<Inner>) {
     while !inner.stop.load(Ordering::SeqCst) {
         // Bind the clone before probing: the probe path re-locks the gate.
         let session = lock(&inner.gate).clone();
         if let Some(session) = session {
-            inner.probe_round(&session);
+            inner.probe_round(&session).await;
         }
-        thread::sleep(MONITOR);
+        tokio::time::sleep(MONITOR).await;
     }
 }
 
@@ -917,185 +1050,171 @@ impl Drop for Slot {
     }
 }
 
-fn serve(inner: Arc<Inner>, client: End, id: u64, _slot: Slot) {
-    client.set_idle_poll(inner.limits.idle_timeout);
+/// Everything a live flow must return exactly once, however its task ends: the active
+/// counter, the live entry, the per-proxy slot and the process-wide permit.
+struct Flow {
+    inner: Arc<Inner>,
+    id: u64,
+    slot: Option<Slot>,
+}
+
+impl Flow {
+    /// Registers the flow before the backend is dialed, so a revocation can close the
+    /// client socket while it is still connecting.
+    fn register(
+        inner: &Arc<Inner>,
+        id: u64,
+        client: End,
+        activity: Arc<AtomicU64>,
+        cancelled: Arc<AtomicBool>,
+        generation: u64,
+        slot: Slot,
+    ) -> Self {
+        inner.active.fetch_add(1, Ordering::SeqCst);
+        lock(&inner.live).insert(
+            id,
+            Live {
+                client,
+                backend: None,
+                generation,
+                activity,
+                cancelled,
+            },
+        );
+        Self {
+            inner: inner.clone(),
+            id,
+            slot: Some(slot),
+        }
+    }
+
+    /// Records the backend socket so a revocation closes it too. `false` means the entry is gone.
+    fn attach(&self, backend: End) -> bool {
+        match lock(&self.inner.live).get_mut(&self.id) {
+            Some(live) => {
+                live.backend = Some(backend);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        // Slot first and counter last, so `active == 0` implies this flow has already given
+        // its slot back and left the live map: a proxy that reports no active flow never
+        // rejects a new connection for a flow that has ended.
+        self.slot.take();
+        lock(&self.inner.live).remove(&self.id);
+        self.inner.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn serve(inner: Arc<Inner>, client: End, id: u64, slot: Slot) {
+    client.tune();
     let Some(session) = inner.session() else {
         inner.rejected.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let client_live = match client.try_clone() {
-        Ok(end) => end,
-        Err(_) => {
-            inner.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    let _ = lock(&inner.live).insert(
-        id,
-        Live {
-            client: client_live,
-            backend: None,
-            generation: session.generation,
-        },
-    );
-    if !inner.usable(&session) {
-        inner.reject(id, &client, None);
+    let Ok(client_live) = client.try_clone() else {
+        inner.rejected.fetch_add(1, Ordering::Relaxed);
         return;
-    }
-
-    let (backend, selected) = match connect_backend(&inner, &session) {
-        Some(pair) => pair,
-        None => {
-            inner.reject(id, &client, None);
-            return;
-        }
     };
-    tune(&backend, inner.limits.idle_timeout);
-    if !inner.usable(&session) {
-        inner.reject(id, &client, Some(&backend));
-        return;
-    }
-    let backend_live = match backend.try_clone() {
-        Ok(stream) => stream,
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
-    };
-    let registered = {
-        let mut live = lock(&inner.live);
-        if let Some(entry) = live.get_mut(&id) {
-            entry.backend = Some(backend_live);
-            true
-        } else {
-            false
-        }
-    };
-    if !registered {
-        inner.reject(id, &client, Some(&backend));
-        return;
-    }
-    if !inner.usable(&session) {
-        inner.reject(id, &client, Some(&backend));
-        return;
-    }
-
-    let read = match client.try_clone() {
-        Ok(end) => end,
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
-    };
-    let write = match client.try_clone() {
-        Ok(end) => end,
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
-    };
-    let backend_read = match backend.try_clone() {
-        Ok(stream) => stream,
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
-    };
-    let backend_write = match backend.try_clone() {
-        Ok(stream) => stream,
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
-    };
-
     let activity = Arc::new(AtomicU64::new(inner.now_ms()));
     let fatal = Arc::new(AtomicBool::new(false));
-    let remaining = Arc::new(AtomicUsize::new(2));
-    let mut pumps = Vec::with_capacity(2);
-
-    let upstream_inner = inner.clone();
-    let upstream_activity = activity.clone();
-    let upstream_fatal = fatal.clone();
-    let upstream_remaining = remaining.clone();
-    match thread::Builder::new()
-        .name("m6-tcp-up".into())
-        .spawn(move || {
-            pump(
-                read,
-                End::Std(backend_write),
-                upstream_inner,
-                upstream_activity,
-                upstream_fatal,
-                upstream_remaining,
-            )
-        }) {
-        Ok(handle) => pumps.push(handle),
-        Err(_) => {
-            inner.reject(id, &client, Some(&backend));
-            return;
-        }
+    let flow = Flow::register(
+        &inner,
+        id,
+        client_live,
+        activity.clone(),
+        fatal.clone(),
+        session.generation,
+        slot,
+    );
+    if !inner.usable(&session) {
+        inner.reject(&client, None);
+        return;
     }
 
-    let downstream_inner = inner.clone();
-    let downstream_activity = activity.clone();
-    let downstream_fatal = fatal.clone();
-    let downstream_remaining = remaining.clone();
-    match thread::Builder::new()
-        .name("m6-tcp-down".into())
-        .spawn(move || {
-            pump(
-                End::Std(backend_read),
-                write,
-                downstream_inner,
-                downstream_activity,
-                downstream_fatal,
-                downstream_remaining,
-            )
-        }) {
-        Ok(handle) => pumps.push(handle),
-        Err(_) => {
-            fatal.store(true, Ordering::SeqCst);
-            inner.reject(id, &client, Some(&backend));
-            if let Some(handle) = pumps.pop() {
-                handle.join().ok();
+    let (backend, selected) = match connect_backend(&inner, &session).await {
+        Some(pair) => pair,
+        None => {
+            inner.reject(&client, None);
+            return;
+        }
+    };
+    backend.tune();
+    if !inner.usable(&session) {
+        inner.reject(&client, Some(&backend));
+        return;
+    }
+    match backend.try_clone() {
+        // The guard is recorded so a revocation closes the backend socket too. A flow that
+        // is already gone refuses the pairing instead of forwarding without a watch.
+        Ok(live) => {
+            if !flow.attach(live) {
+                inner.reject(&client, Some(&backend));
+                return;
             }
+        }
+        Err(_) => {
+            inner.reject(&client, Some(&backend));
             return;
         }
     }
+    if !inner.usable(&session) {
+        inner.reject(&client, Some(&backend));
+        return;
+    }
 
-    inner.active.fetch_add(1, Ordering::SeqCst);
+    let (Ok(mut read), Ok(mut write), Ok(mut backend_read), Ok(mut backend_write)) = (
+        client.try_clone(),
+        client.try_clone(),
+        backend.try_clone(),
+        backend.try_clone(),
+    ) else {
+        inner.reject(&client, Some(&backend));
+        return;
+    };
+
     inner.selections.fetch_add(1, Ordering::SeqCst);
     selected.selected.fetch_add(1, Ordering::Relaxed);
-
-    let mut washed = false;
-    while remaining.load(Ordering::SeqCst) != 0 {
-        let stale = fatal.load(Ordering::SeqCst)
-            || !inner.usable(&session)
-            || inner.idle_expired(activity.load(Ordering::Relaxed));
-        if stale && !washed {
-            fatal.store(true, Ordering::SeqCst);
-            // Closes the shared native socket and releases its lease at once instead of
-            // waiting for every pump clone to notice.
-            client.close();
-            backend.shutdown(Shutdown::Both).ok();
-            washed = true;
-        }
-        thread::sleep(MONITOR);
-    }
-    for handle in pumps {
-        handle.join().ok();
-    }
-    // Release the shared socket and its lease as soon as both directions finished.
+    // Both directions are one task: they share the rate bucket, the activity stamp and the
+    // fatal flag, so no second task and no monitor of its own is needed per flow.
+    let upstream = {
+        let check = read.checker();
+        pump(
+            &mut read,
+            &mut backend_write,
+            check,
+            &inner,
+            &activity,
+            &fatal,
+        )
+    };
+    let downstream = {
+        let check = backend_read.checker();
+        pump(
+            &mut backend_read,
+            &mut write,
+            check,
+            &inner,
+            &activity,
+            &fatal,
+        )
+    };
+    tokio::join!(upstream, downstream);
+    // Release the accepted socket, and for a native end its shared lease, as soon as both
+    // directions finished; the flow guard then frees the slot, permit and live entry.
     client.close();
-    inner.active.fetch_sub(1, Ordering::SeqCst);
-    let _ = lock(&inner.live).remove(&id);
+    backend.close();
 }
 
-fn connect_backend(
+async fn connect_backend(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
-) -> Option<(TcpStream, Arc<Backend>)> {
+) -> Option<(End, Arc<Backend>)> {
     let count = session.backends.len();
     if count == 0 {
         return None;
@@ -1122,13 +1241,14 @@ fn connect_backend(
         // consume every attempt before any byte has been forwarded.
         let attempts = (count - offset) as u32;
         let timeout = (remaining / attempts).max(Duration::from_millis(1));
-        match inner.connect(backend.addr, timeout) {
+        match inner.connect(backend.addr, timeout).await {
             Ok(stream) => {
                 if !inner.usable(session) {
                     stream.shutdown(Shutdown::Both).ok();
                     return None;
                 }
-                return Some((stream, backend.clone()));
+                // The socket is already owned and non-blocking; readiness paces it from here.
+                return Some((End::Std(Io::new(stream)), backend.clone()));
             }
             Err(_) => backend.healthy.store(false, Ordering::Relaxed),
         }
@@ -1136,47 +1256,67 @@ fn connect_backend(
     None
 }
 
-struct Done(Arc<AtomicUsize>);
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn pump(
-    mut reader: End,
-    mut writer: End,
-    inner: Arc<Inner>,
-    activity: Arc<AtomicU64>,
-    fatal: Arc<AtomicBool>,
-    remaining: Arc<AtomicUsize>,
+/// Forwards one direction until FIN, a hard fault or cancellation. `check_source` re-verifies
+/// the accepted source after every credit wait and before every write, so bytes read under a
+/// native guard are never delivered to the backend once that guard is revoked.
+async fn pump(
+    reader: &mut End,
+    writer: &mut End,
+    check_source: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+    inner: &Inner,
+    activity: &AtomicU64,
+    fatal: &AtomicBool,
 ) {
-    let _done = Done(remaining);
     let mut buffer = vec![0u8; inner.limits.buffer_bytes];
     loop {
         if inner.stop.load(Ordering::SeqCst) {
             return;
         }
+        if inner.wait_unpaused(fatal).await.is_err() {
+            fatal.store(true, Ordering::SeqCst);
+            reader.close();
+            writer.close();
+            return;
+        }
+        match reader.ready(false, READ_POLL).await {
+            Ok(true) => {}
+            // The bounded wait expired; re-check cancellation instead of parking forever.
+            Ok(false) => continue,
+            Err(_) => {
+                fatal.store(true, Ordering::SeqCst);
+                reader.close();
+                writer.close();
+                return;
+            }
+        }
         match reader.read(&mut buffer) {
             Ok(0) => {
-                // Preserve FIN half-close and keep the reverse direction alive.
+                // FIN is part of the application stream, so it crosses the same gate as bytes.
+                if inner
+                    .wait_unpaused(fatal)
+                    .await
+                    .and_then(|_| check_source())
+                    .is_err()
+                {
+                    fatal.store(true, Ordering::SeqCst);
+                    reader.close();
+                    writer.close();
+                    return;
+                }
                 writer.shutdown_write().ok();
                 return;
             }
             Ok(count) => {
                 activity.store(inner.now_ms(), Ordering::SeqCst);
-                // The source guard is the reader itself, so a revoked native capability
-                // is rechecked before any cached byte reaches the backend.
-                let source = || reader.check();
                 if write_chunk(
-                    &mut writer,
-                    source,
+                    &mut *writer,
+                    &*check_source,
                     &buffer[..count],
-                    &inner,
-                    &activity,
-                    &fatal,
+                    inner,
+                    activity,
+                    fatal,
                 )
+                .await
                 .is_err()
                 {
                     fatal.store(true, Ordering::SeqCst);
@@ -1186,11 +1326,8 @@ fn pump(
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                // A guarded native socket only ever reports WouldBlock; wait outside any lock
-                // and let the monitor enforce deadline, idle and cancellation.
-                thread::sleep(Duration::from_millis(2));
-            }
+            // A socket that lost its readiness only reports WouldBlock; wait again above.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(_) => {
                 // RST and hard errors tear down both directions.
                 fatal.store(true, Ordering::SeqCst);
@@ -1205,9 +1342,9 @@ fn pump(
 /// Deliver one cached read chunk. `check_source` re-verifies the accepted source after
 /// any credit wait and before every write or backpressure retry, so bytes read under a
 /// native guard are never delivered to the backend once that guard is revoked.
-fn write_chunk<W: Write>(
+async fn write_chunk<W: Writable>(
     writer: &mut W,
-    check_source: impl Fn() -> io::Result<()>,
+    check_source: &(dyn Fn() -> io::Result<()> + Send + Sync),
     data: &[u8],
     inner: &Inner,
     activity: &AtomicU64,
@@ -1217,12 +1354,17 @@ fn write_chunk<W: Write>(
     // capacity-sized segments and only then track the exact written offset.
     let step = inner.rate.capacity.max(1) as usize;
     for segment in data.chunks(step) {
-        inner.rate.take(segment.len(), &inner.stop, cancelled)?;
+        inner.wait_unpaused(cancelled).await?;
+        inner
+            .rate
+            .take(segment.len(), &inner.stop, cancelled)
+            .await?;
         let mut offset = 0;
         while offset < segment.len() {
             if inner.stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
                 return Err(io::Error::new(ErrorKind::Interrupted, "proxy stopped"));
             }
+            inner.wait_unpaused(cancelled).await?;
             // Never send first and check later: a permission or device rejection ends the
             // flow along the caller's fatal/close path instead of being swallowed here.
             check_source()?;
@@ -1238,21 +1380,13 @@ fn write_chunk<W: Write>(
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
                     // Continue from the same offset; never resend written bytes.
-                    thread::sleep(Duration::from_millis(2));
+                    writer.writable().await?;
                 }
                 Err(error) => return Err(error),
             }
         }
     }
     Ok(())
-}
-
-fn tune(stream: &TcpStream, idle: Duration) {
-    stream.set_nodelay(true).ok();
-    let read = std::cmp::max(std::cmp::min(READ_POLL, idle), Duration::from_millis(1));
-    let write = std::cmp::max(std::cmp::min(WRITE_POLL, idle), Duration::from_millis(1));
-    stream.set_read_timeout(Some(read)).ok();
-    stream.set_write_timeout(Some(write)).ok();
 }
 
 fn validate_backend(addr: SocketAddr, listener: SocketAddr) -> io::Result<()> {
@@ -1375,6 +1509,247 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(proxy.stats().active, 0);
+    }
+
+    /// Reads only this process's own thread table, where a per-connection OS thread would show up.
+    #[cfg(target_os = "linux")]
+    fn threads() -> usize {
+        std::fs::read_dir("/proc/self/task").unwrap().count()
+    }
+
+    /// Eight concurrent flows must share the runtime, and a cancel must release every slot and
+    /// live entry without a blocking join, so neither the slot nor the global permit can leak.
+    #[test]
+    fn concurrent_flows_are_bounded_tasks_and_cancel_releases_every_slot() {
+        let backend = listening();
+        let backend_addr = backend.local_addr().unwrap();
+        let front = listening();
+        let front_addr = front.local_addr().unwrap();
+        let limits = Limits {
+            max_connections: 8,
+            ..Limits::default()
+        };
+        let proxy = Proxy::start(front, limits).unwrap();
+        proxy
+            .authorize(vec![backend_addr], Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        // The backend never accepts, so every flow stays parked on readiness.
+        let mut clients: Vec<TcpStream> = (0..8).map(|_| connect(front_addr)).collect();
+        for client in &mut clients {
+            client.write_all(b"x").unwrap();
+        }
+        for _ in 0..40 {
+            if proxy.stats().active == 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(proxy.stats().active, 8);
+        assert_eq!(proxy.0.slots.load(Ordering::SeqCst), 8);
+        // Flow work never registers a task of its own: the proxy owns exactly its schedulers.
+        assert_eq!(lock(&proxy.0.tasks).len(), 3);
+        proxy.cancel();
+        for _ in 0..40 {
+            if proxy.stats().active == 0 && proxy.0.slots.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(proxy.stats().active, 0);
+        assert_eq!(proxy.0.slots.load(Ordering::SeqCst), 0);
+        assert!(lock(&proxy.0.live).is_empty());
+        for client in &mut clients {
+            let mut byte = [0u8; 1];
+            assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)));
+        }
+    }
+
+    #[test]
+    fn paused_flows_retain_their_socket_but_wait_for_fresh_authorization() {
+        let backend = listening();
+        let target = backend.local_addr().unwrap();
+        echo(backend);
+        let front = listening();
+        let address = front.local_addr().unwrap();
+        let proxy = Proxy::start(front, Limits::default()).unwrap();
+        proxy
+            .authorize(vec![target], Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        let mut client = connect(address);
+        client.write_all(b"one").unwrap();
+        let mut bytes = [0; 3];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"one");
+        proxy.pause();
+        let forwarded = proxy.stats().bytes;
+        client.write_all(b"two").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let error = client.read(&mut bytes).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+        assert_eq!(proxy.stats().active, 1);
+        assert_eq!(proxy.stats().bytes, forwarded);
+        proxy
+            .renew(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"two");
+        assert_eq!(proxy.stats().backend_selections, 1);
+        proxy.disable();
+        eventually_idle(&proxy);
+    }
+
+    #[test]
+    fn a_paused_flow_defers_fin_until_authorization_is_revalidated() {
+        let backend = listening();
+        let target = backend.local_addr().unwrap();
+        let (closed, observed) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for incoming in backend.incoming() {
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let closed = closed.clone();
+                thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    if stream.read_to_end(&mut bytes).is_ok() && bytes == b"finish" {
+                        let _ = closed.send(());
+                        let _ = stream.write_all(&bytes);
+                    }
+                });
+            }
+        });
+        let front = listening();
+        let address = front.local_addr().unwrap();
+        let proxy = Proxy::start(front, Limits::default()).unwrap();
+        proxy
+            .authorize(vec![target], Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        let mut client = connect(address);
+        client.write_all(b"finish").unwrap();
+        for _ in 0..40 {
+            if proxy.stats().bytes >= 6 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(proxy.stats().bytes, 6);
+        proxy.pause();
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        proxy
+            .renew(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"finish");
+        eventually_idle(&proxy);
+    }
+
+    #[test]
+    fn authorization_expiry_cancels_flows_waiting_for_shared_rate_credit() {
+        let backend = listening();
+        let target = backend.local_addr().unwrap();
+        echo(backend);
+        let front = listening();
+        let address = front.local_addr().unwrap();
+        let proxy = Proxy::start(
+            front,
+            Limits {
+                bytes_per_second: 1,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        proxy
+            .authorize(vec![target], Instant::now() + Duration::from_millis(150))
+            .unwrap();
+        let mut client = connect(address);
+        client.write_all(b"ab").unwrap();
+        for _ in 0..40 {
+            if proxy.stats().bytes >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(proxy.stats().bytes, 1);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            proxy.stats().active,
+            0,
+            "expiry must cancel a credit wait, not wait for its refill"
+        );
+        assert_eq!(proxy.0.slots.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pausing_never_extends_the_existing_authorization_deadline() {
+        let backend = listening();
+        let target = backend.local_addr().unwrap();
+        echo(backend);
+        let front = listening();
+        let address = front.local_addr().unwrap();
+        let proxy = Proxy::start(front, Limits::default()).unwrap();
+        proxy
+            .authorize(vec![target], Instant::now() + Duration::from_millis(200))
+            .unwrap();
+        let mut client = connect(address);
+        client.write_all(b"x").unwrap();
+        let mut byte = [0; 1];
+        client.read_exact(&mut byte).unwrap();
+        proxy.pause();
+        thread::sleep(Duration::from_millis(250));
+        eventually_idle(&proxy);
+        assert!(
+            proxy
+                .renew(Instant::now() + Duration::from_secs(2))
+                .is_err()
+        );
+        assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)));
+    }
+
+    /// Run alone: it counts this whole process's threads, which parallel tests also spawn.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "process-global thread count; run alone with --test-threads=1"]
+    fn a_connection_never_starts_an_os_thread() {
+        let backend = listening();
+        let backend_addr = backend.local_addr().unwrap();
+        let front = listening();
+        let front_addr = front.local_addr().unwrap();
+        let limits = Limits {
+            max_connections: 8,
+            ..Limits::default()
+        };
+        let proxy = Proxy::start(front, limits).unwrap();
+        proxy
+            .authorize(vec![backend_addr], Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        let baseline = threads();
+        let mut clients: Vec<TcpStream> = (0..8).map(|_| connect(front_addr)).collect();
+        for client in &mut clients {
+            client.write_all(b"x").unwrap();
+        }
+        for _ in 0..40 {
+            if proxy.stats().active == 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(proxy.stats().active, 8);
+        assert!(threads() <= baseline + 1, "eight flows started OS threads");
+        proxy.cancel();
     }
 
     #[test]
@@ -1719,16 +2094,19 @@ mod tests {
         }
         assert_eq!(proxy.stats().healthy_backends, 0);
     }
+
     #[test]
     fn fractional_low_rates_make_progress_and_waiting_credit_is_cancellable() {
         let rate = Arc::new(Rate::new(2, 1));
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
-        rate.take(1, &stop, &cancelled).unwrap();
+        crate::runtime::handle()
+            .block_on(rate.take(1, &stop, &cancelled))
+            .unwrap();
         let (r, s, c) = (rate.clone(), stop.clone(), cancelled.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
-            let _ = tx.send(r.take(1, &s, &c));
+            let _ = tx.send(crate::runtime::handle().block_on(r.take(1, &s, &c)));
         });
         let result = rx.recv_timeout(Duration::from_secs(2));
         stop.store(true, Ordering::SeqCst);
@@ -1737,11 +2115,13 @@ mod tests {
         let rate = Arc::new(Rate::new(1, 1));
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
-        rate.take(1, &stop, &cancelled).unwrap();
+        crate::runtime::handle()
+            .block_on(rate.take(1, &stop, &cancelled))
+            .unwrap();
         let (r, s, c) = (rate.clone(), stop.clone(), cancelled.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let h = thread::spawn(move || {
-            let _ = tx.send(r.take(1, &s, &c));
+            let _ = tx.send(crate::runtime::handle().block_on(r.take(1, &s, &c)));
         });
         cancelled.store(true, Ordering::SeqCst);
         assert!(
@@ -1831,7 +2211,9 @@ mod tests {
             },
         );
         // Invalid owned context must fail before setns; this creates no namespace.
-        assert!(inner.connect(address, Duration::from_millis(100)).is_err());
+        let result =
+            crate::runtime::handle().block_on(inner.connect(address, Duration::from_millis(100)));
+        assert!(result.is_err());
         assert_eq!(backend.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
@@ -1878,15 +2260,23 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut reader = End::Std(server.try_clone().unwrap());
-        let mut writer = End::Std(server);
+        server.set_nonblocking(true).unwrap();
+        let mut reader = End::Std(server.try_clone().unwrap().into());
+        let mut writer = End::Std(server.into());
         client.write_all(b"ping").unwrap();
         let mut buffer = [0u8; 4];
-        assert_eq!(reader.read(&mut buffer).unwrap(), 4);
+        // Every `Io` operation runs inside the shared runtime context, so this seam is driven
+        // by readiness and never by a timeout.
+        let read = crate::runtime::handle().block_on(async {
+            assert!(reader.ready(false, READ_POLL).await.unwrap());
+            let read = reader.read(&mut buffer).unwrap();
+            writer.write_all(b"pong").unwrap();
+            // A FIN on one direction keeps the reverse direction usable.
+            writer.shutdown_write().unwrap();
+            read
+        });
+        assert_eq!(read, 4);
         assert_eq!(&buffer, b"ping");
-        writer.write_all(b"pong").unwrap();
-        // A FIN on one direction keeps the reverse direction usable.
-        writer.shutdown_write().unwrap();
         let mut reply = [0u8; 4];
         client.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"pong");
@@ -1911,6 +2301,12 @@ mod tests {
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Writable for Counting {
+        async fn writable(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1943,26 +2339,26 @@ mod tests {
             "NATIVE_DEVICE_DENIED",
         ] {
             // Drain the shared bucket: the chunk below can only be delivered after waiting.
-            inner
-                .rate
-                .take(inner.rate.capacity as usize, &stop, &stop)
+            crate::runtime::handle()
+                .block_on(inner.rate.take(inner.rate.capacity as usize, &stop, &stop))
                 .unwrap();
             let before_wait = lock(&inner.rate.tokens).last;
             let checks = AtomicUsize::new(0);
             let mut writer = counted(false);
-            let result = write_chunk(
+            let check = || -> io::Result<()> {
+                // Only Rate::take advances this stamp; checking before it is a regression.
+                assert!(lock(&inner.rate.tokens).last > before_wait);
+                checks.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::new(ErrorKind::PermissionDenied, message))
+            };
+            let result = crate::runtime::handle().block_on(write_chunk(
                 &mut writer,
-                || {
-                    // Only Rate::take advances this stamp; checking before it is a regression.
-                    assert!(lock(&inner.rate.tokens).last > before_wait);
-                    checks.fetch_add(1, Ordering::SeqCst);
-                    Err(io::Error::new(ErrorKind::PermissionDenied, message))
-                },
+                &check,
                 &[7u8; 10],
                 inner,
                 &AtomicU64::new(inner.now_ms()),
                 &AtomicBool::new(false),
-            );
+            ));
             assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
             assert_eq!(checks.load(Ordering::SeqCst), 1);
             assert!(writer.written.is_empty(), "{message}");
@@ -1976,23 +2372,24 @@ mod tests {
         let inner = &proxy.0;
         let checks = AtomicUsize::new(0);
         let mut writer = counted(true);
-        let result = write_chunk(
+        let check = || -> io::Result<()> {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "NATIVE_PERMIT_REVOKED",
+                ))
+            }
+        };
+        let result = crate::runtime::handle().block_on(write_chunk(
             &mut writer,
-            || {
-                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        "NATIVE_PERMIT_REVOKED",
-                    ))
-                }
-            },
+            &check,
             b"payload",
             inner,
             &AtomicU64::new(inner.now_ms()),
             &AtomicBool::new(false),
-        );
+        ));
         assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
         // The first attempt saw WouldBlock; the retry is rechecked and never calls write.
         assert_eq!(writer.calls, 1);
@@ -2042,9 +2439,11 @@ mod tests {
         lock(&proxy.0.live).insert(
             123,
             Live {
-                client: End::Std(server.try_clone().unwrap()),
+                client: End::Std(server.try_clone().unwrap().into()),
                 backend: None,
                 generation: current,
+                activity: Arc::new(AtomicU64::new(0)),
+                cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
         proxy.0.shutdown_live(Some(old));

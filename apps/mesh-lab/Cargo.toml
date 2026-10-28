@@ -6,8 +6,8 @@ rust-version.workspace = true
 
 [features]
 connectivity = ["dep:hmac", "dep:zeroize"]
-connectivity-dht = ["dep:mainline", "connectivity", "dep:tokio", "tokio/time"]
-connectivity-mapping = ["connectivity", "dep:portmapper", "dep:tokio", "tokio/net", "tokio/time"]
+connectivity-dht = ["dep:mainline", "connectivity"]
+connectivity-mapping = ["connectivity", "dep:portmapper"]
 native-acceptance = []
 isolated-kernel-fixture = ["mesh-core/isolated-kernel-fixture"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
@@ -18,8 +18,6 @@ mesh-wire = { path = "../../crates/mesh-wire" }
 mesh-path = { path = "../../crates/mesh-path" }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 portmapper = { path = "../../vendor/portmapper", optional = true }
-# Both backends reuse the supplied runtime; only mapping needs Tokio network IO.
-tokio = { version = "=1.53.3", default-features = false, features = ["rt", "sync"], optional = true }
 mimalloc = "0.1.52"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +25,7 @@ sha2 = { version = "0.11", default-features = false }
 hmac = { version = "0.13", optional = true }
 zeroize = { version = "1", optional = true }
 libc = "0.2"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"], optional = true }

@@ -4,6 +4,8 @@ Status: proposed —— D0 IN_PROGRESS（IGD 可信出口绑定通过限定 Gate
 
 本 ADR 记录已批准原则与待验证的适配问题，不把局部依赖验收当成完整 D0。基线见[实施说明](../connectivity-extension-implementation.md)；IGD 控制 I/O 已编译并隔离验证，映射服务尚未接入，真实受控网关样例尚未执行。建议数值仍待 D0 冻结。
 
+运行时更新：下文不引入业务 Tokio、映射 worker 自建 runtime 的旧约束由 [Tokio 运行时 ADR](tokio-runtime.md) 取代；后续适配应复用宿主 Tokio 和有界命令/结果边界，不再为映射新建运行时或引入第二个运行时库。映射依赖、出口/生命周期验证和 M8 门闩仍未因此完成。
+
 ## Problem
 
 现有 Node 没有任何公网端口映射能力：workspace 依赖树中无 `portmapper`、无 NAT-PMP/PCP/UPnP 实现（`Cargo.toml`、`crates/mesh-core/Cargo.toml`、`apps/mesh-lab/Cargo.toml`）。STUN 已确立"只观测、绝不作为目的地址"的范式（`apps/mesh-lab/src/stun.rs`），但网关侧没有对应能力：

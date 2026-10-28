@@ -32,7 +32,7 @@ const IFF_NO_PI: libc::c_short = 0x1000;
 
 #[derive(Debug)]
 pub struct Tun {
-    file: File,
+    file: crate::runtime::Io<File>,
     name: String,
 }
 
@@ -65,7 +65,7 @@ impl Tun {
         }
         set_mtu(name)?;
         Ok(Self {
-            file,
+            file: file.into(),
             name: name.to_owned(),
         })
     }
@@ -76,6 +76,13 @@ impl Tun {
         check_name(name)?;
         let name = name.to_owned();
         in_owned_namespace(pid, inode, move || Ok(Tun::open(&name)?))
+    }
+
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.file.poll_read_ready(cx)
     }
 
     pub fn name(&self) -> &str {
@@ -149,11 +156,14 @@ pub fn in_owned_namespace<T: Send + 'static>(
     {
         return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
     }
+    // The shared executor must inherit the caller's namespace, never the setup thread's.
+    let runtime = crate::runtime::handle();
     std::thread::spawn(move || {
         // SAFETY: a new thread enters only the verified, caller-owned namespace and then exits.
         if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        let _context = runtime.enter();
         action()
     })
     .join()

@@ -96,6 +96,7 @@ struct Client {
     peer: SocketAddr,
     accepted: u64,
     active: Option<Active>,
+    pending_initial: Option<Vec<u8>>,
 }
 struct Rate {
     share: u32,
@@ -103,7 +104,7 @@ struct Rate {
 }
 
 enum Listener {
-    Lab(TcpListener),
+    Lab(crate::runtime::Io<TcpListener>),
     #[cfg(target_os = "linux")]
     Native(crate::stream::NativeTcpListener),
 }
@@ -207,7 +208,7 @@ impl Host {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         Self::open(
-            Listener::Lab(listener),
+            Listener::Lab(listener.into()),
             address,
             path,
             network,
@@ -352,7 +353,14 @@ impl Host {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        match node.guest_initial(client.peer, frame, wall, now)? {
+        let initial = match node.guest_initial(client.peer, frame, wall, now) {
+            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                client.pending_initial = Some(frame.to_vec());
+                return Ok(());
+            }
+            result => result?,
+        };
+        match initial {
             Initial::Retry(frame) => client.io.enqueue(&frame)?,
             Initial::Accepted(accepted) => {
                 let context = accepted.context;
@@ -514,7 +522,8 @@ impl Host {
             .ok_or(Error::Invalid("GUEST_HOST_CLOSED"))?
         {
             Listener::Lab(listener) => {
-                let (socket, peer) = listener.accept()?;
+                let (socket, peer) =
+                    listener.try_io(tokio::io::Interest::READABLE, |listener| listener.accept())?;
                 Ok((Carrier::Lab(Framed::guest(socket, now)?), peer))
             }
             #[cfg(target_os = "linux")]
@@ -551,6 +560,7 @@ impl Host {
                     peer,
                     accepted: now,
                     active: None,
+                    pending_initial: None,
                 }),
                 Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(Error::Io(error))
@@ -572,6 +582,26 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut readiness = crate::runtime::Readiness::default();
+        if self.clients.len() < CLIENTS
+            && let Some(listener) = &mut self.listener
+        {
+            readiness.add(match listener {
+                Listener::Lab(listener) => listener.poll_read_ready(cx),
+                #[cfg(target_os = "linux")]
+                Listener::Native(listener) => listener.poll_ready(cx),
+            });
+        }
+        for client in &mut self.clients {
+            readiness.add(client.io.poll_ready(cx));
+        }
+        readiness.finish()
+    }
+
     pub(crate) fn poll(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         if self.closed {
             return Err(Error::Invalid("GUEST_HOST_CLOSED"));
@@ -584,52 +614,92 @@ impl Host {
             self.close(node, wall, now);
             return Err(error);
         }
-        if node.management_pending() {
-            for client in &mut self.clients {
-                if let Some(active) = &mut client.active {
-                    active.ready = false;
-                }
-            }
-            self.received.clear();
+        if self.pause_pending(node) {
             return Ok(());
         }
         self.accept_clients(node, wall, now, Self::accept)?;
-        // Remove the current client while operating so total_flows excludes exactly that link.
-        // Duplicates may remove other clients; process each surviving socket at most once.
+        self.poll_clients(node, wall, now, Self::poll_client)
+    }
+
+    fn pause_pending(&mut self, node: &Node) -> bool {
+        if !node.management_pending() && !node.service_pending() {
+            return false;
+        }
+        for client in &mut self.clients {
+            if let Some(active) = &mut client.active {
+                active.ready = false;
+            }
+        }
+        self.received.clear();
+        true
+    }
+
+    fn poll_client(
+        &mut self,
+        client: &mut Client,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_client(client)?;
+        if let Some(active) = &mut client.active {
+            active.refresh(node, wall, now)?;
+            if !active.ready && now.saturating_sub(active.started) >= DEADLINE {
+                return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
+            }
+            if self.total_flows() + active.flows > FLOWS {
+                return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+            }
+            active.drain(node, &mut client.io, wall, now)?;
+        } else if now.saturating_sub(client.accepted) >= DEADLINE {
+            return Err(Error::Invalid("GUEST_INITIAL_DEADLINE"));
+        }
+        if let Some(frame) = client.pending_initial.take() {
+            self.initial(client, node, &frame, wall, now)?;
+            if client.pending_initial.is_some() {
+                return Ok(());
+            }
+        }
+        for frame in client.io.poll(now)? {
+            if client.pending_initial.is_some() {
+                return Err(Error::Invalid("GUEST_INITIAL_PIPELINED"));
+            }
+            self.frame(client, node, &frame, wall, now)?;
+        }
+        Ok(())
+    }
+
+    fn poll_clients(
+        &mut self,
+        node: &mut Node,
+        wall: u64,
+        now: u64,
+        mut operation: impl FnMut(&mut Self, &mut Client, &mut Node, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        // Duplicates may remove other clients; visit each surviving socket at most once.
         let peers: Vec<_> = self.clients.iter().map(|client| client.peer).collect();
         for peer in peers {
+            if self.pause_pending(node) {
+                break;
+            }
             let Some(index) = self.clients.iter().position(|client| client.peer == peer) else {
                 continue;
             };
             let mut client = self.clients.remove(index);
-            let result = (|| {
-                self.check_client(&mut client)?;
-                if let Some(active) = &mut client.active {
-                    active.refresh(node, wall, now)?;
-                    if !active.ready && now.saturating_sub(active.started) >= DEADLINE {
-                        return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
-                    }
-                    if self.total_flows() + active.flows > FLOWS {
-                        return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
-                    }
-                    active.drain(node, &mut client.io, wall, now)?;
-                } else if now.saturating_sub(client.accepted) >= DEADLINE {
-                    return Err(Error::Invalid("GUEST_INITIAL_DEADLINE"));
+            match operation(self, &mut client, node, wall, now) {
+                Ok(()) | Err(Error::Invalid("M6_COMMIT_BUSY")) => self.clients.push(client),
+                Err(error) => {
+                    self.failure(&error);
+                    self.retire(&mut client, node, wall, now);
                 }
-                for frame in client.io.poll(now)? {
-                    self.frame(&mut client, node, &frame, wall, now)?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = &result {
-                self.failure(error);
-                self.retire(&mut client, node, wall, now);
-            } else {
-                self.clients.push(client);
             }
             if !self.budget.healthy() {
                 self.close(node, wall, now);
                 return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
+            }
+            // An earlier client can start a commit in this very batch.
+            if self.pause_pending(node) {
+                break;
             }
         }
         Ok(())
@@ -650,7 +720,7 @@ impl Host {
             self.close(node, wall, now);
             return Err(error);
         }
-        if node.management_pending() {
+        if node.management_pending() || node.service_pending() {
             return Ok(());
         }
         let Some(index) = self.clients.iter().position(|client| {
@@ -687,12 +757,22 @@ impl Host {
             self.charge(active, packet.len())?;
             active.drain(node, &mut client.io, wall, now)
         })();
-        if let Err(error) = &result {
-            self.failure(error);
-            self.retire(&mut client, node, wall, now);
-        } else {
-            self.clients.insert(index, client);
-        }
+        let result = match result {
+            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                self.clients.insert(index, client);
+                self.pause_pending(node);
+                Ok(())
+            }
+            Err(error) => {
+                self.failure(&error);
+                self.retire(&mut client, node, wall, now);
+                Err(error)
+            }
+            Ok(()) => {
+                self.clients.insert(index, client);
+                Ok(())
+            }
+        };
         if !self.budget.healthy() {
             self.close(node, wall, now);
             return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
@@ -774,6 +854,95 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_started_mid_batch_pauses_other_clients_without_retirement() {
+        let mut lab = crate::service::tests::enabled();
+        let node = &mut lab.nodes[1];
+        let mut host = Host::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &lab.dir.join("paused-host"),
+            node.trust.network,
+            node.id(),
+            true,
+        )
+        .unwrap();
+        let mut clients = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (client, server) = crate::stream::lab_pair(2000).unwrap();
+            let peer = server.peer_addr().unwrap();
+            peers.push(peer);
+            clients.push(client);
+            host.clients.push(Client {
+                io: Carrier::Lab(server),
+                peer,
+                accepted: 2000,
+                active: None,
+                pending_initial: None,
+            });
+        }
+        host.received.push_back((([1; 32], 0), vec![1; 20]));
+        node.service_plane.as_ref().unwrap().store.pause_for_test();
+        let mut visited = 0;
+        host.poll_clients(node, 1002, 2000, |_, _, node, wall, now| {
+            visited += 1;
+            node.submit_policy(
+                crate::service::Event {
+                    key: crate::service::Key::guest_epoch(),
+                    effect: mesh_core::service::policy::Effect::Allow,
+                    parents: vec![],
+                },
+                u64::MAX,
+                wall,
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, 1, "a new commit must pause the rest of this batch");
+        assert!(
+            peers
+                .iter()
+                .all(|peer| host.clients.iter().any(|client| client.peer == *peer))
+        );
+        assert!(host.received.is_empty());
+        node.service_plane
+            .as_ref()
+            .unwrap()
+            .store
+            .release_for_test();
+        crate::runtime::handle()
+            .block_on(node.flush_service())
+            .unwrap();
+        visited = 0;
+        host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
+            visited += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            visited, 2,
+            "clients must be available for revalidation after commit"
+        );
+        host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
+            Err(Error::Invalid("M6_COMMIT_BUSY"))
+        })
+        .unwrap();
+        assert_eq!(
+            host.clients.len(),
+            2,
+            "a busy result must not retire a client"
+        );
+        host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
+            Err(Error::Invalid("GUEST_RECEIVE_DENIED"))
+        })
+        .unwrap();
+        assert!(
+            host.clients.is_empty(),
+            "real authorization failures still retire clients"
+        );
+    }
 
     #[test]
     fn ordinary_bind_rejects_native_addresses_before_opening_a_ledger() {

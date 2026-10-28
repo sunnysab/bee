@@ -182,6 +182,7 @@ impl SendQueue {
 
 pub struct Bridge {
     tun: Tun,
+    reading: bool,
     queue: SendQueue,
     routes: Option<crate::management::routes::Routes>,
     pub stats: Stats,
@@ -190,6 +191,7 @@ impl Bridge {
     pub fn new(tun: Tun) -> Self {
         Self {
             tun,
+            reading: true,
             queue: SendQueue::default(),
             routes: None,
             stats: Stats::default(),
@@ -200,6 +202,21 @@ impl Bridge {
         let mut bridge = Self::new(tun);
         bridge.routes = Some(routes);
         Ok(bridge)
+    }
+
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.reading && self.queue.can_read() {
+            self.tun.poll_ready(cx)
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+
+    pub(crate) fn maintenance_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(if self.queue.len() == 0 { 20 } else { 1 })
     }
 
     fn sync_queue_stats(&mut self) {
@@ -286,6 +303,7 @@ impl Bridge {
     }
     /// Configuration/addresses/routes stay with the owned namespace harness, not this bridge.
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        self.reading = false;
         let (local, addresses) = if node.management_state().is_some() {
             let Some(view) = node.address_view() else {
                 if let Some(routes) = &mut self.routes {
@@ -344,6 +362,7 @@ impl Bridge {
             (local, addresses)
         };
         node.check_member_lease(node.id(), now, true)?;
+        self.reading = true;
         self.flush(node, &addresses, &local, now);
         for _ in 0..16 {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.

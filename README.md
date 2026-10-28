@@ -89,6 +89,18 @@ cargo run -p mesh-lab -- --json all > results.jsonl 2> readable.log
 
 `bind_trusted_lab` 只允许loopback监听及目标，避免把可信模式误挂到公网或wildcard。跨主机实验使用默认HopAuth；未来若要放宽到等效认证承载，需单独定义并审查。
 
+## 异步运行时与宿主接入
+
+应用运行时只使用 Tokio，关闭默认 features，启用 `rt / net / time / sync / macros`；不启用 `full`、`io-util` 或 `rt-multi-thread`，不引入第二个运行时库。异步宿主复用当前 runtime；同步 CLI 按需使用一个共享的后台 current-thread runtime。协议核心仍同步、有界处理，不逐包创建 task。
+
+- Member：`service::runtime::run_async` / `run_native_async`；Guest：`service::run_guest_async` / `run_native_guest_async`。原同步 `run` 入口用于 CLI 等同步调用方，在已有 async 上下文中应使用 async 入口。
+- 自行驱动 Node：等待 `node.ready().await` 与维护 timer，再重新采样时钟、调用 `node.poll(wall, now)`；不能只等网络包而停止租约/重传维护。
+- **服务发布 API 已改为 async**：`publish_policy`、`publish_service_definition`、`publish_service_instance`、`publish_guest_grant`、`publish_guest_revocation`、`publish_exposure_lease`、`withdraw_service_object` 必须 `.await`，成功仍表示已持久化，不是仅排进后台队列。
+- M6 的 Store/序号 Journal 由容量 1 的存储 worker 处理。提交及待处理服务记录期间，授权明确返回 `M6_COMMIT_BUSY`；候选不能提前授权或泛洪。退出前 await `node.shutdown_service()`，确保文件锁释放后再重开。CLI 已完成这些接线。
+- 本轮仍以 Linux 为执行目标；没有宣称 Windows/Android 适配、真实公网许可或吞吐收益。M5 水位、Guest 预算和部分 namespace 配置仍存在同步边界，不能把本轮称为全程序无阻塞。
+
+设计取舍、队列/关闭边界及验证入口见 [Tokio 运行时 ADR](docs/adr/tokio-runtime.md)。
+
 ## 当前回退承载：纯 TCP + 既有 Noise
 
 Mesh TCP承载不使用TLS/mTLS、证书或Rustls。TCP只提供有界帧传输，身份及业务机密性沿既有Authority/Noise、Counter/Replay、HopAuth和Path/Label；签名控制面和部分元数据仍可见，不声称整个TCP流被加密。详见[决策与验证](docs/adr/m6-raw-tcp.md)。应用自身的TLS/SSH仍是原始字节透传，Mesh不终止它们。

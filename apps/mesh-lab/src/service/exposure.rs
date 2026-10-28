@@ -260,7 +260,20 @@ impl Plane {
 }
 impl Node {
     /// Publishes a signed temporary descriptor; no socket is opened by publication or Gossip.
-    pub fn publish_exposure_lease(
+    pub async fn publish_exposure_lease(
+        &mut self,
+        lease: Lease,
+        expires: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| {
+            node.submit_exposure_lease(lease, expires, wall, now)
+        })
+        .await
+    }
+
+    pub(crate) fn submit_exposure_lease(
         &mut self,
         lease: Lease,
         expires: u64,

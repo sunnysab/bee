@@ -1,13 +1,16 @@
 //! Linux TCP ownership boundary. No raw descriptor or unguarded stream escapes this module.
 use super::{Address, check_device, device_name, require, set_device};
 use crate::permit::HostPermit;
+use crate::runtime::Io;
 use mesh_core::NodeId;
 use mesh_core::native::{ConnectionLease, Interface, Protocol};
 use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::Interest;
 
 fn denied(error: mesh_core::Error) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
@@ -198,7 +201,7 @@ fn settle(permit: &HostPermit, failure: Failure) -> io::Error {
 }
 
 pub(crate) struct GuardedTcp {
-    socket: Option<TcpStream>,
+    socket: Option<Io<TcpStream>>,
     lease: Option<ConnectionLease>,
     permit: HostPermit,
     local: SocketAddr,
@@ -219,7 +222,7 @@ impl GuardedTcp {
             .check_peer(Protocol::Tcp, peer, remote)
             .map_err(denied)?;
         let lease = permit.core().acquire_connection().map_err(denied)?;
-        let socket = TcpStream::from(bind(&permit, local, true)?);
+        let socket = Io::from(TcpStream::from(bind(&permit, local, true)?));
         let result = (|| {
             check_bound(
                 &permit,
@@ -356,6 +359,25 @@ impl GuardedTcp {
         self.check()?;
         Ok(self.local)
     }
+    /// Waits for the shared socket to become readable. The guard is revalidated first, so a
+    /// revoked capability reports its error instead of looking ready forever.
+    pub(crate) fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.readiness(false, cx)
+    }
+    pub(crate) fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.readiness(true, cx)
+    }
+    fn readiness(&mut self, write: bool, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(error) = self.check() {
+            return Poll::Ready(Err(error));
+        }
+        let socket = self.socket.as_mut().expect("checked socket");
+        if write {
+            socket.poll_write_ready(cx)
+        } else {
+            socket.poll_read_ready(cx)
+        }
+    }
     pub(crate) fn expected_peer(&self) -> Option<NodeId> {
         self.peer
     }
@@ -444,7 +466,7 @@ fn inbound_lease(permit: &HostPermit) -> io::Result<ConnectionLease> {
 }
 
 pub(crate) struct GuardedListener {
-    socket: Option<TcpListener>,
+    socket: Option<Io<TcpListener>>,
     permit: HostPermit,
     local: SocketAddr,
 }
@@ -456,7 +478,7 @@ impl GuardedListener {
             return Err(io::Error::last_os_error());
         }
         let mut listener = Self {
-            socket: Some(TcpListener::from(fd)),
+            socket: Some(Io::from(TcpListener::from(fd))),
             permit,
             local,
         };
@@ -489,23 +511,33 @@ impl GuardedListener {
         }
         result
     }
+    /// Accepts one guarded connection. The real syscall runs inside `try_io`, so a
+    /// `WouldBlock` clears the recorded readiness instead of leaving this listener
+    /// permanently "ready".
     pub(crate) fn accept(&mut self) -> io::Result<GuardedTcp> {
         self.check()?;
         let lease = inbound_lease(&self.permit)?;
-        // SAFETY: null address outputs are allowed; accept4 atomically installs both FD flags.
-        let fd = unsafe {
-            libc::accept4(
-                self.socket.as_ref().expect("checked listener").as_raw_fd(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: accept4 returned a fresh, uniquely owned descriptor.
-        let socket = TcpStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let descriptor = self.socket.as_ref().expect("checked listener").try_io(
+            Interest::READABLE,
+            |listener| {
+                // SAFETY: null address outputs are allowed; accept4 atomically installs both
+                // descriptor flags on the fresh socket.
+                let fd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: accept4 returned a fresh, uniquely owned descriptor.
+                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            },
+        )?;
+        let socket = TcpStream::from(descriptor);
         let remote = socket
             .peer_addr()
             .map_err(|error| io::Error::new(io::ErrorKind::ConnectionAborted, error))?;
@@ -515,7 +547,7 @@ impl GuardedListener {
             .check_accept(Protocol::Tcp, self.local, remote)
             .map_err(accept_error)?;
         let mut stream = GuardedTcp {
-            socket: Some(socket),
+            socket: Some(Io::from(socket)),
             lease: Some(lease),
             permit: self.permit.clone(),
             local: self.local,
@@ -528,6 +560,16 @@ impl GuardedListener {
     pub(crate) fn local_addr(&mut self) -> io::Result<SocketAddr> {
         self.check()?;
         Ok(self.local)
+    }
+    /// Waits for an incoming connection after revalidating the guard.
+    pub(crate) fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(error) = self.check() {
+            return Poll::Ready(Err(error));
+        }
+        self.socket
+            .as_mut()
+            .expect("checked listener")
+            .poll_read_ready(cx)
     }
 }
 
@@ -667,7 +709,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut stream = GuardedTcp {
-                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
                 permit: permit.clone(),
                 local: "192.0.2.1:49001".parse().unwrap(),
@@ -693,7 +735,7 @@ mod tests {
             crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
                 let permit = node.native.as_ref().unwrap().clone();
                 let mut stream = GuardedTcp {
-                    socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                    socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                     lease: Some(permit.core().acquire_connection().unwrap()),
                     permit: permit.clone(),
                     local: "192.0.2.1:49001".parse().unwrap(),
@@ -718,7 +760,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let mut stream = GuardedTcp {
-                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
                 permit: permit.clone(),
                 local: "192.0.2.1:49001".parse().unwrap(),
@@ -741,7 +783,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native.as_ref().unwrap().clone();
             let stream = GuardedTcp {
-                socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                 lease: Some(permit.core().acquire_connection().unwrap()),
                 permit: permit.clone(),
                 local: "192.0.2.1:49001".parse().unwrap(),
@@ -774,7 +816,7 @@ mod tests {
             crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
                 let permit = node.native.as_ref().unwrap().clone();
                 let mut stream = GuardedTcp {
-                    socket: Some(TcpStream::from(tcp_fd(false).unwrap())),
+                    socket: Some(Io::from(TcpStream::from(tcp_fd(false).unwrap()))),
                     lease: Some(permit.core().acquire_connection().unwrap()),
                     permit: permit.clone(),
                     local: "192.0.2.1:49001".parse().unwrap(),

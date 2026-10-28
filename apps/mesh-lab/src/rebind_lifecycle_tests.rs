@@ -149,7 +149,7 @@ fn rb03_old_source_replay() {
         replacement.set_nonblocking(true)?;
         let new_address = replacement.local_addr()?;
         ensure(new_address != old_address, "NEW_TUPLE_REUSED_THE_OLD_PORT")?;
-        nodes[0].sockets[0] = replacement;
+        nodes[0].sockets[0] = replacement.into();
 
         // Real PathChallenge/ProbeAck migration of that node, driven exactly as RB01 does.
         let trigger = nodes[0].send_ip(forward, &experiment::ipv4(&[0x5a; 880]), 8, None, AT)?;
@@ -338,7 +338,7 @@ fn rb05_timeout_preserves_old_path() {
         replacement.set_nonblocking(true)?;
         let new_address = replacement.local_addr()?;
         ensure(new_address != old_address, "NEW_TUPLE_REUSED_THE_OLD_PORT")?;
-        nodes[0].sockets[0] = replacement;
+        nodes[0].sockets[0] = replacement.into();
 
         // A bounded candidate from the new tuple; A's copy of the signed challenge is withheld
         // off its new socket instead of being answered, so no ACK can ever commit.
