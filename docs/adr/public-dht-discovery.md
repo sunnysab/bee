@@ -1,8 +1,8 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
-Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，Root 编辑时点为 `de263b2`。
+Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，Root 编辑时点为 `115b804`。
 
-本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告原结论 `ACCEPT_HOST_ANNOUNCE_SCOPED` 仅覆盖源 `39e3cc1` delta；Root 编辑时点 `de263b2` 已含 D4、SDK guard 与 D3 宿主，integration 父提交 `0644e2e` 另含 D2 publication。当前自动链路修复已完成 002 执行与 4a 限定独审，待本交付提交及 Root fast-forward/真实 Root 门禁（以交付回执为准），不代表 D3/D5 NAT 或最终 D6 全部通过。SDK events 与 diag782 尚未合入。历史隔离验证仍见[原合流证据](../evidence/connectivity/host-integration/001/README.md)，实现理由见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)。
+本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告原结论 `ACCEPT_HOST_ANNOUNCE_SCOPED` 仅覆盖源 `39e3cc1` delta；Root 编辑时点 `115b804` 已含 D4 seed、SDK guard、D3 宿主、D2 publication及自动链路批准/Pending修复，其真实 Root 小门禁见原交付。当前 115＋782 诊断语义合流已完成 fresh QA 与限定独审，待本次交付提交及 Root fast-forward/真实 Root 门禁（以新交付回执为准），不代表完整 D4/D5 NAT 或最终 D6。SDK events/perf 尚未合入。历史隔离验证仍见[原合流证据](../evidence/connectivity/host-integration/001/README.md)，实现理由见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)。
 
 ## Problem
 
@@ -47,6 +47,9 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 
 - 一个批次的本地有效期是 `HINT_TTL_MS = 30_000`，从本机首次观察该 `sequence` 起算；查询周期是 `LOOKUP_PERIOD_MS = 60_000`。TTL 短于周期是故意的保守过期策略：宁可在每个周期末尾有一段时间看不到提示，也不用延长 TTL 假装新鲜。它不是待修的 P1，也不因此新增调度机器。
 - 关闭的 5s（`DiscoveryCleanup::WAIT_BUDGET`）是**调用者等待上界**，不是强杀承诺：预算过期报 `DISCOVERY_CLOSE_TIMEOUT` 并保留真实未退出的 owner（`JoinHandle` 留在槽里，可重试），SDK 的阻塞 drop 始终在 blocking 线程，不宣称线程被强杀。
+- D4 P2 补齐（007 命令复验通过，24ea 独审限定 ACCEPT）：一次后台 lookup 成功结束且后端去重、scope 过滤后为空，通过原 `Snapshot.error` → `Discovery::take` → `Node::record_drop` 发布固定 `DISCOVERY_LOOKUP_EMPTY`，可从公开 `Node::stats.drop_reasons` 观察。它只表示本次单 key 查询无候选，不是双 key 轮次、完整 DHT 遍历或 JOIN/握手终局失败；当前/旧 key 仍轮流共用每 60s 一次查询预算，不加查。另一个仍新鲜、同 generation 的非空结果不会被空结果覆盖，也不会重发旧批次来续 TTL。
+- 配对的 3 次上限是**准入尝试**，不是 3 次完整握手。全部组合因次数/容器/前缀容量永久拒绝时报告独立 `DISCOVERY_ADMISSION_EXHAUSTED`；短暂限速与 cooldown 不冒充耗尽，`HOP_HANDSHAKE_BUSY` 不冒充认证失败。候选入口的其他真实拒绝沿原错误记录，后端错误/取消/关闭优先于空结果或预算诊断；旧 generation 不输出诊断。
+- 诊断按 `(generation, sequence)` 最多记录一次，不逐 poll 增长；健康已认证 seed 不触发空结果或预算诊断，不被断开或重建会话。后续有效结果以原 latest-value 规则清除批次错误，累计 drop 统计不回滚、不伪装当前状态。`enable_discovery* → Ok` 仍只表示 worker 已注册，`begin_session → NO_CONTROL_ROUTE` 仍只表示该次业务请求无路由，二者均不替代本次查询诊断。
 
 建议数值（**待冻结**）：公告频率、未启用路径的双 key 公告顺序、每 Network 配额；已落地常量见上文与[跨模块契约 C1/C2](connectivity-contracts.md)。
 
@@ -69,7 +72,7 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 - 两个宿主组合 check、build、all-target clippy、fmt 均 PASS。最新独审 `ACCEPT_HOST_ANNOUNCE_SCOPED` 在源码层关闭最后一个 stop→cleanup→enable 续期 P1，未发现新 P0/P1；执行回执中的“未 review”是并行时态，现已完成静审，静审本身不代签实验。
 - 原 3 个 P1、后续剩余 P1、旧 feature cfg 失败及原 logs/证据原样保留，不将历史失败回写为成功，也不据此关闭旧 wire-count 缺口。编辑前 note tree/archived PASS、format FAIL；本次修正文档后的三项门禁交 executor 重验，未预称本笔记重验通过。
 
-最新执行与静审回执分别为 `51e46f76-24cd-42f3-b567-4fd36e41a58f_worker_output.md`、`40c93aa5-bf24-4ea9-a3e5-f1ca974604de_file-reviewer_output.md`；证据归属为 `docs/evidence/connectivity/d3-host/` 与 `docs/evidence/connectivity/mainline-put-permit/`。这些结果仅支持宿主限定验证/静态接受；宿主尚未合入 Root，真实 gateway、双 WAN、完整 D3/D5 NAT 矩阵和最终 D6 仍待验证，公共部署仍关闭。
+最新执行与静审回执分别为 `51e46f76-24cd-42f3-b567-4fd36e41a58f_worker_output.md`、`40c93aa5-bf24-4ea9-a3e5-f1ca974604de_file-reviewer_output.md`；证据归属为 `docs/evidence/connectivity/d3-host/` 与 `docs/evidence/connectivity/mainline-put-permit/`。这些历史结果仅支持原宿主限定验证/静态接受；宿主及原自动链路已在 Root `115b804`，当前诊断合流状态见下文，真实 gateway、双 WAN、完整 D3/D5 NAT 矩阵和最终 D6 仍待验证，公共部署仍关闭。
 
 ## Alternatives considered
 
@@ -177,7 +180,7 @@ Cookie/签名/Noise/READY → Session/Path → DATA、同 key 陌生 tuple/错 k
 
 私有 Testnet 测试由现有 `DhtBackend` 显式公告 B 的真实 UDP tuple；未声称覆盖 D3 自动 publisher、公共 DHT、真实 NAT 或双 WAN。
 D4 上述 6/6 及既有回归只属于原 D4 证据；当前另补 `protected_seed_start_validation_precedes_admission`，检查空 secret 路径、零 router 端口及 TCP-only 宿主在 seed 准入/worker 启动前拒绝，本轮两个 feature 组合均为 seed 7/7（包含此新增用例）。
-隔离树保留共享启动校验、D3 公告撤销与 Node-held `Instant`/新观测 revision；D3/D4 合流的限定双 feature 回归与四 feature 编译/Clippy 门禁已执行，精确范围见[本轮证据](../evidence/connectivity/host-integration/001/README.md)，不复用旧 source SHA 作为新合流通过凭据，仍待独立审查与父代理提交裁决。
+隔离树保留共享启动校验、D3 公告撤销与 Node-held `Instant`/新观测 revision；D3/D4 合流的限定双 feature 回归与四 feature 编译/Clippy 门禁已执行，精确范围见[本轮证据](../evidence/connectivity/host-integration/001/README.md)，不复用旧 source SHA 作为新合流通过凭据；原合流已进入 Root `115b804`，当前诊断合流另按新 SOURCE 验收。
 
 ## D2/D3/D4 自动链路回归（002 已验与限定独审）
 
@@ -193,6 +196,34 @@ B 通过现有真实 `Client` owner 的测试 helper 替换 watch，消费一条
 
 同时修复 Pending 撤销顺序：保留已确认 lease owner 时，在借用可变 mapping state、suspend/撤 own publication **之前**同步撤 D3 permit，保留末尾观测变化检测。新增 `dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put` 与 `pending_mapping_revokes_the_inflight_permit_before_suspension_starts`，分别以生产批准/真实 SDK PUT 正对照、suspend 入口原子 fence checkpoint 覆盖两个问题。002 已按新源码验收：dense/Pending/frozen 三个 exact 各 1/1、autoExact 1/1（生产 PUT→认证 DATA、显式 cleanup→第二 DATA 均到达）；相关测试 158 次 passed、141 unique、0 failed、2 ignored，新四 feature check/Clippy/build 12/12、fmt 及 Node26 note 三脚本通过。独审 `4a58b34d` 为 `ACCEPT_APPROVAL_WINDOW_AND_PENDING_SCOPED`，原 ca8 P2 已关闭、无 must-fix；完整原文与范围见[003 交付](../evidence/connectivity/automatic-join-integration/003-delivery/README.md)。001 原 FAIL 与采证器旧误计数失败原样保留；旧 sample 机制不据此认定为 001 唯一运行首因。
 
+### D4 P2 补齐：007 复验与独审限定通过
+
+扩展原坏文件/Relay fixture：为从未启动 Node 的独立 `offlineSeed` 签发合法票据，写入真实受保护 MST1 文件，在私有 Testnet 不公告；启用返回后只等首个已完成 lookup，断言公开 `drop_reasons["DISCOVERY_LOOKUP_EMPTY"] == 1`、重复 poll 不重复记录、前后 `begin_session(offlineSeed)` 均为 `NO_CONTROL_ROUTE`，并保持既有 Bootstrap、真实三节点 Relay DATA、Session epoch 及 Counter 连续。没有把健康 Relay 目标当作无路由目标。
+
+`discovery.rs` 内的小回归另覆盖空的交替结果不覆盖新鲜批次、取消错误优先、有效新结果清理错误且不复活 stale hint、旧 generation 不输出、真实候选跨 peer 拒绝只记录一次、3 次准入耗尽时原握手仍 pending、新地址认证恢复和健康 seed 抑制诊断。[005 命令复验证据](../evidence/connectivity/d4-seeds/005-diagnostics/result.json)绑定格式化后重新编译的源码：新增3项与改造的 Relay fixture 逐项通过；protected_seeds 6/6、wait_tests 4/4、原 discovery 13/13、join 2/2、secret 6/6、rotation 相关2项 exact 均通过，共32个不同目标测试（单项与模块子集不重复累计）。三档 check/Clippy all-targets `-D warnings`、workspace/DHT build 与 fmt 通过；note 校验见005原始日志。裸 rotation filter 误执行的额外 admission/fragment 各1项及1个 ignored 如实单列，不混入目标统计。原 bd74 的 BLOCK 作为历史保留，后续 TTL/原子修订由007复验及24ea独审限定接受（见下文）；旧日志/manifest 保持原字节，不撤销原 MST scoped ACCEPT，不代表 D3/D5 或公共 DHT 已验收。
+
+### D4 P2 后续：首次观察 TTL 同源协调（006 串行复验、007 当前修订复验通过）
+
+cda 静审指出：先前 worker 用 lookup 开始时刻判断新鲜，Admission 却从 Node 首次观察起算，延迟取用时会提前覆盖仍有效的批次。本次删除 `Worker.hinted_at`，仅在内部 `Snapshot.observed` 保存原 `Admission.received_at` 的首次 Node 逻辑时间及单向过期位；同 generation/sequence 的起点只写一次，后续 take 只允许过期位 false→true。worker 只读该保留状态，不比较 Node now、worker elapsed 或墙钟，不假设二者原点/速率一致；Node 暂停 polling 时，不由 worker 墙钟强行缩短 Node 定义的 TTL。旧 generation 不回写，过期批次不因反复读取复活，未观察批次仍遵循原 latest-value 覆盖语义，真实后端错误仍优先覆盖。
+
+保留旧 Snapshot 时只推进 worker 轮次计数，不改旧 Snapshot.sequence/首次观察时间，以维持 current/previous 轮流；不增加查询、并发或60s周期预算。新增精确 50s 首次观察→下一次空查询→60s 仍保留→80s 到期且反复 take 不续期的小回归，并保留原 fresh/error/旧 generation、pending/healthy、受保护文件与真实 Relay DATA/Counter 断言。006 的串行复验通过，但其后17e独审仍发现下述并发缺口；当前修订的验证以007为准。005 的32目标 PASS及 collector 偏差仅为前一版真实记录，不套用为当前源码的新测，也不与006/007重复合计。
+
+### D4 P2 后续：观察与空结果发布的原子边界（007 复验、24ea 独审限定通过）
+
+17e 静审指出，worker 原先先加锁判断保留、解锁后再经 `publish_at` 加锁发布，Node 可在两次锁之间首次观察旧批次，随后仍被空结果覆盖。本次在同一 `results` guard 内完成保留判断、轮次推进及必要的 Snapshot 替换，持锁分支不调用会重入该锁的 `publish_at`。同时确认现 `Discovery::take` 从读取同 generation/sequence 到有界 Admission 选择、首次观察写入和单向过期均在同一 `try_lock` 临界区；不先 clone 解锁再补写 observation，锁忙就跳过且不虚构首次观察。运行时临界区只做有界本地操作，无 SDK、IO 或回调，Node 不等待锁。
+
+新增确定性两种先后顺序回归：使用仅 `cfg(test)` 的 worker barrier 钩子，在保留判断后、替换前持锁暂停；Node 先观察时已返回的新鲜提示必须保留原批次至80s，worker 先持锁时 Node `try_lock` 不得产生观察或修改 Admission，发布后按最新空批次读取。同步不使用 sleep，所有断言安排在释放 barrier、join 后，避免失败断言把 worker 留在 barrier。原50→60→80、单向过期、错误优先、pending/healthy 与真实保护文件/Relay DATA/Counter断言不削弱。[007 当前修订复验](../evidence/connectivity/d4-seeds/007-atomic/result.json)：新交错 exact1、原50→60→80 exact1、wait6、discovery13、真实受保护文件 AUTH→DATA1、offlineSeed/Relay1、原 join2 全部通过，**23个不同测试／25次执行，0失败／0忽略**；两个 exact 均为 wait6 子集，不与005/006累计。DHT-only 与 DHT+Mapping 的 all-target check/Clippy `-D warnings`/build 六项、fmt、Node26全局 note 三脚本均通过。default/connectivity-only 仅承接006记录的结果及其005沿用项，并非本轮新测。[008交付归档](../evidence/connectivity/d4-seeds/008-delivery/README.md)保留 bd74/cda/17e 原 BLOCK 原文与24ea `ACCEPT_DISCOVERY_DIAGNOSTICS_SCOPED`：新限定接受关闭17e P2，不改写旧判定；独审不代签命令门禁。此次仅为本 tree 的诊断与TTL原子补丁，不宣称 Root/D3 合流、完整 D4/D5、自动公告或公网/NAT验收。
+
+### 115 宿主公告与 782 诊断语义合流（fresh QA 与限定独审通过）
+
+源码 writer 在 integration 解 `discovery.rs` / `discovery_tests.rs` 的 cherry 冲突，QA 仅机械格式化；交付 writer 不再修改业务代码或断言。115 的共享 `started: Instant` 稳定批准、Node 持有的跨 worker 首次绝对窗、私有观测 revision、早 Pending revoke、双 opt-in/M8/WAN/mesh port 与逐 PUT guard 保留；782 的 `Snapshot.observed`、Node 逻辑首次观察 TTL/单向过期，以及 take/Admission/首次观察和空结果保留判断/替换各自在同一 results guard 内的原子边界同时保留。Node 锁忙仍直接跳过，不增加 IO 或阻塞锁。
+
+`Snapshot` 同时保存 lookup `error`、独立 `announce_error` 与 `observed`，新 literal 用默认元数据初始化；保留旧批次时不改其 sequence 或 TTL，公告结果仅在当前 generation 更新独立字段，不用已推进的 worker sequence 拒掉该更新。诊断仍按 generation/sequence 单次报告，lookup/backend 错误优先，保留永久 Admission 耗尽和健康 seed 抑制语义。已完成的 0 peer 查询只产生 `DISCOVERY_LOOKUP_EMPTY` 诊断，不阻止同周期生产公告；current/previous 的选择继续由 D3 独立 cycle 计数器驱动，共用原 60 秒/单操作预算，不从保留批次的 sequence 推断查询轮次。
+
+扩原自动链路用例：B 首轮尚无人公告时必须记录一次公开 Empty drop，重复 poll 不重复计数，随后仍由生产 worker PUT、A 受保护 seed 自动认证及完整 DATA/清理后 DATA 证明链路。扩原 fresh/错误回归：空查询保留旧 seq/观察时间后独立公告错误仍可报告、不覆盖新鲜 hints；后端错误优先、旧 generation 不附公告结果。007 barrier、50→60→80、dense/Pending/frozen-stop 与原票据/Relay/Session/Counter 断言保留。
+
+115＋782 当前语义合流已按新 SOURCE 完成 [001 fresh QA](../evidence/connectivity/diagnostic-host-integration/001/README.md)：16 条测试命令、82 次 passed、49 个宿主 unique、0 failed/ignored；autoExact 1/1（18.22s）达到 Empty drop 恰一次→生产 guarded PUT→受保护 seed 自动认证→首 DATA→显式 cleanup→第二 DATA。两 feature 的 wait 各6、dense/Pending/frozen-stop exact 各1、真实 offlineSeed/Relay 均通过；双 feature check/Clippy/build 6/6、default all-target check、fmt、Node26 note 三脚本通过。独审结论 `ACCEPT_DIAGNOSTIC_HOST_INTEGRATION_SCOPED`，无必须修复项；原文及交付范围见 [002 delivery](../evidence/connectivity/diagnostic-host-integration/002-delivery/README.md)。Root 编辑时点仍为 `115b804`；本次诊断提交/Root fast-forward 与真实小门禁另留交付回执，不冒充已完成。115 的002、782 的007及各自 ACCEPT 仍仅属原历史范围；secret6/rotation2 仅按相同源 hash carry-forward，不算本次新测。没有加入 SDK events/perf 或另一树故障矩阵 WIP，不证明真实 NAT、公网或完整 D4/D5；LOOKUP_EMPTY 不等同双 key 轮次或 JOIN 终局失败。
+
 ## 未冻结 / 开放项
 
-已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root 编辑时点 `de263b2` 已含 D4、SDK guard 与 D3；本次自动链路已执行及限定独审，提交/Root 门禁见交付回执。仍开放：真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。
+已对接：可信种子 `MAX_POLL_SEEDS = 4`、提示容器 `MAX_CONTAINER = 64` 与前缀 `MAX_PREFIXES = 16`、`DiscoverySecret` 文件格式与固定向量、双 key 窗口（≤600000ms）、managed 拒绝点与 tag11 编码，以及 D4 的 `MST1` 受保护可信 seed 宿主入口（原 6/6 限定验证）。D3 公告资格与宿主接线在源 `39e3cc1` 已完成双 feature 限定验证/静态接受；Root 编辑时点 `115b804` 已含 D4 seed、SDK guard、D3 与自动链路；当前诊断合流 fresh QA/限定独审通过，提交/Root 门禁见新交付回执。仍开放：真实 gateway、DHT-04 双 WAN 负对照、宿主双 key 共同预算与固定 10 轮完整矩阵（D3–D5）、最终 D6；`PUBLIC_DEPLOYMENT_ALLOWED = false` 保持不变。

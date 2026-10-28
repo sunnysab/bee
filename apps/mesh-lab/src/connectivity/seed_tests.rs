@@ -444,7 +444,7 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
 }
 
 #[test]
-fn bad_seed_file_preserves_existing_bootstrap_relay_and_session_data() -> Result<()> {
+fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter() -> Result<()> {
     let scratch = Scratch::new()?;
     let root = Identity::generate()?;
     let mut nodes = Vec::new();
@@ -489,5 +489,96 @@ fn bad_seed_file_preserves_existing_bootstrap_relay_and_session_data() -> Result
     assert_eq!(nodes[1].session_count(), 0);
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
     assert_eq!(nodes[0].neighbors[&relay_id].configured, configured);
+
+    // A separate, lawful seed has never run a Node and has no announced mesh endpoint.
+    let offline = Identity::generate()?;
+    let offline_id = offline.id();
+    let mut claims = tickets[1].claims.clone();
+    claims.subject = offline.public();
+    let offline_ticket = Ticket::sign(claims, &root)?;
+    let file = scratch.0.join("offline-seeds");
+    drop(DiscoverySeeds::create(
+        &file,
+        nodes[0].trust.network,
+        a_id,
+        &[offline_ticket],
+    )?);
+    let _key = protected_key(&scratch, nodes[0].trust.network)?;
+    let (_testnet, bootstrap) = testnet();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let loaded = DiscoverySeeds::load(&file, nodes[0].trust.network, a_id)?;
+    let started = Instant::now();
+    nodes[0].enable_discovery_with_seeds(
+        loaded,
+        config(&scratch, bootstrap),
+        runtime.handle(),
+        WALL,
+        0,
+    )?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "startup waited for discovery"
+    );
+    assert!(nodes[0].discovery_enabled());
+    assert!(matches!(
+        nodes[0].begin_session(offline_id, WALL, 0),
+        Err(Error::Invalid("NO_CONTROL_ROUTE"))
+    ));
+    // Stop waiting at the first completed lookup, well before the next 60-second period.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline
+        && !nodes[0]
+            .stats
+            .drop_reasons
+            .contains_key("DISCOVERY_LOOKUP_EMPTY")
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        pump(&mut nodes, 0)?;
+    }
+    assert_eq!(
+        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+        Some(&1)
+    );
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+        Some(&1)
+    );
+    assert!(nodes[0].neighbor_epoch(offline_id).is_none());
+    assert!(!nodes[0].neighbors.contains_key(&offline_id));
+    assert!(matches!(
+        nodes[0].begin_session(offline_id, WALL, 0),
+        Err(Error::Invalid("NO_CONTROL_ROUTE"))
+    ));
+
+    let binding = nodes[0].paths.route(route, 0)?;
+    let (peer, session_epoch, label) = (binding.peer, binding.epoch, binding.label);
+    let probe = nodes[0]
+        .sessions
+        .get_mut(&(peer, session_epoch))
+        .expect("existing session")
+        .encrypt(&packet, label, 8, 0)?;
+    let counter = mesh_wire::DataHeader::decode(&probe)?.counter;
+    let forwarded = nodes[1].stats.forwarded;
+    nodes[0].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert!(
+        nodes[2]
+            .receive_ip()
+            .is_some_and(|received| received.packet == packet)
+    );
+    assert!(nodes[1].stats.forwarded > forwarded);
+    assert_eq!(nodes[1].session_count(), 0);
+    assert_eq!(nodes[0].session_epoch(b_id), epoch);
+    assert_eq!(nodes[0].neighbors[&relay_id].configured, configured);
+    let probe = nodes[0]
+        .sessions
+        .get_mut(&(peer, session_epoch))
+        .expect("same session")
+        .encrypt(&packet, label, 8, 0)?;
+    assert_eq!(mesh_wire::DataHeader::decode(&probe)?.counter, counter + 2);
+    runtime.block_on(nodes[0].disable_discovery())?;
     Ok(())
 }

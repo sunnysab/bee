@@ -96,6 +96,15 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     publisher.allow_unverified_announce = true;
     nodes[1].enable_discovery(publisher, runtime.handle())?;
     wait_for_batch(&mut nodes, 1, 0)?;
+    // Nobody has published this key yet; the first completed empty lookup is reported only once
+    // and must not veto the publisher's later guarded PUT or the protected-seed DATA chain.
+    for _ in 0..3 {
+        nodes[1].poll(WALL, 0)?;
+        assert_eq!(
+            nodes[1].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+            Some(&1)
+        );
+    }
 
     let searcher = backend(&bootstrap)?;
     let mut published = false;

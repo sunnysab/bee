@@ -234,6 +234,8 @@ pub(super) struct Snapshot {
     pub(super) error: Option<&'static str>,
     /// Announcement outcome of the same batch; it never replaces the hints of that batch.
     pub(super) announce_error: Option<&'static str>,
+    /// First Node logical observation and a latched expiry bit; never a worker clock sample.
+    pub(super) observed: Option<(u64, bool)>,
 }
 
 /// One host-approved announcement, captured by the Node and never re-stamped by the worker.
@@ -313,6 +315,21 @@ impl Admission {
             budget: Bucket::new(ATTEMPTS_BURST, ATTEMPTS_BURST),
             cursor: 0,
         }
+    }
+
+    /// Whether every pair is permanently refused, not merely cooling down or rate limited.
+    fn exhausted(&self, snapshot: &Snapshot, seeds: &[NodeId]) -> bool {
+        !snapshot.hints.is_empty()
+            && !seeds.is_empty()
+            && snapshot.hints.iter().all(|address| {
+                seeds.iter().all(|seed| {
+                    let known = self.attempts.get(&(*seed, *address)).copied().unwrap_or(0);
+                    known >= HINT_ATTEMPTS
+                        || (known == 0 && self.attempts.len() >= MAX_CONTAINER)
+                        || (!self.prefixes.contains_key(&prefix_of(*address))
+                            && self.prefixes.len() >= MAX_PREFIXES)
+                })
+            })
     }
 
     /// Bounded selection for exactly one poll.
@@ -427,8 +444,8 @@ pub(crate) struct Discovery {
     clock: Arc<AtomicU64>,
     /// Stable origin also lets the Node retain the exact first conservative worker deadline.
     started: Instant,
-    /// Sequence whose published error was already reported, so one failure is not counted per poll.
-    reported: u64,
+    /// Generation and sequence already diagnosed; never count one failure on every poll.
+    reported: Option<(u64, u64)>,
     completion: Arc<Completion>,
 }
 
@@ -644,6 +661,8 @@ impl Discovery {
             permit_epoch: Arc::clone(&permit_epoch),
             #[cfg(all(test, feature = "connectivity-mapping"))]
             forced: false,
+            #[cfg(test)]
+            empty_result_barrier: None,
         };
         let completion = Completion::new(outcome, runtime.spawn_blocking(move || worker.run()));
         Self {
@@ -664,7 +683,7 @@ impl Discovery {
             permit_epoch,
             clock,
             started,
-            reported: 0,
+            reported: None,
             completion,
         }
     }
@@ -804,24 +823,45 @@ impl Discovery {
     /// so every address beyond the per-poll budget gets its turn instead of being dropped. A busy
     /// slot reports nothing, and one published error is reported once per sequence.
     fn take(&mut self, now: u64) -> Option<(Option<&'static str>, DialAttempts)> {
-        let slot = match self.results.try_lock() {
+        let mut slot = match self.results.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let snapshot = slot.as_ref()?;
+        let snapshot = slot.as_mut()?;
         let generation = self.generation.load(Ordering::Acquire);
-        let hints = self.admission.poll(snapshot, &self.seeds, generation, now);
-        let mut error = None;
-        if self.reported != snapshot.sequence {
-            self.reported = snapshot.sequence;
-            // The batch outcome is primary, so one sequence never reports two codes.
-            error = snapshot.error.or(snapshot.announce_error);
+        if snapshot.generation != generation {
+            return None;
         }
+        // Select hints and mark their observation under the same guard used by publication.
+        let mut hints = self.admission.poll(snapshot, &self.seeds, generation, now);
+        let observed = snapshot
+            .observed
+            .get_or_insert((self.admission.received_at, false));
+        observed.1 |= now.saturating_sub(observed.0) >= HINT_TTL_MS;
+        let expired = observed.1;
+        if expired {
+            hints.clear();
+        }
+        let error = snapshot.error.or(snapshot.announce_error).or_else(|| {
+            (!expired && self.admission.exhausted(snapshot, &self.seeds))
+                .then_some("DISCOVERY_ADMISSION_EXHAUSTED")
+        });
+        drop(slot);
+        let error = error.filter(|_| self.report());
         if hints.is_empty() && error.is_none() {
             return None;
         }
         Some((error, hints))
+    }
+
+    fn report(&mut self) -> bool {
+        let batch = (self.generation.load(Ordering::Acquire), self.admission.seen);
+        if self.reported == Some(batch) {
+            return false;
+        }
+        self.reported = Some(batch);
+        true
     }
 
     fn local_addr(&self) -> Option<SocketAddrV4> {
@@ -938,6 +978,8 @@ struct Worker {
     /// Test-only: run the next loop iteration as if the period had elapsed.
     #[cfg(all(test, feature = "connectivity-mapping"))]
     forced: bool,
+    #[cfg(test)]
+    empty_result_barrier: Option<Arc<std::sync::Barrier>>,
 }
 
 enum Woke {
@@ -1079,6 +1121,7 @@ impl Worker {
         };
         self.cycles = self.cycles.wrapping_add(1);
         self.lookup(generation, key.bytes);
+        // A completed empty lookup is diagnostic, not a transport failure or an announce veto.
         self.announce(secret, generation, key);
     }
 
@@ -1094,6 +1137,7 @@ impl Worker {
             Ok(peers) => Ok(peers.into_iter().take(MAX_HINTS).collect()),
             Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
             Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
+            Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
             Err(_) => Err("DISCOVERY_LOOKUP_FAILED"),
         };
         // A query that overlapped a withdrawal, a restore or any other generation change is void:
@@ -1101,7 +1145,40 @@ impl Worker {
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
             return;
         }
+        self.lookup_result(generation, found);
+    }
+
+    fn lookup_result(
+        &mut self,
+        generation: u64,
+        found: std::result::Result<Vec<SocketAddrV4>, &'static str>,
+    ) {
         match found {
+            Ok(hints) if hints.is_empty() => {
+                // Observation cannot interleave between the retention check and replacement.
+                let mut slot = lock(&self.results);
+                let retain = slot.as_ref().is_some_and(|snapshot| {
+                    snapshot.generation == generation
+                        && !snapshot.hints.is_empty()
+                        && snapshot.observed.is_some_and(|(_, expired)| !expired)
+                });
+                #[cfg(test)]
+                if let Some(barrier) = &self.empty_result_barrier {
+                    barrier.wait();
+                    barrier.wait();
+                }
+                // Retention keeps the old batch sequence and TTL; cycle parity is independent.
+                self.sequence = self.sequence.wrapping_add(1);
+                if !retain {
+                    *slot = Some(Snapshot {
+                        sequence: self.sequence,
+                        generation,
+                        hints,
+                        error: Some("DISCOVERY_LOOKUP_EMPTY"),
+                        ..Snapshot::default()
+                    });
+                }
+            }
             Ok(hints) => self.publish_at(generation, hints, None),
             Err(error) => self.publish_at(generation, Vec::new(), Some(error)),
         }
@@ -1162,7 +1239,7 @@ impl Worker {
             return;
         }
         let error = outcome.err().map(|_| "DISCOVERY_ANNOUNCE_FAILED");
-        self.publish_announce(error);
+        self.publish_announce(generation, error);
     }
 
     fn publish(&mut self, hints: Vec<SocketAddrV4>, error: Option<&'static str>) {
@@ -1183,17 +1260,18 @@ impl Worker {
             generation,
             hints,
             error,
-            announce_error: None,
+            ..Snapshot::default()
         };
         // Latest value only; the Node reads it with `try_lock` and never waits here.
         *lock(&self.results) = Some(snapshot);
     }
 
-    /// Record the announcement outcome on the batch this cycle already published; its hints stay.
-    fn publish_announce(&mut self, error: Option<&'static str>) {
+    /// Record the latest announcement outcome without renewing a retained lookup batch.
+    fn publish_announce(&mut self, generation: u64, error: Option<&'static str>) {
         let mut slot = lock(&self.results);
         if let Some(snapshot) = slot.as_mut()
-            && snapshot.sequence == self.sequence
+            && snapshot.generation == generation
+            && batch_valid(generation, self.generation.load(Ordering::Acquire))
         {
             snapshot.announce_error = error;
         }
@@ -1505,7 +1583,16 @@ impl Node {
             // Nothing is announced without a decision of this very tick.
             discovery.approve(now, candidate, &mut self.discovery_announcement_window);
             if let Some((error, hints)) = discovery.take(now) {
-                if let Some(code) = error {
+                let healthy = discovery.seeds.iter().any(|seed| {
+                    self.neighbor_epoch(*seed).is_some() && self.endpoint(*seed, now, None).is_ok()
+                });
+                if let Some(code) = error
+                    && !(healthy
+                        && matches!(
+                            code,
+                            "DISCOVERY_LOOKUP_EMPTY" | "DISCOVERY_ADMISSION_EXHAUSTED"
+                        ))
+                {
                     self.stats.control_errors += 1;
                     self.record_drop(Error::Invalid(code));
                 }
@@ -1519,14 +1606,30 @@ impl Node {
                                 // The seed is the identity and the address is only a destination; a
                                 // refusal here leaves the ordinary Neighbor heuristics untouched.
                                 if own_tuple(&own, address) {
+                                    if discovery.report() {
+                                        self.stats.control_errors += 1;
+                                        self.record_drop(Error::Invalid(
+                                            "DISCOVERED_NEIGHBOR_BAD_ADDRESS",
+                                        ));
+                                    }
                                     continue;
                                 }
-                                let _ = self.begin_discovered_neighbor(
+                                match self.begin_discovered_neighbor(
                                     seed,
                                     SocketAddr::V4(address),
                                     wall,
                                     now,
-                                );
+                                ) {
+                                    Ok(_)
+                                    | Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
+                                    | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
+                                    }
+                                    Err(error) if discovery.report() => {
+                                        self.stats.control_errors += 1;
+                                        self.record_drop(error);
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         }
                         Err(error) => {
@@ -1641,6 +1744,364 @@ mod wait_tests {
     use super::*;
     use crate::{Node, experiment::WALL};
     use mesh_core::identity::{Identity, Trust, network_id};
+
+    fn diagnostic_fixture() -> (Discovery, Worker) {
+        let (control, receiver) = mpsc::sync_channel(CONTROL_QUEUE);
+        let results = Arc::new(Mutex::new(None));
+        let backend = Arc::new(Mutex::new(None));
+        let allowed = Arc::new(AtomicBool::new(true));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let clock = Arc::new(AtomicU64::new(CLOCK_UNKNOWN));
+        let permit_epoch = Arc::new(AtomicU64::new(1));
+        let started = Instant::now();
+        let outcome = Arc::new(Outcome::default());
+        let worker = Worker {
+            secret: PathBuf::from("unused"),
+            network: [0; 32],
+            local: Ipv4Addr::LOCALHOST,
+            bootstrap: Vec::new(),
+            scope: mesh_core::transport::NetScope::LoopbackLab,
+            control: receiver,
+            results: Arc::clone(&results),
+            backend: Arc::clone(&backend),
+            allowed: Arc::clone(&allowed),
+            stopping: Arc::clone(&stopping),
+            generation: Arc::clone(&generation),
+            clock: Arc::clone(&clock),
+            outcome,
+            started,
+            clean: true,
+            sequence: 0,
+            cycles: 0,
+            rotation_deadline: None,
+            approval: None,
+            permit_epoch: Arc::clone(&permit_epoch),
+            #[cfg(feature = "connectivity-mapping")]
+            forced: false,
+            empty_result_barrier: None,
+        };
+        let discovery = Discovery {
+            control,
+            results,
+            backend,
+            allowed,
+            stopping,
+            generation,
+            seeds: Vec::new(),
+            admission: Admission::new(),
+            #[cfg(feature = "connectivity-mapping")]
+            announce: false,
+            #[cfg(feature = "connectivity-mapping")]
+            allow_unverified_announce: false,
+            approved: None,
+            queued: false,
+            permit_epoch,
+            clock,
+            started,
+            reported: None,
+            completion: Completion::done(),
+        };
+        (discovery, worker)
+    }
+
+    #[test]
+    fn lookup_results_preserve_fresh_hints_and_report_errors_without_stale_revival() {
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        let hint = "127.0.0.9:4000".parse().expect("literal hint");
+        worker.lookup_result(1, Ok(vec![hint]));
+        assert!(discovery.take(0).is_none());
+        worker.lookup_result(1, Ok(Vec::new()));
+        let retained = lock(&worker.results).as_ref().expect("published").clone();
+        assert_eq!(retained.sequence, 1);
+        assert_eq!(retained.hints, vec![hint]);
+        assert_eq!(retained.error, None);
+        assert_eq!(retained.observed, Some((0, false)));
+        // A retained sequence still receives the independent announcement outcome, not a new TTL.
+        worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
+        let announced = lock(&worker.results).as_ref().expect("retained").clone();
+        assert_eq!(announced.sequence, retained.sequence);
+        assert_eq!(announced.hints, retained.hints);
+        assert_eq!(announced.observed, retained.observed);
+        assert_eq!(announced.error, None);
+        assert_eq!(announced.announce_error, Some("DISCOVERY_ANNOUNCE_FAILED"));
+        assert_eq!(
+            discovery.take(1),
+            Some((Some("DISCOVERY_ANNOUNCE_FAILED"), Vec::new()))
+        );
+        assert!(discovery.take(2).is_none());
+        worker.publish_announce(1, None);
+        assert!(discovery.take(HINT_TTL_MS).is_none());
+        worker.lookup_result(1, Ok(Vec::new()));
+        assert_eq!(
+            discovery.take(HINT_TTL_MS),
+            Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
+        );
+        assert!(discovery.take(HINT_TTL_MS).is_none());
+        // A valid new result clears the slot error, but an empty result cannot revive it later.
+        worker.lookup_result(1, Ok(vec![hint]));
+        assert!(discovery.take(HINT_TTL_MS + 1).is_none());
+        assert_eq!(
+            lock(&worker.results).as_ref().expect("published").error,
+            None
+        );
+        worker.lookup_result(1, Err("DISCOVERY_LOOKUP_CANCELLED"));
+        worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
+        assert_eq!(
+            discovery.take(HINT_TTL_MS + 2),
+            Some((Some("DISCOVERY_LOOKUP_CANCELLED"), Vec::new()))
+        );
+        worker.lookup_result(1, Ok(Vec::new()));
+        assert_eq!(
+            discovery.take(HINT_TTL_MS + 3),
+            Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
+        );
+        worker.publish_at(0, Vec::new(), Some("DISCOVERY_LOOKUP_EMPTY"));
+        worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
+        assert!(discovery.take(HINT_TTL_MS + 4).is_none());
+        assert_eq!(
+            lock(&worker.results)
+                .as_ref()
+                .expect("stale")
+                .announce_error,
+            None
+        );
+        assert_eq!(
+            lock(&worker.results).as_ref().expect("stale").observed,
+            None
+        );
+    }
+
+    #[test]
+    fn a_delayed_first_observation_keeps_hints_until_the_node_deadline_without_renewal() {
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        let hint = "127.0.0.9:4000".parse().expect("literal hint");
+        let seed = [3; 32];
+        discovery.seeds.push(seed);
+        worker.lookup_result(1, Ok(vec![hint]));
+        assert_eq!(
+            lock(&worker.results).as_ref().expect("unobserved").observed,
+            None
+        );
+        assert_eq!(discovery.take(50_000), Some((None, vec![(seed, hint)])));
+        assert!(discovery.take(50_001).is_none());
+        // The next lookup completed empty; no worker time is compared with the Node's 50s.
+        worker.lookup_result(1, Ok(Vec::new()));
+        let retained = lock(&worker.results).as_ref().expect("retained").clone();
+        assert_eq!(retained.sequence, 1);
+        assert_eq!(retained.hints, vec![hint]);
+        assert_eq!(retained.error, None);
+        assert_eq!(retained.observed, Some((50_000, false)));
+        assert_eq!(worker.sequence, 2, "the next key must still get its turn");
+        worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
+        assert_eq!(
+            discovery.take(60_000),
+            Some((Some("DISCOVERY_ANNOUNCE_FAILED"), vec![(seed, hint)]))
+        );
+        assert!(discovery.take(60_001).is_none());
+        assert_eq!(discovery.admission.received_at, 50_000);
+        assert!(discovery.take(80_000).is_none());
+        assert!(discovery.take(80_001).is_none());
+        assert_eq!(
+            lock(&worker.results).as_ref().expect("expired").observed,
+            Some((50_000, true))
+        );
+        // Even a repeated read with a regressed sample cannot revive an expired batch.
+        assert!(discovery.take(79_999).is_none());
+        assert_eq!(discovery.admission.received_at, 50_000);
+        worker.lookup_result(1, Ok(Vec::new()));
+        assert_eq!(
+            discovery.take(80_002),
+            Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
+        );
+        assert!(discovery.take(80_003).is_none());
+        // A newer batch that has never been observed keeps the original latest-value behavior.
+        worker.lookup_result(1, Ok(vec![hint]));
+        worker.lookup_result(1, Ok(Vec::new()));
+        assert_eq!(
+            discovery.take(80_004),
+            Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
+        );
+        assert!(
+            lock(&worker.results)
+                .as_ref()
+                .expect("latest")
+                .hints
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_publication_and_first_observation_share_one_linearization_boundary() {
+        for node_first in [true, false] {
+            let (mut discovery, mut worker) = diagnostic_fixture();
+            let hint = "127.0.0.9:4000".parse().expect("literal hint");
+            let seed = [3; 32];
+            discovery.seeds.push(seed);
+            worker.lookup_result(1, Ok(vec![hint]));
+            if node_first {
+                assert_eq!(discovery.take(50_000), Some((None, vec![(seed, hint)])));
+                assert_eq!(
+                    lock(&discovery.results)
+                        .as_ref()
+                        .expect("observed")
+                        .observed,
+                    Some((50_000, false))
+                );
+            }
+            let before = (discovery.admission.seen, discovery.admission.received_at);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            worker.empty_result_barrier = Some(Arc::clone(&barrier));
+            let publish = thread::spawn(move || {
+                worker.lookup_result(1, Ok(Vec::new()));
+                worker
+            });
+            // The worker has checked retention and still owns the publication guard.
+            barrier.wait();
+            let busy = discovery.take(60_000);
+            let during = (discovery.admission.seen, discovery.admission.received_at);
+            // Release before asserting, so a regression cannot strand the worker at the barrier.
+            barrier.wait();
+            let worker = publish.join().expect("empty result worker");
+            assert!(busy.is_none());
+            assert_eq!(during, before, "a busy slot is not a first observation");
+            assert_eq!(worker.sequence, 2);
+            let snapshot = lock(&discovery.results).as_ref().expect("latest").clone();
+            if node_first {
+                assert_eq!(snapshot.sequence, 1);
+                assert_eq!(snapshot.hints, vec![hint]);
+                assert_eq!(snapshot.error, None);
+                assert_eq!(snapshot.observed, Some((50_000, false)));
+                assert_eq!(discovery.take(60_000), Some((None, vec![(seed, hint)])));
+                assert!(discovery.take(80_000).is_none());
+                assert!(discovery.take(80_001).is_none());
+            } else {
+                assert_eq!(snapshot.sequence, 2);
+                assert!(snapshot.hints.is_empty());
+                assert_eq!(snapshot.error, Some("DISCOVERY_LOOKUP_EMPTY"));
+                assert_eq!(snapshot.observed, None);
+                assert_eq!(
+                    discovery.take(60_000),
+                    Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
+                );
+                assert!(discovery.take(60_001).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()> {
+        let (a, b, c) = (
+            Identity::generate()?,
+            Identity::generate()?,
+            Identity::generate()?,
+        );
+        let mut trust = Trust::new(network_id(&a.public()));
+        for identity in [&a, &b, &c] {
+            trust.add(identity.public(), true, true);
+        }
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut node = Node::bind(a, trust, &[address])?;
+        let claimed = std::net::UdpSocket::bind(address)?;
+        let SocketAddr::V4(hint) = claimed.local_addr()? else {
+            unreachable!()
+        };
+        node.add_peer(c.id(), vec![SocketAddr::V4(hint)])?;
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        discovery.seeds.push(b.id());
+        worker.lookup_result(1, Ok(vec![hint]));
+        node.discovery = Some(discovery);
+        for now in [0, 1, 2_000, 2_001, 4_000, 4_001] {
+            node.discovery_tick(WALL, now)?;
+        }
+        assert_eq!(
+            node.stats
+                .drop_reasons
+                .get("DISCOVERED_NEIGHBOR_CROSS_PEER"),
+            Some(&1)
+        );
+        assert!(node.handshakes.is_empty());
+        assert!(node.neighbor_epoch(b.id()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_recover()
+    -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let (a_id, b_id) = (a.id(), b.id());
+        let mut trust = Trust::new(network_id(&a.public()));
+        trust.add(a.public(), true, true);
+        trust.add(b.public(), true, true);
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut node = Node::bind(a, trust.clone(), &[address])?;
+        let mut peer = Node::bind(b, trust, &[address])?;
+        let silent = std::net::UdpSocket::bind(address)?;
+        let SocketAddr::V4(silent_address) = silent.local_addr()? else {
+            unreachable!()
+        };
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        discovery.seeds.push(b_id);
+        worker.lookup_result(1, Ok(vec![silent_address]));
+        node.discovery = Some(discovery);
+        for now in [0, 1, 2_000, 2_001] {
+            node.discovery_tick(WALL, now)?;
+            assert!(
+                !node
+                    .stats
+                    .drop_reasons
+                    .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+            );
+        }
+        for now in [4_000, 4_001, 4_002] {
+            node.discovery_tick(WALL, now)?;
+        }
+        assert_eq!(
+            node.stats.drop_reasons.get("DISCOVERY_ADMISSION_EXHAUSTED"),
+            Some(&1)
+        );
+        assert!(!node.stats.drop_reasons.contains_key("HOP_HANDSHAKE_BUSY"));
+        assert!(
+            !node
+                .stats
+                .drop_reasons
+                .contains_key("DISCOVERY_LOOKUP_EMPTY")
+        );
+        assert!(
+            node.handshakes
+                .values()
+                .any(|h| h.peer == b_id && h.expires > 4_002)
+        );
+        assert!(node.neighbor_epoch(b_id).is_none());
+        // Timeout is the existing handshake lifecycle, not the three admission attempts above.
+        node.poll(WALL, 11_000)?;
+        let SocketAddr::V4(fresh) = peer.addresses()?[0] else {
+            unreachable!()
+        };
+        worker.lookup_result(1, Ok(vec![fresh]));
+        for _ in 0..64 {
+            node.poll(WALL, 11_001)?;
+            peer.poll(WALL, 11_001)?;
+        }
+        assert!(node.neighbor_epoch(b_id).is_some());
+        assert_eq!(node.neighbor_epoch(b_id), peer.neighbor_epoch(a_id));
+        let epoch = node.neighbor_epoch(b_id);
+        // A healthy seed suppresses empty lookup diagnostics without rekeying or disconnecting.
+        worker.publish_at(1, Vec::new(), Some("DISCOVERY_LOOKUP_EMPTY"));
+        node.discovery_tick(WALL, 11_002)?;
+        assert!(
+            !node
+                .stats
+                .drop_reasons
+                .contains_key("DISCOVERY_LOOKUP_EMPTY")
+        );
+        assert_eq!(node.neighbor_epoch(b_id), epoch);
+        assert_eq!(
+            node.stats.drop_reasons.get("DISCOVERY_ADMISSION_EXHAUSTED"),
+            Some(&1)
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<()> {

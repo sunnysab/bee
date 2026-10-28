@@ -102,7 +102,7 @@ fn snapshot(sequence: u64, generation: u64, hints: &[&str]) -> Snapshot {
             .map(|hint| hint.parse().expect("literal IPv4 hint"))
             .collect(),
         error: None,
-        announce_error: None,
+        ..Snapshot::default()
     }
 }
 
