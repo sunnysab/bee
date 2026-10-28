@@ -51,6 +51,18 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 
 恢复面同步扩展：`prepare`/`accept`、rootseal 先持久后发布、checkpoint/压缩/反熵、容量不足 fail-closed、恢复时禁止降级为 M6 平权或"策略缺失即 allow"。
 
+### C3.1 M8 修改闭环（源码落点已核对，尚未实现）
+
+| 落点 | 必须同步的内容 |
+| --- | --- |
+| `crates/mesh-core/src/management.rs`、`management/codec.rs` | 新动作与严格枚举；保持 tag 1–10 编码，新增 body34B/tag11；不改 permission mask、Op/Commit 最大长度与 Control envelope |
+| `management/state.rs` | prepare/accept 共用权限、scope、容量检查；物化策略；查询时检查托管健康状态和当前成员，不因策略存在授予成员资格 |
+| `management/state/checkpoint.rs` | 将当前策略加入既有按提交序号排序的通用 action facts；恢复、容量与 canonical re-encode 覆盖；不能仅改运行态表导致重启丢策略 |
+| 宿主 `apps/mesh-lab/src/management.rs` 与后台连接配置 | 仅消费持久确认后的视图；策略收窄立即撤销发布/公告资格并取消后台，不删除健康业务 Session；managed 缺策略默认 deny |
+| Core/宿主管理测试、checkpoint/store/sync 测试、management fuzz | tag/权限/跨 scope/满表/重复/撤权/分区/重启及压缩往返；未知动作拒绝，不静默升级权限 |
+
+既有 snapshot 是通用 action facts，不是必须另加一个平行配置文件。新动作不要求更改 snapshot 封套魔数；这不代表旧程序能理解 tag11，不添加未经要求的兼容旁路。
+
 ### C4 `DiscoverySecret` 文件与轮换
 
 | 项 | 契约 |
@@ -76,7 +88,7 @@ Status: proposed —— D0 契约草案；未闭环项未验证，本文不产�
 
 1. `portmapper` 0.20 只收 `local_port`，网关由 `HomeRouter` 内部选择，无法注入受控 gateway/interface。
 2. `igd-next` 0.17.1 的 `collect` 无显式上限；0.18.0 已有 `Limited`/超时/URL 约束，但 `portmapper` 约束 `<0.18`。临时编译证明升级需修正两处非穷尽结构体构造，不能仅修改版本号；受控网关绑定与完整安全适配仍待解决，详见[审计和决策请求](../evidence/connectivity/gateway-adapter-audit/README.md)。正式依赖修改仍需补充批准。
-3. `mainline` 严格 client 补丁已 8/92 测试与独立审查通过，但 actor/query 资源与退出语义待审计。
+3. mainline 严格 client 补丁已通过 8/92 测试与独立复核；后续只读资源审计确认外层封装不足以证明查询内部容量、取消和线程退出上限，见[原审查与主裁决](../evidence/connectivity/mainline-resources/README.md)。资源补丁需要独立于已完成的 strict-client 变更，不能把两者混为一个已验收能力。
 4. 组合拨号入口：`lib begin_neighbor_at` 要求已配置 endpoint，故仍需最小新入口；名称与签名未冻结。
 5. 后台周期、通道与 drain 数值在审计后冻结；本文数值均为建议。
 
