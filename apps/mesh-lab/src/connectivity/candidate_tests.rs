@@ -97,6 +97,12 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
             Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
         ));
     }
+    // Our own bound socket is never a remote transport, even for another trusted identity.
+    let own = nodes[0].addresses()?[0];
+    assert!(matches!(
+        nodes[0].begin_discovered_neighbor(b, own, WALL, 0),
+        Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+    ));
     // A tuple that already belongs to another Peer is never re-claimed.
     nodes[0].add_peer(c, vec![c_address])?;
     assert!(matches!(
@@ -130,6 +136,75 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"))
     ));
     assert!(lab[0].neighbors.is_empty());
+    Ok(())
+}
+
+#[test]
+fn crossed_discovery_converges_on_one_neighbor_epoch() -> Result<()> {
+    let mut nodes = bound(true, 2)?;
+    let (a, b) = (nodes[0].id(), nodes[1].id());
+    let (a_address, b_address) = (nodes[0].addresses()?[0], nodes[1].addresses()?[0]);
+    // Both sides look each other up before either attempt is answered.
+    nodes[0].begin_discovered_neighbor(b, b_address, WALL, 0)?;
+    nodes[1].begin_discovered_neighbor(a, a_address, WALL, 0)?;
+    pump(&mut nodes, 0)?;
+    let epoch = nodes[0]
+        .neighbor_epoch(b)
+        .ok_or(Error::Invalid("CROSSED_DISCOVERY_NOT_AUTHENTICATED"))?;
+    assert_eq!(nodes[1].neighbor_epoch(a), Some(epoch));
+    assert_eq!(nodes[0].endpoint(b, 0, None)?, b_address);
+    assert_eq!(nodes[1].endpoint(a, 0, None)?, a_address);
+    // The crossed half is dropped instead of installing a second Hop epoch for the pair.
+    assert_eq!(nodes[0].hop_keys.len(), 1);
+    assert_eq!(nodes[1].hop_keys.len(), 1);
+    session(&mut nodes, 0, 1, 0)?;
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    let packet = ipv4(b"crossed discovery converges on one hop epoch");
+    nodes[0].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[1].receive_ip().map(|received| received.packet),
+        Some(packet)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<()> {
+    let mut nodes = bound(true, 2)?;
+    let target = nodes[1].id();
+    let address = nodes[1].addresses()?[0];
+    nodes[0].begin_discovered_neighbor(target, address, WALL, 0)?;
+    pump(&mut nodes, 0)?;
+    session(&mut nodes, 0, 1, 0)?;
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    let hop = nodes[0]
+        .neighbor_epoch(target)
+        .ok_or(Error::Invalid("NEIGHBOR_SETUP_FAILED"))?;
+    let epoch = nodes[0]
+        .session_epoch(target)
+        .ok_or(Error::Invalid("SESSION_SETUP_FAILED"))?;
+    let before = nodes[0].send_ip(route, &ipv4(b"before"), 8, None, 0)?;
+    let before = mesh_wire::DataHeader::decode(&before)?.counter;
+    pump(&mut nodes, 0)?;
+    assert!(nodes[1].receive_ip().is_some());
+
+    // Repeating the same lookup result, with the true address or with a bad one, must neither
+    // re-key the Hop nor replace the Session, the tuple table or the Counter.
+    for repeat in [address, "192.0.2.1:7".parse().unwrap()] {
+        assert!(matches!(
+            nodes[0].begin_discovered_neighbor(target, repeat, WALL, 0),
+            Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"))
+        ));
+    }
+    assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));
+    assert_eq!(nodes[0].session_epoch(target), Some(epoch));
+    assert_eq!(nodes[0].neighbors[&target].endpoints.len(), 1);
+    assert!(!nodes[0].handshakes.values().any(|h| h.peer == target));
+    let after = nodes[0].send_ip(route, &ipv4(b"after"), 8, None, 0)?;
+    assert_eq!(mesh_wire::DataHeader::decode(&after)?.counter, before + 1);
+    pump(&mut nodes, 0)?;
+    assert!(nodes[1].receive_ip().is_some());
     Ok(())
 }
 

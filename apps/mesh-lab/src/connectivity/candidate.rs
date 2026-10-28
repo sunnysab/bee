@@ -49,10 +49,25 @@ impl Node {
         }
         self.trust.member(&peer)?;
         self.trust.member(&self.id())?;
+        // A live verified tuple plus an installed Hop is already the answer: repeating a lookup
+        // result must not re-key the Hop, drop the Session or reset its Counter.
+        if self.neighbor_epoch(peer).is_some()
+            && self
+                .neighbors
+                .get(&peer)
+                .is_some_and(|neighbor| neighbor.validated.values().any(|until| *until > now))
+        {
+            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"));
+        }
         if address.port() == 0
             || address.ip().is_unspecified()
             || address.ip().is_multicast()
             || !self.peer_address_permitted(peer, address)
+            // Our own socket is not a remote transport for anybody.
+            || self
+                .sockets
+                .iter()
+                .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
         {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"));
         }
@@ -112,11 +127,13 @@ impl Node {
             if !known && let Some(neighbor) = self.neighbors.get_mut(&peer) {
                 neighbor.endpoints.remove(&address);
             }
+            // Only this attempt's own placeholder is rolled back: another in-flight handshake
+            // for the same Peer is not evidence that the placeholder is still wanted.
             if created
                 && !self
                     .handshakes
                     .values()
-                    .any(|handshake| handshake.peer == peer)
+                    .any(|handshake| handshake.mode == Mode::NeighborAuth && handshake.peer == peer)
             {
                 self.neighbors.remove(&peer);
             }

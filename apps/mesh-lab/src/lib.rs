@@ -993,6 +993,14 @@ impl Node {
             .map(|(id, _)| *id)
     }
 
+    /// A Neighbor with neither a configured nor a validated tuple is only the placeholder of a
+    /// discovered attempt: no operator transport and no verified one exists to be rebound.
+    fn discovery_placeholder(&self, peer: NodeId) -> bool {
+        self.neighbors
+            .get(&peer)
+            .is_some_and(|neighbor| neighbor.configured.is_empty() && neighbor.validated.is_empty())
+    }
+
     /// Pure capacity precheck for one probe destination, so a full table rejects before any
     /// candidate or placeholder is created.
     fn endpoint_capacity(&self, peer: NodeId, address: SocketAddr) -> bool {
@@ -2145,7 +2153,6 @@ impl Node {
         self.discard_initial_handshakes(&expired);
         count
     }
-    #[cfg(target_os = "linux")]
     fn discard_initial_handshakes(&mut self, ids: &BTreeSet<PathId>) {
         self.handshakes.retain(|id, _| !ids.contains(id));
         if ids.is_empty() {
@@ -3564,8 +3571,16 @@ impl Node {
                 let previous_route = self.routes.get(&peer).copied();
                 // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
                 // candidate lives in `endpoints` with a zero deadline, so reading that table here
-                // would let it skip the PathChallenge and become a verified transport.
-                if initial && !dynamic && !self.neighbors[&peer].configured.contains(&address) {
+                // would let it skip the PathChallenge and become a verified transport. A discovered
+                // placeholder owns neither table, so this chain installs its first transport
+                // instead of replacing one.
+                // shortcut: a validation that expired makes the tuple a rebind candidate again, so
+                // such a peer must return through the PathChallenge path.
+                if initial
+                    && !dynamic
+                    && !self.discovery_placeholder(peer)
+                    && !self.neighbors[&peer].configured.contains(&address)
+                {
                     #[cfg(target_os = "linux")]
                     let reintroduce = self.enrollment.is_some()
                         && matches!(
@@ -4094,6 +4109,27 @@ impl Node {
                                 .map(|(id, _)| *id)
                                 .collect();
                             self.discard_initial_handshakes(&collisions);
+                        }
+                        // Crossed first contact on a discovered placeholder: both sides started
+                        // the same NeighborAuth, so only one may keep its initiation or the two
+                        // halves would install different Hop epochs. The lower id initiates, the
+                        // other side drops its own attempt and answers this one.
+                        if *mode == Mode::NeighborAuth && self.discovery_placeholder(e.origin) {
+                            let crossed: BTreeSet<_> = self
+                                .handshakes
+                                .iter()
+                                .filter(|(_, h)| {
+                                    h.peer == e.origin
+                                        && h.mode == Mode::NeighborAuth
+                                        && h.initiator
+                                        && h.expected_epoch.is_none()
+                                })
+                                .map(|(id, _)| *id)
+                                .collect();
+                            if !crossed.is_empty() && self.id() < e.origin {
+                                return Err(Error::Invalid("HOP_HANDSHAKE_BUSY"));
+                            }
+                            self.discard_initial_handshakes(&crossed);
                         }
                         if *mode == Mode::NeighborAuth
                             && self
