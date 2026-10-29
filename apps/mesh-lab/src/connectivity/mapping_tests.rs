@@ -1109,3 +1109,117 @@ fn generation_overflow_is_terminal_and_an_old_cleanup_ack_cannot_free_a_new_slot
     assert!(!node.port_mapping.as_ref().unwrap().disabled);
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
+
+/// The socket inodes of this process only, which is all a leaked backend socket could be.
+fn process_sockets() -> std::collections::BTreeSet<u64> {
+    let mut sockets = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/proc/self/fd").expect("this process has an fd table") {
+        let Ok(entry) = entry else { continue };
+        // A descriptor that closes while the table is read simply has no target any more.
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(inode) = target
+            .to_str()
+            .and_then(|target| target.strip_prefix("socket:["))
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|inode| inode.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        sockets.insert(inode);
+    }
+    sockets
+}
+
+/// Real owned client against the harness-owned stock gateway: an enable/disable cycle must return
+/// the process' socket set to the baseline it started from. An inode is reusable after a close, so
+/// this can only under-report, never invent a leak.
+#[test]
+#[ignore = "needs the harness-owned stock gateway reachable at the binding's gateway address"]
+fn owned_mapping_enable_disable_cycles_return_the_process_sockets_to_baseline() {
+    let runtime = test_runtime();
+    let handle = runtime.handle().clone();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    // Baseline taken after the fixture's own sockets exist and before any client is created.
+    let baseline = process_sockets();
+    let mut now = 0u64;
+    for cycle in 0..5u64 {
+        node.enable_port_mapping(binding(*local.ip()), &handle)
+            .unwrap_or_else(|error| panic!("cycle {cycle}: enable {error}"));
+        // A real answer of the real gateway, awaited inside one bounded budget per cycle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut observed = None;
+        while std::time::Instant::now() < deadline {
+            now += 100;
+            node.poll(WALL, now).expect("poll");
+            if let Some(answer) = node.port_mapping_observation() {
+                observed = Some(answer);
+                break;
+            }
+            // Drive the backend on this current-thread runtime: a plain sleep would park it.
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        }
+        let Some(answer) = observed else {
+            panic!(
+                "cycle {cycle}: the stock gateway never answered within the bounded wait, sockets {:?}",
+                process_sockets()
+            );
+        };
+        assert_eq!(answer.socket, 0, "cycle {cycle}: another socket was mapped");
+        assert_eq!(
+            answer.local, local,
+            "cycle {cycle}: the answer names another tuple"
+        );
+        assert_ne!(answer.external.port(), 0, "cycle {cycle}");
+
+        runtime
+            .block_on(node.disable_port_mapping())
+            .unwrap_or_else(|error| panic!("cycle {cycle}: disable {error}"));
+        // Same place, no extra sleep: a socket the backend only closes on a later tick shows here.
+        let after = process_sockets();
+        let leaked: Vec<u64> = after.difference(&baseline).copied().collect();
+        assert!(
+            leaked.is_empty(),
+            "cycle {cycle}: sockets {leaked:?} outlived the released lease; baseline {baseline:?}, now {after:?}"
+        );
+        // The gateway lease is released, read from the slot's own fields instead of a timer.
+        let state = node
+            .port_mapping
+            .as_ref()
+            .expect("the stopped slot is still owned");
+        assert!(
+            state.disabled && !state.published,
+            "cycle {cycle}: publication survived the release"
+        );
+        assert!(
+            state.done.load(Ordering::Acquire),
+            "cycle {cycle}: the backend never confirmed the release"
+        );
+        assert!(
+            node.port_mapping_observation().is_none(),
+            "cycle {cycle}: an observation outlived its lease"
+        );
+    }
+    // The last cycle is included: nothing may survive it either.
+    assert_eq!(
+        process_sockets(),
+        baseline,
+        "the last cycle left sockets behind"
+    );
+    // The confirmed stop is reaped by the ordinary tick, not by a private reset, and that reaping
+    // is the only thing left that may release the final client.
+    node.poll(WALL, now + 1).expect("poll");
+    assert!(
+        node.port_mapping.is_none(),
+        "a confirmed stop was not reaped"
+    );
+    assert_eq!(
+        process_sockets(),
+        baseline,
+        "reaping the last slot changed the socket set"
+    );
+}

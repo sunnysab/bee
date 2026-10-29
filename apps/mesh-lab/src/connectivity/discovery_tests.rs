@@ -272,6 +272,119 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
 }
 
 #[test]
+fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Result<()> {
+    // The same bound from the other side: 64 *distinct* published addresses instead of one
+    // repeated. `Admission` pairs an address with an already trusted seed and an address carries no
+    // identity at all, so the distinct axis that reaches the table is the (address, port) pair; the
+    // identity axis is the seed set, which production caps at `MAX_POLL_SEEDS`.
+    let seeds: Vec<[u8; 32]> = (0..MAX_POLL_SEEDS as u8)
+        .map(|index| [0x40 + index; 32])
+        .collect();
+    // Four addresses per /24 across `MAX_PREFIXES` private /24s, all with distinct ports.
+    let candidates: Vec<SocketAddrV4> = (0..64u8)
+        .map(|index| {
+            SocketAddrV4::new(
+                Ipv4Addr::new(10, 20, index % MAX_PREFIXES as u8, 1),
+                4_000 + u16::from(index),
+            )
+        })
+        .collect();
+    let mut admission = Admission::new();
+    let (mut accepted, mut widest) = (0, 0);
+    for step in 0..20u64 {
+        // A fresh sequence models the worker publishing this batch again; the local TTL restarts.
+        let batch = Snapshot {
+            sequence: step + 1,
+            generation: 1,
+            hints: candidates.clone(),
+            ..Snapshot::default()
+        };
+        let picked = admission.poll(&batch, &seeds, 1, step * 2_000);
+        widest = widest.max(picked.len());
+        accepted += picked.len();
+        assert!(picked.len() <= MAX_POLL_HINTS, "step {step}");
+        assert!(
+            picked
+                .iter()
+                .all(|(peer, hint)| seeds.contains(peer) && candidates.contains(hint)),
+            "step {step}: a pair outside this batch"
+        );
+    }
+    // One poll is bounded by `MAX_POLL_HINTS`, the container by `MAX_CONTAINER`, the prefix table by
+    // `MAX_PREFIXES`, and each (seed, address) pair by the production `HINT_ATTEMPTS` of three.
+    assert!(widest <= MAX_POLL_HINTS);
+    assert!(admission.attempts.len() <= MAX_CONTAINER);
+    assert!(admission.prefixes.len() <= MAX_PREFIXES);
+    assert!(admission.attempts.values().all(|count| *count <= 3));
+    // The aggregate work stays bounded by the container size times the per-pair attempt cap: 64
+    // distinct candidates cannot multiply into one retryable record each.
+    assert!(
+        accepted <= MAX_CONTAINER * 3,
+        "{accepted} attempts exceed {MAX_CONTAINER} records x 3 tries"
+    );
+    // The 64 candidates were genuinely reached instead of collapsing into one pair, and no seed can
+    // be paired with every address.
+    assert!(admission.attempts.len() >= MAX_POLL_HINTS);
+    assert!(accepted < candidates.len() * seeds.len());
+
+    // The same 64 candidates through the existing discovered-Neighbor entry of one authorized Node:
+    // each gets its own trusted-but-silent identity and its own loopback tuple.
+    let own = Identity::generate()?;
+    let mut trust = Trust::new(network_id(&own.public()));
+    trust.add(own.public(), true, true);
+    let mut dials = Vec::new();
+    let mut silent = Vec::new();
+    for index in 0..64u8 {
+        let peer = Identity::generate()?;
+        trust.add(peer.public(), true, true);
+        // Distinct loopback addresses and distinct kernel-assigned ports, all inside the lab scope.
+        let socket = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, index + 2], 0)))?;
+        let address = socket.local_addr()?;
+        silent.push(socket);
+        dials.push((peer.id(), address));
+    }
+    let mut node = Node::bind(own, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?;
+    assert_eq!(
+        silent.len(),
+        dials.len(),
+        "every candidate keeps its silent socket"
+    );
+    let (mut started, mut refused) = (0, 0);
+    for (peer, address) in &dials {
+        match node.begin_discovered_neighbor(*peer, *address, WALL, 0) {
+            Ok(_) => started += 1,
+            // Bounded by the existing half-open budget, never by a per-candidate table.
+            Err(Error::Invalid("SESSION_RESOURCE_LIMITED" | "HOP_HANDSHAKE_BUSY")) => refused += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    assert!(
+        started >= 1 && refused >= 1,
+        "{started} started, {refused} refused"
+    );
+    assert_eq!(started + refused, 64);
+    assert!(started <= node.limits.handshakes);
+    assert!(node.neighbors.len() <= node.limits.neighbors);
+    assert!(node.handshakes.len() <= node.limits.handshakes);
+    node.poll(WALL, 0)?;
+    // No candidate bought identity, reachability or send authority: only a zero-deadline probe
+    // tuple of a placeholder Neighbor exists, and every verified table is still empty.
+    for (peer, _) in &dials {
+        assert!(node.neighbor_epoch(*peer).is_none());
+        assert!(node.session_epoch(*peer).is_none());
+        assert!(!node.routes.contains_key(peer));
+        if let Some(neighbor) = node.neighbors.get(peer) {
+            assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
+            assert!(neighbor.endpoints.values().all(|until| *until == 0));
+            assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
+        }
+    }
+    assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
+    assert_eq!(node.paths.path_count(), 0);
+    Ok(())
+}
+
+#[test]
 fn an_expired_batch_is_dropped_after_the_local_ttl() {
     let seeds = [[5u8; 32]];
     let mut admission = Admission::new();
