@@ -724,3 +724,231 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
     assert!(node.authorized_config().is_err());
     Ok(())
 }
+
+/// One discovery key shared with a stranger that pins another authority grants nothing here: no
+/// management request, no Relay/forwarding slot, no Session and no business DATA, while the members
+/// of this deployment keep working.
+///
+/// Two gates refuse the stranger's real management frame before any management state is read: the
+/// transport admission refuses a tuple that never completed Cookie/Noise (`COOKIE_REQUIRED`),
+/// and `Envelope::decode` refuses an origin that is not a member (`NOT_AUTHORIZED`), so
+/// `Node::receive_management` is never entered. A DATA frame carrying this deployment's real Label
+/// is refused by the missing Hop key (`BAD_HOP_MAC`) and never reaches the forwarding branch.
+#[test]
+fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let stranger_scratch = Scratch::new()?;
+    let root = Identity::generate()?;
+    let other = Identity::generate()?;
+    let managed = Limits {
+        memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+        ..Default::default()
+    };
+    let (owner, _) = member_with_limits(&root, &scratch, "owner", managed)?;
+    let (a, a_ticket) = member(&root, &scratch, "a")?;
+    let (relay, relay_ticket) = member(&root, &scratch, "relay")?;
+    let (b, b_ticket) = member(&root, &scratch, "b")?;
+    // The stranger is ticketed by a second authority while claiming the same raw NetworkId: both
+    // sides derive one discovery key, and neither side's Trust holds the other.
+    let (stranger, _) =
+        member_of_network(&other, owner.trust.network, &stranger_scratch, "stranger")?;
+    let (owner_id, a_id, relay_id, b_id, stranger_id) =
+        (owner.id(), a.id(), relay.id(), b.id(), stranger.id());
+    assert_eq!(owner.trust.network, stranger.trust.network);
+    assert!(owner.trust.member(&stranger_id).is_err());
+    assert!(stranger.trust.member(&owner_id).is_err());
+    let mut nodes = vec![owner, a, relay, b, stranger];
+    // The management authority of this deployment: one root-signed, committed chain of no ops.
+    nodes[0].enable_management(
+        crate::management::Config {
+            state_file: scratch.0.join("management"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        None,
+        WALL,
+        0,
+    )?;
+    // Every public projection of the committed state, for a whole-chain comparison.
+    let fingerprint = |state: &mesh_core::management::State| {
+        (
+            state.epoch(),
+            state.head(),
+            state.commits(),
+            state.rules(),
+            state.pools(),
+            state.claims(),
+            state.member(&owner_id, WALL),
+            state.member(&stranger_id, WALL),
+            state.acl(
+                &owner_id,
+                &mesh_core::management::node_resource(&owner_id),
+                WALL,
+            ),
+        )
+    };
+    let authorized = fingerprint(nodes[0].authorized_config()?);
+    // Members of this deployment with a Relay in the middle: the chain the stranger must not join.
+    for (upstream, downstream, ticket) in [
+        (1usize, 2usize, relay_ticket.clone()),
+        (2, 3, b_ticket.clone()),
+    ] {
+        let address = nodes[downstream].addresses()?;
+        let peer = nodes[upstream].add_bootstrap(ticket, address, WALL, 0)?;
+        nodes[upstream].begin_neighbor(peer, WALL, 0)?;
+        pump(&mut nodes, 0)?;
+    }
+    nodes[1].admit_member_ticket(b_ticket.clone(), WALL, 0)?;
+    nodes[3].admit_member_ticket(a_ticket, WALL, 0)?;
+    nodes[1].set_route(b_id, relay_id)?;
+    nodes[3].set_route(a_id, relay_id)?;
+    session(&mut nodes, 1, 3, 0)?;
+    let route = path(&mut nodes, &[1, 2, 3], 0)?;
+    let label = nodes[1].paths.route(route, 0)?.label;
+    let owner_addr = SocketAddr::from(mesh_addr(&nodes[0])?);
+    let relay_addr = SocketAddr::from(mesh_addr(&nodes[2])?);
+    // Positive control before the attacks: member DATA crosses the real Relay.
+    let packet = ipv4(b"member DATA before the stranger's attempts");
+    nodes[1].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert!(
+        nodes[3]
+            .receive_ip()
+            .is_some_and(|received| received.packet == packet)
+    );
+    let forwarded = nodes[2].stats.forwarded;
+    assert!(forwarded > 0, "the member's DATA reached the Relay");
+    // A real management frame: the product's own codec, this deployment's NetworkId/Epoch and the
+    // managing node as recipient, signed by the stranger's identity.
+    let message = crate::management::sync::Packet {
+        network: nodes[0].trust.network,
+        epoch: 1,
+        round: 1,
+        message: crate::management::sync::Message::Hello {
+            base: (0, [0; 32]),
+            head: (0, [0; 32]),
+            digest: [0; 32],
+        },
+    }
+    .encode()?;
+    let frame = mesh_core::control::ControlSender::default().encode(
+        &nodes[4].identity,
+        nodes[0].trust.network,
+        owner_id,
+        &mesh_core::control::Payload::Management { message },
+        WALL,
+    )?;
+    // The stranger's own Node refuses to address a deployment it is not a member of, so the attack
+    // frame is posted on its real bound socket, exactly as a foreign host would send it.
+    assert!(matches!(
+        nodes[4].add_peer(owner_id, vec![owner_addr]),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    let refused = nodes[0]
+        .stats
+        .drop_reasons
+        .get("COOKIE_REQUIRED")
+        .copied()
+        .unwrap_or(0);
+    nodes[4].sockets[0].send_to(&frame, owner_addr)?;
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[0]
+            .stats
+            .drop_reasons
+            .get("COOKIE_REQUIRED")
+            .copied()
+            .unwrap_or(0),
+        refused + 1,
+        "a stranger's management frame never passes transport admission"
+    );
+    // Past admission the same bytes still cannot become a control Envelope for this node: an
+    // identity that is not a member is refused before any signature, payload or management state.
+    assert!(matches!(
+        mesh_core::control::Envelope::decode(&frame, &nodes[0].trust, WALL),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    assert_eq!(
+        fingerprint(nodes[0].authorized_config()?),
+        authorized,
+        "no member, ACL, pool, claim or commit changed"
+    );
+    assert_eq!(nodes[0].member_count(), Some(1));
+    assert_eq!(nodes[0].trust.members.len(), 1);
+    assert!(
+        !nodes[0].neighbors.contains_key(&stranger_id)
+            && !nodes[0].hop_preferred.contains_key(&stranger_id)
+            && nodes[0].session_epoch(stranger_id).is_none()
+            && !nodes[0].routes.contains_key(&stranger_id)
+            && nodes[0].paths.path_count() == 0
+    );
+    // The Relay attempt: a DATA frame carrying this deployment's real Label, so only the missing
+    // Hop key and the unauthenticated tuple stand between the stranger and a forwarding slot.
+    let mut forged = mesh_wire::DataHeader {
+        ttl: 8,
+        label,
+        counter: 1,
+    }
+    .encode_prefix()?
+    .to_vec();
+    forged.extend([0x5a; 32]);
+    let relay_paths = nodes[2].paths.path_count();
+    let relay_sessions = nodes[2].session_count();
+    let mac_drops = nodes[2]
+        .stats
+        .drop_reasons
+        .get("BAD_HOP_MAC")
+        .copied()
+        .unwrap_or(0);
+    nodes[4].sockets[0].send_to(&forged, relay_addr)?;
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[2].stats.forwarded, forwarded,
+        "nothing was forwarded for the stranger"
+    );
+    assert_eq!(
+        nodes[2]
+            .stats
+            .drop_reasons
+            .get("BAD_HOP_MAC")
+            .copied()
+            .unwrap_or(0),
+        mac_drops + 1,
+        "the guessed Label had no Hop key for this ingress"
+    );
+    assert!(
+        nodes[3].receive_ip().is_none(),
+        "no business DATA reached the far end"
+    );
+    assert_eq!(nodes[2].paths.path_count(), relay_paths);
+    assert_eq!(nodes[2].session_count(), relay_sessions);
+    assert!(
+        !nodes[2].neighbors.contains_key(&stranger_id)
+            && !nodes[2].routes.contains_key(&stranger_id)
+            && nodes[2].session_epoch(stranger_id).is_none()
+            && nodes[2].hop_keys.keys().all(|key| key.0 != stranger_id)
+    );
+    // The unauthorized side keeps no Session or Neighbor right inside its own Node either.
+    let a_addresses = nodes[1].addresses()?;
+    assert!(matches!(
+        nodes[4].add_peer(a_id, a_addresses),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    assert!(nodes[4].begin_session(a_id, WALL, 0).is_err());
+    // Positive control after the attacks: member DATA still crosses the same Relay.
+    let after = ipv4(b"member DATA after the refused same-key peer");
+    nodes[1].send_ip(route, &after, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert!(
+        nodes[3]
+            .receive_ip()
+            .is_some_and(|received| received.packet == after)
+    );
+    assert!(
+        nodes[2].stats.forwarded > forwarded,
+        "the Relay still carries member DATA"
+    );
+    Ok(())
+}
