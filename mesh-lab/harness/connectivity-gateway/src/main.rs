@@ -66,11 +66,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let (local, gateway, interface) = endpoints(&rest[1..])?;
             staged(rest[0].as_str(), local, gateway, interface).await?
         }
-        "owned-node" | "preferred-node" => {
+        "owned-node" | "preferred-node" | "owned-protocol-node" => {
             if rest.len() != 1 {
                 return Err("EXPECTED_OWNED_NODE_ROLE".into());
             }
-            owned_node(&rest[0], verb == "preferred-node").await?
+            owned_node(
+                &rest[0],
+                verb == "preferred-node",
+                verb == "owned-protocol-node",
+            )
+            .await?
         }
         "mismatch" => {
             if rest.len() != 5 {
@@ -629,15 +634,35 @@ fn preferred_bind(role: &str, configuration: &Value) -> Result<SocketAddrV4, Box
     Ok(actual)
 }
 
-async fn owned_node(role: &str, preferred: bool) -> Result<Value, Box<dyn Error>> {
+async fn owned_node(
+    role: &str,
+    preferred: bool,
+    diagnostic: bool,
+) -> Result<Value, Box<dyn Error>> {
     let process_started = Instant::now();
+    let diagnostic_started = diagnostic.then(Instant::now);
     let mut actual = owned_address(role)?;
     owned_namespace()?;
     let identity = Identity::generate()?;
-    emit(
-        &json!({"stage": "identity", "role": role, "public": identity.public(),
-        "id": identity.id(), "local": actual.to_string()}),
-    );
+    let mut announcement = json!({"stage": "identity", "role": role, "public": identity.public(),
+        "id": identity.id(), "local": actual.to_string()});
+    if diagnostic {
+        let stat = std::fs::read_to_string("/proc/self/stat")?;
+        let start_time = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+            .ok_or("OWNED_PROCESS_START_MISSING")?;
+        let mut namespaces = serde_json::Map::new();
+        for kind in ["user", "mnt", "net"] {
+            namespaces.insert(
+                kind.to_string(),
+                json!(std::fs::read_link(format!("/proc/self/ns/{kind}"))?.to_string_lossy()),
+            );
+        }
+        announcement["process"] = json!({"pid": std::process::id(), "start_time": start_time,
+            "namespaces": namespaces, "uid_map": std::fs::read_to_string("/proc/self/uid_map")?});
+    }
+    emit(&announcement);
     let (sender, commands) = std::sync::mpsc::sync_channel(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -649,6 +674,8 @@ async fn owned_node(role: &str, preferred: bool) -> Result<Value, Box<dyn Error>
     // The witness waits for both clients' actual mapping tuples before its public peer setup.
     let configuration_bound = if preferred {
         PREFERRED_BOUND.saturating_sub(process_started.elapsed())
+    } else if diagnostic {
+        OWNED_BOUND - Duration::from_secs(5)
     } else {
         MAPPING_BOUND * 3
     };
@@ -705,28 +732,22 @@ async fn owned_node(role: &str, preferred: bool) -> Result<Value, Box<dyn Error>
     for peer in &peers {
         node.add_peer(peer.id, vec![peer.address.into()])?;
     }
-    let mapped = role != "witness" && !(preferred && role == "a");
-    if mapped {
-        node.enable_port_mapping(
-            binding(*actual.ip(), GATEWAY, "veth-a"),
-            &tokio::runtime::Handle::current(),
-        )?;
-    }
     let result = drive_owned_node(
         &mut node,
         role,
         actual,
         &mut peers,
         &commands,
-        mapped,
         preferred.then_some(process_started),
+        diagnostic_started,
     )
     .await;
     // Even a failed stage cancels and deletes only this Node's mapping while the other polls.
     let shutdown = node.disable_port_mapping().await;
     let cleared = node.port_mapping_observation().is_none();
-    shutdown?;
+    // Cleanup still runs, but the stage's own error must not be masked by a shutdown error.
     let mut result = result?;
+    shutdown?;
     result["observation_cleared"] = json!(cleared);
     Ok(result)
 }
@@ -737,13 +758,25 @@ async fn drive_owned_node(
     actual: SocketAddrV4,
     peers: &mut [OwnedPeer],
     commands: &std::sync::mpsc::Receiver<std::io::Result<String>>,
-    mut mapped: bool,
     preferred_started: Option<Instant>,
+    diagnostic_started: Option<Instant>,
 ) -> Result<Value, Box<dyn Error>> {
     let preferred = preferred_started.is_some();
-    let bound = preferred_started.map_or(OWNED_BOUND, |started| {
-        PREFERRED_BOUND.saturating_sub(started.elapsed())
-    });
+    let diagnostic = diagnostic_started.is_some();
+    let mut mapped = role != "witness" && !(preferred && role == "a");
+    if mapped {
+        node.enable_port_mapping(
+            binding(*actual.ip(), GATEWAY, "veth-a"),
+            &tokio::runtime::Handle::current(),
+        )?;
+    }
+    let bound = if let Some(since) = preferred_started {
+        PREFERRED_BOUND.saturating_sub(since.elapsed())
+    } else if diagnostic {
+        OWNED_BOUND - Duration::from_secs(5)
+    } else {
+        OWNED_BOUND
+    };
     let started = Instant::now();
     let mut mapping_started = started;
     let base_wall = wall()?;
@@ -751,16 +784,21 @@ async fn drive_owned_node(
     let mut ready = false;
     let mut sent = 0u64;
     let mut received = 0u64;
+    let mut mapping_samples = 0u64;
     loop {
         let elapsed = started.elapsed();
         let now = elapsed.as_millis() as u64;
         let wall = base_wall + elapsed.as_secs();
-        if elapsed >= bound {
+        let stage_elapsed = diagnostic_started.map_or(elapsed, |since| since.elapsed());
+        if stage_elapsed >= bound {
             return Err("OWNED_NODE_STAGE_TIMEOUT".into());
         }
         node.poll(wall, now)?;
+        if node.port_mapping_observation().is_some() {
+            mapping_samples += 1;
+        }
         if !published {
-            if mapped {
+            if mapped && !diagnostic {
                 if let Some(observation) = seen(node) {
                     let current = node
                         .port_mapping_observation()
@@ -874,6 +912,12 @@ async fn drive_owned_node(
                         emit(&json!({"stage": "observation", "role": role,
                             "local": actual.to_string(), "observation": seen(node).as_ref().map(Seen::json)}));
                     }
+                    Some("observe") if diagnostic => {
+                        let mut answer = owned_observation(node, role, actual);
+                        answer["mapping_samples"] = json!(mapping_samples);
+                        answer["elapsed_ms"] = json!(now);
+                        emit(&answer);
+                    }
                     Some("stop") => {
                         return Ok(json!({"stage": "stopped", "role": role,
                         "status": "PASS_OWNED_NODE_STOPPED", "sent": sent, "received": received,
@@ -915,6 +959,19 @@ async fn drive_owned_node(
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// A read-only diagnostic, not a backend error API or a protocol-selection override.
+fn owned_observation(node: &Node, role: &str, actual: SocketAddrV4) -> Value {
+    let observation = node.port_mapping_observation();
+    json!({"stage": "observation", "role": role, "local": actual.to_string(),
+        "scope": "IsolatedLab", "mapping_obtained": observation.is_some(),
+        "mapping_socket": observation.as_ref().map(|value| value.socket),
+        "binding": observation.as_ref().map(|value| json!({"local": value.binding.local_addr.to_string(),
+            "gateway": value.binding.gateway_addr.to_string(), "interface": value.binding.interface})),
+        "observation": seen(node).map(|value| value.json()),
+        "backend_error": null, "backend_error_status": "UNKNOWN",
+        "diagnostic_gap": "Node exposes no per-attempt backend refusal code"})
 }
 
 #[cfg(test)]
@@ -978,6 +1035,21 @@ mod tests {
         }
         for role in ["b", "witness", "other"] {
             assert!(preferred_bind(role, &json!({"local_port": 40001})).is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostic_absence_is_unknown_not_a_fabricated_refusal() {
+        let node = node(Ipv4Addr::LOCALHOST).unwrap();
+        let SocketAddr::V4(actual) = node.addresses().unwrap()[0] else {
+            panic!("EXPECTED_IPV4_SOCKET");
+        };
+        let answer = owned_observation(&node, "a", actual);
+        assert_eq!(answer["stage"], "observation");
+        assert_eq!(answer["mapping_obtained"], false);
+        assert_eq!(answer["backend_error_status"], "UNKNOWN");
+        for field in ["observation", "binding", "mapping_socket", "backend_error"] {
+            assert!(answer[field].is_null());
         }
     }
 

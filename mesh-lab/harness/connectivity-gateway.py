@@ -316,9 +316,13 @@ def permission_lines(clients):
     return ''.join(f'allow 1024-65535 {client}/32 1024-65535\n' for client in clients)
 
 
-def write_config(client, pcp_pmp, upnp, *, clients=None):
+def write_config(client, pcp_pmp, upnp, *, clients=None, deny_all=False, destination=None):
     permissions = permission_lines((client,) if clients is None else clients)
-    CONFIG.write_text(
+    if type(deny_all) is not bool:
+        raise ValueError('BOOLEAN_DENY_ALL_REQUIRED')
+    if deny_all:
+        permissions = ''
+    (CONFIG if destination is None else destination).write_text(
         'ext_ifname=gw_wan0\n'
         f'listening_ip={fixture_module.IF_B}\n'
         'ext_allow_private_ipv4=yes\n'
