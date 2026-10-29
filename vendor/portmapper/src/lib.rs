@@ -124,8 +124,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Budget of the teardown inside the service.
 ///
-/// It is one deadline shared by the cancelled tasks and the release, so the whole teardown always
-/// fits in [`SHUTDOWN_TIMEOUT`].
+/// It bounds the release and the cleanup of a discarded mapping. It does not bound the join of a
+/// cancelled task: that join is authoritative and bounded by [`SHUTDOWN_TIMEOUT`] at the caller.
 const TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
 
 /// If a port mapping service has not been seen within the last [`UNAVAILABILITY_TRUST_DURATION`]
@@ -1107,10 +1107,12 @@ impl Service {
 
     /// Ends the service for good.
     ///
-    /// The published facts are cleared first, then the work tasks are cancelled and awaited, and
-    /// only then is the mapping released. All three steps share one deadline, so the teardown
-    /// cannot outlast [`SHUTDOWN_TIMEOUT`]. All request sockets are dropped when their futures end,
-    /// which is before this returns.
+    /// The published facts are cleared first, then the work tasks are cancelled and joined, and
+    /// only then is the mapping released. The joins have no deadline of their own: a cancelled
+    /// task is awaited until its future is dropped, so all request sockets are closed before this
+    /// returns. Only the release shares [`TEARDOWN_BUDGET`]; the teardown as a whole is bounded by
+    /// the caller's [`SHUTDOWN_TIMEOUT`], which aborts this task and reports a timeout instead of a
+    /// clean stop when a join does not fit.
     async fn shutdown(mut self) {
         let deadline = Instant::now() + TEARDOWN_BUDGET;
         if self.bound.is_some() {
@@ -1122,9 +1124,12 @@ impl Service {
             listener.stop().await;
         }
 
+        // Tracked request tasks must stay abortable async, or this join has no bound.
         if let Some(task) = self.mapping_task.take() {
             task.abort_handle().abort();
-            if let Ok(Ok(Ok(mapping))) = tokio::time::timeout_at(deadline.into(), task).await {
+            // The join is authoritative: only a task that finished on its own yields a mapping,
+            // which is then released within the shared budget. A cancelled task ends here.
+            if let Ok(Ok(mapping)) = task.await {
                 let _ = tokio::time::timeout_at(
                     deadline.into(),
                     mapping.release(self.bound.as_deref()),
@@ -1135,7 +1140,8 @@ impl Service {
 
         if let Some((task, waiters)) = self.probing_task.take() {
             task.abort_handle().abort();
-            let _ = tokio::time::timeout_at(deadline.into(), task).await;
+            // Await the join, so no probe request socket outlives this call.
+            let _ = task.await;
             for tx in waiters {
                 let _ = tx.send(Err(e!(ProbeError::ChannelClosed)));
             }

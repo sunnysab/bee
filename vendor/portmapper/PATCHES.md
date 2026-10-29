@@ -67,10 +67,13 @@ client.shutdown().await?;                                    // 显式收尾
   任何 `update_local_port` / `deactivate` 都不会把它改回去，服务不可能被复活。
 - `Client::shutdown` 在 `tokio::sync::Mutex` 的 guard 内 await 服务的 `JoinHandle`，因此并发/重复
   调用会等**同一次**收尾；handle 在 slot 中借用，只有任务已结束才 take，取消等待 future 也不会 detach。取锁与 join 共用一个绝对截止；超时保留 handle 供再次 join，并以 sticky 失败标记避免后续调用把失败清理报成干净成功。
-- 收尾顺序：先清掉 watch 里的旧事实 → 取消并 await 子任务 → 限时尽力 release → 服务任务结束后
-  `shutdown` 才返回成功。服务内的三段收尾（abort 映射任务、abort probe 任务、release）共用**同一个
-  绝对 deadline**（`TEARDOWN_BUDGET` 3s），不会出现 3×2s 超过外层 `SHUTDOWN_TIMEOUT`(5s) 的情况；
-  release 被截断时日志会写明，不会伪装成功。
+- 收尾顺序：先清掉 watch 里的旧事实 → 取消并 **join** 子任务 → 限时尽力 release → 服务任务结束后
+  `shutdown` 才返回成功。两个被 abort 的 request 子任务没有内部 deadline：abort 之后实际 await 它的
+  join，只有 future 真被 drop，join 才结束，因此 `Ok` 之前这些请求 socket 一定已关闭（旧实现用
+  `timeout_at` 包 join 并丢掉结果，可在子任务还未 drop 时提前返回成功）。`TEARDOWN_BUDGET`(3s) 现在
+  只作为 release 与被丢弃映射清理的预算，不再是整个 teardown 的上界；整体上界仍是调用者
+  `SHUTDOWN_TIMEOUT`(5s)，join 装不进去时调用者 abort 服务任务并返回 `ShutdownTimeout`，不把未完成
+  的收尾报成干净成功；release 被截断时日志会写明。
 - 每次映射尝试有 10s 总超时，单次释放有 2s 超时。
 - D1 恢复补丁（本轮尚未运行验证）：仅 bound 客户端自动重试。首次申请、续租、到期重建失败后，在**同一个 Service 任务**内保留一个 timer 槽，不向工作队列追加消息、不 spawn retry loop；250ms 起指数退避，封顶 2s，成功后重置。已有 grant 未到期时沿用原协议/PCP nonce 续租，到期后清除事实并重新探测同一绑定，再申请映射。
 - bound 首次申请与重建先走现有 probe，优先 PCP、PMP、最后真实发现的 UPnP，不再把“UPnP 开关开启”等同于“路由器支持”；普通 `Client::new` / `with_metrics` 仍保留原策略与外部触发语义，不自动重试。
@@ -152,6 +155,9 @@ loopback 地址；需要固定端口 5351 的用例各用不同 loopback IP，�
 - UPnP 所有权判定：`Ours` / `Free` 允许、`Foreign` / `Unknown` 拒绝（未知续租不会去申请新外部端口）；
 - 未完成收尾时两个并发 `shutdown` 都不会成功（测试自己拿住 join guard，不靠睡 5s），返回后服务确实
   已结束；
+- 收尾时还在跑的 request 子任务不会被报成成功：用 `spawn_blocking` 卡住的 probe 任务（abort 对
+  blocking 任务无效）让 join 在 3s 内无法结束，断言 `shutdown()` 返回 `ShutdownTimeout` 而不是 `Ok`，
+  且失败时该任务的 Drop 守卫尚未触发；用例最后释放并等它结束，不残留阻塞线程；
 - `stop` 之后再 `update_local_port` / `deactivate` 不会把服务重新拉起来（测试把 join handle 拿出来
   等它自己结束）；
 - 工作队列打满后 `shutdown` 仍然及时结束、clone 共享关闭、重复 `shutdown` 不报错、unbound 客户端拒绝

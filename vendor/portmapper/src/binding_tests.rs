@@ -696,6 +696,117 @@ fn upnp_renew_takes_no_new_port_when_ownership_is_unknown() {
     );
 }
 
+/// A request task the teardown cannot end must never be reported as a clean stop.
+///
+/// Aborting a blocking task is a no-op, which models a request task that outlives the service's
+/// teardown budget and holds its socket until it really ends. Reporting success while such a task
+/// is still alive breaks the contract that `Ok` means every request socket was dropped.
+///
+/// Every blocking wait below is bounded and the request task is released on drop, so a failed
+/// assertion fails the test instead of hanging it in the runtime drop.
+#[tokio::test]
+async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
+    /// Signals that the request task, and with it its socket, is gone.
+    struct DropSignal(std::sync::mpsc::Sender<()>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Unblocks the request task even when an assertion above panics.
+    ///
+    /// Drop only proxies the socket the request task holds; a real request owns its own socket.
+    struct ReleaseOnDrop(std::sync::mpsc::Sender<()>);
+    impl ReleaseOnDrop {
+        fn release(&self) {
+            // A second send is harmless: the channel is unbounded.
+            let _ = self.0.send(());
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 44), Ipv4Addr::new(127, 0, 0, 43));
+    let (service_tx, rx) = mpsc::channel(1);
+    let (control, control_rx) = watch::channel(Control::Run);
+    let (stop, stop_rx) = watch::channel(false);
+    let (mut service, watcher, info) = Service::new(
+        Config {
+            enable_upnp: false,
+            enable_pcp: false,
+            enable_nat_pmp: false,
+            protocol: Protocol::Udp,
+        },
+        Some(std::sync::Arc::new(bound)),
+        rx,
+        Some(control_rx),
+        Some(stop_rx),
+        Default::default(),
+    );
+    let state = service.binding_tx.clone();
+    let snapshot = service.snapshot_tx.clone();
+    let metrics = service.metrics.clone();
+    let active = service.active.clone();
+
+    let (entered, entering) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (dropped, is_dropped) = std::sync::mpsc::channel();
+    let guard = DropSignal(dropped);
+    // Held for the whole test, so a panicking assertion still lets the blocking task end.
+    let release = ReleaseOnDrop(release);
+    service.probing_task = Some((
+        tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            entered.send(()).expect("the test waits for the task");
+            blocked
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the test releases the task");
+            Probe::empty()
+        })),
+        Vec::new(),
+    ));
+
+    let join = tokio::spawn(service.run());
+    let client = Client {
+        port_mapping: watcher,
+        mapping_info: info,
+        binding_state: state.subscribe(),
+        mapping_snapshot: snapshot.subscribe(),
+        service_tx,
+        metrics,
+        service: std::sync::Arc::new(ServiceHandle {
+            _abort_on_drop: None,
+            join: tokio::sync::Mutex::new(Some(join)),
+            shutdown_failed: Default::default(),
+            stop: Some(stop),
+            control: Some(control),
+            active,
+        }),
+    };
+    entering.await.expect("the request task is running");
+
+    let result = tokio::time::timeout(Duration::from_secs(10), client.shutdown())
+        .await
+        .expect("the public shutdown timeout bounds the teardown");
+    assert!(
+        matches!(result, Err(BindingError::ShutdownTimeout { .. })),
+        "an unjoined request task is a timeout, not a clean stop"
+    );
+    assert!(
+        is_dropped.try_recv().is_err(),
+        "the request task is still alive, so its socket guard was not dropped"
+    );
+
+    release.release();
+    is_dropped
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the task ends with the test, not after it");
+}
+
 #[tokio::test]
 async fn shutdown_is_rejected_for_unbound_clients() {
     let client = Client::new(Config::default());
