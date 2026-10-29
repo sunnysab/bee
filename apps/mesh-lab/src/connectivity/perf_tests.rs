@@ -1,4 +1,8 @@
 //! PERF-01 owned-lab fixture, never a production benchmark or a public-network gate.
+//! The D5 network matrix lives in its own ignored module and reuses this file's owner proof.
+#[cfg(feature = "connectivity-dht")]
+#[path = "network_tests.rs"]
+mod network;
 use super::*;
 use crate::Limits;
 use mesh_core::membership::{Ticket, TicketClaims};

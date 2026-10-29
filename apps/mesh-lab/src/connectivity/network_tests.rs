@@ -1,0 +1,1238 @@
+//! D5 network matrix: three ordinary-lab cases over real kernel namespaces.
+//!
+//! Every Node is a real `bind_member` Node bound inside an owned netns, the NAT hops are real
+//! kernel rules and the outside witness is a real Node. Nothing here is a public-network claim:
+//! the CGNAT-like case is two stateful kernel NAT hops, the DHT case is a private testnet reached
+//! through a second egress, and the IPv6 case is an on-link ULA. All three are `#[ignore]` and stay
+//! refused without the owner proof of [`guard`], so the module adds no production API.
+//!
+//! One process owns every netns: it enters the router/carrier/witness namespace only to create the
+//! sockets that must live there, then restores its own client namespace before any further test
+//! logic runs. Each entered fd is proven to belong to this run's user namespace first, so a caller
+//! supplied path can never select a foreign namespace.
+use super::{guard, read_identity, require};
+use crate::{
+    Limits, Node,
+    connectivity::{
+        dht::{DhtBackend, verify_announce},
+        discovery::Config as DiscoveryConfig,
+        mapping::Reachability,
+    },
+    enrollment::Config,
+    experiment::{WALL, ipv4, ipv6, path, pump, session},
+};
+use mainline::Testnet;
+use mesh_core::{
+    EpochId, Error, Result,
+    identity::{Identity, network_id},
+    membership::{Ticket, TicketClaims},
+    transport::{NetScope, TransportKind},
+};
+use portmapper::GatewayBinding;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// Client LAN; the only default gateway of the client namespace.
+const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+/// Router1 WAN-inner, the address the mapping answer must carry in the double-NAT case.
+const WAN1: Ipv4Addr = Ipv4Addr::new(172, 31, 252, 2);
+const WITNESS: Ipv4Addr = Ipv4Addr::new(172, 31, 254, 2);
+/// Second carrier egress and the private DHT router behind it.
+const WAN2: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 1);
+const DHT_WITNESS: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 2);
+/// On-link ULA of the IPv6 case; no namespace gets an IPv6 default route.
+const ULA_A: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 1);
+const ULA_B: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 3);
+
+const PORT_A: u16 = 47881;
+const PORT_R: u16 = 47891;
+const PORT_B: u16 = 47882;
+const PORT_W: u16 = 47883;
+const OBSERVATION_WAIT: Duration = Duration::from_secs(12);
+const DISCOVERY_WAIT: Duration = Duration::from_secs(15);
+
+fn addr(ip: Ipv4Addr, port: u16) -> SocketAddr {
+    SocketAddr::from(SocketAddrV4::new(ip, port))
+}
+
+fn addr6(ip: Ipv6Addr, port: u16) -> SocketAddr {
+    SocketAddr::from((ip, port))
+}
+
+fn emit(value: Value) {
+    println!("NETWORK_JSON {value}");
+}
+
+fn inode_of(path: &str) -> Result<u64> {
+    Ok(fs::metadata(path)?.ino())
+}
+
+/// `setns` is per-thread, so "which namespace am I in" is always asked of *this* thread.
+///
+/// `/proc/self` resolves to the thread-group leader, and libtest runs a test body on a worker
+/// thread, so a `/proc/self/ns/net` question keeps naming the leader's namespace after an `enter`.
+/// A foreign child is still addressed through its own `/proc/<pid>/ns/...` path.
+const THREAD_NETNS: &str = "/proc/thread-self/ns/net";
+const THREAD_USERNS: &str = "/proc/thread-self/ns/user";
+
+/// One namespace is the router/carrier/witness of this run only when its fd is a different owned
+/// namespace: the caller's expected inode is data, the kernel owner of the fd is the proof.
+fn ns_decision(client: u64, candidate: u64, owner: u64, userns: u64) -> Result<()> {
+    require(candidate != client, "NETWORK_NS_ALIAS")?;
+    require(owner == userns, "NETWORK_NS_OWNER")
+}
+
+/// Index of the socket whose family matches the requested transport, if this bind list has one.
+fn family_index(locals: &[bool], ipv6: bool) -> Result<usize> {
+    locals
+        .iter()
+        .position(|socket| *socket == ipv6)
+        .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))
+}
+
+fn families(addresses: &[SocketAddr]) -> Vec<bool> {
+    addresses.iter().map(SocketAddr::is_ipv6).collect()
+}
+
+/// Readiness of the double-NAT relay: each of the two hops publishes an epoch in both directions.
+///
+/// The case polls until this holds, so a hop that never authenticates still fails with
+/// `NETWORK_HOP_NOT_READY` instead of passing on a partial set.
+fn hops_ready(epochs: [Option<EpochId>; 4]) -> bool {
+    epochs.iter().all(Option::is_some)
+}
+
+/// Which of the four hop directions still has no epoch, plus what the Nodes really counted.
+///
+/// `require` carries a fixed code only, so a stalled wait prints this record instead of naming a
+/// guessed cause: the missing direction is the fact, and a counter this API does not expose is
+/// reported as `NOT_EXPOSED` rather than as zero.
+fn hop_diagnostics(epochs: [Option<EpochId>; 4], nodes: &[Node]) -> Value {
+    let directions = ["a_to_r", "b_to_r", "r_to_a", "r_to_b"];
+    let ready = directions
+        .into_iter()
+        .zip(epochs)
+        .map(|(direction, epoch)| (direction.to_string(), json!(epoch.is_some())))
+        .collect::<serde_json::Map<String, Value>>();
+    let roles = ["a", "relay", "b", "witness"];
+    json!({
+        "directions": ready,
+        "nodes": nodes
+            .iter()
+            .zip(roles)
+            .map(|(node, role)| json!({
+                "node": role,
+                "diagnose": node.diagnose(),
+                "handshakes": node.handshakes.len(),
+                "neighbors": node.neighbors.len(),
+                "hop_keys": node.hop_keys.len(),
+                "sent_data": node.stats.sent_data,
+                "wire_sent_data": node.stats.wire_sent_data,
+                "forwarded": node.stats.forwarded,
+                "delivered": node.stats.delivered,
+                "retries": node.stats.retries,
+                "control_errors": node.stats.control_errors,
+                "last_drop": node.stats.last_drop,
+                "drop_reasons": node.stats.drop_reasons,
+                "signature_failures": "NOT_EXPOSED",
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+struct Ns {
+    file: File,
+    inode: u64,
+}
+
+/// The client namespace of this run plus the owned witness namespace its peers must live in.
+///
+/// The router and carrier namespaces are pure kernel NAT forwarding, so this process never enters
+/// them: no test socket may be created there.
+struct Owned {
+    client: File,
+    client_inode: u64,
+    witness: Ns,
+}
+
+/// Restores the client namespace on every exit path, including an early `?` or a panic.
+struct Entered<'a> {
+    owned: &'a Owned,
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        // SAFETY: our own client netns fd; a failed restore is reported by `confirmed`.
+        unsafe { libc::setns(self.owned.client.as_raw_fd(), libc::CLONE_NEWNET) };
+    }
+}
+
+impl Owned {
+    fn new() -> Result<Self> {
+        let client_inode = inode_of(THREAD_NETNS)?;
+        let userns = inode_of(THREAD_USERNS)?;
+        // The client namespace is the one this thread was started in.
+        let client = File::open(THREAD_NETNS)?;
+        Ok(Self {
+            client,
+            client_inode,
+            witness: Ns::open("BEE_NETWORK_NS_WITNESS", client_inode, userns)?,
+        })
+    }
+
+    fn enter(&self, ns: &Ns) -> Result<Entered<'_>> {
+        // SAFETY: a live owned netns fd and the matching namespace type are passed.
+        require(
+            unsafe { libc::setns(ns.file.as_raw_fd(), libc::CLONE_NEWNET) } == 0,
+            "NETWORK_SETNS_FAILED",
+        )?;
+        // The proof reads the current thread's own path and compares it with the namespace fd's
+        // inode: `setns` moved only this thread, never the whole thread group.
+        require(inode_of(THREAD_NETNS)? == ns.inode, "NETWORK_NS_ENTER")?;
+        Ok(Entered { owned: self })
+    }
+
+    fn confirmed(&self) -> Result<()> {
+        require(
+            inode_of(THREAD_NETNS)? == self.client_inode,
+            "NETWORK_NS_RESTORE",
+        )
+    }
+}
+
+impl Ns {
+    fn open(key: &str, client: u64, userns: u64) -> Result<Self> {
+        let path =
+            PathBuf::from(std::env::var(key).map_err(|_| Error::Invalid("NETWORK_NS_PATH"))?);
+        let file = File::open(&path)?;
+        let inode = file.metadata()?.ino();
+        // SAFETY: NS_GET_USERNS takes a live netns fd, no pointer, and returns a new owned fd.
+        let owner = unsafe { libc::ioctl(file.as_raw_fd(), 0xb701 as libc::c_ulong) };
+        require(owner >= 0, "NETWORK_NS_OWNER")?;
+        // SAFETY: the successful ioctl returned a fresh descriptor owned exactly once here.
+        let owner = File::from(unsafe { OwnedFd::from_raw_fd(owner) });
+        ns_decision(client, inode, owner.metadata()?.ino(), userns)?;
+        Ok(Self { file, inode })
+    }
+}
+
+/// One real member Node of this Root, bound to its own addresses inside its own namespace.
+fn member_at(
+    input: &Path,
+    scratch: &super::super::Scratch,
+    root: &Identity,
+    name: &str,
+    addresses: &[SocketAddr],
+) -> Result<(Node, Ticket)> {
+    let identity = read_identity(input, name)?;
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: network_id(&root.public()),
+            subject: identity.public(),
+            revision: 1,
+            not_before: WALL,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        root,
+    )?;
+    let node = Node::bind_member(
+        identity,
+        Config {
+            ticket: ticket.clone(),
+            authorities: vec![root.public()],
+            sequence_file: scratch.0.join(name),
+        },
+        addresses,
+        NetScope::IsolatedLab,
+        Limits::default(),
+        WALL,
+        0,
+    )?;
+    Ok((node, ticket))
+}
+
+/// What the DHT case's refusal really proved; the three states are exclusive.
+///
+/// `dht::announce` reports one refusal code for a learned-but-different WAN and for an unknown WAN,
+/// so a refusal alone never proves a mismatch. Only `DHT_WAN_MISMATCH` is this case's fact, an
+/// unknown WAN keeps every measured field in its own non-passing status, and anything else fails.
+const REFUSAL_PROVEN_CAUSE_MISMATCH: &str = "REFUSAL_PROVEN_CAUSE_MISMATCH";
+const REFUSAL_PROVEN_CAUSE_UNPROVEN: &str = "REFUSAL_PROVEN_CAUSE_UNPROVEN";
+const REFUSAL_CAUSE_NOT_PROVEN: &str = "REFUSAL_CAUSE_NOT_PROVEN";
+/// A record status of its own, so the unproven cause is never counted as a pass or a plain failure.
+const REFUSAL_CAUSE_UNPROVEN_STATUS: &str = "RECORDED_REFUSAL_CAUSE_UNPROVEN";
+
+/// The record is emitted for a failed case too, with the counters it never observed left null.
+///
+/// A case may reach an honest negative verdict while still holding every measured field: it is then
+/// `FAILED` and keeps its evidence, so a missing observation is never rounded up to a pass. The DHT
+/// case has one further honest outcome: its refusal happened, only its cause stayed unproven.
+fn case_record(case: &str, outcome: &Result<Value>) -> Value {
+    let denied = outcome
+        .as_ref()
+        .ok()
+        .is_some_and(|evidence| evidence.get("verdict") == Some(&Value::Bool(false)));
+    let recorded = outcome.is_ok() && !denied;
+    let cause = outcome
+        .as_ref()
+        .ok()
+        .and_then(|evidence| evidence.get("refusal_cause"))
+        .and_then(Value::as_str);
+    let unproven = !recorded && cause == Some(REFUSAL_PROVEN_CAUSE_UNPROVEN);
+    let error = match outcome {
+        Ok(evidence) if recorded => Value::Null,
+        Ok(evidence) => evidence
+            .get("verdict_error")
+            .cloned()
+            .unwrap_or_else(|| json!("NETWORK_CASE_VERDICT_NOT_RECORDED")),
+        Err(error) => json!(error.to_string()),
+    };
+    json!({
+        "case": case,
+        "status": if recorded {
+            "RECORDED"
+        } else if unproven {
+            REFUSAL_CAUSE_UNPROVEN_STATUS
+        } else {
+            "FAILED"
+        },
+        "error": error,
+        "evidence": match outcome {
+            Ok(evidence) => evidence.clone(),
+            Err(_) => Value::Null,
+        },
+        // Kernel counters belong to the runner's own netns proof; this process never guesses them.
+        "kernel_counters": null,
+        "kernel_counters_status": "NOT_OBSERVED",
+        "wire_capture": null,
+        "public_network_tested": false,
+    })
+}
+
+fn run_case(case: &str, body: impl FnOnce() -> Result<Value>) -> Result<()> {
+    let outcome = body();
+    let record = case_record(case, &outcome);
+    let recorded = record["status"] == "RECORDED";
+    emit(record);
+    // A printed negative verdict is not a passing test: the case fails after its evidence is out.
+    if recorded {
+        Ok(())
+    } else {
+        Err(Error::Invalid("NETWORK_CASE_NOT_RECORDED"))
+    }
+}
+
+/// Simulated Node time of one wait: the real time it spent, added to the clock it entered with.
+///
+/// `pump` hands `now` straight to `Node::poll` and adds no increment of its own, so a wait that kept
+/// passing a constant zero would leave every retransmit, half-open and maintenance period due
+/// forever. Anchoring on the clock the wait started with keeps successive waits monotonic.
+fn advance(base: u64, start: Instant) -> u64 {
+    base + start.elapsed().as_millis() as u64
+}
+
+fn wait_observation(
+    nodes: &mut [Node],
+    runtime: &tokio::runtime::Runtime,
+    now: &mut u64,
+) -> Result<()> {
+    let start = Instant::now();
+    let base = *now;
+    let deadline = start + OBSERVATION_WAIT;
+    while Instant::now() < deadline {
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+        *now = advance(base, start);
+        pump(nodes, *now)?;
+        if nodes[0].port_mapping_observation().is_some() {
+            return Ok(());
+        }
+    }
+    Err(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))
+}
+
+fn wait_batch(nodes: &mut [Node], previous: u64, now: &mut u64) -> Result<()> {
+    let start = Instant::now();
+    let base = *now;
+    let deadline = start + DISCOVERY_WAIT;
+    while Instant::now() < deadline {
+        *now = advance(base, start);
+        pump(nodes, *now)?;
+        if nodes[0]
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.test_batches())
+            .is_some_and(|sequence| sequence > previous)
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(Error::Invalid("NETWORK_DISCOVERY_NO_BATCH"))
+}
+
+/// Three-state outcome of the worker's own announcement attempt.
+///
+/// `Worker::announce` returns at its first line without an approval, and `publish_announce` writes
+/// `None` both when nothing was attempted and when the SDK PUT succeeded. So "no announce error"
+/// alone never proves an announcement, and the safety property here is "no publishable
+/// announcement happened", not "an error was raised".
+const WORKER_ATTEMPT_REFUSED: &str = "ATTEMPTED_AND_REFUSED";
+const WORKER_ATTEMPT_APPROVAL_ABSENT: &str = "NOT_ATTEMPTED_APPROVAL_ABSENT";
+const WORKER_ATTEMPT_FAILED: &str = "FAILED";
+/// Why the worker never attempted. The gate itself (`enabled`, `unverified`, `exact`, `member`,
+/// `managed_announce_allows`) is not exposed by any test hook, so the cause is never guessed.
+const WORKER_ATTEMPT_APPROVAL_ABSENT_REASON: &str = "APPROVAL_ABSENT_GATE_NOT_EXPOSED_BY_API";
+const WORKER_ATTEMPT_REFUSED_REASON: &str = "DISCOVERY_ANNOUNCE_FAILED_REPORTED";
+const WORKER_ATTEMPT_FAILED_REASON: &str = "APPROVAL_WITHOUT_ATTEMPT_OR_REFUSAL";
+
+/// Which of the three states the worker layer is in, plus the measured reason.
+///
+/// A reported refusal needs an attempt, which needs an approval: a since-expired approval changes
+/// nothing about that fact. Without an approval nothing was attempted, so the sub-item is satisfied
+/// while its cause stays recorded; only an approval without either outcome is a real gap.
+fn worker_attempt(reported: bool, approval: bool) -> (&'static str, &'static str) {
+    match (reported, approval) {
+        (true, _) => (WORKER_ATTEMPT_REFUSED, WORKER_ATTEMPT_REFUSED_REASON),
+        (false, true) => (WORKER_ATTEMPT_FAILED, WORKER_ATTEMPT_FAILED_REASON),
+        (false, false) => (
+            WORKER_ATTEMPT_APPROVAL_ABSENT,
+            WORKER_ATTEMPT_APPROVAL_ABSENT_REASON,
+        ),
+    }
+}
+
+/// Facts of the discovery sub-item, read from the live Node before any teardown removes them.
+///
+/// A failed case keeps the same fields as a passing one: the mapping answer, whether the host ever
+/// captured an announcement approval, what the worker looked up and which discovery codes the Node
+/// already recorded in its own stats.
+fn discovery_diagnostics(node: &Node) -> Value {
+    let observation = node.port_mapping_observation();
+    let external = observation
+        .as_ref()
+        .map(|observation| observation.external.to_string());
+    let reachability_unknown = observation
+        .as_ref()
+        .is_some_and(|observation| observation.reachable == Reachability::Unknown);
+    let mapping = json!({"external": external, "reachability_unknown": reachability_unknown});
+    let drops = node
+        .stats
+        .drop_reasons
+        .iter()
+        .filter(|(code, _)| code.starts_with("DISCOVERY_") || code.starts_with("DHT_"))
+        .map(|(code, count)| (code.to_string(), json!(count)))
+        .collect::<serde_json::Map<String, Value>>();
+    let Some(discovery) = node.discovery.as_ref() else {
+        return json!({
+            "enabled": false,
+            "mapping": mapping,
+            "control_errors": node.stats.control_errors,
+            "discovery_drops": drops,
+        });
+    };
+    let (approved, queued, clock, lookup, announce, wan, batch) = discovery.test_status();
+    let observed = batch.map(|(generation, sequence, hints, attempted)| {
+        json!([generation, sequence, hints, attempted])
+    });
+    // The same batch also lands in the Node's own stats, so both real exits are read, not inferred.
+    let reported = announce == Some("DISCOVERY_ANNOUNCE_FAILED")
+        || node
+            .stats
+            .drop_reasons
+            .contains_key("DISCOVERY_ANNOUNCE_FAILED");
+    let (attempt, attempt_reason) = worker_attempt(reported, approved || queued);
+    json!({
+        "enabled": true,
+        "mapping": mapping,
+        "approval_captured": approved,
+        "approval_queued": queued,
+        "worker_clock_known": clock,
+        "lookup_error": lookup,
+        "announce_error": announce,
+        "announce_refusal_reported": reported,
+        "worker_attempt": attempt,
+        "worker_attempt_reason": attempt_reason,
+        "worker_wan_observed": wan.ok(),
+        "observed_batch": observed,
+        "control_errors": node.stats.control_errors,
+        "last_drop": node.stats.last_drop,
+        "discovery_drops": drops,
+    })
+}
+
+/// Dummy identities of this run, written once before any case process starts.
+#[test]
+#[ignore = "requires the owned network matrix runner"]
+fn owned_network_owner() -> Result<()> {
+    let input = guard()?;
+    for name in ["a", "b", "relay", "witness"] {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(input.join(name))?;
+        Identity::generate()?.write_private(&mut file)?;
+    }
+    // Written last, so a failed identity write never leaves a usable authority behind.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(input.join("root"))?;
+    Identity::generate()?.write_private(&mut file)?;
+    emit(json!({"case": "owner", "status": "RECORDED", "identities": 5}));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires owned four-namespace double NAT fixture"]
+fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("double-nat", || {
+        // The client node lives in this process's own namespace.
+        let (a, a_ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        // Relay, endpoint and outside witness live in the witness namespace.
+        let ((r, r_ticket), (b, b_ticket), (w, w_ticket)) = {
+            let _witness = owned.enter(&owned.witness)?;
+            (
+                member_at(&input, &scratch, &root, "relay", &[addr(WITNESS, PORT_R)])?,
+                member_at(&input, &scratch, &root, "b", &[addr(WITNESS, PORT_B)])?,
+                member_at(&input, &scratch, &root, "witness", &[addr(WITNESS, PORT_W)])?,
+            )
+        };
+        owned.confirmed()?;
+        let mut nodes = vec![a, r, b, w];
+        let (a_id, r_id, b_id, w_id) = (nodes[0].id(), nodes[1].id(), nodes[2].id(), nodes[3].id());
+        let relay = SocketAddr::V4(SocketAddrV4::new(WITNESS, PORT_R));
+        nodes[0].add_bootstrap(r_ticket.clone(), vec![relay], WALL, 0)?;
+        nodes[2].add_bootstrap(r_ticket, vec![relay], WALL, 0)?;
+        nodes[0].admit_member_ticket(b_ticket, WALL, 0)?;
+        nodes[2].admit_member_ticket(a_ticket.clone(), WALL, 0)?;
+        nodes[0].admit_member_ticket(w_ticket.clone(), WALL, 0)?;
+        nodes[3].admit_member_ticket(a_ticket, WALL, 0)?;
+        nodes[0].set_route(b_id, r_id)?;
+        nodes[2].set_route(a_id, r_id)?;
+        // Both hops are initiated from inside; the double NAT only carries established flows.
+        nodes[0].begin_neighbor(r_id, WALL, 0)?;
+        nodes[2].begin_neighbor(r_id, WALL, 0)?;
+        // Real kernel hops authenticate asynchronously, so one immediate sample can only be too
+        // early. Poll the existing `OBSERVATION_WAIT` in 20 ms pump steps, which stays far inside
+        // the runner's 75 s per-case budget (a stuck hop is then bounded by the case, not by a new
+        // window), and still require every direction: readiness is what the last require proves.
+        //
+        // `pump` adds no increment of its own, so each round hands the poll the real time this wait
+        // already spent: retransmit and half-open periods are due at a simulated `now`, and a
+        // constant zero would leave all of them due forever. 12 s stays far inside the member
+        // ticket window (`WALL..WALL + 60`), so advancing the clock changes no window's meaning.
+        let hop_epochs = |nodes: &[Node]| {
+            [
+                nodes[0].neighbor_epoch(r_id),
+                nodes[2].neighbor_epoch(r_id),
+                nodes[1].neighbor_epoch(a_id),
+                nodes[1].neighbor_epoch(b_id),
+            ]
+        };
+        let mut now = 0u64;
+        let start = Instant::now();
+        let deadline = start + OBSERVATION_WAIT;
+        while Instant::now() < deadline && !hops_ready(hop_epochs(&nodes)) {
+            now = start.elapsed().as_millis() as u64;
+            pump(&mut nodes, now)?;
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        }
+        if !hops_ready(hop_epochs(&nodes)) {
+            // The fixed code cannot say which direction is missing, so the fact is printed with it.
+            println!(
+                "NETWORK_DIAG {}",
+                hop_diagnostics(hop_epochs(&nodes), &nodes)
+            );
+        }
+        require(hops_ready(hop_epochs(&nodes)), "NETWORK_HOP_NOT_READY")?;
+        session(&mut nodes, 0, 2, now)?;
+        let route = path(&mut nodes, &[0, 1, 2], now)?;
+        let epoch = nodes[0].session_epoch(b_id);
+        let hop = nodes[0].neighbor_epoch(r_id);
+        let before = nodes[0].path_transport(route, false, now)?;
+        require(before.remote_addr == relay, "NETWORK_RELAY_TUPLE_NOT_USED")?;
+        // Baseline: the authenticated relay already carries A to B before any mapping exists.
+        let before_mapping = ipv4(b"relay before double NAT");
+        let baseline = nodes[0].send_ip(route, &before_mapping, 8, None, now)?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[2]
+                .receive_ip()
+                .is_some_and(|received| received.packet == before_mapping),
+            "NETWORK_RELAY_DATA",
+        )?;
+        let forwarded = nodes[1].stats.forwarded;
+
+        nodes[0].enable_port_mapping(
+            GatewayBinding {
+                local_addr: CLIENT,
+                gateway_addr: GATEWAY,
+                interface: "veth-a".to_string(),
+            },
+            runtime.handle(),
+        )?;
+        wait_observation(&mut nodes, &runtime, &mut now)?;
+        let observation = nodes[0]
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+        require(
+            observation.external.ip() == &WAN1 && observation.reachable == Reachability::Unknown,
+            "NETWORK_MAPPING_WAN_OR_REACHABILITY",
+        )?;
+        require(
+            observation.external.port() != 0
+                && SocketAddr::V4(observation.external) != relay
+                && observation.local == SocketAddrV4::new(CLIENT, PORT_A),
+            "NETWORK_MAPPING_TUPLE",
+        )?;
+        let mapped = SocketAddr::V4(observation.external);
+
+        // The outside witness targets the mapped inner tuple; the carrier has no inbound forward
+        // and no DNAT, so the attempt is dropped there and never reaches the client namespace.
+        nodes[3].add_peer(a_id, vec![mapped])?;
+        nodes[3].begin_neighbor_on(a_id, 0, mapped, WALL, now)?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[3].neighbor_epoch(a_id).is_none() && nodes[3].hop_keys.is_empty(),
+            "NETWORK_WITNESS_BECAME_DIRECT",
+        )?;
+        // Only the witness peer is asserted absent. This Node's relay hop and session must keep
+        // working, so "no handshake at all" or "exactly one hop key" would contradict the case.
+        // `hop_keys` is keyed by `(NodeId, EpochId)`, so one peer is counted by its node id.
+        let witness_epoch = nodes[0].neighbor_epoch(w_id);
+        let witness_entry = nodes[0].neighbors.contains_key(&w_id);
+        let witness_hops = nodes[0].hop_keys.keys().filter(|key| key.0 == w_id).count();
+        let relay_hops = nodes[0].hop_keys.keys().filter(|key| key.0 == r_id).count();
+        if witness_epoch.is_some() || witness_entry || witness_hops > 0 {
+            // A fixed code cannot name which entry appeared, so the measured facts go with it.
+            println!(
+                "NETWORK_DIAG {}",
+                json!({
+                    "witness_neighbor_epoch": witness_epoch.is_some(),
+                    "witness_neighbor_entry": witness_entry,
+                    "witness_hop_keys": witness_hops,
+                    "relay_neighbor_epoch": nodes[0].neighbor_epoch(r_id).is_some(),
+                    "relay_hop_keys": relay_hops,
+                    "client_neighbors": nodes[0].neighbors.len(),
+                    "client_hop_keys": nodes[0].hop_keys.len(),
+                    "client_handshakes": nodes[0].handshakes.len(),
+                })
+            );
+        }
+        require(
+            witness_epoch.is_none(),
+            "NETWORK_CLIENT_WITNESS_NEIGHBOR_EPOCH",
+        )?;
+        require(!witness_entry, "NETWORK_CLIENT_WITNESS_NEIGHBOR_ENTRY")?;
+        require(witness_hops == 0, "NETWORK_CLIENT_WITNESS_HOP_KEY")?;
+        // Positive control: the authenticated relay relation that carried DATA before the mapping
+        // is still there, so the three absences above are about the witness alone.
+        require(
+            nodes[0].neighbor_epoch(r_id).is_some() && relay_hops > 0,
+            "NETWORK_CLIENT_LOST_RELAY_HOP",
+        )?;
+
+        // The mapping is not a transport: the very same hop/session/path keeps carrying DATA.
+        let after_mapping = ipv4(b"relay after double NAT");
+        let after = nodes[0].send_ip(route, &after_mapping, 8, None, now)?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[2]
+                .receive_ip()
+                .is_some_and(|received| received.packet == after_mapping),
+            "NETWORK_RELAY_DATA_AFTER_MAPPING",
+        )?;
+        let transport = nodes[0].path_transport(route, false, now)?;
+        require(
+            transport.kind == TransportKind::Udp4
+                && transport.remote_addr == before.remote_addr
+                && transport.socket == before.socket
+                && transport.hop_epoch == before.hop_epoch
+                && transport.epoch == before.epoch,
+            "NETWORK_RELAY_CONTEXT_RESET",
+        )?;
+        require(
+            nodes[0].session_epoch(b_id) == epoch && nodes[0].neighbor_epoch(r_id) == hop,
+            "NETWORK_EPOCH_RESET",
+        )?;
+        require(
+            mesh_wire::DataHeader::decode(&after)?.counter
+                > mesh_wire::DataHeader::decode(&baseline)?.counter,
+            "NETWORK_COUNTER_RESET",
+        )?;
+        require(
+            nodes[1].stats.forwarded > forwarded && nodes[1].session_count() == 0,
+            "NETWORK_RELAY_NOT_FORWARDING",
+        )?;
+        let external = observation.external.to_string();
+        runtime.block_on(nodes[0].disable_port_mapping())?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none(),
+            "NETWORK_MAPPING_CLEANUP",
+        )?;
+        Ok(json!({
+            "mapping_external": external,
+            "mapping_reachability": "UNKNOWN",
+            "witness_neighbor_epoch": witness_epoch.is_some(),
+            "witness_neighbor_entry": witness_entry,
+            "witness_hop_keys": witness_hops,
+            "relay_hop_keys": relay_hops,
+            "relay_forwarded_delta": nodes[1].stats.forwarded - forwarded,
+            "relay_session_count": nodes[1].session_count(),
+            "session_epoch_unchanged": nodes[0].session_epoch(b_id) == epoch,
+            "hop_epoch_unchanged": nodes[0].neighbor_epoch(r_id) == hop,
+        }))
+    })
+}
+
+#[test]
+#[ignore = "requires owned second-egress DHT fixture"]
+fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("dht-wan-mismatch", || {
+        let (a, _ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let key = super::super::protected_key(&scratch, a.trust.network)?;
+        // The private routers live in the witness namespace and only the second egress reaches them.
+        let testnet = {
+            let _witness = owned.enter(&owned.witness)?;
+            Testnet::builder(3)
+                .bind_address(DHT_WITNESS)
+                .build()
+                .map_err(|_| Error::Invalid("NETWORK_TESTNET_BUILD"))?
+        };
+        owned.confirmed()?;
+        let bootstrap: Vec<SocketAddrV4> = testnet
+            .bootstrap
+            .iter()
+            .map(|address| address.parse::<SocketAddrV4>())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| Error::Invalid("NETWORK_DHT_BOOTSTRAP"))?;
+        require(
+            !bootstrap.is_empty() && bootstrap.iter().all(|router| router.ip() == &DHT_WITNESS),
+            "NETWORK_DHT_BOOTSTRAP_SCOPE",
+        )?;
+        // The mesh socket keeps the single mesh default route; the DHT reaches WAN2 through the
+        // per-destination route only, so the SDK's one-WAN rule is not weakened.
+        let backend = DhtBackend::open(CLIENT, &bootstrap, NetScope::IsolatedLab)?;
+        super::super::settle();
+        let mut nodes = vec![a];
+        // Every fact is collected before the teardown, so a failed check can neither skip the
+        // teardown nor lose what was already measured.
+        let mut facts = json!({});
+        // One monotonic case clock: the waits below only ever move the Node clock forward.
+        let mut now = 0u64;
+        let measured = (|| -> Result<()> {
+            let _observed = backend.lookup(key)?;
+            // Side evidence only: it says whether the SDK learned a public address, never which one.
+            facts["dht_wan_observed"] = json!(backend.test_wan_observed().ok());
+            nodes[0].enable_port_mapping(
+                GatewayBinding {
+                    local_addr: CLIENT,
+                    gateway_addr: GATEWAY,
+                    interface: "veth-a".to_string(),
+                },
+                runtime.handle(),
+            )?;
+            wait_observation(&mut nodes, &runtime, &mut now)?;
+            let observation = nodes[0]
+                .port_mapping_observation()
+                .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+            require(
+                observation.external.ip() == &WAN1 && observation.external.ip() != &WAN2,
+                "NETWORK_MAPPING_WAN",
+            )?;
+            require(
+                observation.reachable == Reachability::Unknown,
+                "NETWORK_MAPPING_REACHABILITY",
+            )?;
+            facts["mapping_external"] = json!(observation.external.to_string());
+            facts["mapping_reachability"] = json!("UNKNOWN");
+            // `verify_announce` runs before the SDK PUT, so a refusal here is already the no-PUT path.
+            let refusal = match backend.announce(key, observation.external) {
+                Ok(()) => return Err(Error::Invalid("NETWORK_ANNOUNCE_ACCEPTED_WRONG_WAN")),
+                Err(Error::Invalid(code)) => code,
+                Err(error) => return Err(error),
+            };
+            require(
+                matches!(refusal, "DHT_WAN_MISMATCH" | "DHT_WAN_UNKNOWN"),
+                "NETWORK_ANNOUNCE_NOT_REFUSED",
+            )?;
+            facts["announce_refusal"] = json!(refusal);
+            // A refused announce publishes nothing; this lookup is corroboration, not a wire capture.
+            let contains = backend.lookup(key)?.contains(&observation.external);
+            facts["lookup_contains_refused_tuple"] = json!(contains);
+            // A tuple the lookup does not return is absence of evidence only: no wire capture exists,
+            // so this field never claims that a PUT was seen or that none was sent.
+            facts["lookup_contains_refused_tuple_status"] = json!("ABSENCE_ONLY");
+
+            // The production announcement path must refuse the same tuple without creating a peer.
+            let options = DiscoveryConfig {
+                secret: scratch.record(),
+                seeds: Vec::new(),
+                bootstrap: bootstrap.clone(),
+                announce: true,
+                allow_unverified_announce: true,
+            };
+            nodes[0].enable_discovery(options, runtime.handle())?;
+            for _ in 0..3 {
+                let previous = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .and_then(|discovery| discovery.test_batches())
+                    .unwrap_or(0);
+                nodes[0].discovery.as_ref().expect("enabled").test_cycle();
+                wait_batch(&mut nodes, previous, &mut now)?;
+                // The worker's own report is judged after the teardown from the same live slot.
+                if nodes[0]
+                    .discovery
+                    .as_ref()
+                    .expect("enabled")
+                    .test_status()
+                    .4
+                    .is_some()
+                {
+                    break;
+                }
+            }
+            let dht_local = nodes[0]
+                .discovery_local_addr()
+                .ok_or(Error::Invalid("NETWORK_DHT_SOCKET"))?;
+            require(
+                dht_local.port() != PORT_A && nodes[0].neighbors.is_empty(),
+                "NETWORK_DISCOVERY_CREATED_PEER",
+            )?;
+            require(!contains, "NETWORK_ANNOUNCE_VISIBLE")?;
+            facts["dht_local"] = json!(dht_local.to_string());
+            Ok(())
+        })();
+
+        // Diagnostics and teardown run on both paths, in the order the case budget expects.
+        let diagnostics = discovery_diagnostics(&nodes[0]);
+        facts["node_announce_error"] = diagnostics["announce_error"].clone();
+        // The worker layer is its own fact at the top level too: a missing approval and a missing
+        // refusal are different states, and only an approval without either of them is a gap.
+        facts["worker_attempt"] = diagnostics["worker_attempt"].clone();
+        facts["worker_attempt_reason"] = diagnostics["worker_attempt_reason"].clone();
+        facts["diagnostics"] = diagnostics;
+        let mut teardown_errors: Vec<String> = Vec::new();
+        // End discovery exactly the way the fixtures that already enable and close it do: the stop is
+        // the ticket's synchronous signal (`automatic_join_tests`, `discovery_tests`), and the
+        // confirmed close is that ticket's bounded join, awaited on this runtime before the runtime
+        // is shut down (`perf_tests::owned_mode`). The join is the part that needs the runtime: the
+        // worker is a blocking task of this same runtime, its five-second budget is served by the
+        // runtime timer, and the Node stays pollable meanwhile, so the wait is awaited in `block_on`
+        // and never observed from the test thread. An expired budget is kept as the teardown error
+        // it is, so a close that cannot finish still fails this case instead of reading as a pass.
+        let discovery_cleanup = nodes[0].stop_discovery();
+        if let Err(error) = runtime.block_on(discovery_cleanup.wait()) {
+            teardown_errors.push(error.to_string());
+        }
+        if let Err(error) = runtime.block_on(nodes[0].disable_port_mapping()) {
+            teardown_errors.push(error.to_string());
+        }
+        if let Err(error) = pump(&mut nodes, now) {
+            teardown_errors.push(error.to_string());
+        }
+        if let Err(error) = backend.close() {
+            teardown_errors.push(error.to_string());
+        }
+        drop(testnet);
+        // The worker thread owns the last SDK drop, which is unbounded in the product; a bounded
+        // runtime shutdown keeps a stuck close from outliving the case budget instead of waiting.
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        facts["teardown_errors"] = json!(teardown_errors);
+
+        // Only a real mismatch proves that the backend learned a WAN different from the mapping; an
+        // unknown WAN is still a refusal, but it is not this case's fact and must not pass.
+        let refusal = facts["announce_refusal"]
+            .as_str()
+            .unwrap_or("NONE")
+            .to_string();
+        let teardown_error = facts["teardown_errors"]
+            .get(0)
+            .and_then(Value::as_str)
+            .map(|code| code.to_string());
+        // A refusal whose only open question is the cause keeps every measured field: the announce
+        // really returned an error, the worker really reported it, and the mapping really answered
+        // WAN1 as UNKNOWN. Any other obstacle still makes the case a plain failure.
+        let cause_unproven = measured.is_ok()
+            && facts["diagnostics"]["worker_attempt"] == json!(WORKER_ATTEMPT_REFUSED)
+            && teardown_error.is_none()
+            && refusal == "DHT_WAN_UNKNOWN";
+        let verdict_error = if let Err(error) = &measured {
+            json!(error.to_string())
+        } else if facts["diagnostics"]["worker_attempt"] == json!(WORKER_ATTEMPT_FAILED) {
+            json!("NETWORK_DISCOVERY_ANNOUNCED")
+        } else if let Some(code) = teardown_error {
+            json!(code)
+        } else if cause_unproven {
+            json!(format!("NETWORK_REFUSAL_CAUSE_UNPROVEN:{refusal}"))
+        } else if refusal != "DHT_WAN_MISMATCH" {
+            json!(format!("NETWORK_DHT_WAN_NOT_PROVEN:{refusal}"))
+        } else {
+            Value::Null
+        };
+        // The refusal state is a fact of its own, so neither an unknown cause nor a proven mismatch
+        // can ever be read as the other one.
+        let refusal_cause = if verdict_error.is_null() {
+            REFUSAL_PROVEN_CAUSE_MISMATCH
+        } else if cause_unproven {
+            REFUSAL_PROVEN_CAUSE_UNPROVEN
+        } else {
+            REFUSAL_CAUSE_NOT_PROVEN
+        };
+        facts["refusal_cause"] = json!(refusal_cause);
+        // The record is never a pass: it is `FAILED` or the unproven-cause status, and only now
+        // carries every field it measured.
+        facts["observed_wan_ip"] = Value::Null;
+        facts["observed_wan_ip_status"] = json!("NOT_EXPOSED_BY_API");
+        facts["intended_dht_source_wan"] = json!(WAN2.to_string());
+        facts["verdict"] = json!(verdict_error.is_null());
+        facts["verdict_error"] = verdict_error;
+        Ok(facts)
+    })
+}
+
+#[test]
+#[ignore = "requires owned IPv6 ULA fixture"]
+fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("ipv6-active", || {
+        let (a, a_ticket) = member_at(
+            &input,
+            &scratch,
+            &root,
+            "a",
+            &[addr(CLIENT, PORT_A), addr6(ULA_A, PORT_A)],
+        )?;
+        // Both families are real sockets of one legal member Node; B is only reachable on-link.
+        let (b, b_ticket) = {
+            let _witness = owned.enter(&owned.witness)?;
+            member_at(&input, &scratch, &root, "b", &[addr6(ULA_B, PORT_B)])?
+        };
+        owned.confirmed()?;
+        let mut nodes = vec![a, b];
+        let (a_id, b_id) = (nodes[0].id(), nodes[1].id());
+        let v6 = family_index(&families(&nodes[0].addresses()?), true)?;
+        require(v6 == 1, "NETWORK_IPV6_SOCKET_INDEX")?;
+        let peer_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(ULA_B, PORT_B, 0, 0));
+        nodes[0].add_bootstrap(b_ticket, vec![peer_v6], WALL, 0)?;
+        nodes[1].admit_member_ticket(a_ticket, WALL, 0)?;
+        // The explicit socket keeps the handshake on the IPv6 transport, not on the IPv4 one.
+        nodes[0].begin_neighbor_on(b_id, v6, peer_v6, WALL, 0)?;
+        pump(&mut nodes, 0)?;
+        let hop = nodes[0]
+            .neighbor_epoch(b_id)
+            .ok_or(Error::Invalid("NETWORK_IPV6_HOP"))?;
+        require(
+            nodes[1].neighbor_epoch(a_id) == Some(hop),
+            "NETWORK_IPV6_HOP",
+        )?;
+        session(&mut nodes, 0, 1, 0)?;
+        let route = path(&mut nodes, &[0, 1], 0)?;
+        let ready = nodes[0].path_transport(route, true, 0)?;
+        require(
+            ready.kind == TransportKind::Udp6
+                && ready.socket == v6
+                && ready.remote_addr == peer_v6
+                && ready.hop_epoch == hop,
+            "NETWORK_IPV6_TRANSPORT",
+        )?;
+        let epoch = ready.epoch;
+        let first = nodes[0].send_ip(route, &ipv6(b"ULA DATA before mapping"), 8, Some(true), 0)?;
+        pump(&mut nodes, 0)?;
+        require(
+            nodes[1]
+                .receive_ip()
+                .is_some_and(|received| received.packet == ipv6(b"ULA DATA before mapping")),
+            "NETWORK_IPV6_DATA",
+        )?;
+
+        nodes[0].enable_port_mapping(
+            GatewayBinding {
+                local_addr: CLIENT,
+                gateway_addr: GATEWAY,
+                interface: "veth-a".to_string(),
+            },
+            runtime.handle(),
+        )?;
+        // One monotonic case clock: the mapping wait below only ever moves the Node clock forward.
+        let mut now = 0u64;
+        wait_observation(&mut nodes, &runtime, &mut now)?;
+        let observation = nodes[0]
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+        // The backend maps the one IPv4 mesh socket; the IPv6 socket is never its target.
+        require(
+            observation.socket == 0
+                && observation.local == SocketAddrV4::new(CLIENT, PORT_A)
+                && observation.reachable == Reachability::Unknown,
+            "NETWORK_MAPPING_WRONG_SOCKET",
+        )?;
+        let local = observation.local.to_string();
+        // Both socket indices come from real observations: the mapped IPv4 socket and the v6 transport.
+        let mapping_socket = observation.socket;
+        runtime.block_on(nodes[0].disable_port_mapping())?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none(),
+            "NETWORK_MAPPING_CLEANUP",
+        )?;
+
+        // The IPv6 transport, its Hop/Session epoch and the path all survive the mapping cycle.
+        let second =
+            nodes[0].send_ip(route, &ipv6(b"ULA DATA after mapping"), 8, Some(true), now)?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[1]
+                .receive_ip()
+                .is_some_and(|received| received.packet == ipv6(b"ULA DATA after mapping")),
+            "NETWORK_IPV6_DATA_AFTER_MAPPING",
+        )?;
+        let after = nodes[0].path_transport(route, true, now)?;
+        require(
+            after.kind == TransportKind::Udp6
+                && after.socket == ready.socket
+                && after.remote_addr == ready.remote_addr
+                && after.epoch == epoch
+                && after.hop_epoch == hop
+                && nodes[0].is_active(route, now),
+            "NETWORK_IPV6_CONTEXT_RESET",
+        )?;
+        require(
+            mesh_wire::DataHeader::decode(&second)?.counter
+                > mesh_wire::DataHeader::decode(&first)?.counter,
+            "NETWORK_COUNTER_RESET",
+        )?;
+        Ok(json!({
+            "transport_kind": "UDP6",
+            "socket_index": after.socket,
+            "ipv6_transport_socket": after.socket,
+            "mapping_local": local,
+            "mapping_socket": mapping_socket,
+            "session_epoch_unchanged": after.epoch == epoch,
+            "hop_epoch_unchanged": after.hop_epoch == hop,
+            "path_active": true,
+        }))
+    })
+}
+
+#[test]
+fn announce_gate_refuses_unknown_mismatched_and_out_of_scope_wan_before_any_put() -> Result<()> {
+    let external = SocketAddrV4::new(WAN1, PORT_A);
+    let scope = NetScope::IsolatedLab;
+    let dht_port = 40000;
+    assert!(matches!(
+        verify_announce(None, external, dht_port, scope),
+        Err(Error::Invalid("DHT_WAN_UNKNOWN"))
+    ));
+    assert!(matches!(
+        verify_announce(Some(SocketAddrV4::new(WAN2, 1)), external, dht_port, scope),
+        Err(Error::Invalid("DHT_WAN_MISMATCH"))
+    ));
+    assert!(verify_announce(Some(SocketAddrV4::new(WAN1, 1)), external, dht_port, scope).is_ok());
+    // A CGNAT observation may be reported, never announced or bound.
+    assert!(matches!(
+        verify_announce(
+            Some(SocketAddrV4::new(WAN1, 1)),
+            SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), PORT_A),
+            dht_port,
+            scope
+        ),
+        Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+    ));
+    assert!(matches!(
+        verify_announce(Some(external), external, PORT_A, scope),
+        Err(Error::Invalid("DHT_MESH_PORT_REFUSED"))
+    ));
+    assert!(verify_announce(Some(external), external, dht_port, NetScope::LoopbackLab).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_namespace_proof_asks_this_thread_and_never_the_thread_group() -> Result<()> {
+    // `setns` is per-thread: `/proc/self` names the leader, which libtest does not run this body on.
+    assert_eq!(THREAD_NETNS, "/proc/thread-self/ns/net");
+    assert_eq!(THREAD_USERNS, "/proc/thread-self/ns/user");
+    // Before this thread ever enters, both paths name the same namespace, so the switch can only
+    // change what an already-entered thread sees and never a verdict taken before entering.
+    assert_eq!(inode_of(THREAD_NETNS)?, inode_of("/proc/self/ns/net")?);
+    assert_eq!(inode_of(THREAD_USERNS)?, inode_of("/proc/self/ns/user")?);
+    Ok(())
+}
+
+#[test]
+fn a_namespace_fd_of_another_userns_or_this_client_is_refused() -> Result<()> {
+    let (client, userns) = (7, 9);
+    ns_decision(client, 8, userns, userns)?;
+    for (candidate, owner) in [(client, userns), (8, 10)] {
+        assert!(ns_decision(client, candidate, owner, userns).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_case_record_keeps_unobserved_counters_null_and_reports_its_error() -> Result<()> {
+    let failed = case_record("case", &Err(Error::Invalid("INJECTED")));
+    assert_eq!(failed["status"], "FAILED");
+    assert_eq!(failed["error"], "INJECTED");
+    assert!(failed["evidence"].is_null());
+    assert!(failed["kernel_counters"].is_null());
+    assert_eq!(failed["kernel_counters_status"], "NOT_OBSERVED");
+    assert_eq!(failed["public_network_tested"], false);
+    let recorded = case_record("case", &Ok(json!({"packets": 0})));
+    assert_eq!(recorded["status"], "RECORDED");
+    assert_eq!(recorded["evidence"]["packets"], 0);
+    assert!(recorded["error"].is_null());
+    Ok(())
+}
+
+#[test]
+fn a_negative_case_verdict_is_failed_and_keeps_its_evidence() -> Result<()> {
+    // The unknown-WAN outcome prints a complete record, and that record may not read as a pass.
+    let unknown = case_record(
+        "dht-wan-mismatch",
+        &Ok(
+            json!({"verdict": false, "verdict_error": "NETWORK_DHT_WAN_NOT_PROVEN:DHT_WAN_UNKNOWN",
+            "announce_refusal": "DHT_WAN_UNKNOWN", "observed_wan_ip": null}),
+        ),
+    );
+    assert_eq!(unknown["status"], "FAILED");
+    assert_eq!(
+        unknown["error"],
+        "NETWORK_DHT_WAN_NOT_PROVEN:DHT_WAN_UNKNOWN"
+    );
+    assert_eq!(unknown["evidence"]["announce_refusal"], "DHT_WAN_UNKNOWN");
+    assert!(unknown["evidence"]["observed_wan_ip"].is_null());
+    let mismatch = case_record(
+        "dht-wan-mismatch",
+        &Ok(json!({"verdict": true, "announce_refusal": "DHT_WAN_MISMATCH"})),
+    );
+    assert_eq!(mismatch["status"], "RECORDED");
+    // A refusal whose cause stayed unproven is a third status: never a pass, never a failure that
+    // drops its evidence, and never readable as a proven mismatch.
+    let unproven = case_record(
+        "dht-wan-mismatch",
+        &Ok(
+            json!({"verdict": false, "refusal_cause": REFUSAL_PROVEN_CAUSE_UNPROVEN,
+            "verdict_error": "NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN",
+            "announce_refusal": "DHT_WAN_UNKNOWN", "observed_wan_ip": null}),
+        ),
+    );
+    assert_eq!(unproven["status"], REFUSAL_CAUSE_UNPROVEN_STATUS);
+    assert_eq!(
+        unproven["error"],
+        "NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN"
+    );
+    assert_eq!(unproven["evidence"]["announce_refusal"], "DHT_WAN_UNKNOWN");
+    assert_eq!(unproven["evidence"]["verdict"], false);
+    assert_eq!(unproven["kernel_counters_status"], "NOT_OBSERVED");
+    // Every other cause state stays a plain failure with the same evidence kept.
+    for cause in [REFUSAL_CAUSE_NOT_PROVEN, REFUSAL_PROVEN_CAUSE_MISMATCH] {
+        let other = case_record(
+            "dht-wan-mismatch",
+            &Ok(json!({"verdict": false, "refusal_cause": cause,
+                "verdict_error": "NETWORK_DHT_WAN_NOT_PROVEN:NONE"})),
+        );
+        assert_eq!(other["status"], "FAILED");
+        assert_eq!(other["evidence"]["refusal_cause"], cause);
+    }
+    // Every other case relies on a plain record without an explicit verdict.
+    let plain = case_record("ipv6-active", &Ok(json!({"transport_kind": "UDP6"})));
+    assert_eq!(plain["status"], "RECORDED");
+    Ok(())
+}
+
+#[test]
+fn a_worker_announce_attempt_is_only_a_gap_with_a_captured_approval() {
+    // The worker writes `None` both when it never attempted and when the PUT was accepted, so the
+    // second field is what separates "nothing to attempt" from "attempted and refused".
+    assert_eq!(worker_attempt(true, true).0, WORKER_ATTEMPT_REFUSED);
+    assert_eq!(worker_attempt(true, false).0, WORKER_ATTEMPT_REFUSED);
+    assert_eq!(
+        worker_attempt(false, false).0,
+        WORKER_ATTEMPT_APPROVAL_ABSENT
+    );
+    assert_eq!(worker_attempt(false, true).0, WORKER_ATTEMPT_FAILED);
+    // An absent approval is only satisfied while its own reason is kept.
+    assert_eq!(
+        worker_attempt(false, false).1,
+        WORKER_ATTEMPT_APPROVAL_ABSENT_REASON
+    );
+    for (reported, approval) in [(true, true), (false, false), (false, true)] {
+        assert!(!worker_attempt(reported, approval).1.is_empty());
+    }
+}
+
+#[test]
+fn a_hop_is_ready_only_when_all_four_directions_hold_an_epoch() {
+    let epoch: EpochId = [7; 16];
+    assert!(hops_ready([Some(epoch); 4]));
+    for missing in 0..4 {
+        let mut epochs = [Some(epoch); 4];
+        epochs[missing] = None;
+        assert!(!hops_ready(epochs));
+    }
+    assert!(!hops_ready([None; 4]));
+}
+
+#[test]
+fn a_wait_only_moves_the_node_clock_forward() {
+    // `pump` adds no increment of its own, so the wait owns it and a second wait continues from the
+    // value the first one reached: the polled Node time never goes backwards.
+    let first = advance(0, Instant::now() - Duration::from_millis(250));
+    assert!(first >= 250, "{first}");
+    let second = advance(first, Instant::now() - Duration::from_millis(20));
+    assert!(second > first, "{second}");
+}
+
+#[test]
+fn a_transport_family_without_a_local_socket_is_refused() -> Result<()> {
+    assert_eq!(family_index(&[false, true], true)?, 1);
+    // The index follows the family's own position: with IPv6 on socket 0, IPv4 is socket 1.
+    assert_eq!(family_index(&[true, false], false)?, 1);
+    assert!(matches!(
+        family_index(&[false], true),
+        Err(Error::Invalid("NO_SOCKET_FAMILY"))
+    ));
+    assert_eq!(
+        families(&[addr(CLIENT, 1), addr6(ULA_A, 1)]),
+        vec![false, true]
+    );
+    Ok(())
+}

@@ -1,0 +1,1523 @@
+#!/usr/bin/env python3
+"""D5 network matrix: three owned-namespace cases, one fresh lifecycle per case.
+
+Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
+a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public
+network, a real carrier or a gate result. Published claims stay inside the owned namespaces:
+
+- `double-nat`: client -> stock miniupnpd router -> carrier SNAT (no inbound forward, no DNAT) ->
+  outside witness. The mapping answer names the router's WAN-inner tuple; the witness challenge to
+  that tuple is dropped by the carrier, and the pre-existing authenticated Relay keeps carrying
+  DATA with unchanged Session/Hop/Path/Counter. This is a CGNAT-like double NAT, not a carrier.
+- `dht-wan-mismatch`: one Mesh default gateway plus a per-destination route so only the DHT reaches
+  a second carrier egress. The private testnet reports WAN2, the mapping reports WAN1, and
+  `verify_announce` refuses before the SDK PUT. An unknown WAN is a refusal too, but it is not this
+  case's fact and the case fails instead of passing on it. The worker layer is recorded as its own
+  three-state fact (`ATTEMPTED_AND_REFUSED`, `NOT_ATTEMPTED_APPROVAL_ABSENT` with its reason, or
+  `FAILED`): only an approval that produced neither an attempt nor a refusal is a gap, and that
+  third state is counted on its own line and never as a pass.
+- `ipv6-active`: a real on-link ULA transport of one legal member Node; a real IPv4 mapping enable
+  and disable cycle must leave the IPv6 Hop/Session/Path and the DATA counter intact.
+
+Every namespace is entered through a descriptor this process holds (`nsenter --net=/proc/self/fd/N`),
+never through a PID, and every destination move is pinned to such a descriptor as well. Descriptors
+stay open until all children are reaped.
+
+Two phases, one command. The outer process is the ordinary host user (`UID 1000`): it checks only
+the explicit opt-in, the pinned inputs and a fresh output directory, then spawns the unshared child
+with `unshare --user --map-root-user --mount --net`. Only that child proves kernel isolation (single
+`0→host` uid map, euid 0, loopback-only namespace, no IPv4/IPv6 default, netns owned by this user
+namespace, fresh user/mnt/net against the caller's own three) before it creates any topology:
+
+    python3 mesh-lab/harness/connectivity-network.py --allow-owned-network-matrix \
+        --test-binary <final-test-executable> --test-sha256 <sha256> --output <new-run-directory>
+
+`--self-check` exercises the pure gates (permission, pins, path kinds, per-case plan shape, held-fd
+targets, daemon stdio and its log mode, signal restore, counter parsing, result contract) and
+creates no namespace, socket or run output; one throwaway temporary file proves the log mode.
+"""
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import resource
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+TEST = 'connectivity::join_tests::perf::network::'
+OWNER = 'owned_network_owner'
+CASES = {
+    'double-nat': 'owned_double_nat_witness_challenge_fails_while_relay_data_continues',
+    'dht-wan-mismatch': 'owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put',
+    'ipv6-active': 'owned_ipv6_transport_stays_active_across_a_real_mapping_cycle',
+}
+# The DHT case may prove a refusal while its cause stays unproven: that is a status of its own, it
+# is never a pass, and it is never read as the mismatch this case exists to prove.
+REFUSAL_CAUSE_UNPROVEN = 'RECORDED_REFUSAL_CAUSE_UNPROVEN'
+CASE_STATUSES = ('RECORDED', 'FAILED', REFUSAL_CAUSE_UNPROVEN)
+REFUSAL_PROVEN_CAUSE_MISMATCH = 'REFUSAL_PROVEN_CAUSE_MISMATCH'
+REFUSAL_PROVEN_CAUSE_UNPROVEN = 'REFUSAL_PROVEN_CAUSE_UNPROVEN'
+ABSENCE_ONLY = 'ABSENCE_ONLY'
+# The worker layer has three states: it attempted and was refused, it never attempted because no
+# approval existed, or it held an approval and produced neither outcome. Only the last is a gap.
+WORKER_ATTEMPT_REFUSED = 'ATTEMPTED_AND_REFUSED'
+WORKER_ATTEMPT_APPROVAL_ABSENT = 'NOT_ATTEMPTED_APPROVAL_ABSENT'
+WORKER_ATTEMPT_FAILED = 'FAILED'
+WORKER_ATTEMPTS = (WORKER_ATTEMPT_REFUSED, WORKER_ATTEMPT_APPROVAL_ABSENT,
+                   WORKER_ATTEMPT_FAILED)
+CASE_TIMEOUT = 75
+OUTER_TIMEOUT = 250
+HOLDER_LIFETIME = 120  # existing fixture default upper bound, unchanged
+MAX_LOG = 2 * 1024 * 1024
+MAX_VETH_PAIRS = 5
+NS_GET_USERNS = 0xB701
+NORMAL_UID = 1000  # the documented normal host user of this experiment
+GATEWAY_PORT = 5351
+GATEWAY_READY_SECONDS = 5  # inside the existing per-case budget, never a new window
+STOCK_PATH = Path('/home/sunnysab/Code/bee/target/connectivity-audit/router-tooling/build/miniupnpd')
+STOCK_SHA = '4fd595c52aba98ae08fcc2cce01bd932cd26012830dde0575fb79bc4e98a3c37'
+BANNED_RULES = ('dnat', 'redirect', '100.64')
+
+CLIENT, GATEWAY = '10.77.0.1', '10.77.0.2'
+WAN1, CARRIER_IN = '172.31.252.2', '172.31.252.1'
+OUTER, WITNESS = '172.31.254.1', '172.31.254.2'
+WAN2, DHT_WITNESS = '172.31.255.1', '172.31.255.2'
+SECOND, SECOND_GW = '10.78.0.2', '10.78.0.1'
+ULA_A, ULA_B = 'fd42:77::1', 'fd42:77::3'
+ROLES = {
+    'double-nat': ('client', 'router1', 'carrier', 'witness'),
+    'dht-wan-mismatch': ('client', 'router1', 'carrier', 'witness'),
+    'ipv6-active': ('client', 'router1', 'witness'),
+}
+
+
+def require(ok, code):
+    if not ok:
+        raise RuntimeError(code)
+
+
+def permission_gate(allowed, isolated):
+    require(allowed and isolated, 'OWNED_NETWORK_MATRIX_PERMISSION_REQUIRED')
+
+
+def outer_gate(allowed, euid):
+    """Outer phase: the explicit opt-in plus the documented normal host user, nothing more.
+
+    The outer process is a normal host process with a normal route table, so it can never prove
+    kernel isolation. Its only job is the opt-in, the pinned inputs, a fresh output, and spawning
+    the unshared child; the isolation facts belong to that child alone.
+    """
+    require(allowed, 'OWNED_NETWORK_MATRIX_PERMISSION_REQUIRED')
+    require(euid == NORMAL_UID, 'OWNED_NETWORK_MATRIX_HOST_UID')
+    return {'phase': 'outer', 'euid': euid, 'next': 'PLAN_UNSHARE'}
+
+
+def namespaces_fresh(current, host):
+    """The inner phase must run in a namespace set other than the caller's own three."""
+    require(len(current) == len(host) == 3, 'NAMESPACE_FRESHNESS_SHAPE')
+    require(all(now != old for now, old in zip(current, host)), 'OWNED_NAMESPACE_NOT_FRESH')
+    return {'distinct': 3}
+
+
+def digest(path):
+    with Path(path).open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def path_kind(path):
+    try:
+        mode = Path(path).lstat().st_mode
+    except FileNotFoundError:
+        return 'missing'
+    if stat.S_ISLNK(mode):
+        return 'symlink'
+    if stat.S_ISREG(mode):
+        return 'file'
+    if stat.S_ISDIR(mode):
+        return 'directory'
+    return 'special'
+
+
+def new_path_gate(kind):
+    require(kind == 'missing', 'OUTPUT_ALREADY_EXISTS_OR_UNSAFE')
+
+
+def pin_gate(actual, expected):
+    require(isinstance(expected, str) and len(expected) == 64
+            and all(char in '0123456789abcdef' for char in expected)
+            and actual == expected, 'BINARY_SHA256_MISMATCH')
+
+
+def stock_gate(path):
+    """The stock gateway is read from one fixed audited path, never from an inferred target dir."""
+    require(Path(os.path.abspath(path)) == STOCK_PATH, 'STOCK_PATH_NOT_ALLOWED')
+    require(path_kind(STOCK_PATH) == 'file', 'STOCK_NOT_REGULAR_FILE')
+    pin_gate(digest(STOCK_PATH), STOCK_SHA)
+
+
+def new_file(path, binary=False):
+    new_path_gate(path_kind(path))
+    return Path(path).open('xb' if binary else 'x')
+
+
+def write_text_new(path, text):
+    with new_file(path) as handle:
+        handle.write(text)
+
+
+def record(path, value):
+    with new_file(path) as handle:
+        json.dump(value, handle, ensure_ascii=True, indent=2)
+        handle.write('\n')
+
+
+def block_signals():
+    """Hold SIGINT/SIGTERM still for a bounded cleanup, and hand back what to restore."""
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in saved:
+        signal.signal(sig, signal.SIG_IGN)
+    return saved
+
+
+def restore_signals(saved):
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+
+
+def userns_inode():
+    return os.stat('/proc/self/ns/user').st_ino
+
+
+def owner_inode(fd):
+    """Owning user namespace of one namespace descriptor, as the kernel reports it."""
+    owner = fcntl.ioctl(fd, NS_GET_USERNS)
+    try:
+        return os.fstat(owner).st_ino
+    finally:
+        os.close(owner)
+
+
+def namespace_target(value):
+    """A destination namespace is this process's held descriptor, never a PID or a start tick."""
+    require(type(value) is int and value >= 3, 'NAMESPACE_TARGET_NOT_HELD_FD')
+    return f'/proc/{os.getpid()}/fd/{value}'
+
+
+def owner_decision(current, candidate, owner, userns):
+    require(all(type(item) is int for item in (current, candidate, owner, userns)),
+            'NAMESPACE_INODE_NOT_INTEGER')
+    require(candidate != current, 'NAMESPACE_ALIAS')
+    require(owner == userns, 'NAMESPACE_FOREIGN_OWNER')
+
+
+def start_time(pid):
+    # comm may contain spaces or parentheses; the field after the final ')' is field 3.
+    return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+
+
+def isolation_facts(module, host=None):
+    """Real preflight plus this process's own kernel owner proof; nothing here is a caller bool."""
+    checks, problems = module.preflight()
+    require(not problems, 'OWNED_NAMESPACE_PREFLIGHT: ' + '; '.join(problems))
+    rows = checks.get('uid_map') or []
+    require(len(rows) == 1 and rows[0][0] == 0 and rows[0][2] == 1, 'OWNED_NAMESPACE_PREFLIGHT')
+    require(checks.get('euid') == 0, 'OWNED_NAMESPACE_PREFLIGHT')
+    require(sorted(checks.get('interfaces') or []) == ['lo'], 'OWNED_NAMESPACE_PREFLIGHT')
+    require(not checks.get('default_routes'), 'OWNED_NAMESPACE_PREFLIGHT')
+    self_fd = os.open('/proc/self/ns/net', os.O_RDONLY)
+    try:
+        require(os.fstat(self_fd).st_ino == module.netns_inode('self'), 'NAMESPACE_SELF_INODE')
+        require(owner_inode(self_fd) == userns_inode(), 'NAMESPACE_FOREIGN_OWNER')
+    finally:
+        os.close(self_fd)
+    if host is not None:
+        namespaces_fresh([os.readlink(f'/proc/self/ns/{kind}') for kind in ('user', 'net', 'mnt')],
+                         [link for _, link in host])
+    return checks
+
+
+def hold(module, fixture, parent, role):
+    """Start one anonymous namespace child and keep its netns descriptor for the whole case."""
+    holder = module.start_netns(fixture, parent, HOLDER_LIFETIME)
+    holder['role'] = role
+    holder['start_time'] = start_time(holder['pid'])
+    holder['fd'] = os.open(f'/proc/{holder["pid"]}/ns/net', os.O_RDONLY)
+    os.set_inheritable(holder['fd'], True)
+    owner_decision(module.netns_inode('self'), holder['inode'], owner_inode(holder['fd']),
+                   userns_inode())
+    require(os.fstat(holder['fd']).st_ino == holder['inode'], 'NAMESPACE_FD_CHANGED')
+    return holder
+
+
+def live(module, holder):
+    """A held descriptor plus a stable start time is the only identity that survives PID reuse."""
+    require(holder['process'].poll() is None, 'NAMESPACE_HOLDER_EXITED')
+    require(start_time(holder['pid']) == holder['start_time'], 'NAMESPACE_PID_REUSED')
+    require(module.netns_inode(holder['pid']) == holder['inode'], 'NAMESPACE_INODE_CHANGED')
+    require(os.fstat(holder['fd']).st_ino == holder['inode'], 'NAMESPACE_FD_CHANGED')
+
+
+def ns_run(module, holder, argv, timeout=10):
+    live(module, holder)
+    command = ['nsenter', f'--net=/proc/self/fd/{holder["fd"]}'] + list(argv)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout,
+                                pass_fds=(holder['fd'],), check=False)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    require(result is not None and result.returncode == 0,
+            'OWNED_COMMAND_FAILED: ' + repr(argv) + ': '
+            + ('' if result is None else result.stderr[-512:]))
+    return result.stdout
+
+
+def daemon_stdio(handle):
+    """The stock gateway writes into this run's own log file, never an unread pipe."""
+    require(handle is not None and handle is not subprocess.PIPE, 'DAEMON_STDIO_PIPE')
+    return {'stdout': handle, 'stderr': subprocess.STDOUT}
+
+
+def new_log_file(path):
+    """One exclusive log file, 0600 on its descriptor before any child inherits it."""
+    handle = new_file(path)
+    os.fchmod(handle.fileno(), 0o600)
+    return handle
+
+
+def spawn_logged(module, fixture, holder, argv, log_path):
+    live(module, holder)
+    with new_log_file(log_path) as log:
+        streams = daemon_stdio(log)
+        return fixture.spawn(['nsenter', f'--net=/proc/self/fd/{holder["fd"]}'] + list(argv),
+                             pass_fds=(holder['fd'],), stdin=subprocess.DEVNULL,
+                             stdout=streams['stdout'], stderr=streams['stderr'])
+
+
+def gateway_status(udp_table, alive, port=GATEWAY_PORT):
+    """Pure readiness: the stock daemon is live and one bound UDP socket listens on its port.
+
+    Only the namespace's own UDP table and the child's liveness are read; the daemon log is never
+    parsed, so noisy log text can neither fake readiness nor stretch the wait.
+    """
+    require(alive, 'GATEWAY_DAEMON_EXITED')
+    require(isinstance(udp_table, str), 'GATEWAY_UDP_TABLE')
+    listeners = 0
+    for row in udp_table.splitlines()[1:]:
+        fields = row.split()
+        if len(fields) < 4 or ':' not in fields[1]:
+            continue
+        _, port_hex = fields[1].rsplit(':', 1)
+        if not port_hex.isascii() or not port_hex.isalnum():
+            continue
+        try:
+            actual = int(port_hex, 16)
+        except ValueError:
+            continue
+        # State 07 is a bound UDP socket: the readiness signal, not a reply or a nonce.
+        if actual == port and fields[3] == '07':
+            listeners += 1
+    require(listeners >= 1, 'GATEWAY_NOT_READY')
+    return {'ready': True, 'listeners': listeners}
+
+
+def wait_gateway(module, holder, daemon, budget=GATEWAY_READY_SECONDS):
+    """Bounded, read-only readiness inside the case budget; never a new wait window."""
+    require(budget <= GATEWAY_READY_SECONDS, 'GATEWAY_READY_BUDGET')
+    deadline = time.monotonic() + budget
+    while True:
+        alive = daemon.poll() is None
+        table = ns_run(module, holder, ['cat', '/proc/net/udp']) if alive else ''
+        try:
+            return gateway_status(table, alive)
+        except RuntimeError as error:
+            if not alive or time.monotonic() >= deadline:
+                raise RuntimeError(str(error))
+        time.sleep(0.1)
+
+
+def default_route_entries(module, holder, family=4):
+    argv = ['ip', '-j', f'-{family}', 'route', 'show', 'default']
+    return json.loads(ns_run(module, holder, argv) or '[]')
+
+
+def is_unicast(address):
+    """`ipaddress` has no `is_unicast`: a unicast host is neither unspecified nor multicast."""
+    return not address.is_unspecified and not address.is_multicast
+
+
+def default_route_ok(entries):
+    """Exactly one IPv4 default via the owned gateway on the owned link; metadata is allowed."""
+    require(isinstance(entries, list), 'DEFAULT_ROUTE_JSON')
+    require(len(entries) == 1, 'DEFAULT_ROUTE_COUNT')
+    entry = entries[0]
+    require(isinstance(entry, dict), 'DEFAULT_ROUTE_SHAPE')
+    require(entry.get('dst') == 'default', 'DEFAULT_ROUTE_DST')
+    require(entry.get('gateway') == GATEWAY, 'DEFAULT_ROUTE_GATEWAY')
+    require(entry.get('dev') == 'veth-a', 'DEFAULT_ROUTE_DEV')
+    address = ipaddress.ip_address(entry['gateway'])
+    require(address.version == 4 and is_unicast(address) and not address.is_loopback,
+            'DEFAULT_ROUTE_GATEWAY')
+    # `protocol`/`metric`/`pref` and similar kernel metadata stay irrelevant to this decision.
+    return {'defaults': 1, 'protocol': entry.get('protocol'), 'metric': entry.get('metric')}
+
+
+def no_default_route(entries):
+    require(isinstance(entries, list), 'DEFAULT_ROUTE_JSON')
+    require(not entries, 'OWNED_FOREIGN_DEFAULT_ROUTE')
+    return {'defaults': 0}
+
+
+def links(case):
+    """Fixed veth pairs of one case: (role, ifname, cidr) on both ends.
+
+    The first end of a pair is `-a` and the second one `-b`, because `ip link add ... peer name`
+    creates the peer in the same namespace first: two identical names collide there. Every name is
+    also unique inside its case. The client LAN end keeps `veth-a`, the literal name the Rust owner
+    proof reads back from `/proc/net/route`.
+    """
+    pairs = [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29'))]
+    if case in ('double-nat', 'dht-wan-mismatch'):
+        pairs.append((('router1', 'veth-wan-a', WAN1 + '/30'),
+                      ('carrier', 'veth-wan-b', CARRIER_IN + '/30')))
+    if case == 'double-nat':
+        pairs.append((('carrier', 'veth-out-a', OUTER + '/24'),
+                      ('witness', 'veth-out-b', WITNESS + '/24')))
+    elif case == 'dht-wan-mismatch':
+        pairs.append((('client', 'veth-dht-a', SECOND + '/29'),
+                      ('carrier', 'veth-dht-b', SECOND_GW + '/29')))
+        pairs.append((('carrier', 'veth-wan2-a', WAN2 + '/24'),
+                      ('witness', 'veth-wan2-b', DHT_WITNESS + '/24')))
+    else:
+        pairs.append((('client', 'veth-v6-a', ULA_A + '/64'),
+                      ('witness', 'veth-v6-b', ULA_B + '/64')))
+    return pairs
+
+
+def extern_iface(case):
+    """The IPv6 case has no carrier, so the stock gateway gets a private dummy WAN only."""
+    return 'gw_wan0' if case == 'ipv6-active' else 'veth-wan-a'
+
+
+def provisions(case):
+    if case != 'ipv6-active':
+        return []
+    return [('router1', ['ip', 'link', 'add', 'gw_wan0', 'type', 'dummy']),
+            ('router1', ['ip', 'addr', 'add', WAN1 + '/24', 'dev', 'gw_wan0']),
+            ('router1', ['ip', 'link', 'set', 'gw_wan0', 'up'])]
+
+
+def routes(case):
+    """Every route this runner adds, as (role, argv). Exactly one IPv4 default exists in total."""
+    plan = [('client', ['ip', 'route', 'add', 'default', 'via', GATEWAY, 'dev', 'veth-a'])]
+    if case == 'double-nat':
+        # The pre-mapping Relay reaches the outside witness only through the carrier hop.
+        plan.append(('router1', ['ip', 'route', 'add', '172.31.254.0/24', 'via', CARRIER_IN,
+                                 'dev', 'veth-wan-a']))
+        # And the witness must route the mapped inner tuple into the carrier, which drops it.
+        plan.append(('witness', ['ip', 'route', 'add', WAN1 + '/32', 'via', OUTER,
+                                 'dev', 'veth-out-b']))
+    if case == 'dht-wan-mismatch':
+        # Only the DHT destination leaves through the second egress; Mesh keeps the one default.
+        plan.append(('client', ['ip', 'route', 'add', DHT_WITNESS + '/32', 'via', SECOND_GW,
+                                'dev', 'veth-dht-a', 'src', CLIENT]))
+    return plan
+
+
+def address_add(cidr, ifname):
+    """One address of an owned link; a ULA is added with `nodad`.
+
+    This segment only exists inside this run's own namespaces, so duplicate address detection has
+    nothing to detect and would only leave the address `tentative` while a Node binds it.
+    """
+    argv = ['ip', 'addr', 'add', cidr, 'dev', ifname]
+    return argv + (['nodad'] if ipaddress.ip_interface(cidr).version == 6 else [])
+
+
+def address_tentative(entries, address):
+    """`tentative` of one address from `ip -j addr show`; absent input is an error, not "ready"."""
+    require(isinstance(entries, list), 'ADDRESS_JSON')
+    for link in entries:
+        for info in (link.get('addr_info') or []) if isinstance(link, dict) else []:
+            if info.get('local') == address:
+                return 'tentative' in (info.get('flags') or [])
+    raise RuntimeError('ADDRESS_NOT_ASSIGNED')
+
+
+def await_address(module, holder, ifname, address, deadline, poll=0.02):
+    """Bounded confirm that this ULA left the DAD window; the case budget is the only bound."""
+    while True:
+        table = ns_run(module, holder, ['ip', '-j', '-6', 'addr', 'show', 'dev', ifname])
+        try:
+            if not address_tentative(json.loads(table or '[]'), address):
+                return {'tentative': False}
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
+            raise RuntimeError('ADDRESS_TENTATIVE')
+        time.sleep(poll)
+
+
+def forwarding(case):
+    roles = ['router1'] if case == 'ipv6-active' else ['router1', 'carrier']
+    return [(role, ['sysctl', '-qw', 'net.ipv4.ip_forward=1']) for role in roles]
+
+
+def router_rules():
+    """router1's own tables: the stock gateway's jump chains plus a real home NAT for the LAN.
+
+    miniupnpd fills the two jump chains itself. The extra rules are this runner's own home NAT:
+    the client LAN leaves the WAN SNATed, so the outside witness sees `WAN1` and can answer at
+    all, and only established return traffic comes back in. Nothing opens the inbound direction:
+    no DNAT and no unconditional WAN-to-LAN accept, so the mapped tuple stays unreachable from
+    outside and the carrier's `inbound_drop` counter keeps its meaning as a negative control.
+    """
+    return '''table inet filter {
+ chain forward { type filter hook forward priority 0; policy accept;
+  jump miniupnpd
+  iifname "veth-b" oifname "veth-wan-a" accept
+  iifname "veth-wan-a" oifname "veth-b" ct state established,related accept
+ }
+ chain miniupnpd {}
+ chain prerouting { type nat hook prerouting priority -100; policy accept; jump prerouting_miniupnpd; }
+ chain postrouting { type nat hook postrouting priority 100; policy accept;
+  jump postrouting_miniupnpd
+  oifname "veth-wan-a" ip saddr 10.77.0.0/29 masquerade
+ }
+ chain prerouting_miniupnpd {}
+ chain postrouting_miniupnpd {}
+ chain output { type filter hook output priority 0; policy drop;
+  meta l4proto udp limit rate 2000/second burst 2048 packets accept
+ }
+}
+'''
+
+
+def carrier_rules(case):
+    """Stateful outbound SNAT only: no inbound forward and no DNAT for the mapped tuple.
+
+    router1 SNATs its own LAN onto `veth-wan-a`, so the forward source set covers the LAN prefix
+    and router1's WAN-inner link: the SNATed flow must leave here or the hop would be self-
+    contradicting. A new flow *into* the mapped inner tuple never matches either accept, so the
+    named drop below still counts and drops it.
+    """
+    if case == 'ipv6-active':
+        return None
+    if case == 'double-nat':
+        return '''table inet carrier {
+ counter inbound_drop {}
+ chain forward { type filter hook forward priority 0; policy drop;
+  ct state established,related accept
+  iifname "veth-wan-b" oifname "veth-out-a" ip saddr { 10.77.0.0/29, 172.31.252.0/30 } accept
+  ip daddr ''' + WAN1 + ''' counter name inbound_drop drop
+ }
+ chain postrouting { type nat hook postrouting priority 100; policy accept;
+  oifname "veth-out-a" ip saddr 10.77.0.0/29 counter masquerade
+ }
+}
+'''
+    return '''table inet carrier {
+ chain forward { type filter hook forward priority 0; policy drop;
+  ct state established,related accept
+  iifname "veth-dht-b" ip saddr ''' + CLIENT + ''' ip daddr ''' + DHT_WITNESS + ''' accept
+ }
+ chain postrouting { type nat hook postrouting priority 100; policy accept;
+  oifname "veth-wan2-a" ip saddr ''' + CLIENT + ''' counter masquerade
+ }
+}
+'''
+
+
+def gateway_config(case):
+    # `listening_ip` is router1's own LAN end of the client pair, not the client-side name.
+    # The stock option table spells the private-WAN switch `ext_allow_private_ipv4` and nothing
+    # else (options.c optionids); miniupnpd.c turns exactly that key into ALLOWPRIVATEIPV4MASK, and
+    # an unknown key such as `next_*` is a fatal "invalid option in file" under `-f`. No `ext_ip`
+    # is needed: the daemon reads the WAN interface address itself, `ext_ip` only overrides it.
+    return (f'ext_ifname={extern_iface(case)}\n'
+            'listening_ip=veth-b\n'
+            'ext_allow_private_ipv4=yes\n'
+            'enable_pcp_pmp=yes\nenable_upnp=yes\nsecure_mode=yes\nhttp_port=5351\n'
+            'notify_interval=900\nclean_ruleset_interval=0\n'
+            'uuid=01020304-0506-0708-090a-0b0c0d0e0f10\n'
+            f'allow 1024-65535 {CLIENT}/32 47881-47881\n'
+            'deny 0-65535 0.0.0.0/0 0-65535\n')
+
+
+def counter_packets(text, name):
+    """Named counter packets from `nft -j list counter`; missing input is an error, never zero."""
+    document = json.loads(text)
+    rows = document.get('nftables')
+    require(isinstance(rows, list), 'COUNTER_JSON_SHAPE')
+    for row in rows:
+        counter = row.get('counter') if isinstance(row, dict) else None
+        if isinstance(counter, dict) and counter.get('name') == name:
+            packets = counter.get('packets')
+            require(type(packets) is int and packets >= 0, 'COUNTER_VALUE')
+            return packets
+    raise RuntimeError('COUNTER_NOT_FOUND')
+
+
+def ipv4_tuple_ok(value, address):
+    """One real `ip:port` IPv4 tuple in the expected WAN; a report message is never accepted."""
+    require(type(value) is str and ':' in value, 'TUPLE_TEXT')
+    host, _, port = value.rpartition(':')
+    require(host == address, 'TUPLE_ADDRESS')
+    parsed = ipaddress.ip_address(host)
+    require(parsed.version == 4 and is_unicast(parsed) and not parsed.is_loopback,
+            'TUPLE_FAMILY')
+    require(port.isascii() and port.isdecimal() and len(port) <= 5, 'TUPLE_PORT')
+    require(1 <= int(port) <= 65535, 'TUPLE_PORT')
+    return {'host': host, 'port': int(port)}
+
+
+def absence_only(evidence):
+    """A refused tuple a later lookup does not return is absence of evidence, never a wire proof."""
+    require(evidence.get('lookup_contains_refused_tuple') is False, 'CASE_ANNOUNCE_VISIBLE')
+    require(evidence.get('lookup_contains_refused_tuple_status') == ABSENCE_ONLY,
+            'CASE_LOOKUP_ABSENCE_STATUS')
+
+
+def worker_attempt_ok(evidence):
+    """The worker layer either refused or never attempted; a captured approval without either is
+    a gap, and an absent approval is only accepted while it still says why it never attempted."""
+    attempt = evidence.get('worker_attempt')
+    require(attempt in WORKER_ATTEMPTS, 'CASE_WORKER_ATTEMPT')
+    require(attempt != WORKER_ATTEMPT_FAILED, 'CASE_WORKER_ATTEMPT_FAILED')
+    if attempt == WORKER_ATTEMPT_APPROVAL_ABSENT:
+        reason = evidence.get('worker_attempt_reason')
+        require(isinstance(reason, str) and reason, 'CASE_WORKER_ATTEMPT_REASON')
+    return attempt
+
+
+def unproven_cause_cases(entries):
+    """Count of the DHT third state in one summary; it is never part of `recorded_cases`."""
+    results = [entry.get('result') for entry in entries]
+    return sum(isinstance(result, dict) and result.get('status') == REFUSAL_CAUSE_UNPROVEN
+               for result in results)
+
+
+def announce_attempt_failed_cases(entries):
+    """Count of the worker's failed third state in one summary; it is never a pass either."""
+    results = [entry.get('result') for entry in entries]
+    return sum(isinstance(result, dict) and isinstance(result.get('evidence'), dict)
+               and result['evidence'].get('worker_attempt') == WORKER_ATTEMPT_FAILED
+               for result in results)
+
+
+def result_record(text, case):
+    """Exactly one NETWORK_JSON line, and only for the case this process was started for."""
+    values = [json.loads(line.partition('NETWORK_JSON ')[2])
+              for line in text.splitlines() if 'NETWORK_JSON ' in line]
+    require(len(values) == 1 and values[0].get('case') == case, 'CASE_JSON_COUNT_OR_ID')
+    result = values[0]
+    require(result.get('status') in CASE_STATUSES, 'CASE_STATUS')
+    # The third status belongs to the DHT refusal alone; another case may not claim it.
+    require(result.get('status') != REFUSAL_CAUSE_UNPROVEN or case == 'dht-wan-mismatch',
+            'CASE_STATUS_CASE')
+    require(result.get('public_network_tested') is False, 'CASE_PUBLIC_CLAIM')
+    require(result.get('kernel_counters') is None
+            and result.get('kernel_counters_status') == 'NOT_OBSERVED', 'CASE_FAKE_KERNEL_COUNT')
+    if result['status'] == 'RECORDED':
+        require(result.get('error') is None and isinstance(result.get('evidence'), dict),
+                'CASE_RECORDED_WITHOUT_EVIDENCE')
+        if case == 'dht-wan-mismatch':
+            # A recorded mismatch is the only accepted proof; an unknown WAN must never read as one.
+            require(result['evidence'].get('verdict') is True
+                    and result['evidence'].get('announce_refusal') == 'DHT_WAN_MISMATCH'
+                    and result['evidence'].get('refusal_cause') == REFUSAL_PROVEN_CAUSE_MISMATCH,
+                    'CASE_DHT_WAN_NOT_PROVEN')
+            absence_only(result['evidence'])
+            worker_attempt_ok(result['evidence'])
+        elif case == 'double-nat':
+            ipv4_tuple_ok(result['evidence'].get('mapping_external'), WAN1)
+            require(result['evidence'].get('mapping_reachability') == 'UNKNOWN',
+                    'CASE_MAPPING_REACHABILITY')
+        elif case == 'ipv6-active':
+            evidence = result['evidence']
+            require(evidence.get('transport_kind') == 'UDP6', 'CASE_IPV6_TRANSPORT')
+            # The mapping targets the real IPv4 socket while DATA rides the IPv6 one.
+            require(evidence.get('mapping_socket') == 0, 'CASE_MAPPING_SOCKET')
+            require(evidence.get('ipv6_transport_socket') == 1, 'CASE_TRANSPORT_SOCKET')
+            require(evidence.get('socket_index') == evidence.get('ipv6_transport_socket'),
+                    'CASE_SOCKET_FIELDS')
+    elif result['status'] == REFUSAL_CAUSE_UNPROVEN:
+        # A real refusal with an unproven cause: full evidence, never a pass, never a mismatch.
+        evidence = result.get('evidence')
+        require(isinstance(evidence, dict) and isinstance(result.get('error'), str),
+                'CASE_UNPROVEN_CAUSE_SHAPE')
+        require(evidence.get('verdict') is False
+                and evidence.get('refusal_cause') == REFUSAL_PROVEN_CAUSE_UNPROVEN
+                and evidence.get('announce_refusal') in ('DHT_WAN_UNKNOWN', None),
+                'CASE_UNPROVEN_CAUSE_NOT_PROVEN')
+        absence_only(evidence)
+        worker_attempt_ok(evidence)
+    else:
+        require(isinstance(result.get('error'), str), 'CASE_FAILED_WITHOUT_ERROR')
+    if isinstance(result.get('evidence'), dict):
+        # The API never exposes the learned address, so a filled-in one would be fabricated.
+        require(result['evidence'].get('observed_wan_ip') is None, 'CASE_FABRICATED_WAN_IP')
+    return result
+
+
+def unobserved_record(case, error):
+    return {'case': case, 'status': 'NOT_OBSERVED', 'error': error, 'evidence': None,
+            'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+            'public_network_tested': False}
+
+
+def plan_shape(case):
+    """Pure shape gate of one case plan: roles, pairs, one default, no v6 default, no bypass link."""
+    pairs = links(case)
+    planned = routes(case)
+    names = {entry[0] for pair in pairs for entry in pair}
+    ifaces = [entry[1] for pair in pairs for entry in pair]
+    role_pairs = [{pair[0][0], pair[1][0]} for pair in pairs]
+    defaults = [argv for _, argv in planned if argv[2:5] == ['add', 'default', 'via']]
+    v6_defaults = [argv for _, argv in planned if '-6' in argv and 'default' in argv]
+    rules = carrier_rules(case) or ''
+    require(len(pairs) <= MAX_VETH_PAIRS, 'VETH_PAIR_BUDGET')
+    # Both ends of one pair are created in a single namespace first, so every name must be unique.
+    require(len(set(ifaces)) == len(ifaces), 'PLAN_IFACE_NAME_COLLISION')
+    require(names == set(ROLES[case]), 'PLAN_ROLE_SET')
+    require(len(defaults) == 1 and defaults[0][5] == GATEWAY and defaults[0][7] == 'veth-a',
+            'PLAN_DEFAULT_ROUTE')
+    require(not v6_defaults, 'PLAN_IPV6_DEFAULT')
+    require(not any(token in rules for token in BANNED_RULES), 'PLAN_CARRIER_RULE')
+    if case == 'double-nat':
+        require(any(argv[2:6] == ['add', '172.31.254.0/24', 'via', CARRIER_IN] for _, argv in planned),
+                'PLAN_RELAY_ROUTE')
+        require('counter name inbound_drop drop' in rules and 'masquerade' in rules,
+                'PLAN_CARRIER_RULES')
+        require(not any(roles == {'router1', 'witness'} for roles in role_pairs), 'PLAN_BYPASS_LINK')
+        require('carrier' in names, 'PLAN_CARRIER_REQUIRED')
+    elif case == 'dht-wan-mismatch':
+        require(any(argv[2:6] == ['add', DHT_WITNESS + '/32', 'via', SECOND_GW]
+                    for _, argv in planned), 'PLAN_DHT_ROUTE')
+        require('masquerade' in rules, 'PLAN_CARRIER_RULES')
+        require(not any(roles == {'router1', 'witness'} for roles in role_pairs), 'PLAN_BYPASS_LINK')
+    else:
+        require('carrier' not in names and len(pairs) == 2, 'PLAN_IPV6_TOPOLOGY')
+        require([role for role, _ in forwarding('ipv6-active')] == ['router1'],
+                'PLAN_IPV6_FORWARDING')
+        require(extern_iface(case) == 'gw_wan0', 'PLAN_IPV6_EXTERN')
+        require(not any('carrier' in argv or 'veth-wan' in argv for _, argv in planned),
+                'PLAN_IPV6_ROUTE_LIST')
+    return {'case': case, 'namespaces': len(ROLES[case]), 'veth_pairs': len(pairs),
+            'default_routes': len(defaults), 'ipv6_default_routes': 0,
+            'extern_iface': extern_iface(case)}
+
+
+def prepare_run(args):
+    directory = Path(os.path.abspath(args.output))
+    new_path_gate(path_kind(directory))
+    require(directory.parent == directory.parent.resolve(strict=True), 'OUTPUT_PARENT_SYMLINK')
+    require(args.test_binary is not None and args.test_sha256, 'PINNED_BINARY_REQUIRED')
+    stock_gate(args.stock)
+    source = Path(args.test_binary)
+    require(path_kind(source) == 'file', 'BINARY_NOT_REGULAR_FILE')
+    pin_gate(digest(source), args.test_sha256)
+    directory.mkdir(mode=0o700, parents=False, exist_ok=False)
+    for origin, name, expected in ((source, 'mesh-lab-tests', args.test_sha256),
+                                   (STOCK_PATH, 'miniupnpd', STOCK_SHA)):
+        target = directory / name
+        with Path(origin).open('rb') as original, new_file(target, binary=True) as copied:
+            shutil.copyfileobj(original, copied)
+        target.chmod(0o500)
+        pin_gate(digest(target), expected)
+    return directory
+
+
+def fixture_module():
+    spec = importlib.util.spec_from_file_location('network_owned_fixture',
+                                                  ROOT / 'mesh-lab/harness/mesh-fixture.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def checked(argv, timeout=10):
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    require(result.returncode == 0, 'COMMAND_FAILED: ' + repr(argv) + ': ' + result.stderr[-512:])
+    return result.stdout
+
+
+def topology():
+    return {'interfaces': checked(['ip', '-o', 'link', 'show']),
+            'v4_default': checked(['ip', 'route', 'show', 'default']),
+            'v6_default': checked(['ip', '-6', 'route', 'show', 'default'])}
+
+
+def remaining(started, budget=CASE_TIMEOUT):
+    """The rest of this case's own budget, so readiness never opens a second window."""
+    return max(1.0, budget - (time.monotonic() - started))
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def build(module, fixture, holders, case, run, deadline):
+    """Wire one case inside its own owned namespaces and prove the result before any Meshing."""
+    def command(role, argv):
+        return ns_run(module, holders[role], argv)
+
+    for role in ROLES[case]:
+        command(role, ['ip', 'link', 'set', 'lo', 'up'])
+    for (role_a, if_a, cidr_a), (role_b, if_b, cidr_b) in links(case):
+        # The destination is a held descriptor of this process, never the peer's PID.
+        destination = namespace_target(holders[role_b]['fd'])
+        command(role_a, ['ip', 'link', 'add', if_a, 'type', 'veth', 'peer', 'name', if_b])
+        command(role_a, ['ip', 'link', 'set', if_b, 'netns', destination])
+        ends = ((role_a, if_a, cidr_a), (role_b, if_b, cidr_b))
+        for role, ifname, cidr in ends:
+            command(role, address_add(cidr, ifname))
+        command(role_a, ['ip', 'link', 'set', if_a, 'up'])
+        command(role_b, ['ip', 'link', 'set', if_b, 'up'])
+        # The link is up now, which is when the kernel would have started DAD: confirm the address
+        # is really usable instead of assuming `nodad` did what it was asked.
+        for role, ifname, cidr in ends:
+            interface = ipaddress.ip_interface(cidr)
+            if interface.version == 6:
+                await_address(module, holders[role], ifname, str(interface.ip), deadline)
+    for role, argv in provisions(case):
+        command(role, argv)
+    for role, argv in forwarding(case):
+        command(role, argv)
+    for role, argv in routes(case):
+        command(role, argv)
+
+    rules = run / (case + '-router.nft')
+    write_text_new(rules, router_rules())
+    command('router1', ['nft', '-f', str(rules)])
+    carrier = carrier_rules(case)
+    if carrier is not None:
+        carrier_file = run / (case + '-carrier.nft')
+        write_text_new(carrier_file, carrier)
+        command('carrier', ['nft', '-f', str(carrier_file)])
+    config = run / (case + '-gateway.conf')
+    write_text_new(config, gateway_config(case))
+    return spawn_logged(module, fixture, holders['router1'],
+                        [str(run / 'miniupnpd'), '-d', '-f', str(config)],
+                        run / (case + '-gateway.log'))
+
+
+def view(module, holder):
+    """Links plus the machine-readable default routes of one owned namespace."""
+    return {
+        'links': module.parse_link_names(ns_run(module, holder, ['ip', '-o', 'link', 'show'])),
+        'v4_defaults': default_route_entries(module, holder),
+        'v6_defaults': default_route_entries(module, holder, family=6),
+    }
+
+
+def check_initial_namespaces(module, holders):
+    """Before wiring: every owned namespace is loopback-only and carries no default route."""
+    for role, holder in holders.items():
+        view_ = view(module, holder)
+        require(view_['links'] == ['lo'], 'OWNED_INITIAL_LINKS: ' + role)
+        no_default_route(view_['v4_defaults'])
+        no_default_route(view_['v6_defaults'])
+
+
+def check_namespaces(module, holders, case):
+    views = {role: view(module, holder) for role, holder in holders.items()}
+    default_route_ok(views['client']['v4_defaults'])
+    no_default_route(views['client']['v6_defaults'])
+    for role in ROLES[case]:
+        require(views[role]['links'], 'OWNED_LINK_MISSING: ' + role)
+        if role != 'client':
+            no_default_route(views[role]['v4_defaults'])
+            no_default_route(views[role]['v6_defaults'])
+    return views
+
+
+def run_case(args, case, binary):
+    run = args.run
+    directory = run / case
+    directory.mkdir(mode=0o700, parents=False, exist_ok=False)
+    module = args.module
+    fixture = module.Fixture()
+    holders = {}
+    daemon = None
+    interrupted = None
+    entry = {'case': case, 'status': 'FAILED', 'argv': [], 'result': None,
+             'kernel_counters': None, 'kernel_counters_status': 'NOT_MEASURED',
+             'namespaces_held_as_fds': True}
+    try:
+        case_started = time.monotonic()
+        parent = module.netns_inode('self')
+        for role in ROLES[case]:
+            holders[role] = hold(module, fixture, parent, role)
+        require(len({holder['inode'] for holder in holders.values()}) == len(holders),
+                'NAMESPACE_ALIAS')
+        check_initial_namespaces(module, holders)
+        daemon = build(module, fixture, holders, case, run, case_started + CASE_TIMEOUT)
+        check_namespaces(module, holders, case)
+        entry['gateway_ready'] = False
+        gateway = wait_gateway(module, holders['router1'], daemon,
+                               min(GATEWAY_READY_SECONDS, remaining(case_started)))
+        entry['gateway_ready'] = gateway['ready']
+        entry['gateway_ready_status'] = 'READY'
+
+        input_dir = directory / 'input'
+        input_dir.mkdir(mode=0o700)
+        environment = ['env', 'BEE_PERF_ALLOW=owned',
+                       'BEE_PERF_NETNS=' + str(holders['client']['inode']),
+                       'BEE_PERF_USERNS=' + str(userns_inode()),
+                       'BEE_PERF_INPUT=' + str(input_dir), 'TMPDIR=' + str(input_dir),
+                       'BEE_NETWORK_NS_WITNESS=' + namespace_target(holders['witness']['fd'])]
+
+        def test_argv(test):
+            return environment + ([str(binary), TEST + test, '--exact', '--ignored', '--nocapture',
+                                   '--test-threads=1'])
+
+        entry['argv'] = test_argv(CASES[case])
+        owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
+                             directory / 'owner.log')
+        owner.wait(timeout=remaining(case_started))
+        require(owner.returncode == 0, 'OWNER_PROCESS_FAILED')
+        query = ['nft', '-j', 'list', 'counter', 'inet', 'carrier', 'inbound_drop']
+        before = None
+        if case == 'double-nat':
+            before = counter_packets(ns_run(module, holders['carrier'], query), 'inbound_drop')
+        process = spawn_logged(module, fixture, holders['client'], entry['argv'],
+                               directory / 'case.log')
+        try:
+            process.wait(timeout=remaining(case_started))
+        except subprocess.TimeoutExpired:
+            entry['error'] = 'CASE_TIMEOUT'
+            stop(process)
+        entry['returncode'] = process.returncode
+        if before is not None:
+            after = counter_packets(ns_run(module, holders['carrier'], query), 'inbound_drop')
+            entry['kernel_counters'] = {'inbound_drop_before': before, 'inbound_drop_after': after,
+                                        'inbound_drop_delta': after - before}
+            entry['kernel_counters_status'] = 'MEASURED'
+        text = (directory / 'case.log').read_text()
+        try:
+            entry['result'] = result_record(text, case)
+        except (ValueError, KeyError, TypeError, RuntimeError) as error:
+            entry.setdefault('error', repr(error))
+            entry['result'] = unobserved_record(case, entry['error'])
+        good = entry.get('returncode') == 0 and entry['result']['status'] == 'RECORDED'
+        if case == 'double-nat' and entry['kernel_counters'] is not None:
+            # Kernel evidence of the dropped witness challenge; a packet capture is still absent.
+            good = good and entry['kernel_counters']['inbound_drop_delta'] > 0
+        entry['daemon_alive'] = daemon.poll() is None
+        entry['holders_alive'] = all(holder['process'].poll() is None for holder in holders.values())
+        entry['status'] = ('RECORDED'
+                           if good and entry['daemon_alive'] and entry['holders_alive'] else 'FAILED')
+        if entry['result']['status'] == REFUSAL_CAUSE_UNPROVEN:
+            # Not a pass: the case keeps the real refusal it measured and says what stayed unproven.
+            entry['refusal_cause'] = REFUSAL_PROVEN_CAUSE_UNPROVEN
+            entry.setdefault('error', entry['result']['error'])
+    except Exception as error:
+        entry['status'] = 'FAILED'
+        entry.setdefault('error', repr(error))
+        if entry['result'] is None:
+            entry['result'] = unobserved_record(case, entry['error'])
+    except BaseException as error:
+        # The primary interrupt/exit is recorded and re-raised after cleanup, never replaced.
+        interrupted = error
+        entry['status'] = 'FAILED'
+        entry['error'] = repr(error)
+        entry['result'] = unobserved_record(case, entry['error'])
+    finally:
+        saved = block_signals()
+        try:
+            if daemon is not None:
+                stop(daemon)
+            try:
+                cleanup = module.cleanup(fixture, holders.get('client'))
+                entry['cleanup_reaped'] = bool(cleanup.get('reaped'))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                entry['cleanup_error'] = repr(error)
+                entry['cleanup_reaped'] = False
+            for holder in holders.values():
+                stop(holder['process'])
+            entry['namespaces_reaped'] = all(holder['process'].poll() is not None
+                                             for holder in holders.values())
+            if not entry['namespaces_reaped'] or not entry.get('cleanup_reaped', False):
+                entry['status'] = 'FAILED'
+        finally:
+            # A descriptor survives until every child of it is reaped, and is closed after that.
+            for holder in holders.values():
+                if holder.get('fd') is not None:
+                    try:
+                        os.close(holder['fd'])
+                    except OSError:
+                        pass
+                    holder['fd'] = None
+            restore_signals(saved)
+    try:
+        record(directory / 'case.json', entry)
+    except (OSError, TypeError, ValueError) as error:
+        entry['record_error'] = repr(error)
+    if interrupted is not None:
+        raise interrupted
+    return entry
+
+
+def owned_matrix(args):
+    binary = args.run / 'mesh-lab-tests'
+    manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(CASES),
+                'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
+                'not_measured': ['packet_capture', 'public_reachability', 'carrier_cgnat_behaviour',
+                                 'long_run_stability']}
+    original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in original:
+        signal.signal(sig, interrupt)
+    try:
+        for case in CASES:
+            manifest['cases'].append(run_case(args, case, binary))
+        manifest['attempted_cases'] = len(manifest['cases'])
+        manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
+        # A proven refusal with an unproven cause is counted on its own and never as a pass.
+        manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
+        # The worker layer's third state is its own line too, never inside the recorded count.
+        manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
+        manifest['status'] = ('RECORDED' if manifest['recorded_cases'] == len(CASES) else 'FAILED')
+    except Exception as error:
+        manifest['status'] = 'FAILED'
+        manifest['error'] = repr(error)
+    finally:
+        block_signals()
+        try:
+            restore_signals(original)
+        finally:
+            try:
+                with new_file(args.run / 'matrix.json') as handle:
+                    json.dump(manifest, handle, ensure_ascii=True, indent=2)
+                    handle.write('\n')
+            except (OSError, TypeError, ValueError) as error:
+                manifest['record_error'] = repr(error)
+    print(json.dumps(manifest, ensure_ascii=True))
+    return 0 if manifest['status'] == 'RECORDED' else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--self-check', action='store_true')
+    parser.add_argument('--allow-owned-network-matrix', action='store_true')
+    parser.add_argument('--test-binary', type=Path)
+    parser.add_argument('--test-sha256')
+    parser.add_argument('--stock', type=Path, default=STOCK_PATH)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--owned-matrix', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--host-userns', help=argparse.SUPPRESS)
+    parser.add_argument('--host-netns', help=argparse.SUPPRESS)
+    parser.add_argument('--host-mountns', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.self_check:
+        return self_check()
+    require(args.output is not None, 'OUTPUT_REQUIRED')
+    require(args.test_binary is not None and args.test_sha256, 'PINNED_BINARY_REQUIRED')
+    if args.owned_matrix:
+        # Inner phase, inside the unshared child: the kernel isolation facts are mandatory here.
+        require(args.host_userns and args.host_netns and args.host_mountns,
+                'HOST_NAMESPACE_EVIDENCE_REQUIRED')
+        host = (('user', args.host_userns), ('net', args.host_netns), ('mnt', args.host_mountns))
+        module = fixture_module()
+        permission_gate(args.allow_owned_network_matrix, bool(isolation_facts(module, host)))
+        args.module = module
+        args.run = prepare_run(args)
+        # Inherited by holders, the stock gateway and every test process, not a production setting.
+        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_LOG, MAX_LOG))
+        resource.setrlimit(resource.RLIMIT_CPU, (CASE_TIMEOUT + 15, CASE_TIMEOUT + 15))
+        return owned_matrix(args)
+
+    # Outer phase: a normal host process can never prove isolation, only the opt-in and its inputs.
+    outer_gate(args.allow_owned_network_matrix, os.geteuid())
+    directory = prepare_run(args)
+    before = topology()
+    original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    manifest = {'status': 'FAILED', 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
+                'planned_cases': len(CASES), 'attempted_cases': 0,
+                'not_measured': ['packet_capture', 'public_reachability']}
+    child = None
+    try:
+        command = ['unshare', '--user', '--map-root-user', '--mount', '--net', '--',
+                   sys.executable, str(Path(__file__).resolve()), '--owned-matrix',
+                   '--allow-owned-network-matrix', '--output', str(directory / 'matrix'),
+                   '--test-binary', str(directory / 'mesh-lab-tests'),
+                   '--test-sha256', args.test_sha256,
+                   '--host-userns', os.readlink('/proc/self/ns/user'),
+                   '--host-netns', os.readlink('/proc/self/ns/net'),
+                   '--host-mountns', os.readlink('/proc/self/ns/mnt')]
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+        manifest['argv'] = command
+        child = subprocess.Popen(command, start_new_session=True)
+        try:
+            child.wait(timeout=OUTER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            manifest['error'] = 'OUTER_TIMEOUT'
+            stop(child)
+        manifest['returncode'] = child.returncode
+        for case in CASES:
+            path = directory / 'matrix' / case / 'case.json'
+            if path_kind(path) != 'file':
+                manifest.setdefault('cases', []).append(unobserved_record(case, 'CASE_NOT_RUN'))
+                continue
+            with path.open() as handle:
+                manifest.setdefault('cases', []).append(json.load(handle))
+            manifest['attempted_cases'] += 1
+        manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
+                                        for entry in manifest['cases'])
+        # The third DHT state stays outside the recorded count, so the total is still not a pass.
+        manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
+        manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
+        manifest['status'] = ('RECORDED'
+                              if child.returncode == 0 and manifest['recorded_cases'] == len(CASES)
+                              else 'FAILED')
+    except Exception as error:
+        manifest['status'] = 'FAILED'
+        manifest['error'] = repr(error)
+    finally:
+        block_signals()
+        try:
+            if child is not None:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(child.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(.1)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    manifest['cleanup_error'] = 'OWNED_COORDINATOR_NOT_REAPED'
+                    manifest['status'] = 'FAILED'
+            try:
+                manifest['host_unchanged'] = topology() == before
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                manifest['host_unchanged'] = False
+            if not manifest['host_unchanged']:
+                manifest['status'] = 'FAILED'
+            try:
+                record(directory / 'manifest.json', manifest)
+            except (OSError, TypeError, ValueError) as error:
+                manifest['record_error'] = repr(error)
+        finally:
+            restore_signals(original)
+    print(json.dumps(manifest, ensure_ascii=True))
+    return 0 if manifest['status'] == 'RECORDED' else 1
+
+
+def self_check():
+    assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active')
+    assert CASE_TIMEOUT * len(CASES) < OUTER_TIMEOUT < 300
+    assert HOLDER_LIFETIME == 120
+    shapes = {case: plan_shape(case) for case in CASES}
+    assert shapes['double-nat']['veth_pairs'] == 3 and shapes['double-nat']['namespaces'] == 4
+    assert shapes['dht-wan-mismatch']['veth_pairs'] == 4
+    assert shapes['ipv6-active']['veth_pairs'] == 2 and shapes['ipv6-active']['namespaces'] == 3
+    assert all(shape['default_routes'] == 1 and shape['ipv6_default_routes'] == 0
+               for shape in shapes.values())
+    # The IPv6 case has no carrier at all, so nothing may read or address one.
+    assert 'carrier' not in {entry[0] for pair in links('ipv6-active') for entry in pair}
+    assert not [argv for _, argv in routes('ipv6-active') if 'carrier' in argv or 'veth-wan' in argv]
+    assert shapes['ipv6-active']['extern_iface'] == 'gw_wan0'
+    assert gateway_config('ipv6-active').startswith('ext_ifname=gw_wan0\n')
+    assert gateway_config('double-nat').startswith('ext_ifname=veth-wan-a\n')
+    # The stock option table (options.c optionids + miniupnpd.c) knows `ext_allow_private_ipv4`
+    # only; an unknown key such as `next_*` fails the `-f` parse and the daemon never starts.
+    stock_keys = {'ext_ifname', 'listening_ip', 'ext_allow_private_ipv4', 'enable_pcp_pmp',
+                  'enable_upnp', 'secure_mode', 'http_port', 'notify_interval',
+                  'clean_ruleset_interval', 'uuid'}
+    for case in CASES:
+        keys = {line.partition('=')[0] for line in gateway_config(case).splitlines() if '=' in line}
+        assert keys <= stock_keys and 'ext_allow_private_ipv4' in keys, (case, keys)
+    # A ULA of this owned link is added with `nodad`; an IPv4 address never carries the flag.
+    assert address_add(ULA_A + '/64', 'veth-v6-a')[-1] == 'nodad'
+    assert address_add(CLIENT + '/29', 'veth-a') == ['ip', 'addr', 'add', CLIENT + '/29',
+                                                     'dev', 'veth-a']
+    # Tentative is the kernel's own flag, and an absent address is an error, never "ready".
+    shown = [{'ifname': 'veth-v6-a', 'addr_info': [
+        {'local': ULA_B, 'prefixlen': 64, 'flags': ['tentative']},
+        {'local': ULA_A, 'prefixlen': 64}]}]
+    assert address_tentative(shown, ULA_A) is False
+    assert address_tentative(shown, ULA_B) is True
+    for absent in ([], shown, None):
+        try:
+            address_tentative(absent, 'fd42:77::9')
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'absent address accepted'
+    # Every planned route must name an interface the declaring role really owns.
+    for case in CASES:
+        declared = {(entry[0], entry[1]) for pair in links(case) for entry in pair}
+        for role, argv in routes(case):
+            if 'dev' in argv:
+                assert (role, argv[argv.index('dev') + 1]) in declared, (case, argv)
+    # Negative sample: one namespace first receives both ends of a pair, so names must be unique.
+    original_links = globals()['links']
+    colliding = [
+        [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-a', GATEWAY + '/29'))],
+        [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29')),
+         (('router1', 'veth-b', WAN1 + '/30'), ('carrier', 'veth-wan-b', CARRIER_IN + '/30'))],
+    ]
+    for plan in colliding:
+        globals()['links'] = lambda _case, plan=plan: plan
+        try:
+            plan_shape('double-nat')
+        except RuntimeError as error:
+            assert 'PLAN_IFACE_NAME_COLLISION' in str(error), str(error)
+        else:
+            assert False, 'colliding interface name accepted'
+        finally:
+            globals()['links'] = original_links
+    unsafe = [
+        routes('double-nat') + [('client', ['ip', 'route', 'add', 'default', 'via', '10.9.9.9',
+                                            'dev', 'veth-a'])],
+        routes('double-nat') + [('client', ['ip', '-6', 'route', 'add', 'default', 'via', 'fd42:77::9'])],
+        [('client', ['ip', 'route', 'add', 'default', 'via', '10.9.9.9', 'dev', 'eth0'])],
+    ]
+    original = globals()['routes']
+    for planned in unsafe:
+        globals()['routes'] = lambda _case, broken=planned: broken
+        try:
+            plan_shape('double-nat')
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'unsafe route plan accepted'
+        finally:
+            globals()['routes'] = original
+    for allowed, isolated in ((False, False), (False, True), (True, False), (True, {})):
+        try:
+            permission_gate(allowed, isolated)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'permission gate accepted unsafe input'
+    permission_gate(True, {'uid_map': [(0, 1000, 1)]})
+    # Held descriptors only: a PID, a bool or a start tick never selects a namespace.
+    assert namespace_target(3) == f'/proc/{os.getpid()}/fd/3'
+    for bad in ('3', 0, 2, None, True):
+        try:
+            namespace_target(bad)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'PID or unsafe namespace target accepted'
+    owner_decision(7, 8, 9, 9)
+    for current, candidate, owner, userns in ((7, 7, 9, 9), (7, 8, 10, 9), (7, '8', 9, 9)):
+        try:
+            owner_decision(current, candidate, owner, userns)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'alias or foreign owner accepted'
+    with patch('signal.signal') as patched, patch('signal.getsignal', return_value='saved'):
+        saved = block_signals()
+        assert saved[signal.SIGINT] == 'saved'
+        patched.assert_any_call(signal.SIGINT, signal.SIG_IGN)
+    with patch('signal.signal') as patched:
+        restore_signals({signal.SIGINT: 'original', signal.SIGTERM: 'original'})
+        patched.assert_any_call(signal.SIGINT, 'original')
+        patched.assert_any_call(signal.SIGTERM, 'original')
+        assert all(call.args[1] is not signal.SIG_IGN for call in patched.call_args_list)
+    try:
+        daemon_stdio(subprocess.PIPE)
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'unread daemon pipe accepted'
+    streams = daemon_stdio(sys.stdout)
+    assert streams['stdout'] is sys.stdout and streams['stderr'] is subprocess.STDOUT
+    # A daemon log is exclusive and already 0600 before a child inherits it; no file object chmod.
+    with tempfile.TemporaryDirectory() as scratch:
+        log_path = Path(scratch) / 'gateway.log'
+        handle = new_log_file(log_path)
+        try:
+            assert stat.S_IMODE(os.fstat(handle.fileno()).st_mode) == 0o600
+        finally:
+            handle.close()
+        try:
+            new_log_file(log_path)
+        except RuntimeError as error:
+            assert 'OUTPUT_ALREADY_EXISTS_OR_UNSAFE' in str(error), str(error)
+        else:
+            assert False, 'second log file accepted'
+        try:
+            new_log_file(Path(scratch) / 'absent' / 'gateway.log')
+        except OSError:
+            pass
+        else:
+            assert False, 'uncreatable log path accepted'
+    pinned = hashlib.sha256(b'fixed-binary').hexdigest()
+    pin_gate(pinned, pinned)
+    for actual, expected in ((pinned, '0' * 64),
+                             (hashlib.sha256(b'changed-copy').hexdigest(), pinned)):
+        try:
+            pin_gate(actual, expected)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'wrong binary SHA accepted'
+    try:
+        stock_gate('/tmp/miniupnpd')
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'foreign stock path accepted'
+    assert STOCK_SHA == '4fd595c52aba98ae08fcc2cce01bd932cd26012830dde0575fb79bc4e98a3c37'
+    for kind in ('directory', 'symlink', 'file', 'special'):
+        try:
+            new_path_gate(kind)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'unsafe output kind accepted: ' + kind
+    sample = '{"nftables": [{"counter": {"name": "inbound_drop", "packets": 7}}]}'
+    assert counter_packets(sample, 'inbound_drop') == 7
+    for text, name in (('{"nftables": []}', 'inbound_drop'),
+                       ('{"nftables": [{"counter": {"name": "x", "packets": 1}}]}', 'inbound_drop'),
+                       ('{"nftables": [{"counter": {"name": "inbound_drop"}}]}', 'inbound_drop')):
+        try:
+            counter_packets(text, name)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'missing counter accepted'
+    mismatch = {'case': 'dht-wan-mismatch', 'status': 'RECORDED', 'error': None,
+                'evidence': {'verdict': True, 'announce_refusal': 'DHT_WAN_MISMATCH',
+                             'refusal_cause': REFUSAL_PROVEN_CAUSE_MISMATCH,
+                             'worker_attempt': WORKER_ATTEMPT_REFUSED,
+                             'worker_attempt_reason': 'DISCOVERY_ANNOUNCE_FAILED_REPORTED',
+                             'lookup_contains_refused_tuple': False,
+                             'lookup_contains_refused_tuple_status': ABSENCE_ONLY,
+                             'observed_wan_ip': None},
+                'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+                'public_network_tested': False}
+    good = 'NETWORK_JSON ' + json.dumps(mismatch)
+    assert result_record('test fixture ... ' + good, 'dht-wan-mismatch')['status'] == 'RECORDED'
+    unknown = {**mismatch, 'evidence': {**mismatch['evidence'], 'verdict': True,
+                                        'announce_refusal': 'DHT_WAN_UNKNOWN'}}
+    # A tuple a lookup never returned is absence of evidence, so its status may not claim a capture.
+    absent = {**mismatch, 'evidence': {**mismatch['evidence'],
+                                       'lookup_contains_refused_tuple_status': 'WIRE_OBSERVED'}}
+    # An approval that produced neither an attempt nor a refusal is the worker layer's real gap.
+    gap = {**mismatch, 'evidence': {**mismatch['evidence'],
+                                   'worker_attempt': WORKER_ATTEMPT_FAILED}}
+    # An absent approval is accepted only while it still says why nothing was attempted.
+    reasonless = {**mismatch, 'evidence': {**mismatch['evidence'],
+                                          'worker_attempt': WORKER_ATTEMPT_APPROVAL_ABSENT,
+                                          'worker_attempt_reason': ''}}
+    for invalid in ('',
+                    good + '\n' + good,
+                    good.replace('dht-wan-mismatch', 'ipv6-active'),
+                    good.replace('"public_network_tested": false', '"public_network_tested": true'),
+                    good.replace('"kernel_counters": null', '"kernel_counters": 0'),
+                    'NETWORK_JSON ' + json.dumps(unknown),
+                    'NETWORK_JSON ' + json.dumps(absent),
+                    'NETWORK_JSON ' + json.dumps(gap),
+                    'NETWORK_JSON ' + json.dumps(reasonless),
+                    good.replace('"observed_wan_ip": null', '"observed_wan_ip": "172.31.255.1"')):
+        try:
+            result_record(invalid, 'dht-wan-mismatch')
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'invalid case record accepted'
+    # No approval is not a gap: nothing could have been announced, and the reason stays with it.
+    no_approval = {**mismatch, 'evidence': {**mismatch['evidence'],
+                                           'worker_attempt': WORKER_ATTEMPT_APPROVAL_ABSENT,
+                                           'worker_attempt_reason':
+                                               'APPROVAL_ABSENT_GATE_NOT_EXPOSED_BY_API'}}
+    assert result_record('NETWORK_JSON ' + json.dumps(no_approval),
+                         'dht-wan-mismatch')['status'] == 'RECORDED'
+    failed = {**mismatch, 'status': 'FAILED', 'error': 'NETWORK_CASE_NOT_RECORDED',
+              'evidence': {**mismatch['evidence'], 'verdict': False}}
+    assert result_record('NETWORK_JSON ' + json.dumps(failed), 'dht-wan-mismatch')['status'] == 'FAILED'
+    # The third DHT state: the refusal is real, its cause stayed unproven, and it is never a pass.
+    unproven = {**mismatch, 'status': REFUSAL_CAUSE_UNPROVEN,
+                'error': 'NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN',
+                'evidence': {**mismatch['evidence'], 'verdict': False,
+                             'refusal_cause': REFUSAL_PROVEN_CAUSE_UNPROVEN,
+                             'announce_refusal': 'DHT_WAN_UNKNOWN'}}
+    unproven_text = 'NETWORK_JSON ' + json.dumps(unproven)
+    assert result_record(unproven_text, 'dht-wan-mismatch')['status'] == REFUSAL_CAUSE_UNPROVEN
+    for broken, name in ((unproven_text.replace('dht-wan-mismatch', 'double-nat'), 'double-nat'),
+                         (unproven_text.replace('"verdict": false', '"verdict": true'),
+                          'dht-wan-mismatch'),
+                         (unproven_text.replace('DHT_WAN_UNKNOWN', 'DHT_WAN_MISMATCH'),
+                          'dht-wan-mismatch'),
+                         (unproven_text.replace(ABSENCE_ONLY, 'WIRE_OBSERVED'),
+                          'dht-wan-mismatch')):
+        try:
+            result_record(broken, name)
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'unproven refusal cause accepted'
+    # It is counted on its own line and never inside the recorded (passing) cases.
+    assert unproven_cause_cases([{'result': unproven}]) == 1
+    assert unproven_cause_cases([{'result': mismatch}, {'result': None}, {}]) == 0
+    # The worker's failed third state is counted on its own line, never inside the recorded ones.
+    assert announce_attempt_failed_cases([{'result': gap}]) == 1
+    assert announce_attempt_failed_cases([{'result': no_approval}]) == 0
+    assert announce_attempt_failed_cases([{'result': mismatch}, {'result': None}, {}]) == 0
+    unobserved = unobserved_record('dht-wan-mismatch', 'CASE_TIMEOUT')
+    assert unobserved['status'] == 'NOT_OBSERVED' and unobserved['evidence'] is None
+    assert unobserved['kernel_counters'] is None
+    assert not any(token in router_rules() for token in BANNED_RULES)
+    assert 'dnat' not in (carrier_rules('double-nat') + carrier_rules('dht-wan-mismatch'))
+    # router1 is a real home NAT: the LAN is SNATed onto the WAN and only the established return
+    # direction is let back in. The negative assertions are the point: no inbound DNAT and no
+    # unconditional WAN-to-LAN accept, or the mapped tuple would become reachable and the
+    # `inbound_drop` negative control would stop proving anything.
+    home_nat = router_rules()
+    assert 'oifname "veth-wan-a" ip saddr 10.77.0.0/29 masquerade' in home_nat
+    assert 'iifname "veth-b" oifname "veth-wan-a" accept' in home_nat
+    assert 'iifname "veth-wan-a" oifname "veth-b" ct state established,related accept' in home_nat
+    for token in ('dnat', 'redirect'):
+        assert token not in home_nat, token
+    assert 'iifname "veth-wan-a" oifname "veth-b" accept' not in home_nat
+    # The carrier keeps the negative control: the SNATed LAN segment may leave, but a new flow to
+    # the mapped inner tuple is still counted and dropped, and nothing arriving from the outer
+    # link is accepted by interface alone.
+    carrier = carrier_rules('double-nat')
+    assert 'ip saddr { 10.77.0.0/29, 172.31.252.0/30 }' in carrier
+    assert 'ip daddr ' + WAN1 + ' counter name inbound_drop drop' in carrier
+    assert 'iifname "veth-out-a"' not in carrier
+    # The home NAT may not take over the jump chains miniupnpd fills either.
+    assert home_nat.count('jump miniupnpd') == 1
+    assert home_nat.count('jump postrouting_miniupnpd') == 1
+    assert carrier_rules('ipv6-active') is None
+    # The standard library has no `is_unicast`; only unspecified and multicast are not unicast.
+    for text in ('10.77.0.2', 'fd42:77::1'):
+        assert is_unicast(ipaddress.ip_address(text)), text
+    for text in ('0.0.0.0', '::', '224.0.0.1', 'ff02::1'):
+        assert not is_unicast(ipaddress.ip_address(text)), text
+    # Default-route structure: kernel metadata is fine, a second or foreign default is not.
+    good_default = [{'dst': 'default', 'gateway': GATEWAY, 'dev': 'veth-a',
+                     'protocol': 'boot', 'metric': 100, 'pref': 'medium'}]
+    assert default_route_ok(good_default)['defaults'] == 1
+    no_default_route([])
+    for broken in ([], good_default + good_default,
+                   [{**good_default[0], 'gateway': '10.9.9.9'}],
+                   [{**good_default[0], 'dev': 'eth0'}],
+                   [{**good_default[0], 'dst': '10.0.0.0/8'}],
+                   [{'gateway': GATEWAY, 'dev': 'veth-a'}],
+                   [{**good_default[0], 'gateway': '224.0.0.1'}],
+                   [{**good_default[0], 'gateway': '0.0.0.0'}]):
+        try:
+            default_route_ok(broken)
+        except (RuntimeError, ValueError):
+            pass
+        else:
+            assert False, 'unsafe default route accepted'
+    try:
+        no_default_route(good_default)
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'foreign default route accepted'
+    # Result tuples/families/sockets come from real observations, never from a message or constant.
+    assert ipv4_tuple_ok('172.31.252.2:47890', WAN1)['port'] == 47890
+    for bad in ('DHT_WAN_MISMATCH', '172.31.255.1:47890', '172.31.252.2:0',
+                '172.31.252.2:70000', 'fd42:77::1:47890', None, 47890):
+        try:
+            ipv4_tuple_ok(bad, WAN1)
+        except (RuntimeError, ValueError):
+            pass
+        else:
+            assert False, 'invalid mapping tuple accepted'
+    ipv6_case = {'case': 'ipv6-active', 'status': 'RECORDED', 'error': None,
+                 'evidence': {'transport_kind': 'UDP6', 'socket_index': 1,
+                              'ipv6_transport_socket': 1, 'mapping_socket': 0,
+                              'observed_wan_ip': None},
+                 'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+                 'public_network_tested': False}
+    ipv6_text = 'NETWORK_JSON ' + json.dumps(ipv6_case)
+    assert result_record(ipv6_text, 'ipv6-active')['status'] == 'RECORDED'
+    for broken in (ipv6_text.replace('"mapping_socket": 0', '"mapping_socket": 1'),
+                   ipv6_text.replace('"ipv6_transport_socket": 1', '"ipv6_transport_socket": 0'),
+                   ipv6_text.replace('"transport_kind": "UDP6"', '"transport_kind": "TCP6"')):
+        try:
+            result_record(broken, 'ipv6-active')
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'wrong family or socket accepted'
+    double = {'case': 'double-nat', 'status': 'RECORDED', 'error': None,
+              'evidence': {'mapping_external': '172.31.252.2:47890',
+                           'mapping_reachability': 'UNKNOWN', 'observed_wan_ip': None},
+              'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+              'public_network_tested': False}
+    double_text = 'NETWORK_JSON ' + json.dumps(double)
+    assert result_record(double_text, 'double-nat')['status'] == 'RECORDED'
+    for broken in (double_text.replace('172.31.252.2', '172.31.255.1'),
+                   double_text.replace('172.31.252.2:47890', '172.31.252.2:0'),
+                   double_text.replace('"UNKNOWN"', '"VERIFIED"')):
+        try:
+            result_record(broken, 'double-nat')
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'wrong external tuple accepted'
+    # Daemon readiness: a live listener decides; an exited child or noisy text never does.
+    udp = ('  sl  local_address rem_address   st\n'
+           f'   0: 00000000:{GATEWAY_PORT:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000 0\n')
+    assert gateway_status(udp, True)['listeners'] == 1
+    for table, alive in ((udp, False), ('', True), ('garbage\n' * 1000, True)):
+        try:
+            gateway_status(table, alive)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'unready daemon accepted'
+    assert GATEWAY_READY_SECONDS <= 5
+    # Two phases: the outer one is the normal host user with the explicit opt-in, nothing more.
+    assert outer_gate(True, NORMAL_UID)['next'] == 'PLAN_UNSHARE'
+    for allowed, euid in ((False, NORMAL_UID), (True, 0), (True, 501)):
+        try:
+            outer_gate(allowed, euid)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'unsafe outer phase accepted'
+    namespaces_fresh(['user:[1]', 'net:[2]', 'mnt:[3]'], ['user:[4]', 'net:[5]', 'mnt:[6]'])
+    for current, host in (
+            (['user:[1]', 'net:[2]', 'mnt:[3]'], ['user:[1]', 'net:[5]', 'mnt:[6]']),
+            (['user:[1]'], ['user:[4]'])):
+        try:
+            namespaces_fresh(current, host)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'same-host inner phase accepted'
+    # Syntax fixture: this source must stay parseable (the first-002 failure mode).
+    compile(Path(__file__).read_text(), str(Path(__file__)), 'exec')
+    print(json.dumps({'status': 'SELF_CHECK_ONLY', 'network_started': False}))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
