@@ -53,6 +53,12 @@ const PARK_MS: u64 = 500;
 const RETRY_MS: u64 = 5_000;
 /// One extra close attempt, then the failure is reported instead of a fake success.
 const CLOSE_RETRY_MS: u64 = 250;
+/// Bounded drop join of the SDK actor thread, restated from `vendor/mainline/src/dht/lifecycle.rs`
+/// (`DROP_JOIN_WAIT`): that crate keeps the value private and does not export it.
+const DHT_DROP_JOIN_WAIT: Duration = Duration::from_secs(1);
+/// Tail one bounded close may still need beyond its own sum: the actor ends its current round after
+/// the stop flag, and a join that outlived its bounded wait is entered unconditionally.
+const CLOSE_BUDGET_SLACK: Duration = Duration::from_secs(2);
 /// Worker clock before its first sample; a deadline is never converted with an unknown origin.
 const CLOCK_UNKNOWN: u64 = u64::MAX;
 
@@ -469,6 +475,8 @@ pub(crate) struct Discovery {
     backend: Arc<Mutex<Option<Arc<DhtBackend>>>>,
     allowed: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    /// Cancellation a busy slot could not deliver; the worker still owes the actor that stop.
+    stop_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     seeds: Vec<NodeId>,
     admission: Admission,
@@ -576,10 +584,19 @@ pub struct DiscoveryCleanup {
     completion: Arc<Completion>,
 }
 impl DiscoveryCleanup {
-    /// Total budget of one [`Self::wait`], shared by the lock and the join.
-    const WAIT_BUDGET: Duration = Duration::from_secs(5);
+    /// Total budget of one [`Self::wait`], derived from the bounded close chain it must outlast.
+    ///
+    /// That chain belongs to the worker: two `DhtBackend::close` attempts of
+    /// `dht::CLOSE_TIMEOUT` each with one [`CLOSE_RETRY_MS`] pause between them, then the SDK's own
+    /// bounded actor drop. A budget below their sum reports `DISCOVERY_CLOSE_TIMEOUT` for a close
+    /// that is still inside its own bounds, which is why the budget is derived instead of guessed.
+    const WAIT_BUDGET: Duration = super::dht::CLOSE_TIMEOUT
+        .saturating_mul(2)
+        .saturating_add(Duration::from_millis(CLOSE_RETRY_MS))
+        .saturating_add(DHT_DROP_JOIN_WAIT)
+        .saturating_add(CLOSE_BUDGET_SLACK);
 
-    /// Await the confirmed close, within a fixed five-second budget.
+    /// Await the confirmed close, within [`Self::WAIT_BUDGET`].
     ///
     /// `Ok` means the actor thread and its socket are gone. The join handle is only taken once the
     /// join really returned, so a cancellation or an expiring budget keeps the owner and a retry
@@ -681,6 +698,7 @@ impl Discovery {
         let generation = Arc::new(AtomicU64::new(1));
         let clock = Arc::new(AtomicU64::new(CLOCK_UNKNOWN));
         let permit_epoch = Arc::new(AtomicU64::new(1));
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Outcome::default());
         let started = Instant::now();
         let worker = Worker {
@@ -694,6 +712,7 @@ impl Discovery {
             backend: Arc::clone(&backend),
             allowed: Arc::clone(&allowed),
             stopping: Arc::clone(&stopping),
+            stop_requested: Arc::clone(&stop_requested),
             generation: Arc::clone(&generation),
             clock: Arc::clone(&clock),
             outcome: Arc::clone(&outcome),
@@ -716,6 +735,7 @@ impl Discovery {
             backend,
             allowed,
             stopping,
+            stop_requested,
             generation,
             seeds: config.seeds,
             admission: Admission::new(),
@@ -856,15 +876,22 @@ impl Discovery {
         (sample != CLOCK_UNKNOWN).then_some(sample)
     }
 
+    /// Hand the stop to the actor, or record it for the worker when the way is busy.
+    ///
+    /// Never blocks and never retries here: a borrowed slot leaves the request set and the worker
+    /// delivers it on its own next turn, so a caller holding only a shared pointer still interrupts
+    /// a running lookup without waiting for the thread that owns the actor.
     fn request_stop(&self) {
         let slot = match self.backend.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::WouldBlock) => {
+                self.stop_requested.store(true, Ordering::Release);
+                return;
+            }
         };
-        if let Some(backend) = slot.as_ref() {
-            let _ = backend.request_stop();
-        }
+        self.stop_requested
+            .store(!stop_delivered(slot.as_ref()), Ordering::Release);
     }
 
     /// Bounded slice of the latest batch for one poll.
@@ -1046,6 +1073,8 @@ struct Worker {
     backend: Arc<Mutex<Option<Arc<DhtBackend>>>>,
     allowed: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    /// Cancellation the Node could not hand to the actor; this thread delivers it on its own turn.
+    stop_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     clock: Arc<AtomicU64>,
     outcome: Arc<Outcome>,
@@ -1103,6 +1132,8 @@ impl Worker {
             if self.stopping.load(Ordering::Acquire) {
                 break;
             }
+            // A cancellation the Node could not deliver is handed over on this thread's turn.
+            self.deliver_stop();
             // The Node converts its own deadlines with this sample, so every iteration publishes it.
             self.clock.store(self.now(), Ordering::Release);
             #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -1193,6 +1224,20 @@ impl Worker {
     /// This worker's monotonic clock, the domain of the secret window and of every approval.
     fn now(&self) -> u64 {
         elapsed(self.started)
+    }
+
+    /// Deliver one cancellation the Node could not hand to the actor.
+    ///
+    /// This runs on the worker's own turn, so a busy state table costs one turn and never a spin:
+    /// the flag stays set and the next turn tries again.
+    fn deliver_stop(&mut self) {
+        if !self.stop_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let delivered = stop_delivered(lock(&self.backend).as_ref());
+        if delivered {
+            self.stop_requested.store(false, Ordering::Release);
+        }
     }
 
     /// One blocking cycle: the key is chosen once here and then used by both the query and the
@@ -1380,6 +1425,8 @@ impl Worker {
     /// Approval changes are applied here so the worker always holds the latest host decision; a
     /// cycle is only forced by the test-only command.
     fn wait(&mut self, ms: u64) -> Woke {
+        // Never park on a pending cancellation: the actor gets it before this block.
+        self.deliver_stop();
         match self.control.recv_timeout(Duration::from_millis(ms.max(1))) {
             Ok(Command::Stop) => Woke::Stop,
             Ok(Command::Rotate(overlap)) => Woke::Rotate(overlap),
@@ -1434,6 +1481,14 @@ impl Worker {
 
 fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether the actor really has the stop: a closed or absent actor has nothing left to cancel.
+fn stop_delivered(backend: Option<&Arc<DhtBackend>>) -> bool {
+    match backend.map(|backend| backend.request_stop()) {
+        None | Some(Ok(())) | Some(Err(Error::Invalid("DHT_CLOSED"))) => true,
+        Some(Err(_)) => false,
+    }
 }
 
 fn prefix_of(address: SocketAddrV4) -> [u8; 3] {
@@ -1861,6 +1916,7 @@ mod wait_tests {
         let clock = Arc::new(AtomicU64::new(CLOCK_UNKNOWN));
         let permit_epoch = Arc::new(AtomicU64::new(1));
         let started = Instant::now();
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Outcome::default());
         let worker = Worker {
             secret: PathBuf::from("unused"),
@@ -1873,6 +1929,7 @@ mod wait_tests {
             backend: Arc::clone(&backend),
             allowed: Arc::clone(&allowed),
             stopping: Arc::clone(&stopping),
+            stop_requested: Arc::clone(&stop_requested),
             generation: Arc::clone(&generation),
             clock: Arc::clone(&clock),
             outcome,
@@ -1893,6 +1950,7 @@ mod wait_tests {
             backend,
             allowed,
             stopping,
+            stop_requested,
             generation,
             seeds: Vec::new(),
             admission: Admission::new(),
@@ -2226,7 +2284,7 @@ mod wait_tests {
             completion: Arc::clone(&completion),
         };
 
-        // A ten-millisecond budget, so the test never waits the public five seconds.
+        // A ten-millisecond budget, so the test never waits the public one.
         let expired = runtime.block_on(async { cleanup.wait_for(Duration::from_millis(10)).await });
         assert!(matches!(
             expired,
@@ -2289,5 +2347,43 @@ mod wait_tests {
                 .is_ok_and(|slot| slot.is_none())
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_cancellation_the_node_cannot_deliver_is_kept_for_the_worker() {
+        let (discovery, mut worker) = diagnostic_fixture();
+        // The slot is briefly borrowed by another reader: the request must be recorded, not lost.
+        let busy = lock(&discovery.backend);
+        discovery.request_stop();
+        assert!(
+            discovery
+                .stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        drop(busy);
+        // The worker's own turn is the delivery point. This fixture has no actor to cancel, so the
+        // request is settled instead of being retried forever.
+        worker.deliver_stop();
+        assert!(
+            !discovery
+                .stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn the_wait_budget_outlasts_the_bounded_close_chain() {
+        // The SDK's own drop join is private to `mainline`, so `DHT_DROP_JOIN_WAIT` restates it and
+        // this sum is the whole chain this crate can bound.
+        let chain = crate::connectivity::dht::CLOSE_TIMEOUT
+            .saturating_mul(2)
+            .saturating_add(Duration::from_millis(CLOSE_RETRY_MS))
+            .saturating_add(DHT_DROP_JOIN_WAIT);
+        // `>=` is the requirement; it is asserted as `>` because a budget exactly equal to the chain
+        // would still race its last millisecond.
+        assert!(
+            DiscoveryCleanup::WAIT_BUDGET > chain,
+            "the wait budget must outlast the product's own bounded close chain"
+        );
     }
 }

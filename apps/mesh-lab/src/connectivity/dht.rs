@@ -18,7 +18,10 @@ pub const MAX_RESULTS: usize = 64;
 /// Per-request UDP deadline handed to the DHT.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline of the close handshake; on expiry the owner is kept, never dropped.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// The cleanup budget of the discovery worker is derived from this value, so it is one component
+/// of that sum instead of a number repeated in another module.
+pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 type LookupPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
