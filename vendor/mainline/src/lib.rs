@@ -30,6 +30,14 @@ pub use rpc::{
 
 pub use ed25519_dalek::SigningKey;
 
+/// Decode one KRPC datagram through the same parser the socket uses for every received packet.
+///
+/// Exposed for out-of-tree fuzzing only; it adds no validation and changes no decoding.
+#[doc(hidden)]
+pub fn decode_krpc(bytes: &[u8]) -> Result<(), errors::DecodeMessageError> {
+    common::messages::Message::from_bytes(bytes).map(drop)
+}
+
 pub mod errors {
     //! Exported errors
     #[cfg(feature = "node")]
@@ -40,5 +48,6 @@ pub mod errors {
     pub use super::rpc::{ConcurrencyError, PutError, PutQueryError};
 
     pub use super::common::DecodeIdError;
+    pub use super::common::DecodeMessageError;
     pub use super::common::MutableError;
 }

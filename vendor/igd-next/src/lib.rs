@@ -37,6 +37,19 @@ pub use self::search::search_ipv6_firewall_gateway;
 pub mod aio;
 #[cfg(any(feature = "io_sync", feature = "aio_tokio"))]
 mod common;
+
+/// SSDP, device-description and SOAP response decoders exposed for out-of-tree fuzzing only.
+///
+/// These are the same parsers the gateway client calls on bytes received from a gateway; only
+/// the visibility is new, so validation, bounds and semantics are unchanged.
+#[cfg(any(feature = "io_sync", feature = "aio_tokio"))]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::common::parsing::{
+        parse_add_any_port_mapping_response, parse_device_urls, parse_get_external_ip_response,
+        parse_get_generic_port_mapping_entry, parse_response, parse_search_result,
+    };
+}
 #[cfg(any(feature = "io_sync", feature = "aio_tokio"))]
 mod errors;
 #[cfg(feature = "io_sync")]

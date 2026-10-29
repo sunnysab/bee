@@ -1,3 +1,7 @@
+// Upstream leaves these decoders undocumented; the crate-root `fuzzing` re-export makes them
+// exported API, so the crate-level `deny(missing_docs)` is relaxed for this module only.
+#![allow(missing_docs)]
+
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};

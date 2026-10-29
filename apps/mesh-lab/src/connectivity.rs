@@ -13,6 +13,27 @@ mod secret_tests;
 #[cfg(feature = "connectivity")]
 pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds};
 
+/// Protected discovery-record decoders exposed for out-of-tree fuzzing only; not a stable API.
+///
+/// Both are the functions the secret manager itself uses: no parsing, validation or IO is added
+/// here, so a fuzz finding is a finding in the shipped path.
+#[cfg(feature = "connectivity")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::secret;
+    use mesh_core::{NetworkId, Result};
+
+    /// Parses one `MDS1` record from `bytes`; a shorter or longer input is rejected.
+    pub fn decode_discovery_record(bytes: &[u8], network: NetworkId) -> Result<()> {
+        secret::read_record(&mut &bytes[..], network).map(drop)
+    }
+
+    /// Derives the 20-byte Mainline key from a raw secret; the key is never formatted.
+    pub fn derive_discovery_key(secret_bytes: &[u8; 32], network: NetworkId) -> [u8; 20] {
+        *secret::derive(secret_bytes, network).as_bytes()
+    }
+}
+
 #[cfg(feature = "connectivity-dht")]
 pub mod dht;
 #[cfg(all(test, feature = "connectivity-dht"))]

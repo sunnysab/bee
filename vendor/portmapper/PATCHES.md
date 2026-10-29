@@ -203,3 +203,15 @@ unshare --user --map-root-user --net sh -c \
   35 字节仍被拒绝、37/40/100 字节尾部不 panic 且结果与 36 字节一致）；修复前该用例以同一个
   `TryFromSliceError` panic 失败。
 - 上游状态：未提交上游（本目录是 crates.io 0.20.0 副本），升级时必须重新评估。
+
+## 增量：响应解码器的 fuzz 可见性入口
+
+动机：适配层的 PCP/NAT-PMP 响应解析位于私有 `protocol` 模块内，仓库外的 `fuzz/` 无法调用，
+导致既有 fuzz 覆盖率不含这两个线上解码路径。
+
+- `src/pcp.rs`：新增 `#[doc(hidden)] pub use protocol::Response as PcpResponse`。
+- `src/nat_pmp.rs`：新增 `#[doc(hidden)] pub use protocol::Response as NatPmpResponse`。
+- `src/lib.rs`：新增 `#[doc(hidden)] pub mod wire { ... }` 聚合上述两处导出。
+
+只加导出与 `#[doc(hidden)]` 标记，`protocol` 模块仍私有，解析函数、长度校验、错误类型和语义
+完全未改，也没有放宽任何校验。改动只服务 `fuzz/fuzz_targets/mapping_wire.rs`，不是稳定 API。

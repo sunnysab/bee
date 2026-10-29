@@ -125,3 +125,18 @@ skip 逻辑。
 - `vendor/portmapper` 改为 `path = "../igd-next"` 并复用该绑定类型；`portmapper` 侧的改动与其
   验证状态以该目录自己的 `PATCHES.md` 为准，本轮未在此重新跑测试。
 
+
+## 增量：SSDP/SOAP 解码器的 fuzz 可见性入口
+
+动机：网关响应解析（SSDP 搜索响应、设备描述、IGD SOAP 响应）在私有 `common::parsing` 中，
+仓库外的 `fuzz/` 无法调用，既有 fuzz 覆盖不含这条线上解析路径。
+
+- `src/lib.rs`：新增 `#[doc(hidden)] pub mod fuzzing`，转出 `parse_search_result`、
+  `parse_device_urls`、`parse_response`、`parse_get_external_ip_response`、
+  `parse_add_any_port_mapping_response`、`parse_get_generic_port_mapping_entry`；
+  仅 `io_sync`/`aio_tokio` 任一开启时存在。
+- `src/common/parsing.rs`：仅加模块级 `#![allow(missing_docs)]`（上游未给这些函数写文档，
+  现在它们被导出为公开 API 会触发 crate 级 `deny(missing_docs)`）。没有改写任何解析逻辑。
+
+`common` 仍是私有模块；解析、长度上限、XML 深度上限和错误类型均未改。该入口只服务
+`fuzz/fuzz_targets/mapping_wire.rs`，不是稳定 API。

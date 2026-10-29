@@ -81,6 +81,16 @@ mod util;
 
 pub use binding::GatewayBinding;
 pub use mapping::{MappingInfo, MappingProtocol};
+
+/// Wire response decoders exposed for out-of-tree fuzzing only; not a stable API.
+///
+/// These are the same decoders the PCP and NAT-PMP clients hand received datagrams to; only the
+/// visibility is new, so validation and semantics are unchanged.
+#[doc(hidden)]
+pub mod wire {
+    pub use crate::nat_pmp::NatPmpResponse;
+    pub use crate::pcp::PcpResponse;
+}
 mod defaults {
     use std::time::Duration;
 

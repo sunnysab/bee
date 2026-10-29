@@ -385,3 +385,15 @@ cargo test --locked
 - Mesh 运行时：**尚未接入**。根 workspace 已 `exclude` 本包，目前 Mesh 尚无 mainline 依赖；后续 D3 才将经审核的包作为可选依赖接入。
 - 退出条件：一旦上游发布等价能力（例如官方提供显式的 client-only / 禁止自适应升级的配置），
   删除本目录，恢复对上游 crate 的普通依赖，并移除本文件。
+
+## 增量：KRPC 解码的 fuzz 可见性入口
+
+动机：socket 收到的每个 KRPC 数据报都经 `Message::from_bytes` 解析（含 peer/node 记录），
+但它是 crate 私有类型上的方法，仓库外的 `fuzz/` 无法调用，既有 fuzz 覆盖不含该路径。
+
+- `src/lib.rs`：新增 `#[doc(hidden)] pub fn decode_krpc(&[u8]) -> Result<(), errors::DecodeMessageError>`，
+  只调用既有 `common::messages::Message::from_bytes` 并丢弃结果。
+- `src/lib.rs`：`errors` 模块新增 `pub use super::common::DecodeMessageError`，让调用方能命名错误。
+
+不新增解析、不改校验、不改 socket 行为；复用同一解析函数，因此 fuzz 命中即为线上路径的问题。
+该入口仅服务 `fuzz/fuzz_targets/dht_record.rs`，不是稳定 API。

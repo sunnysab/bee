@@ -19,6 +19,10 @@ use crate::{
 
 mod protocol;
 
+/// Wire response decoder exposed for out-of-tree fuzzing only; not a stable API.
+#[doc(hidden)]
+pub use protocol::Response as PcpResponse;
+
 /// Use the recommended port mapping lifetime for PMP, which is 2 hours. See
 /// <https://datatracker.ietf.org/doc/html/rfc6886#section-3.3>
 const MAPPING_REQUESTED_LIFETIME_SECONDS: u32 = 60 * 60;

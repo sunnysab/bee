@@ -12,6 +12,24 @@ libfuzzer-sys = "0.4.13"
 mesh-wire = { path = "../crates/mesh-wire" }
 mesh-core = { path = "../crates/mesh-core" }
 mesh-path = { path = "../crates/mesh-path" }
+mesh-lab = { path = "../apps/mesh-lab", features = ["connectivity-dht"] }
+mainline = { path = "../vendor/mainline", default-features = false, features = ["async"] }
+portmapper = { path = "../vendor/portmapper" }
+igd-next = { path = "../vendor/igd-next", default-features = false, features = ["aio_tokio"] }
+
+[[bin]]
+name = "mapping_wire"
+path = "fuzz_targets/mapping_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht_record"
+path = "fuzz_targets/dht_record.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "management"
