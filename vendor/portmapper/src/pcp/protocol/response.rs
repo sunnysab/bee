@@ -304,4 +304,27 @@ mod tests {
         let encoded = response.encode();
         assert_eq!(response, Response::decode(&encoded).unwrap());
     }
+
+    /// A gateway may append RFC 6887 options after the opcode data; those bytes are ignored and
+    /// must not be read as part of the fixed-size fields.
+    #[test]
+    fn test_decode_map_response_with_trailing_options() {
+        use crate::pcp::protocol::opcode_data::MapData;
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(42);
+        let response = Response::random(Opcode::Map, &mut rng);
+        let encoded = response.encode();
+        let exact = Response::MIN_SIZE + MapData::ENCODED_SIZE;
+        assert_eq!(encoded.len(), exact);
+        assert_eq!(Response::decode(&encoded).unwrap(), response);
+
+        // One byte short of the opcode data is still refused, never decoded with defaults.
+        assert!(Response::decode(&encoded[..exact - 1]).is_err());
+
+        for trailing in [vec![0u8], vec![1, 4, 0, 0], vec![0xAA; 64]] {
+            let mut extended = encoded.clone();
+            extended.extend_from_slice(&trailing);
+            assert_eq!(Response::decode(&extended).unwrap(), response);
+        }
+    }
 }

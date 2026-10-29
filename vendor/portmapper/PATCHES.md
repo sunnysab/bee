@@ -188,3 +188,18 @@ unshare --user --map-root-user --net sh -c \
 - 原始日志/JSON、源码及二进制 pin 见 `docs/evidence/connectivity/portmapper-bound/`。这是实际 Mesh socket 的库适配组件，不是守护进程自动启用、完整 Mesh 数据传输、M8 策略或公网可达验收；两个公共许可仍 false。
 - PCP 的受控真实网关映射已运行，单元级 nonce/续租/释放仍保留原 byte-level stub；UPnP Unknown 分支只做规则级用例与静态接线复核，完整故障矩阵由 D5 执行。
 - 正在释放旧代映射时收到 stop 可能接近 5s 上限，超时返回错误；请求已被网关应用但响应丢失时，无法承诺发现/释放未知外部租约。
+
+## 修复：PCP Map 响应带尾部 options 时的 panic
+
+- 缺陷：`src/pcp/protocol/opcode_data.rs` 的 `MapData::decode` 只检查 `buf.len() < Self::ENCODED_SIZE`（36），
+  却用 `buf[20..].try_into::<[u8; 16]>().expect("buffer size was verified")` 读取最后 16 字节；opcode 数据
+  超过 36 字节时该转换必然失败并 panic，而不是返回 `InvalidOpcodeData`。
+- 影响：RFC 6887 允许 opcode 数据后追加 options，正常网关响应即可触发；能向映射客户端 UDP 端口发包的
+  任意对端也能用“合法 Map 响应尾部多一个字节”触发。收到该数据报即 panic，属于拒绝服务，不是内存破坏/UB。
+- 发现：`fuzz/fuzz_targets/mapping_wire.rs` 在 ASan 构建下命中，最小输入 61 字节（60 字节合法 Map 响应 +
+  1 个尾部字节），backtrace 与复现命令见该 lane 的报告。
+- 修复：改为 `buf[20..Self::ENCODED_SIZE]`。仍要求至少 36 字节，尾部 options 照旧被忽略，拒绝语义未放宽。
+- 回归：`src/pcp/protocol/response.rs` 新增 `test_decode_map_response_with_trailing_options`（36 字节正常解码、
+  35 字节仍被拒绝、37/40/100 字节尾部不 panic 且结果与 36 字节一致）；修复前该用例以同一个
+  `TryFromSliceError` panic 失败。
+- 上游状态：未提交上游（本目录是 crates.io 0.20.0 副本），升级时必须重新评估。

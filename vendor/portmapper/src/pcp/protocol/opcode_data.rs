@@ -92,7 +92,10 @@ impl MapData {
         let external_port_bytes = buf[18..20].try_into().expect("slice has the right size");
         let external_port = u16::from_be_bytes(external_port_bytes);
 
-        let external_addr_bytes: [u8; 16] = buf[20..].try_into().expect("buffer size was verified");
+        // RFC 6887 allows options after the opcode data, so the buffer may be longer here.
+        let external_addr_bytes: [u8; 16] = buf[20..Self::ENCODED_SIZE]
+            .try_into()
+            .expect("slice has the right size");
         let external_address = Ipv6Addr::from(external_addr_bytes);
 
         Ok(MapData {
