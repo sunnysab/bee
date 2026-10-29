@@ -217,7 +217,12 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io, net::TcpListener};
+    use std::{
+        io,
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn failed_renewal_removes_proxy_and_releases_listener() -> io::Result<()> {
@@ -239,7 +244,27 @@ mod tests {
         renew_proxy(entry, backend_addr);
 
         assert!(!proxies.contains_key(&key));
-        let replacement = tcp::Proxy::start(TcpListener::bind(address)?, Default::default())?;
+        // `Proxy::cancel` only aborts its tasks and never joins them, so the accept task's
+        // listener descriptor is closed at a later scheduler point; rebinding must wait for
+        // that release, but only for a bounded time.
+        const REBIND_WAIT: Duration = Duration::from_secs(1);
+        const REBIND_STEP: Duration = Duration::from_millis(10);
+        let deadline = Instant::now() + REBIND_WAIT;
+        let released = loop {
+            match TcpListener::bind(address) {
+                Ok(listener) => break listener,
+                // Only a still-closing descriptor is retried; every other fault fails here.
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    thread::sleep(REBIND_STEP);
+                }
+                Err(error) => {
+                    panic!("listener {address} was not released within {REBIND_WAIT:?}: {error}")
+                }
+            }
+        };
+        let replacement = tcp::Proxy::start(released, Default::default())?;
         mapping::renew(&replacement, backend_addr).unwrap();
         proxies.insert(key, replacement);
         assert!(proxies.contains_key(&key));
