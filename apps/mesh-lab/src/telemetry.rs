@@ -1,8 +1,9 @@
 //! M8-04 fixed-shape local telemetry (ADR M8): bounded counters, gauges, drop classes, claim
 //! phases and fixed-bucket histograms behind relaxed atomics, plus an immutable snapshot.
 //!
-//! Every label is one of four closed enums, so no Node, Path, Session, Op, token, Cookie,
-//! Ticket or payload ever becomes a metric label and cardinality is fixed by construction.
+//! Every label is one of six closed enums, so no Node, Path, Session, Op, token, Cookie,
+//! Ticket, address, DiscoveryKey or secret ever becomes a metric label and cardinality is fixed
+//! by construction.
 //! Recording is a local collection switch only: turning it off stops writes in this module and
 //! never touches the Node/Path safety budgets or the accounting `Node::Stats` already keeps.
 //! It also never resets accumulated history, so re-enabling continues from the old totals.
@@ -31,10 +32,23 @@ pub enum Counter {
     ReplayRejects,
     PunchStarted,
     PunchSucceeded,
+    PortMappingAttempts,
+    PortMappingSuccess,
+    PortMappingRenewSuccess,
+    PortMappingGatewayChanged,
+    PortMappingConflicts,
+    DhtLookupAttempts,
+    DhtAnnounceAttempts,
+    DhtAnnounceSuccess,
+    DhtBootstrapFailures,
+    DiscoveryCandidatesRejected,
+    DiscoveryCandidatesAuthenticated,
+    CandidateToPathSuccess,
+    DialTimeouts,
 }
 
 impl Counter {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 31] = [
         Self::PacketsSent,
         Self::BytesSent,
         Self::PacketsReceived,
@@ -53,6 +67,19 @@ impl Counter {
         Self::ReplayRejects,
         Self::PunchStarted,
         Self::PunchSucceeded,
+        Self::PortMappingAttempts,
+        Self::PortMappingSuccess,
+        Self::PortMappingRenewSuccess,
+        Self::PortMappingGatewayChanged,
+        Self::PortMappingConflicts,
+        Self::DhtLookupAttempts,
+        Self::DhtAnnounceAttempts,
+        Self::DhtAnnounceSuccess,
+        Self::DhtBootstrapFailures,
+        Self::DiscoveryCandidatesRejected,
+        Self::DiscoveryCandidatesAuthenticated,
+        Self::CandidateToPathSuccess,
+        Self::DialTimeouts,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -76,6 +103,21 @@ impl Counter {
             Self::ReplayRejects => "mesh_replay_rejects_total",
             Self::PunchStarted => "mesh_rebind_probe_started_total",
             Self::PunchSucceeded => "mesh_rebind_probe_succeeded_total",
+            Self::PortMappingAttempts => "mesh_port_mapping_attempts_total",
+            Self::PortMappingSuccess => "mesh_port_mapping_success_total",
+            Self::PortMappingRenewSuccess => "mesh_port_mapping_renew_success_total",
+            Self::PortMappingGatewayChanged => "mesh_port_mapping_gateway_changed_total",
+            Self::PortMappingConflicts => "mesh_port_mapping_conflicts_total",
+            Self::DhtLookupAttempts => "mesh_dht_lookup_attempts_total",
+            Self::DhtAnnounceAttempts => "mesh_dht_announce_attempts_total",
+            Self::DhtAnnounceSuccess => "mesh_dht_announce_success_total",
+            Self::DhtBootstrapFailures => "mesh_dht_bootstrap_failures_total",
+            Self::DiscoveryCandidatesRejected => "mesh_discovery_candidates_rejected_total",
+            Self::DiscoveryCandidatesAuthenticated => {
+                "mesh_discovery_candidates_authenticated_total"
+            }
+            Self::CandidateToPathSuccess => "mesh_candidate_to_path_success_total",
+            Self::DialTimeouts => "mesh_dial_timeouts_total",
         }
     }
 }
@@ -94,10 +136,12 @@ pub enum Gauge {
     SyncPending,
     SyncLagSeconds,
     GuestLeases,
+    PortMappingActive,
+    PortMappingVerified,
 }
 
 impl Gauge {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Neighbors,
         Self::Routes,
         Self::Pending,
@@ -108,6 +152,8 @@ impl Gauge {
         Self::SyncPending,
         Self::SyncLagSeconds,
         Self::GuestLeases,
+        Self::PortMappingActive,
+        Self::PortMappingVerified,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -123,6 +169,8 @@ impl Gauge {
             Self::SyncPending => "mesh_sync_pending",
             Self::SyncLagSeconds => "mesh_sync_lag_seconds",
             Self::GuestLeases => "mesh_guest_leases",
+            Self::PortMappingActive => "mesh_port_mapping_active",
+            Self::PortMappingVerified => "mesh_port_mapping_verified",
         }
     }
 }
@@ -210,6 +258,102 @@ impl DropReason {
     }
 }
 
+/// Why one `enable_port_mapping` request was refused. The exact error code stays out of the
+/// label, so the closed set below is the whole cardinality of the series.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MappingFailure {
+    /// Lab scope, HopAuth or TCP-only precondition.
+    Scope,
+    /// Management policy is absent, denied, pending or unavailable.
+    Policy,
+    /// The caller's binding does not name this Node's single IPv4 socket.
+    Binding,
+    /// The backend client, the slot lifecycle or the local generation.
+    Backend,
+    /// A refusal this module does not know, including a lost membership.
+    Other,
+}
+
+impl MappingFailure {
+    pub const ALL: [Self; 5] = [
+        Self::Scope,
+        Self::Policy,
+        Self::Binding,
+        Self::Backend,
+        Self::Other,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Classifies the stable codes `enable_port_mapping` returns without keeping the string.
+    pub fn classify(code: &str) -> Self {
+        match code {
+            "PORT_MAPPING_NATIVE_UNSUPPORTED"
+            | "PORT_MAPPING_REQUIRES_HOP_AUTH"
+            | "PORT_MAPPING_TCP_ONLY_UNSUPPORTED"
+            | "PORT_MAPPING_SCOPE_DENIED" => Self::Scope,
+            "PORT_MAPPING_POLICY_PENDING"
+            | "PORT_MAPPING_POLICY_DENIED"
+            | "PORT_MAPPING_POLICY_UNAVAILABLE"
+            | "PORT_MAPPING_POLICY_UNKNOWN" => Self::Policy,
+            "PORT_MAPPING_BAD_BINDING"
+            | "PORT_MAPPING_BINDING_MISMATCH"
+            | "PORT_MAPPING_BAD_PORT"
+            | "PORT_MAPPING_SOCKET_AMBIGUOUS" => Self::Binding,
+            "PORT_MAPPING_CLIENT_FAILED"
+            | "PORT_MAPPING_ALREADY_ACTIVE"
+            | "PORT_MAPPING_CLEANUP_PENDING"
+            | "PORT_MAPPING_GENERATION_EXHAUSTED" => Self::Backend,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Scope => "scope",
+            Self::Policy => "policy",
+            Self::Binding => "binding",
+            Self::Backend => "backend",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Result-count bucket of one completed DHT lookup: `0`, `1..=8`, `9..=32`, `33..=64`.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupSize {
+    Empty,
+    UpTo8,
+    UpTo32,
+    UpTo64,
+}
+
+impl LookupSize {
+    pub const ALL: [Self; 4] = [Self::Empty, Self::UpTo8, Self::UpTo32, Self::UpTo64];
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// One bucket per count; anything above 64 lands in the last bucket, because the DHT accepts
+    /// at most 64 results per lookup.
+    pub fn of(count: usize) -> Self {
+        match count {
+            0 => Self::Empty,
+            1..=8 => Self::UpTo8,
+            9..=32 => Self::UpTo32,
+            _ => Self::UpTo64,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::UpTo8 => "1_8",
+            Self::UpTo32 => "9_32",
+            Self::UpTo64 => "33_64",
+        }
+    }
+}
+
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistogramKind {
@@ -290,6 +434,10 @@ pub struct Snapshot {
     pub counters: [u64; Counter::COUNT],
     pub gauges: [u64; Gauge::COUNT],
     pub drops: [u64; DropReason::COUNT],
+    /// One bucket per closed [`MappingFailure`] reason.
+    pub mapping_failures: [u64; MappingFailure::COUNT],
+    /// One bucket per completed DHT lookup size.
+    pub lookup_results: [u64; LookupSize::COUNT],
     pub claims: [u64; 8],
     pub histograms: [HistogramSnapshot; HistogramKind::COUNT],
     /// Udp4, Udp6, Tcp4, Tcp6.
@@ -345,6 +493,8 @@ pub struct Registry {
     counters: [AtomicU64; Counter::COUNT],
     gauges: [AtomicU64; Gauge::COUNT],
     drops: [AtomicU64; DropReason::COUNT],
+    mapping_failures: [AtomicU64; MappingFailure::COUNT],
+    lookup_results: [AtomicU64; LookupSize::COUNT],
     claims: [AtomicU64; 8],
     histograms: [Histogram; HistogramKind::COUNT],
     transports: [TransportTotals; TRANSPORTS],
@@ -362,6 +512,8 @@ impl Registry {
             counters: std::array::from_fn(|_| AtomicU64::new(0)),
             gauges: std::array::from_fn(|_| AtomicU64::new(0)),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
+            mapping_failures: std::array::from_fn(|_| AtomicU64::new(0)),
+            lookup_results: std::array::from_fn(|_| AtomicU64::new(0)),
             claims: std::array::from_fn(|_| AtomicU64::new(0)),
             histograms: std::array::from_fn(|_| Histogram::default()),
             transports: std::array::from_fn(|_| TransportTotals::default()),
@@ -414,6 +566,24 @@ impl Registry {
             DropReason::Replay => self.add(Counter::ReplayRejects, 1),
             _ => {}
         }
+    }
+
+    /// Count one refused mapping enable by class; the code itself is never stored.
+    pub fn record_mapping_failure(&self, code: &str) {
+        if !self.enabled() {
+            return;
+        }
+        let class = MappingFailure::classify(code);
+        saturating_add(&self.mapping_failures[class as usize], 1);
+    }
+
+    /// Count one completed lookup in its result-count bucket.
+    pub fn record_lookup_result(&self, count: usize) {
+        if !self.enabled() {
+            return;
+        }
+        let size = LookupSize::of(count);
+        saturating_add(&self.lookup_results[size as usize], 1);
     }
 
     /// One sample per observation: count, sum and exactly one fixed bucket.
@@ -490,6 +660,10 @@ impl Registry {
             counters: std::array::from_fn(|i| self.counters[i].load(Ordering::Relaxed)),
             gauges: std::array::from_fn(|i| self.gauges[i].load(Ordering::Relaxed)),
             drops: std::array::from_fn(|i| self.drops[i].load(Ordering::Relaxed)),
+            mapping_failures: std::array::from_fn(|i| {
+                self.mapping_failures[i].load(Ordering::Relaxed)
+            }),
+            lookup_results: std::array::from_fn(|i| self.lookup_results[i].load(Ordering::Relaxed)),
             claims: std::array::from_fn(|i| self.claims[i].load(Ordering::Relaxed)),
             histograms: std::array::from_fn(|i| self.histograms[i].snapshot()),
             transports: std::array::from_fn(|i| self.transports[i].snapshot()),

@@ -59,6 +59,17 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
         .neighbor_epoch(target)
         .ok_or(Error::Invalid("DISCOVERED_NEIGHBOR_NOT_AUTHENTICATED"))?;
     assert_eq!(nodes[1].neighbor_epoch(nodes[0].id()), Some(epoch));
+    // The real chain is counted: the discovered tuple was authenticated once, and it produced an
+    // installed Hop epoch, which is the candidate-to-path success of this Node.
+    let counters = nodes[0].statistics_snapshot(WALL, 0);
+    assert_eq!(
+        counters.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],
+        1
+    );
+    assert_eq!(
+        counters.counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        1
+    );
     assert!(nodes[0].neighbors[&target].configured.is_empty());
     assert_eq!(nodes[0].endpoint(target, 0, None)?, address);
     // The authenticated install path publishes the control route, not the discovered entry.

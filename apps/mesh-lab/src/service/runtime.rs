@@ -974,7 +974,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     },
                     "statistics"=>{
                         keys(&v,&["op"])?;
-                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
+                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
                     },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
@@ -1655,6 +1655,13 @@ mod tests {
         let expired_at = 5_000 + crate::HALF_OPEN_TTL_MS;
         assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 1);
         assert_eq!(lab.nodes[1].resources().handshakes, 0);
+        // The expired dial is one timeout in the fixed-shape registry, and only that one.
+        assert_eq!(
+            lab.nodes[1]
+                .statistics_snapshot(crate::experiment::WALL, expired_at)
+                .counters[crate::telemetry::Counter::DialTimeouts as usize],
+            1
+        );
         assert_eq!(lab.nodes[1].expire_initial_handshakes(expired_at), 0);
     }
 

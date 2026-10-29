@@ -294,6 +294,10 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
         "an approved tuple was never announced: {:?}",
         nodes[0].stats.last_drop
     );
+    // The real PUT of the worker is one attempt and one success, counted where it happened.
+    let counters = nodes[0].statistics_snapshot(crate::experiment::WALL, 0);
+    assert!(counters.counters[crate::telemetry::Counter::DhtAnnounceAttempts as usize] >= 1);
+    assert!(counters.counters[crate::telemetry::Counter::DhtAnnounceSuccess as usize] >= 1);
     // The announcement carries the mesh tuple, never the DHT socket of the worker itself.
     let dht = nodes[0]
         .discovery_local_addr()

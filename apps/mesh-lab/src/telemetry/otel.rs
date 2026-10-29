@@ -6,19 +6,20 @@
 //!
 //! Every instrument is an observable instrument whose callback reads one immutable
 //! [`Snapshot`]: the fixed counters, the fixed gauges, the eight drop reasons, the eight claim
-//! states, the four transports and the two local histograms. No Node, IP, Path, Session, Op,
-//! Token, endpoint or header value ever becomes an attribute, and the collection thread takes no
-//! Node lock, reads no file, probes no system interface and opens no connection of its own.
+//! states, the five mapping failure reasons, the four lookup buckets, the four transports and the
+//! two local histograms. No Node, IP, Path, Session, Op, Token, endpoint or header value ever
+//! becomes an attribute, and the collection thread takes no Node lock, reads no file, probes no
+//! system interface and opens no connection of its own.
 //!
-//! Bounds: 40 instruments, with at most nine attribute values each, are fixed at startup, so
+//! Bounds: 57 instruments, with at most nine attribute values each, are fixed at startup, so
 //! the SDK pipeline cardinality cannot grow with traffic, peers or paths. The single
 //! periodic-reader thread is the only queue and it exports the current snapshot once per
 //! interval; a refused or slow Collector therefore costs one bounded HTTP attempt per cycle and
 //! never accumulates a backlog.
 
 use crate::telemetry::{
-    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, Registry, Snapshot,
-    TransportSnapshot,
+    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure,
+    Registry, Snapshot, TransportSnapshot,
 };
 use opentelemetry::{KeyValue, metrics::MeterProvider};
 use opentelemetry_otlp::{MetricExporter, RetryPolicy, WithExportConfig, WithHttpConfig};
@@ -115,6 +116,32 @@ impl Exporter {
                     observer.observe(
                         snapshot.drops[index],
                         &[KeyValue::new("reason", reason.name())],
+                    );
+                }
+            })
+            .build();
+        let mapping = source.clone();
+        meter
+            .u64_observable_counter("mesh_port_mapping_failures_total")
+            .with_callback(move |observer| {
+                let snapshot = mapping.snapshot();
+                for (index, reason) in MappingFailure::ALL.iter().enumerate() {
+                    observer.observe(
+                        snapshot.mapping_failures[index],
+                        &[KeyValue::new("reason", reason.name())],
+                    );
+                }
+            })
+            .build();
+        let lookups = source.clone();
+        meter
+            .u64_observable_counter("mesh_dht_lookup_results_total")
+            .with_callback(move |observer| {
+                let snapshot = lookups.snapshot();
+                for (index, size) in LookupSize::ALL.iter().enumerate() {
+                    observer.observe(
+                        snapshot.lookup_results[index],
+                        &[KeyValue::new("bucket", size.name())],
                     );
                 }
             })
@@ -301,8 +328,12 @@ fn bucket_labels() -> Vec<KeyValue> {
 
 /// Instrument count of one exporter; a new fixed dimension must revisit this total.
 #[cfg(test)]
-const INSTRUMENTS: usize =
-    Counter::COUNT + Gauge::COUNT + 1 + 1 + TRANSPORT_FIELDS.len() + 3 * HistogramKind::COUNT;
+const INSTRUMENTS: usize = Counter::COUNT
+    + Gauge::COUNT
+    // One each for the drop reasons, claim states, mapping failures and lookup buckets.
+    + 4
+    + TRANSPORT_FIELDS.len()
+    + 3 * HistogramKind::COUNT;
 
 #[cfg(test)]
 mod tests;

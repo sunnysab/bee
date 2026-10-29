@@ -142,3 +142,67 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
     export.join().unwrap();
     collector.join().unwrap();
 }
+
+/// A refused Collector must not reach the mapping slot either: the exporter only ever reads a
+/// snapshot, while the mapping tick writes into the same registry with one relaxed atomic add.
+#[cfg(all(feature = "otel", feature = "connectivity-mapping"))]
+#[test]
+fn a_failed_collector_does_not_stop_port_mapping() {
+    use crate::connectivity::mapping::tests::{
+        announced, binding, injected_watch, lab, test_runtime,
+    };
+    use crate::telemetry::Gauge;
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        time::Duration,
+    };
+    let runtime = test_runtime();
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    let SocketAddr::V4(local) = node.addresses().unwrap()[0] else {
+        panic!("an IPv4 socket was bound")
+    };
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_millis(2_000));
+    node.enable_port_mapping(binding(*local.ip()), runtime.handle())
+        .expect("enabled");
+    let answer = injected_watch(&mut node, &runtime);
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).expect("poll");
+    assert_eq!(
+        node.port_mapping_observation().expect("published").external,
+        external
+    );
+
+    // Bind and immediately drop, so the Collector port refuses instead of answering.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let mut exporter = super::otel::Exporter::start(node.statistics_registry(), &endpoint).unwrap();
+    assert!(
+        exporter.flush().is_err(),
+        "a refused Collector stays an error, not a panic"
+    );
+
+    // A real renewal after the refused export is still published, and its counters still move.
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 1_600).expect("poll");
+    assert_eq!(
+        node.port_mapping_observation()
+            .expect("renewed")
+            .observed_ms,
+        1_600
+    );
+    let snapshot = node.statistics_snapshot(WALL, 1_600);
+    assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(snapshot.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        snapshot.counters[Counter::PortMappingRenewSuccess as usize],
+        1
+    );
+    assert_eq!(snapshot.gauges[Gauge::PortMappingActive as usize], 1);
+    assert_eq!(snapshot.gauges[Gauge::PortMappingVerified as usize], 0);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+    let _ = exporter.shutdown();
+}

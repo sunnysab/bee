@@ -574,6 +574,20 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
         "the worker lookup never authenticated the seed: {:?}",
         nodes[0].stats.last_drop
     );
+    // The worker's real query is counted, and the answer that carried the peer lands in one of the
+    // fixed non-empty size buckets.
+    let counters = nodes[0].statistics_snapshot(WALL, 0);
+    assert!(
+        counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] >= 1,
+        "a real lookup attempt is never invisible"
+    );
+    assert!(
+        counters.lookup_results[crate::telemetry::LookupSize::UpTo8 as usize..]
+            .iter()
+            .sum::<u64>()
+            >= 1,
+        "a lookup that returned the announced peer is counted in a non-empty bucket"
+    );
     // Authentication never configures the discovered tuple.
     assert!(nodes[0].neighbors[&b_id].configured.is_empty());
 

@@ -234,7 +234,7 @@ impl PortMapping {
     /// its generation can be read as current again. Only a new watch notification is a new fact:
     /// re-reading the same value neither republishes nor extends anything, while a renewal that
     /// keeps the external port still counts as one.
-    fn refresh(&mut self, now: u64, since: u64) {
+    fn refresh(&mut self, metrics: &crate::telemetry::Registry, now: u64, since: u64) {
         if !self.binding_current() {
             self.observation = None;
             self.discard();
@@ -278,6 +278,10 @@ impl PortMapping {
                     // Seen only after the window it was granted could have ended: no fact at all.
                     None
                 } else if let Some(revision) = self.observation_revision.checked_add(1) {
+                    if self.observation_revision > 0 {
+                        // A second answer of this slot is a renewal of the same leased tuple.
+                        metrics.add(crate::telemetry::Counter::PortMappingRenewSuccess, 1);
+                    }
                     self.observation_revision = revision;
                     Some(MappingObservation {
                         generation: self.generation,
@@ -296,7 +300,13 @@ impl PortMapping {
                     None
                 }
             }
-            _ => None,
+            Some(_) => {
+                // The backend answered for a local tuple other than the mapped one, so the answer
+                // contradicts this slot instead of belonging to it.
+                metrics.add(crate::telemetry::Counter::PortMappingConflicts, 1);
+                None
+            }
+            None => None,
         };
     }
 }
@@ -315,6 +325,25 @@ impl Node {
     /// slot inherits this Node's latest logical time, so a value that waited out the enable is bounded
     /// by that earlier time instead of being dated as fresh by the first tick.
     pub fn enable_port_mapping(
+        &mut self,
+        binding: GatewayBinding,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        self.telemetry
+            .add(crate::telemetry::Counter::PortMappingAttempts, 1);
+        let result = self.enable_port_mapping_gated(binding, handle);
+        match &result {
+            Ok(()) => self
+                .telemetry
+                .add(crate::telemetry::Counter::PortMappingSuccess, 1),
+            Err(Error::Invalid(code)) => self.telemetry.record_mapping_failure(code),
+            Err(_) => self.telemetry.record_mapping_failure(""),
+        }
+        result
+    }
+
+    /// The gates and the client of [`Self::enable_port_mapping`], which counts the outcome once.
+    fn enable_port_mapping_gated(
         &mut self,
         binding: GatewayBinding,
         handle: &tokio::runtime::Handle,
@@ -540,6 +569,9 @@ impl Node {
         }
         let kernel = state.client.as_ref().expect("owned client").binding_state();
         if kernel.revision != state.binding_revision {
+            // The trusted egress behind this slot moved: the old binding revision cannot be reused.
+            self.telemetry
+                .add(crate::telemetry::Counter::PortMappingGatewayChanged, 1);
             #[cfg(feature = "connectivity-dht")]
             self.discovery_revoke_announcement();
             let state = self.port_mapping.as_mut().expect("checked");
@@ -590,7 +622,7 @@ impl Node {
                 let state = self.port_mapping.as_mut().expect("checked");
                 state.confirmed = Some(member_expires);
                 state.published = true;
-                state.refresh(now, since);
+                state.refresh(&self.telemetry, now, since);
             }
             // Nothing is confirmed right now, so no observation and no publication survives. The
             // lease stays with the backend only while the previous allow still covers this

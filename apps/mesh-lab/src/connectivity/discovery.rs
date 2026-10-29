@@ -713,6 +713,7 @@ impl Discovery {
         network: NetworkId,
         scope: mesh_core::transport::NetScope,
         runtime: &tokio::runtime::Handle,
+        telemetry: Arc<crate::telemetry::Registry>,
     ) -> Self {
         let (control, receiver) = mpsc::sync_channel(CONTROL_QUEUE);
         let results = Arc::new(Mutex::new(None));
@@ -747,6 +748,7 @@ impl Discovery {
             rotation_deadline: None,
             approval: None,
             permit_epoch: Arc::clone(&permit_epoch),
+            telemetry,
             #[cfg(all(test, feature = "connectivity-mapping"))]
             forced: false,
             #[cfg(test)]
@@ -1116,6 +1118,8 @@ struct Worker {
     /// The latest host decision; `None` means this cycle announces nothing at all.
     approval: Option<Approval>,
     permit_epoch: Arc<AtomicU64>,
+    /// The Node's fixed-shape registry; every write here is one relaxed atomic add.
+    telemetry: Arc<crate::telemetry::Registry>,
     /// Test-only: run the next loop iteration as if the period had elapsed.
     #[cfg(all(test, feature = "connectivity-mapping"))]
     forced: bool,
@@ -1209,6 +1213,10 @@ impl Worker {
                         open = true;
                     }
                     Err(_) => {
+                        // A DHT actor that neither binds nor reaches a bootstrap router is one
+                        // failed bootstrap round, reported and retried after `RETRY_MS`.
+                        self.telemetry
+                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish(Vec::new(), Some("DISCOVERY_DHT_OPEN_FAILED"));
                         match self.wait(RETRY_MS) {
                             Woke::Stop | Woke::Gone => return self.close(),
@@ -1295,13 +1303,22 @@ impl Worker {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_DHT_CLOSED"));
             return;
         };
-        let found = match backend.lookup(key) {
+        // One query really handed to the actor.
+        self.telemetry
+            .add(crate::telemetry::Counter::DhtLookupAttempts, 1);
+        let found: std::result::Result<Vec<SocketAddrV4>, &'static str> = match backend.lookup(key)
+        {
             Ok(peers) => Ok(peers.into_iter().take(MAX_HINTS).collect()),
             Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
             Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
             Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
             Err(_) => Err("DISCOVERY_LOOKUP_FAILED"),
         };
+        if let Ok(peers) = &found {
+            // The accepted count of a query that really returned, independent of the batch it may
+            // or may not end up in.
+            self.telemetry.record_lookup_result(peers.len());
+        }
         // A query that overlapped a withdrawal, a restore or any other generation change is void:
         // its addresses must not be re-stamped with the newer generation.
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
@@ -1406,7 +1423,13 @@ impl Worker {
                     }
                 }
         });
+        self.telemetry
+            .add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
         let outcome = backend.announce_guarded(key.bytes, approval.external, Some(guard));
+        if outcome.is_ok() {
+            self.telemetry
+                .add(crate::telemetry::Counter::DhtAnnounceSuccess, 1);
+        }
         // A record that really left this Node stays counted even if the generation moved meanwhile;
         // an already published BEP5 record cannot be retracted, and claiming otherwise would lie.
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
@@ -1625,7 +1648,14 @@ impl Node {
         let local = self.validate_discovery_start(&config, &self.trust)?;
         let network = self.trust.network;
         let scope = self.scope;
-        self.discovery = Some(Discovery::start(config, local, network, scope, runtime));
+        self.discovery = Some(Discovery::start(
+            config,
+            local,
+            network,
+            scope,
+            runtime,
+            self.telemetry.clone(),
+        ));
         Ok(())
     }
 
@@ -1810,11 +1840,18 @@ impl Node {
                                     | Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
                                     | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
                                     }
-                                    Err(error) if discovery.report() => {
-                                        self.stats.control_errors += 1;
-                                        self.record_drop(error);
+                                    Err(error) => {
+                                        // A published pair the Node really refused, counted once
+                                        // per attempt while the diagnosis below stays deduplicated.
+                                        self.telemetry.add(
+                                            crate::telemetry::Counter::DiscoveryCandidatesRejected,
+                                            1,
+                                        );
+                                        if discovery.report() {
+                                            self.stats.control_errors += 1;
+                                            self.record_drop(error);
+                                        }
                                     }
-                                    Err(_) => {}
                                 }
                             }
                         }
@@ -1973,6 +2010,7 @@ mod wait_tests {
             rotation_deadline: None,
             approval: None,
             permit_epoch: Arc::clone(&permit_epoch),
+            telemetry: Arc::new(crate::telemetry::Registry::default()),
             #[cfg(feature = "connectivity-mapping")]
             forced: false,
             empty_result_barrier: None,
@@ -2216,6 +2254,12 @@ mod wait_tests {
                 .drop_reasons
                 .get("DISCOVERED_NEIGHBOR_CROSS_PEER"),
             Some(&1)
+        );
+        // The counter follows every real refusal, not the once-per-batch diagnosis above.
+        assert!(
+            node.statistics_snapshot(WALL, 0).counters
+                [crate::telemetry::Counter::DiscoveryCandidatesRejected as usize]
+                >= 1
         );
         assert!(node.handshakes.is_empty());
         assert!(node.neighbor_epoch(b.id()).is_none());

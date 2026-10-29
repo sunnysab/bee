@@ -9,6 +9,7 @@ use super::*;
 use crate::{
     ManagementView, Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
+    telemetry::{Counter, Gauge, MappingFailure},
 };
 use mesh_core::{
     identity::{Identity, Trust, network_id},
@@ -36,7 +37,7 @@ pub(crate) fn test_runtime() -> tokio::runtime::Runtime {
 }
 
 /// A HopAuth lab Node with `binds` already bound, as every other fixture does.
-fn lab(binds: &[SocketAddr]) -> Node {
+pub(crate) fn lab(binds: &[SocketAddr]) -> Node {
     let identity = Identity::generate().expect("identity");
     let mut trust = Trust::new(network_id(&identity.public()));
     trust.add(identity.public(), false, true);
@@ -232,6 +233,14 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
         Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))
     ));
     assert!(dual.port_mapping.is_none());
+    // A refused enable is one attempt without a success, in the binding bucket of the reasons.
+    let refused = dual.statistics_snapshot(WALL, 0);
+    assert_eq!(refused.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(refused.counters[Counter::PortMappingSuccess as usize], 0);
+    assert_eq!(
+        refused.mapping_failures[MappingFailure::Binding as usize],
+        1
+    );
 }
 
 #[test]
@@ -646,6 +655,20 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     let first = node.port_mapping_observation().expect("published");
     assert_eq!(first.observed_ms, 0, "a reported lease bounds the answer");
     assert_eq!(first.validation_deadline_ms, 2_000);
+    // The first answer is an enable that worked, not a renewal of an earlier one.
+    let counters = node.statistics_snapshot(WALL, 0);
+    assert_eq!(counters.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(counters.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        counters.counters[Counter::PortMappingRenewSuccess as usize],
+        0
+    );
+    assert_eq!(counters.gauges[Gauge::PortMappingActive as usize], 1);
+    assert_eq!(
+        counters.gauges[Gauge::PortMappingVerified as usize],
+        0,
+        "an answer is never a reachability proof"
+    );
 
     // A poll inside the window re-reads the same value: neither the answer nor its deadline moves.
     node.poll(WALL, 1_500).expect("poll");
@@ -660,6 +683,11 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     let renewed = node.port_mapping_observation().expect("renewed");
     assert_eq!(renewed.observed_ms, 1_600);
     assert_eq!(renewed.validation_deadline_ms, 3_500);
+    // Only the real second answer is a renewal: the poll in between was not one.
+    assert_eq!(
+        node.statistics_snapshot(WALL, 1_600).counters[Counter::PortMappingRenewSuccess as usize],
+        1
+    );
 
     // Past the lease the answer is withdrawn and the value is never republished.
     node.poll(WALL, 3_499).expect("poll");

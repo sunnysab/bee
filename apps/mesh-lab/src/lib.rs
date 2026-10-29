@@ -994,6 +994,18 @@ impl Node {
         {
             return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
         }
+        if n.dynamic
+            && !n
+                .validated
+                .contains_key(&(endpoint.socket, endpoint.address))
+        {
+            // The first proof of a tuple of a discovered (not operator-configured) Neighbor: a
+            // lookup result really answered the Cookie/signature chain for its trusted seed.
+            self.telemetry.add(
+                crate::telemetry::Counter::DiscoveryCandidatesAuthenticated,
+                1,
+            );
+        }
         *deadline = (*deadline).max(until);
         n.validated
             .insert((endpoint.socket, endpoint.address), until);
@@ -2184,6 +2196,9 @@ impl Node {
             return 0;
         }
         let count = expired.len();
+        // This caller's own deadline: one dial that never answered, exactly like the tick's expiry.
+        self.telemetry
+            .add(crate::telemetry::Counter::DialTimeouts, count as u64);
         self.discard_initial_handshakes(&expired);
         count
     }
@@ -4439,6 +4454,16 @@ impl Node {
                             (e.origin, *epoch),
                             h.neighbor.expect("verified neighbor payload"),
                         );
+                        if self
+                            .neighbors
+                            .get(&e.origin)
+                            .is_some_and(|neighbor| neighbor.dynamic)
+                        {
+                            // The discovered address produced an installed Hop epoch, so the
+                            // candidate is a real path now instead of an untrusted tuple.
+                            self.telemetry
+                                .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
+                        }
                         // A retired Hop epoch cannot authorize a candidate or a cached probe, but
                         // the new key never re-validates an endpoint: reachability stays proven by
                         // the existing tuple until a fresh challenge succeeds.
@@ -4522,8 +4547,13 @@ impl Node {
             .map(|(id, _)| *id)
             .collect();
         for id in dead {
-            if let Some(h) = self.handshakes.remove(&id)
-                && h.mode == Mode::EndToEnd
+            let Some(h) = self.handshakes.remove(&id) else {
+                continue;
+            };
+            // One half-open dial that reached its own deadline instead of a mutual READY.
+            self.telemetry
+                .add(crate::telemetry::Counter::DialTimeouts, 1);
+            if h.mode == Mode::EndToEnd
                 && let Some(epoch) = h.expected_epoch
             {
                 self.sessions.remove(&(h.peer, epoch));

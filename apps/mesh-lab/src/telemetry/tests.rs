@@ -56,6 +56,20 @@ fn enum_indices_and_names_are_fixed() {
     assert!(BOUNDS_US.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(CLAIM_STATES.len(), 8);
     assert_eq!(CLAIM_STATES.iter().collect::<BTreeSet<_>>().len(), 8);
+    assert_eq!(MappingFailure::COUNT, MappingFailure::ALL.len());
+    assert_eq!(LookupSize::COUNT, LookupSize::ALL.len());
+    for (index, reason) in MappingFailure::ALL.into_iter().enumerate() {
+        assert_eq!(reason as usize, index);
+        assert!(
+            names.insert(reason.name()),
+            "reused label {}",
+            reason.name()
+        );
+    }
+    for (index, size) in LookupSize::ALL.into_iter().enumerate() {
+        assert_eq!(size as usize, index);
+        assert!(names.insert(size.name()), "reused label {}", size.name());
+    }
     assert!(std::mem::size_of::<Registry>() <= MEMORY_BOUND);
     assert!(std::mem::size_of::<Snapshot>() <= MEMORY_BOUND);
 }
@@ -201,6 +215,53 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
         DropReason::classify("M8_QUEUED_ACCESS_REJECTED"),
         DropReason::Unauthorized
     );
+}
+
+#[test]
+fn mapping_failures_and_lookup_sizes_are_closed_buckets() {
+    let registry = Registry::new(true);
+    for code in [
+        "PORT_MAPPING_SCOPE_DENIED",
+        "PORT_MAPPING_REQUIRES_HOP_AUTH",
+        "PORT_MAPPING_POLICY_DENIED",
+        "PORT_MAPPING_POLICY_UNKNOWN",
+        "PORT_MAPPING_BINDING_MISMATCH",
+        "PORT_MAPPING_SOCKET_AMBIGUOUS",
+        "PORT_MAPPING_CLIENT_FAILED",
+        "PORT_MAPPING_ALREADY_ACTIVE",
+    ] {
+        registry.record_mapping_failure(code);
+    }
+    // An unknown or empty code is one fixed class, never a label of its own.
+    registry.record_mapping_failure("NOT_A_MEMBER");
+    registry.record_mapping_failure("");
+    for count in [0, 1, 8, 9, 32, 33, 64, 65] {
+        registry.record_lookup_result(count);
+    }
+
+    let snapshot = registry.snapshot(0, 0);
+    assert_eq!(snapshot.mapping_failures[MappingFailure::Scope as usize], 2);
+    assert_eq!(
+        snapshot.mapping_failures[MappingFailure::Policy as usize],
+        2
+    );
+    assert_eq!(
+        snapshot.mapping_failures[MappingFailure::Binding as usize],
+        2
+    );
+    assert_eq!(
+        snapshot.mapping_failures[MappingFailure::Backend as usize],
+        2
+    );
+    assert_eq!(snapshot.mapping_failures[MappingFailure::Other as usize], 2);
+    assert_eq!(snapshot.mapping_failures.iter().sum::<u64>(), 10);
+
+    assert_eq!(snapshot.lookup_results[LookupSize::Empty as usize], 1);
+    assert_eq!(snapshot.lookup_results[LookupSize::UpTo8 as usize], 2);
+    assert_eq!(snapshot.lookup_results[LookupSize::UpTo32 as usize], 2);
+    // 33, 64 and the capped 65 share the last bucket.
+    assert_eq!(snapshot.lookup_results[LookupSize::UpTo64 as usize], 3);
+    assert_eq!(snapshot.lookup_results.iter().sum::<u64>(), 8);
 }
 
 #[test]

@@ -47,6 +47,20 @@ impl Node {
             .set_counter(Counter::PunchStarted, self.stats.rebind_probes);
         self.telemetry
             .set_counter(Counter::PunchSucceeded, self.stats.rebind_commits);
+        // A mapping is active only while a publishable answer of this slot exists, and verified only
+        // by an inbound authenticated path of that generation; an answer alone proves neither.
+        #[cfg(feature = "connectivity-mapping")]
+        {
+            let observation = self.port_mapping_observation();
+            self.telemetry
+                .set(Gauge::PortMappingActive, u64::from(observation.is_some()));
+            self.telemetry.set(
+                Gauge::PortMappingVerified,
+                u64::from(observation.is_some_and(|answer| {
+                    answer.reachable == crate::connectivity::mapping::Reachability::Verified
+                })),
+            );
+        }
         #[cfg(target_os = "linux")]
         {
             let (pending, leases, claims, committed) = self.management_statistics(wall);
