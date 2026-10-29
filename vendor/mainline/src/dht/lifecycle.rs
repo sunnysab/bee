@@ -171,6 +171,11 @@ impl Shutdown {
         self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// Whether a stop was already requested; work queued after it would never be handled.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
     /// The id of the thread running this actor.
     #[cfg(test)]
     pub(crate) fn thread_id(&self) -> ThreadId {
@@ -299,6 +304,17 @@ fn run_actor(
     }
 
     actor.shutdown();
+
+    // A request that never reached a round still owns the response channel its caller blocks on.
+    // Left to the last `Dht` handle, a stopped actor would keep that caller blocked for good.
+    while let Ok(message) = work.try_recv() {
+        reject(message, false);
+    }
+
+    while let Ok(message) = control.try_recv() {
+        // Every control message answers on its own channel; dropping it reports `Closed`.
+        drop(message);
+    }
 }
 
 /// Silences the events of one actor thread without touching the process-wide collector.

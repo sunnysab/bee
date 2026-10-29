@@ -791,6 +791,12 @@ impl Dht {
 
     /// Queue a work message, reporting the refusal to the caller.
     pub(crate) fn try_send_work(&self, message: ActorMessage) -> Result<(), RequestError> {
+        // Work accepted after the stop would never be handled: its caller would block on a response
+        // channel the actor no longer owns, so it is refused instead of queued.
+        if self.shutdown.is_stopping() {
+            drop(message);
+            return Err(RequestError::Closed);
+        }
         match self.work.try_send(message) {
             Ok(()) => Ok(()),
             Err(flume::TrySendError::Full(_)) => Err(RequestError::Busy),

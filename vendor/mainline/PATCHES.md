@@ -320,6 +320,50 @@ cargo test --locked
 - 单个 strict 查询仍可占满较多 socket inflight 预算；actor 阶段的准入只限制“条目数”，没有按协议类型分配预算。
 - `Rpc::request` 这个公开的 legacy 入口仍会返回未登记的 tid（文档已写明），crate 内已无调用者。
 
+## 第四笔补丁（本阶段）：停止后受理的工作消息排空
+
+### 缺陷
+
+`run_actor`（`src/dht/lifecycle.rs`）退出时只调 `Actor::shutdown()`，它清的是**已受理**查询的
+`get_senders`/`put_senders`；工作队列里还没被任何一轮取走的消息无人清理。同时 `try_send_work`
+（`src/dht.rs`）不读停止标志，停止之后仍会把新 GET 排进队列。
+
+### 影响
+
+停止后（或停止前一瞬）受理的 GET 永远结束不了：它的响应通道由该消息持有，而 flume 0.12 的队列内容
+随共享块存活、不随 `recv` 侧关闭而 drop，队列又被任意存活的 `Dht` handle 保活。于是阻塞的
+`GetIterator` 永不返回，调用方线程卡在“读 peer 流”里，退出流程（以及任何 join/关闭预算）跟着超时；
+产品侧无法自救，`GetIterator` 没有超时入口，deadline 在 crate 内部。
+
+### 修复（两处，缺一不可）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/dht/lifecycle.rs` | 新增 `Shutdown::is_stopping()`；`run_actor` 在 `actor.shutdown()` 之后排空两个队列：work 逐条 `reject(message, false)`（回复 `Closed`），control 直接 drop（各自的响应通道随之关闭）。 |
+| `src/dht.rs` | `try_send_work` 在停止标志置位后拒绝新工作：`drop(message)` + `RequestError::Closed`。 |
+
+只做第一处会漏掉“停止前一瞬已入队”的那条；只做第二处会漏掉“排空之后到 receiver drop 之间”的窗口。
+排空只回答“不会被处理”，不伪造成功：GET 的 `PeersStatus` 是 `Closed`，PUT 是 `Cancelled`（沿用第二笔的语义）。
+`send`（deprecated 的 legacy 入口）仍是上游语义，未改。
+
+### 新增测试
+
+`src/dht/client_tests.rs::actor_bound_stop_refuses_later_work_and_drains_what_was_queued`：只用 loopback、
+空 bootstrap，无网络。用既有 `ControlMessage::Stall` 关掉工作受理，使一条 `try_get_peers` 先被受理再停住，
+随后 `request_stop()`。断言三点：停止后的 `try_get_peers` 返回 `Closed`；停止前入队的那条 `PeersStatus`
+在 2s 内回复 `Closed`；其 peer 流在 2s 内自行结束（不阻塞）。反证：撤掉两处修复，用例在第一条断言失败
+（0.10s）；只保留 `try_send_work` 的守卫（不做排空），用例在 peer 流/状态断言处失败（2.05s）。
+
+### 验证
+
+- `cargo test`（本包）：**140 passed / 0 failed**，doc-test 4 passed / 2 ignored。
+- `cargo test -p mesh-lab --lib --features connectivity-dht,connectivity-mapping,isolated-kernel-fixture connectivity::dht`：**4 passed / 0 failed**。
+- 现场定位与 5/5 复现记录：`docs/evidence/connectivity/dht-close-instrumented/001/`。
+
+### 上游状态
+
+未提交。上游 8.0.1 没有等价行为；这是产品侧的阻塞缺陷，无法在下游绕过。
+
 ## 已知限制
 
 - 升级路径由单调时钟驱动。测试通过回溯刷新时间验证真实维护路径；若平台无法表示回溯后的 `Instant`，用例明确失败，不静默跳过。
@@ -327,8 +371,8 @@ cargo test --locked
 
 ## 状态
 
-- 第一笔补丁（client-only 开关）、第二笔补丁（查询/缓存/传输硬限额）与第三笔补丁（actor/RPC/PUT/取消/退出）
-  都只存在于本仓库的 vendored 副本中。
+- 第一笔补丁（client-only 开关）、第二笔补丁（查询/缓存/传输硬限额）、第三笔补丁（actor/RPC/PUT/取消/退出）
+  与第四笔补丁（停止后队列排空）都只存在于本仓库的 vendored 副本中。
 - 上游 PR：**尚未提交**。
 - 编译与测试：第一笔补丁的 8 个新用例、独立 loopback-only 网络 namespace 中的全部 92 个库测试、
   `cargo clippy --all-targets --all-features --locked --offline -- -D warnings` 此前均已通过，

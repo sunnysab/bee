@@ -541,6 +541,48 @@ fn actor_bound_safe_api_after_shutdown_reports_errors() {
 }
 
 #[test]
+fn actor_bound_stop_refuses_later_work_and_drains_what_was_queued() {
+    let dht = strict_isolated_client();
+
+    // Keep the work intake closed, so the request below is accepted and then never handled: the
+    // queue of a stopped actor keeps its messages alive instead of dropping them.
+    stall(&dht);
+
+    let (peers, status) = dht
+        .try_get_peers(Id::random())
+        .expect("a running actor must accept the request");
+
+    dht.shutdown.request_stop();
+
+    // Stop already requested: queueing would hand out a response channel nobody can answer.
+    assert!(
+        matches!(dht.try_get_peers(Id::random()), Err(RequestError::Closed)),
+        "work accepted after the stop must be refused, not queued"
+    );
+
+    // The request queued before the stop is rejected, so its caller cannot block for good.
+    assert!(
+        matches!(
+            status_within(status, Duration::from_secs(2)),
+            Some(Err(RequestError::Closed))
+        ),
+        "a request queued before the stop must be rejected"
+    );
+
+    let (sender, receiver) = flume::bounded(1);
+
+    thread::spawn(move || {
+        let _ = sender.send(peers.count());
+    });
+
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(2)),
+        Ok(0),
+        "the peer stream of a rejected request must end instead of blocking"
+    );
+}
+
+#[test]
 fn actor_bound_shutdown_releases_the_socket() {
     let dht = strict_isolated_client();
     let port = dht.try_info().expect("running actor").local_addr().port();
