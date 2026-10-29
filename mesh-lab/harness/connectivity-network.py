@@ -490,6 +490,12 @@ def routes(case):
         # Only the DHT destination leaves through the second egress; Mesh keeps the one default.
         plan.append(('client', ['ip', 'route', 'add', DHT_WITNESS + '/32', 'via', SECOND_GW,
                                 'dev', 'veth-dht-a', 'src', CLIENT]))
+        # The carrier must send the conntrack-DNATed reply back into the client namespace: the
+        # client LAN is not a segment it is attached to, so without this route every DHT answer is
+        # dropped after DNAT and the testnet can never vote on the requester address.
+        plan.append(('carrier', ['ip', 'route', 'add',
+                                 str(ipaddress.ip_interface(CLIENT + '/29').network),
+                                 'via', SECOND, 'dev', 'veth-dht-b']))
     return plan
 
 
@@ -873,6 +879,12 @@ def plan_shape(case):
     elif case == 'dht-wan-mismatch':
         require(any(argv[2:6] == ['add', DHT_WITNESS + '/32', 'via', SECOND_GW]
                     for _, argv in planned), 'PLAN_DHT_ROUTE')
+        # Without this return route the DNATed replies die on the carrier's own forward hook, so
+        # the DHT could never answer and the case could only ever see an unknown WAN.
+        require(any(role == 'carrier'
+                    and argv[2:6] == ['add', str(ipaddress.ip_interface(CLIENT + '/29').network),
+                                      'via', SECOND]
+                    for role, argv in planned), 'PLAN_DHT_RETURN_ROUTE')
         require('masquerade' in rules, 'PLAN_CARRIER_RULES')
         require(not any(roles == {'router1', 'witness'} for roles in role_pairs), 'PLAN_BYPASS_LINK')
     else:

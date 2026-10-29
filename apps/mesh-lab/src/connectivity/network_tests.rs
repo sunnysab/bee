@@ -1012,9 +1012,39 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         // One monotonic case clock: the waits below only ever move the Node clock forward.
         let mut now = 0u64;
         let measured = (|| -> Result<()> {
-            let _observed = backend.lookup(key)?;
+            // The announce gate compares the mapping against the address the SDK learned from
+            // completed responses, and one vote is already an answer. A lookup that ends before
+            // its responders answer therefore votes nothing, and every later refusal can only be
+            // `DHT_WAN_UNKNOWN`. So the lookup is repeated inside the existing discovery budget
+            // until a real vote exists, and the announce never runs ahead of it.
+            //
+            // `shortcut:` a single pass is not enough and there is no vote-count getter in this
+            // API, so `test_wan_observed` is the only signal; upgrade when the backend exposes the
+            // learned address itself.
+            let started = Instant::now();
+            let mut attempts = 0u32;
+            let mut wan_observed = false;
+            while !wan_observed && started.elapsed() < DISCOVERY_WAIT {
+                backend.lookup(key)?;
+                attempts += 1;
+                wan_observed = backend.test_wan_observed()?;
+            }
             // Side evidence only: it says whether the SDK learned a public address, never which one.
-            facts["dht_wan_observed"] = json!(backend.test_wan_observed().ok());
+            facts["dht_wan_observed"] = json!(wan_observed);
+            facts["dht_wan_lookup_attempts"] = json!(attempts);
+            // Without a vote the refusal cannot be a mismatch, so this case fails here with the
+            // attempt count instead of announcing against an address it never learned.
+            if !wan_observed {
+                println!(
+                    "NETWORK_DIAG {}",
+                    json!({
+                        "dht_wan_observed": wan_observed,
+                        "dht_wan_lookup_attempts": attempts,
+                        "dht_local": backend.local_addr().to_string(),
+                    })
+                );
+            }
+            require(wan_observed, "NETWORK_DHT_WAN_NOT_OBSERVED")?;
             nodes[0].enable_port_mapping(
                 GatewayBinding {
                     local_addr: CLIENT,
