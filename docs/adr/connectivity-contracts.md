@@ -106,7 +106,7 @@ Status: D0 CONTRACTS FROZEN（scoped）—— 契约与本阶段已限定冻结�
 
 `MappingObservation`、`Reachability`、`MappingProtocol`、`GatewayBinding`、`SetConnectivityPolicy`、`ConnectivityPolicyView`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`Snapshot`（私有）、`Admission`、`DiscoveryCleanup`、`UNKNOWN_LEASE_TTL_MS`、`HINT_TTL_MS`、`LOOKUP_PERIOD_MS`、`MAX_POLL_HINTS`、`MAX_POLL_SEEDS`、`MAX_CONTAINER`、`MAX_PREFIXES`、`CONTROL_QUEUE`、`DISCOVERY_OVERLAP_MS_MAX`；`mapping_allow` 直接使用 bool，不另设包装类型；错误码沿用 `M8_*` 与 `PORT_MAPPING_*`/`DISCOVERY_*`。`MappingObservation` 的其余字段以上表为准；不再保留 `DiscoveryHint`、`HintSource`、`ConnectivitySnapshot`、`ConnectivityCommand`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX` 这些没有对应代码的名字。
 
-已落地的首次认证入口为 `Node::begin_discovered_neighbor(peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId>`（Linux、feature `connectivity`、显式 lab scope）。仅已信任身份可创建零 deadline 的临时尝试；不写 `configured`，不提前发布 route、validated tuple、Hop key 或 Session，成功仍由既有 READY 安装路径完成。见[入口限定证据](../evidence/connectivity/discovered-neighbor/result.json)。双向同时发现与健康邻居重复发现的连通性角落另在修复，不扩大此处通过范围。
+已落地的首次认证入口为 `Node::begin_discovered_neighbor(peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId>`（Linux、feature `connectivity`、显式 lab scope）。仅已信任身份可创建零 deadline 的临时尝试；该尝试会先在 neighbor 表插入一个 `dynamic` 占位条目承载本次握手（未认证、受 `limits.neighbor` 与 `REBIND_MAX_ENDPOINTS` 上限约束、失败即回滚），占位本身不是授权事实：不写 `configured`，不提前发布 route、validated tuple、Hop key、Session、ACL 或管理权限，成功仍由既有 READY 安装路径完成。见[入口限定证据](../evidence/connectivity/discovered-neighbor/result.json)。双向同时发现与健康邻居重复发现的连通性角落另在修复，不扩大此处通过范围。
 
 ### C7 已闭环与剩余项（不得把局部验收写成完整 D0）
 

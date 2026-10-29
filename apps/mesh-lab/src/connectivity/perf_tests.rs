@@ -5,6 +5,7 @@
 mod network;
 use super::*;
 use crate::Limits;
+use crate::connectivity::mapping::Reachability;
 use mesh_core::membership::{Ticket, TicketClaims};
 use portmapper::GatewayBinding;
 use serde_json::{Value, json};
@@ -474,11 +475,20 @@ fn owned_mode() -> Result<()> {
                 observed.local == mesh_addr(&nodes[0])? && observed.binding.gateway_addr == GATEWAY,
                 "PERF_MAPPING_WRONG_SOCKET",
             )?;
+            // A mapped tuple is never a reachability proof, so the real field is asserted and
+            // emitted below instead of a literal that would pass without reading the observation.
+            require(
+                observed.reachable == Reachability::Unknown,
+                "PERF_MAPPING_UNEXPECTED_REACHABILITY",
+            )?;
         }
         let mapping_observation = nodes[0].port_mapping_observation().map(|observed| json!({
             "local":observed.local.to_string(), "external":observed.external.to_string(),
             "gateway":observed.binding.gateway_addr.to_string(), "observed_ms":observed.observed_ms,
-            "lease_ms":observed.lease.map(|lease| lease.as_millis() as u64), "reachability":"UNKNOWN",
+            "lease_ms":observed.lease.map(|lease| lease.as_millis() as u64),
+            // Upper-cased so the evidence token stays stable for existing readers; the value is
+            // the observation's own field and a new variant would surface here as a build change.
+            "reachability":format!("{:?}", observed.reachable).to_uppercase(),
         }));
         measurements["mapping_wait_ns"] = json!(mapping_ns);
         measurements["mapping_successes"] = json!(usize::from(mapping_ok));

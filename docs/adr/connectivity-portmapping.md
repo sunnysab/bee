@@ -93,7 +93,7 @@ integration 新增组合 feature 回归 `connectivity::join_tests::automatic_joi
 - PM-05、PM-06：CGNAT/网关变化不被计为 direct，不跨 WAN 复用。
 - 默认（feature off）构建的依赖树与行为不变；映射全失败时仅减少候选，不改变 UDP 直连/TCP/Relay/IPv6 用例与统计口径。
 - 关闭开关后推进若干 tick：映射尝试与续租计数不增，观测进入释放流程。
-- 关闭/撤销路径：`disable_port_mapping` 不借 `Node`，取消或超时保留 Client 与未完成标志；已停止的 client 不被重新启用，见[并行业务关闭证据](../evidence/connectivity/node-mapping-stop/result.json)。
+- 关闭/撤销路径：`disable_port_mapping` 不借 `Node`，取消或超时保留 Client 与未完成标志；已停止的 client 不被重新启用，见[并行业务关闭证据](../evidence/connectivity/node-mapping-stop/result.json)。该 Future 内部调用 `Client::shutdown()`，其 5s 上界来自 SDK 自带的 `SHUTDOWN_TIMEOUT`；超过后失败映射为 `PORT_MAPPING_SHUTDOWN_FAILED` 并保留 owner（slot 保持 disabled/unconfirmed，只能重建 Node 恢复）。限制：该错误路径目前没有可注入的断言测试（缺口），现有覆盖只到取消与成功两态。
 
 ## Risks
 
