@@ -62,6 +62,23 @@ const CLOSE_BUDGET_SLACK: Duration = Duration::from_secs(2);
 /// Worker clock before its first sample; a deadline is never converted with an unknown origin.
 const CLOCK_UNKNOWN: u64 = u64::MAX;
 
+/// Time one close-path step, so a close that outlives its budget is a measurement.
+///
+/// Silent in the product: only the mapping test build prints, because that is the only place the
+/// close chain is measured (see `docs/evidence/connectivity/dht-close-instrumented`).
+pub(super) fn timed<T>(label: &str, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let value = step();
+    close_trace(label, started.elapsed());
+    value
+}
+
+/// Report one close-path measurement of `timed`; disabled builds keep the call site free of `cfg`.
+pub(super) fn close_trace(_label: &str, _took: Duration) {
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    eprintln!("DHT_CLOSE_TRACE {} {}us", _label, _took.as_micros());
+}
+
 /// Automatic attempts allowed per (seed, address) and per address before a new batch is needed.
 const HINT_ATTEMPTS: u8 = 3;
 /// Total attempt records kept for the whole Node; a full table refuses, it never evicts.
@@ -611,6 +628,7 @@ impl DiscoveryCleanup {
 
     /// One absolute deadline for both the lock and the join.
     async fn wait_for(&self, budget: Duration) -> Result<()> {
+        let started = Instant::now();
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::Invalid("DISCOVERY_WAIT_NO_TIMER"));
         }
@@ -618,8 +636,12 @@ impl DiscoveryCleanup {
         let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await
         {
             Ok(slot) => slot,
-            Err(_) => return self.timed_out(),
+            Err(_) => {
+                close_trace("cleanup.wait.lock", started.elapsed());
+                return self.timed_out();
+            }
         };
+        close_trace("cleanup.wait.lock", started.elapsed());
         if slot.is_none() {
             // Nothing to join: the result was already settled.
             return self.completion.result();
@@ -628,6 +650,7 @@ impl DiscoveryCleanup {
             let worker = slot.as_mut().expect("checked above");
             tokio::time::timeout_at(deadline, worker).await
         };
+        close_trace("cleanup.wait.join", started.elapsed());
         match joined {
             Ok(joined) => {
                 // Only a real join frees the slot.
@@ -641,6 +664,7 @@ impl DiscoveryCleanup {
             // The handle stays in its slot: the task still owns the last close.
             Err(_) => return self.timed_out(),
         }
+        close_trace("cleanup.wait.total", started.elapsed());
         self.completion.result()
     }
 
@@ -773,12 +797,14 @@ impl Discovery {
 
     /// Signal every part of the worker; never waits and never joins.
     fn stop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        self.allowed.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.revoke();
-        let _ = self.control.try_send(Command::Stop);
-        self.request_stop();
+        timed("discovery.stop", || {
+            self.stopping.store(true, Ordering::Release);
+            self.allowed.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.revoke();
+            let _ = self.control.try_send(Command::Stop);
+            self.request_stop();
+        });
     }
 
     /// Invalidate synchronously; queue traffic is only a worker notification.
@@ -1110,9 +1136,10 @@ impl Worker {
     /// A panic must not skip the close: this blocking thread stays the last owner of the actor, so
     /// the SDK's blocking drop stays here, and the Node still receives an honest, unclean result.
     fn run(mut self) -> bool {
-        let clean =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work())).unwrap_or(false);
-        let reaped = self.close();
+        let clean = timed("worker.work", || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work())).unwrap_or(false)
+        });
+        let reaped = timed("worker.close", || self.close());
         let clean = clean && reaped;
         self.outcome.set(if clean {
             Outcome::CLEAN
@@ -1208,7 +1235,11 @@ impl Worker {
                 }
             }
             if now >= due {
-                self.cycle(secret.as_ref().expect("loaded"));
+                // A cycle is the only blocking step of the loop: its duration is the latency a stop
+                // can be seen with.
+                timed("worker.cycle", || {
+                    self.cycle(secret.as_ref().expect("loaded"))
+                });
                 due = self.now().saturating_add(LOOKUP_PERIOD_MS);
             }
             let wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
@@ -1460,13 +1491,15 @@ impl Worker {
             // An empty slot is not a success: a close that already failed stays failed.
             return self.clean;
         };
-        let mut closed = backend.close().is_ok();
+        let mut closed = timed("worker.close.attempt1", || backend.close()).is_ok();
         if !closed {
-            thread::sleep(Duration::from_millis(CLOSE_RETRY_MS));
-            closed = backend.close().is_ok();
+            timed("worker.close.retry_pause", || {
+                thread::sleep(Duration::from_millis(CLOSE_RETRY_MS))
+            });
+            closed = timed("worker.close.attempt2", || backend.close()).is_ok();
         }
         if closed {
-            drop(backend);
+            timed("worker.close.drop", || drop(backend));
             return self.clean;
         }
         // Not reclaimed, and it stays that way. Report it before the possibly unbounded SDK drop, so
@@ -1474,7 +1507,7 @@ impl Worker {
         // on the blocking thread, never on a Node thread.
         self.clean = false;
         self.publish(Vec::new(), Some("DISCOVERY_CLOSE_TIMEOUT"));
-        drop(backend);
+        timed("worker.close.drop_unclean", || drop(backend));
         self.clean
     }
 }

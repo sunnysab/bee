@@ -139,15 +139,21 @@ impl DhtBackend {
         }
 
         let mut found = Vec::new();
-        for batch in peers {
-            for peer in batch {
-                if found.len() < MAX_RESULTS && unicast(peer, self.scope) && !found.contains(&peer)
-                {
-                    found.push(peer);
+        // The two blocking halves are timed apart: a stream that never ends is a different defect
+        // from a status that never arrives.
+        super::discovery::timed("dht.lookup.peers_stream", || {
+            for batch in peers {
+                for peer in batch {
+                    if found.len() < MAX_RESULTS
+                        && unicast(peer, self.scope)
+                        && !found.contains(&peer)
+                    {
+                        found.push(peer);
+                    }
                 }
             }
-        }
-        status.recv().map_err(request_error)?;
+        });
+        super::discovery::timed("dht.lookup.status", || status.recv()).map_err(request_error)?;
 
         Ok(found)
     }
@@ -232,11 +238,16 @@ impl DhtBackend {
     pub fn close(&self) -> Result<()> {
         let client = match &*lock(&self.state) {
             State::Open(client) => Dht::clone(client),
-            State::Closed => return Ok(()),
+            State::Closed => {
+                super::discovery::close_trace("dht.close.already", Duration::ZERO);
+                return Ok(());
+            }
         };
 
         // A cheap channel clone, so a timeout cannot drop the last owner and join unbounded.
-        match client.shutdown_timeout(CLOSE_TIMEOUT) {
+        match super::discovery::timed("dht.close.shutdown_timeout", || {
+            client.shutdown_timeout(CLOSE_TIMEOUT)
+        }) {
             Ok(()) => {
                 *lock(&self.state) = State::Closed;
                 Ok(())

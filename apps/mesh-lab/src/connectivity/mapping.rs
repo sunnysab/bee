@@ -48,7 +48,7 @@ pub struct MappingObservation {
     pub protocol: Option<MappingProtocol>,
     /// Granted lease, `None` when the router did not report one.
     pub lease: Option<Duration>,
-    /// A mapping answer is not a reachability proof, so this type has no "reachable" value.
+    /// A mapping answer is not a reachability proof; only an inbound path of this generation is.
     pub reachable: Reachability,
     /// Local monotonic milliseconds at which this answer was actually observed.
     pub observed_ms: u64,
@@ -59,10 +59,18 @@ pub struct MappingObservation {
     pub validation_deadline_ms: u64,
 }
 
-/// Reachability of a mapping, which an observation never establishes.
+/// Reachability of a mapping, which only an inbound path on the mapped socket establishes.
+///
+/// An answer, a lease, a renewal, a publication, a STUN/DHT observation or DATA carried by a Relay
+/// are all indirect: this type never reads any of them as reachability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reachability {
+    /// Nothing proved it, including the ordinary case of a successfully answered mapping.
     Unknown,
+    /// A peer-initiated authenticated path really arrived at the mapped local socket of the
+    /// current generation ([`PortMapping::mark_inbound_verified`]), while that generation's answer
+    /// named an external tuple other than the local one.
+    Verified,
 }
 
 /// One bound client, its exact tuple and what it last published.
@@ -79,6 +87,8 @@ pub(crate) struct PortMapping {
     published: bool,
     /// A deactivated slot never republishes, and its stopped client is never revived.
     disabled: bool,
+    /// Inbound proof of the current generation only; [`Self::advance`] clears it.
+    verified: AtomicBool,
     /// Member term of the last durably confirmed allow, which bounds a suspended window.
     confirmed: Option<u64>,
     /// Set by the cleanup future only after the backend confirmed its stop. This slot owns its own
@@ -122,7 +132,31 @@ impl PortMapping {
         ))
     }
 
+    /// Records the only inbound proof this slot accepts: an authenticated path a peer initiated
+    /// really arrived at the mapped local socket of `generation`.
+    ///
+    /// A generation mismatch is ignored, so an arrival that outlived the slot it verified can never
+    /// verify a newer one. No gateway answer, lease, renewal, STUN, DHT or publication calls this.
+    pub(super) fn mark_inbound_verified(&self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.verified.store(true, Ordering::Release);
+        true
+    }
+
+    /// The reachability the current generation really holds.
+    fn reachability(&self) -> Reachability {
+        if self.verified.load(Ordering::Acquire) {
+            Reachability::Verified
+        } else {
+            Reachability::Unknown
+        }
+    }
+
     fn advance(&mut self) -> bool {
+        // The proof belongs to the generation that received it, never to the next one.
+        self.verified.store(false, Ordering::Release);
         match self
             .generation
             .checked_add(1)
@@ -230,6 +264,7 @@ impl PortMapping {
             self.observation = None;
             return;
         }
+        let reachable = self.reachability();
         self.observation = match latest.info {
             Some(info) if info.local == self.local => {
                 // A reported lease bounds the answer at the gateway's own deadline, an unknown one
@@ -252,7 +287,7 @@ impl PortMapping {
                         external: info.external,
                         protocol: Some(info.protocol),
                         lease: info.lease,
-                        reachable: Reachability::Unknown,
+                        reachable,
                         observed_ms: now,
                         validation_deadline_ms: deadline,
                     })
@@ -331,6 +366,7 @@ impl Node {
             generation,
             published: true,
             disabled: false,
+            verified: AtomicBool::new(false),
             confirmed: Some(member_expires),
             done: Arc::new(AtomicBool::new(false)),
             observation: None,
@@ -349,7 +385,46 @@ impl Node {
         if !state.published || !state.binding_current() {
             return None;
         }
-        state.observation.clone()
+        let mut observation = state.observation.clone()?;
+        // An inbound proof is a fact about the socket, not about the backend's last answer, so it
+        // is read here instead of waiting for a new answer to be published.
+        observation.reachable = state.reachability();
+        Some(observation)
+    }
+
+    /// Records one accepted inbound path as this Node's mapping proof.
+    ///
+    /// The caller passes the socket the authenticated frame really arrived on, so a path on any
+    /// other socket proves nothing here; the bound tuple is re-read rather than trusted, so a slot
+    /// whose socket already moved cannot inherit the proof. Only a peer-initiated authenticated
+    /// path calls this: a gateway answer, a lease renewal, STUN, DHT and a publication never do.
+    ///
+    /// `shortcut:` the guard is that the current answer really granted a tuple other than the local
+    /// one, which an injected or self tuple is not (a local peer then reaches that port directly);
+    /// a LAN peer dialling the local port of a genuine mapping still reads the same. Upgrade when
+    /// the socket can report the original destination of a forwarded datagram.
+    pub(crate) fn port_mapping_inbound_path(&self, socket: usize) {
+        let Some(state) = self.port_mapping.as_ref() else {
+            return;
+        };
+        let Some(granted) = state.observation.as_ref() else {
+            // No current answer means no external tuple to be reached at, so nothing to verify.
+            return;
+        };
+        if granted.external == state.local {
+            return;
+        }
+        let mapped = SocketAddr::V4(state.local);
+        if socket != state.socket
+            || self
+                .sockets
+                .get(socket)
+                .and_then(|bound| bound.local_addr().ok())
+                != Some(mapped)
+        {
+            return;
+        }
+        state.mark_inbound_verified(state.generation);
     }
 
     /// Requests the release of the mapping and returns an owned future that only waits for the

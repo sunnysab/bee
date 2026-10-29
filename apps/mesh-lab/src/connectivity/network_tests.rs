@@ -1,10 +1,10 @@
-//! D5 network matrix: three ordinary-lab cases over real kernel namespaces.
+//! D5 network matrix: ordinary-lab cases over real kernel namespaces.
 //!
 //! Every Node is a real `bind_member` Node bound inside an owned netns, the NAT hops are real
 //! kernel rules and the outside witness is a real Node. Nothing here is a public-network claim:
 //! the CGNAT-like case is two stateful kernel NAT hops, the DHT case is a private testnet reached
-//! through a second egress, and the IPv6 case is an on-link ULA. All three are `#[ignore]` and stay
-//! refused without the owner proof of [`guard`], so the module adds no production API.
+//! through a second egress, and the IPv6 case is an on-link ULA. Every case is `#[ignore]` and
+//! stays refused without the owner proof of [`guard`], so the module adds no production API.
 //!
 //! One process owns every netns: it enters the router/carrier/witness namespace only to create the
 //! sockets that must live there, then restores its own client namespace before any further test
@@ -763,6 +763,138 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
             "relay_session_count": nodes[1].session_count(),
             "session_epoch_unchanged": nodes[0].session_epoch(b_id) == epoch,
             "hop_epoch_unchanged": nodes[0].neighbor_epoch(r_id) == hop,
+        }))
+    })
+}
+
+/// Plan §5.1 `VERIFY_EXTERNAL` positive: an inbound authenticated path on the mapped socket is the
+/// only reachability proof, and it turns exactly that one mapping `Verified`.
+///
+/// The topology is the one the owning probe measured (`docs/evidence/connectivity/single-nat-probe/
+/// 001/probe.py`): router1 is a real home NAT with the pinned stock daemon installing the DNAT, the
+/// carrier is a pure L3 forwarder with no `inbound_drop`, and the witness sits outside. So the
+/// witness's dial to `WAN1:port` is carried to the client's real socket by the DNAT the gateway
+/// granted, and by nothing else.
+///
+/// The two facts this case exists to separate: a successful answer is still `Unknown`, and only the
+/// peer-initiated path that really arrived on the mapped socket makes it `Verified`. A Relay-carried
+/// Session, the answer itself, a lease and any publication are never accepted.
+#[test]
+#[ignore = "requires owned four-namespace single-NAT fixture"]
+fn owned_single_nat_witness_confirms_the_mapping_is_reachable() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("single-nat-witness", || {
+        // The client lives in this process's own namespace; the witness is outside the NAT.
+        let (a, a_ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let (w, w_ticket) = {
+            let _witness = owned.enter(&owned.witness)?;
+            member_at(&input, &scratch, &root, "witness", &[addr(WITNESS, PORT_W)])?
+        };
+        owned.confirmed()?;
+        let mut nodes = vec![a, w];
+        let (a_id, w_id) = (nodes[0].id(), nodes[1].id());
+        // Only the witness may originate here: the client never dials it in this case.
+        nodes[0].admit_member_ticket(w_ticket, WALL, 0)?;
+        nodes[1].admit_member_ticket(a_ticket, WALL, 0)?;
+        let mut now = 0u64;
+        nodes[0].enable_port_mapping(
+            GatewayBinding {
+                local_addr: CLIENT,
+                gateway_addr: GATEWAY,
+                interface: "veth-a".to_string(),
+            },
+            runtime.handle(),
+        )?;
+        wait_observation(&mut nodes, &runtime, &mut now)?;
+        let mapped = nodes[0]
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+        // MAPPED is not REACHABLE: the stock daemon's answer proves the gateway's own tuple only.
+        require(
+            mapped.local == SocketAddrV4::new(CLIENT, PORT_A)
+                && mapped.external.ip() == &WAN1
+                && mapped.external.port() != 0
+                && mapped.reachable == Reachability::Unknown,
+            "NETWORK_MAPPED_IS_NOT_REACHABLE",
+        )?;
+        let external = SocketAddr::V4(mapped.external);
+        let generation = mapped.generation;
+
+        // The outside witness dials the mapped WAN tuple. router1's DNAT is the only rule that can
+        // carry it to the client's real socket: the carrier forwards and never rewrites.
+        nodes[1].add_peer(a_id, vec![external])?;
+        nodes[1].begin_neighbor_on(a_id, 0, external, WALL, now)?;
+        let base = now;
+        let start = Instant::now();
+        let deadline = start + OBSERVATION_WAIT;
+        let hop_ready = |nodes: &[Node]| {
+            nodes[0].neighbor_epoch(w_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some()
+        };
+        while Instant::now() < deadline && !hop_ready(&nodes) {
+            now = advance(base, start);
+            pump(&mut nodes, now)?;
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        }
+        require(hop_ready(&nodes), "NETWORK_WITNESS_HOP_NOT_READY")?;
+        let hop = nodes[0].neighbor_epoch(w_id);
+        // The proof is the arrived path itself: the answer, its lease and the DHT publication that
+        // the same observation feeds are all still exactly as they were.
+        let verified = nodes[0]
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+        require(
+            verified.reachable == Reachability::Verified
+                && verified.external == mapped.external
+                && verified.local == mapped.local
+                && verified.lease == mapped.lease
+                && verified.generation == generation,
+            "NETWORK_INBOUND_PATH_NOT_VERIFIED",
+        )?;
+
+        // The authenticated path is a transport, not the claim: it carries a real Session and DATA
+        // into the mapped socket, which is what the witness measured on the wire.
+        session(&mut nodes, 1, 0, now)?;
+        let route = path(&mut nodes, &[1, 0], now)?;
+        let packet = ipv4(b"inbound single NAT data");
+        nodes[1].send_ip(route, &packet, 8, None, now)?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[0]
+                .receive_ip()
+                .is_some_and(|received| received.packet == packet),
+            "NETWORK_INBOUND_DATA",
+        )?;
+        let after = nodes[0]
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("NETWORK_MAPPING_NO_OBSERVATION"))?;
+        require(
+            after.reachable == Reachability::Verified
+                && after.external == mapped.external
+                && after.generation == generation
+                && nodes[0].neighbor_epoch(w_id) == hop
+                && nodes[0].session_epoch(w_id).is_some(),
+            "NETWORK_MAPPING_CHANGED_BY_DATA",
+        )?;
+        runtime.block_on(nodes[0].disable_port_mapping())?;
+        pump(&mut nodes, now)?;
+        require(
+            nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none(),
+            "NETWORK_MAPPING_CLEANUP",
+        )?;
+        Ok(json!({
+            "mapping_external": external.to_string(),
+            "mapping_reachability_before_inbound": "UNKNOWN",
+            "mapping_reachability_after_inbound": "VERIFIED",
+            "mapping_generation_unchanged": after.generation == generation,
+            "witness_hop_epoch": hop.is_some(),
+            "client_session_epoch": nodes[0].session_epoch(w_id).is_some(),
+            "inbound_data_delivered": true,
         }))
     })
 }

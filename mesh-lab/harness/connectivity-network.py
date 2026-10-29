@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D5 network matrix: five owned-namespace cases, one fresh lifecycle per case.
+"""D5 network matrix: six owned-namespace cases, one fresh lifecycle per case.
 
 Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
 a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public
@@ -33,6 +33,12 @@ network, a real carrier or a gate result. Published claims stay inside the owned
   port `0` over 1..65535 and logs one line per port, ~4.9 MiB per request — see `MAX_LOG`); it stays
   covered by the legacy mismatch evidence (`BOUND_GATEWAY_MAPPING_DEADLINE_EXCEEDED`,
   `PORT_MAPPING_BAD_BINDING`).
+- `single-nat-witness`: the double-NAT links and the same home NAT, but the carrier is a pure L3
+  forwarder: no `inbound_drop` counter and no SNAT, so router1's own DNAT (installed by the stock
+  daemon for a granted mapping) is the only rule that can carry the outside witness's dial to the
+  mapped inner tuple. The answer is still `Unknown`; only that arrived authenticated path turns the
+  mapping `Verified`, and the DATA it carries leaves the tuple, the lease and the generation as they
+  were. The topology is the one `docs/evidence/connectivity/single-nat-probe/001/probe.py` measured.
 
 Every namespace is entered through a descriptor this process holds (`nsenter --net=/proc/self/fd/N`),
 never through a PID, and every destination move is pinned to such a descriptor as well. Descriptors
@@ -74,12 +80,14 @@ TEST = 'connectivity::join_tests::perf::network::'
 OWNER = 'owned_network_owner'
 JOIN_CASE = 'hard-nat-no-rendezvous'
 REFUSED_CASE = 'refused-mapping'
+SINGLE_CASE = 'single-nat-witness'
 CASES = {
     'double-nat': 'owned_double_nat_witness_challenge_fails_while_relay_data_continues',
     'dht-wan-mismatch': 'owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put',
     'ipv6-active': 'owned_ipv6_transport_stays_active_across_a_real_mapping_cycle',
     JOIN_CASE: 'owned_hard_nat_without_reachable_rendezvous_fails_explicitly',
     REFUSED_CASE: 'owned_refused_mapping_leaves_relay_data_intact',
+    SINGLE_CASE: 'owned_single_nat_witness_confirms_the_mapping_is_reachable',
 }
 # The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
 # refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
@@ -114,9 +122,12 @@ JOIN_CASE_TIMEOUT = 24
 # The refused-mapping case reuses the double-NAT links without the witness challenge and spends one
 # mapping observation budget that never answers, so it needs no full slice either.
 REFUSED_CASE_TIMEOUT = 45
-# The outer wait covers every case slice plus the fixtures' own build: the five slices sum to 294 s,
-# which stays inside the 300 s bound this runner has always kept.
-OUTER_TIMEOUT = 296
+# The outer wait covers every case slice plus the fixtures' own build: the six slices sum to 369 s
+# (five unchanged 294 s + one full slice for `single-nat-witness`, which waits the same two bounded
+# observation windows as `double-nat`), so the outer wait moves to 380 s and its ceiling to 390 s.
+OUTER_TIMEOUT = 380
+# The outer wait may never become unbounded either: 65 s per case is the most a stuck matrix gets.
+OUTER_CEILING = 390
 HOLDER_LIFETIME = 120  # existing fixture default upper bound, unchanged
 # One log cap for every case, unchanged, and no case may provoke a *refused* MAP against the stock
 # daemon: the request's suggested external port is 0 (any), so stock walks 1..65535 and logs one
@@ -153,6 +164,7 @@ ROLES = {
     'ipv6-active': ('client', 'router1', 'witness'),
     JOIN_CASE: ('client', 'router1', 'carrier', 'witness'),
     REFUSED_CASE: ('client', 'router1', 'carrier', 'witness'),
+    SINGLE_CASE: ('client', 'router1', 'carrier', 'witness'),
 }
 
 
@@ -446,10 +458,10 @@ def links(case):
     proof reads back from `/proc/net/route`.
     """
     pairs = [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29'))]
-    if case in ('double-nat', 'refused-mapping', 'dht-wan-mismatch', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', 'dht-wan-mismatch', JOIN_CASE, SINGLE_CASE):
         pairs.append((('router1', 'veth-wan-a', WAN1 + '/30'),
                       ('carrier', 'veth-wan-b', CARRIER_IN + '/30')))
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
         pairs.append((('carrier', 'veth-out-a', OUTER + '/24'),
                       ('witness', 'veth-out-b', WITNESS + '/24')))
     elif case == 'dht-wan-mismatch':
@@ -479,11 +491,12 @@ def provisions(case):
 def routes(case):
     """Every route this runner adds, as (role, argv). Exactly one IPv4 default exists in total."""
     plan = [('client', ['ip', 'route', 'add', 'default', 'via', GATEWAY, 'dev', 'veth-a'])]
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
         # The pre-mapping Relay reaches the outside witness only through the carrier hop.
         plan.append(('router1', ['ip', 'route', 'add', '172.31.254.0/24', 'via', CARRIER_IN,
                                  'dev', 'veth-wan-a']))
-        # And the witness must route the mapped inner tuple into the carrier, which drops it.
+        # And the witness must route the mapped inner tuple into the carrier, which is where it is
+        # either dropped (`double-nat`) or carried on to router1's own DNAT (`single-nat-witness`).
         plan.append(('witness', ['ip', 'route', 'add', WAN1 + '/32', 'via', OUTER,
                                  'dev', 'veth-out-b']))
     if case == 'dht-wan-mismatch':
@@ -575,10 +588,19 @@ def carrier_rules(case):
     router1 SNATs its own LAN onto `veth-wan-a`, so the forward source set covers the LAN prefix
     and router1's WAN-inner link: the SNATed flow must leave here or the hop would be self-
     contradicting. A new flow *into* the mapped inner tuple never matches either accept, so the
-    named drop below still counts and drops it.
+    named drop below still counts and drops it. `single-nat-witness` is the one case where this hop
+    rewrites and drops nothing at all (see its branch); the IPv6 case has no carrier.
     """
     if case == 'ipv6-active':
         return None
+    if case == SINGLE_CASE:
+        # The hop the owning probe measured: every packet is accepted and nothing is rewritten, so
+        # the witness dial only ever reaches the client socket through router1's own DNAT.
+        return '''table inet carrier {
+ chain forward { type filter hook forward priority 0; policy accept;
+ }
+}
+'''
     if case in ('double-nat', 'refused-mapping', JOIN_CASE):
         return '''table inet carrier {
  counter inbound_drop {}
@@ -756,6 +778,24 @@ def refused_mapping_ok(evidence):
     return failure['status']
 
 
+def single_nat_witness_ok(evidence):
+    """The stock answer alone is `Unknown`; only the arrived inbound path is `Verified`.
+
+    The case exists to keep those two facts apart, so a record that claims `VERIFIED` without the
+    hop, the session and the DATA it carried is not this case's evidence.
+    """
+    ipv4_tuple_ok(evidence.get('mapping_external'), WAN1)
+    require(evidence.get('mapping_reachability_before_inbound') == 'UNKNOWN',
+            'CASE_MAPPING_ANSWER_IS_NOT_REACHABLE')
+    require(evidence.get('mapping_reachability_after_inbound') == 'VERIFIED',
+            'CASE_INBOUND_PATH_NOT_VERIFIED')
+    require(evidence.get('mapping_generation_unchanged') is True, 'CASE_MAPPING_GENERATION')
+    require(evidence.get('witness_hop_epoch') is True, 'CASE_WITNESS_HOP')
+    require(evidence.get('client_session_epoch') is True, 'CASE_INBOUND_SESSION')
+    require(evidence.get('inbound_data_delivered') is True, 'CASE_INBOUND_DATA')
+    return evidence['mapping_reachability_after_inbound']
+
+
 def unproven_cause_cases(entries):
     """Count of the DHT third state in one summary; it is never part of `recorded_cases`."""
     results = [entry.get('result') for entry in entries]
@@ -813,6 +853,8 @@ def result_record(text, case):
             ipv4_tuple_ok(result['evidence'].get('mapping_external'), WAN1)
             require(result['evidence'].get('mapping_reachability') == 'UNKNOWN',
                     'CASE_MAPPING_REACHABILITY')
+        elif case == SINGLE_CASE:
+            single_nat_witness_ok(result['evidence'])
         elif case == REFUSED_CASE:
             refused_mapping_ok(result['evidence'])
         elif case == 'ipv6-active':
@@ -869,13 +911,19 @@ def plan_shape(case):
             'PLAN_DEFAULT_ROUTE')
     require(not v6_defaults, 'PLAN_IPV6_DEFAULT')
     require(not any(token in rules for token in BANNED_RULES), 'PLAN_CARRIER_RULE')
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
         require(any(argv[2:6] == ['add', '172.31.254.0/24', 'via', CARRIER_IN] for _, argv in planned),
                 'PLAN_RELAY_ROUTE')
-        require('counter name inbound_drop drop' in rules and 'masquerade' in rules,
-                'PLAN_CARRIER_RULES')
         require(not any(roles == {'router1', 'witness'} for roles in role_pairs), 'PLAN_BYPASS_LINK')
         require('carrier' in names, 'PLAN_CARRIER_REQUIRED')
+        if case == SINGLE_CASE:
+            # A pure L3 hop: no drop counter and no SNAT, so nothing but router1's own DNAT can
+            # make the mapped tuple reachable from outside.
+            require('policy accept' in rules and 'masquerade' not in rules
+                    and 'inbound_drop' not in rules, 'PLAN_CARRIER_PURE_FORWARD')
+        else:
+            require('counter name inbound_drop drop' in rules and 'masquerade' in rules,
+                    'PLAN_CARRIER_RULES')
     elif case == 'dht-wan-mismatch':
         require(any(argv[2:6] == ['add', DHT_WITNESS + '/32', 'via', SECOND_GW]
                     for _, argv in planned), 'PLAN_DHT_ROUTE')
@@ -1362,17 +1410,19 @@ def main():
 
 def self_check():
     assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE,
-                            REFUSED_CASE)
+                            REFUSED_CASE, SINGLE_CASE)
     # The three original cases keep their unchanged 75 s; the fourth only waits one bounded
-    # discovery cycle and the fifth one bounded mapping cycle, so the sum still fits the outer
-    # budget this runner already had to wait on.
+    # discovery cycle and the fifth one bounded mapping cycle, so only the sixth needs a full slice.
     assert CASE_TIMEOUT == 75 and 0 < JOIN_CASE_TIMEOUT < CASE_TIMEOUT
     assert 0 < REFUSED_CASE_TIMEOUT < CASE_TIMEOUT
     assert case_budget('double-nat') == case_budget('dht-wan-mismatch') == CASE_TIMEOUT
     assert case_budget('ipv6-active') == CASE_TIMEOUT
     assert case_budget(JOIN_CASE) == JOIN_CASE_TIMEOUT
     assert case_budget(REFUSED_CASE) == REFUSED_CASE_TIMEOUT
-    assert sum(case_budget(case) for case in CASES) == 294 < OUTER_TIMEOUT < 300
+    # The single-NAT witness case waits the same two bounded 12 s observation windows as double-nat
+    # (answer + arrived path), so it keeps a full slice; the outer wait still exceeds the sum.
+    assert case_budget(SINGLE_CASE) == CASE_TIMEOUT
+    assert sum(case_budget(case) for case in CASES) == 369 < OUTER_TIMEOUT < OUTER_CEILING
     assert HOLDER_LIFETIME == 120
     # One log cap for every case, and the refused-mapping case never provokes a refused MAP against
     # stock (that is the branch which expands 1..65535 and logs one line per port), so no cap moved.
@@ -1406,6 +1456,17 @@ def self_check():
     assert f'allow 1024-65535 {CLIENT}/32 47881-47881' in gateway_config('double-nat')
     assert extern_iface(REFUSED_CASE) == 'veth-wan-a'
     assert carrier_rules(REFUSED_CASE) == carrier_rules('double-nat')
+    # The single-NAT witness case is the same four namespaces as double-nat and differs in exactly
+    # one thing: this carrier rewrites and drops nothing.
+    assert set(ROLES[SINGLE_CASE]) == {'client', 'router1', 'carrier', 'witness'}
+    assert shapes[SINGLE_CASE]['veth_pairs'] == 3 and shapes[SINGLE_CASE]['namespaces'] == 4
+    assert shapes[SINGLE_CASE]['default_routes'] == 1
+    assert links(SINGLE_CASE) == links('double-nat') and routes(SINGLE_CASE) == routes('double-nat')
+    assert gateway_config(SINGLE_CASE) == gateway_config('double-nat')
+    assert extern_iface(SINGLE_CASE) == 'veth-wan-a'
+    single_carrier = carrier_rules(SINGLE_CASE)
+    assert 'masquerade' not in single_carrier and 'inbound_drop' not in single_carrier
+    assert 'dnat' not in single_carrier and 'policy accept' in single_carrier
     assert all(shape['default_routes'] == 1 and shape['ipv6_default_routes'] == 0
                for shape in shapes.values())
     # The IPv6 case has no carrier at all, so nothing may read or address one.
@@ -1854,6 +1915,38 @@ def self_check():
     # It is a real pass, so it is counted inside the recorded cases and on its own line as well.
     assert refused_mapping_cases([{'case': REFUSED_CASE, 'status': 'RECORDED'}]) == 1
     assert refused_mapping_cases([{'case': REFUSED_CASE, 'status': 'FAILED'}, {}]) == 0
+    # The single-NAT witness case: the gateway's answer is not reachability, and only the arrived
+    # path may claim VERIFIED. Every field it rests on has to be there and true.
+    single = {'case': SINGLE_CASE, 'status': 'RECORDED', 'error': None,
+              'evidence': {'mapping_external': '172.31.252.2:47881',
+                           'mapping_reachability_before_inbound': 'UNKNOWN',
+                           'mapping_reachability_after_inbound': 'VERIFIED',
+                           'mapping_generation_unchanged': True, 'witness_hop_epoch': True,
+                           'client_session_epoch': True, 'inbound_data_delivered': True,
+                           'observed_wan_ip': None},
+              'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+              'public_network_tested': False}
+    single_text = 'NETWORK_JSON ' + json.dumps(single)
+    assert result_record(single_text, SINGLE_CASE)['status'] == 'RECORDED'
+    for broken in (single_text.replace('172.31.252.2', '172.31.254.1'),
+                   single_text.replace('"UNKNOWN"', '"VERIFIED"'),
+                   single_text.replace('"VERIFIED"', '"UNKNOWN"'),
+                   single_text.replace('"mapping_generation_unchanged": true',
+                                       '"mapping_generation_unchanged": false'),
+                   single_text.replace('"witness_hop_epoch": true',
+                                       '"witness_hop_epoch": false'),
+                   single_text.replace('"client_session_epoch": true',
+                                       '"client_session_epoch": false'),
+                   single_text.replace('"inbound_data_delivered": true',
+                                       '"inbound_data_delivered": false'),
+                   single_text.replace(SINGLE_CASE, 'double-nat')):
+        try:
+            result_record(broken, SINGLE_CASE)
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'single-NAT witness accepted without its arrived path'
+    assert CASES[SINGLE_CASE] == 'owned_single_nat_witness_confirms_the_mapping_is_reachable'
     # Daemon readiness: a live listener decides; an exited child or noisy text never does.
     udp = ('  sl  local_address rem_address   st\n'
            f'   0: 00000000:{GATEWAY_PORT:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000 0\n')

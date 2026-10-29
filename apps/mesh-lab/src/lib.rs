@@ -4450,6 +4450,17 @@ impl Node {
                         }
                     }
                 }
+                // The mapping's only inbound proof: this Node accepted a path the peer initiated,
+                // and the frame really arrived on the socket the mapping was installed for. A
+                // Session carried through a Relay, a gateway answer, a lease, STUN, DHT and a
+                // publication are all indirect and never reach this call.
+                #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+                if !h.initiator
+                    && mode == Mode::NeighborAuth
+                    && let Some(arrival) = address
+                {
+                    self.port_mapping_inbound_path(arrival.socket);
+                }
                 Ok(packets)
             }
             _ => Err(Error::Invalid("BAD_SIGNAL")),
