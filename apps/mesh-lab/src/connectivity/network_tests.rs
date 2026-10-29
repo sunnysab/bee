@@ -24,8 +24,8 @@ use crate::{
 };
 use mainline::Testnet;
 use mesh_core::{
-    EpochId, Error, Result,
-    identity::{Identity, network_id},
+    EpochId, Error, NodeId, Result,
+    identity::{Identity, Trust, network_id},
     membership::{Ticket, TicketClaims},
     transport::{NetScope, TransportKind},
 };
@@ -62,6 +62,9 @@ const PORT_R: u16 = 47891;
 const PORT_B: u16 = 47882;
 const PORT_W: u16 = 47883;
 const PORT_RENDEZVOUS: u16 = 47884;
+/// Unauthorized peer and admitted member of the SEC-01 ingress case.
+const PORT_UNAUTHORIZED: u16 = 47885;
+const PORT_MEMBER: u16 = 47886;
 const OBSERVATION_WAIT: Duration = Duration::from_secs(12);
 const DISCOVERY_WAIT: Duration = Duration::from_secs(15);
 
@@ -151,6 +154,31 @@ fn hop_diagnostics(epochs: [Option<EpochId>; 4], nodes: &[Node]) -> Value {
                 "signature_failures": "NOT_EXPOSED",
             }))
             .collect::<Vec<_>>(),
+    })
+}
+
+/// What the bound Node really holds for one peer, plus the refusal it recorded itself.
+///
+/// Every field is a real Node field; the case is an ingress security claim, so an absent counter is
+/// printed as `NOT_EXPOSED` instead of being read as a zero that would look like a pass.
+fn ingress_diagnostics(node: &Node, peer: NodeId) -> Value {
+    json!({
+        "neighbor_epoch": node.neighbor_epoch(peer).is_some(),
+        "session_epoch": node.session_epoch(peer).is_some(),
+        "neighbor": node.neighbors.contains_key(&peer),
+        "route": node.routes.contains_key(&peer),
+        "hop_keys": node.hop_keys.keys().filter(|key| key.0 == peer).count(),
+        "sessions": node.sessions.keys().filter(|key| key.0 == peer).count(),
+        "handshakes": node.handshakes.values().filter(|h| h.peer == peer).count(),
+        "paths": node.paths.path_count(),
+        "dropped": node.stats.dropped,
+        "last_drop": node.stats.last_drop,
+        "drop_reasons": node.stats.drop_reasons,
+        "control_errors": node.stats.control_errors,
+        "cookie_retries_sent": node.stats.cookie_retries_sent,
+        "cookies_validated": node.stats.cookies_validated,
+        "unverified_input_bytes": node.stats.unverified_input_bytes,
+        "signature_failures": "NOT_EXPOSED",
     })
 }
 
@@ -1196,6 +1224,179 @@ fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()>
             "session_epoch_unchanged": after.epoch == epoch,
             "hop_epoch_unchanged": after.hop_epoch == hop,
             "path_active": true,
+        }))
+    })
+}
+
+/// SEC-01 ingress: an unauthenticated peer of this run never becomes a Neighbor of the bound Node.
+///
+/// The target is a real `bind_member` Node of the owned client namespace, bound to a real UDP socket.
+/// The unauthorized peer is a second real Node of the same process: it names A in its own `Trust`
+/// while A's member table never names it, so its production-encoded NeighborAuth step 1 arrives on
+/// A's real socket. A must answer the Cookie challenge, validate the answer and still refuse the
+/// handshake; the only progress this case accepts is that refusal in A's own stats.
+///
+/// `shortcut:` `INSUFFICIENT_API` for a host-level injector: the lab exposes no public raw-datagram
+/// path into an already bound socket (`transmit_bytes` is crate-private, `datagram` is test-only),
+/// so the unauthorized frame is produced by a Node instead of a bare socket. Every admission step
+/// still runs for real, in order, on the socket (`Cookie` challenge -> validation -> signature ->
+/// membership), so no ACL entry is bypassed; a public injector would only replace the sender. When
+/// one exists, feed the identical bytes from a non-Node socket instead.
+#[test]
+#[ignore = "requires the owned network matrix runner"]
+fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()> {
+    let input = guard()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("unauthenticated-ingress", || {
+        let (a, a_ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let a_id = a.id();
+        // The admitted control of this case: root-signed, exactly like every other member here.
+        let (member, member_ticket) = member_at(
+            &input,
+            &scratch,
+            &root,
+            "witness",
+            &[addr(CLIENT, PORT_MEMBER)],
+        )?;
+        let member_id = member.id();
+        // The unauthorized peer holds no authority ticket at all; only its own Trust names A, which
+        // is what lets it address the socket and never what authorizes it there.
+        let unauthorized = read_identity(&input, "b")?;
+        let mut unauthorized_trust = Trust::new(network_id(&root.public()));
+        unauthorized_trust.add(unauthorized.public(), true, true);
+        unauthorized_trust.add(read_identity(&input, "a")?.public(), true, true);
+        let unauthorized = Node::bind_in_scope(
+            unauthorized,
+            unauthorized_trust,
+            &[addr(CLIENT, PORT_UNAUTHORIZED)],
+            NetScope::IsolatedLab,
+            Limits::default(),
+        )?;
+        let unauthorized_id = unauthorized.id();
+        let mut nodes = vec![a, unauthorized, member];
+        nodes[0].admit_member_ticket(member_ticket, WALL, 0)?;
+        nodes[0].add_peer(member_id, vec![addr(CLIENT, PORT_MEMBER)])?;
+        nodes[2].admit_member_ticket(a_ticket, WALL, 0)?;
+        nodes[2].add_peer(a_id, vec![addr(CLIENT, PORT_A)])?;
+        nodes[1].add_peer(a_id, vec![addr(CLIENT, PORT_A)])?;
+        // A real step 1 on the real socket: A is reachable, so nothing here can be a no-op send.
+        nodes[1].begin_neighbor_at(a_id, addr(CLIENT, PORT_A), WALL, 0)?;
+
+        // Real kernel delivery, so one immediate sample could only be too early; `pump` adds no
+        // increment of its own, so each round hands it the real time this wait already spent.
+        let mut now = 0u64;
+        let start = Instant::now();
+        let refusals =
+            |node: &Node| node.stats.drop_reasons.get("NOT_AUTHORIZED").copied().unwrap_or(0);
+        let deadline = start + OBSERVATION_WAIT;
+        while Instant::now() < deadline && refusals(&nodes[0]) == 0 {
+            now = start.elapsed().as_millis() as u64;
+            pump(&mut nodes, now)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rejected = ingress_diagnostics(&nodes[0], unauthorized_id);
+        let (challenges, validated, last_drop) = (
+            nodes[0].stats.cookie_retries_sent,
+            nodes[0].stats.cookies_validated,
+            nodes[0].stats.last_drop,
+        );
+        if refusals(&nodes[0]) == 0 || challenges == 0 || validated == 0 {
+            // A fixed code cannot name the missing step, so the measured facts go with it.
+            println!(
+                "NETWORK_DIAG {}",
+                json!({"unauthorized_ingress": &rejected, "pump_now": now})
+            );
+        }
+        // The Cookie challenge and its validation are A's own counters: the refusal happened after
+        // real admission work, not instead of it.
+        require(refusals(&nodes[0]) > 0, "NETWORK_UNAUTHORIZED_NO_REJECTION")?;
+        require(
+            last_drop == Some("NOT_AUTHORIZED"),
+            "NETWORK_UNAUTHORIZED_DROP_REASON",
+        )?;
+        require(
+            challenges > 0 && validated > 0,
+            "NETWORK_UNAUTHORIZED_NO_COOKIE_ADMISSION",
+        )?;
+        // ① No grant of any kind: no Hop epoch, Session, Neighbor entry, route or Path.
+        let (neighbor_epoch, session_epoch, neighbor, route) = (
+            nodes[0].neighbor_epoch(unauthorized_id).is_some(),
+            nodes[0].session_epoch(unauthorized_id).is_some(),
+            nodes[0].neighbors.contains_key(&unauthorized_id),
+            nodes[0].routes.contains_key(&unauthorized_id),
+        );
+        let hops = nodes[0]
+            .hop_keys
+            .keys()
+            .filter(|key| key.0 == unauthorized_id)
+            .count();
+        let sessions = nodes[0]
+            .sessions
+            .keys()
+            .filter(|key| key.0 == unauthorized_id)
+            .count();
+        let paths = nodes[0].paths.path_count();
+        require(
+            !neighbor_epoch
+                && !session_epoch
+                && !neighbor
+                && !route
+                && hops == 0
+                && sessions == 0
+                && paths == 0,
+            "NETWORK_UNAUTHORIZED_GRANTED",
+        )?;
+
+        // ③ The refusal must not have broken normal admission: an authorized member still reaches
+        // Neighbor and Session over its own real socket.
+        nodes[2].begin_neighbor_on(a_id, 0, addr(CLIENT, PORT_A), WALL, now)?;
+        let ready = |nodes: &[Node]| {
+            nodes[0].neighbor_epoch(member_id).is_some()
+                && nodes[0].neighbor_epoch(member_id) == nodes[2].neighbor_epoch(a_id)
+        };
+        let deadline = Instant::now() + OBSERVATION_WAIT;
+        while Instant::now() < deadline && !ready(nodes.as_slice()) {
+            now = start.elapsed().as_millis() as u64;
+            pump(&mut nodes, now)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !ready(nodes.as_slice()) {
+            println!(
+                "NETWORK_DIAG {}",
+                json!({
+                    "member_ingress": ingress_diagnostics(&nodes[2], a_id),
+                    "member_at_target": ingress_diagnostics(&nodes[0], member_id),
+                })
+            );
+        }
+        require(ready(nodes.as_slice()), "NETWORK_MEMBER_NOT_READY")?;
+        session(&mut nodes, 2, 0, now)?;
+        require(
+            nodes[0].neighbor_epoch(unauthorized_id).is_none()
+                && !nodes[0].neighbors.contains_key(&unauthorized_id),
+            "NETWORK_UNAUTHORIZED_NEIGHBOR_AFTER_ADMISSION",
+        )?;
+        Ok(json!({
+            "unauthorized_ingress": rejected,
+            "unauthorized_rejections": refusals(&nodes[0]),
+            "unauthorized_cookie_challenges": challenges,
+            "unauthorized_cookies_validated": validated,
+            "unauthorized_last_drop": last_drop,
+            "unauthorized_state": {
+                "neighbor_epoch": neighbor_epoch,
+                "session_epoch": session_epoch,
+                "neighbor": neighbor,
+                "route": route,
+                "hop_keys": hops,
+                "sessions": sessions,
+                "paths": paths,
+            },
+            "member_ingress": ingress_diagnostics(&nodes[2], a_id),
+            "member_at_target": ingress_diagnostics(&nodes[0], member_id),
+            "member_session": nodes[0].session_epoch(member_id).is_some(),
+            "sender": "second real Node of this owned process (INSUFFICIENT_API for a raw injector)",
+            "public_network_tested": false,
         }))
     })
 }
