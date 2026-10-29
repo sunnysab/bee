@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D5 network matrix: three owned-namespace cases, one fresh lifecycle per case.
+"""D5 network matrix: four owned-namespace cases, one fresh lifecycle per case.
 
 Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
 a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public
@@ -18,6 +18,12 @@ network, a real carrier or a gate result. Published claims stay inside the owned
   third state is counted on its own line and never as a pass.
 - `ipv6-active`: a real on-link ULA transport of one legal member Node; a real IPv4 mapping enable
   and disable cycle must leave the IPv6 Hop/Session/Path and the DATA counter intact.
+- `hard-nat-no-rendezvous`: one client behind the same home NAT that never asks for a mapping, one
+  real JOIN target on the carrier side (no inbound forward, no DNAT) and a DHT router inside the
+  client LAN that never answers. The JOIN must end in the discovery's own no-result code with no
+  Neighbor/Hop/Session/Path/route and no mapping tuple on either end. This case is a deliberate
+  negative: its record is this runner's `EXPECTED_FAILURE`, counted on its own line, never as a
+  passing case and never as an execution failure (a `FAILED` record still is one).
 
 Every namespace is entered through a descriptor this process holds (`nsenter --net=/proc/self/fd/N`),
 never through a PID, and every destination move is pinned to such a descriptor as well. Descriptors
@@ -57,11 +63,25 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 TEST = 'connectivity::join_tests::perf::network::'
 OWNER = 'owned_network_owner'
+JOIN_CASE = 'hard-nat-no-rendezvous'
 CASES = {
     'double-nat': 'owned_double_nat_witness_challenge_fails_while_relay_data_continues',
     'dht-wan-mismatch': 'owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put',
     'ipv6-active': 'owned_ipv6_transport_stays_active_across_a_real_mapping_cycle',
+    JOIN_CASE: 'owned_hard_nat_without_reachable_rendezvous_fails_explicitly',
 }
+# The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
+# refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
+# only: it is never a Rust record status, it is counted on its own line, and it is neither a pass
+# nor an execution failure.
+EXPECTED_FAILURE = 'EXPECTED_FAILURE'
+EXPECTED_OUTCOMES = {JOIN_CASE: EXPECTED_FAILURE}
+# The only discovery exits an unreachable rendezvous may produce (`RENDEZVOUS_UNAVAILABLE_CODES`).
+JOIN_NO_RESULT_CODES = ('DISCOVERY_LOOKUP_EMPTY', 'DISCOVERY_LOOKUP_FAILED')
+# Every peer artifact the Rust case reads before its teardown; the record must report each as zero.
+JOIN_ARTIFACTS = ('neighbor_epoch', 'session_epoch', 'neighbors', 'sessions', 'hop_keys',
+                  'routes', 'paths', 'handshakes', 'peer_neighbor_epoch', 'peer_neighbors',
+                  'peer_sessions', 'peer_hop_keys')
 # The DHT case may prove a refusal while its cause stays unproven: that is a status of its own, it
 # is never a pass, and it is never read as the mismatch this case exists to prove.
 REFUSAL_CAUSE_UNPROVEN = 'RECORDED_REFUSAL_CAUSE_UNPROVEN'
@@ -77,6 +97,9 @@ WORKER_ATTEMPT_FAILED = 'FAILED'
 WORKER_ATTEMPTS = (WORKER_ATTEMPT_REFUSED, WORKER_ATTEMPT_APPROVAL_ABSENT,
                    WORKER_ATTEMPT_FAILED)
 CASE_TIMEOUT = 75
+# The hard-NAT case waits one bounded 15 s discovery cycle and confirms a bounded 5 s worker close,
+# so a smaller slice keeps the unchanged outer budget valid without touching the other three cases.
+JOIN_CASE_TIMEOUT = 24
 OUTER_TIMEOUT = 250
 HOLDER_LIFETIME = 120  # existing fixture default upper bound, unchanged
 MAX_LOG = 2 * 1024 * 1024
@@ -99,12 +122,18 @@ ROLES = {
     'double-nat': ('client', 'router1', 'carrier', 'witness'),
     'dht-wan-mismatch': ('client', 'router1', 'carrier', 'witness'),
     'ipv6-active': ('client', 'router1', 'witness'),
+    JOIN_CASE: ('client', 'router1', 'carrier', 'witness'),
 }
 
 
 def require(ok, code):
     if not ok:
         raise RuntimeError(code)
+
+
+def expected_outcome(case):
+    """What this case's own record must prove; only the hard-NAT case expects a failure."""
+    return EXPECTED_OUTCOMES.get(case, 'RECORDED')
 
 
 def permission_gate(allowed, isolated):
@@ -387,10 +416,10 @@ def links(case):
     proof reads back from `/proc/net/route`.
     """
     pairs = [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29'))]
-    if case in ('double-nat', 'dht-wan-mismatch'):
+    if case in ('double-nat', 'dht-wan-mismatch', JOIN_CASE):
         pairs.append((('router1', 'veth-wan-a', WAN1 + '/30'),
                       ('carrier', 'veth-wan-b', CARRIER_IN + '/30')))
-    if case == 'double-nat':
+    if case in ('double-nat', JOIN_CASE):
         pairs.append((('carrier', 'veth-out-a', OUTER + '/24'),
                       ('witness', 'veth-out-b', WITNESS + '/24')))
     elif case == 'dht-wan-mismatch':
@@ -420,7 +449,7 @@ def provisions(case):
 def routes(case):
     """Every route this runner adds, as (role, argv). Exactly one IPv4 default exists in total."""
     plan = [('client', ['ip', 'route', 'add', 'default', 'via', GATEWAY, 'dev', 'veth-a'])]
-    if case == 'double-nat':
+    if case in ('double-nat', JOIN_CASE):
         # The pre-mapping Relay reaches the outside witness only through the carrier hop.
         plan.append(('router1', ['ip', 'route', 'add', '172.31.254.0/24', 'via', CARRIER_IN,
                                  'dev', 'veth-wan-a']))
@@ -514,7 +543,7 @@ def carrier_rules(case):
     """
     if case == 'ipv6-active':
         return None
-    if case == 'double-nat':
+    if case in ('double-nat', JOIN_CASE):
         return '''table inet carrier {
  counter inbound_drop {}
  chain forward { type filter hook forward priority 0; policy drop;
@@ -601,6 +630,41 @@ def worker_attempt_ok(evidence):
     return attempt
 
 
+def join_artifacts_absent(evidence):
+    """Every artifact class the JOIN could have created is reported and stays zero."""
+    artifacts = evidence.get('path_artifacts')
+    require(isinstance(artifacts, list), 'CASE_JOIN_ARTIFACTS_SHAPE')
+    counts = {}
+    for row in artifacts:
+        require(isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+                and type(row[1]) is int, 'CASE_JOIN_ARTIFACTS_SHAPE')
+        counts[row[0]] = row[1]
+    missing = [name for name in JOIN_ARTIFACTS if name not in counts]
+    require(not missing, 'CASE_JOIN_ARTIFACTS_MISSING: ' + ','.join(missing))
+    live = [name for name, count in counts.items() if count != 0]
+    require(not live, 'CASE_JOIN_CREATED_PEER: ' + ','.join(live))
+    return len(counts)
+
+
+def join_failure_ok(result):
+    """The hard-NAT case's expected negative, as its own record really reports it.
+
+    The Rust case is a negative expectation: when the JOIN fails exactly as required it records
+    `verdict: true` under `RECORDED`, so that record is this runner's `EXPECTED_FAILURE` and never
+    a passing case. A `FAILED` record means the expectation was not met and stays an execution
+    anomaly, which is why no other status is accepted here.
+    """
+    require(result.get('status') == 'RECORDED', 'CASE_JOIN_NOT_RECORDED')
+    evidence = result.get('evidence')
+    require(isinstance(evidence, dict), 'CASE_JOIN_WITHOUT_EVIDENCE')
+    require(evidence.get('verdict') is True, 'CASE_JOIN_VERDICT')
+    require(evidence.get('join_targets') == 2, 'CASE_JOIN_NO_ADMITTED_SEED')
+    require(evidence.get('discovery_error') in JOIN_NO_RESULT_CODES, 'CASE_JOIN_NO_RESULT_CODE')
+    require(evidence.get('mapping_published') is False, 'CASE_JOIN_MAPPING_PUBLISHED')
+    join_artifacts_absent(evidence)
+    return EXPECTED_FAILURE
+
+
 def unproven_cause_cases(entries):
     """Count of the DHT third state in one summary; it is never part of `recorded_cases`."""
     results = [entry.get('result') for entry in entries]
@@ -614,6 +678,11 @@ def announce_attempt_failed_cases(entries):
     return sum(isinstance(result, dict) and isinstance(result.get('evidence'), dict)
                and result['evidence'].get('worker_attempt') == WORKER_ATTEMPT_FAILED
                for result in results)
+
+
+def expected_failure_cases(entries):
+    """Count of the deliberate negative case; it is neither a pass nor an execution failure."""
+    return sum(entry.get('status') == EXPECTED_FAILURE for entry in entries)
 
 
 def result_record(text, case):
@@ -652,6 +721,9 @@ def result_record(text, case):
             require(evidence.get('ipv6_transport_socket') == 1, 'CASE_TRANSPORT_SOCKET')
             require(evidence.get('socket_index') == evidence.get('ipv6_transport_socket'),
                     'CASE_SOCKET_FIELDS')
+        elif case == JOIN_CASE:
+            # A negative case: its record is only accepted when it proves the failure it exists for.
+            join_failure_ok(result)
     elif result['status'] == REFUSAL_CAUSE_UNPROVEN:
         # A real refusal with an unproven cause: full evidence, never a pass, never a mismatch.
         evidence = result.get('evidence')
@@ -695,7 +767,7 @@ def plan_shape(case):
             'PLAN_DEFAULT_ROUTE')
     require(not v6_defaults, 'PLAN_IPV6_DEFAULT')
     require(not any(token in rules for token in BANNED_RULES), 'PLAN_CARRIER_RULE')
-    if case == 'double-nat':
+    if case in ('double-nat', JOIN_CASE):
         require(any(argv[2:6] == ['add', '172.31.254.0/24', 'via', CARRIER_IN] for _, argv in planned),
                 'PLAN_RELAY_ROUTE')
         require('counter name inbound_drop drop' in rules and 'masquerade' in rules,
@@ -762,6 +834,11 @@ def topology():
 def remaining(started, budget=CASE_TIMEOUT):
     """The rest of this case's own budget, so readiness never opens a second window."""
     return max(1.0, budget - (time.monotonic() - started))
+
+
+def case_budget(case):
+    """Wall budget of one case; the three original cases keep their unchanged slice."""
+    return JOIN_CASE_TIMEOUT if case == JOIN_CASE else CASE_TIMEOUT
 
 
 def stop(process):
@@ -867,17 +944,18 @@ def run_case(args, case, binary):
              'namespaces_held_as_fds': True}
     try:
         case_started = time.monotonic()
+        budget = case_budget(case)
         parent = module.netns_inode('self')
         for role in ROLES[case]:
             holders[role] = hold(module, fixture, parent, role)
         require(len({holder['inode'] for holder in holders.values()}) == len(holders),
                 'NAMESPACE_ALIAS')
         check_initial_namespaces(module, holders)
-        daemon = build(module, fixture, holders, case, run, case_started + CASE_TIMEOUT)
+        daemon = build(module, fixture, holders, case, run, case_started + budget)
         check_namespaces(module, holders, case)
         entry['gateway_ready'] = False
         gateway = wait_gateway(module, holders['router1'], daemon,
-                               min(GATEWAY_READY_SECONDS, remaining(case_started)))
+                               min(GATEWAY_READY_SECONDS, remaining(case_started, budget)))
         entry['gateway_ready'] = gateway['ready']
         entry['gateway_ready_status'] = 'READY'
 
@@ -896,7 +974,7 @@ def run_case(args, case, binary):
         entry['argv'] = test_argv(CASES[case])
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
-        owner.wait(timeout=remaining(case_started))
+        owner.wait(timeout=remaining(case_started, budget))
         require(owner.returncode == 0, 'OWNER_PROCESS_FAILED')
         query = ['nft', '-j', 'list', 'counter', 'inet', 'carrier', 'inbound_drop']
         before = None
@@ -905,7 +983,7 @@ def run_case(args, case, binary):
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
         try:
-            process.wait(timeout=remaining(case_started))
+            process.wait(timeout=remaining(case_started, budget))
         except subprocess.TimeoutExpired:
             entry['error'] = 'CASE_TIMEOUT'
             stop(process)
@@ -921,14 +999,21 @@ def run_case(args, case, binary):
         except (ValueError, KeyError, TypeError, RuntimeError) as error:
             entry.setdefault('error', repr(error))
             entry['result'] = unobserved_record(case, entry['error'])
-        good = entry.get('returncode') == 0 and entry['result']['status'] == 'RECORDED'
-        if case == 'double-nat' and entry['kernel_counters'] is not None:
-            # Kernel evidence of the dropped witness challenge; a packet capture is still absent.
-            good = good and entry['kernel_counters']['inbound_drop_delta'] > 0
         entry['daemon_alive'] = daemon.poll() is None
         entry['holders_alive'] = all(holder['process'].poll() is None for holder in holders.values())
-        entry['status'] = ('RECORDED'
-                           if good and entry['daemon_alive'] and entry['holders_alive'] else 'FAILED')
+        healthy = entry['daemon_alive'] and entry['holders_alive']
+        if expected_outcome(case) == EXPECTED_FAILURE and entry['result']['status'] == 'RECORDED':
+            # The case exists to prove that a JOIN fails: that validated record is the expected
+            # outcome, so it is counted on its own line and is neither a pass nor a failure.
+            entry['status'] = (EXPECTED_FAILURE
+                               if healthy and entry.get('returncode') == 0
+                               and entry.get('error') is None else 'FAILED')
+        else:
+            good = entry.get('returncode') == 0 and entry['result']['status'] == 'RECORDED'
+            if case == 'double-nat' and entry['kernel_counters'] is not None:
+                # Kernel evidence of the dropped witness challenge; a packet capture is still absent.
+                good = good and entry['kernel_counters']['inbound_drop_delta'] > 0
+            entry['status'] = 'RECORDED' if good and healthy else 'FAILED'
         if entry['result']['status'] == REFUSAL_CAUSE_UNPROVEN:
             # Not a pass: the case keeps the real refusal it measured and says what stayed unproven.
             entry['refusal_cause'] = REFUSAL_PROVEN_CAUSE_UNPROVEN
@@ -994,11 +1079,16 @@ def owned_matrix(args):
             manifest['cases'].append(run_case(args, case, binary))
         manifest['attempted_cases'] = len(manifest['cases'])
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
+        # The deliberate negative is its own line: it satisfies its case without being a pass.
+        manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
         # A proven refusal with an unproven cause is counted on its own and never as a pass.
         manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
         # The worker layer's third state is its own line too, never inside the recorded count.
         manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
-        manifest['status'] = ('RECORDED' if manifest['recorded_cases'] == len(CASES) else 'FAILED')
+        manifest['status'] = ('RECORDED'
+                              if (manifest['recorded_cases']
+                                  + manifest['expected_failure_cases']) == len(CASES)
+                              else 'FAILED')
     except Exception as error:
         manifest['status'] = 'FAILED'
         manifest['error'] = repr(error)
@@ -1087,11 +1177,15 @@ def main():
             manifest['attempted_cases'] += 1
         manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
                                         for entry in manifest['cases'])
+        # The hard-NAT case satisfies its own expectation by failing; it is never a pass either.
+        manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
         # The third DHT state stays outside the recorded count, so the total is still not a pass.
         manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
         manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
         manifest['status'] = ('RECORDED'
-                              if child.returncode == 0 and manifest['recorded_cases'] == len(CASES)
+                              if child.returncode == 0
+                              and (manifest['recorded_cases']
+                                   + manifest['expected_failure_cases']) == len(CASES)
                               else 'FAILED')
     except Exception as error:
         manifest['status'] = 'FAILED'
@@ -1128,13 +1222,29 @@ def main():
 
 
 def self_check():
-    assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active')
-    assert CASE_TIMEOUT * len(CASES) < OUTER_TIMEOUT < 300
+    assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE)
+    # The three original cases keep their unchanged 75 s; the fourth only waits one bounded
+    # discovery cycle, so the sum still fits the unchanged outer budget.
+    assert CASE_TIMEOUT == 75 and 0 < JOIN_CASE_TIMEOUT < CASE_TIMEOUT
+    assert case_budget('double-nat') == case_budget('dht-wan-mismatch') == CASE_TIMEOUT
+    assert case_budget('ipv6-active') == CASE_TIMEOUT
+    assert case_budget(JOIN_CASE) == JOIN_CASE_TIMEOUT
+    assert sum(case_budget(case) for case in CASES) < OUTER_TIMEOUT < 300
     assert HOLDER_LIFETIME == 120
     shapes = {case: plan_shape(case) for case in CASES}
     assert shapes['double-nat']['veth_pairs'] == 3 and shapes['double-nat']['namespaces'] == 4
     assert shapes['dht-wan-mismatch']['veth_pairs'] == 4
     assert shapes['ipv6-active']['veth_pairs'] == 2 and shapes['ipv6-active']['namespaces'] == 3
+    # The hard-NAT case reuses the double-NAT links with the same home NAT: four roles, three
+    # pairs, exactly one client default and none anywhere else (the witness only routes).
+    assert set(ROLES[JOIN_CASE]) == {'client', 'router1', 'carrier', 'witness'}
+    assert shapes[JOIN_CASE]['veth_pairs'] == 3 and shapes[JOIN_CASE]['namespaces'] == 4
+    assert shapes[JOIN_CASE]['default_routes'] == 1
+    assert not [argv for role, argv in routes(JOIN_CASE)
+                if role != 'client' and argv[2:5] == ['add', 'default', 'via']]
+    assert carrier_rules(JOIN_CASE) == carrier_rules('double-nat')
+    assert gateway_config(JOIN_CASE) == gateway_config('double-nat')
+    assert extern_iface(JOIN_CASE) == 'veth-wan-a'
     assert all(shape['default_routes'] == 1 and shape['ipv6_default_routes'] == 0
                for shape in shapes.values())
     # The IPv6 case has no carrier at all, so nothing may read or address one.
@@ -1383,6 +1493,42 @@ def self_check():
     assert announce_attempt_failed_cases([{'result': gap}]) == 1
     assert announce_attempt_failed_cases([{'result': no_approval}]) == 0
     assert announce_attempt_failed_cases([{'result': mismatch}, {'result': None}, {}]) == 0
+    # The one deliberate negative: its expected outcome is a recorded refusal, so the runner has to
+    # satisfy and count it without ever reading it as a pass or as an execution failure.
+    assert CASES[JOIN_CASE] == 'owned_hard_nat_without_reachable_rendezvous_fails_explicitly'
+    assert expected_outcome(JOIN_CASE) == EXPECTED_FAILURE
+    assert expected_outcome('double-nat') == expected_outcome('ipv6-active') == 'RECORDED'
+    assert EXPECTED_FAILURE not in CASE_STATUSES
+    assert sorted(JOIN_NO_RESULT_CODES) == ['DISCOVERY_LOOKUP_EMPTY', 'DISCOVERY_LOOKUP_FAILED']
+    join = {'case': JOIN_CASE, 'status': 'RECORDED', 'error': None,
+            'evidence': {'join_targets': 2, 'verdict': True, 'mapping_published': False,
+                         'discovery_error': 'DISCOVERY_LOOKUP_EMPTY',
+                         'path_artifacts': [[name, 0] for name in JOIN_ARTIFACTS]},
+            'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+            'public_network_tested': False}
+    join_text = 'NETWORK_JSON ' + json.dumps(join)
+    assert result_record(join_text, JOIN_CASE)['status'] == 'RECORDED'
+    short = {**join, 'evidence': {**join['evidence'],
+                                  'path_artifacts': join['evidence']['path_artifacts'][1:]}}
+    for broken in (join_text.replace('"join_targets": 2', '"join_targets": 1'),
+                   join_text.replace('DISCOVERY_LOOKUP_EMPTY', 'DISCOVERY_SECRET_MISSING'),
+                   join_text.replace('"mapping_published": false', '"mapping_published": true'),
+                   join_text.replace('["neighbors", 0]', '["neighbors", 1]'),
+                   join_text.replace('"verdict": true', '"verdict": false'),
+                   'NETWORK_JSON ' + json.dumps(short),
+                   join_text.replace('"status": "RECORDED"', '"status": "FAILED"')):
+        try:
+            result_record(broken, JOIN_CASE)
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'hard-NAT case accepted without its expected negative'
+    # Counted on its own line, and the matrix is still satisfied by pass + expected failure.
+    per_case = [{'status': 'RECORDED'}] * 3 + [{'status': EXPECTED_FAILURE}]
+    assert expected_failure_cases(per_case) == 1
+    assert expected_failure_cases([{'status': 'RECORDED'}, {'status': 'FAILED'}, {}]) == 0
+    assert (sum(entry['status'] == 'RECORDED' for entry in per_case)
+            + expected_failure_cases(per_case) == len(CASES))
     unobserved = unobserved_record('dht-wan-mismatch', 'CASE_TIMEOUT')
     assert unobserved['status'] == 'NOT_OBSERVED' and unobserved['evidence'] is None
     assert unobserved['kernel_counters'] is None

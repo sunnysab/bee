@@ -14,6 +14,7 @@ use super::{guard, read_identity, require};
 use crate::{
     Limits, Node,
     connectivity::{
+        DiscoverySeeds,
         dht::{DhtBackend, verify_announce},
         discovery::Config as DiscoveryConfig,
         mapping::Reachability,
@@ -53,11 +54,14 @@ const DHT_WITNESS: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 2);
 /// On-link ULA of the IPv6 case; no namespace gets an IPv6 default route.
 const ULA_A: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 1);
 const ULA_B: Ipv6Addr = Ipv6Addr::new(0xfd42, 0x77, 0, 0, 0, 0, 0, 3);
+/// Client-LAN address no host of this run binds: the only rendezvous of JOIN-03 never answers.
+const RENDEZVOUS: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 3);
 
 const PORT_A: u16 = 47881;
 const PORT_R: u16 = 47891;
 const PORT_B: u16 = 47882;
 const PORT_W: u16 = 47883;
+const PORT_RENDEZVOUS: u16 = 47884;
 const OBSERVATION_WAIT: Duration = Duration::from_secs(12);
 const DISCOVERY_WAIT: Duration = Duration::from_secs(15);
 
@@ -412,6 +416,28 @@ fn worker_attempt(reported: bool, approval: bool) -> (&'static str, &'static str
             WORKER_ATTEMPT_APPROVAL_ABSENT_REASON,
         ),
     }
+}
+
+/// Codes the worker publishes when the rendezvous answered nothing at all.
+///
+/// `EMPTY` is a completed query that found no peer, `FAILED` is a query the DHT itself ended with
+/// an error. The SDK reports both for a router that never answers and for one that answers without
+/// a peer, so neither code proves the cause. Every other exit (open, secret, cancel, busy) is a
+/// different failure and may never be counted as this case's pass.
+const RENDEZVOUS_UNAVAILABLE_CODES: [&str; 2] =
+    ["DISCOVERY_LOOKUP_EMPTY", "DISCOVERY_LOOKUP_FAILED"];
+
+/// A JOIN that failed explicitly: one no-result discovery code, no peer state on either end and no
+/// mapping tuple. Silence alone is a timeout rather than a failure, and a code next to a live
+/// artifact is a connection, so neither of them can satisfy this.
+fn join_failed_without_any_path(
+    code: Option<&str>,
+    artifacts: &[(&str, usize)],
+    mapped: bool,
+) -> bool {
+    code.is_some_and(|code| RENDEZVOUS_UNAVAILABLE_CODES.contains(&code))
+        && artifacts.iter().all(|(_, count)| *count == 0)
+        && !mapped
 }
 
 /// Facts of the discovery sub-item, read from the live Node before any teardown removes them.
@@ -922,6 +948,128 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
     })
 }
 
+/// JOIN-03: a complete hard NAT with no reachable rendezvous must fail explicitly.
+///
+/// A is the client behind this fixture's home NAT and never asks for a mapping, the one JOIN target
+/// is a real member on the carrier side (where the fixture has no inbound forward and no DNAT), and
+/// the only DHT router is a client-LAN address this run never binds. So the JOIN holds an admitted
+/// target and no way at all to learn an address, which must end in the discovery's own no-result
+/// code plus no Neighbor, Hop key, Session, Path, route or mapping tuple on either end.
+///
+/// `shortcut:` the SDK reports the same two codes for an unreachable router and for a reachable one
+/// without peers, so this case cannot name the cause; `worker_wan_observed` is its closest evidence
+/// that no router ever answered. A dedicated "no reachable rendezvous" code would have to come from
+/// the product, so none is invented here.
+#[test]
+#[ignore = "requires owned hard-NAT fixture without a reachable rendezvous"]
+fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("hard-nat-no-rendezvous", || {
+        // `guard` already proved the only default route leaves through `veth-a`, so A is a real
+        // client of this home NAT; nothing below ever asks for a mapping for it.
+        let (a, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        // The JOIN target is a real member of this Root on the carrier side of the same NAT.
+        let (b, b_ticket) = {
+            let _witness = owned.enter(&owned.witness)?;
+            member_at(&input, &scratch, &root, "b", &[addr(WITNESS, PORT_B)])?
+        };
+        owned.confirmed()?;
+        let mut nodes = vec![a, b];
+        let (a_id, b_id) = (nodes[0].id(), nodes[1].id());
+        // A missing record would make this case a setup failure instead of the fact it measures.
+        let _key = super::super::protected_key(&scratch, nodes[0].trust.network)?;
+        let seeds_path =
+            super::super::protected_seeds::seed_file(&scratch, &nodes[0], &[b_ticket])?;
+        let seeds = DiscoverySeeds::load(&seeds_path, nodes[0].trust.network, a_id)?;
+        // The one bootstrap entry is a client-LAN address no host of this run binds.
+        let rendezvous = SocketAddrV4::new(RENDEZVOUS, PORT_RENDEZVOUS);
+        let mut options = super::super::protected_seeds::config(&scratch, vec![rendezvous]);
+        options.seeds = vec![b_id];
+        let mut now = 0u64;
+        let measured = (|| -> Result<()> {
+            nodes[0].enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0)?;
+            // The seed ticket was really admitted, so a pass here is never "nothing to join".
+            require(
+                nodes[0].member_count() == Some(2),
+                "NETWORK_JOIN03_SEED_NOT_ADMITTED",
+            )?;
+            require(
+                nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty(),
+                "NETWORK_JOIN03_ENABLE_CREATED_PEER",
+            )?;
+            // One completed cycle inside the existing discovery budget is all this case waits for.
+            wait_batch(&mut nodes, 0, &mut now)
+        })();
+        // Every fact is read before the teardown, so a negative verdict still keeps all of them.
+        let diagnostics = discovery_diagnostics(&nodes[0]);
+        let code = diagnostics["lookup_error"].as_str().map(str::to_owned);
+        let artifacts = [
+            (
+                "neighbor_epoch",
+                usize::from(nodes[0].neighbor_epoch(b_id).is_some()),
+            ),
+            (
+                "session_epoch",
+                usize::from(nodes[0].session_epoch(b_id).is_some()),
+            ),
+            ("neighbors", nodes[0].neighbors.len()),
+            ("sessions", nodes[0].sessions.len()),
+            ("hop_keys", nodes[0].hop_keys.len()),
+            ("routes", nodes[0].routes.len()),
+            ("paths", nodes[0].paths.path_count()),
+            ("handshakes", nodes[0].handshakes.len()),
+            (
+                "peer_neighbor_epoch",
+                usize::from(nodes[1].neighbor_epoch(a_id).is_some()),
+            ),
+            ("peer_neighbors", nodes[1].neighbors.len()),
+            ("peer_sessions", nodes[1].sessions.len()),
+            ("peer_hop_keys", nodes[1].hop_keys.len()),
+        ];
+        // No mapping was ever requested, so nothing was punched open and no tuple exists that a
+        // direct attempt could have been reported against.
+        let mapped =
+            nodes[0].port_mapping.is_some() || nodes[0].port_mapping_observation().is_some();
+        let cleanup = nodes[0].stop_discovery();
+        let mut teardown_errors: Vec<String> = Vec::new();
+        if let Err(error) = runtime.block_on(cleanup.wait()) {
+            teardown_errors.push(error.to_string());
+        }
+        // The worker owns the last SDK drop, which is unbounded in the product: a bounded shutdown
+        // keeps a stuck close inside the case budget instead of outliving it.
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        let verdict_error = if let Err(error) = &measured {
+            json!(error.to_string())
+        } else if let Some(error) = teardown_errors.first() {
+            json!(error)
+        } else if join_failed_without_any_path(code.as_deref(), &artifacts, mapped) {
+            Value::Null
+        } else {
+            // The record itself names the missing fact; it never falls back to a pass.
+            json!("NETWORK_JOIN03_NOT_AN_EXPLICIT_FAILURE")
+        };
+        Ok(json!({
+            "rendezvous": rendezvous.to_string(),
+            "rendezvous_source": "fixture client LAN, bound by no host of this run",
+            "join_targets": nodes[0].member_count(),
+            "discovery_error": code,
+            "worker_wan_observed": diagnostics["worker_wan_observed"].clone(),
+            "discovery_drops": diagnostics["discovery_drops"].clone(),
+            "path_artifacts": artifacts,
+            "mapping_published": mapped,
+            "teardown_errors": teardown_errors,
+            "verdict": verdict_error.is_null(),
+            "verdict_error": verdict_error,
+        }))
+    })
+}
+
 #[test]
 #[ignore = "requires owned IPv6 ULA fixture"]
 fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()> {
@@ -1196,6 +1344,44 @@ fn a_worker_announce_attempt_is_only_a_gap_with_a_captured_approval() {
     );
     for (reported, approval) in [(true, true), (false, false), (false, true)] {
         assert!(!worker_attempt(reported, approval).1.is_empty());
+    }
+}
+
+#[test]
+fn a_join_failure_needs_a_recorded_code_and_no_peer_state_at_all() {
+    let none = [("neighbors", 0usize), ("paths", 0usize)];
+    // Both real exits of an unanswered rendezvous satisfy the case.
+    assert!(join_failed_without_any_path(
+        Some("DISCOVERY_LOOKUP_EMPTY"),
+        &none,
+        false
+    ));
+    assert!(join_failed_without_any_path(
+        Some("DISCOVERY_LOOKUP_FAILED"),
+        &none,
+        false
+    ));
+    // A silent timeout is not an explicit failure.
+    assert!(!join_failed_without_any_path(None, &none, false));
+    // One live artifact in any position is a connection, not a failure.
+    for artifact in 0..none.len() {
+        let mut live = none;
+        live[artifact].1 = 1;
+        assert!(!join_failed_without_any_path(
+            Some("DISCOVERY_LOOKUP_EMPTY"),
+            &live,
+            false
+        ));
+    }
+    // A published mapping tuple means something was punched open.
+    assert!(!join_failed_without_any_path(
+        Some("DISCOVERY_LOOKUP_EMPTY"),
+        &none,
+        true
+    ));
+    // Another subsystem's or another discovery exit is not this case's failure.
+    for code in ["NETWORK_HOP_NOT_READY", "DISCOVERY_SECRET_MISSING"] {
+        assert!(!join_failed_without_any_path(Some(code), &none, false));
     }
 }
 
