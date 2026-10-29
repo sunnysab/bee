@@ -44,6 +44,11 @@ use std::{
 
 /// Client LAN; the only default gateway of the client namespace.
 const CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+/// Router1's LAN address, and this namespace's only default gateway.
+///
+/// The refused-mapping case binds its mapping to this real default gateway while starting no daemon
+/// in `router1`: the kernel binding stays valid, the request is really sent, and nothing ever answers
+/// on the mapping port — a timeout, never a binding error.
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 /// Router1 WAN-inner, the address the mapping answer must carry in the double-NAT case.
 const WAN1: Ipv4Addr = Ipv4Addr::new(172, 31, 252, 2);
@@ -758,6 +763,208 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
             "relay_session_count": nodes[1].session_count(),
             "session_epoch_unchanged": nodes[0].session_epoch(b_id) == epoch,
             "hop_epoch_unchanged": nodes[0].neighbor_epoch(r_id) == hop,
+        }))
+    })
+}
+
+/// `stats.drop_reasons` is the only mapping failure slot the Node exposes today: a request that is
+/// never answered leaves no entry there, so that absence is a recorded status, never an invented
+/// code.
+const MAPPING_FAILURE_EXPOSED: &str = "EXPOSED";
+const MAPPING_FAILURE_NOT_EXPOSED: &str = "NOT_EXPOSED_BY_API";
+
+/// What this Node itself says about a mapping request that never produced an answer.
+///
+/// The slot is the enable's own fact and the drop reasons are read, never inferred; a failure code
+/// this API does not publish is reported as `NOT_EXPOSED_BY_API` instead of a zero or a guess.
+fn mapping_failure_evidence(node: &Node) -> Value {
+    let drops = node
+        .stats
+        .drop_reasons
+        .iter()
+        .filter(|(code, _)| code.starts_with("PORT_MAPPING") || code.starts_with("MAPPING"))
+        .map(|(code, count)| (code.to_string(), json!(count)))
+        .collect::<serde_json::Map<String, Value>>();
+    json!({
+        "status": if drops.is_empty() {
+            MAPPING_FAILURE_NOT_EXPOSED
+        } else {
+            MAPPING_FAILURE_EXPOSED
+        },
+        "drop_reasons": drops,
+        "node": node.diagnose(),
+    })
+}
+
+/// PM-03 half two: a mapping request that is never answered leaves the data path as it was.
+///
+/// This is the *timeout* half of PM-03. The binding keeps [`GATEWAY`], the kernel's own default
+/// gateway (so the binding really validates), while no stock daemon runs in `router1` at all: the
+/// PCP/NAT-PMP request is sent and simply never answered. The Node keeps its slot and publishes no
+/// observation for the whole [`OBSERVATION_WAIT`], while the already authenticated client -> relay
+/// Hop/Session/Path keeps carrying DATA with the same epochs and an advanced Counter.
+///
+/// `shortcut:` the *refused* half of PM-03 is deliberately not provoked here. A refused MAP against
+/// the stock daemon expands its `suggested external port = 0` (any) over 1..65535 and logs one
+/// `LOG_DEBUG` line per port — ~4.9 MiB for a single request — which would fill this run's whole log
+/// budget; that half stays covered by the legacy mismatch evidence
+/// (`BOUND_GATEWAY_MAPPING_DEADLINE_EXCEEDED`, `PORT_MAPPING_BAD_BINDING`). The Node also publishes
+/// no mapping failure code, so an unanswered request is proven by a held slot with no observation,
+/// never by a code; upgrade when the backend surfaces one (the drop reasons are already scanned).
+#[test]
+#[ignore = "requires owned four-namespace fixture whose mapping gateway never answers"]
+fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
+    let input = guard()?;
+    let owned = Owned::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("refused-mapping", || {
+        // The client Node lives in this process's own namespace, the relay in the witness one: the
+        // refusal must leave the one hop that authenticated before it as it was.
+        let (a, a_ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let (r, r_ticket) = {
+            let _witness = owned.enter(&owned.witness)?;
+            member_at(&input, &scratch, &root, "relay", &[addr(WITNESS, PORT_R)])?
+        };
+        owned.confirmed()?;
+        let mut nodes = vec![a, r];
+        let (a_id, r_id) = (nodes[0].id(), nodes[1].id());
+        let relay = SocketAddr::V4(SocketAddrV4::new(WITNESS, PORT_R));
+        nodes[0].add_bootstrap(r_ticket, vec![relay], WALL, 0)?;
+        nodes[1].admit_member_ticket(a_ticket, WALL, 0)?;
+        // The NAT'd client is the only side that can start: the relay answers the tuple it receives.
+        nodes[0].begin_neighbor(r_id, WALL, 0)?;
+        let hops_ready = |nodes: &[Node]| {
+            nodes[0].neighbor_epoch(r_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some()
+        };
+        // Real kernel hops answer asynchronously, so the wait owns the clock it pumps forward.
+        let mut now = 0u64;
+        let start = Instant::now();
+        let deadline = start + OBSERVATION_WAIT;
+        while Instant::now() < deadline && !hops_ready(&nodes) {
+            now = advance(0, start);
+            pump(&mut nodes, now)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !hops_ready(&nodes) {
+            println!(
+                "NETWORK_DIAG {}",
+                json!({
+                    "a_hop_epoch": nodes[0].neighbor_epoch(r_id).is_some(),
+                    "relay_hop_epoch": nodes[1].neighbor_epoch(a_id).is_some(),
+                    "a_diagnose": nodes[0].diagnose(),
+                    "relay_diagnose": nodes[1].diagnose(),
+                })
+            );
+        }
+        require(hops_ready(&nodes), "NETWORK_HOP_NOT_READY")?;
+        session(&mut nodes, 0, 1, now)?;
+        let route = path(&mut nodes, &[0, 1], now)?;
+        let epoch = nodes[0].session_epoch(r_id);
+        let hop = nodes[0].neighbor_epoch(r_id);
+        let before = nodes[0].path_transport(route, false, now)?;
+        require(before.remote_addr == relay, "NETWORK_RELAY_TUPLE_NOT_USED")?;
+        // Baseline: the authenticated relay already carries A before any mapping is requested.
+        let first = ipv4(b"relay before refused mapping");
+        let baseline = nodes[0].send_ip(route, &first, 8, None, now)?;
+        pump(&mut nodes, now)?;
+        let before_delivered = nodes[1]
+            .receive_ip()
+            .is_some_and(|received| received.packet == first);
+        require(before_delivered, "NETWORK_RELAY_DATA")?;
+
+        // The binding keeps the real default gateway, so the kernel binding validates, and no daemon
+        // listens on it: the request is really sent and never answered.
+        let binding = GatewayBinding {
+            local_addr: CLIENT,
+            gateway_addr: GATEWAY,
+            interface: "veth-a".to_string(),
+        };
+        if let Err(error) = nodes[0].enable_port_mapping(binding, runtime.handle()) {
+            // The binding-error half is legacy evidence, not this case: an enable that fails anyway
+            // is printed with its own code instead of being read as a timeout.
+            println!(
+                "NETWORK_DIAG {}",
+                json!({"enable_error": error.to_string()})
+            );
+            return Err(error);
+        }
+        // One monotonic clock again: the refusal wait only moves the Node clock forward.
+        let base = now;
+        let start = Instant::now();
+        let deadline = start + OBSERVATION_WAIT;
+        let mut observed = false;
+        while Instant::now() < deadline && !observed {
+            now = advance(base, start);
+            pump(&mut nodes, now)?;
+            observed = nodes[0].port_mapping_observation().is_some();
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+        }
+        // Read every fact before the teardown, so a negative case keeps all of them.
+        let slot_present = nodes[0].port_mapping.is_some();
+        let mapping_absent = nodes[0].port_mapping_observation().is_none();
+        let failure = mapping_failure_evidence(&nodes[0]);
+        if observed || !slot_present {
+            println!(
+                "NETWORK_DIAG {}",
+                json!({
+                    "observation_after_refusal": observed,
+                    "mapping_slot_present": slot_present,
+                    "refusal": failure,
+                })
+            );
+        }
+        require(!observed, "NETWORK_REFUSED_MAPPING_OBSERVED")?;
+        require(slot_present, "NETWORK_MAPPING_SLOT_LOST")?;
+
+        // The mapping is not a transport: the very same hop/session/path keeps carrying DATA.
+        let second = ipv4(b"relay after refused mapping");
+        let after = nodes[0].send_ip(route, &second, 8, None, now)?;
+        pump(&mut nodes, now)?;
+        let delivered = nodes[1]
+            .receive_ip()
+            .is_some_and(|received| received.packet == second);
+        require(delivered, "NETWORK_RELAY_DATA_AFTER_REFUSAL")?;
+        let transport = nodes[0].path_transport(route, false, now)?;
+        let transport_unchanged = transport.kind == TransportKind::Udp4
+            && transport.remote_addr == before.remote_addr
+            && transport.socket == before.socket
+            && transport.hop_epoch == before.hop_epoch
+            && transport.epoch == before.epoch;
+        let session_epoch_unchanged = nodes[0].session_epoch(r_id) == epoch;
+        let hop_epoch_unchanged = nodes[0].neighbor_epoch(r_id) == hop;
+        let counter_advanced = mesh_wire::DataHeader::decode(&after)?.counter
+            > mesh_wire::DataHeader::decode(&baseline)?.counter;
+        require(transport_unchanged, "NETWORK_RELAY_CONTEXT_RESET")?;
+        require(session_epoch_unchanged, "NETWORK_SESSION_EPOCH_RESET")?;
+        require(hop_epoch_unchanged, "NETWORK_HOP_EPOCH_RESET")?;
+        require(counter_advanced, "NETWORK_COUNTER_RESET")?;
+
+        runtime.block_on(nodes[0].disable_port_mapping())?;
+        pump(&mut nodes, now)?;
+        let cleaned =
+            nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none();
+        require(cleaned, "NETWORK_MAPPING_CLEANUP")?;
+        Ok(json!({
+            "relay_tuple": relay.to_string(),
+            "gateway_target": GATEWAY.to_string(),
+            "mapping_absent": mapping_absent,
+            "mapping_slot_present": slot_present,
+            "mapping_failure_evidence": failure,
+            // An unanswered request grants nothing, so there is no lease to report.
+            "mapping_lease": Value::Null,
+            // Kernel DNAT rules are the runner's own measurement, never this Node's.
+            "mapping_kernel_rules_status": "NOT_OBSERVED_BY_NODE",
+            "data_before_refusal": before_delivered,
+            "data_after_refusal": delivered,
+            "transport_unchanged": transport_unchanged,
+            "session_epoch_unchanged": session_epoch_unchanged,
+            "hop_epoch_unchanged": hop_epoch_unchanged,
+            "counter_advanced": counter_advanced,
+            "mapping_cleanup": cleaned,
         }))
     })
 }

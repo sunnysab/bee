@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D5 network matrix: four owned-namespace cases, one fresh lifecycle per case.
+"""D5 network matrix: five owned-namespace cases, one fresh lifecycle per case.
 
 Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
 a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public
@@ -24,6 +24,15 @@ network, a real carrier or a gate result. Published claims stay inside the owned
   Neighbor/Hop/Session/Path/route and no mapping tuple on either end. This case is a deliberate
   negative: its record is this runner's `EXPECTED_FAILURE`, counted on its own line, never as a
   passing case and never as an execution failure (a `FAILED` record still is one).
+- `refused-mapping`: the double-NAT client -> router1 path with **no stock daemon at all**: the
+  binding keeps the kernel's own default gateway while nothing listens on its mapping port, so the
+  PCP/NAT-PMP request is really sent and simply times out (no binding error, no answer). The enable creates its own slot and no observation ever arrives,
+  while the already authenticated client -> relay Hop/Session/Path keeps carrying DATA with
+  unchanged Hop/Session epochs and an advanced Counter; router1 installs no DNAT rule for it. The
+  *refused* half of PM-03 is deliberately not provoked (a refused MAP expands its suggested external
+  port `0` over 1..65535 and logs one line per port, ~4.9 MiB per request — see `MAX_LOG`); it stays
+  covered by the legacy mismatch evidence (`BOUND_GATEWAY_MAPPING_DEADLINE_EXCEEDED`,
+  `PORT_MAPPING_BAD_BINDING`).
 
 Every namespace is entered through a descriptor this process holds (`nsenter --net=/proc/self/fd/N`),
 never through a PID, and every destination move is pinned to such a descriptor as well. Descriptors
@@ -64,11 +73,13 @@ ROOT = Path(__file__).resolve().parents[2]
 TEST = 'connectivity::join_tests::perf::network::'
 OWNER = 'owned_network_owner'
 JOIN_CASE = 'hard-nat-no-rendezvous'
+REFUSED_CASE = 'refused-mapping'
 CASES = {
     'double-nat': 'owned_double_nat_witness_challenge_fails_while_relay_data_continues',
     'dht-wan-mismatch': 'owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put',
     'ipv6-active': 'owned_ipv6_transport_stays_active_across_a_real_mapping_cycle',
     JOIN_CASE: 'owned_hard_nat_without_reachable_rendezvous_fails_explicitly',
+    REFUSED_CASE: 'owned_refused_mapping_leaves_relay_data_intact',
 }
 # The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
 # refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
@@ -100,9 +111,20 @@ CASE_TIMEOUT = 75
 # The hard-NAT case waits one bounded 15 s discovery cycle and confirms a bounded 5 s worker close,
 # so a smaller slice keeps the unchanged outer budget valid without touching the other three cases.
 JOIN_CASE_TIMEOUT = 24
-OUTER_TIMEOUT = 250
+# The refused-mapping case reuses the double-NAT links without the witness challenge and spends one
+# mapping observation budget that never answers, so it needs no full slice either.
+REFUSED_CASE_TIMEOUT = 45
+# The outer wait covers every case slice plus the fixtures' own build: the five slices sum to 294 s,
+# which stays inside the 300 s bound this runner has always kept.
+OUTER_TIMEOUT = 296
 HOLDER_LIFETIME = 120  # existing fixture default upper bound, unchanged
+# One log cap for every case, unchanged, and no case may provoke a *refused* MAP against the stock
+# daemon: the request's suggested external port is 0 (any), so stock walks 1..65535 and logs one
+# `LOG_DEBUG` line per port (`pcpserver.c` -> `check_upnp_rule_against_permissions`), ~4.9 MiB for a
+# single request. `refused-mapping` therefore takes the *timeout* branch and starts no daemon at all.
 MAX_LOG = 2 * 1024 * 1024
+# Cases that run from the pinned stock daemon; the rest own a mapping target that never answers.
+STOCK_UNUSED_CASES = (REFUSED_CASE,)
 MAX_VETH_PAIRS = 5
 NS_GET_USERNS = 0xB701
 NORMAL_UID = 1000  # the documented normal host user of this experiment
@@ -111,6 +133,13 @@ GATEWAY_READY_SECONDS = 5  # inside the existing per-case budget, never a new wi
 STOCK_PATH = Path('/home/sunnysab/Code/bee/target/connectivity-audit/router-tooling/build/miniupnpd')
 STOCK_SHA = '4fd595c52aba98ae08fcc2cce01bd932cd26012830dde0575fb79bc4e98a3c37'
 BANNED_RULES = ('dnat', 'redirect', '100.64')
+# The two jump chains miniupnpd fills itself: a rule in one of them is a mapping it really installed.
+NFT_MAPPING_CHAINS = ('prerouting_miniupnpd', 'miniupnpd')
+# The Node publishes no mapping failure today, so a refusal is recorded by the slot that stays held
+# instead of by an invented code; a real marker would be read from `stats.drop_reasons`.
+MAPPING_FAILURE_EXPOSED = 'EXPOSED'
+MAPPING_FAILURE_NOT_EXPOSED = 'NOT_EXPOSED_BY_API'
+MAPPING_FAILURE_STATUSES = (MAPPING_FAILURE_EXPOSED, MAPPING_FAILURE_NOT_EXPOSED)
 
 CLIENT, GATEWAY = '10.77.0.1', '10.77.0.2'
 WAN1, CARRIER_IN = '172.31.252.2', '172.31.252.1'
@@ -123,6 +152,7 @@ ROLES = {
     'dht-wan-mismatch': ('client', 'router1', 'carrier', 'witness'),
     'ipv6-active': ('client', 'router1', 'witness'),
     JOIN_CASE: ('client', 'router1', 'carrier', 'witness'),
+    REFUSED_CASE: ('client', 'router1', 'carrier', 'witness'),
 }
 
 
@@ -416,10 +446,10 @@ def links(case):
     proof reads back from `/proc/net/route`.
     """
     pairs = [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29'))]
-    if case in ('double-nat', 'dht-wan-mismatch', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', 'dht-wan-mismatch', JOIN_CASE):
         pairs.append((('router1', 'veth-wan-a', WAN1 + '/30'),
                       ('carrier', 'veth-wan-b', CARRIER_IN + '/30')))
-    if case in ('double-nat', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
         pairs.append((('carrier', 'veth-out-a', OUTER + '/24'),
                       ('witness', 'veth-out-b', WITNESS + '/24')))
     elif case == 'dht-wan-mismatch':
@@ -449,7 +479,7 @@ def provisions(case):
 def routes(case):
     """Every route this runner adds, as (role, argv). Exactly one IPv4 default exists in total."""
     plan = [('client', ['ip', 'route', 'add', 'default', 'via', GATEWAY, 'dev', 'veth-a'])]
-    if case in ('double-nat', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
         # The pre-mapping Relay reaches the outside witness only through the carrier hop.
         plan.append(('router1', ['ip', 'route', 'add', '172.31.254.0/24', 'via', CARRIER_IN,
                                  'dev', 'veth-wan-a']))
@@ -543,7 +573,7 @@ def carrier_rules(case):
     """
     if case == 'ipv6-active':
         return None
-    if case in ('double-nat', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
         return '''table inet carrier {
  counter inbound_drop {}
  chain forward { type filter hook forward priority 0; policy drop;
@@ -574,6 +604,10 @@ def gateway_config(case):
     # else (options.c optionids); miniupnpd.c turns exactly that key into ALLOWPRIVATEIPV4MASK, and
     # an unknown key such as `next_*` is a fatal "invalid option in file" under `-f`. No `ext_ip`
     # is needed: the daemon reads the WAN interface address itself, `ext_ip` only overrides it.
+    #
+    # Written only for the cases that start the daemon (`stock_gateway`). No case may provoke a
+    # *refused* MAP here: the permission table is not what amplifies, the refused request is (see
+    # `MAX_LOG`), so narrowing `allow` would not help and widening the cap is not the fix either.
     return (f'ext_ifname={extern_iface(case)}\n'
             'listening_ip=veth-b\n'
             'ext_allow_private_ipv4=yes\n'
@@ -582,6 +616,16 @@ def gateway_config(case):
             'uuid=01020304-0506-0708-090a-0b0c0d0e0f10\n'
             f'allow 1024-65535 {CLIENT}/32 47881-47881\n'
             'deny 0-65535 0.0.0.0/0 0-65535\n')
+
+
+def stock_gateway(case):
+    """Whether this case starts the pinned stock daemon at all.
+
+    The refused-mapping case owns a mapping target that never answers and deliberately does not
+    provoke a refused MAP: that request is what expands 1..65535 ports of logging (see `MAX_LOG`),
+    so no daemon is started for it and `gateway_config` is never written.
+    """
+    return case not in STOCK_UNUSED_CASES
 
 
 def counter_packets(text, name):
@@ -596,6 +640,21 @@ def counter_packets(text, name):
             require(type(packets) is int and packets >= 0, 'COUNTER_VALUE')
             return packets
     raise RuntimeError('COUNTER_NOT_FOUND')
+
+
+def mapping_rule_count(text):
+    """Rules the stock daemon installed for granted mappings; a refused request adds none.
+
+    The daemon fills the two jump chains of `router_rules` itself, so a rule there is a mapping it
+    really granted. Readiness is still proven elsewhere: neither the log nor a reply is parsed here.
+    """
+    document = json.loads(text)
+    rows = document.get('nftables')
+    require(isinstance(rows, list), 'NFT_RULESET_SHAPE')
+    return sum(1 for row in rows
+               if isinstance(row, dict) and isinstance(row.get('rule'), dict)
+               and row['rule'].get('family') == 'inet' and row['rule'].get('table') == 'filter'
+               and row['rule'].get('chain') in NFT_MAPPING_CHAINS)
 
 
 def ipv4_tuple_ok(value, address):
@@ -665,6 +724,32 @@ def join_failure_ok(result):
     return EXPECTED_FAILURE
 
 
+def refused_mapping_ok(evidence):
+    """A gateway refusal changes nothing about the data path it never carried.
+
+    The refusal is proven by the slot the enable really created and by the observation that never
+    arrived. The Node exposes no refusal code today, so that absence is a recorded status; the data
+    plane it must not touch is proven by the same tuple, the same epochs and an advanced Counter.
+    """
+    require(evidence.get('mapping_absent') is True, 'CASE_MAPPING_PRESENT_AFTER_REFUSAL')
+    require(evidence.get('mapping_slot_present') is True, 'CASE_MAPPING_NEVER_REQUESTED')
+    failure = evidence.get('mapping_failure_evidence')
+    require(isinstance(failure, dict), 'CASE_MAPPING_FAILURE_SHAPE')
+    require(failure.get('status') in MAPPING_FAILURE_STATUSES, 'CASE_MAPPING_FAILURE_STATUS')
+    if failure.get('status') == MAPPING_FAILURE_EXPOSED:
+        # A real refusal marker is only accepted together with the drop reasons it came from.
+        require(isinstance(failure.get('drop_reasons'), dict) and failure['drop_reasons'],
+                'CASE_MAPPING_FAILURE_WITHOUT_DROPS')
+    require(evidence.get('mapping_lease') is None, 'CASE_MAPPING_LEASE_AFTER_REFUSAL')
+    require(evidence.get('data_before_refusal') is True, 'CASE_DATA_BEFORE_REFUSAL')
+    require(evidence.get('data_after_refusal') is True, 'CASE_DATA_AFTER_REFUSAL')
+    require(evidence.get('transport_unchanged') is True, 'CASE_TRANSPORT_CHANGED')
+    require(evidence.get('session_epoch_unchanged') is True, 'CASE_SESSION_EPOCH_CHANGED')
+    require(evidence.get('hop_epoch_unchanged') is True, 'CASE_HOP_EPOCH_CHANGED')
+    require(evidence.get('counter_advanced') is True, 'CASE_COUNTER_RESET')
+    return failure['status']
+
+
 def unproven_cause_cases(entries):
     """Count of the DHT third state in one summary; it is never part of `recorded_cases`."""
     results = [entry.get('result') for entry in entries]
@@ -683,6 +768,15 @@ def announce_attempt_failed_cases(entries):
 def expected_failure_cases(entries):
     """Count of the deliberate negative case; it is neither a pass nor an execution failure."""
     return sum(entry.get('status') == EXPECTED_FAILURE for entry in entries)
+
+
+def refused_mapping_cases(entries):
+    """Count of the refused-mapping case in one summary.
+
+    It is a real pass, so it is also inside `recorded_cases`; this line only names it separately.
+    """
+    return sum(entry.get('case') == REFUSED_CASE and entry.get('status') == 'RECORDED'
+               for entry in entries)
 
 
 def result_record(text, case):
@@ -713,6 +807,8 @@ def result_record(text, case):
             ipv4_tuple_ok(result['evidence'].get('mapping_external'), WAN1)
             require(result['evidence'].get('mapping_reachability') == 'UNKNOWN',
                     'CASE_MAPPING_REACHABILITY')
+        elif case == REFUSED_CASE:
+            refused_mapping_ok(result['evidence'])
         elif case == 'ipv6-active':
             evidence = result['evidence']
             require(evidence.get('transport_kind') == 'UDP6', 'CASE_IPV6_TRANSPORT')
@@ -767,7 +863,7 @@ def plan_shape(case):
             'PLAN_DEFAULT_ROUTE')
     require(not v6_defaults, 'PLAN_IPV6_DEFAULT')
     require(not any(token in rules for token in BANNED_RULES), 'PLAN_CARRIER_RULE')
-    if case in ('double-nat', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
         require(any(argv[2:6] == ['add', '172.31.254.0/24', 'via', CARRIER_IN] for _, argv in planned),
                 'PLAN_RELAY_ROUTE')
         require('counter name inbound_drop drop' in rules and 'masquerade' in rules,
@@ -838,7 +934,8 @@ def remaining(started, budget=CASE_TIMEOUT):
 
 def case_budget(case):
     """Wall budget of one case; the three original cases keep their unchanged slice."""
-    return JOIN_CASE_TIMEOUT if case == JOIN_CASE else CASE_TIMEOUT
+    return {JOIN_CASE: JOIN_CASE_TIMEOUT, REFUSED_CASE: REFUSED_CASE_TIMEOUT}.get(
+        case, CASE_TIMEOUT)
 
 
 def stop(process):
@@ -893,8 +990,14 @@ def build(module, fixture, holders, case, run, deadline):
         carrier_file = run / (case + '-carrier.nft')
         write_text_new(carrier_file, carrier)
         command('carrier', ['nft', '-f', str(carrier_file)])
+    if not stock_gateway(case):
+        # No stock daemon: nothing here may reach its per-port logging path (see `MAX_LOG`). The
+        # topology above is still real, forwarded and measured.
+        return None
     config = run / (case + '-gateway.conf')
     write_text_new(config, gateway_config(case))
+    # Kept for every case that starts it: `-d` is what keeps the daemon in the foreground, which is
+    # how its liveness is read (`poll()`).
     return spawn_logged(module, fixture, holders['router1'],
                         [str(run / 'miniupnpd'), '-d', '-f', str(config)],
                         run / (case + '-gateway.log'))
@@ -954,10 +1057,15 @@ def run_case(args, case, binary):
         daemon = build(module, fixture, holders, case, run, case_started + budget)
         check_namespaces(module, holders, case)
         entry['gateway_ready'] = False
-        gateway = wait_gateway(module, holders['router1'], daemon,
-                               min(GATEWAY_READY_SECONDS, remaining(case_started, budget)))
-        entry['gateway_ready'] = gateway['ready']
-        entry['gateway_ready_status'] = 'READY'
+        # A case may own a mapping target that never answers, and then starts no daemon at all.
+        entry['stock_gateway'] = 'USED' if daemon is not None else 'NOT_USED'
+        if daemon is None:
+            entry['gateway_ready_status'] = 'NOT_USED'
+        else:
+            gateway = wait_gateway(module, holders['router1'], daemon,
+                                   min(GATEWAY_READY_SECONDS, remaining(case_started, budget)))
+            entry['gateway_ready'] = gateway['ready']
+            entry['gateway_ready_status'] = 'READY'
 
         input_dir = directory / 'input'
         input_dir.mkdir(mode=0o700)
@@ -980,6 +1088,11 @@ def run_case(args, case, binary):
         before = None
         if case == 'double-nat':
             before = counter_packets(ns_run(module, holders['carrier'], query), 'inbound_drop')
+        mapping_rules = None
+        if case == REFUSED_CASE:
+            # A granted mapping is the only thing that adds a rule to the daemon's own chains.
+            mapping_rules = mapping_rule_count(
+                ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
         try:
@@ -988,6 +1101,12 @@ def run_case(args, case, binary):
             entry['error'] = 'CASE_TIMEOUT'
             stop(process)
         entry['returncode'] = process.returncode
+        if mapping_rules is not None:
+            installed = mapping_rule_count(
+                ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
+            entry['mapping_rules'] = {'before': mapping_rules, 'after': installed,
+                                      'delta': installed - mapping_rules}
+            entry['mapping_rules_status'] = 'MEASURED'
         if before is not None:
             after = counter_packets(ns_run(module, holders['carrier'], query), 'inbound_drop')
             entry['kernel_counters'] = {'inbound_drop_before': before, 'inbound_drop_after': after,
@@ -999,9 +1118,10 @@ def run_case(args, case, binary):
         except (ValueError, KeyError, TypeError, RuntimeError) as error:
             entry.setdefault('error', repr(error))
             entry['result'] = unobserved_record(case, entry['error'])
-        entry['daemon_alive'] = daemon.poll() is None
+        entry['daemon_alive'] = None if daemon is None else daemon.poll() is None
         entry['holders_alive'] = all(holder['process'].poll() is None for holder in holders.values())
-        healthy = entry['daemon_alive'] and entry['holders_alive']
+        # Without a daemon there is nothing to keep alive: the held namespaces are the whole check.
+        healthy = entry['holders_alive'] and (daemon is None or entry['daemon_alive'])
         if expected_outcome(case) == EXPECTED_FAILURE and entry['result']['status'] == 'RECORDED':
             # The case exists to prove that a JOIN fails: that validated record is the expected
             # outcome, so it is counted on its own line and is neither a pass nor a failure.
@@ -1013,6 +1133,9 @@ def run_case(args, case, binary):
             if case == 'double-nat' and entry['kernel_counters'] is not None:
                 # Kernel evidence of the dropped witness challenge; a packet capture is still absent.
                 good = good and entry['kernel_counters']['inbound_drop_delta'] > 0
+            if case == REFUSED_CASE and entry.get('mapping_rules_status') == 'MEASURED':
+                # An unanswered request may not have left a DNAT rule (or a lease) behind.
+                good = good and entry['mapping_rules']['delta'] == 0
             entry['status'] = 'RECORDED' if good and healthy else 'FAILED'
         if entry['result']['status'] == REFUSAL_CAUSE_UNPROVEN:
             # Not a pass: the case keeps the real refusal it measured and says what stayed unproven.
@@ -1081,6 +1204,8 @@ def owned_matrix(args):
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
         # The deliberate negative is its own line: it satisfies its case without being a pass.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
+        # The refused-mapping case is a real pass and is named on its own line as well.
+        manifest['refused_mapping_cases'] = refused_mapping_cases(manifest['cases'])
         # A proven refusal with an unproven cause is counted on its own and never as a pass.
         manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
         # The worker layer's third state is its own line too, never inside the recorded count.
@@ -1179,6 +1304,8 @@ def main():
                                         for entry in manifest['cases'])
         # The hard-NAT case satisfies its own expectation by failing; it is never a pass either.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
+        # The refused-mapping case is a real pass and keeps a line of its own here too.
+        manifest['refused_mapping_cases'] = refused_mapping_cases(manifest['cases'])
         # The third DHT state stays outside the recorded count, so the total is still not a pass.
         manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
         manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
@@ -1222,15 +1349,25 @@ def main():
 
 
 def self_check():
-    assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE)
+    assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE,
+                            REFUSED_CASE)
     # The three original cases keep their unchanged 75 s; the fourth only waits one bounded
-    # discovery cycle, so the sum still fits the unchanged outer budget.
+    # discovery cycle and the fifth one bounded mapping cycle, so the sum still fits the outer
+    # budget this runner already had to wait on.
     assert CASE_TIMEOUT == 75 and 0 < JOIN_CASE_TIMEOUT < CASE_TIMEOUT
+    assert 0 < REFUSED_CASE_TIMEOUT < CASE_TIMEOUT
     assert case_budget('double-nat') == case_budget('dht-wan-mismatch') == CASE_TIMEOUT
     assert case_budget('ipv6-active') == CASE_TIMEOUT
     assert case_budget(JOIN_CASE) == JOIN_CASE_TIMEOUT
-    assert sum(case_budget(case) for case in CASES) < OUTER_TIMEOUT < 300
+    assert case_budget(REFUSED_CASE) == REFUSED_CASE_TIMEOUT
+    assert sum(case_budget(case) for case in CASES) == 294 < OUTER_TIMEOUT < 300
     assert HOLDER_LIFETIME == 120
+    # One log cap for every case, and the refused-mapping case never provokes a refused MAP against
+    # stock (that is the branch which expands 1..65535 and logs one line per port), so no cap moved.
+    assert MAX_LOG == 2 * 1024 * 1024
+    assert stock_gateway(REFUSED_CASE) is False
+    assert all(stock_gateway(case) for case in CASES if case != REFUSED_CASE)
+    assert STOCK_UNUSED_CASES == (REFUSED_CASE,)
     shapes = {case: plan_shape(case) for case in CASES}
     assert shapes['double-nat']['veth_pairs'] == 3 and shapes['double-nat']['namespaces'] == 4
     assert shapes['dht-wan-mismatch']['veth_pairs'] == 4
@@ -1240,11 +1377,23 @@ def self_check():
     assert set(ROLES[JOIN_CASE]) == {'client', 'router1', 'carrier', 'witness'}
     assert shapes[JOIN_CASE]['veth_pairs'] == 3 and shapes[JOIN_CASE]['namespaces'] == 4
     assert shapes[JOIN_CASE]['default_routes'] == 1
+    # The refused-mapping case reuses those links and the same home NAT, and asks for nothing on the
+    # carrier side: three pairs, four roles, one client default.
+    assert set(ROLES[REFUSED_CASE]) == {'client', 'router1', 'carrier', 'witness'}
+    assert shapes[REFUSED_CASE]['veth_pairs'] == 3 and shapes[REFUSED_CASE]['namespaces'] == 4
+    assert shapes[REFUSED_CASE]['default_routes'] == 1
     assert not [argv for role, argv in routes(JOIN_CASE)
                 if role != 'client' and argv[2:5] == ['add', 'default', 'via']]
     assert carrier_rules(JOIN_CASE) == carrier_rules('double-nat')
     assert gateway_config(JOIN_CASE) == gateway_config('double-nat')
     assert extern_iface(JOIN_CASE) == 'veth-wan-a'
+    # The refused-mapping case starts no daemon, so its config is never written; what it may not do
+    # is keep a permission table of its own, because the amplification lives in the refused request
+    # and not in the rules.
+    assert gateway_config(REFUSED_CASE) == gateway_config('double-nat')
+    assert f'allow 1024-65535 {CLIENT}/32 47881-47881' in gateway_config('double-nat')
+    assert extern_iface(REFUSED_CASE) == 'veth-wan-a'
+    assert carrier_rules(REFUSED_CASE) == carrier_rules('double-nat')
     assert all(shape['default_routes'] == 1 and shape['ipv6_default_routes'] == 0
                for shape in shapes.values())
     # The IPv6 case has no carrier at all, so nothing may read or address one.
@@ -1415,6 +1564,19 @@ def self_check():
             pass
         else:
             assert False, 'missing counter accepted'
+    # The refused-mapping case counts only the rules the daemon installed for granted mappings.
+    ruleset = json.dumps({'nftables': [
+        {'chain': {'family': 'inet', 'table': 'filter', 'name': 'miniupnpd'}},
+        {'rule': {'family': 'inet', 'table': 'filter', 'chain': 'prerouting_miniupnpd'}},
+        {'rule': {'family': 'inet', 'table': 'filter', 'chain': 'miniupnpd'}},
+        {'rule': {'family': 'inet', 'table': 'filter', 'chain': 'forward'}}]})
+    assert mapping_rule_count(ruleset) == 2
+    try:
+        mapping_rule_count('{"nftables": {}}')
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'ruleset without a rule list accepted'
     mismatch = {'case': 'dht-wan-mismatch', 'status': 'RECORDED', 'error': None,
                 'evidence': {'verdict': True, 'announce_refusal': 'DHT_WAN_MISMATCH',
                              'refusal_cause': REFUSAL_PROVEN_CAUSE_MISMATCH,
@@ -1524,7 +1686,7 @@ def self_check():
         else:
             assert False, 'hard-NAT case accepted without its expected negative'
     # Counted on its own line, and the matrix is still satisfied by pass + expected failure.
-    per_case = [{'status': 'RECORDED'}] * 3 + [{'status': EXPECTED_FAILURE}]
+    per_case = [{'status': 'RECORDED'}] * (len(CASES) - 1) + [{'status': EXPECTED_FAILURE}]
     assert expected_failure_cases(per_case) == 1
     assert expected_failure_cases([{'status': 'RECORDED'}, {'status': 'FAILED'}, {}]) == 0
     assert (sum(entry['status'] == 'RECORDED' for entry in per_case)
@@ -1628,6 +1790,58 @@ def self_check():
             pass
         else:
             assert False, 'wrong external tuple accepted'
+    # A refused mapping: the slot the enable created stays held, no answer ever arrives, and the
+    # data path it never carried reports the same tuple, epochs and an advanced Counter.
+    refused = {'case': REFUSED_CASE, 'status': 'RECORDED', 'error': None,
+               'evidence': {'mapping_absent': True, 'mapping_slot_present': True,
+                            'mapping_failure_evidence': {
+                                'status': MAPPING_FAILURE_NOT_EXPOSED, 'drop_reasons': {}},
+                            'mapping_lease': None, 'data_before_refusal': True,
+                            'data_after_refusal': True, 'transport_unchanged': True,
+                            'session_epoch_unchanged': True, 'hop_epoch_unchanged': True,
+                            'counter_advanced': True, 'observed_wan_ip': None},
+               'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+               'public_network_tested': False}
+    refused_text = 'NETWORK_JSON ' + json.dumps(refused)
+    assert result_record(refused_text, REFUSED_CASE)['status'] == 'RECORDED'
+    # A real refusal marker is only accepted together with the drop reasons it came from.
+    exposed = {**refused, 'evidence': {**refused['evidence'],
+                                       'mapping_failure_evidence': {
+                                           'status': MAPPING_FAILURE_EXPOSED, 'drop_reasons': {}}}}
+    assert result_record('NETWORK_JSON ' + json.dumps(
+        {**refused, 'evidence': {**refused['evidence'],
+                                 'mapping_failure_evidence': {
+                                     'status': MAPPING_FAILURE_EXPOSED,
+                                     'drop_reasons': {'PORT_MAPPING_REFUSED': 1}}}}),
+        REFUSED_CASE)['status'] == 'RECORDED'
+    for broken in (refused_text.replace('"mapping_absent": true', '"mapping_absent": false'),
+                   refused_text.replace('"mapping_slot_present": true',
+                                        '"mapping_slot_present": false'),
+                   refused_text.replace('"data_before_refusal": true',
+                                        '"data_before_refusal": false'),
+                   refused_text.replace('"data_after_refusal": true',
+                                        '"data_after_refusal": false'),
+                   refused_text.replace('"transport_unchanged": true',
+                                        '"transport_unchanged": false'),
+                   refused_text.replace('"session_epoch_unchanged": true',
+                                        '"session_epoch_unchanged": false'),
+                   refused_text.replace('"hop_epoch_unchanged": true',
+                                        '"hop_epoch_unchanged": false'),
+                   refused_text.replace('"counter_advanced": true',
+                                        '"counter_advanced": false'),
+                   refused_text.replace('"mapping_lease": null', '"mapping_lease": 120'),
+                   refused_text.replace(MAPPING_FAILURE_NOT_EXPOSED, 'ASSUMED'),
+                   'NETWORK_JSON ' + json.dumps(exposed),
+                   refused_text.replace(REFUSED_CASE, 'double-nat')):
+        try:
+            result_record(broken, REFUSED_CASE)
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'refused mapping accepted without its own facts'
+    # It is a real pass, so it is counted inside the recorded cases and on its own line as well.
+    assert refused_mapping_cases([{'case': REFUSED_CASE, 'status': 'RECORDED'}]) == 1
+    assert refused_mapping_cases([{'case': REFUSED_CASE, 'status': 'FAILED'}, {}]) == 0
     # Daemon readiness: a live listener decides; an exited child or noisy text never does.
     udp = ('  sl  local_address rem_address   st\n'
            f'   0: 00000000:{GATEWAY_PORT:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000 0\n')
