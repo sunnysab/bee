@@ -1,7 +1,7 @@
 """D1: real Node UDP mappings, renewal, router restart and refusals on an owned miniupnpd fixture.
 
-The legacy entry creates two anonymous child netns, a veth pair, a dummy WAN and the nft jumps
-miniupnpd 2.3.11 needs. The separate owned-witness entry uses three netns and a private WAN veth.
+The legacy entry creates two anonymous child netns, a veth pair, a dummy WAN, one client-only
+default route for the current SDK kernel binding and the nft jumps miniupnpd 2.3.11 needs. The separate owned-witness entry uses three netns and a private WAN veth.
 Only real Node-bound UDP sockets are mapped; stock legal PCP lifetimes and actual grants bound
 renewal/recovery waits. Mapping observations stay MAPPED/unknown, never VERIFIED. Only the new
 entry attempts authenticated Mesh DATA from a real WAN-side Node; public deployment stays closed.
@@ -527,6 +527,28 @@ def cgnat_stage(f, holder, router, client, gateway, log):
         if record['cleanup'].get('interrupted_during_cleanup'):
             raise KeyboardInterrupt
     return record
+
+
+def legacy_setup_commands():
+    """Legacy dummy WAN plus one client-only default; only the client netns runs the Node."""
+    return [
+        ('router', ['ip', 'link', 'add', 'gw_wan0', 'type', 'dummy']),
+        ('router', ['ip', 'addr', 'flush', 'dev', 'gw_wan0']),
+        ('router', ['ip', 'addr', 'add', WAN_CIDR, 'dev', 'gw_wan0']),
+        ('router', ['ip', 'link', 'set', 'gw_wan0', 'up']),
+        # The current SDK kernel binding accepts exactly one trusted default in the Node namespace.
+        ('client', ['ip', 'route', 'add', 'default', 'via', '10.77.0.2',
+                    'dev', fixture_module.IF_A]),
+    ]
+
+
+def legacy_setup(f, client_holder, router):
+    """Apply the legacy plan by role; no parent or host namespace is ever a target."""
+    holders = {'client': client_holder, 'router': router}
+    for role, argv in legacy_setup_commands():
+        if role not in holders:
+            raise ValueError('LEGACY_SETUP_ROLE_NOT_OWNED')
+        command(f, holders[role], argv)
 
 
 def owned_setup_commands(witness_pid):
@@ -1702,9 +1724,7 @@ def run_generation(f, log, body, *, owned_witness=False):
             for role, argv in owned_setup_commands(witness['pid']):
                 command(f, holders[role], argv)
         else:
-            command(f, router, ['ip', 'link', 'add', 'gw_wan0', 'type', 'dummy'])
-            set_wan(f, router, WAN_CIDR)
-            command(f, router, ['ip', 'link', 'set', 'gw_wan0', 'up'])
+            legacy_setup(f, client_holder, router)
         command(f, router, ['sysctl', '-qw', 'net.ipv4.ip_forward=1'])
         nft = BASE / 'fixture.nft'
         nft.write_text(owned_nft_rules() if owned_witness else NFT_RULES)
@@ -2584,6 +2604,25 @@ def self_check():
         failures.append('the staged process budget cannot cover a confirmed grant')
     if HOLDER_LIFETIME <= STAGED_BOUND_SECONDS + 30:
         failures.append('the D1 holder budget cannot cover a staged process and cleanup')
+    legacy_plan = legacy_setup_commands()
+    legacy_default = ['ip', 'route', 'add', 'default', 'via', '10.77.0.2',
+                      'dev', fixture_module.IF_A]
+    legacy_defaults = [(role, argv) for role, argv in legacy_plan
+                       if argv[:4] == legacy_default[:4]]
+    if legacy_defaults != [('client', legacy_default)]:
+        failures.append('the legacy client namespace does not hold exactly one default gateway')
+    if {role for role, _ in legacy_plan} != {'client', 'router'}:
+        failures.append('a legacy setup command targets a namespace outside the two child netns')
+    with patch(__name__ + '.legacy_setup_commands', return_value=[('witness', legacy_default)]), \
+            patch(__name__ + '.command') as unrun:
+        try:
+            legacy_setup(SimpleNamespace(), None, None)
+        except ValueError:
+            pass
+        else:
+            failures.append('a legacy setup command with a foreign role was accepted')
+    if unrun.called:
+        failures.append('a legacy setup command with a foreign role reached the mutating command')
     for bad in (0, -1, MAX_LEASE_SECONDS + 1, True, '120', None, 120.0):
         try:
             renewal_window(bad)
