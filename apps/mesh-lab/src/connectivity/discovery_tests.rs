@@ -11,8 +11,8 @@ use super::{
     },
 };
 use crate::{
-    Bucket, Node,
-    experiment::{ipv4, path, pump, session},
+    Bucket, Node, REBIND_MAX_ENDPOINTS,
+    experiment::{WALL, ipv4, path, pump, session},
 };
 use mainline::Testnet;
 use mesh_core::{
@@ -182,6 +182,93 @@ fn one_address_per_seed_gets_three_attempts() {
             .poll(&snapshot(6, 6, &["127.0.0.9:4000"]), &seeds, 7, 20_000)
             .is_empty()
     );
+}
+
+#[test]
+fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<()> {
+    // One seed identity and one address repeated 64 times. The production batch is already
+    // de-duplicated by `DhtBackend`, and the admission table keys attempts by (seed, address), so a
+    // replayed batch can neither grow the container past its existing bounds nor buy extra tries.
+    let seed: [u8; 32] = [4; 32];
+    let seeds = [seed];
+    let address: SocketAddrV4 = "127.0.0.9:4000".parse().expect("literal v4");
+    let batch = Snapshot {
+        sequence: 1,
+        generation: 1,
+        hints: vec![address; 64],
+        ..Snapshot::default()
+    };
+    let mut admission = Admission::new();
+    let (mut accepted, mut widest) = (0, 0);
+    for step in 0..64u64 {
+        // A fresh sequence models the worker republishing the same duplicated batch.
+        let mut replay = batch.clone();
+        replay.sequence = step + 1;
+        let picked = admission.poll(&replay, &seeds, 1, step * 2_000);
+        widest = widest.max(picked.len());
+        accepted += picked.len();
+        assert!(
+            picked
+                .iter()
+                .all(|(peer, hint)| *peer == seed && *hint == address)
+        );
+    }
+    // The existing per-pair bound is three attempts; every later poll is refused by rate limiting.
+    assert_eq!(accepted, 3);
+    assert!(widest <= MAX_POLL_HINTS);
+    assert_eq!(admission.attempts.len(), 1, "one pair, not 64 records");
+    assert!(admission.attempts.len() <= MAX_CONTAINER);
+    assert_eq!(admission.attempts.get(&(seed, address)), Some(&3));
+
+    // The same duplicates through the existing discovered-Neighbor entry of one authorized node. A
+    // silent socket can never complete Cookie/Noise, so nothing may become verified state.
+    let (own, forged) = (Identity::generate()?, Identity::generate()?);
+    let forged_id = forged.id();
+    let mut trust = Trust::new(network_id(&own.public()));
+    trust.add(own.public(), true, true);
+    trust.add(forged.public(), true, true);
+    let silent = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let SocketAddr::V4(silent_address) = silent.local_addr()? else {
+        return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
+    };
+    let mut nodes = vec![Node::bind(
+        own,
+        trust,
+        &[SocketAddr::from(([127, 0, 0, 1], 0))],
+    )?];
+    let (mut started, mut refused) = (0, 0);
+    for _ in 0..64 {
+        let attempt =
+            nodes[0].begin_discovered_neighbor(forged_id, SocketAddr::V4(silent_address), WALL, 0);
+        match attempt {
+            Ok(_) => started += 1,
+            Err(Error::Invalid("HOP_HANDSHAKE_BUSY")) => refused += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    assert_eq!((started, refused), (1, 63));
+    assert_eq!(
+        nodes[0].neighbors.len(),
+        1,
+        "one placeholder, not one Neighbor"
+    );
+    let neighbor = &nodes[0].neighbors[&forged_id];
+    assert!(
+        neighbor
+            .endpoints
+            .contains_key(&SocketAddr::V4(silent_address))
+    );
+    assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
+    assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
+    assert_eq!(nodes[0].handshakes.len(), 1);
+    pump(&mut nodes, 0)?;
+    assert!(nodes[0].neighbor_epoch(forged_id).is_none());
+    assert!(nodes[0].endpoint(forged_id, 0, None).is_err());
+    assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+    assert!(!nodes[0].routes.contains_key(&forged_id));
+    assert_eq!(nodes[0].paths.path_count(), 0);
+    assert_eq!(nodes[0].trust.members.len(), 2);
+    Ok(())
 }
 
 #[test]

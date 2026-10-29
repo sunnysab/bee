@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     Limits,
-    connectivity::{DiscoverySeeds, discovery::Config},
+    connectivity::{DiscoverySecret, DiscoverySeeds, discovery::Config},
 };
 use mesh_core::membership::{TICKET_LEN, Ticket, TicketClaims};
 use sha2::Digest;
@@ -42,6 +42,44 @@ fn member_with_limits(
         &[SocketAddr::from(([127, 0, 0, 1], 0))],
         NetScope::LoopbackLab,
         limits,
+        WALL,
+        0,
+    )?;
+    Ok((node, ticket))
+}
+
+/// One member whose ticket claims an explicit `NetworkId`: two deployments can share that raw id
+/// (and therefore the protected secret and its 20-byte key) while pinning different authorities.
+fn member_of_network(
+    root: &Identity,
+    network: NetworkId,
+    scratch: &Scratch,
+    name: &str,
+) -> Result<(Node, Ticket)> {
+    let identity = Identity::generate()?;
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network,
+            subject: identity.public(),
+            revision: 1,
+            not_before: WALL,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        root,
+    )?;
+    let node = Node::bind_member(
+        identity,
+        crate::enrollment::Config {
+            ticket: ticket.clone(),
+            authorities: vec![root.public()],
+            sequence_file: scratch.0.join(name),
+        },
+        &[SocketAddr::from(([127, 0, 0, 1], 0))],
+        NetScope::LoopbackLab,
+        Limits::default(),
         WALL,
         0,
     )?;
@@ -580,5 +618,109 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
         .encrypt(&packet, label, 8, 0)?;
     assert_eq!(mesh_wire::DataHeader::decode(&probe)?.counter, counter + 2);
     runtime.block_on(nodes[0].disable_discovery())?;
+    Ok(())
+}
+
+#[test]
+fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Result<()> {
+    let (files_one, files_two) = (Scratch::new()?, Scratch::new()?);
+    let (authority_one, authority_two) = (Identity::generate()?, Identity::generate()?);
+    // The raw NetworkId is a value, not an authorization proof: both deployments claim it.
+    let network: NetworkId = [0x42; 32];
+    let (a, _) = member_of_network(&authority_one, network, &files_one, "a")?;
+    let (b, _) = member_of_network(&authority_two, network, &files_two, "b")?;
+    let (a_id, b_id) = (a.id(), b.id());
+    // One secret record copied between hosts plus the same NetworkId is exactly one 20-byte key.
+    let key = protected_key(&files_one, network)?;
+    assert_eq!(std::fs::copy(files_one.record(), files_two.record())?, 100);
+    std::fs::set_permissions(files_two.record(), std::fs::Permissions::from_mode(0o600))?;
+    let shared = *DiscoverySecret::load(&files_two.record(), network)?
+        .current()?
+        .as_bytes();
+    assert_eq!(shared, key, "both sides share one discovery key");
+    let (a_addr, b_addr) = (mesh_addr(&a)?, mesh_addr(&b)?);
+    let mut nodes = vec![a, b];
+    // The key is a rendezvous only: identity still comes from each side's own pinned authority.
+    assert_eq!(nodes[0].member_count(), Some(1));
+    assert_eq!(nodes[1].member_count(), Some(1));
+    assert!(nodes[0].trust.member(&b_id).is_err());
+    assert!(nodes[1].trust.member(&a_id).is_err());
+    // A's real socket is exactly what a lookup under the shared key can return; delivery itself is
+    // covered by the existing worker fixture. The identity is still refused by the existing
+    // discovered-Neighbor entry before any tuple, Handshake or Neighbor is created.
+    assert!(matches!(
+        nodes[1].begin_discovered_neighbor(a_id, SocketAddr::from(a_addr), WALL, 0),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    assert!(matches!(
+        nodes[0].begin_discovered_neighbor(b_id, SocketAddr::from(b_addr), WALL, 0),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    pump(&mut nodes, 0)?;
+    for (index, peer) in [b_id, a_id].into_iter().enumerate() {
+        assert!(nodes[index].begin_session(peer, WALL, 0).is_err());
+        let node = &nodes[index];
+        assert!(node.neighbor_epoch(peer).is_none());
+        assert!(node.session_epoch(peer).is_none());
+        assert!(
+            !node.neighbors.contains_key(&peer),
+            "a refused hint leaves no placeholder"
+        );
+        assert!(node.sessions.is_empty() && node.hop_keys.is_empty());
+        assert!(!node.routes.contains_key(&peer));
+        assert_eq!(node.paths.path_count(), 0);
+        assert_eq!(node.member_count(), Some(1));
+        assert!(node.authorized_config().is_err(), "no management authority");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let authority = Identity::generate()?;
+    let network = network_id(&authority.public());
+    // Only the network is known here: no ticket, so no enrollment, member term or management view.
+    // A display name has no authorization role, so this is the whole identity of the node.
+    let identity = Identity::generate()?;
+    let mut trust = Trust::new(network);
+    trust.add(identity.public(), true, true);
+    let mut node = Node::bind(identity, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?;
+    assert!(node.enrollment.is_none() && node.member_count().is_none());
+    // A name cannot be turned into a seed either: the protected collection refuses an empty batch
+    // and never creates or repairs a file on its own.
+    let seeds = scratch.0.join("seeds");
+    assert!(matches!(
+        DiscoverySeeds::create(&seeds, network, node.id(), &[]),
+        Err(Error::Invalid("DISCOVERY_SEED_LIMIT"))
+    ));
+    assert!(!seeds.exists());
+    assert!(DiscoverySeeds::load(&seeds, network, node.id()).is_err());
+    assert!(!seeds.exists());
+    let options = |seeds: Vec<[u8; 32]>, secret: PathBuf| Config {
+        secret,
+        seeds,
+        bootstrap: Vec::new(),
+        announce: false,
+        allow_unverified_announce: false,
+    };
+    // Both entry points stop at their existing configuration gate, before any worker exists.
+    assert!(matches!(
+        node.enable_discovery(options(Vec::new(), PathBuf::new()), runtime.handle()),
+        Err(Error::Invalid("DISCOVERY_SECRET_PATH"))
+    ));
+    let stranger = mesh_core::identity::node_id(&Identity::generate()?.public());
+    assert!(matches!(
+        node.enable_discovery(options(vec![stranger], scratch.record()), runtime.handle()),
+        Err(Error::Invalid("NOT_AUTHORIZED"))
+    ));
+    assert!(!node.discovery_enabled() && node.discovery_cleanup.is_none());
+    assert!(node.neighbors.is_empty() && node.sessions.is_empty() && node.routes.is_empty());
+    assert!(node.hop_keys.is_empty() && node.paths.path_count() == 0);
+    assert_eq!(node.trust.members.len(), 1);
+    assert!(node.authorized_config().is_err());
     Ok(())
 }
