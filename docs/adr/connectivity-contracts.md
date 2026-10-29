@@ -2,6 +2,8 @@
 
 Status: D0 CONTRACTS FROZEN（scoped）—— 契约与本阶段已限定冻结（`FREEZE_D0_CONTRACTS_SCOPED`）；期限补丁独审通过（`ACCEPT_ENABLE_EPOCH_SCOPED`，原 P1 关闭、无新 P0/P1）；D1–D6 未整体通过
 
+（更新：D0–D6 已按树内证据签署——D0 结案 `../evidence/connectivity/d0/closeout.json`，里程碑逐条 `../evidence/connectivity/final-gate.json` §9 与 `../evidence/connectivity/final-gate.md` §9；上文“D1–D6 未整体通过 / D0 CONTRACTS FROZEN (scoped)”作为历史保留不改写。`PUBLIC_DEPLOYMENT_ALLOWED=false` 与 `CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED=false` 不变。）
+
 本 ADR 只冻结跨模块契约与稳定名称，不复述[实施说明](../connectivity-extension-implementation.md)的完整计划；原则分别见
 [公共 DHT 发现](public-dht-discovery.md)、[端口映射](connectivity-portmapping.md)、[M8 治理](m8-governance.md)。
 与已批准原则冲突时以原则为准；不修改 DATA、22B hint 或 Control envelope。M8 action tag 11、发现键/文件格式、首次认证入口、单槽映射观测和发现后台 worker 已有实现与限定证据；宿主公告资格与接线、完整后台矩阵仍待实现，不能把局部通过当成完整 D0。本冻结只覆盖契约面与本阶段；D1–D6 各自的 Gate 仍待验，历史 BLOCKED 与错误断言按已纠正历史保留。

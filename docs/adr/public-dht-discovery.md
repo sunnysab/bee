@@ -2,6 +2,8 @@
 
 Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，Root 编辑时点为 `115b804`。
 
+（更新：D0–D6 已按树内证据签署——D0 结案 `../evidence/connectivity/d0/closeout.json`，里程碑逐条 `../evidence/connectivity/final-gate.json` §9 与 `../evidence/connectivity/final-gate.md` §9；上文“D1–D6 未整体通过 / D0 CONTRACTS FROZEN (scoped)”作为历史保留不改写。`PUBLIC_DEPLOYMENT_ALLOWED=false` 与 `CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED=false` 不变。）
+
 本 ADR 记录已批准原则与依赖阻塞。基线由主代理执行，见[实施说明](../connectivity-extension-implementation.md)；固定 `mainline` 补丁、可选 `connectivity-dht` 后端与发现 worker 已限定验收。宿主公告原结论 `ACCEPT_HOST_ANNOUNCE_SCOPED` 仅覆盖源 `39e3cc1` delta；Root 编辑时点 `115b804` 已含 D4 seed、SDK guard、D3 宿主、D2 publication及自动链路批准/Pending修复，其真实 Root 小门禁见原交付。当前 115＋782 诊断语义合流已完成 fresh QA 与限定独审，待本次交付提交及 Root fast-forward/真实 Root 门禁（以新交付回执为准），不代表完整 D4/D5 NAT 或最终 D6。SDK events/perf 尚未合入。历史隔离验证仍见[原合流证据](../evidence/connectivity/host-integration/001/README.md)，实现理由见[架构笔记](../../.agents/notes/implemented/architecture/2026-10-29-guarded-discovery-announcement.md)。
 
 ## Problem
