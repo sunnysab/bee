@@ -1287,8 +1287,13 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         // increment of its own, so each round hands it the real time this wait already spent.
         let mut now = 0u64;
         let start = Instant::now();
-        let refusals =
-            |node: &Node| node.stats.drop_reasons.get("NOT_AUTHORIZED").copied().unwrap_or(0);
+        let refusals = |node: &Node| {
+            node.stats
+                .drop_reasons
+                .get("NOT_AUTHORIZED")
+                .copied()
+                .unwrap_or(0)
+        };
         let deadline = start + OBSERVATION_WAIT;
         while Instant::now() < deadline && refusals(&nodes[0]) == 0 {
             now = start.elapsed().as_millis() as u64;
