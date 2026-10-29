@@ -1,5 +1,6 @@
-//! Two cross-component fixtures: one protected discovery key, one private DHT and the existing
-//! NeighborAuth chain, driven only through the lab APIs that already exist.
+//! Two cross-component fixtures plus one owned DHT-off acceptance case: one protected discovery
+//! key, one private DHT and the existing NeighborAuth chain, driven only through the lab APIs that
+//! already exist.
 //!
 //! Every DHT query and every file access runs on the test thread between polls; nothing blocks
 //! inside `Node::poll`. The DHT only ever supplies an address: `Trust` keeps every identity
@@ -296,5 +297,125 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
         2,
         "an announcement never creates a member"
     );
+    Ok(())
+}
+
+/// DHT-07, bootstrap half: discovery is never enabled and the DHT router this network would use is
+/// unbound, yet the operator-configured Neighbor tuple alone still yields Neighbor -> Session ->
+/// Path and a real DATA delivery over UDP. Every address either Node holds comes from `add_peer`;
+/// both mesh sockets are loopback (`LoopbackLab`, which the `IsolatedLab` policy also permits) and
+/// no name is ever resolved.
+#[ignore = "owned DHT-off acceptance case; run explicitly with --ignored"]
+#[test]
+fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let (a_id, b_id) = (a.id(), b.id());
+    // Two real HopAuth Nodes in one NetworkId; neither trusts anything beyond the two keys below.
+    let mut nodes = pair(a, b)?;
+    let (a_mesh, b_mesh) = (mesh_addr(&nodes[0])?, mesh_addr(&nodes[1])?);
+    assert!(a_mesh.ip().is_loopback() && b_mesh.ip().is_loopback());
+
+    // The existing configuration path is the only source of an address here: `add_peer` refuses a
+    // stranger and is the only writer of a Neighbor's `configured` set, so nothing about ACL,
+    // signature or membership is bypassed.
+    nodes[0].add_peer(b_id, vec![SocketAddr::from(b_mesh)])?;
+    nodes[1].add_peer(a_id, vec![SocketAddr::from(a_mesh)])?;
+    assert!(
+        nodes[0].neighbors[&b_id]
+            .configured
+            .contains(&SocketAddr::from(b_mesh))
+    );
+    assert!(nodes[0].neighbors[&b_id].validated.is_empty());
+    assert!(!nodes[0].neighbors[&b_id].dynamic);
+    assert_eq!(nodes[0].routes.get(&b_id), Some(&b_id));
+
+    // One loopback router tuple nothing listens on: binding it proves the port was free, and the
+    // second bind runs after the socket is released, so the tuple is genuinely unbound. Both Node
+    // sockets are already held, so this port can never alias either of them.
+    let unreachable = {
+        let socket = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let SocketAddr::V4(address) = socket.local_addr()? else {
+            return Err(Error::Invalid("JOIN_FIXTURE_NOT_IPV4"));
+        };
+        drop(socket);
+        std::net::UdpSocket::bind(SocketAddr::V4(address))?;
+        address
+    };
+    // The discovery options this network would need: no seed at all and a router that cannot answer.
+    // They are never handed to `enable_discovery`, because this case has to pass without a worker.
+    let options = protected_seeds::config(&scratch, vec![unreachable]);
+    assert_eq!(options.bootstrap, vec![unreachable]);
+    assert!(options.seeds.is_empty() && !options.announce);
+    for node in &nodes {
+        assert!(!node.discovery_enabled());
+        assert!(node.discovery.is_none() && node.discovery_cleanup.is_none());
+        assert!(node.discovery_local_addr().is_none());
+    }
+
+    // Neighbor: the configured tuple is explicitly validated. A discovered placeholder owns no
+    // `configured` entry, so it could never satisfy the assertions below.
+    nodes[0].begin_neighbor_at(b_id, SocketAddr::from(b_mesh), WALL, 0)?;
+    pump(&mut nodes, 0)?;
+    let hop = nodes[0]
+        .neighbor_epoch(b_id)
+        .ok_or(Error::Invalid("DHT_OFF_NO_NEIGHBOR"))?;
+    assert_eq!(nodes[1].neighbor_epoch(a_id), Some(hop));
+    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
+    assert!(
+        nodes[0].neighbors[&b_id]
+            .validated
+            .contains_key(&(0, SocketAddr::from(b_mesh)))
+    );
+    assert_eq!(nodes[0].endpoint(b_id, 0, None)?, SocketAddr::from(b_mesh));
+
+    // Session and Path over the same tuple.
+    session(&mut nodes, 0, 1, 0)?;
+    let epoch = nodes[0]
+        .session_epoch(b_id)
+        .ok_or(Error::Invalid("DHT_OFF_NO_SESSION"))?;
+    assert_eq!(nodes[1].session_epoch(a_id), Some(epoch));
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    let transport = nodes[0].path_transport(route, false, 0)?;
+    assert_eq!(transport.remote_addr, SocketAddr::from(b_mesh));
+    assert_eq!(transport.socket, 0);
+    assert_eq!(transport.hop_epoch, hop);
+    assert_eq!(transport.epoch, epoch);
+
+    // One real DATA packet over the real UDP transport.
+    let packet = ipv4(b"configured peer with discovery off and an unreachable bootstrap");
+    nodes[0].send_ip(route, &packet, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    let received = nodes[1]
+        .receive_ip()
+        .ok_or(Error::Invalid("DHT_OFF_NO_DATA"))?;
+    assert_eq!(received.packet, packet);
+    assert_eq!(
+        (
+            received.socket,
+            received.peer,
+            received.ingress,
+            received.epoch
+        ),
+        (0, a_id, a_id, epoch)
+    );
+    assert!(nodes[1].receive_ip().is_none());
+
+    // Nothing above could have been a hint: no worker exists, no lookup was attempted, and the
+    // tuple that carried the DATA is exactly the one `add_peer` wrote.
+    for node in &nodes {
+        assert!(!node.discovery_enabled());
+        assert!(node.discovery_local_addr().is_none());
+        assert!(
+            !node
+                .stats
+                .drop_reasons
+                .keys()
+                .any(|reason| reason.starts_with("DISCOVERY_"))
+        );
+    }
+    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
+    assert_eq!(nodes[1].neighbors[&a_id].configured.len(), 1);
+    assert!(nodes.iter().all(|node| node.trust.members.len() == 2));
     Ok(())
 }
