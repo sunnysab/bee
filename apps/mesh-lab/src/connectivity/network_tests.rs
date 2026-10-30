@@ -17,10 +17,12 @@ use crate::{
         DiscoverySeeds,
         dht::{DhtBackend, verify_announce},
         discovery::Config as DiscoveryConfig,
-        mapping::Reachability,
+        mapping::{Reachability, injected_discovery_watch, tests::announced},
     },
     enrollment::Config,
     experiment::{WALL, ipv4, ipv6, path, pump, session},
+    stream,
+    telemetry::Counter,
 };
 use mainline::Testnet;
 use mesh_core::{
@@ -39,6 +41,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -943,6 +946,279 @@ fn mapping_failure_evidence(node: &Node) -> Value {
 /// (`BOUND_GATEWAY_MAPPING_DEADLINE_EXCEEDED`, `PORT_MAPPING_BAD_BINDING`). The Node also publishes
 /// no mapping failure code, so an unanswered request is proven by a held slot with no observation,
 /// never by a code; upgrade when the backend surfaces one (the drop reasons are already scanned).
+/// One owned UDP drop, deleted on every exit path including an early `?` or a panic.
+struct UdpBlock {
+    table: String,
+    active: bool,
+}
+
+impl UdpBlock {
+    /// Drop all UDP in both hooks of this process's client namespace.
+    fn install() -> Result<Self> {
+        let table = format!("bee_d5_udp_{}", std::process::id());
+        nft(&["add", "table", "inet", table.as_str()])?;
+        let block = Self {
+            table,
+            active: true,
+        };
+        nft(&[
+            "add",
+            "chain",
+            "inet",
+            block.table.as_str(),
+            "out",
+            "{ type filter hook output priority 0; }",
+        ])?;
+        nft(&[
+            "add",
+            "rule",
+            "inet",
+            block.table.as_str(),
+            "out",
+            "meta",
+            "l4proto",
+            "udp",
+            "drop",
+        ])?;
+        nft(&[
+            "add",
+            "chain",
+            "inet",
+            block.table.as_str(),
+            "in",
+            "{ type filter hook input priority 0; }",
+        ])?;
+        nft(&[
+            "add",
+            "rule",
+            "inet",
+            block.table.as_str(),
+            "in",
+            "meta",
+            "l4proto",
+            "udp",
+            "drop",
+        ])?;
+        Ok(block)
+    }
+
+    /// A local UDP datagram must not survive the rule; this is the physical block, not a flag.
+    ///
+    /// The rule is on the `output` hook too, so the kernel may refuse the `sendto` itself instead of
+    /// dropping the datagram later: either the send is refused with `EPERM`/`EACCES`, or it leaves
+    /// and nothing arrives within 2s. The returned string is which of the two was observed.
+    fn prove_udp_is_dropped(&self) -> Result<&'static str> {
+        let receiver = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let sender = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        match sender.send_to(b"udp must be dropped", receiver.local_addr()?) {
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok("sendto refused EPERM"),
+            Err(error) if error.raw_os_error() == Some(libc::EACCES) => Ok("sendto refused EACCES"),
+            Err(error) => Err(Error::Io(error)),
+            Ok(_) => {
+                let mut buffer = [0u8; 32];
+                require(
+                    receiver.recv_from(&mut buffer).is_err(),
+                    "NETWORK_UDP_NOT_DROPPED",
+                )?;
+                Ok("sent, not received within 2s")
+            }
+        }
+    }
+
+    fn remove(mut self) -> Result<()> {
+        nft(&["delete", "table", "inet", self.table.as_str()])?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for UdpBlock {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = Command::new("nft")
+                .args(["delete", "table", "inet", self.table.as_str()])
+                .output();
+        }
+    }
+}
+
+/// One `nft` invocation in this process's namespace; a failed command is an explicit test error.
+fn nft(args: &[&str]) -> Result<String> {
+    let output = Command::new("nft").args(args).output()?;
+    require(output.status.success(), "NETWORK_NFT_COMMAND")?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn nft_ruleset() -> Result<String> {
+    nft(&["-j", "list", "ruleset"])
+}
+
+fn require_code(result: Result<()>, expected: &str, code: &'static str) -> Result<()> {
+    match result {
+        Err(Error::Invalid(actual)) if actual == expected => Ok(()),
+        Err(Error::Invalid(actual)) => {
+            println!(
+                "NETWORK_DIAG {}",
+                json!({"expected": expected, "actual": actual})
+            );
+            Err(Error::Invalid(code))
+        }
+        Err(error) => Err(error),
+        Ok(()) => Err(Error::Invalid(code)),
+    }
+}
+
+/// D5 UDP-blocked: a real kernel drop leaves only the already explicit TCP fallback.
+///
+/// The drop is installed in the client namespace before any Node is asked to use UDP, and a local
+/// datagram proves it (refused with `EPERM`/`EACCES`, or sent and never received). The three
+/// surfaces then keep their existing codes (`require_tcp` is the product's only "UDP unavailable"
+/// input) and the known peer authenticates over the existing TCP carrier and carries one business
+/// DATA packet with zero UDP frames. The TCP pair is the existing `stream::lab_pair` test entry,
+/// not a production TCP listener: this is "physical block plus the existing TCP capability", never
+/// a claim that the product discovered the block alone.
+#[test]
+#[ignore = "requires owned client namespace with nft"]
+fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
+    let _input = guard()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    run_case("udp-block", || {
+        let baseline = nft_ruleset()?;
+        let block = UdpBlock::install()?;
+        let udp_block_evidence = block.prove_udp_is_dropped()?;
+        println!(
+            "NETWORK_DIAG {}",
+            json!({"udp_block_evidence": udp_block_evidence})
+        );
+
+        let identities = [
+            Identity::generate()?,
+            Identity::generate()?,
+            Identity::generate()?,
+        ];
+        let mut trust = Trust::new(network_id(&identities[0].public()));
+        for identity in &identities {
+            trust.add(identity.public(), true, true);
+        }
+        let mut nodes = identities
+            .into_iter()
+            .map(|identity| {
+                Node::bind(
+                    identity,
+                    trust.clone(),
+                    &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
+        let addresses = [
+            nodes[0].addresses()?[0],
+            nodes[1].addresses()?[0],
+            nodes[2].addresses()?[0],
+        ];
+        for node in &mut nodes {
+            node.require_tcp();
+        }
+        let binding = GatewayBinding {
+            local_addr: CLIENT,
+            gateway_addr: GATEWAY,
+            interface: "veth-a".to_string(),
+        };
+        require_code(
+            nodes[0].enable_port_mapping(binding, runtime.handle()),
+            "PORT_MAPPING_TCP_ONLY_UNSUPPORTED",
+            "NETWORK_UDP_BLOCK_MAPPING_NOT_EXPLICIT",
+        )?;
+        let discovery = DiscoveryConfig {
+            secret: scratch.record(),
+            seeds: vec![ids[2]],
+            bootstrap: Vec::new(),
+            bootstrap_names: Vec::new(),
+            announce: false,
+            allow_unverified_announce: false,
+        };
+        require_code(
+            nodes[0].enable_discovery(discovery, runtime.handle()),
+            "DISCOVERY_UNSUPPORTED",
+            "NETWORK_UDP_BLOCK_DISCOVERY_NOT_EXPLICIT",
+        )?;
+        require_code(
+            nodes[0]
+                .begin_stun(0, addr(Ipv4Addr::LOCALHOST, 3478), 0)
+                .map(drop),
+            "UDP_BLOCKED",
+            "NETWORK_UDP_BLOCK_STUN_NOT_EXPLICIT",
+        )?;
+        require(
+            !nodes[0].discovery_enabled()
+                && nodes[0].port_mapping.is_none()
+                && nodes[0].port_mapping_observation().is_none(),
+            "NETWORK_UDP_BLOCK_CREATED_A_SURFACE",
+        )?;
+
+        // The only addresses are the existing configured Neighbor entries; the relay is 1.
+        for (a, b) in [(0, 1), (1, 2)] {
+            nodes[a].add_peer(ids[b], vec![addresses[b]])?;
+            nodes[b].add_peer(ids[a], vec![addresses[a]])?;
+        }
+        nodes[0].set_route(ids[2], ids[1])?;
+        nodes[2].set_route(ids[0], ids[1])?;
+        for (a, b) in [(0, 1), (1, 2)] {
+            let (client, server) = stream::lab_pair(0)?;
+            nodes[a].attach_tcp(ids[b], 0, addresses[b], client, WALL, 0)?;
+            nodes[b].attach_tcp(ids[a], 0, addresses[a], server, WALL, 0)?;
+            nodes[a].begin_neighbor(ids[b], WALL, 0)?;
+        }
+        for _ in 0..30 {
+            pump(&mut nodes, 0)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        session(&mut nodes, 0, 2, 0)?;
+        let route = path(&mut nodes, &[0, 1, 2], 0)?;
+        let packet = ipv4(b"TCP fallback under a real UDP drop");
+        nodes[0].send_packet(route, &packet, 8, None, 0)?;
+        for _ in 0..30 {
+            pump(&mut nodes, 0)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let delivered = nodes[2]
+            .receive_ip()
+            .is_some_and(|received| received.packet == packet);
+        let tcp_used = nodes[0].path_transport(route, false, 0)?.kind == TransportKind::Tcp6;
+        let relay_sessions = nodes[1].session_count();
+        let udp_frames = nodes
+            .iter()
+            .map(|node| node.stats.udp_sent_frames)
+            .sum::<u64>();
+        require(delivered, "NETWORK_UDP_BLOCK_TCP_DATA")?;
+        require(tcp_used, "NETWORK_UDP_BLOCK_TCP_NOT_USED")?;
+        require(relay_sessions == 0, "NETWORK_UDP_BLOCK_RELAY_HAS_SESSION")?;
+        require(udp_frames == 0, "NETWORK_UDP_BLOCK_SENT_UDP")?;
+
+        // `finally`: remove the table, then prove the ruleset is the baseline again.
+        block.remove()?;
+        require(nft_ruleset()? == baseline, "NETWORK_UDP_BLOCK_NOT_CLEANED")?;
+        Ok(json!({
+            "udp_block": "nft inet filter input+output meta l4proto udp drop",
+            "udp_block_evidence": udp_block_evidence,
+            "mapping": "PORT_MAPPING_TCP_ONLY_UNSUPPORTED",
+            "discovery": "DISCOVERY_UNSUPPORTED",
+            "stun": "UDP_BLOCKED",
+            "tcp_transport": "Tcp6",
+            "tcp_relay_hops": [0, 1, 2],
+            "relay_sessions": relay_sessions,
+            "tcp_data_delivered": delivered,
+            "udp_frames_sent": udp_frames,
+            "tcp_entry": "stream::lab_pair (existing test-only carrier)",
+            "cleanup": "ruleset equals baseline",
+        }))
+    })
+}
+
 #[test]
 #[ignore = "requires owned four-namespace fixture whose mapping gateway never answers"]
 fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
@@ -1222,6 +1498,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 secret: scratch.record(),
                 seeds: Vec::new(),
                 bootstrap: bootstrap.clone(),
+                bootstrap_names: Vec::new(),
                 announce: true,
                 allow_unverified_announce: true,
             };
@@ -1980,6 +2257,112 @@ fn a_wait_only_moves_the_node_clock_forward() {
     assert!(first >= 250, "{first}");
     let second = advance(first, Instant::now() - Duration::from_millis(20));
     assert!(second > first, "{second}");
+}
+
+/// D5 restart: an owner that disappears without a release leaves the next owner no mapping at all.
+///
+/// The restart is a real reload of the same private identity from disk and a rebind of the *same*
+/// local tuple; the dead owner is dropped instead of disabled, so no release is ever requested
+/// (`disable_port_mapping` is the only release path and this case never calls it there). Dropping
+/// is what a `SIGKILL` does to this state: the socket and the backend client go with the process.
+/// The old gateway lease may outlive it (ADR `connectivity-portmapping`), so the old tuple may
+/// still exist at the gateway; nothing here may read it as its own mapping. The backend answer is
+/// injected after the ordinary enable gates, as every mapping fixture does: no daemon is driven.
+#[test]
+fn restart_without_a_release_requests_a_new_generation() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(scratch.0.join("a"))?;
+    Identity::generate()?.write_private(&mut file)?;
+    let public = read_identity(&scratch.0, "a")?.public();
+    let mut trust = Trust::new(network_id(&public));
+    trust.add(public, true, true);
+    let external_a = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let external_b = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_001);
+    run_case("restart-without-release", || {
+        // The owner that dies: it answers a mapping, and the block ends with a drop, not a disable.
+        let port = {
+            let mut a = Node::bind(
+                read_identity(&scratch.0, "a")?,
+                trust.clone(),
+                &[addr(Ipv4Addr::LOCALHOST, 0)],
+            )?;
+            let answer = injected_discovery_watch(&mut a, &runtime)?;
+            let SocketAddr::V4(local) = a.addresses()?[0] else {
+                return Err(Error::Invalid("RESTART_SOCKET_FAMILY"));
+            };
+            announced(&answer, local, external_a, Some(Duration::from_secs(120)));
+            a.poll(WALL, 0)?;
+            let first = a
+                .port_mapping_observation()
+                .ok_or(Error::Invalid("RESTART_FIRST_MAPPING_MISSING"))?;
+            require(
+                first.local == local
+                    && first.external == external_a
+                    && first.generation == 1
+                    && a.port_mapping_serial == 1
+                    && first.reachable == Reachability::Unknown,
+                "RESTART_FIRST_MAPPING_NOT_ITS_OWN_ANSWER",
+            )?;
+            local.port()
+        };
+
+        // The restart: the same private identity is read again and the same tuple rebound.
+        let mut b = Node::bind(
+            read_identity(&scratch.0, "a")?,
+            trust.clone(),
+            &[addr(Ipv4Addr::LOCALHOST, port)],
+        )?;
+        // Nothing of the dead owner is readable here: no slot, no answer, no generation.
+        let before = b.statistics_snapshot(WALL, 0);
+        require(
+            b.port_mapping.is_none()
+                && b.port_mapping_observation().is_none()
+                && b.port_mapping_serial == 0
+                && before.counters[Counter::PortMappingAttempts as usize] == 0,
+            "RESTART_INHERITED_THE_OLD_MAPPING",
+        )?;
+
+        // Its own enable is a new request, and the answer it publishes is the new one, never A's.
+        let answer = injected_discovery_watch(&mut b, &runtime)?;
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        announced(&answer, local, external_b, Some(Duration::from_secs(120)));
+        b.poll(WALL, 0)?;
+        let second = b
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("RESTART_SECOND_MAPPING_MISSING"))?;
+        let counters = b.statistics_snapshot(WALL, 0);
+        let renewals = counters.counters[Counter::PortMappingRenewSuccess as usize];
+        require(
+            second.local == local
+                && second.external == external_b
+                && second.external != external_a
+                && second.generation == 1
+                && b.port_mapping_serial == 1
+                && counters.counters[Counter::PortMappingAttempts as usize] == 1
+                && counters.counters[Counter::PortMappingSuccess as usize] == 1
+                // A renewal would mean an earlier lease was reused; a restart requests a new one.
+                && renewals == 0,
+            "RESTART_DID_NOT_REQUEST_A_NEW_MAPPING",
+        )?;
+        runtime.block_on(b.disable_port_mapping())?;
+        Ok(json!({
+            "dead_owner_local": local.to_string(),
+            "dead_owner_external": external_a.to_string(),
+            "restarted_owner_external": second.external.to_string(),
+            "restarted_owner_generation": second.generation,
+            "restarted_owner_renewals": renewals,
+            "old_mapping_readable_after_restart": false,
+            "release_requested_before_restart": false,
+            "old_gateway_lease": "may_outlive_the_process",
+        }))
+    })
 }
 
 #[test]

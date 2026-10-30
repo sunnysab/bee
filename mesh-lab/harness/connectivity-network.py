@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D5 network matrix: six owned-namespace cases, one fresh lifecycle per case.
+"""D5 network matrix: seven owned-namespace cases, one fresh lifecycle per case.
 
 Every case is a real kernel topology in its own owned namespace set, and every Mesh participant is
 a real `bind_member` Node bound inside it. This source is not evidence: nothing here is a public
@@ -39,6 +39,11 @@ network, a real carrier or a gate result. Published claims stay inside the owned
   mapped inner tuple. The answer is still `Unknown`; only that arrived authenticated path turns the
   mapping `Verified`, and the DATA it carries leaves the tuple, the lease and the generation as they
   were. The topology is the one `docs/evidence/connectivity/single-nat-probe/001/probe.py` measured.
+- `udp-block`: the double-NAT links with a real `nft` UDP drop that the case installs inside the
+  client namespace itself and deletes again. The drop does not widen the product: every surface
+  keeps its existing explicit code (`PORT_MAPPING_TCP_ONLY_UNSUPPORTED`, `DISCOVERY_UNSUPPORTED`,
+  `UDP_BLOCKED`), no surface starts, and the already explicit TCP carrier still delivers one DATA
+  packet with zero UDP frames sent. The block is what the case measures, never a product feature.
 
 Every namespace is entered through a descriptor this process holds (`nsenter --net=/proc/self/fd/N`),
 never through a PID, and every destination move is pinned to such a descriptor as well. Descriptors
@@ -81,6 +86,7 @@ OWNER = 'owned_network_owner'
 JOIN_CASE = 'hard-nat-no-rendezvous'
 REFUSED_CASE = 'refused-mapping'
 SINGLE_CASE = 'single-nat-witness'
+UDP_BLOCK_CASE = 'udp-block'
 CASES = {
     'double-nat': 'owned_double_nat_witness_challenge_fails_while_relay_data_continues',
     'dht-wan-mismatch': 'owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put',
@@ -88,6 +94,7 @@ CASES = {
     JOIN_CASE: 'owned_hard_nat_without_reachable_rendezvous_fails_explicitly',
     REFUSED_CASE: 'owned_refused_mapping_leaves_relay_data_intact',
     SINGLE_CASE: 'owned_single_nat_witness_confirms_the_mapping_is_reachable',
+    UDP_BLOCK_CASE: 'owned_udp_block_reports_existing_codes_and_tcp_carries_data',
 }
 # The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
 # refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
@@ -122,12 +129,15 @@ JOIN_CASE_TIMEOUT = 24
 # The refused-mapping case reuses the double-NAT links without the witness challenge and spends one
 # mapping observation budget that never answers, so it needs no full slice either.
 REFUSED_CASE_TIMEOUT = 45
-# The outer wait covers every case slice plus the fixtures' own build: the six slices sum to 369 s
-# (five unchanged 294 s + one full slice for `single-nat-witness`, which waits the same two bounded
-# observation windows as `double-nat`), so the outer wait moves to 380 s and its ceiling to 390 s.
-OUTER_TIMEOUT = 380
-# The outer wait may never become unbounded either: 65 s per case is the most a stuck matrix gets.
-OUTER_CEILING = 390
+# The udp-block case installs and proves its own drop before it builds the TCP carrier, so one
+# original slice is not enough for it and it gets the longer 90 s one.
+UDP_BLOCK_CASE_TIMEOUT = 90
+# The outer wait covers every case slice plus the fixtures' own build: the seven slices sum to
+# 459 s (four unchanged 300 s + 24 s + 45 s + one 90 s slice for `udp-block`), so the outer wait
+# moves to 470 s and its ceiling to 490 s.
+OUTER_TIMEOUT = 470
+# The outer wait may never become unbounded either: 70 s per case is the most a stuck matrix gets.
+OUTER_CEILING = 490
 HOLDER_LIFETIME = 120  # existing fixture default upper bound, unchanged
 # One log cap for every case, unchanged, and no case may provoke a *refused* MAP against the stock
 # daemon: the request's suggested external port is 0 (any), so stock walks 1..65535 and logs one
@@ -165,6 +175,7 @@ ROLES = {
     JOIN_CASE: ('client', 'router1', 'carrier', 'witness'),
     REFUSED_CASE: ('client', 'router1', 'carrier', 'witness'),
     SINGLE_CASE: ('client', 'router1', 'carrier', 'witness'),
+    UDP_BLOCK_CASE: ('client', 'router1', 'carrier', 'witness'),
 }
 
 
@@ -458,10 +469,11 @@ def links(case):
     proof reads back from `/proc/net/route`.
     """
     pairs = [(('client', 'veth-a', CLIENT + '/29'), ('router1', 'veth-b', GATEWAY + '/29'))]
-    if case in ('double-nat', 'refused-mapping', 'dht-wan-mismatch', JOIN_CASE, SINGLE_CASE):
+    if case in ('double-nat', 'refused-mapping', 'dht-wan-mismatch', JOIN_CASE, SINGLE_CASE,
+                UDP_BLOCK_CASE):
         pairs.append((('router1', 'veth-wan-a', WAN1 + '/30'),
                       ('carrier', 'veth-wan-b', CARRIER_IN + '/30')))
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE, UDP_BLOCK_CASE):
         pairs.append((('carrier', 'veth-out-a', OUTER + '/24'),
                       ('witness', 'veth-out-b', WITNESS + '/24')))
     elif case == 'dht-wan-mismatch':
@@ -491,7 +503,7 @@ def provisions(case):
 def routes(case):
     """Every route this runner adds, as (role, argv). Exactly one IPv4 default exists in total."""
     plan = [('client', ['ip', 'route', 'add', 'default', 'via', GATEWAY, 'dev', 'veth-a'])]
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE, UDP_BLOCK_CASE):
         # The pre-mapping Relay reaches the outside witness only through the carrier hop.
         plan.append(('router1', ['ip', 'route', 'add', '172.31.254.0/24', 'via', CARRIER_IN,
                                  'dev', 'veth-wan-a']))
@@ -601,7 +613,7 @@ def carrier_rules(case):
  }
 }
 '''
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, UDP_BLOCK_CASE):
         return '''table inet carrier {
  counter inbound_drop {}
  chain forward { type filter hook forward priority 0; policy drop;
@@ -796,6 +808,26 @@ def single_nat_witness_ok(evidence):
     return evidence['mapping_reachability_after_inbound']
 
 
+# The only surfaces a real UDP drop may leave behind: the codes the product already returns when
+# UDP is unavailable, one (field, code) pair each.
+UDP_BLOCK_CODES = (('mapping', 'PORT_MAPPING_TCP_ONLY_UNSUPPORTED'),
+                   ('discovery', 'DISCOVERY_UNSUPPORTED'), ('stun', 'UDP_BLOCKED'))
+
+
+def udp_block_ok(evidence):
+    """Under a real UDP drop only the existing codes may surface, and only TCP may carry DATA.
+
+    The product has one input for an unavailable UDP transport (`require_tcp`), so the case proves
+    the block is real and then that the three surfaces answer with those codes. A delivered packet
+    carried over the existing TCP entry with zero UDP frames sent is the second half of the fact.
+    """
+    for field, code in UDP_BLOCK_CODES:
+        require(evidence.get(field) == code, 'CASE_UDP_BLOCK_CODE: ' + field)
+    require(evidence.get('tcp_data_delivered') is True, 'CASE_UDP_BLOCK_TCP_DATA')
+    require(evidence.get('udp_frames_sent') == 0, 'CASE_UDP_BLOCK_SENT_UDP')
+    return len(UDP_BLOCK_CODES)
+
+
 def unproven_cause_cases(entries):
     """Count of the DHT third state in one summary; it is never part of `recorded_cases`."""
     results = [entry.get('result') for entry in entries]
@@ -855,6 +887,8 @@ def result_record(text, case):
                     'CASE_MAPPING_REACHABILITY')
         elif case == SINGLE_CASE:
             single_nat_witness_ok(result['evidence'])
+        elif case == UDP_BLOCK_CASE:
+            udp_block_ok(result['evidence'])
         elif case == REFUSED_CASE:
             refused_mapping_ok(result['evidence'])
         elif case == 'ipv6-active':
@@ -911,7 +945,7 @@ def plan_shape(case):
             'PLAN_DEFAULT_ROUTE')
     require(not v6_defaults, 'PLAN_IPV6_DEFAULT')
     require(not any(token in rules for token in BANNED_RULES), 'PLAN_CARRIER_RULE')
-    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE):
+    if case in ('double-nat', 'refused-mapping', JOIN_CASE, SINGLE_CASE, UDP_BLOCK_CASE):
         require(any(argv[2:6] == ['add', '172.31.254.0/24', 'via', CARRIER_IN] for _, argv in planned),
                 'PLAN_RELAY_ROUTE')
         require(not any(roles == {'router1', 'witness'} for roles in role_pairs), 'PLAN_BYPASS_LINK')
@@ -994,8 +1028,8 @@ def remaining(started, budget=CASE_TIMEOUT):
 
 def case_budget(case):
     """Wall budget of one case; the three original cases keep their unchanged slice."""
-    return {JOIN_CASE: JOIN_CASE_TIMEOUT, REFUSED_CASE: REFUSED_CASE_TIMEOUT}.get(
-        case, CASE_TIMEOUT)
+    return {JOIN_CASE: JOIN_CASE_TIMEOUT, REFUSED_CASE: REFUSED_CASE_TIMEOUT,
+            UDP_BLOCK_CASE: UDP_BLOCK_CASE_TIMEOUT}.get(case, CASE_TIMEOUT)
 
 
 def stop(process):
@@ -1410,7 +1444,7 @@ def main():
 
 def self_check():
     assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE,
-                            REFUSED_CASE, SINGLE_CASE)
+                            REFUSED_CASE, SINGLE_CASE, UDP_BLOCK_CASE)
     # The three original cases keep their unchanged 75 s; the fourth only waits one bounded
     # discovery cycle and the fifth one bounded mapping cycle, so only the sixth needs a full slice.
     assert CASE_TIMEOUT == 75 and 0 < JOIN_CASE_TIMEOUT < CASE_TIMEOUT
@@ -1422,7 +1456,14 @@ def self_check():
     # The single-NAT witness case waits the same two bounded 12 s observation windows as double-nat
     # (answer + arrived path), so it keeps a full slice; the outer wait still exceeds the sum.
     assert case_budget(SINGLE_CASE) == CASE_TIMEOUT
-    assert sum(case_budget(case) for case in CASES) == 369 < OUTER_TIMEOUT < OUTER_CEILING
+    # The udp-block case installs and proves its own drop before it builds the TCP carrier, so its
+    # slice is the one that has to be larger than the original 75 s.
+    assert UDP_BLOCK_CASE_TIMEOUT == 90 and UDP_BLOCK_CASE_TIMEOUT > CASE_TIMEOUT
+    assert case_budget(UDP_BLOCK_CASE) == UDP_BLOCK_CASE_TIMEOUT
+    assert (4 * CASE_TIMEOUT + JOIN_CASE_TIMEOUT + REFUSED_CASE_TIMEOUT
+            + UDP_BLOCK_CASE_TIMEOUT == 459 < OUTER_TIMEOUT < OUTER_CEILING)
+    # The ceiling stays derived from the case count, so a stuck matrix can never wait unbounded.
+    assert OUTER_CEILING == len(CASES) * 70
     assert HOLDER_LIFETIME == 120
     # One log cap for every case, and the refused-mapping case never provokes a refused MAP against
     # stock (that is the branch which expands 1..65535 and logs one line per port), so no cap moved.
@@ -1467,6 +1508,16 @@ def self_check():
     single_carrier = carrier_rules(SINGLE_CASE)
     assert 'masquerade' not in single_carrier and 'inbound_drop' not in single_carrier
     assert 'dnat' not in single_carrier and 'policy accept' in single_carrier
+    # The udp-block case is that same four-namespace topology with the stock daemon; the drop it
+    # installs lives inside the client namespace alone, so nothing here may differ from double-nat.
+    assert set(ROLES[UDP_BLOCK_CASE]) == {'client', 'router1', 'carrier', 'witness'}
+    assert shapes[UDP_BLOCK_CASE]['veth_pairs'] == 3 and shapes[UDP_BLOCK_CASE]['namespaces'] == 4
+    assert shapes[UDP_BLOCK_CASE]['default_routes'] == 1
+    assert links(UDP_BLOCK_CASE) == links('double-nat')
+    assert routes(UDP_BLOCK_CASE) == routes('double-nat')
+    assert carrier_rules(UDP_BLOCK_CASE) == carrier_rules('double-nat')
+    assert gateway_config(UDP_BLOCK_CASE) == gateway_config('double-nat')
+    assert extern_iface(UDP_BLOCK_CASE) == 'veth-wan-a'
     assert all(shape['default_routes'] == 1 and shape['ipv6_default_routes'] == 0
                for shape in shapes.values())
     # The IPv6 case has no carrier at all, so nothing may read or address one.
@@ -1947,6 +1998,29 @@ def self_check():
         else:
             assert False, 'single-NAT witness accepted without its arrived path'
     assert CASES[SINGLE_CASE] == 'owned_single_nat_witness_confirms_the_mapping_is_reachable'
+    # The UDP-blocked case: a real drop leaves exactly the three existing codes, one delivered TCP
+    # packet over the existing entry, and not one UDP frame sent.
+    udp_block = {'case': UDP_BLOCK_CASE, 'status': 'RECORDED', 'error': None,
+                 'evidence': {'mapping': 'PORT_MAPPING_TCP_ONLY_UNSUPPORTED',
+                              'discovery': 'DISCOVERY_UNSUPPORTED', 'stun': 'UDP_BLOCKED',
+                              'tcp_data_delivered': True, 'udp_frames_sent': 0},
+                 'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
+                 'public_network_tested': False}
+    udp_block_text = 'NETWORK_JSON ' + json.dumps(udp_block)
+    assert result_record(udp_block_text, UDP_BLOCK_CASE)['status'] == 'RECORDED'
+    for broken in (udp_block_text.replace('PORT_MAPPING_TCP_ONLY_UNSUPPORTED', 'PORT_MAPPING_OK'),
+                   udp_block_text.replace('DISCOVERY_UNSUPPORTED', 'DISCOVERY_LOOKUP_EMPTY'),
+                   udp_block_text.replace('UDP_BLOCKED', 'STUN_UNANSWERED'),
+                   udp_block_text.replace('"tcp_data_delivered": true',
+                                          '"tcp_data_delivered": false'),
+                   udp_block_text.replace('"udp_frames_sent": 0', '"udp_frames_sent": 1')):
+        try:
+            result_record(broken, UDP_BLOCK_CASE)
+        except (ValueError, KeyError, TypeError, RuntimeError):
+            pass
+        else:
+            assert False, 'UDP-block case accepted without its own codes'
+    assert CASES[UDP_BLOCK_CASE] == 'owned_udp_block_reports_existing_codes_and_tcp_carries_data'
     # Daemon readiness: a live listener decides; an exited child or noisy text never does.
     udp = ('  sl  local_address rem_address   st\n'
            f'   0: 00000000:{GATEWAY_PORT:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000 0\n')
