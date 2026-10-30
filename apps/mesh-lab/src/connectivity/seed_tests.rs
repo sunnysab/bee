@@ -91,6 +91,7 @@ pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config 
         secret: scratch.record(),
         seeds: Vec::new(),
         bootstrap,
+        bootstrap_names: Vec::new(),
         announce: false,
         allow_unverified_announce: false,
     }
@@ -704,6 +705,7 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
         secret,
         seeds,
         bootstrap: Vec::new(),
+        bootstrap_names: Vec::new(),
         announce: false,
         allow_unverified_announce: false,
     };

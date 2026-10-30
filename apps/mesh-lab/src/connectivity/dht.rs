@@ -297,7 +297,7 @@ pub(super) fn verify_announce(
 }
 
 /// A usable candidate: unicast, non-zero port and inside the backend scope.
-fn unicast(address: SocketAddrV4, scope: NetScope) -> bool {
+pub(super) fn unicast(address: SocketAddrV4, scope: NetScope) -> bool {
     let ip = address.ip();
     address.port() != 0
         && !ip.is_multicast()

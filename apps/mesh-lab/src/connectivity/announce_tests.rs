@@ -91,6 +91,7 @@ fn announcing_config(scratch: &Scratch, seed: [u8; 32], bootstrap: Vec<SocketAdd
         secret: scratch.record(),
         seeds: vec![seed],
         bootstrap,
+        bootstrap_names: Vec::new(),
         announce: true,
         allow_unverified_announce: true,
     }

@@ -18,14 +18,16 @@
 //! business polling never waits for the SDK's blocking join.
 use super::{
     DiscoverySecret, DiscoverySeeds,
-    dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS},
+    dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS, unicast},
 };
 use crate::{Bucket, Node};
-use mesh_core::{Error, NetworkId, NodeId, Result, identity::Trust, management::DhtMode};
+use mesh_core::{
+    Error, NetworkId, NodeId, Result, identity::Trust, management::DhtMode, transport::NetScope,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
@@ -92,15 +94,19 @@ const ATTEMPTS_BURST: u64 = 8;
 const SEED_COOLDOWN_MS: u64 = 2_000;
 
 /// One protected secret record plus the bounded list of already trusted seeds it may be paired
-/// with, and at most 8 literal IPv4 DHT routers. Nothing here is a mesh address or a port.
+/// with, and at most 8 literal IPv4 DHT routers or host names. Nothing here is a mesh address or
+/// a port.
 pub struct Config {
     /// Protected record read, rotated and never created by the worker. The Node only passes the
     /// path; every file access stays on the blocking thread.
     pub secret: PathBuf,
     /// At most [`MAX_POLL_SEEDS`] unique, currently trusted identities; an address carries none.
     pub seeds: Vec<NodeId>,
-    /// At most [`MAX_BOOTSTRAP`] literal IPv4 routers; never resolved and never a mesh endpoint.
+    /// At most [`MAX_BOOTSTRAP`] literal IPv4 routers; never a mesh endpoint.
     pub bootstrap: Vec<SocketAddrV4>,
+    /// At most [`MAX_BOOTSTRAP`] host names, resolved once when discovery starts. Only IPv4
+    /// answers are accepted; the adapter still receives literals and never resolves anything.
+    pub bootstrap_names: Vec<String>,
     /// Local opt-in of the announcement side; the lookup side never needs it.
     pub announce: bool,
     /// Independent opt-in for publishing a mapping answer, which is never a reachability proof:
@@ -108,6 +114,47 @@ pub struct Config {
     pub allow_unverified_announce: bool,
 }
 impl Config {
+    /// Resolve the host names once, then hand only literals to the adapter.
+    ///
+    /// The merged list stays within [`MAX_BOOTSTRAP`] and every resolved address must pass the
+    /// same lab scope as [`DhtBackend::open`]; a name with no IPv4 answer is an explicit failure,
+    /// never an empty bootstrap that would look like a working lookup.
+    fn resolved(mut self, scope: NetScope) -> Result<Self> {
+        let names = std::mem::take(&mut self.bootstrap_names);
+        if self.bootstrap.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
+            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+        }
+        for name in names {
+            let mut ipv4 = name
+                .as_str()
+                .to_socket_addrs()
+                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?
+                .filter_map(|address| match address {
+                    SocketAddr::V4(address) => Some(address),
+                    SocketAddr::V6(_) => None,
+                })
+                .peekable();
+            if ipv4.peek().is_none() {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+            }
+            for address in ipv4 {
+                if address.port() == 0 {
+                    return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
+                }
+                if !unicast(address, scope) {
+                    return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+                }
+                if !self.bootstrap.contains(&address) {
+                    self.bootstrap.push(address);
+                }
+            }
+        }
+        if self.bootstrap.len() > MAX_BOOTSTRAP {
+            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+        }
+        Ok(self)
+    }
+
     fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
@@ -1614,7 +1661,7 @@ impl Node {
             }
         }
         self.reap_discovery();
-        self.validate_discovery_start(&config, &staged.trust(wall, now))?;
+        let (_, config) = self.validate_discovery_start(config, &staged.trust(wall, now))?;
         for ticket in seeds.tickets.iter().cloned() {
             self.admit_member_ticket(ticket, wall, now)?;
         }
@@ -1633,8 +1680,9 @@ impl Node {
     ///
     /// Refused unless the Node is a real HopAuth member bound to exactly one IPv4 listener in an
     /// explicit lab scope, and — when a management plane is present — its committed connectivity
-    /// policy allows lookups and the view is healthy. The call itself does no IO: the record, the
-    /// DHT actor and every query stay on the blocking thread.
+    /// policy allows lookups and the view is healthy. The only caller-thread IO is one resolution
+    /// pass over `bootstrap_names`; the record, the DHT actor and every query stay on the blocking
+    /// thread.
     ///
     /// `Config::announce` only opts in the local side: the worker publishes nothing unless the host
     /// captures a fresh mapping answer of this Node's own socket and the committed policy is
@@ -1645,7 +1693,7 @@ impl Node {
         runtime: &tokio::runtime::Handle,
     ) -> Result<()> {
         self.reap_discovery();
-        let local = self.validate_discovery_start(&config, &self.trust)?;
+        let (local, config) = self.validate_discovery_start(config, &self.trust)?;
         let network = self.trust.network;
         let scope = self.scope;
         self.discovery = Some(Discovery::start(
@@ -1659,7 +1707,11 @@ impl Node {
         Ok(())
     }
 
-    fn validate_discovery_start(&self, config: &Config, trust: &Trust) -> Result<Ipv4Addr> {
+    fn validate_discovery_start(
+        &self,
+        config: Config,
+        trust: &Trust,
+    ) -> Result<(Ipv4Addr, Config)> {
         if self.discovery.is_some() {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
@@ -1684,7 +1736,9 @@ impl Node {
         if !self.discovery_permitted(at) {
             return Err(Error::Invalid("DISCOVERY_POLICY_DENIED"));
         }
-        Ok(local)
+        // Names are resolved here, after every local and policy precondition and before admission.
+        let config = config.resolved(self.scope)?;
+        Ok((local, config))
     }
 
     /// Signal the worker and hand back a ticket that owns only the SDK and worker handles.
@@ -2392,6 +2446,7 @@ mod wait_tests {
                     secret: PathBuf::from("unused"),
                     seeds: Vec::new(),
                     bootstrap: Vec::new(),
+                    bootstrap_names: Vec::new(),
                     announce: false,
                     allow_unverified_announce: false,
                 },

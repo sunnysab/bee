@@ -498,6 +498,7 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
             secret: scratch.record(),
             seeds: vec![b_id],
             bootstrap,
+            bootstrap_names: Vec::new(),
             announce: false,
             allow_unverified_announce: false,
         },
@@ -550,6 +551,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
             secret: scratch.record(),
             seeds: vec![b_id],
             bootstrap,
+            bootstrap_names: Vec::new(),
             announce: false,
             allow_unverified_announce: false,
         },
@@ -647,6 +649,7 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
                 secret: scratch.record(),
                 seeds: vec![b_id],
                 bootstrap: bootstrap.clone(),
+                bootstrap_names: Vec::new(),
                 announce: false,
                 allow_unverified_announce: false,
             },
@@ -708,6 +711,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
             secret: searched.record(),
             seeds: vec![b_id],
             bootstrap,
+            bootstrap_names: Vec::new(),
             announce: false,
             allow_unverified_announce: false,
         },
@@ -744,6 +748,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
         secret: scratch.record(),
         seeds,
         bootstrap,
+        bootstrap_names: Vec::new(),
         announce: false,
         allow_unverified_announce: false,
     };
@@ -791,6 +796,114 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// A name is resolved at enable, exactly once, and a failed name never starts a worker.
+///
+/// `unresolvable.invalid` is reserved by RFC 6761 and cannot resolve. The already configured
+/// Neighbor tuple is the only source of the DATA below: a failed name changes no peer, session,
+/// path or counter, and that tuple is not a discovery entry.
+#[test]
+fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let (a_id, b_id) = (a.id(), b.id());
+    let _key = protected_key(&scratch, network_id(&a.public()))?;
+    let mut nodes = pair(a, b)?;
+    let (a_mesh, b_mesh) = (mesh_addr(&nodes[0])?, mesh_addr(&nodes[1])?);
+    nodes[0].add_peer(b_id, vec![SocketAddr::from(b_mesh)])?;
+    nodes[1].add_peer(a_id, vec![SocketAddr::from(a_mesh)])?;
+    nodes[0].begin_neighbor_at(b_id, SocketAddr::from(b_mesh), WALL, 0)?;
+    pump(&mut nodes, 0)?;
+    require_neighbor(&nodes, a_id, b_id)?;
+    session(&mut nodes, 0, 1, 0)?;
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    let before = ipv4(b"known peer before the unresolvable name");
+    nodes[0].send_ip(route, &before, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[1].receive_ip().map(|received| received.packet),
+        Some(before)
+    );
+
+    let config = Config {
+        secret: scratch.record(),
+        seeds: vec![b_id],
+        bootstrap: Vec::new(),
+        bootstrap_names: vec!["unresolvable.invalid:6881".to_string()],
+        announce: false,
+        allow_unverified_announce: false,
+    };
+    assert!(matches!(
+        nodes[0].enable_discovery(config, runtime.handle()),
+        Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))
+    ));
+    assert!(!nodes[0].discovery_enabled());
+    assert!(nodes[0].discovery_local_addr().is_none());
+    assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
+    assert!(!nodes[0].neighbors[&b_id].dynamic);
+
+    // The configured tuple still carries business DATA after the refused enable.
+    let after = ipv4(b"known peer after the unresolvable name");
+    nodes[0].send_ip(route, &after, 8, None, 0)?;
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[1].receive_ip().map(|received| received.packet),
+        Some(after)
+    );
+    assert!(
+        nodes[0].neighbors[&b_id]
+            .validated
+            .contains_key(&(0, SocketAddr::from(b_mesh)))
+    );
+    Ok(())
+}
+
+/// A resolved address is still only a routing candidate: the lab scope refuses a public answer
+/// before any worker exists, so a public name can never become a discovery entry.
+#[test]
+fn a_bootstrap_name_outside_the_lab_scope_is_refused_before_any_worker() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let b_id = b.id();
+    let _key = protected_key(&scratch, network_id(&a.public()))?;
+    let mut nodes = pair(a, b)?;
+    let config = Config {
+        secret: scratch.record(),
+        seeds: vec![b_id],
+        bootstrap: Vec::new(),
+        // A numeric host: `ToSocketAddrs` resolves it without any DNS lookup.
+        bootstrap_names: vec!["8.8.8.8:6881".to_string()],
+        announce: false,
+        allow_unverified_announce: false,
+    };
+    assert!(matches!(
+        nodes[0].enable_discovery(config, runtime.handle()),
+        Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"))
+    ));
+    assert!(!nodes[0].discovery_enabled());
+    assert!(nodes[0].discovery_local_addr().is_none());
+    assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+    Ok(())
+}
+
+/// Both directions of the hop: `local` is `nodes[0]`'s id, `peer` is `nodes[1]`'s.
+fn require_neighbor(
+    nodes: &[Node],
+    local: mesh_core::NodeId,
+    peer: mesh_core::NodeId,
+) -> Result<()> {
+    if nodes[0].neighbor_epoch(peer).is_some() && nodes[1].neighbor_epoch(local).is_some() {
+        Ok(())
+    } else {
+        Err(Error::Invalid("DISCOVERY_TEST_NEIGHBOR_NOT_READY"))
+    }
+}
+
 #[cfg(not(feature = "connectivity-mapping"))]
 #[test]
 fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Result<()> {
@@ -806,6 +919,7 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         secret: scratch.record(),
         seeds: vec![b_id],
         bootstrap: Vec::new(),
+        bootstrap_names: Vec::new(),
         announce: true,
         allow_unverified_announce: true,
     };
@@ -818,6 +932,7 @@ fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Res
         secret: scratch.record(),
         seeds: vec![b_id],
         bootstrap: Vec::new(),
+        bootstrap_names: Vec::new(),
         announce: false,
         allow_unverified_announce: false,
     };
