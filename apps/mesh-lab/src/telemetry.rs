@@ -44,11 +44,17 @@ pub enum Counter {
     DiscoveryCandidatesRejected,
     DiscoveryCandidatesAuthenticated,
     CandidateToPathSuccess,
+    /// A source-side READY made a single-hop path usable.
+    DirectSuccess,
+    /// The flow's active path left a dead single-hop path for a relayed one.
+    RelayFallback,
+    /// The flow's active path moved to a different hop sequence, whatever the reason.
+    PathSwitches,
     DialTimeouts,
 }
 
 impl Counter {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 34] = [
         Self::PacketsSent,
         Self::BytesSent,
         Self::PacketsReceived,
@@ -79,6 +85,9 @@ impl Counter {
         Self::DiscoveryCandidatesRejected,
         Self::DiscoveryCandidatesAuthenticated,
         Self::CandidateToPathSuccess,
+        Self::DirectSuccess,
+        Self::RelayFallback,
+        Self::PathSwitches,
         Self::DialTimeouts,
     ];
     pub const COUNT: usize = Self::ALL.len();
@@ -117,6 +126,9 @@ impl Counter {
                 "mesh_discovery_candidates_authenticated_total"
             }
             Self::CandidateToPathSuccess => "mesh_candidate_to_path_success_total",
+            Self::DirectSuccess => "mesh_direct_success_total",
+            Self::RelayFallback => "mesh_relay_fallback_total",
+            Self::PathSwitches => "mesh_path_switches_total",
             Self::DialTimeouts => "mesh_dial_timeouts_total",
         }
     }
@@ -431,6 +443,7 @@ pub struct Snapshot {
     pub event_time: u64,
     /// Local monotonic milliseconds supplied by the caller.
     pub monotonic_ms: u64,
+    #[serde(serialize_with = "serialize_counters")]
     pub counters: [u64; Counter::COUNT],
     pub gauges: [u64; Gauge::COUNT],
     pub drops: [u64; DropReason::COUNT],
@@ -442,6 +455,14 @@ pub struct Snapshot {
     pub histograms: [HistogramSnapshot; HistogramKind::COUNT],
     /// Udp4, Udp6, Tcp4, Tcp6.
     pub transports: [TransportSnapshot; 4],
+}
+
+/// `serde` derives only cover arrays up to 32, so the fixed counter table serializes as a slice.
+fn serialize_counters<S: serde::Serializer>(
+    counters: &[u64; Counter::COUNT],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(counters)
 }
 
 #[derive(Default)]

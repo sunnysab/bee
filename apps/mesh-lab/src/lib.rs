@@ -4077,6 +4077,15 @@ impl Node {
                 if let Payload::Request(request) = p {
                     self.check_path_budget(request, now)?;
                 }
+                // The source-side READY is the one transition that makes a path usable.
+                let established = match p {
+                    Payload::Ready { path, .. }
+                        if self.paths.phase(*path) == Some(mesh_path::Phase::Pending) =>
+                    {
+                        Some(*path)
+                    }
+                    _ => None,
+                };
                 let neighbors = self.links(now);
                 let epochs = self.epochs();
                 let access = Access {
@@ -4085,6 +4094,13 @@ impl Node {
                     epochs: &epochs,
                 };
                 let effects = self.paths.handle(e, ingress, now / 1000, &access)?;
+                if established.is_some_and(|path| {
+                    self.paths.route(path, now / 1000).is_ok()
+                        && self.paths.hops(path).is_some_and(|hops| hops.len() == 2)
+                }) {
+                    self.telemetry
+                        .add(crate::telemetry::Counter::DirectSuccess, 1);
+                }
                 self.effects(effects, Some(raw), wall, now)
             }
             Payload::Error { .. } => Ok(Vec::new()),

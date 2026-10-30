@@ -15,7 +15,7 @@ use std::{
 
 #[test]
 fn instrument_cardinality_is_fixed() {
-    assert_eq!(INSTRUMENTS, 57);
+    assert_eq!(INSTRUMENTS, 60);
 }
 
 #[test]

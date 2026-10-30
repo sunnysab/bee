@@ -6,7 +6,7 @@ use mesh_core::{
 };
 use mesh_path::{
     Phase,
-    manager::{AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode, Selected},
+    manager::{AggregateConfig, FlowKey, MAX_FLOWS, Manager, ReadyPath, ScheduleMode, Selected},
     routing::Planner,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -34,6 +34,8 @@ struct Target {
     paths: Vec<Managed>,
     next_attempt: u64,
     rekey_from: Option<EpochId>,
+    /// The last DATA path each flow really used; telemetry only, never a selection input.
+    last_used: BTreeMap<FlowKey, (PathId, Vec<NodeId>)>,
 }
 pub(crate) struct State {
     targets: BTreeMap<NodeId, Target>,
@@ -170,6 +172,7 @@ impl Node {
                 paths: Vec::new(),
                 next_attempt: 0,
                 rekey_from: None,
+                last_used: BTreeMap::new(),
             },
         );
         Ok(())
@@ -352,7 +355,77 @@ impl Node {
             self.telemetry
                 .add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
+        self.record_path_use(peer, flow, selected.path, now);
         Ok(selected)
+    }
+
+    /// Counts one measured hop-sequence switch on a flow's active DATA path, plus one relay
+    /// fallback when a no-longer-usable single-hop path is replaced by a relayed one. Telemetry
+    /// only: the remembered path feeds neither selection, routing nor authorization.
+    fn record_path_use(&mut self, peer: NodeId, flow: FlowKey, path: PathId, now: u64) {
+        // An aggregate flow stripes packets over several paths by design; that is not a switch.
+        if !self.telemetry.enabled() || self.is_aggregate_flow(flow) {
+            return;
+        }
+        // The steady case allocates nothing: this flow sent on the same path again.
+        let Some((previous, relay, hops)) = self
+            .enrollment
+            .as_ref()
+            .and_then(|state| state.controller.targets.get(&peer))
+            .and_then(|target| {
+                let hops = &target.paths.iter().find(|managed| managed.id == path)?.hops;
+                let previous = target.last_used.get(&flow);
+                if previous.is_some_and(|(last, _)| *last == path) {
+                    return None;
+                }
+                Some((
+                    // A new path instance with the same hop sequence is not a hop switch.
+                    previous.map(|(previous, last)| (*previous, last == hops, last.len())),
+                    hops.len() >= 3,
+                    hops.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        let Some(target) = self
+            .enrollment
+            .as_mut()
+            .expect("enabled")
+            .controller
+            .targets
+            .get_mut(&peer)
+        else {
+            return;
+        };
+        // A full table keeps old facts instead of evicting them.
+        if previous.is_some() || target.last_used.len() < MAX_FLOWS {
+            target.last_used.insert(flow, (path, hops));
+        }
+        let Some((previous_path, same_hops, previous_len)) = previous else {
+            return;
+        };
+        if same_hops {
+            return;
+        }
+        // The same predicate `reconcile` uses to keep or withdraw a path.
+        let previous_usable = self
+            .enrollment
+            .as_ref()
+            .and_then(|state| state.controller.targets.get(&peer))
+            .and_then(|target| {
+                target
+                    .paths
+                    .iter()
+                    .find(|managed| managed.id == previous_path)
+            })
+            .is_some_and(|managed| managed.transport(self, now).is_ok());
+        self.telemetry
+            .add(crate::telemetry::Counter::PathSwitches, 1);
+        if previous_len == 2 && relay && !previous_usable {
+            self.telemetry
+                .add(crate::telemetry::Counter::RelayFallback, 1);
+        }
     }
     pub(crate) fn controller_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         let Some(e) = self.enrollment.as_mut() else {
@@ -662,6 +735,7 @@ fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
 mod tests {
     use super::*;
     use crate::autonomy::tests::Lab;
+    use crate::telemetry::Counter;
     const WALL: u64 = 1000;
     fn packet() -> Vec<u8> {
         let mut p = vec![0; 24];
@@ -1022,6 +1096,56 @@ mod tests {
         assert_eq!(lab.nodes[2].receive_ip().unwrap().epoch, epoch);
         assert_eq!(lab.nodes[1].session_epoch(b), Some(source_epoch));
         assert!(lab.nodes[0].stats.forwarded > 0);
+    }
+    fn counter(node: &Node, which: Counter, now: u64) -> u64 {
+        node.statistics_registry()
+            .snapshot(WALL + now / 1000, now)
+            .counters[which as usize]
+    }
+    #[test]
+    fn a_completed_single_hop_path_counts_one_direct_success() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        assert_eq!(lab.nodes[0].mesh_paths(peer, 5000).len(), 1);
+        assert_eq!(counter(&lab.nodes[0], Counter::DirectSuccess, 5000), 1);
+        // Holding the far end of a direct path is not this node's own establishment.
+        assert_eq!(counter(&lab.nodes[1], Counter::DirectSuccess, 5000), 0);
+    }
+    #[test]
+    fn a_dead_direct_path_counts_one_relay_fallback_and_one_switch() {
+        let mut lab = Lab::with_relay_data(3, false);
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        let r = lab.nodes[0].id();
+        lab.nodes[1].connect_mesh(b).unwrap();
+        lab.nodes[2].connect_mesh(a).unwrap();
+        lab.pump(0, 10_000);
+        // The relayed standby completed too, but only the single-hop path is a direct success.
+        assert_eq!(counter(&lab.nodes[1], Counter::DirectSuccess, 10_000), 1);
+        let selected = lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 10_000)
+            .unwrap();
+        assert_eq!(selected.next_hop, b);
+        assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_000), 0);
+        assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_000), 0);
+        lab.pump(10_025, 10_200);
+        lab.nodes[1].mark_down(b, WALL + 10, 10_200);
+        let standby = lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 10_200)
+            .unwrap();
+        assert_eq!(standby.next_hop, r);
+        assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_200), 1);
+        assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_200), 1);
+        lab.pump(10_225, 10_400);
+        let again = lab.nodes[1]
+            .send_mesh(b, flow(), &packet(), 8, 10_400)
+            .unwrap();
+        assert_eq!(again.next_hop, r);
+        // Staying on the relayed path is not a second switch and not a second fallback.
+        assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_400), 1);
+        assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_400), 1);
     }
     #[test]
     fn unknown_intents_are_bounded_and_do_not_grant_membership_or_allocate_paths() {
