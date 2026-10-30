@@ -114,10 +114,15 @@ pub struct SearchOptions {
     pub allowed_gateway_ips: Vec<IpAddr>,
     /// Optional trusted IPv4 source for discovery and control requests (defaults to `None`).
     ///
-    /// When set, the `M-SEARCH` is sent to [`GatewayBinding::gateway_addr`] and every HTTP request
-    /// (description, schema and SOAP) leaves from [`GatewayBinding::local_addr`] on
-    /// [`GatewayBinding::interface`]. Device and service URLs are then trusted only when they point
-    /// at the bound gateway, regardless of [`SearchOptions::allowed_gateway_ips`].
+    /// When set, the `M-SEARCH` is still sent to [`SearchOptions::broadcast_address`] (by default the
+    /// SSDP multicast group), but only an answer from [`GatewayBinding::gateway_addr`] is accepted,
+    /// and every HTTP request (description, schema and SOAP) leaves from
+    /// [`GatewayBinding::local_addr`] on [`GatewayBinding::interface`]. Device and service URLs are
+    /// then trusted only when they point at the bound gateway, regardless of
+    /// [`SearchOptions::allowed_gateway_ips`].
+    ///
+    /// The destination is not rewritten to the gateway because gateways exist that answer only
+    /// multicast requests.
     ///
     /// Only the tokio transport on Linux IPv4 honours this; anything else fails instead of being
     /// silently ignored.

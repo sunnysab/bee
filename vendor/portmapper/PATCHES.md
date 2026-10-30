@@ -215,3 +215,30 @@ unshare --user --map-root-user --net sh -c \
 
 只加导出与 `#[doc(hidden)]` 标记，`protocol` 模块仍私有，解析函数、长度校验、错误类型和语义
 完全未改，也没有放宽任何校验。改动只服务 `fuzz/fuzz_targets/mapping_wire.rs`，不是稳定 API。
+
+## 修复：绑定模式的 UPnP 搜索改用标准多播 SSDP
+
+- 缺陷：`igd-next` 的 tokio 发现（`src/aio/tokio.rs` 的 `discover`）在设置 `gateway_binding` 时把
+  `M-SEARCH` 的目标地址从 `SearchOptions::broadcast_address`（默认 `239.255.255.250:1900`）改写成单播
+  `binding.gateway_addr:<port>`。只回答多播 M-SEARCH 的 IGD 因此永远发现不了。本目录没有选择单播的
+  入口：`upnp::search` 只在 `SearchOptions` 默认值上赋值，单播目标决定完全在 IGD 内部，所以修点在 IGD。
+- 真机证据：RouterOS 7.24.4 上 `upnp probe failed: Search`，30s 内 22 次探测、`available=0`；同一个
+  `GatewayBinding` 下手工发多播 SSDP 立刻收到 `RouterOS … MikroTik UPnP/1.0` 与 `WANIPConnection:1`。
+  见 `docs/evidence/connectivity/real-router/002`。
+- 修复：`discover` 不再改写目标地址，绑定与非绑定都发往 `options.broadcast_address`（默认即标准多播组）。
+  信任面没有放宽：绑定过滤仍是“`from.ip()` 与 SSDP LOCATION 的 IP 都必须等于 `binding.gateway_addr`”，
+  `allowed` 仍被收窄为 `[gateway_addr]`，`validate_location` / `resolve_device_urls` 的既有校验不变；
+  发现不了就按既有 `SearchError::NoResponseWithinTimeout` 失败，不回退默认路由、也不使用别的网关。
+  `portmapper` 侧源码不需要改动。
+- 回归（`vendor/igd-next/src/aio/tokio/binding_tests.rs`，不需要真机）：
+  - `gateway_bound_search_multicasts_and_accepts_only_the_gateway`：假 responder 真实加入
+    `239.255.255.250` 组并收到 M-SEARCH（源地址仍是绑定的 `local_addr`），绑定网关与外来主机同时回
+    `200 OK`，断言只接受 `gateway_addr` 的 device description，外来主机一个 HTTP 请求都收不到。
+  - `gateway_bound_search_uses_the_requested_destination`：M-SEARCH 到达调用方指定的目的地（修复前会被
+    改写成 `gateway_addr`），之后只有绑定网关地址的应答被接受。
+  - `gateway_bound_search_times_out_without_an_answer`：无应答时仍以 `NoResponseWithinTimeout` 失败且
+    不发 HTTP；既有 `gateway_bound_rejects_ssdp_responder_outside_binding` 保持“别的地址冒充应答 →
+    同样超时失败”的既有错误码。
+  - 非绑定路径未变：`gateway_bound_default_none_keeps_upstream_search` 未改。
+- 上游状态：未提交上游（本目录与 `../igd-next` 都是固定 path 的 vendored 副本），升级 igd-next 时必须
+  重新评估这一处。

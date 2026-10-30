@@ -282,11 +282,11 @@ fn assert_unsupported<T: std::fmt::Debug>(case: &str, result: Result<T, SearchEr
     }
 }
 
-/// Search options for a bound search; when bound, `broadcast` only contributes its port.
-fn options_with(binding: GatewayBinding, broadcast: SocketAddr) -> SearchOptions {
+/// Search options for a bound search that sends the `M-SEARCH` to `destination`.
+fn options_with(binding: GatewayBinding, destination: SocketAddr) -> SearchOptions {
     SearchOptions {
         bind_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-        broadcast_address: broadcast,
+        broadcast_address: destination,
         timeout: Some(Duration::from_millis(800)),
         single_search_timeout: Some(Duration::from_millis(200)),
         gateway_ip_version: GatewayIpVersion::V4,
@@ -297,11 +297,49 @@ fn options_with(binding: GatewayBinding, broadcast: SocketAddr) -> SearchOptions
 }
 
 /// Search options that trust `stub` and reach it through the binding.
+///
+/// Production sends to the SSDP multicast group; here the destination is the stub's own socket so
+/// the test needs no group membership.
 fn bound_options(stub: &Fixture, local_addr: Ipv4Addr) -> SearchOptions {
-    options_with(
-        stub.binding(local_addr),
-        SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), stub.ssdp_addr.port())),
-    )
+    options_with(stub.binding(local_addr), stub.ssdp_addr)
+}
+
+/// An SSDP responder that only listens on the real multicast group.
+///
+/// A unicast `M-SEARCH` aimed at the gateway never reaches it, which is how a gateway that ignores
+/// unicast probes behaves.
+struct GroupResponder {
+    /// `239.255.255.250:<port>`: the destination a bound search has to use to reach the group.
+    group: SocketAddr,
+    socket: UdpSocket,
+}
+
+impl GroupResponder {
+    async fn start() -> GroupResponder {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        // Join on loopback, the device every bound search in these tests is pinned to.
+        socket
+            .join_multicast_v4(&Ipv4Addr::new(239, 255, 255, 250), &Ipv4Addr::LOCALHOST)
+            .unwrap();
+        let port = socket.local_addr().unwrap().port();
+        GroupResponder {
+            group: SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), port)),
+            socket: UdpSocket::from_std(socket).unwrap(),
+        }
+    }
+
+    /// Wait for one `M-SEARCH` on the group and return the client's source address.
+    async fn recv_search(&self) -> SocketAddr {
+        let mut buf = [0u8; 2048];
+        let (read, from) = tokio::time::timeout(Duration::from_secs(2), self.socket.recv_from(&mut buf))
+            .await
+            .expect("no M-SEARCH reached the SSDP multicast group")
+            .unwrap();
+        let request = std::str::from_utf8(&buf[..read]).unwrap();
+        assert!(request.starts_with("M-SEARCH * HTTP/1.1\r\n"), "{request:?}");
+        from
+    }
 }
 
 #[tokio::test]
@@ -424,6 +462,107 @@ async fn gateway_bound_rejects_ssdp_responder_outside_binding() {
         forger.paths()
     );
     assert!(gateway.paths().is_empty());
+}
+
+#[tokio::test]
+async fn gateway_bound_search_multicasts_and_accepts_only_the_gateway() {
+    // RouterOS answers a multicast M-SEARCH and ignores a unicast one, so a bound search must keep
+    // using the group and then trust only `binding.gateway_addr`.
+    let gateway = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), false, "/ctl").await;
+    let forger = Fixture::start(Ipv4Addr::new(127, 0, 0, 3), false, "/ctl").await;
+    let group = GroupResponder::start().await;
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+
+    let mut options = options_with(gateway.binding(local), group.group);
+    options.timeout = Some(Duration::from_secs(2));
+    let search = tokio::spawn(search_gateway(options));
+
+    let client = group.recv_search().await;
+    assert_eq!(
+        client.ip(),
+        IpAddr::V4(local),
+        "the multicast probe must leave from the bound address"
+    );
+
+    // Both the gateway and a foreign host answer; only the gateway may be used.
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", gateway.http_addr), client)
+        .await;
+    forger
+        .send_ssdp(&format!("http://{}/rootDesc.xml", forger.http_addr), client)
+        .await;
+
+    let found = tokio::time::timeout(Duration::from_secs(3), search)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the bound gateway must be found through the multicast search");
+    assert_eq!(found.addr, gateway.http_addr);
+    assert!(
+        gateway.paths().iter().any(|path| path.starts_with("/rootDesc.xml")),
+        "the bound gateway must serve the device description, got {:?}",
+        gateway.paths()
+    );
+    assert!(
+        forger.paths().is_empty(),
+        "a foreign responder must never be used, got {:?}",
+        forger.paths()
+    );
+}
+
+#[tokio::test]
+async fn gateway_bound_search_uses_the_requested_destination() {
+    // A bound search must keep sending to the configured SSDP destination; rewriting it into a
+    // unicast probe at the gateway hides gateways that only answer the multicast address.
+    let gateway = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), false, "/ctl").await;
+    let destination = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 9), 0)).await.unwrap();
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+
+    let mut options = options_with(gateway.binding(local), destination.local_addr().unwrap());
+    options.timeout = Some(Duration::from_secs(2));
+    let search = tokio::spawn(search_gateway(options));
+
+    let mut buf = [0u8; 2048];
+    let (read, from) = tokio::time::timeout(Duration::from_secs(2), destination.recv_from(&mut buf))
+        .await
+        .expect("the M-SEARCH must reach the configured destination, not the gateway")
+        .unwrap();
+    let request = std::str::from_utf8(&buf[..read]).unwrap();
+    assert!(request.starts_with("M-SEARCH * HTTP/1.1\r\n"), "{request:?}");
+    assert_eq!(
+        from.ip(),
+        IpAddr::V4(local),
+        "the probe must leave from the bound address"
+    );
+
+    // The bound gateway answers from its own address, the only one allowed to answer.
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", gateway.http_addr), from)
+        .await;
+    let found = tokio::time::timeout(Duration::from_secs(3), search)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the bound gateway must be found");
+    assert_eq!(found.addr, gateway.http_addr);
+    assert!(gateway.paths().iter().any(|path| path.starts_with("/rootDesc.xml")));
+}
+
+#[tokio::test]
+async fn gateway_bound_search_times_out_without_an_answer() {
+    let gateway = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), false, "/ctl").await;
+    let local = Ipv4Addr::new(127, 0, 0, 2);
+
+    let result = tokio::time::timeout(Duration::from_secs(3), search_gateway(bound_options(&gateway, local)))
+        .await
+        .expect("the search must respect its own timeout");
+    assert!(
+        matches!(result, Err(SearchError::NoResponseWithinTimeout)),
+        "a silent gateway must fail as before, got {result:?}"
+    );
+    assert!(gateway.paths().is_empty(), "no HTTP may be sent to a silent gateway");
+    // The probe was sent on the bound socket; it just got no answer.
+    assert_eq!(gateway.recv_ssdp().await.ip(), IpAddr::V4(local));
 }
 
 #[tokio::test]

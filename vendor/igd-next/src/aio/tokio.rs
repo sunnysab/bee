@@ -211,12 +211,11 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
     // Create socket for future calls
     let mut socket = search_socket(&options, binding.as_ref()).await?;
 
-    // A bound search asks the gateway itself instead of broadcasting to the whole link.
-    let search_addr = match binding.as_ref() {
-        Some(binding) => SocketAddr::new(IpAddr::V4(binding.gateway_addr), options.broadcast_address.port()),
-        None => options.broadcast_address,
-    };
-    send_search_request(&mut socket, search_addr, options.request_guard.as_ref()).await?;
+    // A bound search still sends the standard M-SEARCH to `broadcast_address`. Some gateways (for
+    // example RouterOS) answer only the multicast group and ignore a unicast probe, so rewriting
+    // the destination would make them undiscoverable. The binding is enforced by the responder
+    // filter below, not by the destination address.
+    send_search_request(&mut socket, options.broadcast_address, options.request_guard.as_ref()).await?;
     let response_timeout = options.single_search_timeout.unwrap_or(RESPONSE_TIMEOUT);
 
     // A bound search trusts exactly one gateway, and `allowed_gateway_ips` must not widen it.
