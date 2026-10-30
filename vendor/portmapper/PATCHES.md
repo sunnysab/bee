@@ -242,3 +242,42 @@ unshare --user --map-root-user --net sh -c \
   - 非绑定路径未变：`gateway_bound_default_none_keeps_upstream_search` 未改。
 - 上游状态：未提交上游（本目录与 `../igd-next` 都是固定 path 的 vendored 副本），升级 igd-next 时必须
   重新评估这一处。
+
+## 增量：只接受永久租约的 IGD 的显式回退（默认关闭）
+
+- 缺陷：RouterOS 7.24.4 的 IGD 只接受永久租约——`AddPortMapping(NewLeaseDuration=7200)` 返回
+  `HTTP 500 / errorCode 725 OnlyPermanentLeasesSupported`，而 `NewLeaseDuration=0` 才 `MAPPED` 并成功
+  入站。本目录此前固定请求 7200（`PORT_MAPPING_LEASE_DURATION_SECONDS`），因此真机 UPnP 映射不可用。
+  证据见 `docs/evidence/connectivity/real-router/003`。
+- 开关语义：`Config::allow_permanent_lease`（默认 `false`，`Config::default()` 亦为 `false`）。只有显式
+  打开后，UPnP 才把 725 当成可回退的拒绝。风险写在字段文档里：`NewLeaseDuration=0` 是永久条目，
+  没有租约会在崩溃后回收它，只能依赖显式 `DeletePortMapping`/release，属显式 opt-in。
+- 判定与次数：只认 `OnlyPermanentLeasesSupported`（`AddPortMapping` 路径）和原始
+  `RequestError::ErrorCode(725, _)`（`AddAnyPortMapping` 路径，igd-next 没有翻译该码）。仅 UPnP 的
+  `add_port`（偏好外部端口）与 `add_any_port` 两条路径各重试**一次**，同一请求把租约改成 0，不循环、
+  不换协议、不换网关。其它错误（如 606）原样返回，不触发回退；回退重试也失败时返回第一次的 725
+  错误以保留原因，重试失败只记 `debug`。
+- 不变的部分：绑定校验、`check_request`/`RequestGuard` 逐请求检查、bound 客户端的 `Ownership::Ours`
+  前置扫描、只复用携带同一 binding 的 gateway、`control_target` 只允许绑定网关地址，全部未改；回退
+  只是同一 gateway 上的第二次 SOAP 请求。偏好外部端口失败后仍照旧回落到 `add_any_port`。
+- 永久如何表达：`MappingInfo.lease` 仍为 `None`（不伪造数值），新增 `MappingInfo::permanent: bool`，
+  仅当实际请求/授予的是 0 租约时为 `true`；PCP / NAT-PMP 恒为 `false`（它们本来就拒绝 0 生命周期）。
+  `upnp::Mapping` 记住 `permanent`，续租时直接请求 0，不再先撞一次 725。
+- 默认关闭的行为不变：`Config::default()` 为 `false`；`false` 时只走 `Lease::Bounded`，725 与之前一样
+  直接成为 `Error::AddAnyPort`，`MappingInfo::permanent` 恒 `false`，请求仍然固定带 `7200`。
+- 回归（`src/upnp_tests.rs`，假 SOAP responder，无真机/公网/环境 skip）：
+  - `a_refused_bounded_lease_fails_once_without_the_opt_in`：默认 false 时收到 725 → 只发出 1 个
+    `AddAnyPortMapping(7200)`，返回的 `Error::AddAnyPort` 仍带着 `ErrorCode(725)` 作为原因。
+  - `the_opt_in_retries_once_with_a_permanent_lease`：true 时请求序列为 `[7200, 0]`，成功，
+    `info.lease == None` 且 `info.permanent == true`。
+  - `the_opt_in_keeps_the_preferred_external_port`：偏好外部端口路径同样只重试一次并保留该端口。
+  - `another_refusal_never_asks_for_a_permanent_lease`：606 不触发回退，只发出 1 个请求。
+  - `a_nat_pmp_mapping_never_asks_for_a_permanent_lease`：`allow_permanent_lease: true` 时 NAT-PMP 的
+    wire 请求仍带非零 lifetime，`info.lease` 是服务器真实值、`info.permanent == false`，其后没有 0 租约
+    请求。
+- 本轮已验证：`cargo test --locked --offline` 在宿主 55 passed / 3 failed（失败的是 3 个需要 `lo` 的 bound/网络事件/live-retry 用例，本环境已知）；同一个命令在 `unshare --user --map-root-user --net` + `ip link set lo up` 内 58 passed / 0 failed。`cargo fmt --all -- --check` 与 `cargo clippy --all-targets -- -D warnings` 均通过。新增字段是破坏性变更：宿主 `apps/mesh-lab` 里两处 `MappingInfo` 测试夹具已同步补 `permanent: false`。真机结果见
+  `docs/evidence/connectivity/real-router/004`（opt-in 后 `permanent=true`、真实公网入站、永久条目被显式删除）。
+- 上游状态：未提交上游（crates.io 0.20.0 副本）。升级时需重新评估两件事：本目录的 725 回退，以及
+  igd-next 是否已把 `AddAnyPortMapping` 的 725 翻译成 `OnlyPermanentLeasesSupported`（本补丁两种写法都认）。
+- 宿主未接线：`apps/mesh-lab` 仍以 `Client::new_bound(Config::default(), …)` 创建客户端，因此这个开关
+  目前只存在于库层；在真实 RouterOS 部署上打开它是宿主的显式决定，本轮未改宿主。

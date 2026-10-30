@@ -277,6 +277,8 @@ impl Mapping {
             local: SocketAddrV4::new(self.local_ip, self.local_port.into()),
             external: SocketAddrV4::new(self.external_addr, self.external_port.into()),
             lease: Some(Duration::from_secs(self.lifetime_seconds.into())),
+            // a zero lifetime is rejected, so a NAT-PMP mapping is never permanent
+            permanent: false,
             gateway_binding: self.binding.clone(),
         }
     }

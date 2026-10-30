@@ -552,6 +552,7 @@ mod linux {
                 enable_upnp: false,
                 enable_pcp: false,
                 enable_nat_pmp: true,
+                allow_permanent_lease: false,
                 protocol: Protocol::Udp,
             },
             Some(Arc::new(binding.clone())),

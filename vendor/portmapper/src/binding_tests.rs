@@ -83,6 +83,7 @@ async fn closing_the_binding_state_reader_revokes_the_last_valid_value() {
         enable_upnp: false,
         enable_pcp: false,
         enable_nat_pmp: false,
+        allow_permanent_lease: false,
         protocol: Protocol::Udp,
     });
     let (sender, reader) = watch::channel(BindingState {
@@ -442,6 +443,7 @@ async fn a_coalesced_deactivate_and_run_revalidates_before_resuming() {
             enable_upnp: false,
             enable_pcp: false,
             enable_nat_pmp: false,
+            allow_permanent_lease: false,
             protocol: Protocol::Udp,
         },
         bound_lo(Ipv4Addr::new(127, 0, 0, 130), Ipv4Addr::new(127, 0, 0, 131)),
@@ -739,6 +741,7 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
             enable_upnp: false,
             enable_pcp: false,
             enable_nat_pmp: false,
+            allow_permanent_lease: false,
             protocol: Protocol::Udp,
         },
         Some(std::sync::Arc::new(bound)),
