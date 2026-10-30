@@ -52,6 +52,14 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 8. **可观测但脱敏。** 复用 `apps/mesh-lab/src/telemetry.rs` 固定标签枚举（协议 pcp/nat-pmp/upnp，结果 ok/unsupported/refused/timeout/renew_failed）；不导出完整公网 IP、网关凭据或任何 secret（沿用 [M8 观测 ADR](m8-observability.md) 的有限枚举、无高基数）。
 9. **不改协议。** 不动 DATA/Control envelope/Noise/Counter/Label/HopAuth；不恢复外层 TLS（[M6 纯 TCP 承载](m6-raw-tcp.md)）。
 
+`Reachability::Verified` 的准确口径（三句，逐字同 `apps/mesh-lab/src/connectivity/mapping.rs` 的文档注释与
+`final-gate.md` §5）：
+
+1. 仅表示：对端发起且已认证的入站连接到达当前映射关联的本地 socket；LAN 直拨也可满足。
+2. 不证明流量经过映射的 external tuple，不证明公网可达，也不保证后续持续可达。
+3. 公告资格不读取 `reachable`，由 `announce_guarded` 校验策略、实际 Mesh 端口/WAN、映射新鲜度与
+   generation/epoch；不得把 `Verified` 当作外网可达门槛，除非另行实现并验收绑定 external tuple 的异网验证。
+
 已落地常量：单槽观测、后端固定 0.20.0、`Client::new_bound` + `GatewayBinding`、拥有式关闭 Future。仍待定：续租提前量与 jitter、单次 drain 上限（当前宿主 poll 无独立 drain）。
 
 ## D2 本机 Mapping → 既有私有 hint（局部实现与命令验收通过，不代表阶段通过）

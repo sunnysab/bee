@@ -67,9 +67,13 @@ pub struct MappingObservation {
 pub enum Reachability {
     /// Nothing proved it, including the ordinary case of a successfully answered mapping.
     Unknown,
-    /// A peer-initiated authenticated path really arrived at the mapped local socket of the
-    /// current generation ([`PortMapping::mark_inbound_verified`]), while that generation's answer
-    /// named an external tuple other than the local one.
+    /// 仅表示：对端发起且已认证的入站连接到达当前映射关联的本地 socket；LAN 直拨也可满足。
+    ///
+    /// 不证明流量经过映射的 external tuple，不证明公网可达，也不保证后续持续可达。
+    ///
+    /// 公告资格不读取 `reachable`，由 `announce_guarded` 校验策略、实际 Mesh 端口/WAN、映射新鲜度与
+    /// generation/epoch；不得把 `Verified` 当作外网可达门槛，除非另行实现并验收绑定 external tuple 的
+    /// 异网验证。
     Verified,
 }
 
