@@ -581,7 +581,6 @@ pub(crate) fn announced(
             local,
             external,
             lease,
-            permanent: false,
             gateway_binding: None,
         }),
     });

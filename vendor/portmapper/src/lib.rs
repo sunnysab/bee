@@ -240,31 +240,17 @@ pub struct Config {
     pub enable_pcp: bool,
     /// Whether PMP is enabled.
     pub enable_nat_pmp: bool,
-    /// Whether the UPnP path may fall back to a permanent lease the gateway demands.
-    ///
-    /// Some gateways (RouterOS 7.24.4, for example) answer `AddPortMapping` with a bounded
-    /// `NewLeaseDuration` with the IGD error `725 OnlyPermanentLeasesSupported` and only accept
-    /// `NewLeaseDuration=0`. When this is `true`, such a refusal makes UPnP retry the request once
-    /// with a zero lease. A zero lease is a permanent entry: no lease ever reclaims it, so it stays
-    /// on the gateway until this client releases it explicitly. A crash, a killed process or a lost
-    /// reply can therefore leave the entry behind.
-    ///
-    /// Set it only for a gateway that has demonstrably refused a bounded lease; otherwise a bounded
-    /// lease keeps reclaiming a leaked entry. It is off by default and does not affect PCP or
-    /// NAT-PMP.
-    pub allow_permanent_lease: bool,
     /// Whether to use UDP or TCP.
     pub protocol: Protocol,
 }
 
 impl Default for Config {
-    /// By default all port mapping protocols are enabled for UDP, with no permanent lease.
+    /// By default all port mapping protocols are enabled for UDP.
     fn default() -> Self {
         Config {
             enable_upnp: true,
             enable_pcp: true,
             enable_nat_pmp: true,
-            allow_permanent_lease: false,
             protocol: Protocol::Udp,
         }
     }
@@ -663,7 +649,6 @@ impl Probe {
             enable_upnp,
             enable_pcp,
             enable_nat_pmp,
-            allow_permanent_lease: _,
             protocol: _,
         } = config;
         let mut upnp_probing_task = util::MaybeFuture {
@@ -1463,7 +1448,6 @@ impl Service {
         let recently_probed =
             self.full_probe.last_probe + UNAVAILABILITY_TRUST_DURATION > Instant::now();
         let protocol = self.config.protocol;
-        let allow_permanent_lease = self.config.allow_permanent_lease;
         if self.bound.is_some() && !upnp && !pcp && !nat_pmp {
             if recently_probed {
                 self.schedule_retry();
@@ -1555,7 +1539,6 @@ impl Service {
                                     guard: guard.as_ref(),
                                 },
                                 &description,
-                                allow_permanent_lease,
                             )
                             .await
                         }

@@ -6,9 +6,8 @@ use std::{
 };
 
 use igd_next::{
-    AddAnyPortError, AddPortError, GetExternalIpError, GetGenericPortMappingEntryError,
-    PortMappingEntry, PortMappingProtocol, RemovePortError, RequestError, SearchError,
-    SearchOptions, aio as aigd,
+    AddAnyPortError, GetExternalIpError, GetGenericPortMappingEntryError, PortMappingEntry,
+    PortMappingProtocol, RemovePortError, SearchError, SearchOptions, aio as aigd,
 };
 use n0_error::{e, stack_error};
 use rand::Rng;
@@ -26,12 +25,6 @@ pub type Gateway = aigd::Gateway<aigd::tokio::Tokio>;
 
 /// Seconds we ask the router to maintain the port mapping. Use 2 hours for now.
 const PORT_MAPPING_LEASE_DURATION_SECONDS: u32 = 2 * 60 * 60;
-
-/// A lease of zero seconds is what an IGD keeps until it is deleted: a permanent entry.
-///
-/// Nothing reclaims such an entry, so it is only ever asked for when the caller opted in or the
-/// gateway already refused a bounded lease with `725 OnlyPermanentLeasesSupported`.
-const PERMANENT_LEASE_DURATION_SECONDS: u32 = 0;
 
 /// Tailscale uses the recommended port mapping lifetime for PMP, which is 2 hours. So we assume a
 /// half lifetime of 1h. See <https://datatracker.ietf.org/doc/html/rfc6886#section-3.3>
@@ -81,14 +74,14 @@ pub struct Mapping {
     /// Description this mapping is registered with, used to recognise our own entries.
     #[debug(skip)]
     description: String,
-    /// The gateway granted a permanent entry, which no lease ever reclaims.
-    permanent: bool,
 }
 
 #[allow(missing_docs)]
 #[stack_error(derive, add_meta, std_sources, from_sources)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("the mapping action schema is missing NewLeaseDuration")]
+    MissingLeaseDuration {},
     #[error("Zero external port")]
     ZeroExternalPort {},
     #[error("igd device's external ip is ipv6")]
@@ -109,6 +102,18 @@ pub enum Error {
     AddAnyPort { source: AddAnyPortError },
     #[error("IO")]
     Io { source: std::io::Error },
+}
+
+fn require_lease_duration(gateway: &Gateway, action: &str) -> Result<(), Error> {
+    if gateway
+        .control_schema
+        .get(action)
+        .is_some_and(|schema| schema.iter().any(|argument| argument == "NewLeaseDuration"))
+    {
+        Ok(())
+    } else {
+        Err(e!(Error::MissingLeaseDuration))
+    }
 }
 
 fn igd_protocol(protocol: Protocol) -> PortMappingProtocol {
@@ -154,46 +159,8 @@ impl Ownership {
     }
 }
 
-/// The lease one UPnP request asks the gateway for.
-///
-/// A permanent entry (`NewLeaseDuration=0`) is never reclaimed by a lease, so it may outlive a
-/// crashed process until it is deleted. Some gateways (RouterOS 7.24.4, for example) accept only a
-/// permanent entry and answer a bounded one with `725 OnlyPermanentLeasesSupported`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lease {
-    /// Ask for a bounded lease; a refusal is an error.
-    Bounded,
-    /// Ask for a bounded lease, and retry once with a permanent one when the gateway refuses it.
-    BoundedThenPermanent,
-    /// Ask for a permanent lease straight away, because this mapping is already permanent.
-    Permanent,
-}
-
-/// Whether the gateway refuses a bounded lease with `725 OnlyPermanentLeasesSupported`.
-fn refuses_bounded_port_lease(err: &AddPortError) -> bool {
-    matches!(
-        err,
-        AddPortError::OnlyPermanentLeasesSupported
-            | AddPortError::RequestError(RequestError::ErrorCode(725, _))
-    )
-}
-
-/// Whether the gateway refuses a bounded lease with `725 OnlyPermanentLeasesSupported`.
-///
-/// `AddAnyPortMapping` answers reach this as a raw [`RequestError`], because the error code is only
-/// translated on the `AddPortMapping` paths.
-fn refuses_bounded_any_port_lease(err: &AddAnyPortError) -> bool {
-    matches!(
-        err,
-        AddAnyPortError::OnlyPermanentLeasesSupported
-            | AddAnyPortError::RequestError(RequestError::ErrorCode(725, _))
-    )
-}
-
 impl Mapping {
-    /// Creates a mapping, asking for the lease described by `lease`.
-    ///
-    /// A permanent fallback is retried exactly once and never in a loop.
+    /// Creates a mapping with a bounded lease.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new(
         protocol: Protocol,
@@ -203,7 +170,6 @@ impl Mapping {
         preferred_port: Option<NonZeroU16>,
         request: crate::RequestContext<'_>,
         description: &str,
-        lease: Lease,
     ) -> Result<Self, Error> {
         let crate::RequestContext {
             binding: bound,
@@ -226,13 +192,6 @@ impl Mapping {
 
         let protocol = igd_protocol(protocol);
         let local = SocketAddrV4::new(local_addr, port.into());
-        // a permanent mapping is already known, so no bounded attempt can succeed for it
-        let bounded = match lease {
-            Lease::Permanent => PERMANENT_LEASE_DURATION_SECONDS,
-            Lease::Bounded | Lease::BoundedThenPermanent => PORT_MAPPING_LEASE_DURATION_SECONDS,
-        };
-        let may_fall_back = lease == Lease::BoundedThenPermanent;
-
         // A specific external port is only taken when we can see the entry is ours. Anything else
         // is left alone and a free port is requested instead.
         if let Some(external_port) = preferred_port
@@ -248,28 +207,16 @@ impl Mapping {
                 .await
                     == Ownership::Ours)
         {
-            let mut seconds = bounded;
-            let mut added = gateway
+            require_lease_duration(&gateway, "AddPortMapping")?;
+            let added = gateway
                 .add_port(
                     protocol,
                     external_port.into(),
                     local.into(),
-                    seconds,
+                    PORT_MAPPING_LEASE_DURATION_SECONDS,
                     description,
                 )
                 .await;
-            if may_fall_back && added.as_ref().is_err_and(refuses_bounded_port_lease) {
-                seconds = PERMANENT_LEASE_DURATION_SECONDS;
-                added = gateway
-                    .add_port(
-                        protocol,
-                        external_port.into(),
-                        local.into(),
-                        seconds,
-                        description,
-                    )
-                    .await;
-            }
             if added.is_ok() {
                 return Ok(Mapping {
                     protocol,
@@ -279,34 +226,24 @@ impl Mapping {
                     local_ip: local_addr,
                     local_port: port,
                     description: description.to_string(),
-                    permanent: seconds == PERMANENT_LEASE_DURATION_SECONDS,
                 });
             }
         }
 
-        let mut seconds = bounded;
-        let external_port = match gateway
-            .add_any_port(protocol, local.into(), seconds, description)
-            .await
-        {
-            Ok(external_port) => external_port,
-            Err(err) if may_fall_back && refuses_bounded_any_port_lease(&err) => {
-                // one retry, never a loop
-                seconds = PERMANENT_LEASE_DURATION_SECONDS;
-                match gateway
-                    .add_any_port(protocol, local.into(), seconds, description)
-                    .await
-                {
-                    Ok(external_port) => external_port,
-                    Err(retried) => {
-                        // the refusal stays the cause the caller can act on
-                        debug!("the permanent lease retry failed: {retried}");
-                        return Err(e!(Error::AddAnyPort { source: err }));
-                    }
-                }
-            }
-            Err(err) => return Err(e!(Error::AddAnyPort { source: err })),
+        let action = if gateway.control_schema.contains_key("AddAnyPortMapping") {
+            "AddAnyPortMapping"
+        } else {
+            "AddPortMapping"
         };
+        require_lease_duration(&gateway, action)?;
+        let external_port = gateway
+            .add_any_port(
+                protocol,
+                local.into(),
+                PORT_MAPPING_LEASE_DURATION_SECONDS,
+                description,
+            )
+            .await?;
         let external_port =
             NonZeroU16::try_from(external_port).map_err(|_| e!(Error::ZeroExternalPort))?;
 
@@ -318,7 +255,6 @@ impl Mapping {
             local_ip: local_addr,
             local_port: port,
             description: description.to_string(),
-            permanent: seconds == PERMANENT_LEASE_DURATION_SECONDS,
         })
     }
 
@@ -348,13 +284,6 @@ impl Mapping {
             .await
             .allowed()?;
         }
-        // a permanent entry stays permanent: asking for a bounded lease again would only be
-        // refused by the gateway that demanded the permanent one in the first place
-        let lease = if self.permanent {
-            Lease::Permanent
-        } else {
-            Lease::Bounded
-        };
         Self::new(
             transport(self.protocol),
             self.local_ip,
@@ -366,7 +295,6 @@ impl Mapping {
                 guard,
             },
             &self.description,
-            lease,
         )
         .await
     }
@@ -421,10 +349,8 @@ impl Mapping {
             transport: transport(self.protocol),
             local: SocketAddrV4::new(self.local_ip, self.local_port.into()),
             external: SocketAddrV4::new(self.external_ip, self.external_port.into()),
-            // the router never reports the lease it granted, so there is nothing to report; a
-            // permanent entry is marked instead of inventing a duration for it
+            // The router does not report the granted lease.
             lease: None,
-            permanent: self.permanent,
             gateway_binding: self.gateway.gateway_binding.clone(),
         }
     }

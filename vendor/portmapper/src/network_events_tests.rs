@@ -78,7 +78,6 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
         local: "192.0.2.1:1234".parse().unwrap(),
         external: "198.51.100.1:4321".parse().unwrap(),
         lease: None,
-        permanent: false,
         gateway_binding: None,
     };
     facts.send_replace(MappingSnapshot {

@@ -734,7 +734,6 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
             local: own,
             external: own,
             lease: Some(Duration::from_millis(lease_ms)),
-            permanent: false,
             gateway_binding: None,
         }),
     };

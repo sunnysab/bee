@@ -243,7 +243,19 @@ unshare --user --map-root-user --net sh -c \
 - 上游状态：未提交上游（本目录与 `../igd-next` 都是固定 path 的 vendored 副本），升级 igd-next 时必须
   重新评估这一处。
 
-## 增量：只接受永久租约的 IGD 的显式回退（默认关闭）
+## 修复：UPnP 创建 action 的租期参数缺失
+
+创建或续租前检查实际使用的 `AddPortMapping` 或 `AddAnyPortMapping` schema 必须含 `NewLeaseDuration`；偏好端口失败后的 fallback 独立检查，缺少 AddAny 时检查实际回退使用的 AddPort，包括其内部重试。缺失时明确失败，不发送不带租期的创建请求；删除不受影响。假 SOAP 回归覆盖缺失字段、偏好端口及 fallback、冲突和 724 端口重试，以及连接中断。网关仍可能忽略请求租期，因此无法保证实际映射会过期。本轮未执行测试、格式或 lint，须由父代理验证。
+
+## 安全撤回：永久 UPnP 租约 opt-in
+
+`08f38860` 的永久租约 opt-in 已撤回：创建和续租只请求 7200 秒，725 仍失败，不再发送租约为 0 的创建请求；删除操作的零 lifetime 不变。`Config.allow_permanent_lease` 和 `MappingInfo.permanent` 已移除。偏好端口失败后仍按既有行为尝试有界的 `AddAnyPortMapping`。SSDP 多播发现修复不受影响。
+
+撤回原因是请求已被网关执行但响应丢失时，外部端口可能未知，永久条目无法可靠追踪或释放；显式 opt-in 和尽力清理不能消除这一风险。历史 003/004 真机证据仍有效，但不能证明所有历史永久映射已清理，需由网关管理员核查。网关也可能忽略请求租期，故有界请求不保证实际条目必然过期。本次修改及新增 fake SOAP 回归尚未执行验证。
+
+## 历史记录：只接受永久租约的 IGD 的显式回退（现已撤回）
+
+以下仅记录撤回前的实现和验证，不描述当前行为。
 
 - 缺陷：RouterOS 7.24.4 的 IGD 只接受永久租约——`AddPortMapping(NewLeaseDuration=7200)` 返回
   `HTTP 500 / errorCode 725 OnlyPermanentLeasesSupported`，而 `NewLeaseDuration=0` 才 `MAPPED` 并成功

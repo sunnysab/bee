@@ -44,15 +44,8 @@ pub struct MappingInfo {
     pub external: SocketAddrV4,
     /// Lease granted by the router, when it reports one.
     ///
-    /// Always [`None`] for UPnP: the lease is requested but never confirmed. A permanent entry is
-    /// reported here as [`None`] too, never as an invented duration.
+    /// Always [`None`] for UPnP: the lease is requested but never confirmed.
     pub lease: Option<Duration>,
-    /// The gateway keeps this entry until it is deleted, because no lease ever reclaims it.
-    ///
-    /// Only a UPnP mapping can be permanent, and only after an explicit opt-in or a gateway that
-    /// refuses every bounded lease. Always `false` for PCP and NAT-PMP, which reject a zero
-    /// lifetime.
-    pub permanent: bool,
     /// Trusted egress of the client, [`None`] for the default route.
     pub gateway_binding: Option<GatewayBinding>,
 }
@@ -133,9 +126,6 @@ impl Mapping {
     }
 
     /// Create a new UPnP mapping.
-    ///
-    /// `allow_permanent_lease` is the explicit opt-in for retrying a gateway's refusal of a
-    /// bounded lease once with a permanent one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new_upnp(
         protocol: Protocol,
@@ -145,13 +135,7 @@ impl Mapping {
         external_port: Option<NonZeroU16>,
         request: crate::RequestContext<'_>,
         description: &str,
-        allow_permanent_lease: bool,
     ) -> Result<Self, Error> {
-        let lease = if allow_permanent_lease {
-            upnp::Lease::BoundedThenPermanent
-        } else {
-            upnp::Lease::Bounded
-        };
         upnp::Mapping::new(
             protocol,
             local_ip,
@@ -160,7 +144,6 @@ impl Mapping {
             external_port,
             request,
             description,
-            lease,
         )
         .await
         .map(Self::Upnp)
