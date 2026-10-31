@@ -637,6 +637,124 @@ fn mapped(
 }
 
 #[test]
+fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
+    let runtime = test_runtime();
+    for tcp in [true, false] {
+        let mut nodes = setup_hop(2, &[(0, 1)], false).expect("authorized neighbors");
+        let ids = [nodes[0].id(), nodes[1].id()];
+        let addresses = [
+            nodes[0].addresses().unwrap()[0],
+            nodes[1].addresses().unwrap()[0],
+        ];
+        let SocketAddr::V4(local) = addresses[0] else {
+            panic!("an IPv4 socket was bound");
+        };
+        nodes[0]
+            .enable_port_mapping(binding(*local.ip()), runtime.handle())
+            .unwrap();
+        let answer = injected_watch(&mut nodes[0], &runtime);
+        // The observation is injected; only the peer-to-Node transport below is real.
+        announced(
+            &answer,
+            local,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000),
+            Some(Duration::from_secs(60)),
+        );
+        nodes[0].poll(WALL, 0).unwrap();
+        let before = nodes[0]
+            .port_mapping_observation()
+            .expect("current mapping");
+        assert_eq!(before.socket, 0);
+        assert_eq!(before.reachable, Reachability::Unknown);
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).gauges[Gauge::PortMappingActive as usize],
+            1
+        );
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).gauges[Gauge::PortMappingVerified as usize],
+            0
+        );
+
+        if tcp {
+            let (client, server) = crate::stream::lab_pair(0).unwrap();
+            nodes[0]
+                .attach_tcp(ids[1], 0, addresses[1], client, WALL, 0)
+                .unwrap();
+            nodes[1]
+                .attach_tcp(ids[0], 0, addresses[0], server, WALL, 0)
+                .unwrap();
+        }
+        let old_epoch = nodes[0].neighbor_epoch(ids[1]);
+        let tcp_before = nodes[0].stats.tcp_received_frames;
+        nodes[1].begin_neighbor(ids[0], WALL, 0).unwrap();
+        for _ in 0..100 {
+            pump(&mut nodes, 0).unwrap();
+            let epoch = nodes[0].neighbor_epoch(ids[1]);
+            if epoch.is_some() && epoch != old_epoch && epoch == nodes[1].neighbor_epoch(ids[0]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let epoch = nodes[0].neighbor_epoch(ids[1]);
+        assert!(epoch.is_some() && epoch != old_epoch);
+        assert_eq!(epoch, nodes[1].neighbor_epoch(ids[0]));
+        if tcp {
+            assert!(nodes[0].stats.tcp_received_frames > tcp_before);
+        }
+        let after = nodes[0]
+            .port_mapping_observation()
+            .expect("mapping remains current");
+        assert_eq!(
+            after.reachable,
+            if tcp {
+                Reachability::Unknown
+            } else {
+                Reachability::Verified
+            }
+        );
+        assert_eq!(
+            (
+                after.generation,
+                after.socket,
+                after.local,
+                after.external,
+                after.lease,
+                after.validation_deadline_ms
+            ),
+            (
+                before.generation,
+                before.socket,
+                before.local,
+                before.external,
+                before.lease,
+                before.validation_deadline_ms
+            )
+        );
+        assert_eq!(
+            (
+                after.binding.local_addr,
+                after.binding.gateway_addr,
+                &after.binding.interface
+            ),
+            (
+                before.binding.local_addr,
+                before.binding.gateway_addr,
+                &before.binding.interface
+            )
+        );
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).gauges[Gauge::PortMappingActive as usize],
+            1
+        );
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).gauges[Gauge::PortMappingVerified as usize],
+            if tcp { 0 } else { 1 }
+        );
+        runtime.block_on(nodes[0].disable_port_mapping()).unwrap();
+    }
+}
+
+#[test]
 fn sdk_mapping_deltas_do_not_depend_on_watch_notifications() {
     let runtime = test_runtime();
     let (mut node, local, answer) = mapped(&runtime);

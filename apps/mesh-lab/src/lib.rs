@@ -4576,6 +4576,7 @@ impl Node {
                 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
                 if !h.initiator
                     && mode == Mode::NeighborAuth
+                    && udp_arrival
                     && let Some(arrival) = address
                 {
                     self.port_mapping_inbound_path(arrival.socket);
