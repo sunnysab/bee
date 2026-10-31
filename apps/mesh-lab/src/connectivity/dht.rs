@@ -26,6 +26,13 @@ pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 type LookupPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+#[cfg(test)]
+pub(super) struct OpenPause {
+    pub(super) entered: std::sync::mpsc::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
+    pub(super) local: std::sync::mpsc::Sender<SocketAddrV4>,
+}
+
 /// One client-only DHT actor, one active query and one lab address scope.
 pub struct DhtBackend {
     state: Mutex<State>,
@@ -53,6 +60,23 @@ impl DhtBackend {
     ///
     /// Blocks while the actor thread starts and binds its UDP socket.
     pub fn open(local: Ipv4Addr, bootstrap: &[SocketAddrV4], scope: NetScope) -> Result<Self> {
+        Self::open_guarded(
+            local,
+            bootstrap,
+            scope,
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(super) fn open_guarded(
+        local: Ipv4Addr,
+        bootstrap: &[SocketAddrV4],
+        scope: NetScope,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        #[cfg(test)] pause: Option<OpenPause>,
+    ) -> Result<Self> {
         scope.ensure_lab()?;
         if bootstrap.len() > MAX_BOOTSTRAP {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
@@ -74,15 +98,29 @@ impl DhtBackend {
             NetScope::LoopbackLab => loopback_target,
             _ => lab_target,
         };
-        let client = Dht::builder()
+        let mut builder = Dht::builder();
+        builder
             .client_only()
             .bind_address(local)
             .bootstrap(bootstrap)
             .request_filter(filter)
-            .request_timeout(REQUEST_TIMEOUT)
+            .request_timeout(REQUEST_TIMEOUT);
+        if let Some(guard) = guard {
+            builder.request_guard(guard);
+        }
+        #[cfg(test)]
+        if let Some(pause) = &pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv_timeout(Duration::from_secs(10));
+        }
+        let client = builder
             .build()
             .map_err(|_| Error::Invalid("DHT_BUILD_FAILED"))?;
         let local = client.try_info().map_err(request_error)?.local_addr();
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            let _ = pause.local.send(local);
+        }
 
         Ok(Self {
             state: Mutex::new(State::Open(client)),

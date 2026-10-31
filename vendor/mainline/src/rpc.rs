@@ -112,14 +112,20 @@ pub struct Rpc {
     rejected_internal_admissions: u64,
 }
 
-/// Optional caller-owned fence; callbacks must be nonblocking and must not re-enter the actor.
-pub(crate) struct PutGuard(pub Arc<dyn Fn() -> bool + Send + Sync>);
+/// Optional nonblocking caller-owned fence for outbound operations.
+#[derive(Clone)]
+pub struct RequestGuard(
+    /// Callback returning whether this attempt is authorized.
+    pub Arc<dyn Fn() -> bool + Send + Sync>,
+);
 
-impl std::fmt::Debug for PutGuard {
+impl std::fmt::Debug for RequestGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PutGuard")
+        f.write_str("RequestGuard")
     }
 }
+
+pub(crate) use RequestGuard as PutGuard;
 
 impl Rpc {
     /// Creates a new RPC instance and prepares the routing table and socket.

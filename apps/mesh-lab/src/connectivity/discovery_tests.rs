@@ -796,11 +796,11 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
     Ok(())
 }
 
-/// A name is resolved at enable, exactly once, and a failed name never starts a worker.
+/// A name is resolved by the worker, and failure is reported by diagnostics.
 ///
-/// `unresolvable.invalid` is reserved by RFC 6761 and cannot resolve. The already configured
+/// The test-only resolver failure avoids depending on an external DNS timeout. The configured
 /// Neighbor tuple is the only source of the DATA below: a failed name changes no peer, session,
-/// path or counter, and that tuple is not a discovery entry.
+/// or path, and that tuple is not a discovery entry.
 #[test]
 fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -831,15 +831,28 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
         secret: scratch.record(),
         seeds: vec![b_id],
         bootstrap: Vec::new(),
-        bootstrap_names: vec!["unresolvable.invalid:6881".to_string()],
+        bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
         announce: false,
         allow_unverified_announce: false,
     };
-    assert!(matches!(
-        nodes[0].enable_discovery(config, runtime.handle()),
-        Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))
-    ));
-    assert!(!nodes[0].discovery_enabled());
+    nodes[0].enable_discovery(config, runtime.handle())?;
+    assert!(nodes[0].discovery_enabled());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && !nodes[0]
+            .stats
+            .drop_reasons
+            .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
+    {
+        std::thread::sleep(Duration::from_millis(10));
+        pump(&mut nodes, 0)?;
+    }
+    assert!(
+        nodes[0]
+            .stats
+            .drop_reasons
+            .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
+    );
     assert!(nodes[0].discovery_local_addr().is_none());
     assert_eq!(nodes[0].neighbors[&b_id].configured.len(), 1);
     assert!(!nodes[0].neighbors[&b_id].dynamic);
@@ -857,6 +870,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
             .validated
             .contains_key(&(0, SocketAddr::from(b_mesh)))
     );
+    runtime.block_on(nodes[0].disable_discovery())?;
     Ok(())
 }
 

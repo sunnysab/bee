@@ -57,6 +57,8 @@ pub struct Config {
     ///
     /// Defaults to None, which sends to every target like before.
     pub request_filter: Option<fn(SocketAddrV4) -> bool>,
+    /// Optional nonblocking fence checked before every outbound request. Defaults to None.
+    pub request_guard: Option<super::RequestGuard>,
 }
 
 impl Default for Config {
@@ -71,6 +73,7 @@ impl Default for Config {
             public_ip: None,
             bind_address: None,
             request_filter: None,
+            request_guard: None,
         }
     }
 }

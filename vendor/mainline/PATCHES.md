@@ -8,6 +8,12 @@
   已与 sparse index 中登记的 checksum 核对一致。
 - 本补丁只是在该副本上做最小改动；上游源码与协议实现均未改写。
 
+## 宿主适配增补：可撤销的出站请求许可（待验证）
+
+可选 `DhtBuilder::request_guard` 接受非阻塞 `Arc` 回调；默认 `None`，原行为不变。每个 `KrpcSocket::try_request` 在创建 tid、消耗预算、登记 inflight 和发送前检查，覆盖构造期间自动 bootstrap、维护、GET 和 PUT；拒绝不会登记、消耗预算或发送。现有目的范围过滤仍独立生效，逐 PUT 许可也仍独立且更严格。response/error 不受此 guard 约束，client-only 路径依旧不提供入站服务。旧公开 `request` 的兼容签名在拒绝时仍返回未登记的空洞 tid；内部查询使用 `try_request`，不会把它当作真实发送。
+
+Mesh worker 在 open 前捕获 generation 和允许/停止原子状态，并将无锁、无 I/O 回调交给 SDK，因此 open 尚未返回时的 bootstrap 也受约束；恢复许可不会复活旧 generation，worker 还会回收旧 actor。每次检查成功是该次请求的许可线性化点：已通过检查的单次发送可能在并发 stop 后才实际到达 UDP，不能撤回已发包或远端记录。Node 不持锁跨 open，也不等待 join。新增 socket 回归覆盖拒绝不发包、不花预算、不登记，以及允许→撤销→恢复时旧 generation 不复活；已有无 filter/guard 的正控保持原行为。本次修改尚未执行测试、格式化或构建；宿主 open 前/中暂停的确定性生命周期测试尚待补充，不能用 post-open 关闭证明构造期间未发包。
+
 ## 宿主适配增补：出站目的过滤
 
 可选 `DhtBuilder::request_filter(fn(SocketAddrV4) -> bool)` 默认 `None`，不改变普通调用方。`KrpcSocket::try_request` 在创建 tid、登记 inflight 和发送 UDP **之前**拒绝不允许的目的地址，覆盖显式 bootstrap 和响应中学到的后续节点，避免被投毒的路由表绕过宿主范围限制。过滤不是身份认证，也不是第二套 BEP5 实现。

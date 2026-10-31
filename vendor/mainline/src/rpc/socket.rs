@@ -43,6 +43,7 @@ pub struct KrpcSocket {
     scope: Option<Id>,
     /// Outbound target filter, checked before a request is sent or registered.
     request_filter: Option<fn(SocketAddrV4) -> bool>,
+    request_guard: Option<super::RequestGuard>,
     // poll_interval: Duration,
 }
 
@@ -83,6 +84,7 @@ impl KrpcSocket {
             request_budget: config.client_only.then(RequestBudget::new),
             scope: None,
             request_filter: config.request_filter,
+            request_guard: config.request_guard.clone(),
         })
     }
 
@@ -171,7 +173,7 @@ impl KrpcSocket {
     /// Send a request to the given address, returning its transaction id.
     ///
     /// Returns `None` when the socket refused the request, either because the target is rejected
-    /// by the configured request filter or because a strict socket is out of budget: nothing was
+    /// by the configured request guard or target filter, or because a strict socket is out of budget: nothing was
     /// sent and nothing was registered as inflight, so the caller must not count it as a queried
     /// node.
     pub(crate) fn try_request(
@@ -179,6 +181,13 @@ impl KrpcSocket {
         address: SocketAddrV4,
         request: RequestSpecific,
     ) -> Option<u32> {
+        if self
+            .request_guard
+            .as_ref()
+            .is_some_and(|guard| !(guard.0)())
+        {
+            return None;
+        }
         if self.request_filter.is_some_and(|filter| !filter(address)) {
             trace!(
                 context = "socket_validation",
@@ -873,6 +882,49 @@ mod test {
 
         let default = KrpcSocket::client().unwrap();
         assert_eq!(default.socket.write_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn request_guard_refuses_without_sending_or_spending_and_never_revives_old_generation() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc,
+        };
+
+        let (listener, address) = loopback_listener();
+        listener
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(AtomicU64::new(1));
+        let current = Arc::clone(&generation);
+        let permit = Arc::clone(&allowed);
+        let guard = super::super::RequestGuard(Arc::new(move || {
+            permit.load(Ordering::Acquire) && current.load(Ordering::Acquire) == 1
+        }));
+        let mut socket = KrpcSocket::new(&Config {
+            client_only: true,
+            bind_address: Some(Ipv4Addr::LOCALHOST),
+            request_guard: Some(guard),
+            ..Default::default()
+        })
+        .unwrap();
+        socket.request_budget.as_mut().unwrap().next_refill = Instant::now() + TEST_REFILL_FREEZE;
+        let initial = socket.request_budget.as_ref().unwrap().tokens;
+        let tid = socket.try_request(address, ping()).unwrap();
+        assert!(socket.inflight(tid));
+        let mut buf = [0; MTU];
+        assert!(listener.recv_from(&mut buf).is_ok());
+        allowed.store(false, Ordering::Release);
+        generation.store(2, Ordering::Release);
+        assert_eq!(socket.try_request(address, ping()), None);
+        allowed.store(true, Ordering::Release);
+        assert_eq!(socket.try_request(address, ping()), None);
+        let fake = socket.request(address, ping());
+        assert!(!socket.inflight(fake));
+        assert_eq!(socket.inflight_requests.len(), 1);
+        assert_eq!(socket.request_budget.as_ref().unwrap().tokens, initial - 1);
+        assert!(listener.recv_from(&mut buf).is_err());
     }
 
     #[test]

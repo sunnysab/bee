@@ -113,18 +113,46 @@ pub struct Config {
     /// without a verified source every announcement would be an unverified hint.
     pub allow_unverified_announce: bool,
 }
+#[cfg(test)]
+static RESOLVER_PAUSE: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static OPEN_PAUSE: std::cell::RefCell<Option<super::dht::OpenPause>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Config {
     /// Resolve the host names once, then hand only literals to the adapter.
     ///
     /// The merged list stays within [`MAX_BOOTSTRAP`] and every resolved address must pass the
     /// same lab scope as [`DhtBackend::open`]; a name with no IPv4 answer is an explicit failure,
     /// never an empty bootstrap that would look like a working lookup.
-    fn resolved(mut self, scope: NetScope) -> Result<Self> {
-        let names = std::mem::take(&mut self.bootstrap_names);
-        if self.bootstrap.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
+    fn resolved(
+        bootstrap: Vec<SocketAddrV4>,
+        names: Vec<String>,
+        scope: NetScope,
+    ) -> Result<Vec<SocketAddrV4>> {
+        let mut bootstrap = bootstrap;
+        if bootstrap.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
         for name in names {
+            #[cfg(test)]
+            if name == "resolver-failure.invalid:6881" {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+            }
+            #[cfg(test)]
+            if name == "resolver-pause.invalid:6881" {
+                let pause = lock(&RESOLVER_PAUSE).take().expect("resolver test hook");
+                let _ = pause.0.send(());
+                let _ = pause.1.recv_timeout(Duration::from_secs(10));
+                Self::append_resolved(
+                    &mut bootstrap,
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881),
+                    scope,
+                )?;
+                continue;
+            }
             let mut ipv4 = name
                 .as_str()
                 .to_socket_addrs()
@@ -138,35 +166,77 @@ impl Config {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
             }
             for address in ipv4 {
-                if address.port() == 0 {
-                    return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
-                }
-                if !unicast(address, scope) {
-                    return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
-                }
-                if !self.bootstrap.contains(&address) {
-                    self.bootstrap.push(address);
-                }
+                Self::append_resolved(&mut bootstrap, address, scope)?;
             }
         }
-        if self.bootstrap.len() > MAX_BOOTSTRAP {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
-        }
-        Ok(self)
+        Ok(bootstrap)
     }
 
-    fn validate(&self, trust: &Trust, own: NodeId) -> Result<()> {
+    fn append_resolved(
+        bootstrap: &mut Vec<SocketAddrV4>,
+        address: SocketAddrV4,
+        scope: NetScope,
+    ) -> Result<()> {
+        if address.port() == 0 {
+            return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
+        }
+        if !unicast(address, scope) {
+            return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+        }
+        if !bootstrap.contains(&address) {
+            if bootstrap.len() >= MAX_BOOTSTRAP {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+            }
+            bootstrap.push(address);
+        }
+        Ok(())
+    }
+
+    fn validate(&self, trust: &Trust, own: NodeId, scope: NetScope) -> Result<()> {
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
         }
         if self.seeds.len() > MAX_POLL_SEEDS {
             return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
         }
-        if self.bootstrap.len() > MAX_BOOTSTRAP {
+        if self
+            .bootstrap
+            .len()
+            .saturating_add(self.bootstrap_names.len())
+            > MAX_BOOTSTRAP
+        {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
-        if self.bootstrap.iter().any(|address| address.port() == 0) {
-            return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
+        for address in &self.bootstrap {
+            if address.port() == 0 {
+                return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
+            }
+            if !unicast(*address, scope) {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+            }
+        }
+        for name in &self.bootstrap_names {
+            let (host, port) = name
+                .rsplit_once(':')
+                .ok_or(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
+            let port: u16 = port
+                .parse()
+                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
+            if host.is_empty()
+                || host
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || byte == b':' || byte == 0)
+            {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+            }
+            if port == 0 {
+                return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
+            }
+            if let Ok(ip) = host.parse::<Ipv4Addr>()
+                && !unicast(SocketAddrV4::new(ip, port), scope)
+            {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+            }
         }
         let mut seen = BTreeSet::new();
         for seed in &self.seeds {
@@ -662,6 +732,9 @@ struct Completion {
     /// A wait that ran out of its budget stays an error forever: it never turns a later, untimed
     /// join into a success, and it never counts as "finished".
     wait_timeout: AtomicBool,
+    /// A manually driven fixture has no task whose termination can be observed or joined.
+    #[cfg(test)]
+    manual: bool,
 }
 impl Completion {
     fn new(outcome: Arc<Outcome>, worker: tokio::task::JoinHandle<bool>) -> Arc<Self> {
@@ -669,6 +742,8 @@ impl Completion {
             outcome,
             worker: tokio::sync::Mutex::new(Some(worker)),
             wait_timeout: AtomicBool::new(false),
+            #[cfg(test)]
+            manual: false,
         })
     }
 
@@ -680,6 +755,8 @@ impl Completion {
             outcome,
             worker: tokio::sync::Mutex::new(None),
             wait_timeout: AtomicBool::new(false),
+            #[cfg(test)]
+            manual: false,
         })
     }
 
@@ -687,6 +764,10 @@ impl Completion {
         // A bounded wait that expired is reported as such even once the join really completes.
         if self.wait_timeout.load(Ordering::Acquire) {
             return Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"));
+        }
+        #[cfg(test)]
+        if self.manual {
+            return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
         }
         self.outcome.result()
     }
@@ -699,6 +780,8 @@ impl Completion {
 #[derive(Clone)]
 pub struct DiscoveryCleanup {
     completion: Arc<Completion>,
+    results: Option<Arc<Mutex<Option<Snapshot>>>>,
+    reported: Option<(u64, u64)>,
 }
 impl DiscoveryCleanup {
     /// Total budget of one [`Self::wait`], derived from the bounded close chain it must outlast.
@@ -718,7 +801,8 @@ impl DiscoveryCleanup {
     /// `Ok` means the actor thread and its socket are gone. The join handle is only taken once the
     /// join really returned, so a cancellation or an expiring budget keeps the owner and a retry
     /// awaits the same task. An expired budget is reported as `DISCOVERY_CLOSE_TIMEOUT` and stays
-    /// an error for every later result, even when the join eventually completes.
+    /// an error for every later result, even when the join eventually completes. DNS cannot be
+    /// forcibly cancelled: a timeout retains the worker until resolution returns.
     ///
     /// Needs a Tokio context with the time driver enabled; without a context this returns
     /// `DISCOVERY_WAIT_NO_TIMER` and keeps the owner instead of building a timer.
@@ -777,6 +861,8 @@ impl DiscoveryCleanup {
     /// Whether the worker task has really ended; checked with `try_lock`, never awaited.
     pub fn is_finished(&self) -> bool {
         match self.completion.worker.try_lock() {
+            #[cfg(test)]
+            Ok(slot) if slot.is_none() && self.completion.manual => false,
             // No handle left: a `done` ticket or a join that already completed.
             Ok(slot) => slot.as_ref().is_none_or(|worker| worker.is_finished()),
             // An in-flight `wait` owns the handle; nothing may be reaped yet.
@@ -785,20 +871,26 @@ impl DiscoveryCleanup {
     }
 
     /// Settle a really finished task without awaiting: an unpublished result is a panic.
-    pub(super) fn seal(&self) {
+    /// Returns false while the owner is busy or the task has not ended.
+    pub(super) fn seal(&self) -> bool {
         let Ok(mut slot) = self.completion.worker.try_lock() else {
-            return;
+            return false;
         };
+        #[cfg(test)]
+        if self.completion.manual {
+            return false;
+        }
         let Some(worker) = slot.as_ref() else {
-            return;
+            return true;
         };
         if !worker.is_finished() {
-            return;
+            return false;
         }
         if self.completion.outcome.get() == Outcome::UNKNOWN {
             self.completion.outcome.set(Outcome::PANIC);
         }
         slot.take();
+        true
     }
 
     /// The recorded result, without awaiting.
@@ -833,6 +925,7 @@ impl Discovery {
             network,
             local,
             bootstrap: config.bootstrap,
+            bootstrap_names: config.bootstrap_names,
             scope,
             control: receiver,
             results: Arc::clone(&results),
@@ -861,6 +954,8 @@ impl Discovery {
             test_cycle_result: None,
             #[cfg(test)]
             empty_result_barrier: None,
+            #[cfg(test)]
+            open_pause: OPEN_PAUSE.with(|pause| pause.borrow_mut().take()),
         };
         let completion = Completion::new(outcome, runtime.spawn_blocking(move || worker.run()));
         Self {
@@ -1341,6 +1436,7 @@ struct Worker {
     network: NetworkId,
     local: Ipv4Addr,
     bootstrap: Vec<SocketAddrV4>,
+    bootstrap_names: Vec<String>,
     scope: mesh_core::transport::NetScope,
     control: Receiver<Command>,
     results: Arc<Mutex<Option<Snapshot>>>,
@@ -1377,6 +1473,8 @@ struct Worker {
     test_cycle_result: Option<(TestApproval, TestAnnounceOutcome)>,
     #[cfg(test)]
     empty_result_barrier: Option<Arc<std::sync::Barrier>>,
+    #[cfg(test)]
+    open_pause: Option<super::dht::OpenPause>,
 }
 
 enum Woke {
@@ -1410,7 +1508,9 @@ impl Worker {
     /// Runs until an explicit stop or a disconnected control queue, then confirms the close.
     fn work(&mut self) -> bool {
         let mut secret: Option<DiscoverySecret> = None;
+        let mut resolution = Some(std::mem::take(&mut self.bootstrap_names));
         let mut open = false;
+        let mut actor_generation = 0;
         let mut pending_rotate: Option<u64> = None;
         let mut due = 0u64;
         loop {
@@ -1425,6 +1525,12 @@ impl Worker {
             {
                 if std::mem::take(&mut self.forced) {
                     due = 0;
+                }
+            }
+            if open && actor_generation != self.generation.load(Ordering::Acquire) {
+                open = false;
+                if !self.close() {
+                    return false;
                 }
             }
             if !self.allowed.load(Ordering::Acquire) {
@@ -1447,6 +1553,35 @@ impl Worker {
                 due = 0;
                 continue;
             }
+            if let Some(names) = resolution.take() {
+                let generation = self.generation.load(Ordering::Acquire);
+                let resolved =
+                    Config::resolved(std::mem::take(&mut self.bootstrap), names, self.scope);
+                if self.stopping.load(Ordering::Acquire)
+                    || !self.allowed.load(Ordering::Acquire)
+                    || !batch_valid(generation, self.generation.load(Ordering::Acquire))
+                {
+                    if !self.stopping.load(Ordering::Acquire) {
+                        self.publish(Vec::new(), Some("DISCOVERY_START_REVOKED"));
+                    }
+                    return self.close();
+                }
+                match resolved {
+                    Ok(bootstrap) => self.bootstrap = bootstrap,
+                    Err(Error::Invalid(code)) => {
+                        self.telemetry
+                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
+                        self.publish_at(generation, Vec::new(), Some(code));
+                        return self.close();
+                    }
+                    Err(_) => {
+                        self.telemetry
+                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
+                        self.publish_at(generation, Vec::new(), Some("DHT_BOOTSTRAP_UNRESOLVED"));
+                        return self.close();
+                    }
+                }
+            }
             let now = self.now();
             if let Some(overlap) = pending_rotate.take() {
                 match secret.as_mut() {
@@ -1462,11 +1597,49 @@ impl Worker {
                 }
             }
             if !open {
-                match DhtBackend::open(self.local, &self.bootstrap, self.scope) {
+                let open_generation = self.generation.load(Ordering::Acquire);
+                if self.stopping.load(Ordering::Acquire) || !self.allowed.load(Ordering::Acquire) {
+                    continue;
+                }
+                let current = Arc::clone(&self.generation);
+                let allowed = Arc::clone(&self.allowed);
+                let stopping = Arc::clone(&self.stopping);
+                let guard = Arc::new(move || {
+                    current.load(Ordering::Acquire) == open_generation
+                        && allowed.load(Ordering::Acquire)
+                        && !stopping.load(Ordering::Acquire)
+                });
+                match DhtBackend::open_guarded(
+                    self.local,
+                    &self.bootstrap,
+                    self.scope,
+                    Some(guard),
+                    #[cfg(test)]
+                    self.open_pause.take(),
+                ) {
                     Ok(backend) => {
                         let backend = Arc::new(backend);
-                        *lock(&self.backend) = Some(Arc::clone(&backend));
+                        let mut slot = lock(&self.backend);
+                        if self.stopping.load(Ordering::Acquire)
+                            || !self.allowed.load(Ordering::Acquire)
+                            || !batch_valid(
+                                open_generation,
+                                self.generation.load(Ordering::Acquire),
+                            )
+                        {
+                            drop(slot);
+                            if !self.close_backend(backend) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        // The worker retains ownership through publication. A concurrent stop that
+                        // cannot lock this slot records a request for the worker's next turn; the
+                        // SDK guard fences sends even before that request is delivered.
+                        *slot = Some(backend);
+                        drop(slot);
                         open = true;
+                        actor_generation = open_generation;
                     }
                     Err(_) => {
                         #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -1484,6 +1657,12 @@ impl Worker {
                         continue;
                     }
                 }
+            }
+            if self.stopping.load(Ordering::Acquire)
+                || !self.allowed.load(Ordering::Acquire)
+                || actor_generation != self.generation.load(Ordering::Acquire)
+            {
+                continue;
             }
             if secret.is_none() {
                 // A missing or foreign record is an error, never a reason to create one.
@@ -1818,6 +1997,10 @@ impl Worker {
             // An empty slot is not a success: a close that already failed stays failed.
             return self.clean;
         };
+        self.close_backend(backend)
+    }
+
+    fn close_backend(&mut self, backend: Arc<DhtBackend>) -> bool {
         let mut closed = timed("worker.close.attempt1", || backend.close()).is_ok();
         if !closed {
             timed("worker.close.retry_pause", || {
@@ -1937,9 +2120,9 @@ impl Node {
     ///
     /// Refused unless the Node is a real HopAuth member bound to exactly one IPv4 listener in an
     /// explicit lab scope, and — when a management plane is present — its committed connectivity
-    /// policy allows lookups and the view is healthy. The only caller-thread IO is one resolution
-    /// pass over `bootstrap_names`; the record, the DHT actor and every query stay on the blocking
-    /// thread.
+    /// policy allows lookups and the view is healthy. Name resolution, the record, the DHT actor
+    /// and every query stay on the blocking thread. Success means the worker was started, not that
+    /// resolution or bootstrap succeeded; subsequent failures appear in diagnostics.
     ///
     /// `Config::announce` only opts in the local side: the worker publishes nothing unless the host
     /// captures a fresh mapping answer of this Node's own socket and the committed policy is
@@ -1972,7 +2155,7 @@ impl Node {
         if self.discovery.is_some() {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
-        if self.discovery_cleanup_pending() {
+        if self.discovery_cleanup.is_some() {
             return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
         }
         if !self.require_hop_auth
@@ -1988,13 +2171,11 @@ impl Node {
         }
         // The actual unique IPv4 local address decides the DHT bind; there is no port parameter.
         let local = self.discovery_local_v4()?;
-        config.validate(trust, self.id())?;
+        config.validate(trust, self.id(), self.scope)?;
         let at = self.management_view.as_ref().map_or(0, |view| view.now);
         if !self.discovery_permitted(at) {
             return Err(Error::Invalid("DISCOVERY_POLICY_DENIED"));
         }
-        // Names are resolved here, after every local and policy precondition and before admission.
-        let config = config.resolved(self.scope)?;
         Ok((local, config))
     }
 
@@ -2006,24 +2187,38 @@ impl Node {
     /// dropping that ticket loses no owner and can be retried.
     pub fn stop_discovery(&mut self) -> DiscoveryCleanup {
         self.reap_discovery();
+        if self.discovery.is_none()
+            && let Some(cleanup) = self.discovery_cleanup.as_ref()
+        {
+            return cleanup.clone();
+        }
         let Some(mut discovery) = self.discovery.take() else {
-            return DiscoveryCleanup {
-                completion: Completion::done(),
-            };
+            return self
+                .discovery_cleanup
+                .clone()
+                .unwrap_or_else(|| DiscoveryCleanup {
+                    completion: Completion::done(),
+                    results: None,
+                    reported: None,
+                });
         };
         discovery.stop();
-        let completion = Arc::clone(&discovery.completion);
-        self.discovery_cleanup = Some(DiscoveryCleanup {
-            completion: Arc::clone(&completion),
-        });
-        DiscoveryCleanup { completion }
+        let cleanup = DiscoveryCleanup {
+            completion: Arc::clone(&discovery.completion),
+            results: Some(Arc::clone(&discovery.results)),
+            reported: discovery.reported,
+        };
+        self.discovery_cleanup = Some(cleanup.clone());
+        self.reap_discovery();
+        cleanup
     }
 
     /// Stop and wait in one call.
     ///
     /// The returned future captures nothing of the Node, so `&mut Node` is free immediately; only
     /// the ticket is borrowed. A failed close or join keeps its record and is reported, never as a
-    /// success.
+    /// success. A busy diagnostic slot is delivered when the Node is next polled or reaped;
+    /// waiting on the ticket alone cannot update Node statistics.
     pub fn disable_discovery(&mut self) -> impl Future<Output = Result<()>> + use<> {
         let cleanup = self.stop_discovery();
         async move { cleanup.wait().await }
@@ -2034,21 +2229,59 @@ impl Node {
     /// A published flag is never enough: only a join handle that already ended is reaped, and a
     /// task that ended without publishing is reported as a panic, never as a quiet success.
     fn reap_discovery(&mut self) {
-        let outcome = {
-            let Some(cleanup) = self.discovery_cleanup.as_ref() else {
-                return;
-            };
-            if !cleanup.is_finished() {
-                return;
+        if self.discovery.as_ref().is_some_and(|discovery| {
+            DiscoveryCleanup {
+                completion: Arc::clone(&discovery.completion),
+                results: None,
+                reported: None,
             }
-            cleanup.seal();
-            cleanup.result()
-        };
-        if let Err(error) = outcome {
-            self.stats.control_errors += 1;
-            self.record_drop(error);
+            .is_finished()
+        }) {
+            let discovery = self.discovery.take().expect("checked above");
+            self.discovery_cleanup = Some(DiscoveryCleanup {
+                completion: Arc::clone(&discovery.completion),
+                results: Some(Arc::clone(&discovery.results)),
+                reported: discovery.reported,
+            });
         }
-        self.discovery_cleanup = None;
+        let Some(cleanup) = self.discovery_cleanup.as_mut() else {
+            return;
+        };
+        let finished = cleanup.is_finished();
+        let diagnostic = if let Some(results) = &cleanup.results {
+            let slot = match results.try_lock() {
+                Ok(slot) => slot,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            slot.as_ref().and_then(|snapshot| {
+                let batch = (snapshot.generation, snapshot.sequence);
+                let error = snapshot.error.or(snapshot.announce_error)?;
+                if cleanup.reported == Some(batch) {
+                    return None;
+                }
+                cleanup.reported = Some(batch);
+                Some(error)
+            })
+        } else {
+            None
+        };
+        let outcome = if finished && cleanup.seal() {
+            Some(cleanup.result())
+        } else {
+            None
+        };
+        if let Some(code) = diagnostic {
+            self.stats.control_errors += 1;
+            self.record_drop(Error::Invalid(code));
+        }
+        if let Some(outcome) = outcome {
+            if let Err(error) = outcome {
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
+            self.discovery_cleanup = None;
+        }
     }
 
     /// Whether a worker is registered (not whether its actor is currently open).
@@ -2284,8 +2517,446 @@ mod announce_tests;
 #[cfg(test)]
 mod wait_tests {
     use super::*;
-    use crate::{Node, experiment::WALL};
+    use crate::{
+        Node,
+        experiment::{WALL, ipv4, path, pump, session},
+    };
     use mesh_core::identity::{Identity, Trust, network_id};
+
+    static RESOLVER_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn resolved_addresses_stop_at_the_unique_limit() -> Result<()> {
+        let mut addresses = Vec::new();
+        for index in 1..=MAX_BOOTSTRAP {
+            Config::append_resolved(
+                &mut addresses,
+                SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, index as u8), 6881),
+                NetScope::LoopbackLab,
+            )?;
+        }
+        let duplicate = addresses[0];
+        Config::append_resolved(&mut addresses, duplicate, NetScope::LoopbackLab)?;
+        assert!(matches!(
+            Config::append_resolved(
+                &mut addresses,
+                SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 6881),
+                NetScope::LoopbackLab,
+            ),
+            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
+        ));
+        assert_eq!(addresses.len(), MAX_BOOTSTRAP);
+        Ok(())
+    }
+
+    #[test]
+    fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let seed = b.id();
+        crate::connectivity::discovery_tests::protected_key(&scratch, network_id(&a.public()))?;
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let witness = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        witness.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let SocketAddr::V4(address) = witness.local_addr()? else {
+            unreachable!()
+        };
+        let (entered, observed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (local, constructed) = mpsc::channel();
+        OPEN_PAUSE.with(|pause| {
+            *pause.borrow_mut() = Some(super::super::dht::OpenPause {
+                entered,
+                release: gate,
+                local,
+            })
+        });
+        nodes[0].enable_discovery(
+            Config {
+                secret: scratch.record(),
+                seeds: vec![seed],
+                bootstrap: vec![address],
+                bootstrap_names: Vec::new(),
+                announce: false,
+                allow_unverified_announce: false,
+            },
+            runtime.handle(),
+        )?;
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("open reached before build");
+        let discovery = nodes[0].discovery.as_ref().expect("worker");
+        let backend = Arc::clone(&discovery.backend);
+        let results = Arc::clone(&discovery.results);
+        assert!(lock(&backend).is_none());
+        assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+        let cleanup = nodes[0].stop_discovery();
+        assert!(!nodes[0].discovery_enabled());
+        release.send(()).expect("open still paused");
+        let local = constructed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("actor constructed");
+        runtime.block_on(cleanup.wait())?;
+        assert!(lock(&backend).is_none());
+        assert!(lock(&results).is_none());
+        assert!(std::net::UdpSocket::bind(local).is_ok());
+        let counters = nodes[0].statistics_snapshot(WALL, 0);
+        assert_eq!(
+            counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize],
+            0
+        );
+        assert_eq!(
+            counters.counters[crate::telemetry::Counter::DhtAnnounceAttempts as usize],
+            0
+        );
+        assert!(nodes[0].neighbors.is_empty() && nodes[0].routes.is_empty());
+        assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+        assert_eq!(nodes[0].paths.path_count(), 0);
+        let mut packet = [0; 2048];
+        let error = witness
+            .recv_from(&mut packet)
+            .expect_err("no bootstrap probe");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mechanism_withdraw_allow_during_resolution_never_opens_an_actor() {
+        let _serial = lock(&RESOLVER_TEST);
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        worker.bootstrap_names = vec!["resolver-pause.invalid:6881".to_string()];
+        let (entered, observed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *lock(&RESOLVER_PAUSE) = Some((entered, gate));
+        let task = thread::spawn(move || worker.run());
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resolver on worker");
+        discovery.withdraw();
+        discovery.allow();
+        release.send(()).expect("resolver still blocked");
+        assert!(task.join().expect("worker did not panic"));
+        assert!(lock(&discovery.backend).is_none());
+        assert_eq!(
+            lock(&discovery.results)
+                .as_ref()
+                .and_then(|snapshot| snapshot.error),
+            Some("DISCOVERY_START_REVOKED")
+        );
+    }
+
+    // Mechanism-only lifecycle fixtures; real M8 policy coverage remains unchanged.
+    fn failed_worker_node() -> Result<(tokio::runtime::Runtime, Vec<Node>, NodeId)> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let seed = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        nodes[0].enable_discovery(failure_config(seed), runtime.handle())?;
+        let discovery = nodes[0].discovery.as_ref().expect("worker");
+        let cleanup = DiscoveryCleanup {
+            completion: Arc::clone(&discovery.completion),
+            results: None,
+            reported: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cleanup.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cleanup.is_finished());
+        Ok((runtime, nodes, seed))
+    }
+
+    fn failure_config(seed: NodeId) -> Config {
+        Config {
+            secret: PathBuf::from("unused"),
+            seeds: vec![seed],
+            bootstrap: Vec::new(),
+            bootstrap_names: vec!["resolver-failure.invalid:6881".to_string()],
+            announce: false,
+            allow_unverified_announce: false,
+        }
+    }
+
+    #[test]
+    fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let task = runtime.spawn(async { panic!("worker panic") });
+        let completion = Completion::new(Arc::new(Outcome::default()), task);
+        let results = Arc::new(Mutex::new(Some(Snapshot {
+            generation: 1,
+            sequence: 1,
+            error: Some("DISCOVERY_LOOKUP_FAILED"),
+            ..Snapshot::default()
+        })));
+        let cleanup = DiscoveryCleanup {
+            completion: Arc::clone(&completion),
+            results: Some(results),
+            reported: None,
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !cleanup.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker finished");
+        });
+        assert_eq!(completion.outcome.get(), Outcome::UNKNOWN);
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        nodes[0].discovery_cleanup = Some(cleanup.clone());
+
+        // A waiter takes the lock after the finished observation and before sealing.
+        let guard = completion.worker.try_lock().expect("worker lock");
+        assert!(!cleanup.seal());
+        nodes[0].reap_discovery();
+        assert!(Arc::ptr_eq(
+            &nodes[0]
+                .discovery_cleanup
+                .as_ref()
+                .expect("retained")
+                .completion,
+            &completion
+        ));
+        assert_eq!(completion.outcome.get(), Outcome::UNKNOWN);
+        assert!(
+            !nodes[0]
+                .stats
+                .drop_reasons
+                .contains_key("DISCOVERY_CLEANUP_PENDING")
+        );
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_FAILED"),
+            Some(&1)
+        );
+        drop(guard);
+
+        nodes[0].reap_discovery();
+        nodes[0].reap_discovery();
+        assert!(nodes[0].discovery_cleanup.is_none());
+        assert_eq!(completion.outcome.get(), Outcome::PANIC);
+        assert_eq!(
+            nodes[0]
+                .stats
+                .drop_reasons
+                .get("DISCOVERY_WORKER_JOIN_FAILED"),
+            Some(&1)
+        );
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_FAILED"),
+            Some(&1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finished_failure_stop_reports_once_without_poll() -> Result<()> {
+        let (runtime, mut nodes, _) = failed_worker_node()?;
+        let cleanup = nodes[0].stop_discovery();
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+            Some(&1)
+        );
+        runtime.block_on(cleanup.wait())?;
+        nodes[0].reap_discovery();
+        nodes[0].stop_discovery();
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+            Some(&1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn finished_failure_enable_reaps_and_restarts_without_poll() -> Result<()> {
+        let (runtime, mut nodes, seed) = failed_worker_node()?;
+        let previous = Arc::clone(&nodes[0].discovery.as_ref().expect("worker").completion);
+        nodes[0].enable_discovery(failure_config(seed), runtime.handle())?;
+        assert!(!Arc::ptr_eq(
+            &previous,
+            &nodes[0].discovery.as_ref().expect("new worker").completion
+        ));
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+            Some(&1)
+        );
+        let cleanup = nodes[0].stop_discovery();
+        runtime.block_on(cleanup.wait())?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_failure_busy_results_survive_stop_until_reap() -> Result<()> {
+        let (runtime, mut nodes, _) = failed_worker_node()?;
+        let results = Arc::clone(&nodes[0].discovery.as_ref().expect("worker").results);
+        let guard = lock(&results);
+        let cleanup = nodes[0].stop_discovery();
+        assert!(
+            !nodes[0]
+                .stats
+                .drop_reasons
+                .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
+        );
+        runtime.block_on(cleanup.wait())?;
+        drop(guard);
+        nodes[0].reap_discovery();
+        nodes[0].reap_discovery();
+        assert_eq!(
+            nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+            Some(&1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
+        let _serial = lock(&RESOLVER_TEST);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let seed = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let config = || Config {
+            secret: PathBuf::from("unused"),
+            seeds: vec![seed],
+            bootstrap: Vec::new(),
+            bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            announce: false,
+            allow_unverified_announce: false,
+        };
+        let (entered, observed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *lock(&RESOLVER_PAUSE) = Some((entered, gate));
+        nodes[0].enable_discovery(config(), runtime.handle())?;
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resolver entered");
+        let discovery = nodes[0].discovery.as_mut().expect("worker");
+        discovery.withdraw();
+        discovery.allow();
+        release.send(()).expect("resolver blocked");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nodes[0].discovery_enabled() && Instant::now() < deadline {
+            nodes[0].discovery_tick(WALL, 0)?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!nodes[0].discovery_enabled());
+        assert!(
+            nodes[0]
+                .stats
+                .drop_reasons
+                .contains_key("DISCOVERY_START_REVOKED")
+        );
+        let (entered, observed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *lock(&RESOLVER_PAUSE) = Some((entered, gate));
+        nodes[0].enable_discovery(config(), runtime.handle())?;
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second resolver entered");
+        assert!(matches!(
+            nodes[0].enable_discovery(config(), runtime.handle()),
+            Err(Error::Invalid("DISCOVERY_ENABLED"))
+        ));
+        let cleanup = nodes[0].stop_discovery();
+        release.send(()).expect("second resolver blocked");
+        runtime.block_on(cleanup.wait())?;
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<()> {
+        let _serial = lock(&RESOLVER_TEST);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let (a_id, seed) = (a.id(), b.id());
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let (a_mesh, b_mesh) = (
+            crate::connectivity::discovery_tests::mesh_addr(&nodes[0])?,
+            crate::connectivity::discovery_tests::mesh_addr(&nodes[1])?,
+        );
+        nodes[0].add_peer(seed, vec![SocketAddr::from(b_mesh)])?;
+        nodes[1].add_peer(a_id, vec![SocketAddr::from(a_mesh)])?;
+        nodes[0].begin_neighbor_at(seed, SocketAddr::from(b_mesh), WALL, 0)?;
+        pump(&mut nodes, 0)?;
+        assert!(nodes[0].neighbor_epoch(seed).is_some());
+        assert!(nodes[1].neighbor_epoch(a_id).is_some());
+        session(&mut nodes, 0, 1, 0)?;
+        let route = path(&mut nodes, &[0, 1], 0)?;
+        let config = || Config {
+            secret: PathBuf::from("unused"),
+            seeds: vec![seed],
+            bootstrap: Vec::new(),
+            bootstrap_names: vec!["resolver-pause.invalid:6881".to_string()],
+            announce: false,
+            allow_unverified_announce: false,
+        };
+        let (entered, observed) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *lock(&RESOLVER_PAUSE) = Some((entered, gate));
+        nodes[0].enable_discovery(config(), runtime.handle())?;
+        observed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("resolver on worker");
+        assert!(nodes[0].discovery_local_addr().is_none());
+        let backend = Arc::clone(&nodes[0].discovery.as_ref().expect("worker").backend);
+        // This is a test-only resolver pause, not a real DNS timeout.
+        let packet = ipv4(b"authorized data while resolution is paused");
+        nodes[0].send_ip(route, &packet, 8, None, 0)?;
+        pump(&mut nodes, 0)?;
+        assert_eq!(
+            nodes[1].receive_ip().map(|received| received.packet),
+            Some(packet)
+        );
+        let cleanup = nodes[0].stop_discovery();
+        let second_cleanup = nodes[0].stop_discovery();
+        assert!(Arc::ptr_eq(&cleanup.completion, &second_cleanup.completion));
+        assert!(matches!(
+            runtime.block_on(second_cleanup.wait_for(Duration::from_millis(20))),
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        assert!(matches!(
+            runtime.block_on(cleanup.wait_for(Duration::from_millis(20))),
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        assert!(nodes[0].discovery_cleanup_pending());
+        assert!(matches!(
+            nodes[0].enable_discovery(config(), runtime.handle()),
+            Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"))
+        ));
+        release.send(()).expect("resolver still blocked");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cleanup.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cleanup.is_finished());
+        assert!(lock(&backend).is_none());
+        assert!(nodes[0].discovery_local_addr().is_none());
+        assert!(nodes[0].neighbor_epoch(seed).is_some());
+        assert!(matches!(
+            runtime.block_on(cleanup.wait()),
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        assert!(matches!(
+            runtime.block_on(second_cleanup.wait()),
+            Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        ));
+        Ok(())
+    }
 
     fn diagnostic_fixture() -> (Discovery, Worker) {
         let (control, receiver) = mpsc::sync_channel(CONTROL_QUEUE);
@@ -2306,6 +2977,7 @@ mod wait_tests {
             network: [0; 32],
             local: Ipv4Addr::LOCALHOST,
             bootstrap: Vec::new(),
+            bootstrap_names: Vec::new(),
             scope: mesh_core::transport::NetScope::LoopbackLab,
             control: receiver,
             results: Arc::clone(&results),
@@ -2315,7 +2987,7 @@ mod wait_tests {
             stop_requested: Arc::clone(&stop_requested),
             generation: Arc::clone(&generation),
             clock: Arc::clone(&clock),
-            outcome,
+            outcome: Arc::clone(&outcome),
             started,
             clean: true,
             sequence: 0,
@@ -2333,6 +3005,7 @@ mod wait_tests {
             #[cfg(feature = "connectivity-mapping")]
             test_cycle_result: None,
             empty_result_barrier: None,
+            open_pause: None,
         };
         let discovery = Discovery {
             control,
@@ -2354,7 +3027,12 @@ mod wait_tests {
             clock,
             started,
             reported: None,
-            completion: Completion::done(),
+            completion: Arc::new(Completion {
+                outcome,
+                worker: tokio::sync::Mutex::new(None),
+                wait_timeout: AtomicBool::new(false),
+                manual: true,
+            }),
             #[cfg(feature = "connectivity-mapping")]
             test_announce,
             #[cfg(feature = "connectivity-mapping")]
@@ -2367,6 +3045,37 @@ mod wait_tests {
             test_binding: Some(BindingFence::synthetic()),
         };
         (discovery, worker)
+    }
+
+    #[test]
+    fn manual_fixture_does_not_claim_a_join() {
+        let (discovery, worker) = diagnostic_fixture();
+        let cleanup = DiscoveryCleanup {
+            completion: Arc::clone(&discovery.completion),
+            results: None,
+            reported: None,
+        };
+        assert!(!cleanup.is_finished());
+        assert!(!cleanup.seal());
+        assert!(matches!(
+            cleanup.result(),
+            Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"))
+        ));
+        worker.outcome.set(Outcome::CLEAN);
+        assert_eq!(cleanup.completion.outcome.get(), Outcome::CLEAN);
+        assert!(matches!(
+            cleanup.result(),
+            Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"))
+        ));
+        assert!(!cleanup.is_finished());
+        assert!(
+            DiscoveryCleanup {
+                completion: Completion::done(),
+                results: None,
+                reported: None,
+            }
+            .is_finished()
+        );
     }
 
     #[cfg(feature = "connectivity-mapping")]
@@ -3010,6 +3719,8 @@ mod wait_tests {
         let completion = Completion::new(outcome, worker);
         let cleanup = DiscoveryCleanup {
             completion: Arc::clone(&completion),
+            results: None,
+            reported: None,
         };
 
         // A ten-millisecond budget, so the test never waits the public one.

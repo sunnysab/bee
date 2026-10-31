@@ -196,6 +196,15 @@ impl DhtBuilder {
         self
     }
 
+    /// Set a nonblocking fence for every outbound request, including bootstrap and maintenance.
+    ///
+    /// A false result refuses that attempt before budget or inflight registration. The callback
+    /// must not block, panic, perform I/O or re-enter the actor. Responses are not guarded.
+    pub fn request_guard(&mut self, guard: Arc<dyn Fn() -> bool + Send + Sync>) -> &mut Self {
+        self.0.request_guard = Some(crate::rpc::RequestGuard(guard));
+        self
+    }
+
     /// Create a Dht node.
     pub fn build(&self) -> Result<Dht, std::io::Error> {
         Dht::new(self.0.clone())
