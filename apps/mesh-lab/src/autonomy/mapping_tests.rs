@@ -223,14 +223,11 @@ fn disabled_generations_and_changed_bindings_cannot_return_from_an_old_watch() {
     next_binding.gateway_addr = "127.0.0.2".parse().unwrap();
     node.enable_port_mapping(next_binding.clone(), runtime.handle())
         .unwrap();
-    let old_revision = old_answer.borrow().revision;
+    let mut old_withdrawal = old_answer.borrow().clone();
+    old_withdrawal.info = None;
+    old_withdrawal.failure = None;
     assert!(
-        old_answer
-            .send(portmapper::MappingSnapshot {
-                revision: old_revision,
-                info: None,
-            })
-            .is_err(),
+        old_answer.send(old_withdrawal).is_err(),
         "the old watch no longer owns a receiver"
     );
     let answer = injected_watch(node, &runtime);

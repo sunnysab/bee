@@ -557,6 +557,9 @@ pub(crate) fn injected_watch(
     let (answer, watch) = watch::channel(MappingSnapshot {
         revision,
         info: None,
+        info_sequence: 0,
+        failure: None,
+        failure_counts: Default::default(),
     });
     let state = node.port_mapping.as_mut().expect("state");
     state.binding_revision = revision;
@@ -572,17 +575,20 @@ pub(crate) fn announced(
     external: SocketAddrV4,
     lease: Option<Duration>,
 ) {
-    let revision = answer.borrow().revision;
-    answer.send_replace(MappingSnapshot {
-        revision,
-        info: Some(MappingInfo {
+    answer.send_modify(|snapshot| {
+        snapshot.info_sequence = snapshot
+            .info_sequence
+            .checked_add(1)
+            .expect("fixture sequence");
+        snapshot.failure = None;
+        snapshot.info = Some(MappingInfo {
             protocol: MappingProtocol::Pcp,
             transport: portmapper::Protocol::Udp,
             local,
             external,
             lease,
             gateway_binding: None,
-        }),
+        });
     });
 }
 
@@ -701,6 +707,416 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     runtime
         .block_on(node.disable_port_mapping())
         .expect("stopped");
+}
+
+#[test]
+fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
+    use portmapper::MappingFailureKind;
+
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_millis(2_000));
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).unwrap();
+    let first = node.port_mapping_observation().unwrap();
+    let revision = node.port_mapping.as_ref().unwrap().observation_revision;
+    let errors = node.stats.control_errors;
+
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Timeout);
+        snapshot.failure_counts.timeout += 2;
+    });
+    node.poll(WALL, 500).unwrap();
+    let after_failure = node.port_mapping_observation().unwrap();
+    assert_eq!(
+        after_failure.validation_deadline_ms,
+        first.validation_deadline_ms
+    );
+    assert_eq!(after_failure.observed_ms, first.observed_ms);
+    assert_eq!(
+        node.port_mapping.as_ref().unwrap().observation_revision,
+        revision
+    );
+    assert_eq!(node.stats.control_errors, errors + 2);
+    assert_eq!(
+        node.stats.drop_reasons.get("PORT_MAPPING_TIMEOUT"),
+        Some(&2)
+    );
+    assert_eq!(
+        node.statistics_snapshot(WALL, 500).counters[Counter::PortMappingRenewSuccess as usize],
+        0
+    );
+
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Refused);
+        snapshot.failure_counts.refused += 2;
+    });
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Unsupported);
+        snapshot.failure_counts.unsupported += 1;
+    });
+    announced(&answer, local, external, lease);
+    assert!(answer.borrow().failure.is_none());
+    node.poll(WALL, 600).unwrap();
+    let renewed = node.port_mapping_observation().unwrap();
+    assert_eq!(renewed.validation_deadline_ms, 2_500);
+    assert_eq!(
+        node.port_mapping.as_ref().unwrap().observation_revision,
+        revision + 1
+    );
+    assert_eq!(node.stats.control_errors, errors + 5);
+    assert_eq!(
+        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
+        Some(&2)
+    );
+    assert_eq!(
+        node.stats.drop_reasons.get("PORT_MAPPING_UNSUPPORTED"),
+        Some(&1)
+    );
+    let stats = node.statistics_snapshot(WALL, 600);
+    assert_eq!(stats.counters[Counter::PortMappingRenewSuccess as usize], 1);
+    assert_eq!(stats.mapping_failures[MappingFailure::Timeout as usize], 2);
+    assert_eq!(stats.mapping_failures[MappingFailure::Refused as usize], 2);
+    assert_eq!(
+        stats.mapping_failures[MappingFailure::Unsupported as usize],
+        1
+    );
+    node.poll(WALL, 700).unwrap();
+    assert_eq!(node.stats.control_errors, errors + 5);
+    assert_eq!(
+        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
+        Some(&2)
+    );
+    assert_eq!(
+        node.statistics_snapshot(WALL, 700).counters[Counter::PortMappingRenewSuccess as usize],
+        1
+    );
+    answer.send_modify(|snapshot| {
+        snapshot.info = None;
+        snapshot.failure = None;
+    });
+    node.poll(WALL, 800).unwrap();
+    assert!(
+        node.port_mapping_observation().is_none(),
+        "withdrawal keeps the success sequence"
+    );
+    assert_eq!(node.stats.control_errors, errors + 5);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn suspended_success_is_not_revived_by_a_later_failure_notification() {
+    use portmapper::MappingFailureKind;
+
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let local = node.port_mapping.as_ref().unwrap().local;
+    let answer = injected_watch(&mut node, &runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    node.poll(WALL, 0).unwrap();
+    let view = node.management_view.as_mut().unwrap();
+    view.routes_required = true;
+    view.routes_version = 0;
+    node.poll(WALL, 100).unwrap();
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Timeout);
+        snapshot.failure_counts.timeout += 1;
+    });
+    node.poll(WALL, 200).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.poll(WALL, 300).unwrap();
+    let errors = node.stats.control_errors;
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Refused);
+        snapshot.failure_counts.refused += 1;
+    });
+    node.poll(WALL, 400).unwrap();
+    assert!(node.port_mapping_observation().is_none());
+    assert_eq!(node.stats.control_errors, errors + 1);
+    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
+    assert_eq!(
+        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
+        Some(&1)
+    );
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() {
+    use portmapper::MappingFailureKind;
+
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let local = node.port_mapping.as_ref().unwrap().local;
+    let answer = injected_watch(&mut node, &runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let lease = Some(Duration::from_secs(10));
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 0).unwrap();
+    assert!(node.port_mapping_observation().is_some());
+
+    let view = node.management_view.as_mut().unwrap();
+    view.routes_required = true;
+    view.routes_version = 0;
+    node.poll(WALL, 100).unwrap();
+    assert!(!node.port_mapping.as_ref().unwrap().published);
+    let errors = node.stats.control_errors;
+
+    // No pending poll occurs between this success/failure pair and the allow tick.
+    announced(&answer, local, external, lease);
+    answer.send_modify(|snapshot| {
+        snapshot.failure = Some(MappingFailureKind::Timeout);
+        snapshot.failure_counts.timeout += 1;
+    });
+    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.poll(WALL, 200).unwrap();
+    assert!(node.port_mapping.as_ref().unwrap().published);
+    assert!(node.port_mapping_observation().is_none());
+    assert_eq!(node.stats.control_errors, errors);
+    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
+    assert_eq!(
+        node.statistics_snapshot(WALL, 200).mapping_failures[MappingFailure::Timeout as usize],
+        0
+    );
+
+    announced(&answer, local, external, lease);
+    node.poll(WALL, 300).unwrap();
+    let observed = node.port_mapping_observation().expect("post-resume grant");
+    assert_eq!(observed.observed_ms, 300);
+    assert_eq!(observed.validation_deadline_ms, 10_200);
+    assert_eq!(node.stats.control_errors, errors);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+/// Drive a real bound portmapper against one isolated loopback gateway while relay DATA stays live.
+fn real_gateway_failure_preserves_relay_data(
+    gateway: Ipv4Addr,
+    result_code: Option<u16>,
+    reason: &'static str,
+) {
+    use mesh_wire::DataHeader;
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    let runtime = test_runtime();
+    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], true).expect("hop auth");
+    session(&mut nodes, 0, 2, 0).expect("end-to-end session");
+    let link = path(&mut nodes, &[0, 1, 2], 0).expect("relay path");
+    let target = nodes[2].id();
+    let relay = nodes[1].id();
+    let session_epoch = nodes[0].session_epoch(target).expect("session epoch");
+    let hop_epoch = nodes[0].neighbor_epoch(relay).expect("relay hop epoch");
+    assert!(nodes[0].is_active(link, 0));
+    let first_packet = ipv4(b"before gateway failure");
+    let forwarded_before = nodes[1].stats.forwarded;
+    let first_frame = nodes[0]
+        .send_ip(link, &first_packet, 8, Some(false), 0)
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, first_packet);
+    assert!(
+        nodes[1].stats.forwarded > forwarded_before,
+        "real relay forwarded DATA"
+    );
+    let forwarded = nodes[1].stats.forwarded;
+    let SocketAddr::V4(local) = nodes[0].addresses().unwrap()[0] else {
+        panic!("an IPv4 socket was bound");
+    };
+    let socket = runtime
+        .block_on(UdpSocket::bind((gateway, 5351)))
+        .expect("owned gateway stub");
+    let pcp_requests = Arc::new(AtomicU64::new(0));
+    let address_requests = Arc::new(AtomicU64::new(0));
+    let map_requests = Arc::new(AtomicU64::new(0));
+    let pcp_seen = pcp_requests.clone();
+    let address_seen = address_requests.clone();
+    let map_seen = map_requests.clone();
+    let router = runtime.spawn(async move {
+        let mut buffer = [0u8; 1100];
+        loop {
+            let (length, peer) = socket
+                .recv_from(&mut buffer)
+                .await
+                .expect("gateway receives");
+            assert_eq!(peer.ip(), std::net::IpAddr::V4(*local.ip()));
+            match &buffer[..length] {
+                [2, 0, ..] => {
+                    pcp_seen.fetch_add(1, Ordering::Relaxed);
+                    if result_code.is_some() {
+                        let mut response = [0u8; 24];
+                        response[0] = 2;
+                        response[1] = 0x80;
+                        response[3] = 1; // UNSUPP_VERSION
+                        socket.send_to(&response, peer).await.expect("PCP response");
+                    }
+                }
+                [0, 0] => {
+                    address_seen.fetch_add(1, Ordering::Relaxed);
+                    if result_code.is_some() {
+                        let mut response = [0u8; 12];
+                        response[1] = 0x80;
+                        response[8..12].copy_from_slice(&[203, 0, 113, 7]);
+                        socket
+                            .send_to(&response, peer)
+                            .await
+                            .expect("address response");
+                    }
+                }
+                [0, 1, ..] if length == 12 => {
+                    assert_eq!(u16::from_be_bytes([buffer[4], buffer[5]]), local.port());
+                    assert_ne!(&buffer[8..12], &[0; 4], "MAP must request a lease");
+                    map_seen.fetch_add(1, Ordering::Relaxed);
+                    if let Some(code) = result_code {
+                        let mut response = [0u8; 12];
+                        response[1] = 0x81;
+                        response[2..4].copy_from_slice(&code.to_be_bytes());
+                        socket.send_to(&response, peer).await.expect("MAP response");
+                    }
+                }
+                _ => panic!("unexpected gateway request"),
+            }
+        }
+    });
+    let mut selected_binding = binding(*local.ip());
+    selected_binding.gateway_addr = gateway;
+    nodes[0]
+        .enable_port_mapping(selected_binding, runtime.handle())
+        .expect("real bound client");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while nodes[0]
+        .stats
+        .drop_reasons
+        .get(reason)
+        .copied()
+        .unwrap_or(0)
+        == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "gateway failure was not reported: {:?}",
+            nodes[0].stats.last_drop
+        );
+        assert!(!router.is_finished(), "gateway task ended before diagnosis");
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+        nodes[0]
+            .poll(WALL, 0)
+            .expect("mapping failure does not fail poll");
+    }
+    assert!(
+        pcp_requests.load(Ordering::Relaxed) > 0,
+        "real PCP probe reached stub"
+    );
+    assert!(
+        address_requests.load(Ordering::Relaxed) > 0,
+        "real NAT-PMP probe reached stub"
+    );
+    if result_code.is_some() {
+        assert!(
+            map_requests.load(Ordering::Relaxed) > 0,
+            "real NAT-PMP MAP reached stub"
+        );
+    } else {
+        assert_eq!(map_requests.load(Ordering::Relaxed), 0);
+        assert!(
+            !nodes[0]
+                .stats
+                .drop_reasons
+                .contains_key("PORT_MAPPING_UNSUPPORTED")
+        );
+    }
+    assert!(nodes[0].port_mapping_observation().is_none());
+    assert!(
+        nodes[0]
+            .port_mapping
+            .as_ref()
+            .unwrap()
+            .observation
+            .is_none()
+    );
+    let failures = nodes[0].stats.drop_reasons[reason];
+    runtime
+        .block_on(nodes[0].disable_port_mapping())
+        .expect("real client shutdown");
+    nodes[0].poll(WALL, 0).expect("poll after shutdown");
+    nodes[0].poll(WALL, 0).expect("repeat poll after shutdown");
+    assert_eq!(
+        nodes[0].stats.drop_reasons[reason], failures,
+        "no repeated report after shutdown"
+    );
+    assert!(nodes[0].port_mapping.is_none());
+    assert!(nodes[0].port_mapping_observation().is_none());
+    let second_packet = ipv4(b"after gateway failure");
+    let second_frame = nodes[0]
+        .send_ip(link, &second_packet, 8, Some(false), 0)
+        .unwrap();
+    pump(&mut nodes, 0).unwrap();
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, second_packet);
+    let first = DataHeader::decode(&first_frame).unwrap();
+    let second = DataHeader::decode(&second_frame).unwrap();
+    assert_eq!(second.counter, first.counter + 1);
+    assert_eq!(second.label, first.label);
+    assert_eq!(nodes[0].session_epoch(target), Some(session_epoch));
+    assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop_epoch));
+    assert!(nodes[0].is_active(link, 0));
+    assert!(
+        nodes[1].stats.forwarded > forwarded,
+        "relay forwarded the second DATA"
+    );
+    println!(
+        r#"{{"reason":"{}","gateway":"{}","local_port":{},"count":{},"relay_forwarded":{}}}"#,
+        reason,
+        gateway,
+        local.port(),
+        failures,
+        nodes[1].stats.forwarded
+    );
+    router.abort();
+    assert!(runtime.block_on(router).unwrap_err().is_cancelled());
+}
+
+#[test]
+fn real_gateway_refusal_preserves_relay_data() {
+    real_gateway_failure_preserves_relay_data(
+        Ipv4Addr::new(127, 0, 0, 211),
+        Some(2),
+        "PORT_MAPPING_REFUSED",
+    );
+}
+
+#[test]
+fn real_gateway_unsupported_preserves_relay_data() {
+    real_gateway_failure_preserves_relay_data(
+        Ipv4Addr::new(127, 0, 0, 212),
+        Some(5),
+        "PORT_MAPPING_UNSUPPORTED",
+    );
+}
+
+#[test]
+fn silent_gateway_timeout_preserves_relay_data() {
+    real_gateway_failure_preserves_relay_data(
+        Ipv4Addr::new(127, 0, 0, 213),
+        None,
+        "PORT_MAPPING_TIMEOUT",
+    );
 }
 
 #[test]
@@ -982,9 +1398,10 @@ fn coalesced_none_and_some_withdraw_first_and_getter_rejects_before_tick() {
         node.port_mapping_observation().is_none(),
         "known epoch changes fence the getter before poll"
     );
-    answer.send_replace(MappingSnapshot {
-        revision,
-        info: None,
+    answer.send_modify(|snapshot| {
+        snapshot.revision = revision;
+        snapshot.info = None;
+        snapshot.failure = None;
     });
     announced(&answer, local, external, Some(Duration::from_millis(2_000)));
     node.poll(WALL, 500).unwrap();
@@ -1037,9 +1454,10 @@ fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
     view.routes_required = true;
     view.routes_version = 0;
     let revision = recheck_real_binding(&runtime, &node);
-    answer.send_replace(MappingSnapshot {
-        revision,
-        info: None,
+    answer.send_modify(|snapshot| {
+        snapshot.revision = revision;
+        snapshot.info = None;
+        snapshot.failure = None;
     });
     announced(&answer, local, external, None);
     node.poll(WALL, 100).unwrap();

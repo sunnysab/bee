@@ -3153,7 +3153,13 @@ impl Node {
         Ok(())
     }
     fn record_drop(&mut self, error: Error) {
-        self.stats.dropped += 1;
+        self.record_drop_count(error, 1);
+    }
+    fn record_drop_count(&mut self, error: Error, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.stats.dropped = self.stats.dropped.saturating_add(count);
         let reason = match error {
             Error::Invalid(reason) => reason,
             Error::Wire(_) => "BAD_DATA",
@@ -3161,9 +3167,10 @@ impl Node {
             Error::Noise(_) => "NOISE_INVALID",
             Error::Io(_) => "IO_ERROR",
         };
-        self.telemetry.record_drop(reason);
+        self.telemetry.record_drop_count(reason, count);
         self.stats.last_drop = Some(reason);
-        *self.stats.drop_reasons.entry(reason).or_default() += 1;
+        let total = self.stats.drop_reasons.entry(reason).or_default();
+        *total = total.saturating_add(count);
     }
     #[cfg(test)]
     fn datagram(

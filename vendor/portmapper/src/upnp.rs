@@ -445,15 +445,15 @@ pub async fn probe_available(
     metrics: &Arc<Metrics>,
     bound: Option<&GatewayBinding>,
     guard: Option<&crate::RequestGuard>,
-) -> Option<Gateway> {
+) -> Result<Gateway, Error> {
     metrics.upnp_probes.inc();
 
     match search(bound, guard).await {
-        Ok(gateway) => Some(gateway),
+        Ok(gateway) => Ok(gateway),
         Err(err) => {
             metrics.upnp_probes_failed.inc();
             debug!("upnp probe failed: {err}");
-            None
+            Err(err)
         }
     }
 }

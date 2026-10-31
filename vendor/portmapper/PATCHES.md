@@ -1,5 +1,15 @@
 # portmapper 补丁说明
 
+## 映射失败诊断（PM-03）
+
+`MappingSnapshot` 在 `revision`、`info` 外新增 `info_sequence`、`failure` 与 `failure_counts`。这是本地 vendor 的公开 Rust 结构体扩展，仓内穷尽构造已迁移；外部构造者也须补齐字段。只有真正 map/renew 成功推进成功序号，失败保留旧 info 和原序号且不重新通知 legacy `watch_mapping_info`。消费者不得再把每次快照通知中的 Some 当作新续租；Node 只对新成功序号刷新期限。
+
+失败采用 Timeout、Refused、Unsupported、Other 四个固定分类及饱和累计桶；成功或撤回清当前 failure，不清累计历史。latest-value watch 可以合并事件，桶只恢复类别数量，不恢复顺序、阶段或逐条协议详情，也不表示当前仍然失败。probe 保留结构化 Result，静默不推断不支持，普通 I/O 和本地 PermissionDenied 不猜为网关拒绝；不改变协议选择、缓存、生产超时或请求数量。
+
+错误发布同样受捕获端口、当前端口、binding revision、有效状态和 active 围栏保护，取消与过时结果不计分类；非取消 probe join 异常归 Other。Node 按原授权门槛批量消费四桶增量，暂停/discard 消费基线；恢复发布前再次丢弃暂停期最后到达的快照，不用失败通知复活旧成功。成功序号耗尽不回绕，不发布新映射身份。
+
+新增实际 loopback UDP NAT-PMP 拒绝、不支持和静默超时经生产 Client 到 Node 的测试，并保持真实三节点 Relay DATA；它们不替代 stock 路由器兼容性或真实公网验证。字段不含 nonce、凭据和动态错误文本；结构化分类不是额外的密码学网关认证。设计取舍见[映射失败诊断笔记](../../.agents/notes/implemented/architecture/2026-10-31-mapping-failures.md)。
+
 ## 跨平台编译修复
 
 Linux 专用的设备绑定实现及其导入增加平台条件；非 Linux 的 bound UDP 在创建 socket 前返回 `Unsupported`，普通未绑定 UDP 路径不变。新增非 Linux 条件回归；本轮仅修复编译，未实测平台网络，未执行构建或测试。

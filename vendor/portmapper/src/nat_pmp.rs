@@ -17,7 +17,7 @@ use crate::{
     mapping::{MappingInfo, MappingProtocol},
 };
 
-mod protocol;
+pub(crate) mod protocol;
 
 /// Wire response decoder exposed for out-of-tree fuzzing only; not a stable API.
 #[doc(hidden)]
@@ -288,22 +288,21 @@ pub async fn probe_available(
     gateway: Ipv4Addr,
     binding: Option<&GatewayBinding>,
     guard: Option<&crate::RequestGuard>,
-) -> bool {
+) -> Result<(), Error> {
     match probe_available_fallible(local_ip, gateway, binding, guard).await {
         Ok(response) => {
             trace!("probe response: {response:?}");
             match response {
-                Response::PublicAddress { .. } => true,
+                Response::PublicAddress { .. } => Ok(()),
                 _ => {
                     debug!("server returned an unexpected response type for probe");
-                    // missbehaving server is not useful
-                    false
+                    Err(e!(Error::UnexpectedServerResponse))
                 }
             }
         }
         Err(e) => {
             debug!("probe failed: {e}");
-            false
+            Err(e)
         }
     }
 }

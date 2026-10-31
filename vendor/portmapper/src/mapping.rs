@@ -76,6 +76,94 @@ pub enum Error {
     Timeout {},
 }
 
+impl Error {
+    /// Classifies only facts supplied by the structured error chain.
+    pub(crate) fn failure_kind(&self) -> crate::MappingFailureKind {
+        match self {
+            Self::Pcp { source, .. } => pcp_failure_kind(source),
+            Self::NatPmp { source, .. } => nat_pmp_failure_kind(source),
+            Self::Upnp { source, .. } => upnp_failure_kind(source),
+            Self::Timeout { .. } => crate::MappingFailureKind::Timeout,
+        }
+    }
+}
+
+fn io_failure_kind(error: &std::io::Error) -> crate::MappingFailureKind {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        crate::MappingFailureKind::Timeout
+    } else {
+        crate::MappingFailureKind::Other
+    }
+}
+
+pub(crate) fn pcp_failure_kind(error: &pcp::Error) -> crate::MappingFailureKind {
+    use crate::MappingFailureKind::{Other, Refused, Unsupported};
+    match error {
+        pcp::Error::Io { source, .. } => io_failure_kind(source),
+        pcp::Error::Protocol {
+            source: pcp::protocol::Error::ErrorCode { source, .. },
+            ..
+        } => match u8::from(*source) {
+            2 => Refused,                 // NOT_AUTHORIZED
+            1 | 4 | 5 | 9 => Unsupported, // UNSUPP_VERSION/OPCODE/OPTION/PROTOCOL
+            _ => Other,
+        },
+        _ => Other,
+    }
+}
+
+pub(crate) fn nat_pmp_failure_kind(error: &nat_pmp::Error) -> crate::MappingFailureKind {
+    use crate::MappingFailureKind::{Other, Refused, Unsupported};
+    match error {
+        nat_pmp::Error::Io { source, .. } => io_failure_kind(source),
+        nat_pmp::Error::Protocol { source, .. } => match source {
+            nat_pmp::protocol::Error::NotAuthorizedOrRefused { .. } => Refused,
+            nat_pmp::protocol::Error::UnsupportedVersion { .. }
+            | nat_pmp::protocol::Error::UnsupportedOpcode { .. } => Unsupported,
+            _ => Other,
+        },
+        _ => Other,
+    }
+}
+
+fn upnp_request_failure_kind(error: &igd_next::RequestError) -> crate::MappingFailureKind {
+    use crate::MappingFailureKind::{Other, Unsupported};
+    match error {
+        igd_next::RequestError::IoError(source) => io_failure_kind(source),
+        igd_next::RequestError::UnsupportedAction(_) => Unsupported,
+        _ => Other,
+    }
+}
+
+pub(crate) fn upnp_failure_kind(error: &upnp::Error) -> crate::MappingFailureKind {
+    use crate::MappingFailureKind::{Other, Refused, Timeout, Unsupported};
+    match error {
+        upnp::Error::Io { source, .. } => io_failure_kind(source),
+        upnp::Error::MissingLeaseDuration { .. } => Unsupported,
+        upnp::Error::Search { source, .. } => match source {
+            igd_next::SearchError::NoResponseWithinTimeout => Timeout,
+            igd_next::SearchError::IoError(source) => io_failure_kind(source),
+            _ => Other,
+        },
+        upnp::Error::GetExternalIp { source, .. } => match source {
+            igd_next::GetExternalIpError::ActionNotAuthorized => Refused,
+            igd_next::GetExternalIpError::RequestError(source) => upnp_request_failure_kind(source),
+        },
+        upnp::Error::AddAnyPort { source, .. } => match source {
+            igd_next::AddAnyPortError::ActionNotAuthorized => Refused,
+            igd_next::AddAnyPortError::OnlyPermanentLeasesSupported => Unsupported,
+            igd_next::AddAnyPortError::RequestError(source) => upnp_request_failure_kind(source),
+            _ => Other,
+        },
+        upnp::Error::RemovePort { source, .. } => match source {
+            igd_next::RemovePortError::ActionNotAuthorized => Refused,
+            igd_next::RemovePortError::RequestError(source) => upnp_request_failure_kind(source),
+            _ => Other,
+        },
+        _ => Other,
+    }
+}
+
 impl Mapping {
     /// Create a new PCP mapping.
     pub(crate) async fn new_pcp(

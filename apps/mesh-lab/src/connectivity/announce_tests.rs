@@ -726,16 +726,24 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         router.pump_for(Duration::from_millis(5))?;
     }
     let revision = answer.borrow().revision;
-    let notification = |lease_ms| portmapper::MappingSnapshot {
-        revision,
-        info: Some(portmapper::MappingInfo {
-            protocol: portmapper::MappingProtocol::Pcp,
-            transport: portmapper::Protocol::Udp,
-            local: own,
-            external: own,
-            lease: Some(Duration::from_millis(lease_ms)),
-            gateway_binding: None,
-        }),
+    let sequence = std::cell::Cell::new(0u64);
+    let notification = |lease_ms| {
+        let next = sequence.get().checked_add(1).expect("fixture sequence");
+        sequence.set(next);
+        portmapper::MappingSnapshot {
+            revision,
+            info_sequence: next,
+            failure: None,
+            failure_counts: answer.borrow().failure_counts,
+            info: Some(portmapper::MappingInfo {
+                protocol: portmapper::MappingProtocol::Pcp,
+                transport: portmapper::Protocol::Udp,
+                local: own,
+                external: own,
+                lease: Some(Duration::from_millis(lease_ms)),
+                gateway_binding: None,
+            }),
+        }
     };
     answer.send_replace(notification(200));
     node.port_mapping_tick(0);

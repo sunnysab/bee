@@ -270,7 +270,7 @@ impl DropReason {
     }
 }
 
-/// Why one `enable_port_mapping` request was refused. The exact error code stays out of the
+/// Why a port mapping request failed. The exact error code stays out of the
 /// label, so the closed set below is the whole cardinality of the series.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,19 +285,31 @@ pub enum MappingFailure {
     Backend,
     /// A refusal this module does not know, including a lost membership.
     Other,
+    /// The gateway operation timed out.
+    Timeout,
+    /// The gateway explicitly refused the request.
+    Refused,
+    /// The requested operation is explicitly unsupported.
+    Unsupported,
+    /// Another asynchronous mapping failure.
+    Failed,
 }
 
 impl MappingFailure {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Scope,
         Self::Policy,
         Self::Binding,
         Self::Backend,
         Self::Other,
+        Self::Timeout,
+        Self::Refused,
+        Self::Unsupported,
+        Self::Failed,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
-    /// Classifies the stable codes `enable_port_mapping` returns without keeping the string.
+    /// Classifies stable mapping failure codes without keeping the string.
     pub fn classify(code: &str) -> Self {
         match code {
             "PORT_MAPPING_NATIVE_UNSUPPORTED"
@@ -316,6 +328,10 @@ impl MappingFailure {
             | "PORT_MAPPING_ALREADY_ACTIVE"
             | "PORT_MAPPING_CLEANUP_PENDING"
             | "PORT_MAPPING_GENERATION_EXHAUSTED" => Self::Backend,
+            "PORT_MAPPING_TIMEOUT" => Self::Timeout,
+            "PORT_MAPPING_REFUSED" => Self::Refused,
+            "PORT_MAPPING_UNSUPPORTED" => Self::Unsupported,
+            "PORT_MAPPING_FAILED" => Self::Failed,
             _ => Self::Other,
         }
     }
@@ -327,6 +343,10 @@ impl MappingFailure {
             Self::Binding => "binding",
             Self::Backend => "backend",
             Self::Other => "other",
+            Self::Timeout => "timeout",
+            Self::Refused => "refused",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
         }
     }
 }
@@ -577,25 +597,35 @@ impl Registry {
     /// Count one drop by class. HopAuth and Replay also feed their dedicated counters, so an
     /// existing `stats` reader keeps working. The original string is never stored.
     pub fn record_drop(&self, reason: &str) {
+        self.record_drop_count(reason, 1);
+    }
+
+    /// Count a bounded batch of drops without iterating once per event.
+    pub fn record_drop_count(&self, reason: &str, count: u64) {
         if !self.enabled() {
             return;
         }
         let class = DropReason::classify(reason);
-        saturating_add(&self.drops[class as usize], 1);
+        saturating_add(&self.drops[class as usize], count);
         match class {
-            DropReason::HopAuth => self.add(Counter::HopAuthFailures, 1),
-            DropReason::Replay => self.add(Counter::ReplayRejects, 1),
+            DropReason::HopAuth => self.add(Counter::HopAuthFailures, count),
+            DropReason::Replay => self.add(Counter::ReplayRejects, count),
             _ => {}
         }
     }
 
-    /// Count one refused mapping enable by class; the code itself is never stored.
+    /// Count one mapping failure by class; the code itself is never stored.
     pub fn record_mapping_failure(&self, code: &str) {
+        self.record_mapping_failure_count(code, 1);
+    }
+
+    /// Count a bounded batch of mapping failures by class.
+    pub fn record_mapping_failure_count(&self, code: &str, count: u64) {
         if !self.enabled() {
             return;
         }
         let class = MappingFailure::classify(code);
-        saturating_add(&self.mapping_failures[class as usize], 1);
+        saturating_add(&self.mapping_failures[class as usize], count);
     }
 
     /// Count one completed lookup in its result-count bucket.

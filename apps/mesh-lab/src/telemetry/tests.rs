@@ -265,6 +265,39 @@ fn mapping_failures_and_lookup_sizes_are_closed_buckets() {
 }
 
 #[test]
+fn batched_mapping_failures_and_drops_saturate() {
+    let registry = Registry::new(true);
+    for (code, class) in [
+        ("PORT_MAPPING_TIMEOUT", MappingFailure::Timeout),
+        ("PORT_MAPPING_REFUSED", MappingFailure::Refused),
+        ("PORT_MAPPING_UNSUPPORTED", MappingFailure::Unsupported),
+        ("PORT_MAPPING_FAILED", MappingFailure::Failed),
+    ] {
+        registry.record_mapping_failure_count(code, u64::MAX - 1);
+        registry.record_mapping_failure_count(code, 2);
+        assert_eq!(
+            registry.snapshot(0, 0).mapping_failures[class as usize],
+            u64::MAX
+        );
+    }
+    registry.record_drop_count("HOP_AUTH_FAILED", u64::MAX);
+    registry.record_drop("HOP_AUTH_FAILED");
+    let snapshot = registry.snapshot(0, 0);
+    assert_eq!(snapshot.drops[DropReason::HopAuth as usize], u64::MAX);
+    assert_eq!(
+        snapshot.counters[Counter::HopAuthFailures as usize],
+        u64::MAX
+    );
+    registry.set_enabled(false);
+    registry.record_mapping_failure_count("PORT_MAPPING_TIMEOUT", 1);
+    registry.record_drop_count("REPLAY_WINDOW", 4);
+    assert_eq!(
+        registry.snapshot(0, 0).drops[DropReason::Replay as usize],
+        0
+    );
+}
+
+#[test]
 fn histogram_buckets_are_bounded_and_non_cumulative() {
     let registry = Registry::new(true);
     for sample in [0, 100, 101, 1_000_000, 1_000_001] {

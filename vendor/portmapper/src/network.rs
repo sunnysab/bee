@@ -617,13 +617,14 @@ mod linux {
             "both futures are still pending"
         );
         assert!(
-            !crate::nat_pmp::probe_available(
+            crate::nat_pmp::probe_available(
                 binding.local_addr,
                 binding.gateway_addr,
                 Some(&binding),
                 Some(&queued_guard)
             )
             .await
+            .is_err()
         );
         let mut pending_bytes = [0; 32];
         assert!(
@@ -645,13 +646,14 @@ mod linux {
         service.binding_revision = revision;
         let guard = service.request_guard().unwrap();
         assert!(
-            !crate::nat_pmp::probe_available(
+            crate::nat_pmp::probe_available(
                 binding.local_addr,
                 binding.gateway_addr,
                 Some(&binding),
                 Some(&guard)
             )
             .await
+            .is_err()
         );
         service.get_mapping(None);
         assert!(service.mapping_task.is_none() && service.probing_task.is_none());

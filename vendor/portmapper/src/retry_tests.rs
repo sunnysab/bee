@@ -324,6 +324,204 @@ async fn queued_work_cannot_revive_a_deactivated_bound_client() {
     service.shutdown().await;
 }
 
+async fn rejected_map(server: &UdpSocket, code: u16) {
+    let mut buf = [0; 32];
+    let (len, peer) = next_request(server, &mut buf).await;
+    assert_eq!(len, 12);
+    assert_eq!(buf[1], 1);
+    let mut response = [0u8; 12];
+    response[1] = 0x81;
+    response[2..4].copy_from_slice(&code.to_be_bytes());
+    server.send_to(&response, peer).await.unwrap();
+}
+
+#[tokio::test]
+async fn wire_failures_coalesce_and_renewal_success_keeps_counts() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 116);
+    let server = stub(gateway).await;
+    let mut service = service(Some(bound_lo(Ipv4Addr::new(127, 0, 0, 117), gateway)));
+    granted(&mut service, &server).await;
+    let mut snapshots = service.snapshot_tx.subscribe();
+    let mut legacy = service.info_tx.subscribe();
+    let original = snapshots.borrow_and_update().clone();
+    legacy.borrow_and_update();
+    let (ip, port) = service.current_mapping.external().unwrap();
+
+    service.renew_mapping(ip, port);
+    tokio::join!(mapping_done(&mut service), rejected_map(&server, 2));
+    let refused = service.snapshot_tx.borrow().clone();
+    assert_eq!(refused.failure, Some(MappingFailureKind::Refused));
+    assert_eq!(refused.info_sequence, original.info_sequence);
+    assert_eq!(refused.info, original.info);
+    assert!(!legacy.has_changed().unwrap());
+    service.retry_at = None;
+    service.renew_mapping(ip, port);
+    tokio::join!(mapping_done(&mut service), rejected_map(&server, 5));
+    let unsupported = service.snapshot_tx.borrow().clone();
+    assert_eq!(unsupported.failure, Some(MappingFailureKind::Unsupported));
+    assert_eq!(unsupported.info_sequence, original.info_sequence);
+    service.retry_at = None;
+    service.renew_mapping(ip, port);
+    tokio::join!(mapping_done(&mut service), map(&server, 6));
+    let latest = snapshots.borrow_and_update().clone();
+    assert_eq!(latest.info_sequence, original.info_sequence + 1);
+    assert_eq!(latest.failure, None);
+    assert_eq!(latest.failure_counts.refused, 1);
+    assert_eq!(latest.failure_counts.unsupported, 1);
+    assert!(!snapshots.has_changed().unwrap());
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn silent_probe_reports_timeout_once() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 118);
+    let server = stub(gateway).await;
+    let mut service = service(Some(bound_lo(Ipv4Addr::new(127, 0, 0, 119), gateway)));
+    service.get_mapping(None);
+    let receive = async {
+        let mut buf = [0; 32];
+        let (len, _) = next_request(&server, &mut buf).await;
+        assert_eq!(&buf[..len], &[0, 0]);
+    };
+    tokio::join!(probe_done(&mut service), receive);
+    let snapshot = service.snapshot_tx.borrow().clone();
+    assert_eq!(snapshot.failure, Some(MappingFailureKind::Timeout));
+    assert_eq!(snapshot.failure_counts.timeout, 1);
+    service.get_mapping(None);
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.timeout, 1);
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_or_cancelled_results_do_not_publish_failures() {
+    let mut service = service(Some(bound_lo(
+        Ipv4Addr::new(127, 0, 0, 120),
+        Ipv4Addr::new(127, 0, 0, 121),
+    )));
+    service.mapping_task_port = NonZeroU16::new(PORT + 1);
+    service
+        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
+        .await;
+    service.mapping_task_port = service.local_port;
+    service.mapping_task_revision = 1;
+    service
+        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
+        .await;
+    service.mapping_task_revision = 0;
+    service.mapping_task_port = service.local_port;
+    service.active.store(INACTIVE, Ordering::Release);
+    service
+        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
+        .await;
+    service.active.store(ACTIVE, Ordering::Release);
+    let task = tokio::spawn(std::future::pending::<
+        Result<mapping::Mapping, mapping::Error>,
+    >());
+    task.abort();
+    service.mapping_task_port = service.local_port;
+    service.on_mapping_result(task.await).await;
+    let snapshot = service.snapshot_tx.borrow().clone();
+    assert_eq!(snapshot.failure, None);
+    assert_eq!(snapshot.failure_counts, MappingFailureCounts::default());
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_failures_are_fenced_by_port_and_epoch() {
+    let mut service = service(Some(bound_lo(
+        Ipv4Addr::new(127, 0, 0, 124),
+        Ipv4Addr::new(127, 0, 0, 125),
+    )));
+    let failure = || {
+        let mut probe = Probe::empty();
+        probe.failure = Some(MappingFailureKind::Timeout);
+        probe
+    };
+    service.probe_task_port = None;
+    service.on_probe_result(Ok(failure()), Vec::new());
+    service.probe_task_port = NonZeroU16::new(PORT + 1);
+    service.on_probe_result(Ok(failure()), Vec::new());
+    service.probe_task_port = service.local_port;
+    service.probe_task_revision = 1;
+    service.on_probe_result(Ok(failure()), Vec::new());
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.timeout, 0);
+    service.shutdown().await;
+}
+
+async fn probe_join_error(cancelled: bool) -> ProbeError {
+    let task = tokio::spawn(async move {
+        if cancelled {
+            std::future::pending::<()>().await;
+        }
+        panic!("probe task panic");
+        #[allow(unreachable_code)]
+        Probe::empty()
+    });
+    if cancelled {
+        task.abort();
+    }
+    let error = task.await.expect_err("probe task must fail");
+    assert_eq!(error.is_cancelled(), cancelled);
+    e!(ProbeError::Join {
+        is_panic: error.is_panic(),
+        is_cancelled: error.is_cancelled(),
+    })
+}
+
+#[tokio::test]
+async fn probe_join_failures_publish_once_only_for_current_authority() {
+    let mut service = service(Some(bound_lo(
+        Ipv4Addr::new(127, 0, 0, 124),
+        Ipv4Addr::new(127, 0, 0, 125),
+    )));
+    let mut legacy = service.info_tx.subscribe();
+    legacy.borrow_and_update();
+    service.probe_task_port = service.local_port;
+    let panic = probe_join_error(false).await;
+    service.on_probe_result(Err(panic.clone()), Vec::new());
+    assert_eq!(
+        service.snapshot_tx.borrow().failure,
+        Some(MappingFailureKind::Other)
+    );
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.other, 1);
+    assert!(!legacy.has_changed().unwrap());
+    service.on_probe_result(Err(panic), Vec::new());
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.other, 1);
+
+    service.probe_task_port = service.local_port;
+    service.on_probe_result(Err(probe_join_error(true).await), Vec::new());
+    service.probe_task_port = NonZeroU16::new(PORT + 1);
+    service.on_probe_result(Err(probe_join_error(false).await), Vec::new());
+    service.probe_task_port = service.local_port;
+    service.probe_task_revision = 1;
+    service.on_probe_result(Err(probe_join_error(false).await), Vec::new());
+    service.probe_task_revision = 0;
+    service.probe_task_port = service.local_port;
+    service.active.store(INACTIVE, Ordering::Release);
+    service.on_probe_result(Err(probe_join_error(false).await), Vec::new());
+    service.active.store(ACTIVE, Ordering::Release);
+    service.probe_task_port = service.local_port;
+    service.on_probe_result(Err(e!(ProbeError::NoGateway)), Vec::new());
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.other, 1);
+    assert!(!legacy.has_changed().unwrap());
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn sequence_exhaustion_blocks_new_attempts() {
+    let mut service = service(Some(bound_lo(
+        Ipv4Addr::new(127, 0, 0, 126),
+        Ipv4Addr::new(127, 0, 0, 127),
+    )));
+    service
+        .snapshot_tx
+        .send_modify(|snapshot| snapshot.info_sequence = u64::MAX);
+    service.get_mapping(None);
+    assert!(service.probing_task.is_none());
+    assert!(service.mapping_task.is_none());
+    service.shutdown().await;
+}
+
 #[tokio::test]
 async fn ordinary_client_keeps_its_existing_retry_semantics() {
     let mut service = service(None);
@@ -336,5 +534,10 @@ async fn ordinary_client_keeps_its_existing_retry_semantics() {
         "automatic retries are opt-in through new_bound"
     );
     assert!(service.mapping_task.is_none());
+    assert_eq!(
+        service.snapshot_tx.borrow().failure,
+        Some(MappingFailureKind::Timeout)
+    );
+    assert_eq!(service.snapshot_tx.borrow().failure_counts.timeout, 1);
     service.shutdown().await;
 }

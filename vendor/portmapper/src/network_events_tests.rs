@@ -63,14 +63,23 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     let (facts, latest) = watch::channel(MappingSnapshot {
         revision: 7,
         info: None,
+        info_sequence: 0,
+        failure: None,
+        failure_counts: Default::default(),
     });
     facts.send_replace(MappingSnapshot {
         revision: 8,
         info: None,
+        info_sequence: 0,
+        failure: None,
+        failure_counts: Default::default(),
     });
     facts.send_replace(MappingSnapshot {
         revision: 9,
         info: None,
+        info_sequence: 0,
+        failure: None,
+        failure_counts: Default::default(),
     });
     let info = crate::MappingInfo {
         protocol: crate::MappingProtocol::Pcp,
@@ -83,6 +92,9 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     facts.send_replace(MappingSnapshot {
         revision: 9,
         info: Some(info),
+        info_sequence: 1,
+        failure: None,
+        failure_counts: Default::default(),
     });
     assert!(
         latest.borrow().info.is_some(),
@@ -272,7 +284,7 @@ async fn queued_probe_and_a_second_pmp_rpc_are_fenced_without_service_polling() 
     });
     service.binding_tx.send_modify(BindingState::invalidate);
     resume.send(()).unwrap();
-    assert!(!queued.await.unwrap());
+    assert!(queued.await.unwrap().is_err());
     let mut bytes = [0; 32];
     assert!(
         server.try_recv_from(&mut bytes).is_err(),

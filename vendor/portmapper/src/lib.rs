@@ -62,6 +62,32 @@ fn check_request(
     }
 }
 
+/// A bounded classification of an observed mapping failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingFailureKind {
+    /// The operation or its I/O timed out.
+    Timeout,
+    /// The gateway explicitly refused or denied the request.
+    Refused,
+    /// The requested protocol or bounded lease is explicitly unsupported.
+    Unsupported,
+    /// The failure could not be classified more precisely.
+    Other,
+}
+
+/// Saturating cumulative counts of observed mapping failures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MappingFailureCounts {
+    /// Timeout failures.
+    pub timeout: u64,
+    /// Explicit refusals.
+    pub refused: u64,
+    /// Explicit unsupported responses.
+    pub unsupported: u64,
+    /// Other failures.
+    pub other: u64,
+}
+
 /// Mapping details paired with the kernel revision that authorized their request.
 #[derive(Debug, Clone)]
 pub struct MappingSnapshot {
@@ -69,6 +95,12 @@ pub struct MappingSnapshot {
     pub revision: u64,
     /// The current mapping, if any.
     pub info: Option<MappingInfo>,
+    /// Sequence of genuine mapping or renewal successes; never reused after exhaustion.
+    pub info_sequence: u64,
+    /// Most recent failure, cleared on success or withdrawal.
+    pub failure: Option<MappingFailureKind>,
+    /// Cumulative failure counts, retained across successful operations and withdrawals.
+    pub failure_counts: MappingFailureCounts,
 }
 mod mapping;
 mod metrics;
@@ -622,6 +654,8 @@ struct Probe {
     last_pcp: Option<Instant>,
     /// Last time NAT-PMP was seen.
     last_nat_pmp: Option<Instant>,
+    /// One observed failure from the latest probe when no protocol is available.
+    failure: Option<MappingFailureKind>,
 }
 
 impl Probe {
@@ -632,6 +666,7 @@ impl Probe {
             last_upnp_gateway_addr: None,
             last_pcp: None,
             last_nat_pmp: None,
+            failure: None,
         }
     }
     /// Create a new probe based on a previous output.
@@ -673,7 +708,7 @@ impl Probe {
                     metrics.pcp_probes.inc();
                     pcp::probe_available(local_ip, gateway, bound.as_deref(), guard.as_ref())
                         .await
-                        .then(Instant::now)
+                        .map(|()| Instant::now())
                 })
             }),
         };
@@ -685,7 +720,7 @@ impl Probe {
                 Box::pin(async move {
                     nat_pmp::probe_available(local_ip, gateway, bound.as_deref(), guard.as_ref())
                         .await
-                        .then(Instant::now)
+                        .map(|()| Instant::now())
                 })
             }),
         };
@@ -699,27 +734,44 @@ impl Probe {
         let mut nat_pmp_done = nat_pmp_probing_task.inner.is_none();
 
         let mut probe = Probe::empty();
+        let (mut pcp_failure, mut nat_pmp_failure, mut upnp_failure) = (None, None, None);
 
         while !upnp_done || !pcp_done || !nat_pmp_done {
             tokio::select! {
-                last_upnp_gateway_addr = &mut upnp_probing_task, if !upnp_done => {
+                result = &mut upnp_probing_task, if !upnp_done => {
                     trace!("tick: upnp probe ready");
-                    probe.last_upnp_gateway_addr = last_upnp_gateway_addr;
+                    match result {
+                        Ok(gateway) => probe.last_upnp_gateway_addr = Some(gateway),
+                        Err(error) => upnp_failure = Some(mapping::upnp_failure_kind(&error)),
+                    }
                     upnp_done = true;
                 },
-                last_nat_pmp = &mut nat_pmp_probing_task, if !nat_pmp_done => {
+                result = &mut nat_pmp_probing_task, if !nat_pmp_done => {
                     trace!("tick: nat_pmp probe ready");
-                    probe.last_nat_pmp = last_nat_pmp;
+                    match result {
+                        Ok(seen) => probe.last_nat_pmp = Some(seen),
+                        Err(error) => nat_pmp_failure = Some(mapping::nat_pmp_failure_kind(&error)),
+                    }
                     nat_pmp_done = true;
                 },
-                last_pcp = &mut pcp_probing_task, if !pcp_done => {
+                result = &mut pcp_probing_task, if !pcp_done => {
                     trace!("tick: pcp probe ready");
-                    probe.last_pcp = last_pcp;
+                    match result {
+                        Ok(seen) => probe.last_pcp = Some(seen),
+                        Err(error) => pcp_failure = Some(mapping::pcp_failure_kind(&error)),
+                    }
                     pcp_done = true;
                 },
             }
         }
 
+        if probe.last_upnp_gateway_addr.is_none()
+            && probe.last_pcp.is_none()
+            && probe.last_nat_pmp.is_none()
+        {
+            // Keep one observed failure until update rechecks cached availability.
+            probe.failure = pcp_failure.or(nat_pmp_failure).or(upnp_failure);
+        }
         probe
     }
 
@@ -756,6 +808,7 @@ impl Probe {
             last_upnp_gateway_addr,
             last_pcp,
             last_nat_pmp,
+            failure,
         } = probe;
         if last_upnp_gateway_addr.is_some() {
             metrics.upnp_available.inc();
@@ -789,6 +842,12 @@ impl Probe {
         }
 
         self.last_probe = last_probe;
+        let output = self.output();
+        self.failure = if output.upnp || output.pcp || output.nat_pmp {
+            None
+        } else {
+            failure
+        };
     }
 }
 
@@ -837,6 +896,7 @@ pub struct Service {
     network_managed: bool,
     active: Arc<AtomicU8>,
     probe_task_revision: u64,
+    probe_task_port: Option<NonZeroU16>,
     binding_revision: u64,
     mapping_task_revision: u64,
     /// Last updated probe.
@@ -890,6 +950,9 @@ impl Service {
         let (snapshot_tx, _) = watch::channel(MappingSnapshot {
             revision: 0,
             info: None,
+            info_sequence: 0,
+            failure: None,
+            failure_counts: MappingFailureCounts::default(),
         });
         let (binding_tx, binding_rx) = watch::channel(BindingState {
             revision: 0,
@@ -925,6 +988,7 @@ impl Service {
             network_managed: false,
             active: Arc::new(AtomicU8::new(ACTIVE)),
             probe_task_revision: 0,
+            probe_task_port: None,
             binding_revision: 0,
             mapping_task_revision: 0,
             full_probe,
@@ -941,12 +1005,42 @@ impl Service {
         (service, watcher, info)
     }
 
-    fn publish_info(&self, info: Option<MappingInfo>) {
-        self.snapshot_tx.send_replace(MappingSnapshot {
-            revision: self.binding_revision,
-            info: info.clone(),
-        });
+    fn publish_info(&self, info: Option<MappingInfo>) -> bool {
+        let mut snapshot = self.snapshot_tx.borrow().clone();
+        if info.is_some() {
+            let Some(sequence) = snapshot.info_sequence.checked_add(1) else {
+                return false;
+            };
+            snapshot.info_sequence = sequence;
+        }
+        snapshot.revision = self.binding_revision;
+        snapshot.info = info.clone();
+        snapshot.failure = None;
+        self.snapshot_tx.send_replace(snapshot);
         self.info_tx.send_replace(info);
+        true
+    }
+
+    fn publish_failure(&self, kind: MappingFailureKind, port: Option<NonZeroU16>, revision: u64) {
+        if port.is_none()
+            || port != self.local_port
+            || revision != self.binding_revision
+            || !self.binding_valid()
+            || self.active.load(Ordering::Acquire) != ACTIVE
+        {
+            return;
+        }
+        self.snapshot_tx.send_modify(|snapshot| {
+            snapshot.revision = revision;
+            snapshot.failure = Some(kind);
+            let count = match kind {
+                MappingFailureKind::Timeout => &mut snapshot.failure_counts.timeout,
+                MappingFailureKind::Refused => &mut snapshot.failure_counts.refused,
+                MappingFailureKind::Unsupported => &mut snapshot.failure_counts.unsupported,
+                MappingFailureKind::Other => &mut snapshot.failure_counts.other,
+            };
+            *count = count.saturating_add(1);
+        });
     }
 
     fn binding_valid(&self) -> bool {
@@ -1167,15 +1261,36 @@ impl Service {
         result: Result<Probe, ProbeError>,
         receivers: Vec<oneshot::Sender<ProbeResult>>,
     ) {
+        let port = self.probe_task_port.take();
         let result = if !self.binding_valid() || self.probe_task_revision != self.binding_revision {
             Err(e!(ProbeError::NoGateway))
         } else {
             result
         };
+        if matches!(
+            &result,
+            Err(ProbeError::Join {
+                is_cancelled: false,
+                ..
+            })
+        ) && self.current_mapping.current().is_none()
+            && self.mapping_task.is_none()
+        {
+            self.publish_failure(MappingFailureKind::Other, port, self.probe_task_revision);
+        }
         let result = result.map(|probe| {
             self.full_probe.update(probe, &self.metrics);
             // Unbound clients retain the upstream gateway assumptions; bound epochs are fenced above.
             let output = self.full_probe.output();
+            if !output.upnp
+                && !output.pcp
+                && !output.nat_pmp
+                && self.current_mapping.current().is_none()
+                && self.mapping_task.is_none()
+                && let Some(failure) = self.full_probe.failure
+            {
+                self.publish_failure(failure, port, self.probe_task_revision);
+            }
             trace!(?output, "probe output");
             output
         });
@@ -1238,10 +1353,15 @@ impl Service {
                     && self.binding_valid()
                     && self.mapping_task_revision == self.binding_revision =>
             {
+                if !self.publish_info(Some(mapping.info())) {
+                    self.publish_info(None);
+                    let _ = self.current_mapping.update(None);
+                    self.release_discarded(mapping).await;
+                    return;
+                }
                 self.retry_at = None;
                 self.retry_delay = RETRY_MIN;
                 self.retry_external = Some(mapping::PortMapped::external(&mapping));
-                self.publish_info(Some(mapping.info()));
                 self.current_mapping.update(Some(mapping));
             }
             Ok(Ok(mapping)) => {
@@ -1251,11 +1371,19 @@ impl Service {
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                self.publish_failure(e.failure_kind(), port, self.mapping_task_revision);
                 self.schedule_retry();
             }
             Err(e) => {
                 debug!("failed to join a port mapping attempt {e}");
                 self.metrics.mapping_failures.inc();
+                if !e.is_cancelled() {
+                    self.publish_failure(
+                        MappingFailureKind::Other,
+                        port,
+                        self.mapping_task_revision,
+                    );
+                }
                 self.schedule_retry();
             }
         }
@@ -1263,7 +1391,7 @@ impl Service {
 
     /// Renews the current mapping, keeping its external address when the protocol can.
     fn renew_mapping(&mut self, external_ip: Ipv4Addr, external_port: NonZeroU16) {
-        if !self.binding_valid() {
+        if !self.binding_valid() || self.snapshot_tx.borrow().info_sequence == u64::MAX {
             return;
         }
         let Some(current) = self.current_mapping.current().cloned() else {
@@ -1357,6 +1485,7 @@ impl Service {
         if local_port != self.local_port {
             self.metrics.local_port_updates.inc();
             let old_port = std::mem::replace(&mut self.local_port, local_port);
+            self.publish_info(None);
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
             self.retry_external = None;
@@ -1431,6 +1560,9 @@ impl Service {
         let Some(local_port) = self.local_port else {
             return;
         };
+        if self.snapshot_tx.borrow().info_sequence == u64::MAX {
+            return;
+        }
         if self.mapping_task.is_some() || self.retry_at.is_some() {
             // Finished results still belong to the service and must not be overwritten.
             trace!("mapping task or retry already pending");
@@ -1594,6 +1726,7 @@ impl Service {
                     let bound = self.bound.clone();
                     let guard = self.request_guard();
                     self.probe_task_revision = self.binding_revision;
+                    self.probe_task_port = self.local_port;
                     let handle = tokio::spawn(
                         async move {
                             Probe::from_output(

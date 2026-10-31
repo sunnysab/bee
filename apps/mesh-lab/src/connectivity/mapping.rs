@@ -8,7 +8,9 @@
 //! same value never extends that window.
 use crate::Node;
 use mesh_core::{Error, Result, transport::NetScope};
-use portmapper::{Client, Config, GatewayBinding, MappingProtocol, MappingSnapshot};
+use portmapper::{
+    Client, Config, GatewayBinding, MappingFailureCounts, MappingProtocol, MappingSnapshot,
+};
 use std::{
     future::Future,
     net::{SocketAddr, SocketAddrV4},
@@ -82,6 +84,8 @@ pub(crate) struct PortMapping {
     /// Kept until `Client::shutdown` confirms the teardown, so ownership survives cancellation.
     client: Option<Client>,
     info: tokio::sync::watch::Receiver<MappingSnapshot>,
+    seen_info_sequence: u64,
+    seen_failure_counts: MappingFailureCounts,
     binding_revision: u64,
     binding: GatewayBinding,
     socket: usize,
@@ -195,11 +199,13 @@ impl PortMapping {
             );
         }
         if !self.published {
+            self.discard();
             return;
         }
         self.published = false;
         self.observation = None;
         self.advance();
+        self.discard();
     }
 
     /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
@@ -211,6 +217,7 @@ impl PortMapping {
         self.observation = None;
         self.disabled = true;
         self.generation = self.generation.saturating_add(1);
+        self.discard();
     }
 
     /// Consumes a backend value that arrived while this slot published nothing.
@@ -220,7 +227,9 @@ impl PortMapping {
     /// resume may publish again. Nothing here is awaited, spawned or written.
     fn discard(&mut self) {
         if matches!(self.info.has_changed(), Ok(true)) {
-            let _ = self.info.borrow_and_update();
+            let latest = self.info.borrow_and_update();
+            self.seen_info_sequence = self.seen_info_sequence.max(latest.info_sequence);
+            self.seen_failure_counts = latest.failure_counts;
         }
     }
 
@@ -235,19 +244,24 @@ impl PortMapping {
     /// tuple publishes nothing; no lease, port or protocol is invented here.
     ///
     /// An answer that reached its own deadline is withdrawn first, so neither the same value nor
-    /// its generation can be read as current again. Only a new watch notification is a new fact:
+    /// its generation can be read as current again. Only a new success sequence is a new fact:
     /// re-reading the same value neither republishes nor extends anything, while a renewal that
     /// keeps the external port still counts as one.
-    fn refresh(&mut self, metrics: &crate::telemetry::Registry, now: u64, since: u64) {
+    fn refresh(
+        &mut self,
+        metrics: &crate::telemetry::Registry,
+        now: u64,
+        since: u64,
+    ) -> MappingFailureCounts {
         if !self.binding_current() {
             self.observation = None;
             self.discard();
-            return;
+            return MappingFailureCounts::default();
         }
         if !self.published {
             // A value that waited out a suspension is not a fact of this slot on resume.
             self.discard();
-            return;
+            return MappingFailureCounts::default();
         }
         if self
             .observation
@@ -257,16 +271,38 @@ impl PortMapping {
             // The slot keeps its client: an answer expiring is not a revoked gateway lease.
             self.observation = None;
             if !self.advance() {
-                return;
+                return MappingFailureCounts::default();
             }
         }
         if !matches!(self.info.has_changed(), Ok(true)) {
-            return;
+            return MappingFailureCounts::default();
         }
         let latest = self.info.borrow_and_update().clone();
+        let previous = self.seen_failure_counts;
+        self.seen_failure_counts = latest.failure_counts;
+        let new_success = latest.info_sequence > self.seen_info_sequence;
+        self.seen_info_sequence = self.seen_info_sequence.max(latest.info_sequence);
         if latest.revision != self.binding_revision || !self.binding_current() {
             self.observation = None;
-            return;
+            return MappingFailureCounts::default();
+        }
+        let counts = MappingFailureCounts {
+            timeout: latest
+                .failure_counts
+                .timeout
+                .saturating_sub(previous.timeout),
+            refused: latest
+                .failure_counts
+                .refused
+                .saturating_sub(previous.refused),
+            unsupported: latest
+                .failure_counts
+                .unsupported
+                .saturating_sub(previous.unsupported),
+            other: latest.failure_counts.other.saturating_sub(previous.other),
+        };
+        if latest.info.is_some() && !new_success {
+            return counts;
         }
         let reachable = self.reachability();
         self.observation = match latest.info {
@@ -312,6 +348,7 @@ impl PortMapping {
             }
             None => None,
         };
+        counts
     }
 }
 
@@ -392,6 +429,8 @@ impl Node {
         self.port_mapping = Some(PortMapping {
             client: Some(client),
             info,
+            seen_info_sequence: 0,
+            seen_failure_counts: MappingFailureCounts::default(),
             binding_revision,
             binding,
             socket,
@@ -623,10 +662,28 @@ impl Node {
         }
         match self.port_mapping_policy(now) {
             Ok(Policy::Allow { member_expires }) => {
-                let state = self.port_mapping.as_mut().expect("checked");
-                state.confirmed = Some(member_expires);
-                state.published = true;
-                state.refresh(&self.telemetry, now, since);
+                let counts = {
+                    let state = self.port_mapping.as_mut().expect("checked");
+                    state.confirmed = Some(member_expires);
+                    if !state.published {
+                        // The watch read is the boundary between suspended and resumed facts.
+                        state.discard();
+                    }
+                    state.published = true;
+                    state.refresh(&self.telemetry, now, since)
+                };
+                for (code, count) in [
+                    ("PORT_MAPPING_TIMEOUT", counts.timeout),
+                    ("PORT_MAPPING_REFUSED", counts.refused),
+                    ("PORT_MAPPING_UNSUPPORTED", counts.unsupported),
+                    ("PORT_MAPPING_FAILED", counts.other),
+                ] {
+                    if count != 0 {
+                        self.stats.control_errors = self.stats.control_errors.saturating_add(count);
+                        self.record_drop_count(Error::Invalid(code), count);
+                        self.telemetry.record_mapping_failure_count(code, count);
+                    }
+                }
             }
             // Nothing is confirmed right now, so no observation and no publication survives. The
             // lease stays with the backend only while the previous allow still covers this
