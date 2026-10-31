@@ -1,10 +1,18 @@
 # ADR：端口映射（Port Mapping）
 
+> **当前验收口径：PARTIAL。已实现部分及本轮执行结果已核验；原计划完整目标仍为 NOT_COMPLETE，必需缺口待补齐；禁止公网部署。** 详见 [最终门禁](../evidence/connectivity/final-gate.md)，D0–D6 仅限定验收。017 是历史受控验收，018/06 和 019 是有限静态源审，不是当前完整门禁审查；下文阶段状态、结果和待办均为历史，不覆盖当前结论。
+>
+> 冻结源码 `d0c9ec1702a1cf3611683cb5b1fea02f0a9c9f79`，保留 `2e3fa6c3` 有界 UPnP 修复；[源码沿用](../evidence/connectivity/upnp-bounded/018-dns-worker/source-carry.json)比较 316 个跟踪文件，11 变化、305 相同，不是完整编译图。PCP、NAT-PMP 和独立 binding listener 文件未变，仅按原受控范围沿用；binding 设备文件有 Linux cfg 变化，不能称字节同一；不沿用旧 UPnP 成功结论。
+>
+> [019 跨目标](../evidence/connectivity/upnp-bounded/019-platform-cache/README.md)补齐锁定依赖后发现并修复两处 Windows 编译错误；Windows GNU/aarch64 musl portmapper lib 和 Windows mainline lib check 退出 0，不证明链接、运行或全平台支持；bound 仍仅 Linux IPv4。014 缺缓存仅为历史。[真机 005](../evidence/connectivity/real-router/005/README.md)仅单台 NAT-PMP 实际入站、关闭后 6 秒无后续包，UPnP-only 30 秒超时安全失败；真实 CGNAT、双 WAN、PCP 实机、当前真机续租和完整网关兼容未证明。
+>
+> 永久租约 opt-in 已撤回。UPnP 创建和续租请求 7200 秒，实际 SOAP action schema 必须包含 `NewLeaseDuration`；网关可能忽略请求租期，丢失响应可能留下未知映射，也不能保证旧永久条目已清理。
+
 003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。
 
 Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）
 
-（更新：D0–D6 已按树内证据签署——D0 结案 `../evidence/connectivity/d0/closeout.json`，里程碑逐条 `../evidence/connectivity/final-gate.json` §9 与 `../evidence/connectivity/final-gate.md` §9；上文“D1–D6 未整体通过 / D0 CONTRACTS FROZEN (scoped)”作为历史保留不改写。`PUBLIC_DEPLOYMENT_ALLOWED=false` 与 `CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED=false` 不变。）
+（历史更新：当时按树内证据签署，旧结论不代表当前状态；D0 结案见 `../evidence/connectivity/d0/closeout.json`，当前里程碑见 `../evidence/connectivity/final-gate.md`。`PUBLIC_DEPLOYMENT_ALLOWED=false` 与 `CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED=false` 不变。）
 
 本 ADR 记录已批准原则与待验证的适配问题，不把局部依赖验收当成完整 D0。基线见[实施说明](../connectivity-extension-implementation.md)；IGD 控制 I/O、单槽映射观测与 Node 自动映射已限定验收，剩余是宿主接线与多 WAN/网络变化矩阵。
 
@@ -139,7 +147,7 @@ D3 宿主 guard 已随本次合流接入并限定验证：每 PUT 先读 live st
 
 owned raw参考与crate0.33解码确定旧default_rule拒绝三条canonical rule共同携带的 `SuppressPrefixLen(u32::MAX)`，从而错误进入MAX终态。只接纳这个禁用抑制sentinel，所有实际抑制与未知selector仍拒绝；192B完整dump+两104B单RTN_LOCAL回复作为原字节回归，不改正确的sockaddr kernel来源、header client pid和非multipart完成逻辑，不要求route reply table255/scopeHost。netwatch源码不滤lo，未增替代接口查询。三个manual-saturating点做等价修正，可发布generation仍checked/failclosed。003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。 旧2s/断言/锁均不变，OS事件矩阵与D3冻结PUT未验收。
 
-## SDK live binding 与宿主公告合流（限定通过，最终 Gate 待）
+## SDK live binding 与宿主公告合流（限定通过；最终 Gate 已获有限静态验收）
 
 本 integration 合流保留原 observation revision/首次绝对窗/shared started、早 Pending 与同步 permit epoch，同时把实际已消费 MappingSnapshot 的 SDK revision 和非 owner BindingState receiver 传到每次公告 PUT 的原 guard。先读 state 再查 closed，拒 invalid/MAX/不匹配及缺 reader；原 generation、双 opt-in/M8/current member、WAN/actual meshport、key期限及60s/op1不放宽。相同事实不因 reader clone 刷新 epoch 或授时；新事实明确替换许可。事件 early-return 先同步 revoke，再改槽并撤 D2 own publication，不再遗漏原末尾比较之前的返回路径。
 

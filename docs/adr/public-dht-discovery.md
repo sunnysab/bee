@@ -1,5 +1,13 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
+> **当前状态：PARTIAL。已实现部分及本轮执行结果已核验；原计划完整目标仍为 NOT_COMPLETE，必需缺口待补齐；不允许公网部署。** 当前源码 `d0c9ec1702a1cf3611683cb5b1fea02f0a9c9f79`，以[最终门禁](../evidence/connectivity/final-gate.md)及 [018 验证](../evidence/connectivity/upnp-bounded/018-dns-worker/README.md)为准。017 是历史受控验收，018/06 和 019 是有限静态源审，不是新完整门禁审查；D0–D6 限定验收不代表原计划所有分支完成。下文正文和阶段更新均为历史，不覆盖此处当前契约。
+>
+> **当前公告契约：**在 feature、实验 scope 等既有门闩内，公告资格是本地 `announce` opt-in ∩ 显式 `allow_unverified_announce` ∩ 当前成员资格 ∩（managed 时健康的 M8 已提交视图及 `Announce` 权限）∩ 实际 Mesh UDP socket 的映射 ∩ DHT 出口 IPv4 与映射外网 IPv4 吻合 ∩ 映射新鲜期限 ∩ 当前 generation/permit epoch ∩ 有效且 revision 匹配的 live binding；公告使用 `Some(external_mesh_port)`。`reachable` 不参与公告许可，`Unknown` 也可能公告。`Verified` 只表示本地 socket 收到已认证的对端入站，LAN 直拨也满足；没有外网见证不能声称 external tuple 已验证或公网可达。远端地址仍是不可信提示，须经 Cookie、成员/ACL、Noise 和 READY，不能凭公告授身份或权限。本说明纠正文档语义，不表示新增验证代码。
+>
+> **当前启动与关闭契约：**启动返回成功只表示 worker 已启动，不表示 DNS、查询或加入成功；名称解析在既有单个 blocking worker 内后台执行一次，结果或错误通过异步诊断传递。系统 DNS 不可强制取消：超时保留原 cleanup owner，退出前不启动第二个 worker。cleanup future 的 `use<>` 不借用 Node；诊断锁忙时需要后续 Node 的 poll、enable 或 reap 驱动，单独等待 cleanup 不更新 Node 统计。
+>
+> **当前出站边界：**SDK 对每个新出站请求按 open generation 检查，涵盖 bootstrap、维护、GET 和 PUT；既有地址过滤及逐 PUT guard 仍独立生效。检查通过的请求可能在 stop 后物理发送，不能承诺撤回已获准请求或远端记录。真实公网产品重跑、真实双 WAN、完整投毒及 provider 过滤未证明；无 pcap，PEX 不存在，TLS 无实现。两个公网许可标志仍为 false。
+
 Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRACTS_SCOPED`，D1–D6 未整体通过）；D3 宿主公告 delta 已限定验证与静态接受，Root 编辑时点为 `115b804`。
 
 （更新：D0–D6 已按树内证据签署——D0 结案 `../evidence/connectivity/d0/closeout.json`，里程碑逐条 `../evidence/connectivity/final-gate.json` §9 与 `../evidence/connectivity/final-gate.md` §9；上文“D1–D6 未整体通过 / D0 CONTRACTS FROZEN (scoped)”作为历史保留不改写。`PUBLIC_DEPLOYMENT_ALLOWED=false` 与 `CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED=false` 不变。）
@@ -37,6 +45,8 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 3. **不复用受信主机准入。** 既有 `add_bootstrap`/`admit_member_ticket`/`add_peer`/`seed_bootstrap` 对**可信本地输入**（操作员钉住的邀请或受保护配置）保持原语义，不因本扩展被重新定义为漏洞；DHT 输入不接入这些入口，也不占用 `Directory` 的签名 `sequence` 空间。
 4. **可信种子身份来自邀请/受保护配置。** 宿主配置最多 `MAX_POLL_SEEDS = 4` 个当前可信种子身份，每个地址不携带身份；地址候选与种子尝试共用同一组合上限（沿用 `RATE_BURST = 8/1000ms`、`PEER_COOLDOWN = 2000ms`、每 hint 3 次尝试的既有预算，不新开第二条拨号预算）。受保护可信 seed 的宿主 API 已在 D4 提供（见下文，已限定验收），不等于 D3 自动公告已集成。
 5. **公告条件严格。** 只在同时满足：已通过验证的映射外网 tuple（可达验证）、DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 一致、`Some(external_mesh_port)` 而非 `implied_port`、用户/策略允许公告、该节点被标记 `discoverable`（≠ relay/admin）；任一不满足即不公告并记录原因，不写"公告成功"。策略面只有 `dht_allow = Announce` 构成公告许可，`Lookup` 与 `Off` 都不足；不把"不等于 `Off`"当成可公告。
+
+   **历史原则已由顶部当前契约取代，不能当作现行外网验证保证。**
 6. **不充当公共 DHT 路由服务器。** 普通节点可只查询，但必须同时禁止自动成为服务端；后续适配必须显式使用已审核的 `client_only()`，不能误用原始 Adaptive 默认。资源审计、集成及实验许可未完成前不启用公共查询或公告。
 7. **门闩。** 默认关闭；`compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询/公告，除非另行授权；**私有 DHT testnet 与隔离网关必须可以在显式 fixture 授权下测试**（`LoopbackLab`/`IsolatedLab` 不等于"永远 disabled"）。`PUBLIC_DEPLOYMENT_ALLOWED = false` 不改。
 8. **秘密面。** `DiscoverySecret` 独立受保护文件（参照 [ADR-0013](0013-private-identity-files.md) 的 `create_new`/0600/`O_NOFOLLOW`/`O_CLOEXEC`/UID 与长度检查/锁/checksum 范式，但**不新建身份**），用 `Zeroizing` 持有；不进普通事件、`Debug`、日志、metrics、证据 JSON。派生的 `DiscoveryKey20` 可以由必要的 DHT 后端持有，但必须脱敏：不得出现在 `Debug`/日志/metrics/证据里。
@@ -58,6 +68,7 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 ## D3 公告撤销与稳定期限（宿主限定验证与静态接受）
 
 - 公告资格同时要求两个显式默认 `false` 的本地 opt-in、严格 M8 `Announce`，以及本 Node socket、当前成员/实验范围、已验证的实际 external mesh tuple、DHT socket 出口 WAN IPv4 一致和未过期的期限；必须使用 `Some(external_mesh_port)`，不能用 DHT socket 端口或 `implied_port`。lookup 与公告权限独立。
+  **历史表述已由顶部当前契约取代，不能当作现行外网验证保证。**
 - 撤销/替换先同步推进共享原子 permit epoch/fence，再尝试入队；队满失败关闭，queue 不是授权。SDK guard 在登记、token/预算等待和每个候选 PUT dispatch 前复查，默认 `None` 不附带宿主 guard，也不新增默认模式资源滞留。取消不依赖控制队列一定有空位，释放 PUT 及其依赖 GET，保留另有独立 waiter 的 GET。
 - 一个映射事实的首次实时时限保存在 **Node 私有单槽**，使用 `Instant`，而非某一 worker 的 elapsed 毫秒。相同事实只能保留或缩短此绝对期限；revoke、stop、cleanup 与重新 enable 均不清空它。投影到新 worker 时只取剩余时间，并将保守缩短后的绝对期限写回单槽；未知 worker 原点拒绝公告，已捕获窗口仍自然流逝，过界立即拒绝；零逻辑时间不是“未知”，时间加法溢出失败关闭。
 - 稳定身份包含 mapping slot generation、仅真实新 watch 观测才递增的私有 revision，以及 socket/local/external tuple；因此冻结逻辑时间下，同端口真实续约仍可获得新的有限窗口，重复 poll 不行。revision 溢出拒绝新观测，不回绕复用身份，公开 `MappingObservation` DTO 不变。
