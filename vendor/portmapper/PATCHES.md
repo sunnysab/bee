@@ -59,9 +59,10 @@ client.shutdown().await?;                                    // 显式收尾
 
 - 工作队列容量 8；同一个 probe 任务最多 8 个 waiter，超出直接回 `ChannelFull`。
 - `procure_mapping` 不会在已有 in-flight 任务时再 spawn 一个；映射结果若属于旧的 `local_port`
-  代次不会当成新事实发布，但**已经建立成功**的映射会带着 `RELEASE_TIMEOUT` 立刻释放，不会被
-  丢弃后留在网关上等租约到期。`update_local_port` 取消旧任务时同理：任务已完成就拿走它的
-  `Ok(mapping)` 并限时释放；任务还在跑才 abort。
+  代次不会当成新事实发布。对已取得 `Ok(mapping)` 的结果，会用 `RELEASE_TIMEOUT` 有界尝试 release；
+  `update_local_port` 取消旧任务时同理：任务已完成就拿走其 `Ok(mapping)` 并限时尝试 release；任务还在跑才 abort。
+  只有网关确认释放成功才可称已释放；响应丢失、release 失败或超时均不可保证回收。已在网关执行而客户端
+  未获知的映射无法保证定位，网关也可能忽略 7200 秒请求租期。
 - `stop` 与 `deactivate` 走独立 watch 通道并放在 `select!` 的 `biased` 首位，工作队列满或服务正忙
   都不会压住它们。`stop` 是一个**单调**的 `watch<bool>`，不是 `Control` 的一个值：`shutdown` 之后
   任何 `update_local_port` / `deactivate` 都不会把它改回去，服务不可能被复活。
