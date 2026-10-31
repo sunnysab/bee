@@ -644,6 +644,38 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
 }
 
 #[test]
+fn directly_requested_dynamic_neighbor_and_path_are_not_dht_attributed() -> Result<()> {
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    let (a_id, b_id) = (a.id(), b.id());
+    let mut nodes = pair(a, b)?;
+    let a_address = nodes[0].addresses()?[0];
+    let b_address = nodes[1].addresses()?[0];
+    nodes[1].add_peer(a_id, vec![a_address])?;
+    nodes[0].begin_discovered_neighbor(b_id, b_address, WALL, 0)?;
+    for _ in 0..30 {
+        pump(&mut nodes, 0)?;
+        if nodes[0].neighbor_epoch(b_id).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(nodes[0].neighbor_epoch(b_id).is_some());
+    session(&mut nodes, 0, 1, 0)?;
+    let route = path(&mut nodes, &[0, 1], 0)?;
+    assert!(nodes[0].is_active(route, 0));
+    let stats = nodes[0].statistics_snapshot(WALL, 0);
+    assert_eq!(
+        stats.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],
+        0
+    );
+    assert_eq!(
+        stats.counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()

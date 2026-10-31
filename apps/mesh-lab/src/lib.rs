@@ -994,18 +994,6 @@ impl Node {
         {
             return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
         }
-        if n.dynamic
-            && !n
-                .validated
-                .contains_key(&(endpoint.socket, endpoint.address))
-        {
-            // The first proof of a tuple of a discovered (not operator-configured) Neighbor: a
-            // lookup result really answered the Cookie/signature chain for its trusted seed.
-            self.telemetry.add(
-                crate::telemetry::Counter::DiscoveryCandidatesAuthenticated,
-                1,
-            );
-        }
         *deadline = (*deadline).max(until);
         n.validated
             .insert((endpoint.socket, endpoint.address), until);
@@ -1522,6 +1510,8 @@ impl Node {
             return Err(error);
         }
         let until = now.saturating_add(60_000);
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        self.discovery_forget_transport(challenge.peer, Some(socket));
         let previous = self
             .rebind_selected
             .insert((challenge.peer, challenge.socket), challenge.remote_addr);
@@ -2798,6 +2788,8 @@ impl Node {
     }
     /// One failed tuple must not retire the other family's Hop/Session or validated tuple.
     fn withdraw_endpoint(&mut self, peer: NodeId, endpoint: Endpoint, now: u64) {
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        self.discovery_forget_transport(peer, Some(endpoint.socket));
         if let Some(neighbor) = self.neighbors.get_mut(&peer) {
             neighbor
                 .validated
@@ -2821,6 +2813,8 @@ impl Node {
     }
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        self.discovery_forget_transport(peer, None);
         self.paths.observe_time(wall, now / 1000);
         self.tcp.retain(|_, (owner, _)| *owner != peer);
         self.policy.live_neighbors.remove(&peer);
@@ -3062,9 +3056,14 @@ impl Node {
                 Ok(frames) => {
                     for mut frame in frames {
                         self.stats.tcp_received_frames += 1;
-                        if let Err(error) =
-                            self.datagram_at(key.0, key.1, &mut frame, wall, now, true)
-                        {
+                        if let Err(error) = self.datagram_at_from(
+                            key.0,
+                            key.1,
+                            &mut frame,
+                            wall,
+                            now,
+                            (true, Some(kind)),
+                        ) {
                             self.record_drop(error);
                         }
                     }
@@ -3113,13 +3112,20 @@ impl Node {
                     self.telemetry.record_drop("UNEXPECTED_TCP_CARRIER");
                     continue;
                 }
-                if let Err(error) = self.datagram_at(
+                if let Err(error) = self.datagram_at_from(
                     socket_index,
                     address,
                     &mut buffer[..n],
                     wall,
                     now,
-                    !self.trusted_sockets.contains(&socket_index),
+                    (
+                        !self.trusted_sockets.contains(&socket_index),
+                        Some(if address.is_ipv6() {
+                            TransportKind::Udp6
+                        } else {
+                            TransportKind::Udp4
+                        }),
+                    ),
                 ) {
                     self.record_drop(error);
                 }
@@ -3200,6 +3206,28 @@ impl Node {
         now: u64,
         require_hop_auth: bool,
     ) -> Result<()> {
+        // Injection and logical-frame delivery do not prove the physical arrival transport.
+        self.datagram_at_from(
+            socket_index,
+            address,
+            bytes,
+            wall,
+            now,
+            (require_hop_auth, None),
+        )
+    }
+
+    fn datagram_at_from(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        context: (bool, Option<TransportKind>),
+    ) -> Result<()> {
+        let (require_hop_auth, transport) = context;
+        let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let arrival = Endpoint {
             address,
@@ -3760,7 +3788,8 @@ impl Node {
                         }
                     }
                 }
-                let result = self.control_at(&envelope, peer, arrival, bytes, wall, now);
+                let result =
+                    self.control_at(&envelope, peer, (arrival, udp_arrival), bytes, wall, now);
                 match result {
                     Ok(packets) => outputs.extend(packets),
                     Err(error) => {
@@ -3843,17 +3872,18 @@ impl Node {
         now: u64,
     ) -> Result<Vec<Datagram>> {
         let endpoint = self.udp_endpoint(ingress, address)?;
-        self.control_at(e, ingress, endpoint, raw, wall, now)
+        self.control_at(e, ingress, (endpoint, false), raw, wall, now)
     }
     fn control_at(
         &mut self,
         e: &Envelope,
         ingress: NodeId,
-        endpoint: Endpoint,
+        arrival: (Endpoint, bool),
         raw: &[u8],
         wall: u64,
         now: u64,
     ) -> Result<Vec<Datagram>> {
+        let (endpoint, udp_arrival) = arrival;
         let address = endpoint.address;
         match &e.payload {
             #[cfg(target_os = "linux")]
@@ -4078,7 +4108,7 @@ impl Node {
                     }
                     return self.effects(vec![Effect::Forward { next }], Some(raw), wall, now);
                 }
-                self.signal_at(e, wall, now, Some(endpoint))
+                self.signal_at(e, wall, now, (Some(endpoint), udp_arrival))
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
@@ -4108,6 +4138,35 @@ impl Node {
                     self.telemetry
                         .add(crate::telemetry::Counter::DirectSuccess, 1);
                 }
+                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                if let Some(path) = established
+                    && let Ok(route) = self.paths.route(path, now / 1000)
+                    && route.next == ingress
+                    && self
+                        .trust
+                        .member(&self.id())
+                        .is_ok_and(|member| member.data)
+                    && self
+                        .trust
+                        .member(&route.peer)
+                        .is_ok_and(|member| member.data)
+                    && self
+                        .trust
+                        .member(&route.next)
+                        .is_ok_and(|member| route.next == route.peer || member.relay)
+                    && self.sessions.contains_key(&(route.peer, route.epoch))
+                    && let IngressMode::HopAuth { epoch } = route.mode
+                    && self.discovery_path_proven(
+                        ingress,
+                        (endpoint.socket, endpoint.address),
+                        epoch,
+                        udp_arrival,
+                        now,
+                    )
+                {
+                    self.telemetry
+                        .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
+                }
                 self.effects(effects, Some(raw), wall, now)
             }
             Payload::Error { .. } => Ok(Vec::new()),
@@ -4116,15 +4175,18 @@ impl Node {
     }
     #[cfg(test)]
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
-        self.signal_at(e, wall, now, None)
+        self.signal_at(e, wall, now, (None, false))
     }
     fn signal_at(
         &mut self,
         e: &Envelope,
         wall: u64,
         now: u64,
-        address: Option<Endpoint>,
+        arrival: (Option<Endpoint>, bool),
     ) -> Result<Vec<Datagram>> {
+        let (address, udp_arrival) = arrival;
+        #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+        let _ = udp_arrival;
         match &e.payload {
             Payload::Signal {
                 mode,
@@ -4465,6 +4527,8 @@ impl Node {
                     Vec::new()
                 };
                 let h = self.handshakes.remove(id).expect("checked handshake");
+                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                let address_arrival = address;
                 if publish_route {
                     self.routes.insert(e.origin, e.origin);
                 }
@@ -4481,17 +4545,18 @@ impl Node {
                         if h.initiator
                             && let Some(address) = h.address
                         {
-                            self.discovery_neighbor_finished(h.peer, address, *id, false, now);
-                        }
-                        if self
-                            .neighbors
-                            .get(&e.origin)
-                            .is_some_and(|neighbor| neighbor.dynamic)
-                        {
-                            // The discovered address produced an installed Hop epoch, so the
-                            // candidate is a real path now instead of an untrusted tuple.
-                            self.telemetry
-                                .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
+                            self.discovery_neighbor_ready(
+                                h.peer,
+                                (h.socket, address),
+                                *id,
+                                *epoch,
+                                (
+                                    address_arrival
+                                        .map(|endpoint| (endpoint.socket, endpoint.address)),
+                                    udp_arrival,
+                                ),
+                                now,
+                            );
                         }
                         // A retired Hop epoch cannot authorize a candidate or a cached probe, but
                         // the new key never re-validates an endpoint: reachability stays proven by
@@ -4588,8 +4653,10 @@ impl Node {
                 self.discovery_neighbor_finished(h.peer, address, id, true, now);
             }
             // One half-open dial that reached its own deadline instead of a mutual READY.
-            self.telemetry
-                .add(crate::telemetry::Counter::DialTimeouts, 1);
+            if h.initiator {
+                self.telemetry
+                    .add(crate::telemetry::Counter::DialTimeouts, 1);
+            }
             if h.mode == Mode::EndToEnd
                 && let Some(epoch) = h.expected_epoch
             {
@@ -4606,6 +4673,8 @@ impl Node {
                 .collect();
             for (peer, socket, address, message) in failed {
                 self.pending.remove(&message);
+                #[cfg(feature = "connectivity-dht")]
+                self.discovery_forget_transport(peer, Some(socket));
                 if let Some(n) = self.neighbors.get_mut(&peer) {
                     n.validated.remove(&(socket, address));
                     if !n

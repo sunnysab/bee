@@ -45,8 +45,11 @@ pub enum Counter {
     DhtAnnounceAttempts,
     DhtAnnounceSuccess,
     DhtBootstrapFailures,
+    /// Node-refused selected discovery pairs, not all filtered raw addresses or cooldowns.
     DiscoveryCandidatesRejected,
+    /// This Node's exact discovery-origin NeighborAuth attempts that reached mutual READY.
     DiscoveryCandidatesAuthenticated,
+    /// Source Path READY received via its discovery-authenticated UDP4 first hop; not DATA use.
     CandidateToPathSuccess,
     /// A source-side READY made a single-hop path usable.
     DirectSuccess,
@@ -54,6 +57,7 @@ pub enum Counter {
     RelayFallback,
     /// The flow's active path moved to a different hop sequence, whatever the reason.
     PathSwitches,
+    /// Initiator half-open handshakes that reached their deadline.
     DialTimeouts,
     /// Calls to the Node mapping enable API, including refused calls.
     PortMappingEnableAttempts,

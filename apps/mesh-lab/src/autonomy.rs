@@ -1464,7 +1464,7 @@ pub(crate) mod tests {
             },
         };
         assert!(matches!(
-            lab.nodes[1].control_at(&e, peer, endpoint, &[], WALL + 1, 1500),
+            lab.nodes[1].control_at(&e, peer, (endpoint, false), &[], WALL + 1, 1500),
             Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"))
         ));
     }

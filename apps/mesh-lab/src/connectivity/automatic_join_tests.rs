@@ -194,6 +194,15 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(nodes[0].port_mapping_observation().is_none());
     assert!(nodes[0].session_epoch(b_id).is_none());
     assert_eq!(nodes[0].paths.path_count(), 0);
+    let counters = nodes[0].statistics_snapshot(WALL, 0);
+    assert_eq!(
+        counters.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],
+        1
+    );
+    assert_eq!(
+        counters.counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        0
+    );
 
     session(&mut nodes, 0, 1, 0)?;
     let epoch = nodes[0]
@@ -204,6 +213,17 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let new_e2e_ready_sessions =
         usize::from(session_before.is_none() && nodes[0].session_epoch(b_id).is_some());
     let route = path(&mut nodes, &[0, 1], 0)?;
+    assert_eq!(
+        nodes[0].statistics_snapshot(WALL, 0).counters
+            [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        1
+    );
+    pump(&mut nodes, 0)?;
+    assert_eq!(
+        nodes[0].statistics_snapshot(WALL, 0).counters
+            [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        1
+    );
     let transport = nodes[0].path_transport(route, false, 0)?;
     assert_eq!(transport.remote_addr, SocketAddr::V4(mesh));
     assert_eq!(transport.hop_epoch, hop);

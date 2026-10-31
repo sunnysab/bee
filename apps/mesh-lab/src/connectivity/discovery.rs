@@ -528,6 +528,9 @@ enum Command {
 pub(super) struct Attempt {
     pub(super) count: u8,
     pub(super) inflight: Option<(PathId, u64)>,
+    pub(super) inflight_socket: Option<usize>,
+    /// Current generation and exact authenticated first-hop socket/epoch; the address is the key.
+    pub(super) authenticated: Option<(u64, usize, mesh_core::EpochId, u64)>,
     pub(super) failure: Option<(u64, u64)>,
 }
 
@@ -559,6 +562,8 @@ impl Admission {
     fn started(&mut self, peer: NodeId, address: SocketAddrV4, id: PathId, generation: u64) {
         if let Some(entry) = self.attempts.get_mut(&(peer, address)) {
             entry.inflight = Some((id, generation));
+            entry.inflight_socket = None;
+            entry.authenticated = None;
         }
     }
 
@@ -579,6 +584,7 @@ impl Admission {
             return;
         }
         entry.inflight = None;
+        entry.inflight_socket = None;
         entry.failure = timed_out.then_some((generation, now.saturating_add(FAILURE_BACKOFF_MS)));
     }
 
@@ -1063,10 +1069,30 @@ impl Discovery {
         self.allowed.load(Ordering::Acquire)
     }
 
+    /// Fail closed if the worker has ended or its completion state cannot be inspected.
+    fn provenance_current(&self) -> bool {
+        if !self.is_allowed() || self.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(worker) = self.completion.worker.try_lock() else {
+            return false;
+        };
+        #[cfg(test)]
+        if self.completion.manual {
+            return true;
+        }
+        worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
     /// Policy withdrew: hints of this generation are void and the running lookup is interrupted.
     fn withdraw(&mut self) {
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        for attempt in self.admission.attempts.values_mut() {
+            attempt.inflight = None;
+            attempt.inflight_socket = None;
+            attempt.authenticated = None;
+        }
         // The worker voids the approval by generation; this mirror owns nothing any more either.
         self.revoke();
         self.request_stop();
@@ -2428,6 +2454,23 @@ impl Node {
                         });
                     if !current {
                         attempt.inflight = None;
+                        attempt.inflight_socket = None;
+                    }
+                }
+                if let Some((authenticated_generation, socket, epoch, until)) =
+                    attempt.authenticated
+                {
+                    let valid = authenticated_generation == generation
+                        && until > now
+                        && self.neighbor_epoch(*peer) == Some(epoch)
+                        && self.neighbors.get(peer).is_some_and(|neighbor| {
+                            neighbor
+                                .validated
+                                .get(&(socket, SocketAddr::V4(*address)))
+                                .is_some_and(|until| *until > now)
+                        });
+                    if !valid {
+                        attempt.authenticated = None;
                     }
                 }
             }
@@ -2485,7 +2528,24 @@ impl Node {
                                     Ok(id) => {
                                         let generation =
                                             discovery.generation.load(Ordering::Acquire);
-                                        discovery.admission.started(seed, address, id, generation);
+                                        if let Some(handshake) = self.handshakes.get(&id)
+                                            && handshake.initiator
+                                            && handshake.mode
+                                                == mesh_core::session::Mode::NeighborAuth
+                                            && handshake.peer == seed
+                                            && handshake.address == Some(SocketAddr::V4(address))
+                                        {
+                                            discovery
+                                                .admission
+                                                .started(seed, address, id, generation);
+                                            if let Some(attempt) = discovery
+                                                .admission
+                                                .attempts
+                                                .get_mut(&(seed, address))
+                                            {
+                                                attempt.inflight_socket = Some(handshake.socket);
+                                            }
+                                        }
                                     }
                                     Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
                                     | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
@@ -2539,6 +2599,122 @@ impl Node {
         discovery
             .admission
             .finished(peer, address, id, generation, timed_out, now);
+    }
+
+    /// Account for READY only when the actual arrival matches the exact discovery dial.
+    pub(crate) fn discovery_neighbor_ready(
+        &mut self,
+        peer: NodeId,
+        endpoint: (usize, SocketAddr),
+        id: PathId,
+        epoch: mesh_core::EpochId,
+        arrival: (Option<(usize, SocketAddr)>, bool),
+        now: u64,
+    ) {
+        if !self.discovery_permitted(now) {
+            return;
+        }
+        let validated_until = self
+            .neighbors
+            .get(&peer)
+            .and_then(|neighbor| neighbor.validated.get(&endpoint))
+            .copied()
+            .filter(|until| *until > now);
+        let Some(discovery) = self.discovery.as_mut() else {
+            return;
+        };
+        if !discovery.provenance_current() {
+            return;
+        }
+        let SocketAddr::V4(address) = endpoint.1 else {
+            return;
+        };
+        let generation = discovery.generation.load(Ordering::Acquire);
+        let Some(attempt) = discovery.admission.attempts.get_mut(&(peer, address)) else {
+            return;
+        };
+        if attempt.inflight != Some((id, generation)) {
+            return;
+        }
+        let (arrival, udp_arrival) = arrival;
+        let authenticated =
+            udp_arrival && attempt.inflight_socket == Some(endpoint.0) && arrival == Some(endpoint);
+        attempt.inflight = None;
+        attempt.inflight_socket = None;
+        attempt.failure = None;
+        if authenticated {
+            attempt.authenticated =
+                validated_until.map(|until| (generation, endpoint.0, epoch, until));
+            self.telemetry.add(
+                crate::telemetry::Counter::DiscoveryCandidatesAuthenticated,
+                1,
+            );
+        }
+    }
+
+    /// READY actually arrived over the live UDP tuple authenticated by discovery.
+    pub(crate) fn discovery_path_proven(
+        &self,
+        peer: NodeId,
+        endpoint: (usize, SocketAddr),
+        epoch: mesh_core::EpochId,
+        udp_arrival: bool,
+        now: u64,
+    ) -> bool {
+        if !udp_arrival
+            || !self.discovery_permitted(now)
+            || self.neighbor_epoch(peer) != Some(epoch)
+            || !self.hop_keys.contains_key(&(peer, epoch))
+            || !self
+                .sockets
+                .get(endpoint.0)
+                .and_then(|socket| socket.local_addr().ok())
+                .is_some_and(|address| address.is_ipv4())
+            || !self
+                .neighbors
+                .get(&peer)
+                .and_then(|neighbor| neighbor.validated.get(&endpoint))
+                .is_some_and(|until| *until > now)
+        {
+            return false;
+        }
+        let Some(discovery) = self.discovery.as_ref() else {
+            return false;
+        };
+        if !discovery.provenance_current() {
+            return false;
+        }
+        let SocketAddr::V4(address) = endpoint.1 else {
+            return false;
+        };
+        let generation = discovery.generation.load(Ordering::Acquire);
+        discovery
+            .admission
+            .attempts
+            .get(&(peer, address))
+            .and_then(|attempt| attempt.authenticated)
+            .is_some_and(|(owner_generation, socket, owner_epoch, until)| {
+                owner_generation == generation
+                    && socket == endpoint.0
+                    && owner_epoch == epoch
+                    && until > now
+            })
+    }
+
+    /// Tuple or hop withdrawal invalidates the provenance, never a Neighbor or Path itself.
+    pub(crate) fn discovery_forget_transport(&mut self, peer: NodeId, socket: Option<usize>) {
+        let Some(discovery) = self.discovery.as_mut() else {
+            return;
+        };
+        for ((owner, _), attempt) in &mut discovery.admission.attempts {
+            if *owner == peer
+                && attempt.authenticated.is_some_and(|(_, old_socket, _, _)| {
+                    socket.is_none_or(|socket| socket == old_socket)
+                })
+            {
+                attempt.authenticated = None;
+            }
+        }
     }
 
     fn discovery_local_v4(&self) -> Result<Ipv4Addr> {
@@ -3482,6 +3658,280 @@ mod wait_tests {
         assert!(nodes[0].neighbor_epoch(b_id).is_some());
         let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(b_id, b_addr)];
         assert!(entry.inflight.is_none() && entry.failure.is_none());
+        let stats = nodes[0].statistics_snapshot(WALL, 0);
+        assert_eq!(
+            stats.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],
+            1
+        );
+        assert_eq!(
+            stats.counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
+            0
+        );
+        session(&mut nodes, 0, 1, 0)?;
+        let route = path(&mut nodes, &[0, 1], 0)?;
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).counters
+                [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+            1
+        );
+        let transport = nodes[0].path_transport(route, false, 0)?;
+        let peer = transport.next_hop;
+        let endpoint = (transport.socket, transport.remote_addr);
+        let epoch = transport.hop_epoch;
+        assert!(nodes[0].discovery_path_proven(peer, endpoint, epoch, true, 0));
+        assert!(!nodes[0].discovery_path_proven(
+            peer,
+            (
+                endpoint.0,
+                SocketAddr::from(([127, 0, 0, 2], b_addr.port()))
+            ),
+            epoch,
+            true,
+            0
+        ));
+        assert!(!nodes[0].discovery_path_proven(
+            peer,
+            (endpoint.0 + 1, endpoint.1),
+            epoch,
+            true,
+            0
+        ));
+        assert!(!nodes[0].discovery_path_proven(peer, endpoint, [0; 16], true, 0));
+        assert!(!nodes[0].discovery_path_proven(peer, endpoint, epoch, false, 0));
+        assert!(!nodes[0].discovery_path_proven(peer, endpoint, epoch, true, 60_000));
+        nodes[0]
+            .discovery
+            .as_ref()
+            .unwrap()
+            .generation
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(!nodes[0].discovery_path_proven(peer, endpoint, epoch, true, 0));
+        nodes[0].mark_down(b_id, WALL, 1);
+        assert!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(b_id, b_addr)]
+                .authenticated
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
+        use crate::telemetry::Counter;
+        use mesh_core::control::Payload;
+
+        // The real signed READY is produced by the peer; the ingress tuple/carrier is varied at
+        // the private dispatch seam to model independently validated alternate transports.
+        for case in 0..4 {
+            let (a, b) = (Identity::generate()?, Identity::generate()?);
+            let (a_id, b_id) = (a.id(), b.id());
+            let mut trust = Trust::new(network_id(&a.public()));
+            trust.add(a.public(), true, true);
+            trust.add(b.public(), true, true);
+            let mut nodes = vec![
+                Node::bind(
+                    a,
+                    trust.clone(),
+                    &[
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 0)),
+                    ],
+                )?,
+                Node::bind(b, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?,
+            ];
+            let a_addr = nodes[0].addresses()?[0];
+            let SocketAddr::V4(b_addr) = nodes[1].addresses()?[0] else {
+                unreachable!()
+            };
+            nodes[1].add_peer(a_id, vec![a_addr])?;
+            let (mut discovery, _worker) = diagnostic_fixture();
+            discovery.seeds = vec![b_id];
+            *lock(&discovery.results) = Some(Snapshot {
+                sequence: 1,
+                generation: 1,
+                hints: vec![b_addr],
+                ..Snapshot::default()
+            });
+            nodes[0].discovery = Some(discovery);
+            nodes[0].discovery_tick(WALL, 0)?;
+            pump(&mut nodes, 0)?;
+            assert!(nodes[0].neighbor_epoch(b_id).is_some());
+            session(&mut nodes, 0, 1, 0)?;
+
+            let alternate4 = SocketAddr::from(([127, 0, 0, 2], b_addr.port()));
+            let alternate6 = SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], b_addr.port()));
+            let neighbor = nodes[0].neighbors.get_mut(&b_id).unwrap();
+            neighbor.endpoints.insert(alternate4, 60_000);
+            neighbor.validated.insert((0, alternate4), 60_000);
+            neighbor.endpoints.insert(alternate6, 60_000);
+            neighbor.validated.insert((1, alternate6), 60_000);
+
+            let path = nodes[0].install(vec![a_id, b_id], 60, WALL, 0)?;
+            let mut buffer = [0u8; 65536];
+            let mut ready = None;
+            // Drive the real Request/Grant/Commit exchange without letting source poll consume READY.
+            for _ in 0..16 {
+                nodes[1].poll(WALL, 0)?;
+                for _ in 0..128 {
+                    match nodes[0].sockets[0].recv_from(&mut buffer) {
+                        Ok((size, address)) => {
+                            let bytes = &buffer[..size];
+                            if let Ok(frame) =
+                                mesh_wire::envelope::SignedFrame::decode(bytes, crate::UDP_MAX)
+                                && matches!(Payload::decode(frame.header.message_type, frame.payload),
+                                    Ok(Payload::Ready { path: id, .. }) if id == path)
+                            {
+                                assert_eq!(address, SocketAddr::V4(b_addr));
+                                ready = Some(bytes.to_vec());
+                                break;
+                            }
+                            let require_hop_auth = !nodes[0].trusted_sockets.contains(&0);
+                            if let Err(error) = nodes[0].datagram_at_from(
+                                0,
+                                address,
+                                &mut buffer[..size],
+                                WALL,
+                                0,
+                                (require_hop_auth, Some(crate::TransportKind::Udp4)),
+                            ) {
+                                nodes[0].record_drop(error);
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if ready.is_some() {
+                    break;
+                }
+            }
+            let mut ready = ready.expect("peer must send Path READY");
+            let (socket, address, transport) = match case {
+                0 => (0, SocketAddr::V4(b_addr), crate::TransportKind::Udp4),
+                1 => (0, alternate4, crate::TransportKind::Udp4),
+                2 => (1, alternate6, crate::TransportKind::Udp6),
+                _ => (0, SocketAddr::V4(b_addr), crate::TransportKind::Tcp4),
+            };
+            let duplicate = ready.clone();
+            nodes[0].datagram_at_from(
+                socket,
+                address,
+                &mut ready,
+                WALL,
+                0,
+                (true, Some(transport)),
+            )?;
+            assert!(nodes[0].is_active(path, 0));
+            assert_eq!(
+                nodes[0].path_transport(path, false, 0)?.remote_addr,
+                SocketAddr::V4(b_addr)
+            );
+            assert_eq!(
+                nodes[0].statistics_snapshot(WALL, 0).counters
+                    [Counter::CandidateToPathSuccess as usize],
+                u64::from(case == 0)
+            );
+            let mut duplicate = duplicate;
+            let _ = nodes[0].datagram_at_from(
+                socket,
+                address,
+                &mut duplicate,
+                WALL,
+                0,
+                (true, Some(transport)),
+            );
+            assert_eq!(
+                nodes[0].statistics_snapshot(WALL, 0).counters
+                    [Counter::CandidateToPathSuccess as usize],
+                u64::from(case == 0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ready_attribution_requires_the_exact_live_pair_generation_and_arrival() -> Result<()> {
+        use crate::telemetry::Counter;
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let address: SocketAddrV4 = "127.0.0.9:4000".parse().unwrap();
+        let endpoint = (0, SocketAddr::V4(address));
+        let id = [7; 16];
+        let epoch = [8; 16];
+        for case in 0..8 {
+            let (mut discovery, _worker) = diagnostic_fixture();
+            let batch = Snapshot {
+                sequence: 1,
+                generation: 1,
+                hints: vec![address],
+                ..Snapshot::default()
+            };
+            assert_eq!(
+                discovery.admission.poll(&batch, &[peer], 1, 0),
+                vec![(peer, address)]
+            );
+            discovery.admission.started(peer, address, id, 1);
+            discovery
+                .admission
+                .attempts
+                .get_mut(&(peer, address))
+                .unwrap()
+                .inflight_socket = Some(0);
+            if case == 5 {
+                discovery.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            if case == 6 {
+                discovery.withdraw();
+            }
+            nodes[0].discovery = Some(discovery);
+            let actual_peer = if case == 1 { [99; 32] } else { peer };
+            let target = if case == 2 {
+                (endpoint.0, SocketAddr::from(([127, 0, 0, 8], 4000)))
+            } else if case == 3 {
+                (1, endpoint.1)
+            } else {
+                endpoint
+            };
+            let arrival = if case == 4 { None } else { Some(endpoint) };
+            nodes[0].discovery_neighbor_ready(
+                actual_peer,
+                target,
+                if case == 0 { [6; 16] } else { id },
+                epoch,
+                (arrival, case != 7),
+                0,
+            );
+            assert_eq!(
+                nodes[0].statistics_snapshot(WALL, 0).counters
+                    [Counter::DiscoveryCandidatesAuthenticated as usize],
+                0
+            );
+            drop(nodes[0].discovery.take());
+        }
+        let (mut discovery, _worker) = diagnostic_fixture();
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        };
+        discovery.admission.poll(&batch, &[peer], 1, 0);
+        discovery.admission.started(peer, address, id, 1);
+        discovery
+            .admission
+            .attempts
+            .get_mut(&(peer, address))
+            .unwrap()
+            .inflight_socket = Some(0);
+        nodes[0].discovery = Some(discovery);
+        nodes[0].discovery_neighbor_ready(peer, endpoint, id, epoch, (Some(endpoint), true), 0);
+        nodes[0].discovery_neighbor_ready(peer, endpoint, id, epoch, (Some(endpoint), true), 0);
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, 0).counters
+                [Counter::DiscoveryCandidatesAuthenticated as usize],
+            1
+        );
         Ok(())
     }
 
@@ -3568,6 +4018,36 @@ mod wait_tests {
             nodes[1]
                 .receive_ip()
                 .is_some_and(|received| received.packet == packet)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_metric_distinguishes_responder_and_initiator_half_open() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = silent.local_addr()?;
+        let id = nodes[0].begin_discovered_neighbor(peer, address, WALL, 0)?;
+        // This is a role-classification unit, not a simulated remote handshake result.
+        let handshake = nodes[0].handshakes.get_mut(&id).unwrap();
+        handshake.initiator = false;
+        let expires = handshake.expires;
+        nodes[0].maintain(WALL + expires / 1000, expires)?;
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, expires).counters
+                [crate::telemetry::Counter::DialTimeouts as usize],
+            0
+        );
+        let now = expires + 1;
+        let id = nodes[0].begin_discovered_neighbor(peer, address, WALL, now)?;
+        let expires = nodes[0].handshakes[&id].expires;
+        nodes[0].maintain(WALL + expires / 1000, expires)?;
+        assert_eq!(
+            nodes[0].statistics_snapshot(WALL, expires).counters
+                [crate::telemetry::Counter::DialTimeouts as usize],
+            1
         );
         Ok(())
     }
