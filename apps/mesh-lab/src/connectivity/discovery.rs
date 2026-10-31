@@ -395,6 +395,47 @@ pub(crate) struct AnnouncementWindow {
     expires: Instant,
 }
 
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TestApproval {
+    generation: u64,
+    epoch: u64,
+    pub(super) external: SocketAddrV4,
+}
+
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[derive(Clone)]
+pub(super) struct TestCycleHandle {
+    worker: Arc<()>,
+    id: u64,
+    approval: Option<TestApproval>,
+    binding: Option<BindingFence>,
+    expires: Option<u64>,
+    generation: u64,
+    epoch: u64,
+    approved: Option<(u64, SocketAddrV4, u64)>,
+    queued: bool,
+}
+
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TestAnnounceOutcome {
+    Succeeded,
+    Failed(String),
+    Refused(&'static str),
+    NotAttempted,
+    Stale,
+    WorkerStopped,
+}
+
+#[cfg(all(test, feature = "connectivity-mapping"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TestAnnounceResult {
+    id: u64,
+    approval: Option<TestApproval>,
+    outcome: TestAnnounceOutcome,
+}
+
 enum Command {
     Stop,
     Rotate(u64),
@@ -406,6 +447,8 @@ enum Command {
     /// Test-only: run one cycle instead of waiting out the production period.
     #[cfg(all(test, feature = "connectivity-mapping"))]
     Cycle,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    TrackedCycle(u64),
 }
 
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
@@ -564,6 +607,16 @@ pub(crate) struct Discovery {
     /// Generation and sequence already diagnosed; never count one failure on every poll.
     reported: Option<(u64, u64)>,
     completion: Arc<Completion>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_announce: Arc<Mutex<Option<TestAnnounceResult>>>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_next_id: u64,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_worker: Arc<()>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_pending: Option<u64>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_binding: Option<BindingFence>,
 }
 
 /// Result the worker publishes as its very last action, before the task ends.
@@ -773,6 +826,8 @@ impl Discovery {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Outcome::default());
         let started = Instant::now();
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        let test_announce = Arc::new(Mutex::new(None));
         let worker = Worker {
             secret: config.secret,
             network,
@@ -798,6 +853,12 @@ impl Discovery {
             telemetry,
             #[cfg(all(test, feature = "connectivity-mapping"))]
             forced: false,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_announce: Arc::clone(&test_announce),
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_cycle_id: None,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_cycle_result: None,
             #[cfg(test)]
             empty_result_barrier: None,
         };
@@ -823,6 +884,16 @@ impl Discovery {
             started,
             reported: None,
             completion,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_announce,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_next_id: 0,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_worker: Arc::new(()),
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_pending: None,
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            test_binding: None,
         }
     }
 
@@ -931,6 +1002,10 @@ impl Discovery {
             self.queued = false;
         }
         if !self.queued {
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            {
+                self.test_binding = candidate.binding.clone();
+            }
             self.queued = self
                 .control
                 .try_send(Command::Approve(Approval {
@@ -1048,20 +1123,33 @@ impl Discovery {
     /// Offer the approval a mapping answer would produce. `generation` is explicit so a stale one
     /// can be exercised; the worker starts at generation 1. The binding here is synthetic too:
     /// production Node/kernel fixtures must capture the real SDK reader instead.
-    fn test_approve(&mut self, external: SocketAddrV4, generation: Option<u64>, lease_ms: u64) {
+    fn test_approve(
+        &mut self,
+        external: SocketAddrV4,
+        generation: Option<u64>,
+        lease_ms: u64,
+    ) -> Result<()> {
         let generation = generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
         let expires = self.worker_clock().unwrap_or(0).saturating_add(lease_ms);
         self.permit_epoch.fetch_add(1, Ordering::AcqRel);
         let epoch = self.permit_epoch.load(Ordering::Acquire);
         self.approved = Some((generation, external, expires));
+        self.queued = false;
+        self.test_binding = Some(BindingFence::synthetic());
+        self.control
+            .try_send(Command::Approve(Approval {
+                generation,
+                epoch,
+                external,
+                expires,
+                binding: self.test_binding.clone(),
+            }))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
+                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+            })?;
         self.queued = true;
-        let _ = self.control.try_send(Command::Approve(Approval {
-            generation,
-            epoch,
-            external,
-            expires,
-            binding: Some(BindingFence::synthetic()),
-        }));
+        Ok(())
     }
 
     /// Withdraw the approval through the same command the Node sends.
@@ -1072,6 +1160,117 @@ impl Discovery {
     /// Run one cycle instead of waiting out the production period.
     pub(super) fn test_cycle(&self) {
         let _ = self.control.try_send(Command::Cycle);
+    }
+
+    /// Capture only an approval successfully queued for this worker.
+    pub(super) fn test_approval(&self) -> Option<TestApproval> {
+        let (generation, external, _) = self.approved.filter(|_| self.queued)?;
+        (generation == self.generation.load(Ordering::Acquire)).then_some(TestApproval {
+            generation,
+            epoch: self.permit_epoch.load(Ordering::Acquire),
+            external,
+        })
+    }
+
+    /// Request one separately identified cycle; at most one may be outstanding.
+    pub(super) fn test_tracked_cycle(&mut self) -> Result<TestCycleHandle> {
+        if self.test_pending.is_some() {
+            return Err(Error::Invalid("DISCOVERY_TEST_CYCLE_PENDING"));
+        }
+        let id = self
+            .test_next_id
+            .checked_add(1)
+            .ok_or(Error::Invalid("DISCOVERY_TEST_ID_EXHAUSTED"))?;
+        self.control
+            .try_send(Command::TrackedCycle(id))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
+                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+            })?;
+        self.test_next_id = id;
+        self.test_pending = Some(id);
+        Ok(TestCycleHandle {
+            worker: Arc::clone(&self.test_worker),
+            id,
+            approval: self.test_approval(),
+            binding: self.test_binding.clone(),
+            expires: self.approved.map(|(_, _, expires)| expires),
+            generation: self.generation.load(Ordering::Acquire),
+            epoch: self.permit_epoch.load(Ordering::Acquire),
+            approved: self.approved,
+            queued: self.queued,
+        })
+    }
+
+    /// Consume a completed result independently of whether its approval is still valid.
+    pub(super) fn test_announce_result(
+        &mut self,
+        handle: TestCycleHandle,
+        approval: TestApproval,
+    ) -> Option<TestAnnounceOutcome> {
+        if !Arc::ptr_eq(&self.test_worker, &handle.worker) || self.test_pending != Some(handle.id) {
+            return None;
+        }
+        let slot = self.test_announce.try_lock().ok()?;
+        let result = match slot.as_ref().filter(|result| result.id == handle.id) {
+            Some(result) => result.clone(),
+            None if self
+                .completion
+                .worker
+                .try_lock()
+                .ok()?
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished()) =>
+            {
+                self.test_pending = None;
+                return Some(TestAnnounceOutcome::WorkerStopped);
+            }
+            None => return None,
+        };
+        drop(slot);
+        self.test_pending = None;
+        if handle.approval.is_none() && result.outcome == TestAnnounceOutcome::NotAttempted {
+            if handle.generation != self.generation.load(Ordering::Acquire)
+                || handle.epoch != self.permit_epoch.load(Ordering::Acquire)
+                || handle.approved != self.approved
+                || handle.queued != self.queued
+                || self.test_approval() != handle.approval
+                || result.approval.is_some()
+            {
+                return Some(TestAnnounceOutcome::Stale);
+            }
+            return Some(TestAnnounceOutcome::NotAttempted);
+        }
+        if handle.approval != Some(approval)
+            || result.approval.is_some_and(|actual| actual != approval)
+            || self.test_approval() != Some(approval)
+            || handle
+                .expires
+                .is_none_or(|expires| self.now_for_test() >= expires)
+            || !handle.binding.as_ref().is_some_and(BindingFence::current)
+        {
+            return Some(TestAnnounceOutcome::Stale);
+        }
+        Some(result.outcome)
+    }
+
+    fn now_for_test(&self) -> u64 {
+        elapsed(self.started)
+    }
+
+    /// Discard only a completed request; an in-flight request retains its slot.
+    pub(super) fn test_cancel_cycle(&mut self, handle: TestCycleHandle) -> bool {
+        if !Arc::ptr_eq(&self.test_worker, &handle.worker) || self.test_pending != Some(handle.id) {
+            return false;
+        }
+        let Ok(slot) = self.test_announce.try_lock() else {
+            return false;
+        };
+        if !slot.as_ref().is_some_and(|result| result.id == handle.id) {
+            return false;
+        }
+        self.test_pending = None;
+        true
     }
 
     /// Safe fixture diagnostics only; busy reads remain errors, never a false WAN observation.
@@ -1170,6 +1369,12 @@ struct Worker {
     /// Test-only: run the next loop iteration as if the period had elapsed.
     #[cfg(all(test, feature = "connectivity-mapping"))]
     forced: bool,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_announce: Arc<Mutex<Option<TestAnnounceResult>>>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_cycle_id: Option<u64>,
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    test_cycle_result: Option<(TestApproval, TestAnnounceOutcome)>,
     #[cfg(test)]
     empty_result_barrier: Option<Arc<std::sync::Barrier>>,
 }
@@ -1190,6 +1395,8 @@ impl Worker {
         let clean = timed("worker.work", || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work())).unwrap_or(false)
         });
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        self.finish_test_cycle();
         let reaped = timed("worker.close", || self.close());
         let clean = clean && reaped;
         self.outcome.set(if clean {
@@ -1221,6 +1428,8 @@ impl Worker {
                 }
             }
             if !self.allowed.load(Ordering::Acquire) {
+                #[cfg(all(test, feature = "connectivity-mapping"))]
+                self.finish_test_cycle();
                 // Withdrawn policy: confirm the actor is gone, then park until it is allowed again.
                 if open {
                     open = false;
@@ -1260,6 +1469,8 @@ impl Worker {
                         open = true;
                     }
                     Err(_) => {
+                        #[cfg(all(test, feature = "connectivity-mapping"))]
+                        self.finish_test_cycle();
                         // A DHT actor that neither binds nor reaches a bootstrap router is one
                         // failed bootstrap round, reported and retried after `RETRY_MS`.
                         self.telemetry
@@ -1279,6 +1490,8 @@ impl Worker {
                 match DiscoverySecret::load(&self.secret, self.network) {
                     Ok(loaded) => secret = Some(loaded),
                     Err(_) => {
+                        #[cfg(all(test, feature = "connectivity-mapping"))]
+                        self.finish_test_cycle();
                         self.publish(Vec::new(), Some("DISCOVERY_SECRET_MISSING"));
                         match self.wait(RETRY_MS) {
                             Woke::Stop | Woke::Gone => return self.close(),
@@ -1334,12 +1547,31 @@ impl Worker {
         let generation = self.generation.load(Ordering::Acquire);
         let Some(key) = cycle_key(secret, self.cycles, self.now()) else {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_SECRET_UNPUBLISHED"));
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            self.finish_test_cycle();
             return;
         };
         self.cycles = self.cycles.wrapping_add(1);
         self.lookup(generation, key.bytes);
         // A completed empty lookup is diagnostic, not a transport failure or an announce veto.
         self.announce(secret, generation, key);
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        self.finish_test_cycle();
+    }
+
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    fn finish_test_cycle(&mut self) {
+        if let Some(id) = self.test_cycle_id.take() {
+            let (approval, outcome) = match self.test_cycle_result.take() {
+                Some((approval, outcome)) => (Some(approval), outcome),
+                None => (None, TestAnnounceOutcome::NotAttempted),
+            };
+            *lock(&self.test_announce) = Some(TestAnnounceResult {
+                id,
+                approval,
+                outcome,
+            });
+        }
     }
 
     /// One blocking lookup of `key`; the rotated-out key takes only its alternate cycle, so both
@@ -1453,6 +1685,12 @@ impl Worker {
         };
         #[cfg(feature = "connectivity-mapping")]
         let binding = approval.binding.clone();
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        let test_approval = TestApproval {
+            generation: approval.generation,
+            epoch: approval.epoch,
+            external: approval.external,
+        };
         let guard = Arc::new(move || {
             current.load(Ordering::Acquire) == approval.generation
                 && allowed.load(Ordering::Acquire)
@@ -1473,6 +1711,19 @@ impl Worker {
         self.telemetry
             .add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
         let outcome = backend.announce_guarded(key.bytes, approval.external, Some(guard));
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        if self.test_cycle_id.is_some() {
+            self.test_cycle_result = Some((
+                test_approval,
+                match &outcome {
+                    Ok(()) => TestAnnounceOutcome::Succeeded,
+                    Err(Error::Invalid(code @ ("DHT_WAN_MISMATCH" | "DHT_WAN_UNKNOWN"))) => {
+                        TestAnnounceOutcome::Refused(code)
+                    }
+                    Err(error) => TestAnnounceOutcome::Failed(error.to_string()),
+                },
+            ));
+        }
         if outcome.is_ok() {
             self.telemetry
                 .add(crate::telemetry::Counter::DhtAnnounceSuccess, 1);
@@ -1541,6 +1792,12 @@ impl Worker {
             }
             #[cfg(all(test, feature = "connectivity-mapping"))]
             Ok(Command::Cycle) => {
+                self.forced = true;
+                Woke::Timeout
+            }
+            #[cfg(all(test, feature = "connectivity-mapping"))]
+            Ok(Command::TrackedCycle(id)) => {
+                self.test_cycle_id = Some(id);
                 self.forced = true;
                 Woke::Timeout
             }
@@ -2042,6 +2299,8 @@ mod wait_tests {
         let started = Instant::now();
         let stop_requested = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Outcome::default());
+        #[cfg(feature = "connectivity-mapping")]
+        let test_announce = Arc::new(Mutex::new(None));
         let worker = Worker {
             secret: PathBuf::from("unused"),
             network: [0; 32],
@@ -2067,6 +2326,12 @@ mod wait_tests {
             telemetry: Arc::new(crate::telemetry::Registry::default()),
             #[cfg(feature = "connectivity-mapping")]
             forced: false,
+            #[cfg(feature = "connectivity-mapping")]
+            test_announce: Arc::clone(&test_announce),
+            #[cfg(feature = "connectivity-mapping")]
+            test_cycle_id: None,
+            #[cfg(feature = "connectivity-mapping")]
+            test_cycle_result: None,
             empty_result_barrier: None,
         };
         let discovery = Discovery {
@@ -2090,8 +2355,340 @@ mod wait_tests {
             started,
             reported: None,
             completion: Completion::done(),
+            #[cfg(feature = "connectivity-mapping")]
+            test_announce,
+            #[cfg(feature = "connectivity-mapping")]
+            test_next_id: 0,
+            #[cfg(feature = "connectivity-mapping")]
+            test_worker: Arc::new(()),
+            #[cfg(feature = "connectivity-mapping")]
+            test_pending: None,
+            #[cfg(feature = "connectivity-mapping")]
+            test_binding: Some(BindingFence::synthetic()),
         };
         (discovery, worker)
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn tracked_unattempted_and_stale_cycles_release_only_finished_slots() {
+        let (mut discovery, mut worker) = diagnostic_fixture();
+        let external = "127.0.0.1:4000".parse().expect("address");
+        let approval = TestApproval {
+            generation: 1,
+            epoch: 1,
+            external,
+        };
+        let handle = discovery.test_tracked_cycle().expect("queued");
+        assert!(!discovery.test_cancel_cycle(handle.clone()));
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        worker.finish_test_cycle();
+        assert_eq!(
+            discovery.test_announce_result(handle, approval),
+            Some(TestAnnounceOutcome::NotAttempted)
+        );
+
+        discovery.approved = Some((1, external, u64::MAX));
+        discovery.queued = true;
+        let approval = discovery.test_approval().expect("approval");
+        let handle = discovery.test_tracked_cycle().expect("queued");
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        worker.test_cycle_result = Some((approval, TestAnnounceOutcome::Succeeded));
+        worker.finish_test_cycle();
+        discovery.permit_epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            discovery.test_announce_result(handle, approval),
+            Some(TestAnnounceOutcome::Stale)
+        );
+        let next = discovery.test_tracked_cycle().expect("new request");
+        assert!(!discovery.test_cancel_cycle(next.clone()));
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        worker.finish_test_cycle();
+        assert!(discovery.test_cancel_cycle(next));
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn stopped_worker_releases_only_its_unconsumed_cycle() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for outcome in [Outcome::CLEAN, Outcome::DIRTY, Outcome::UNKNOWN] {
+            let (mut discovery, worker) = diagnostic_fixture();
+            let (mut other, _other_worker) = diagnostic_fixture();
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let task = runtime.spawn(async move {
+                let _ = blocked.await;
+                true
+            });
+            discovery.completion = Completion::new(Arc::new(Outcome::default()), task);
+            let approval = TestApproval {
+                generation: 1,
+                epoch: 1,
+                external: "127.0.0.1:4000".parse().expect("address"),
+            };
+            let handle = discovery.test_tracked_cycle().expect("queued");
+            let other_handle = other.test_tracked_cycle().expect("queued");
+            assert!(
+                matches!(worker.control.try_recv(), Ok(Command::TrackedCycle(id)) if id == handle.id)
+            );
+            assert_eq!(
+                discovery.test_announce_result(handle.clone(), approval),
+                None
+            );
+            assert_eq!(discovery.test_pending, Some(handle.id));
+            discovery.completion.outcome.set(outcome);
+            assert_eq!(
+                discovery.test_announce_result(handle.clone(), approval),
+                None
+            );
+            assert_eq!(discovery.test_pending, Some(handle.id));
+            assert_eq!(discovery.test_announce_result(other_handle, approval), None);
+            assert_eq!(discovery.test_pending, Some(handle.id));
+            let slot = Arc::clone(&discovery.test_announce);
+            let guard = lock(&slot);
+            assert_eq!(
+                discovery.test_announce_result(handle.clone(), approval),
+                None
+            );
+            assert_eq!(discovery.test_pending, Some(handle.id));
+            drop(guard);
+            let completion = Arc::clone(&discovery.completion);
+            let guard = completion.worker.try_lock().expect("worker lock");
+            assert_eq!(
+                discovery.test_announce_result(handle.clone(), approval),
+                None
+            );
+            drop(guard);
+            release.send(()).expect("release worker");
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if completion
+                            .worker
+                            .try_lock()
+                            .ok()
+                            .and_then(|slot| slot.as_ref().map(|task| task.is_finished()))
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("worker finished");
+            });
+            assert_eq!(
+                discovery.test_announce_result(handle, approval),
+                Some(TestAnnounceOutcome::WorkerStopped)
+            );
+            assert_eq!(discovery.test_pending, None);
+            assert!(discovery.test_tracked_cycle().is_ok());
+        }
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn unattempted_cycle_is_stale_after_authorization_changes() {
+        for change in 0..3 {
+            let (mut discovery, worker) = diagnostic_fixture();
+            let approval = TestApproval {
+                generation: 1,
+                epoch: 1,
+                external: "127.0.0.1:4000".parse().expect("address"),
+            };
+            let handle = discovery.test_tracked_cycle().expect("queued");
+            *lock(&worker.test_announce) = Some(TestAnnounceResult {
+                id: handle.id,
+                approval: None,
+                outcome: TestAnnounceOutcome::NotAttempted,
+            });
+            match change {
+                0 => {
+                    discovery.generation.fetch_add(1, Ordering::AcqRel);
+                }
+                1 => {
+                    discovery.permit_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                _ => {
+                    discovery.approved = Some((1, approval.external, u64::MAX));
+                    discovery.queued = true;
+                }
+            }
+            assert_eq!(
+                discovery.test_announce_result(handle, approval),
+                Some(TestAnnounceOutcome::Stale)
+            );
+            assert_eq!(discovery.test_pending, None);
+        }
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn synthetic_approval_reports_full_and_disconnected_queue() {
+        let (mut discovery, worker) = diagnostic_fixture();
+        let external = "127.0.0.1:4000".parse().expect("address");
+        for _ in 0..CONTROL_QUEUE {
+            assert!(discovery.control.try_send(Command::Cycle).is_ok());
+        }
+        assert!(matches!(
+            discovery.test_approve(external, None, 100),
+            Err(Error::Invalid("DISCOVERY_QUEUE_FULL"))
+        ));
+        assert!(!discovery.queued);
+        assert!(discovery.test_approval().is_none());
+        drop(worker);
+        assert!(matches!(
+            discovery.test_approve(external, None, 100),
+            Err(Error::Invalid("DISCOVERY_WORKER_GONE"))
+        ));
+        assert!(!discovery.queued);
+        assert!(discovery.test_approval().is_none());
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn tracked_result_checks_binding_without_host_revocation() {
+        for close in [false, true] {
+            let (mut discovery, worker) = diagnostic_fixture();
+            discovery.clock.store(0, Ordering::Release);
+            let external = "127.0.0.1:4000".parse().expect("address");
+            let (source, reader) = tokio::sync::watch::channel(portmapper::BindingState {
+                revision: 7,
+                valid: true,
+            });
+            let candidate = Candidate {
+                mapping_generation: 1,
+                observed_ms: 0,
+                revision: 7,
+                socket: 0,
+                local: external,
+                external,
+                deadline: 60_000,
+                binding: Some(BindingFence {
+                    reader,
+                    expected_revision: 7,
+                    _synthetic_source: None,
+                }),
+            };
+            discovery.approve(0, Some(candidate), &mut None);
+            let approval = discovery.test_approval().expect("approval");
+            let handle = discovery.test_tracked_cycle().expect("queued");
+            *lock(&worker.test_announce) = Some(TestAnnounceResult {
+                id: handle.id,
+                approval: Some(approval),
+                outcome: TestAnnounceOutcome::Succeeded,
+            });
+            if close {
+                drop(source);
+            } else {
+                source
+                    .send(portmapper::BindingState {
+                        revision: 8,
+                        valid: true,
+                    })
+                    .expect("receiver");
+            }
+            assert_eq!(discovery.test_approval(), Some(approval));
+            assert_eq!(
+                discovery.test_announce_result(handle, approval),
+                Some(TestAnnounceOutcome::Stale)
+            );
+            assert!(discovery.test_tracked_cycle().is_ok());
+        }
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn tracked_announcement_rejects_old_epoch() {
+        let (mut discovery, worker) = diagnostic_fixture();
+        let external = "127.0.0.1:4000".parse().expect("address");
+        discovery.approved = Some((1, external, 100));
+        discovery.queued = true;
+        let approval = discovery.test_approval().expect("approval");
+        let id = discovery.test_tracked_cycle().expect("queued");
+        *lock(&worker.test_announce) = Some(TestAnnounceResult {
+            id: id.id,
+            approval: Some(TestApproval {
+                epoch: approval.epoch + 1,
+                ..approval
+            }),
+            outcome: TestAnnounceOutcome::Failed("refused".to_string()),
+        });
+        assert_eq!(
+            discovery.test_announce_result(id.clone(), approval),
+            Some(TestAnnounceOutcome::Stale)
+        );
+        discovery.permit_epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(discovery.test_announce_result(id, approval), None);
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn tracked_success_is_not_a_refusal_or_a_different_cycle() {
+        let (mut discovery, worker) = diagnostic_fixture();
+        discovery.completion.outcome.set(Outcome::UNKNOWN);
+        let external = "127.0.0.1:4000".parse().expect("address");
+        discovery.approved = Some((1, external, 100));
+        discovery.queued = true;
+        let approval = discovery.test_approval().expect("approval");
+        let id = discovery.test_tracked_cycle().expect("queued");
+        *lock(&worker.test_announce) = Some(TestAnnounceResult {
+            id: id.id + 1,
+            approval: Some(approval),
+            outcome: TestAnnounceOutcome::Succeeded,
+        });
+        assert_eq!(discovery.test_announce_result(id.clone(), approval), None);
+        lock(&worker.test_announce).as_mut().expect("result").id = id.id;
+        assert_eq!(
+            discovery.test_announce_result(id, approval),
+            Some(TestAnnounceOutcome::Succeeded)
+        );
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    #[test]
+    fn tracked_cycle_handles_belong_to_one_worker() {
+        let (mut first, first_worker) = diagnostic_fixture();
+        let (mut second, second_worker) = diagnostic_fixture();
+        let external = "127.0.0.1:4000".parse().expect("address");
+        for discovery in [&mut first, &mut second] {
+            discovery.approved = Some((1, external, 100));
+            discovery.queued = true;
+        }
+        let approval = first.test_approval().expect("approval");
+        assert_eq!(second.test_approval(), Some(approval));
+        let first_handle = first.test_tracked_cycle().expect("queued");
+        let second_handle = second.test_tracked_cycle().expect("queued");
+        assert_eq!(first_handle.id, second_handle.id);
+        for worker in [&first_worker, &second_worker] {
+            *lock(&worker.test_announce) = Some(TestAnnounceResult {
+                id: first_handle.id,
+                approval: Some(approval),
+                outcome: TestAnnounceOutcome::Succeeded,
+            });
+        }
+        assert_eq!(
+            first.test_announce_result(second_handle.clone(), approval),
+            None
+        );
+        assert_eq!(
+            second.test_announce_result(first_handle.clone(), approval),
+            None
+        );
+        assert_eq!(
+            first.test_announce_result(first_handle.clone(), approval),
+            Some(TestAnnounceOutcome::Succeeded)
+        );
+        drop(first);
+        drop(first_worker);
+        assert_eq!(second.test_announce_result(first_handle, approval), None);
+        assert_eq!(
+            second.test_announce_result(second_handle, approval),
+            Some(TestAnnounceOutcome::Succeeded)
+        );
     }
 
     #[test]

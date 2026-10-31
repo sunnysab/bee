@@ -16,7 +16,7 @@ use crate::{
     connectivity::{
         DiscoverySeeds,
         dht::{DhtBackend, verify_announce},
-        discovery::Config as DiscoveryConfig,
+        discovery::{Config as DiscoveryConfig, TestAnnounceOutcome},
         mapping::{Reachability, injected_discovery_watch, tests::announced},
     },
     enrollment::Config,
@@ -427,34 +427,35 @@ fn wait_batch(nodes: &mut [Node], previous: u64, now: &mut u64) -> Result<()> {
     Err(Error::Invalid("NETWORK_DISCOVERY_NO_BATCH"))
 }
 
-/// Three-state outcome of the worker's own announcement attempt.
-///
-/// `Worker::announce` returns at its first line without an approval, and `publish_announce` writes
-/// `None` both when nothing was attempted and when the SDK PUT succeeded. So "no announce error"
-/// alone never proves an announcement, and the safety property here is "no publishable
-/// announcement happened", not "an error was raised".
+/// Only the correlated worker return can prove a refusal.
 const WORKER_ATTEMPT_REFUSED: &str = "ATTEMPTED_AND_REFUSED";
-const WORKER_ATTEMPT_APPROVAL_ABSENT: &str = "NOT_ATTEMPTED_APPROVAL_ABSENT";
 const WORKER_ATTEMPT_FAILED: &str = "FAILED";
-/// Why the worker never attempted. The gate itself (`enabled`, `unverified`, `exact`, `member`,
-/// `managed_announce_allows`) is not exposed by any test hook, so the cause is never guessed.
-const WORKER_ATTEMPT_APPROVAL_ABSENT_REASON: &str = "APPROVAL_ABSENT_GATE_NOT_EXPOSED_BY_API";
-const WORKER_ATTEMPT_REFUSED_REASON: &str = "DISCOVERY_ANNOUNCE_FAILED_REPORTED";
-const WORKER_ATTEMPT_FAILED_REASON: &str = "APPROVAL_WITHOUT_ATTEMPT_OR_REFUSAL";
 
-/// Which of the three states the worker layer is in, plus the measured reason.
-///
-/// A reported refusal needs an attempt, which needs an approval: a since-expired approval changes
-/// nothing about that fact. Without an approval nothing was attempted, so the sub-item is satisfied
-/// while its cause stays recorded; only an approval without either outcome is a real gap.
-fn worker_attempt(reported: bool, approval: bool) -> (&'static str, &'static str) {
-    match (reported, approval) {
-        (true, _) => (WORKER_ATTEMPT_REFUSED, WORKER_ATTEMPT_REFUSED_REASON),
-        (false, true) => (WORKER_ATTEMPT_FAILED, WORKER_ATTEMPT_FAILED_REASON),
-        (false, false) => (
-            WORKER_ATTEMPT_APPROVAL_ABSENT,
-            WORKER_ATTEMPT_APPROVAL_ABSENT_REASON,
-        ),
+fn before_deadline<T>(now: Instant, deadline: Instant, value: Option<T>) -> Option<T> {
+    if now < deadline { value } else { None }
+}
+
+fn tracked_cycle_ready(
+    now: Instant,
+    deadline: Instant,
+    outcome: Option<&TestAnnounceOutcome>,
+    previous: u64,
+    sequence: Option<u64>,
+) -> bool {
+    now < deadline
+        && matches!(outcome, Some(TestAnnounceOutcome::Refused(_)))
+        && sequence.is_some_and(|sequence| sequence > previous)
+}
+
+fn worker_attempt(outcome: Option<&TestAnnounceOutcome>) -> (&'static str, &str) {
+    match outcome {
+        Some(TestAnnounceOutcome::Refused(code)) => (WORKER_ATTEMPT_REFUSED, code),
+        Some(TestAnnounceOutcome::Succeeded) => (WORKER_ATTEMPT_FAILED, "SUCCEEDED"),
+        Some(TestAnnounceOutcome::Failed(error)) => (WORKER_ATTEMPT_FAILED, error),
+        Some(TestAnnounceOutcome::NotAttempted) => (WORKER_ATTEMPT_FAILED, "NOT_ATTEMPTED"),
+        Some(TestAnnounceOutcome::Stale) => (WORKER_ATTEMPT_FAILED, "STALE"),
+        Some(TestAnnounceOutcome::WorkerStopped) => (WORKER_ATTEMPT_FAILED, "WORKER_STOPPED"),
+        None => (WORKER_ATTEMPT_FAILED, "TIMEOUT_OR_NOT_REQUESTED"),
     }
 }
 
@@ -519,7 +520,6 @@ fn discovery_diagnostics(node: &Node) -> Value {
             .stats
             .drop_reasons
             .contains_key("DISCOVERY_ANNOUNCE_FAILED");
-    let (attempt, attempt_reason) = worker_attempt(reported, approved || queued);
     json!({
         "enabled": true,
         "mapping": mapping,
@@ -529,8 +529,8 @@ fn discovery_diagnostics(node: &Node) -> Value {
         "lookup_error": lookup,
         "announce_error": announce,
         "announce_refusal_reported": reported,
-        "worker_attempt": attempt,
-        "worker_attempt_reason": attempt_reason,
+        "worker_attempt": WORKER_ATTEMPT_FAILED,
+        "worker_attempt_reason": "CYCLE_OUTCOME_NOT_CORRELATED",
         "worker_wan_observed": wan.ok(),
         "observed_batch": observed,
         "control_errors": node.stats.control_errors,
@@ -1423,6 +1423,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         let mut facts = json!({});
         // One monotonic case clock: the waits below only ever move the Node clock forward.
         let mut now = 0u64;
+        let mut worker_outcome = None;
         let measured = (|| -> Result<()> {
             // The announce gate compares the mapping against the address the SDK learned from
             // completed responses, and one vote is already an answer. A lookup that ends before
@@ -1507,26 +1508,65 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 allow_unverified_announce: true,
             };
             nodes[0].enable_discovery(options, runtime.handle())?;
-            for _ in 0..3 {
-                let previous = nodes[0]
-                    .discovery
-                    .as_ref()
-                    .and_then(|discovery| discovery.test_batches())
-                    .unwrap_or(0);
-                nodes[0].discovery.as_ref().expect("enabled").test_cycle();
-                wait_batch(&mut nodes, previous, &mut now)?;
-                // The worker's own report is judged after the teardown from the same live slot.
-                if nodes[0]
-                    .discovery
-                    .as_ref()
-                    .expect("enabled")
-                    .test_status()
-                    .4
-                    .is_some()
+            let start = Instant::now();
+            let base = now;
+            let deadline = start + DISCOVERY_WAIT;
+            let approval = loop {
+                now = advance(base, start);
+                pump(&mut nodes, now)?;
+                require(Instant::now() < deadline, "NETWORK_DISCOVERY_NO_APPROVAL")?;
+                if let Some(approval) = nodes[0].discovery.as_ref().and_then(|d| d.test_approval())
                 {
+                    require(
+                        approval.external == observation.external,
+                        "NETWORK_DISCOVERY_WRONG_APPROVAL",
+                    )?;
+                    break approval;
+                }
+                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+            };
+            let previous = nodes[0]
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.test_batches())
+                .unwrap_or(0);
+            let handle = nodes[0]
+                .discovery
+                .as_mut()
+                .expect("enabled")
+                .test_tracked_cycle()?;
+            let mut cycle_ready = false;
+            while Instant::now() < deadline {
+                now = advance(base, start);
+                pump(&mut nodes, now)?;
+                if Instant::now() >= deadline {
                     break;
                 }
+                if worker_outcome.is_none() {
+                    let outcome = nodes[0]
+                        .discovery
+                        .as_mut()
+                        .expect("enabled")
+                        .test_announce_result(handle.clone(), approval);
+                    worker_outcome = before_deadline(Instant::now(), deadline, outcome);
+                }
+                let sequence = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .and_then(|discovery| discovery.test_batches());
+                cycle_ready = tracked_cycle_ready(
+                    Instant::now(),
+                    deadline,
+                    worker_outcome.as_ref(),
+                    previous,
+                    sequence,
+                );
+                if cycle_ready {
+                    break;
+                }
+                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
             }
+            require(cycle_ready, "NETWORK_DISCOVERY_CYCLE_INCOMPLETE")?;
             let dht_local = nodes[0]
                 .discovery_local_addr()
                 .ok_or(Error::Invalid("NETWORK_DHT_SOCKET"))?;
@@ -1540,10 +1580,12 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         })();
 
         // Diagnostics and teardown run on both paths, in the order the case budget expects.
-        let diagnostics = discovery_diagnostics(&nodes[0]);
+        let mut diagnostics = discovery_diagnostics(&nodes[0]);
+        let (attempt, reason) = worker_attempt(worker_outcome.as_ref());
+        diagnostics["worker_attempt"] = json!(attempt);
+        diagnostics["worker_attempt_reason"] = json!(reason);
         facts["node_announce_error"] = diagnostics["announce_error"].clone();
-        // The worker layer is its own fact at the top level too: a missing approval and a missing
-        // refusal are different states, and only an approval without either of them is a gap.
+        // The current diagnostics cannot correlate a worker outcome with the requested cycle.
         facts["worker_attempt"] = diagnostics["worker_attempt"].clone();
         facts["worker_attempt_reason"] = diagnostics["worker_attempt_reason"].clone();
         facts["diagnostics"] = diagnostics;
@@ -1595,7 +1637,9 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
         let verdict_error = if let Err(error) = &measured {
             json!(error.to_string())
         } else if facts["diagnostics"]["worker_attempt"] == json!(WORKER_ATTEMPT_FAILED) {
-            json!("NETWORK_DISCOVERY_ANNOUNCED")
+            json!("NETWORK_DISCOVERY_CYCLE_OUTCOME_UNPROVEN")
+        } else if facts["diagnostics"]["worker_attempt_reason"] != json!("DHT_WAN_MISMATCH") {
+            json!("NETWORK_WORKER_WAN_MISMATCH_NOT_PROVEN")
         } else if let Some(code) = teardown_error {
             json!(code)
         } else if cause_unproven {
@@ -2183,23 +2227,89 @@ fn a_negative_case_verdict_is_failed_and_keeps_its_evidence() -> Result<()> {
 }
 
 #[test]
-fn a_worker_announce_attempt_is_only_a_gap_with_a_captured_approval() {
-    // The worker writes `None` both when it never attempted and when the PUT was accepted, so the
-    // second field is what separates "nothing to attempt" from "attempted and refused".
-    assert_eq!(worker_attempt(true, true).0, WORKER_ATTEMPT_REFUSED);
-    assert_eq!(worker_attempt(true, false).0, WORKER_ATTEMPT_REFUSED);
+fn tracked_outcome_is_decidable_only_before_deadline() {
+    let deadline = Instant::now();
+    let refusal = TestAnnounceOutcome::Refused("DHT_WAN_MISMATCH");
     assert_eq!(
-        worker_attempt(false, false).0,
-        WORKER_ATTEMPT_APPROVAL_ABSENT
+        before_deadline(
+            deadline - Duration::from_nanos(1),
+            deadline,
+            Some(refusal.clone())
+        ),
+        Some(refusal.clone())
     );
-    assert_eq!(worker_attempt(false, true).0, WORKER_ATTEMPT_FAILED);
-    // An absent approval is only satisfied while its own reason is kept.
     assert_eq!(
-        worker_attempt(false, false).1,
-        WORKER_ATTEMPT_APPROVAL_ABSENT_REASON
+        before_deadline(deadline, deadline, Some(refusal.clone())),
+        None
     );
-    for (reported, approval) in [(true, true), (false, false), (false, true)] {
-        assert!(!worker_attempt(reported, approval).1.is_empty());
+    assert_eq!(
+        before_deadline(deadline + Duration::from_nanos(1), deadline, Some(refusal)),
+        None
+    );
+}
+
+#[test]
+fn tracked_cycle_requires_refusal_and_a_new_batch_before_deadline() {
+    let deadline = Instant::now();
+    let timely = deadline - Duration::from_nanos(1);
+    let refusal = TestAnnounceOutcome::Refused("DHT_WAN_MISMATCH");
+    assert!(!tracked_cycle_ready(
+        timely,
+        deadline,
+        Some(&refusal),
+        4,
+        Some(4)
+    ));
+    assert!(!tracked_cycle_ready(timely, deadline, None, 4, Some(5)));
+    assert!(tracked_cycle_ready(
+        timely,
+        deadline,
+        Some(&refusal),
+        4,
+        Some(5)
+    ));
+    assert!(!tracked_cycle_ready(
+        deadline,
+        deadline,
+        Some(&refusal),
+        4,
+        Some(5)
+    ));
+    assert!(!tracked_cycle_ready(
+        deadline + Duration::from_nanos(1),
+        deadline,
+        Some(&refusal),
+        4,
+        Some(5)
+    ));
+}
+
+#[test]
+fn only_a_correlated_refusal_proves_a_cycle_outcome() {
+    assert_eq!(
+        worker_attempt(Some(&TestAnnounceOutcome::Refused("DHT_WAN_UNKNOWN"))).0,
+        WORKER_ATTEMPT_REFUSED
+    );
+    for outcome in [
+        TestAnnounceOutcome::Succeeded,
+        TestAnnounceOutcome::NotAttempted,
+        TestAnnounceOutcome::Stale,
+        TestAnnounceOutcome::WorkerStopped,
+        TestAnnounceOutcome::Failed("other".into()),
+    ] {
+        assert_eq!(worker_attempt(Some(&outcome)).0, WORKER_ATTEMPT_FAILED);
+    }
+    assert_eq!(worker_attempt(None).0, WORKER_ATTEMPT_FAILED);
+    assert_ne!(
+        worker_attempt(Some(&TestAnnounceOutcome::Refused("DHT_WAN_UNKNOWN"))).1,
+        "DHT_WAN_MISMATCH"
+    );
+    for code in ["DHT_BUSY", "DHT_CANCELLED", "DHT_WAN_MISMATCH"] {
+        let outcome = TestAnnounceOutcome::Failed(code.into());
+        assert_eq!(
+            worker_attempt(Some(&outcome)),
+            (WORKER_ATTEMPT_FAILED, code)
+        );
     }
 }
 

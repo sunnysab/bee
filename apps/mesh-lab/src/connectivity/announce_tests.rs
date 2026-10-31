@@ -279,7 +279,7 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
         .discovery
         .as_mut()
         .expect("worker")
-        .test_approve(own, None, 60_000);
+        .test_approve(own, None, 60_000)?;
 
     let searcher = dht_client(&bootstrap)?;
     let mut announced = false;
@@ -335,24 +335,24 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
     // own; both still run a full cycle, so the lookup side is exercised too.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
-        discovery.test_approve(own, Some(0), 60_000);
+        discovery.test_approve(own, Some(0), 60_000)?;
     }
     cycle_and_settle(&mut nodes[0])?;
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
-        discovery.test_approve(own, None, 0);
+        discovery.test_approve(own, None, 0)?;
     }
     cycle_and_settle(&mut nodes[0])?;
     // A WAN the DHT itself never observed is refused by the SDK check.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
-        discovery.test_approve(foreign, None, 60_000);
+        discovery.test_approve(foreign, None, 60_000)?;
     }
     cycle_and_settle(&mut nodes[0])?;
     // A revoked approval is gone before the next cycle reads it.
     {
         let discovery = nodes[0].discovery.as_mut().expect("worker");
-        discovery.test_approve(own, None, 60_000);
+        discovery.test_approve(own, None, 60_000)?;
         discovery.test_revoke();
     }
     cycle_and_settle(&mut nodes[0])?;
@@ -424,7 +424,7 @@ fn the_rotated_out_key_announces_from_the_same_cycle() -> Result<()> {
         .discovery
         .as_mut()
         .expect("worker")
-        .test_approve(own, None, 60_000);
+        .test_approve(own, None, 60_000)?;
 
     let searcher = dht_client(&bootstrap)?;
     let mut announced = false;
@@ -471,7 +471,7 @@ fn an_expired_rotation_window_is_never_announced() -> Result<()> {
         .discovery
         .as_mut()
         .expect("worker")
-        .test_approve(own, None, 60_000);
+        .test_approve(own, None, 60_000)?;
     for _ in 0..3 {
         cycle_and_settle(&mut nodes[0])?;
     }
