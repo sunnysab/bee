@@ -1,5 +1,7 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
+> **后续实施更新：**用户已批准的 PM-03 最小诊断接口已在 `dec62b8e` 实现并完成相关验证，见[本阶段证据](../evidence/connectivity/pm03-diagnostics/001/README.md)。下方 `d0c9ec17`、1126/0/29 和 970/0/13 仍是上次完整回归基线，不是最新实施源码的全量结果；本阶段不再等待 SDK 接口决定，原完整目标仍为 PARTIAL / NOT_COMPLETE。
+
 > **当前状态：PARTIAL。已实现部分及本轮执行结果已核验；原计划完整目标仍为 NOT_COMPLETE，必需缺口待补齐；不允许公网部署。** 当前源码 `d0c9ec1702a1cf3611683cb5b1fea02f0a9c9f79`，以[最终门禁](../evidence/connectivity/final-gate.md)及 [018 验证](../evidence/connectivity/upnp-bounded/018-dns-worker/README.md)为准。017 是历史受控验收，018/06 和 019 是有限静态源审，不是新完整门禁审查；D0–D6 限定验收不代表原计划所有分支完成。下文正文和阶段更新均为历史，不覆盖此处当前契约。
 >
 > **当前公告契约：**在 feature、实验 scope 等既有门闩内，公告资格是本地 `announce` opt-in ∩ 显式 `allow_unverified_announce` ∩ 当前成员资格 ∩（managed 时健康的 M8 已提交视图及 `Announce` 权限）∩ 实际 Mesh UDP socket 的映射 ∩ DHT 出口 IPv4 与映射外网 IPv4 吻合 ∩ 映射新鲜期限 ∩ 当前 generation/permit epoch ∩ 有效且 revision 匹配的 live binding；公告使用 `Some(external_mesh_port)`。`reachable` 不参与公告许可，`Unknown` 也可能公告。`Verified` 只表示本地 socket 收到已认证的对端入站，LAN 直拨也满足；没有外网见证不能声称 external tuple 已验证或公网可达。远端地址仍是不可信提示，须经 Cookie、成员/ACL、Noise 和 READY，不能凭公告授身份或权限。本说明纠正文档语义，不表示新增验证代码。

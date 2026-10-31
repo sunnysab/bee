@@ -1,5 +1,7 @@
 # ADR：端口映射（Port Mapping）
 
+> **后续实施更新：**用户已批准的 PM-03 最小诊断接口已在 `dec62b8e` 实现并完成相关验证，见[本阶段证据](../evidence/connectivity/pm03-diagnostics/001/README.md)。下方 `d0c9ec17`、1126/0/29 和 970/0/13 仍是上次完整回归基线，不是最新实施源码的全量结果；本阶段不再等待 SDK 接口决定，原完整目标仍为 PARTIAL / NOT_COMPLETE。
+
 > **当前验收口径：PARTIAL。已实现部分及本轮执行结果已核验；原计划完整目标仍为 NOT_COMPLETE，必需缺口待补齐；禁止公网部署。** 详见 [最终门禁](../evidence/connectivity/final-gate.md)，D0–D6 仅限定验收。017 是历史受控验收，018/06 和 019 是有限静态源审，不是当前完整门禁审查；下文阶段状态、结果和待办均为历史，不覆盖当前结论。
 >
 > 冻结源码 `d0c9ec1702a1cf3611683cb5b1fea02f0a9c9f79`，保留 `2e3fa6c3` 有界 UPnP 修复；[源码沿用](../evidence/connectivity/upnp-bounded/018-dns-worker/source-carry.json)比较 316 个跟踪文件，11 变化、305 相同，不是完整编译图。PCP、NAT-PMP 和独立 binding listener 文件未变，仅按原受控范围沿用；binding 设备文件有 Linux cfg 变化，不能称字节同一；不沿用旧 UPnP 成功结论。
