@@ -63,6 +63,7 @@ targets, daemon stdio and its log mode, signal restore, counter parsing, result 
 creates no namespace, socket or run output; one throwaway temporary file proves the log mode.
 """
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import importlib.util
@@ -96,6 +97,11 @@ CASES = {
     SINGLE_CASE: 'owned_single_nat_witness_confirms_the_mapping_is_reachable',
     UDP_BLOCK_CASE: 'owned_udp_block_reports_existing_codes_and_tcp_carries_data',
 }
+RESTART_CASES = {
+    'sigkill-restart': 'owned_sigkill_restart_requests_a_new_generation',
+    'sigterm-restart': 'owned_sigterm_without_release_reaps_process_and_restarts_mapping',
+}
+RESTART_TIMEOUT = 170  # Two independent 75 s case slices plus coordinator overhead.
 # The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
 # refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
 # only: it is never a Rust record status, it is counted on its own line, and it is neither a pass
@@ -306,6 +312,49 @@ def owner_decision(current, candidate, owner, userns):
 def start_time(pid):
     # comm may contain spaces or parentheses; the field after the final ')' is field 3.
     return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+
+
+def restart_environment(case, pid):
+    return ['BEE_RESTART_PARENT_PID=' + str(pid)] if case in RESTART_CASES else []
+
+
+def restart_parent_args(pid, start):
+    return ['--process-restart', '--restart-parent-pid', str(pid), '--restart-parent-start', start]
+
+
+def restart_parent_context(expected_pid, expected_start, actual_ppid, actual_start,
+                           argv, cwd, script):
+    """Check parent liveness and invocation; PID is not namespace authorization."""
+    require(type(expected_pid) is int and expected_pid > 1 and expected_pid == actual_ppid,
+            'RESTART_PARENT_PID')
+    require(isinstance(expected_start, str) and expected_start.isdecimal()
+            and expected_start == actual_start, 'RESTART_PARENT_START')
+    require(len(argv) >= 2
+            and os.path.normpath(os.path.join(cwd, argv[1])) == script
+            and '--process-restart' in argv and '--owned-matrix' not in argv
+            and '--self-check' not in argv, 'RESTART_PARENT_INVOCATION')
+
+
+def install_restart_parent_guard(pid, start):
+    def check():
+        ppid = os.getppid()
+        require(pid == ppid and pid > 1, 'RESTART_PARENT_PID')
+        proc = Path('/proc') / str(pid)
+        argv = (proc / 'cmdline').read_bytes().split(b'\0')
+        argv = [os.fsdecode(arg) for arg in argv if arg]
+        # Neither runner phase changes directory; unshare inherits this process's cwd.
+        restart_parent_context(pid, start, ppid, start_time(pid), argv,
+                               str(Path.cwd()), str(Path(__file__).resolve()))
+        require(os.getppid() == pid, 'RESTART_PARENT_PID')
+
+    check()
+    # The signal is handled before any owned topology resource is created.
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+        raise OSError(ctypes.get_errno(), 'PR_SET_PDEATHSIG failed')
+    check()
 
 
 def isolation_facts(module, host=None):
@@ -857,6 +906,31 @@ def refused_mapping_cases(entries):
                for entry in entries)
 
 
+def restart_evidence_ok(case, evidence):
+    """Check the real signal and restart facts; a gateway may reuse its old tuple."""
+    expected = signal.SIGKILL if case == 'sigkill-restart' else signal.SIGTERM
+    require(evidence.get('requested_signal') == expected
+            and evidence.get('child_exit_signal') == expected
+            and evidence.get('child_exit_signaled') is True
+            and evidence.get('child_pid_reaped_esrch') is True, 'RESTART_SIGNAL_NOT_PROVEN')
+    require(evidence.get('child_local') == f'{CLIENT}:47881'
+            and evidence.get('child_generation') == '1'
+            and evidence.get('dead_owner_slot_readable_after_restart') is False
+            and evidence.get('release_requested_before_kill') is False,
+            'RESTART_CHILD_MAPPING_NOT_PROVEN')
+    require(evidence.get('restarted_generation') == 1 and evidence.get('restarted_serial') == 1
+            and evidence.get('restarted_attempts') == 1 and evidence.get('restarted_success') == 1
+            and evidence.get('restarted_renewals') == 0, 'RESTART_NEW_MAPPING_NOT_PROVEN')
+    if case == 'sigterm-restart':
+        held = evidence.get('child_socket_inodes_while_held')
+        after = evidence.get('child_socket_inodes_after_exit')
+        require(evidence.get('socket_table_status') == 'MEASURED'
+                and isinstance(held, list) and held and isinstance(after, list)
+                and not set(held).intersection(after)
+                and evidence.get('child_sockets_while_held')
+                and evidence.get('child_sockets_after_kill') == [], 'RESTART_SOCKET_NOT_PROVEN')
+
+
 def result_record(text, case):
     """Exactly one NETWORK_JSON line, and only for the case this process was started for."""
     values = [json.loads(line.partition('NETWORK_JSON ')[2])
@@ -873,7 +947,9 @@ def result_record(text, case):
     if result['status'] == 'RECORDED':
         require(result.get('error') is None and isinstance(result.get('evidence'), dict),
                 'CASE_RECORDED_WITHOUT_EVIDENCE')
-        if case == 'dht-wan-mismatch':
+        if case in RESTART_CASES:
+            restart_evidence_ok(case, result['evidence'])
+        elif case == 'dht-wan-mismatch':
             # A recorded mismatch is the only accepted proof; an unknown WAN must never read as one.
             require(result['evidence'].get('verdict') is True
                     and result['evidence'].get('announce_refusal') == 'DHT_WAN_MISMATCH'
@@ -925,6 +1001,14 @@ def unobserved_record(case, error):
     return {'case': case, 'status': 'NOT_OBSERVED', 'error': error, 'evidence': None,
             'kernel_counters': None, 'kernel_counters_status': 'NOT_OBSERVED',
             'public_network_tested': False}
+
+
+def missing_case_record(case, restart, marker_exists):
+    if not restart:
+        return unobserved_record(case, 'CASE_NOT_RUN')
+    reason = ('CASE_RECORD_MISSING_AFTER_COORDINATOR_EXIT' if marker_exists
+              else 'NOT_OBSERVED_BEFORE_ATTEMPT_MARKER')
+    return unobserved_record(case, reason)
 
 
 def plan_shape(case):
@@ -1046,7 +1130,7 @@ def interrupt(*_):
     raise KeyboardInterrupt
 
 
-def build(module, fixture, holders, case, run, deadline):
+def build(module, fixture, holders, case, run, deadline, label=None):
     """Wire one case inside its own owned namespaces and prove the result before any Meshing."""
     def command(role, argv):
         return ns_run(module, holders[role], argv)
@@ -1076,25 +1160,26 @@ def build(module, fixture, holders, case, run, deadline):
     for role, argv in routes(case):
         command(role, argv)
 
-    rules = run / (case + '-router.nft')
+    label = case if label is None else label
+    rules = run / (label + '-router.nft')
     write_text_new(rules, router_rules())
     command('router1', ['nft', '-f', str(rules)])
     carrier = carrier_rules(case)
     if carrier is not None:
-        carrier_file = run / (case + '-carrier.nft')
+        carrier_file = run / (label + '-carrier.nft')
         write_text_new(carrier_file, carrier)
         command('carrier', ['nft', '-f', str(carrier_file)])
     if not stock_gateway(case):
         # No stock daemon: nothing here may reach its per-port logging path (see `MAX_LOG`). The
         # topology above is still real, forwarded and measured.
         return None
-    config = run / (case + '-gateway.conf')
+    config = run / (label + '-gateway.conf')
     write_text_new(config, gateway_config(case))
     # Kept for every case that starts it: `-d` is what keeps the daemon in the foreground, which is
     # how its liveness is read (`poll()`).
     return spawn_logged(module, fixture, holders['router1'],
                         [str(run / 'miniupnpd'), '-d', '-f', str(config)],
-                        run / (case + '-gateway.log'))
+                        run / (label + '-gateway.log'))
 
 
 def view(module, holder):
@@ -1127,8 +1212,56 @@ def check_namespaces(module, holders, case):
     return views
 
 
+def restart_process_receipt(coordinator, holders, daemon, test_parent):
+    """Snapshot only the owned coordinator, holders, gateway and test parent."""
+    return {'coordinator': coordinator, 'holders': holders,
+            'daemon': daemon, 'test_parent': test_parent}
+
+
+def restart_fault(args, process, module, holder, directory, deadline):
+    """Stop only this runner's own test parent after its mapping child reports readiness."""
+    prefix = 'NETWORK_RESTART_FAULT_READY '
+    child_pid = None
+    while time.monotonic() < deadline:
+        for line in (directory / 'case.log').read_text().splitlines():
+            if line.startswith(prefix):
+                child_pid = json.loads(line[len(prefix):])['child_pid']
+        if child_pid is not None:
+            break
+        require(process.poll() is None, 'RESTART_FAULT_PARENT_EXITED_EARLY')
+        time.sleep(.05)
+    require(type(child_pid) is int and child_pid > 1, 'RESTART_FAULT_NOT_READY')
+    status = (Path('/proc') / str(child_pid) / 'status').read_text()
+    require(f'PPid:\t{process.pid}' in status.splitlines(), 'RESTART_FAULT_FOREIGN_CHILD')
+    child_start = start_time(child_pid)
+    def sockets():
+        table = ns_run(module, holder, ['cat', '/proc/net/udp'])
+        return [line.split()[1] for line in table.splitlines()[1:]
+                if len(line.split()) > 1 and line.split()[1].endswith(':BB09')]
+    held = sockets()
+    require(bool(held), 'RESTART_FAULT_SOCKET_NOT_HELD')
+    evidence = {'test_parent_pid': process.pid, 'child_pid': child_pid,
+                'child_start': child_start, 'sockets_before': held, 'mode': args.restart_fault}
+    record(directory / 'fault-ready.json', evidence)
+    if args.restart_fault == 'coordinator':
+        # Fixed self-target, never an externally supplied PID; outer finally cleans the process group.
+        os.kill(os.getpid(), signal.SIGKILL)
+    process.terminate()
+    process.wait(timeout=2)
+    limit = min(deadline, time.monotonic() + 5)
+    while time.monotonic() < limit and Path(f'/proc/{child_pid}').exists():
+        time.sleep(.05)
+    evidence['child_pid_gone'] = not Path(f'/proc/{child_pid}').exists()
+    evidence['sockets_after'] = sockets()
+    evidence['parent_returncode'] = process.returncode
+    evidence['proven'] = (evidence['child_pid_gone'] and not evidence['sockets_after']
+                          and process.returncode == -signal.SIGTERM)
+    return evidence
+
+
 def run_case(args, case, binary):
     run = args.run
+    topology_case = SINGLE_CASE if case in RESTART_CASES else case
     directory = run / case
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     module = args.module
@@ -1143,13 +1276,14 @@ def run_case(args, case, binary):
         case_started = time.monotonic()
         budget = case_budget(case)
         parent = module.netns_inode('self')
-        for role in ROLES[case]:
+        for role in ROLES[topology_case]:
             holders[role] = hold(module, fixture, parent, role)
         require(len({holder['inode'] for holder in holders.values()}) == len(holders),
                 'NAMESPACE_ALIAS')
         check_initial_namespaces(module, holders)
-        daemon = build(module, fixture, holders, case, run, case_started + budget)
-        check_namespaces(module, holders, case)
+        daemon = build(module, fixture, holders, topology_case, run, case_started + budget,
+                       label=case)
+        check_namespaces(module, holders, topology_case)
         entry['gateway_ready'] = False
         # A case may own a mapping target that never answers, and then starts no daemon at all.
         entry['stock_gateway'] = 'USED' if daemon is not None else 'NOT_USED'
@@ -1169,11 +1303,15 @@ def run_case(args, case, binary):
                        'BEE_PERF_INPUT=' + str(input_dir), 'TMPDIR=' + str(input_dir),
                        'BEE_NETWORK_NS_WITNESS=' + namespace_target(holders['witness']['fd'])]
 
+        environment.extend(restart_environment(case, os.getpid()))
+        if args.restart_fault and case == 'sigterm-restart':
+            environment.append('BEE_RESTART_FAULT_HOLD=1')
+
         def test_argv(test):
             return environment + ([str(binary), TEST + test, '--exact', '--ignored', '--nocapture',
                                    '--test-threads=1'])
 
-        entry['argv'] = test_argv(CASES[case])
+        entry['argv'] = test_argv(RESTART_CASES[case] if case in RESTART_CASES else CASES[case])
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
         owner.wait(timeout=remaining(case_started, budget))
@@ -1189,8 +1327,30 @@ def run_case(args, case, binary):
                 ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
+        if case in RESTART_CASES:
+            entry['attempted'] = True
+            record(directory / 'attempted.json', {'attempted': True})
+            require(daemon is not None, 'RESTART_GATEWAY_MISSING')
+            for holder in holders.values():
+                live(module, holder)
+                require(holder['process'].pid == holder['pid'], 'RESTART_HOLDER_PID_MISMATCH')
+            coordinator_pid = os.getpid()
+            receipt = restart_process_receipt(
+                {'pid': coordinator_pid, 'start': start_time(coordinator_pid),
+                 'netns_inode': module.netns_inode('self')},
+                {role: {'pid': holder['process'].pid, 'start': holder['start_time'],
+                        'netns_inode': holder['inode']} for role, holder in holders.items()},
+                {'pid': daemon.pid, 'start': start_time(daemon.pid)},
+                {'pid': process.pid, 'start': start_time(process.pid)},
+            )
+            record(directory / 'owned-processes.json', receipt)
         try:
-            process.wait(timeout=remaining(case_started, budget))
+            if args.restart_fault:
+                entry['fault_evidence'] = restart_fault(args, process, module, holders['client'],
+                                                         directory, case_started + budget)
+                entry['error'] = 'RESTART_FAULT_INJECTED'
+            else:
+                process.wait(timeout=remaining(case_started, budget))
         except subprocess.TimeoutExpired:
             entry['error'] = 'CASE_TIMEOUT'
             stop(process)
@@ -1284,7 +1444,10 @@ def run_case(args, case, binary):
 
 def owned_matrix(args):
     binary = args.run / 'mesh-lab-tests'
-    manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(CASES),
+    selected = ({'sigterm-restart': RESTART_CASES['sigterm-restart']} if args.restart_fault
+                else RESTART_CASES if args.process_restart else CASES)
+    manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(selected),
+                'attempted_cases': 0, 'recorded_cases': 0,
                 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
                 'not_measured': ['packet_capture', 'public_reachability', 'carrier_cgnat_behaviour',
                                  'long_run_stability']}
@@ -1292,9 +1455,23 @@ def owned_matrix(args):
     for sig in original:
         signal.signal(sig, interrupt)
     try:
-        for case in CASES:
-            manifest['cases'].append(run_case(args, case, binary))
-        manifest['attempted_cases'] = len(manifest['cases'])
+        for case in selected:
+            if args.process_restart:
+                # SIGTERM is temporarily ignored during cleanup; recheck before another topology.
+                require(os.getppid() == args.restart_parent_pid
+                        and start_time(args.restart_parent_pid) == args.restart_parent_start,
+                        'RESTART_PARENT_CHANGED')
+            entry = run_case(args, case, binary)
+            manifest['cases'].append(entry)
+            if args.process_restart:
+                require(os.getppid() == args.restart_parent_pid
+                        and start_time(args.restart_parent_pid) == args.restart_parent_start,
+                        'RESTART_PARENT_CHANGED')
+            # Do not start a second topology after a failed restart cleanup or test.
+            if args.process_restart and entry['status'] != 'RECORDED':
+                break
+        manifest['attempted_cases'] = (sum(entry.get('attempted') is True for entry in manifest['cases'])
+                                       if args.process_restart else len(manifest['cases']))
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
         # The deliberate negative is its own line: it satisfies its case without being a pass.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
@@ -1306,7 +1483,7 @@ def owned_matrix(args):
         manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
         manifest['status'] = ('RECORDED'
                               if (manifest['recorded_cases']
-                                  + manifest['expected_failure_cases']) == len(CASES)
+                                  + manifest['expected_failure_cases']) == len(selected)
                               else 'FAILED')
     except Exception as error:
         manifest['status'] = 'FAILED'
@@ -1326,8 +1503,74 @@ def owned_matrix(args):
     return 0 if manifest['status'] == 'RECORDED' else 1
 
 
+def coordinator_wait_flags():
+    """Require non-reaping Linux observation before starting a coordinator."""
+    require(sys.platform == 'linux' and hasattr(os, 'waitid')
+            and all(hasattr(os, name) for name in ('P_PID', 'WEXITED', 'WNOHANG', 'WNOWAIT')),
+            'WAITID_WNOWAIT_REQUIRED')
+    require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, 'SIGCHLD_HANDLER_UNSAFE')
+    return os.WEXITED | os.WNOHANG | os.WNOWAIT
+
+
+def coordinator_waitid_supported():
+    flags = coordinator_wait_flags()
+    try:
+        os.waitid(os.P_PID, os.getpid(), flags)
+    except ChildProcessError:
+        return
+    except OSError as error:
+        raise RuntimeError('WAITID_WNOWAIT_REQUIRED') from error
+    raise RuntimeError('WAITID_SELF_UNEXPECTED')
+
+
+def observe_coordinator(child, timeout):
+    """Observe exit without reaping the owned group leader."""
+    require(child.returncode is None, 'COORDINATOR_ALREADY_REAPED')
+    flags = coordinator_wait_flags()
+    deadline = time.monotonic() + timeout
+    while True:
+        result = os.waitid(os.P_PID, child.pid, flags)
+        if result is not None:
+            if result.si_code == os.CLD_EXITED:
+                return result.si_status
+            require(result.si_code in (os.CLD_KILLED, os.CLD_DUMPED),
+                    'COORDINATOR_WAIT_STATUS')
+            return -result.si_status
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired('owned coordinator', timeout)
+        time.sleep(min(.05, max(0, deadline - time.monotonic())))
+
+
+def cleanup_coordinator(child):
+    """Keep the leader unreaped through both group signals, then wait exactly once."""
+    # Refuse to signal if ownership has already been lost or WNOWAIT is unavailable.
+    require(child.returncode is None, 'COORDINATOR_ALREADY_REAPED')
+    os.waitid(os.P_PID, child.pid, coordinator_wait_flags())
+    error = None
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            break
+        except OSError as caught:
+            error = caught
+        if sig == signal.SIGTERM:
+            time.sleep(.1)
+    try:
+        child.wait(timeout=3)
+    except subprocess.TimeoutExpired as caught:
+        raise RuntimeError('OWNED_COORDINATOR_NOT_REAPED') from caught
+    if error is not None:
+        raise error
+    return child.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--process-restart', action='store_true',
+                        help='run only the fixed SIGKILL and SIGTERM restart cases')
+    parser.add_argument('--restart-fault', choices=('parent', 'coordinator'),
+                        help='inject a fixed restart cleanup failure; never reports success')
     parser.add_argument('--self-check', action='store_true')
     parser.add_argument('--allow-owned-network-matrix', action='store_true')
     parser.add_argument('--test-binary', type=Path)
@@ -1335,15 +1578,22 @@ def main():
     parser.add_argument('--stock', type=Path, default=STOCK_PATH)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--owned-matrix', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--restart-parent-pid', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--restart-parent-start', help=argparse.SUPPRESS)
     parser.add_argument('--host-userns', help=argparse.SUPPRESS)
     parser.add_argument('--host-netns', help=argparse.SUPPRESS)
     parser.add_argument('--host-mountns', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    require(not args.restart_fault or args.process_restart, 'RESTART_FAULT_REQUIRES_RESTART')
     if args.self_check:
         return self_check()
     require(args.output is not None, 'OUTPUT_REQUIRED')
     require(args.test_binary is not None and args.test_sha256, 'PINNED_BINARY_REQUIRED')
     if args.owned_matrix:
+        if args.process_restart:
+            require(args.restart_parent_pid is not None and args.restart_parent_start is not None,
+                    'RESTART_PARENT_CONTEXT_REQUIRED')
+            install_restart_parent_guard(args.restart_parent_pid, args.restart_parent_start)
         # Inner phase, inside the unshared child: the kernel isolation facts are mandatory here.
         require(args.host_userns and args.host_netns and args.host_mountns,
                 'HOST_NAMESPACE_EVIDENCE_REQUIRED')
@@ -1363,8 +1613,10 @@ def main():
     directory = prepare_run(args)
     before = topology()
     original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    selected = ({'sigterm-restart': RESTART_CASES['sigterm-restart']} if args.restart_fault
+                else RESTART_CASES if args.process_restart else CASES)
     manifest = {'status': 'FAILED', 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
-                'planned_cases': len(CASES), 'attempted_cases': 0,
+                'planned_cases': len(selected), 'attempted_cases': 0, 'recorded_cases': 0,
                 'not_measured': ['packet_capture', 'public_reachability']}
     child = None
     try:
@@ -1376,24 +1628,38 @@ def main():
                    '--host-userns', os.readlink('/proc/self/ns/user'),
                    '--host-netns', os.readlink('/proc/self/ns/net'),
                    '--host-mountns', os.readlink('/proc/self/ns/mnt')]
+        if args.process_restart:
+            command.extend(restart_parent_args(os.getpid(), start_time(os.getpid())))
+            if args.restart_fault:
+                command.extend(['--restart-fault', args.restart_fault])
         signal.signal(signal.SIGINT, interrupt)
         signal.signal(signal.SIGTERM, interrupt)
         manifest['argv'] = command
+        coordinator_waitid_supported()
         child = subprocess.Popen(command, start_new_session=True)
         try:
-            child.wait(timeout=OUTER_TIMEOUT)
+            observed_returncode = observe_coordinator(
+                child, RESTART_TIMEOUT if args.process_restart else OUTER_TIMEOUT)
         except subprocess.TimeoutExpired:
             manifest['error'] = 'OUTER_TIMEOUT'
-            stop(child)
-        manifest['returncode'] = child.returncode
-        for case in CASES:
+            raise
+        manifest['observed_returncode'] = observed_returncode
+        for case in selected:
             path = directory / 'matrix' / case / 'case.json'
             if path_kind(path) != 'file':
-                manifest.setdefault('cases', []).append(unobserved_record(case, 'CASE_NOT_RUN'))
+                marker_exists = (args.process_restart
+                                 and path_kind(directory / 'matrix' / case / 'attempted.json') == 'file')
+                manifest.setdefault('cases', []).append(
+                    missing_case_record(case, args.process_restart, marker_exists))
+                if args.process_restart:
+                    if marker_exists:
+                        manifest['attempted_cases'] += 1
+                    manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                 continue
             with path.open() as handle:
                 manifest.setdefault('cases', []).append(json.load(handle))
-            manifest['attempted_cases'] += 1
+            if not args.process_restart or manifest['cases'][-1].get('attempted') is True:
+                manifest['attempted_cases'] += 1
         manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
                                         for entry in manifest['cases'])
         # The hard-NAT case satisfies its own expectation by failing; it is never a pass either.
@@ -1404,27 +1670,21 @@ def main():
         manifest['refusal_cause_unproven_cases'] = unproven_cause_cases(manifest['cases'])
         manifest['announce_attempt_failed_cases'] = announce_attempt_failed_cases(manifest['cases'])
         manifest['status'] = ('RECORDED'
-                              if child.returncode == 0
+                              if observed_returncode == 0
                               and (manifest['recorded_cases']
-                                   + manifest['expected_failure_cases']) == len(CASES)
+                                   + manifest['expected_failure_cases']) == len(selected)
                               else 'FAILED')
     except Exception as error:
         manifest['status'] = 'FAILED'
-        manifest['error'] = repr(error)
+        manifest.setdefault('error', repr(error))
     finally:
         block_signals()
         try:
             if child is not None:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(child.pid, sig)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(.1)
                 try:
-                    child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    manifest['cleanup_error'] = 'OWNED_COORDINATOR_NOT_REAPED'
+                    manifest['returncode'] = cleanup_coordinator(child)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    manifest['cleanup_error'] = repr(error)
                     manifest['status'] = 'FAILED'
             try:
                 manifest['host_unchanged'] = topology() == before
@@ -1443,8 +1703,155 @@ def main():
 
 
 def self_check():
+    # Simulated exit, timeout and observation error all keep the leader unreaped until both signals.
+    class FakeChild:
+        pid = 4242
+        returncode = None
+
+        def wait(self, timeout):
+            assert timeout == 3
+            events.append('wait')
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    class Exited:
+        si_code = os.CLD_EXITED
+        si_status = 0
+
+    for outcome in ('exit', 'timeout', 'error'):
+        events = []
+        calls = [0]
+        child = FakeChild()
+
+        def fake_waitid(kind, pid, flags):
+            assert kind == os.P_PID and pid == child.pid
+            assert flags == os.WEXITED | os.WNOHANG | os.WNOWAIT
+            events.append('observe')
+            calls[0] += 1
+            if outcome == 'error' and calls[0] == 1:
+                raise OSError('simulated wait failure')
+            return Exited() if outcome == 'exit' else None
+
+        def fake_killpg(pid, sig):
+            assert pid == child.pid and 'wait' not in events
+            events.append(sig)
+
+        with patch('signal.getsignal', return_value=signal.SIG_DFL), \
+                patch('os.waitid', side_effect=fake_waitid), \
+                patch('os.killpg', side_effect=fake_killpg), patch('time.sleep'):
+            try:
+                result = observe_coordinator(child, 0)
+                assert outcome == 'exit' and result == 0
+            except (subprocess.TimeoutExpired, OSError):
+                assert outcome in ('timeout', 'error')
+            assert child.returncode is None and 'wait' not in events
+            cleanup_coordinator(child)
+        assert events[-3:] == [signal.SIGTERM, signal.SIGKILL, 'wait']
+        assert events.count('wait') == 1
+        with patch('os.killpg') as killpg:
+            try:
+                cleanup_coordinator(child)
+            except RuntimeError:
+                pass
+            else:
+                assert False, 'reaped coordinator accepted'
+            killpg.assert_not_called()
+    # Lost child ownership must never turn its old numeric PID into a signal target.
+    with patch('signal.getsignal', return_value=signal.SIG_DFL), \
+            patch('os.waitid', side_effect=ChildProcessError), patch('os.killpg') as killpg:
+        try:
+            cleanup_coordinator(FakeChild())
+        except ChildProcessError:
+            pass
+        else:
+            assert False, 'lost coordinator ownership accepted'
+        killpg.assert_not_called()
+    with patch('signal.getsignal', return_value=signal.SIG_DFL), \
+            patch('os.waitid', side_effect=OSError(22, 'unsupported')):
+        try:
+            coordinator_waitid_supported()
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'unsupported WNOWAIT accepted'
+    receipt = restart_process_receipt(
+        {'pid': 10, 'start': '100', 'netns_inode': 1},
+        {role: {'pid': pid, 'start': str(pid * 10), 'netns_inode': pid}
+         for role, pid in zip(ROLES[SINGLE_CASE], (11, 12, 13, 14))},
+        {'pid': 15, 'start': '150'}, {'pid': 16, 'start': '160'})
+    assert set(receipt) == {'coordinator', 'holders', 'daemon', 'test_parent'}
+    assert set(receipt['holders']) == set(ROLES[SINGLE_CASE])
+    assert all(set(item) == {'pid', 'start', 'netns_inode'}
+               for item in (receipt['coordinator'], *receipt['holders'].values()))
+    assert all(set(receipt[key]) == {'pid', 'start'} for key in ('daemon', 'test_parent'))
+    assert missing_case_record('sigterm-restart', True, True)['error'] == (
+        'CASE_RECORD_MISSING_AFTER_COORDINATOR_EXIT')
+    assert missing_case_record('sigterm-restart', True, False)['error'] == (
+        'NOT_OBSERVED_BEFORE_ATTEMPT_MARKER')
+    assert missing_case_record('double-nat', False, False)['error'] == 'CASE_NOT_RUN'
     assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE,
                             REFUSED_CASE, SINGLE_CASE, UDP_BLOCK_CASE)
+    assert restart_environment('sigterm-restart', 42) == ['BEE_RESTART_PARENT_PID=42']
+    assert restart_environment(SINGLE_CASE, 42) == []
+    assert restart_parent_args(42, '99') == ['--process-restart', '--restart-parent-pid',
+                                             '42', '--restart-parent-start', '99']
+    parent_argv = ['python3', 'harness.py', '--process-restart']
+    restart_parent_context(42, '99', 42, '99', parent_argv, '/lab', '/lab/harness.py')
+    restart_parent_context(42, '99', 42, '99',
+                           ['python3', '/lab/harness.py', '--process-restart'],
+                           '/elsewhere', '/lab/harness.py')
+    for pid, start, ppid, actual_start, argv, cwd in (
+            (None, '99', 42, '99', parent_argv, '/lab'),
+            (42, None, 42, '99', parent_argv, '/lab'),
+            (42, '99', 43, '99', parent_argv, '/lab'),
+            (42, '99', 42, '100', parent_argv, '/lab'),
+            (42, '99', 42, '99', parent_argv + ['--owned-matrix'], '/lab'),
+            (42, '99', 42, '99', ['python3', 'other.py', '--process-restart'], '/lab'),
+            (42, '99', 42, '99', ['python3', 'harness.py'], '/lab'),
+            (42, '99', 42, '99', ['harness.py', '--process-restart'], '/lab'),
+            (42, '99', 42, '99', parent_argv, '/elsewhere')):
+        try:
+            restart_parent_context(pid, start, ppid, actual_start, argv, cwd,
+                                   '/lab/harness.py')
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'invalid restart parent accepted'
+    assert tuple(RESTART_CASES.items()) == (
+        ('sigkill-restart', 'owned_sigkill_restart_requests_a_new_generation'),
+        ('sigterm-restart', 'owned_sigterm_without_release_reaps_process_and_restarts_mapping'),
+    )
+    assert RESTART_TIMEOUT > len(RESTART_CASES) * CASE_TIMEOUT
+    assert plan_shape(SINGLE_CASE)['namespaces'] == 4
+    restart = {'requested_signal': signal.SIGTERM, 'child_exit_signal': signal.SIGTERM,
+               'child_exit_signaled': True, 'child_pid_reaped_esrch': True,
+               'child_local': f'{CLIENT}:47881', 'child_generation': '1',
+               'dead_owner_slot_readable_after_restart': False,
+               'release_requested_before_kill': False, 'restarted_generation': 1,
+               'restarted_serial': 1, 'restarted_attempts': 1, 'restarted_success': 1,
+               'restarted_renewals': 0, 'socket_table_status': 'MEASURED',
+               'child_socket_inodes_while_held': ['42'], 'child_socket_inodes_after_exit': [],
+               'child_sockets_while_held': ['01004D0A:BB09'], 'child_sockets_after_kill': []}
+    restart_evidence_ok('sigterm-restart', restart)
+    restart_record = {'case': 'sigterm-restart', 'status': 'RECORDED', 'error': None,
+                      'evidence': restart, 'kernel_counters': None,
+                      'kernel_counters_status': 'NOT_OBSERVED', 'public_network_tested': False}
+    restart_text = 'NETWORK_JSON ' + json.dumps(restart_record)
+    assert result_record(restart_text, 'sigterm-restart')['case'] == 'sigterm-restart'
+    try:
+        result_record(restart_text, 'sigkill-restart')
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'wrong restart record id accepted'
+    for bad in ({**restart, 'child_exit_signal': signal.SIGKILL},
+                {**restart, 'child_socket_inodes_after_exit': ['42']}):
+        try:
+            restart_evidence_ok('sigterm-restart', bad)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'invalid restart evidence accepted'
     # The three original cases keep their unchanged 75 s; the fourth only waits one bounded
     # discovery cycle and the fifth one bounded mapping cycle, so only the sixth needs a full slice.
     assert CASE_TIMEOUT == 75 and 0 < JOIN_CASE_TIMEOUT < CASE_TIMEOUT

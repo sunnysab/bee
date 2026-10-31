@@ -45,7 +45,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -2483,6 +2483,52 @@ fn restart_without_a_release_requests_a_new_generation() -> Result<()> {
 const SIGKILL_REPORT: &str = "BEE_SIGKILL_REPORT";
 /// Bound on the child's own probe plus its one bounded observation wait, never an open loop.
 const SIGKILL_CHILD_WAIT: Duration = Duration::from_secs(30);
+const RESTART_PARENT_PID: &str = "BEE_RESTART_PARENT_PID";
+
+fn restart_parent_pid(value: &str) -> Result<libc::pid_t> {
+    let pid: libc::pid_t = value
+        .parse()
+        .map_err(|_| Error::Invalid("RESTART_PARENT_PID_INVALID"))?;
+    require(pid > 1, "RESTART_PARENT_PID_INVALID")?;
+    Ok(pid)
+}
+
+#[test]
+fn restart_parent_pid_rejects_nonpositive_or_invalid_values() {
+    assert_eq!(restart_parent_pid("42").unwrap(), 42);
+    for value in ["", "0", "1", "-1", "abc", "999999999999999999999"] {
+        assert!(restart_parent_pid(value).is_err());
+    }
+}
+
+/// Optional outside the restart runner, whose parent PID enables the death-protection chain.
+fn restart_parent_guard() -> Result<bool> {
+    let value = match std::env::var(RESTART_PARENT_PID) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(false),
+        Err(_) => return Err(Error::Invalid("RESTART_PARENT_PID_INVALID")),
+    };
+    let expected = restart_parent_pid(&value)?;
+    // SAFETY: prctl takes integer arguments; this affects only this test process.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // Linux tracks the creating parent thread; recheck after installation to close the race.
+    require(
+        unsafe { libc::getppid() } == expected,
+        "RESTART_PARENT_CHANGED",
+    )?;
+    Ok(true)
+}
 
 /// One fact the child published; a missing line is `None` instead of an invented default.
 fn sigkill_field<'a>(report: &'a str, key: &str) -> Option<&'a str> {
@@ -2529,7 +2575,7 @@ fn udp_sockets_on(port: u16) -> Option<Vec<String>> {
     )
 }
 
-/// The process a real `SIGKILL` ends: it holds one real gateway mapping and then blocks forever.
+/// The process a real `SIGKILL` or default `SIGTERM` ends: it holds a mapping and blocks.
 ///
 /// This role runs in the harness's owned client namespace, asks the harness-owned stock gateway at
 /// `GATEWAY` for the one internal port that fixture permits, and never releases anything: the
@@ -2539,8 +2585,9 @@ fn udp_sockets_on(port: u16) -> Option<Vec<String>> {
 /// (ADR `connectivity-portmapping`). That residue is the parent's measured fact, not an assumption
 /// made here.
 #[test]
-#[ignore = "child role: spawned by the restart case, blocks until the parent's SIGKILL"]
+#[ignore = "child role: spawned by the restart case, blocks until the parent's controlled signal"]
 fn owned_sigkill_child_holds_a_mapping_until_killed() -> Result<()> {
+    restart_parent_guard()?;
     let input = guard()?;
     let report = PathBuf::from(
         std::env::var(SIGKILL_REPORT).map_err(|_| Error::Invalid("SIGKILL_REPORT_UNSET"))?,
@@ -2613,6 +2660,50 @@ fn owned_sigkill_child_holds_a_mapping_until_killed() -> Result<()> {
 #[test]
 #[ignore = "needs the owned client namespace, the harness stock gateway and a spawnable test binary"]
 fn owned_sigkill_restart_requests_a_new_generation() -> Result<()> {
+    owned_signal_restart(false)
+}
+
+#[test]
+#[ignore = "needs the owned client namespace, the harness stock gateway and a spawnable test binary"]
+fn owned_sigterm_without_release_reaps_process_and_restarts_mapping() -> Result<()> {
+    owned_signal_restart(true)
+}
+
+/// Ensures every early return or panic kills and reaps the owned child.
+struct RestartChild(Child, bool);
+
+impl Drop for RestartChild {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Socket inodes in the current network namespace for the fixture's internal port.
+fn udp_inodes_on(port: u16) -> Option<Vec<String>> {
+    let table = fs::read_to_string("/proc/net/udp").ok()?;
+    Some(
+        table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let local = *fields.get(1)?;
+                let inode = *fields.get(9)?;
+                (local
+                    .split_once(':')
+                    .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+                    == Some(port))
+                .then(|| inode.to_string())
+            })
+            .collect(),
+    )
+}
+
+fn owned_signal_restart(sigterm: bool) -> Result<()> {
+    let guarded = restart_parent_guard()?;
     let input = guard()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2622,140 +2713,215 @@ fn owned_sigkill_restart_requests_a_new_generation() -> Result<()> {
     // One more caller-owned 0700 directory under `TMPDIR` for the report, removed with the case.
     let reports = super::super::Scratch::new()?;
     let report = reports.0.join("sigkill-report");
-    run_case("sigkill-restart", || {
-        let mut child = Command::new(std::env::current_exe()?)
-            .args([
+    run_case(
+        if sigterm {
+            "sigterm-restart"
+        } else {
+            "sigkill-restart"
+        },
+        || {
+            let mut command = Command::new(std::env::current_exe()?);
+            command.args([
                 "--exact",
                 "connectivity::join_tests::perf::network::owned_sigkill_child_holds_a_mapping_until_killed",
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(SIGKILL_REPORT, &report)
-            .spawn()?;
-        let pid = child.id();
-        // Bounded poll of a file the child publishes once and then only holds: no open wait.
-        let deadline = Instant::now() + SIGKILL_CHILD_WAIT;
-        let mut published = None;
-        while Instant::now() < deadline && published.is_none() {
-            published = fs::read_to_string(&report).ok();
-            if published.is_none() {
-                // A child that died before publishing can never publish: stop on the real exit.
-                require(
-                    child.try_wait()?.is_none(),
-                    "SIGKILL_CHILD_EXITED_WITHOUT_A_REPORT",
-                )?;
-                std::thread::sleep(Duration::from_millis(50));
+            .env(SIGKILL_REPORT, &report);
+            if guarded {
+                command.env(RESTART_PARENT_PID, std::process::id().to_string());
             }
-        }
-        let Some(published) = published else {
-            // A child that failed before publishing emitted its own record on this stdout.
-            child.kill()?;
-            child.wait()?;
-            return Err(Error::Invalid("SIGKILL_CHILD_NO_REPORT"));
-        };
-        let reported_pid = sigkill_field(&published, "pid").and_then(|pid| pid.parse().ok());
-        let child_external = sigkill_field(&published, "external")
-            .ok_or(Error::Invalid("SIGKILL_CHILD_REPORT_EXTERNAL"))?;
-        require(reported_pid == Some(pid), "SIGKILL_CHILD_REPORT_PID")?;
-        let sockets_held = udp_sockets_on(PORT_A);
-        child.kill()?;
-        let status = child.wait()?;
-        let sockets_after = udp_sockets_on(PORT_A);
-        // `SIGKILL` cannot be caught, blocked or ignored, and `wait` reaps the pid: a signaled
-        // status plus a zero-signal probe that finds nothing is the whole proof of a real kill.
-        let signaled = status.signal() == Some(libc::SIGKILL);
-        // SAFETY: signal 0 sends nothing; it only asks the kernel whether this pid still exists.
-        let reaped = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        require(signaled && reaped, "SIGKILL_CHILD_SURVIVED")?;
-        let socket_table = match (&sockets_held, &sockets_after) {
-            (Some(held), Some(after)) => {
-                require(
-                    !held.is_empty() && after.is_empty(),
-                    "SIGKILL_CHILD_SOCKET_SURVIVED",
-                )?;
-                "MEASURED"
+            let mut child = RestartChild(command.spawn()?, false);
+            let pid = child.0.id();
+            // Bounded poll of a file the child publishes once and then only holds: no open wait.
+            let deadline = Instant::now() + SIGKILL_CHILD_WAIT;
+            let mut published = None;
+            while Instant::now() < deadline && published.is_none() {
+                published = fs::read_to_string(&report).ok();
+                if published.is_none() {
+                    // A child that died before publishing can never publish: stop on the real exit.
+                    if child.0.try_wait()?.is_some() {
+                        child.1 = true;
+                        return Err(Error::Invalid("SIGKILL_CHILD_EXITED_WITHOUT_A_REPORT"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            _ => "NOT_MEASURED",
-        };
+            let Some(published) = published else {
+                // A child that failed before publishing emitted its own record on this stdout.
+                child.0.kill()?;
+                child.0.wait()?;
+                child.1 = true;
+                return Err(Error::Invalid("SIGKILL_CHILD_NO_REPORT"));
+            };
+            let reported_pid = sigkill_field(&published, "pid").and_then(|pid| pid.parse().ok());
+            let child_external = sigkill_field(&published, "external")
+                .ok_or(Error::Invalid("SIGKILL_CHILD_REPORT_EXTERNAL"))?;
+            require(reported_pid == Some(pid), "SIGKILL_CHILD_REPORT_PID")?;
+            if std::env::var_os("BEE_RESTART_FAULT_HOLD").is_some() {
+                println!("NETWORK_RESTART_FAULT_READY {{\"child_pid\":{pid}}}");
+                std::io::stdout().flush()?;
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            let sockets_held = udp_sockets_on(PORT_A);
+            let inodes_held = if sigterm { udp_inodes_on(PORT_A) } else { None };
+            let signal = if sigterm {
+                libc::SIGTERM
+            } else {
+                libc::SIGKILL
+            };
+            if sigterm {
+                require(
+                    pid > 0 && pid <= libc::pid_t::MAX as u32,
+                    "SIGTERM_CHILD_PID_INVALID",
+                )?;
+                // SAFETY: the positive PID comes from our live owned Child, never from its report.
+                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            } else {
+                child.0.kill()?;
+            }
+            let status = if sigterm {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(status) = child.0.try_wait()? {
+                        break status;
+                    }
+                    require(Instant::now() < deadline, "SIGTERM_CHILD_DID_NOT_EXIT")?;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                child.0.wait()?
+            };
+            child.1 = true;
+            let sockets_after = udp_sockets_on(PORT_A);
+            let inodes_after = if sigterm { udp_inodes_on(PORT_A) } else { None };
+            // A signaled status and an ESRCH probe after wait prove termination and reaping.
+            let signaled = status.signal() == Some(signal);
+            // SAFETY: signal 0 sends nothing; it only asks the kernel whether this pid still exists.
+            let reaped = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            require(signaled && reaped, "SIGKILL_CHILD_SURVIVED")?;
+            let socket_table = match (&sockets_held, &sockets_after) {
+                (Some(held), Some(after)) => {
+                    require(
+                        !held.is_empty() && after.is_empty(),
+                        "SIGKILL_CHILD_SOCKET_SURVIVED",
+                    )?;
+                    "MEASURED"
+                }
+                _ => "NOT_MEASURED",
+            };
 
-        // The restarted owner is the same identity and the same internal tuple: nothing of the
-        // dead process may be readable here before its own enable.
-        let (mut node, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
-        let before = node.statistics_snapshot(WALL, 0);
-        require(
-            node.port_mapping.is_none()
-                && node.port_mapping_observation().is_none()
-                && node.port_mapping_serial == 0
-                && before.counters[Counter::PortMappingAttempts as usize] == 0,
-            "SIGKILL_RESTART_READ_THE_DEAD_OWNER",
-        )?;
-        node.enable_port_mapping(
-            GatewayBinding {
-                local_addr: CLIENT,
-                gateway_addr: GATEWAY,
-                interface: "veth-a".to_string(),
-            },
-            runtime.handle(),
-        )?;
-        let mut now = 0u64;
-        wait_observation(std::slice::from_mut(&mut node), &runtime, &mut now)?;
-        let observation = node
-            .port_mapping_observation()
-            .ok_or(Error::Invalid("SIGKILL_RESTART_NO_OBSERVATION"))?;
-        let snapshot = node.statistics_snapshot(WALL, now);
-        let renewals = snapshot.counters[Counter::PortMappingRenewSuccess as usize];
-        require(
-            observation.generation == 1
+            if sigterm {
+                require(
+                    socket_table == "MEASURED",
+                    "SIGTERM_SOCKET_TABLE_UNAVAILABLE",
+                )?;
+                let held = inodes_held
+                    .as_ref()
+                    .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
+                let after = inodes_after
+                    .as_ref()
+                    .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
+                require(
+                    !held.is_empty() && held.iter().all(|inode| !after.contains(inode)),
+                    "SIGTERM_CHILD_INODE_SURVIVED",
+                )?;
+                require(
+                    sigkill_field(&published, "local")
+                        == Some(SocketAddrV4::new(CLIENT, PORT_A).to_string().as_str())
+                        && sigkill_field(&published, "generation") == Some("1"),
+                    "SIGTERM_CHILD_MAPPING_UNEXPECTED",
+                )?;
+            }
+
+            // The restarted owner is the same identity and the same internal tuple: nothing of the
+            // dead process may be readable here before its own enable.
+            let (mut node, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+            let before = node.statistics_snapshot(WALL, 0);
+            require(
+                node.port_mapping.is_none()
+                    && node.port_mapping_observation().is_none()
+                    && node.port_mapping_serial == 0
+                    && before.counters[Counter::PortMappingAttempts as usize] == 0,
+                "SIGKILL_RESTART_READ_THE_DEAD_OWNER",
+            )?;
+            node.enable_port_mapping(
+                GatewayBinding {
+                    local_addr: CLIENT,
+                    gateway_addr: GATEWAY,
+                    interface: "veth-a".to_string(),
+                },
+                runtime.handle(),
+            )?;
+            let mut now = 0u64;
+            wait_observation(std::slice::from_mut(&mut node), &runtime, &mut now)?;
+            let observation = node
+                .port_mapping_observation()
+                .ok_or(Error::Invalid("SIGKILL_RESTART_NO_OBSERVATION"))?;
+            let snapshot = node.statistics_snapshot(WALL, now);
+            let renewals = snapshot.counters[Counter::PortMappingRenewSuccess as usize];
+            require(
+                observation.generation == 1
                 && node.port_mapping_serial == 1
                 && snapshot.counters[Counter::PortMappingAttempts as usize] == 1
                 && snapshot.counters[Counter::PortMappingSuccess as usize] == 1
                 // A renewal would mean this process re-read an earlier lease instead of asking.
                 && renewals == 0,
-            "SIGKILL_RESTART_DID_NOT_REQUEST_A_NEW_GENERATION",
-        )?;
-        require(
-            observation.local == SocketAddrV4::new(CLIENT, PORT_A) && observation.socket == 0,
-            "SIGKILL_RESTART_MAPPING_NOT_ITS_OWN",
-        )?;
-        // Measured, never assumed: the gateway may hand back the very tuple the dead owner held.
-        let external_is_new = observation.external.to_string() != child_external;
-        let gateway_lease = if external_is_new {
-            "NEW"
-        } else {
-            "REUSED_SAME_INTERNAL_TUPLE"
-        };
-        let evidence = json!({
-            "child_pid": pid,
-            "child_local": sigkill_field(&published, "local"),
-            "child_external": child_external,
-            "child_generation": sigkill_field(&published, "generation"),
-            "child_observed_ms": sigkill_field(&published, "observed_ms"),
-            "child_lease_ms": sigkill_field(&published, "lease_ms"),
-            "child_exit_signaled": signaled,
-            "child_exit_status": status.to_string(),
-            "child_pid_reaped_esrch": reaped,
-            "child_sockets_while_held": sockets_held,
-            "child_sockets_after_kill": sockets_after,
-            "socket_table_status": socket_table,
-            "restarted_external": observation.external.to_string(),
-            "restarted_generation": observation.generation,
-            "restarted_serial": node.port_mapping_serial,
-            "restarted_attempts": snapshot.counters[Counter::PortMappingAttempts as usize],
-            "restarted_success": snapshot.counters[Counter::PortMappingSuccess as usize],
-            "restarted_renewals": renewals,
-            "external_is_new": external_is_new,
-            "gateway_lease": gateway_lease,
-            "gateway_log_evidence": "NOT_CAPTURED",
-            "gateway_log_evidence_reason": "THE_DAEMON_SYSLOG_PATH_IS_NOT_PASSED_TO_THE_CASE",
-            "dead_owner_slot_readable_after_restart": false,
-            "release_requested_before_kill": false,
-            "old_gateway_lease": "replaced_by_the_gateway_on_the_same_internal_tuple",
-        });
-        runtime.block_on(node.disable_port_mapping())?;
-        Ok(evidence)
-    })
+                "SIGKILL_RESTART_DID_NOT_REQUEST_A_NEW_GENERATION",
+            )?;
+            require(
+                observation.local == SocketAddrV4::new(CLIENT, PORT_A) && observation.socket == 0,
+                "SIGKILL_RESTART_MAPPING_NOT_ITS_OWN",
+            )?;
+            // Measured, never assumed: the gateway may hand back the very tuple the dead owner held.
+            let external_is_new = observation.external.to_string() != child_external;
+            let gateway_lease = if external_is_new {
+                "NEW"
+            } else {
+                "REUSED_SAME_INTERNAL_TUPLE"
+            };
+            let evidence = json!({
+                "child_pid": pid,
+                "child_local": sigkill_field(&published, "local"),
+                "child_external": child_external,
+                "child_generation": sigkill_field(&published, "generation"),
+                "child_observed_ms": sigkill_field(&published, "observed_ms"),
+                "child_lease_ms": sigkill_field(&published, "lease_ms"),
+                "child_exit_signaled": signaled,
+                "child_exit_signal": status.signal(),
+                "requested_signal": signal,
+                "signal_mode": if sigterm { "DEFAULT_SIGTERM" } else { "SIGKILL" },
+                "child_socket_inodes_while_held": inodes_held,
+                "child_socket_inodes_after_exit": inodes_after,
+                "child_exit_status": status.to_string(),
+                "child_pid_reaped_esrch": reaped,
+                "child_sockets_while_held": sockets_held,
+                "child_sockets_after_kill": sockets_after,
+                "socket_table_status": socket_table,
+                "restarted_external": observation.external.to_string(),
+                "restarted_generation": observation.generation,
+                "restarted_serial": node.port_mapping_serial,
+                "restarted_attempts": snapshot.counters[Counter::PortMappingAttempts as usize],
+                "restarted_success": snapshot.counters[Counter::PortMappingSuccess as usize],
+                "restarted_renewals": renewals,
+                "external_is_new": external_is_new,
+                "gateway_lease": gateway_lease,
+                "gateway_log_evidence": "NOT_CAPTURED",
+                "gateway_log_evidence_reason": "THE_DAEMON_SYSLOG_PATH_IS_NOT_PASSED_TO_THE_CASE",
+                "dead_owner_slot_readable_after_restart": false,
+                "release_requested_before_kill": false,
+                "old_gateway_lease": "replaced_by_the_gateway_on_the_same_internal_tuple",
+            });
+            runtime.block_on(node.disable_port_mapping())?;
+            Ok(evidence)
+        },
+    )
 }
 
 #[test]
