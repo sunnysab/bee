@@ -1,5 +1,11 @@
 # portmapper 补丁说明
 
+## 映射任务成功计数
+
+SDK `Client::metrics()` 新增固定 `map_successes` 与 `renew_successes` 计数器，分别累计当前端口、binding revision 和 active 围栏仍有效且成功发布的 create / renew 逻辑任务结果；同一外部 tuple 的真实续租也计数。renew 在没有当前 mapping 时退化为 create。取消、丢弃、失权和序号耗尽的结果不计成功。`mapping_attempts` 是启动的 create/renew 逻辑任务数，不是 PCP、NAT-PMP 或 UPnP RPC 数；`mapping_failures` 包含不同阶段和取消/join 情况，不能以两者相减推成功。成功计数不是公网可达性证明，也不意味着网关日后一定保留 lease。
+
+Node 分别统计 enable API 的调用/接受，以及 SDK 任务启动、create 和 renew 成功增量；暂停、绑定换代、停止和统计开关边界推进基线，不补记失权或关闭窗口。不同 SDK 原子计数和授权变化不是跨线程事务，边界采样只能保守归属，不能声称窗口严格原子。失败分类仍混合同步预检、probe 和 mapping task，仅作诊断；冲突仍只表示本地 tuple 不一致，不把所有拒绝解释为端口竞争。
+
 ## 映射失败诊断（PM-03）
 
 `MappingSnapshot` 在 `revision`、`info` 外新增 `info_sequence`、`failure` 与 `failure_counts`。这是本地 vendor 的公开 Rust 结构体扩展，仓内穷尽构造已迁移；外部构造者也须补齐字段。只有真正 map/renew 成功推进成功序号，失败保留旧 info 和原序号且不重新通知 legacy `watch_mapping_info`。消费者不得再把每次快照通知中的 Some 当作新续租；Node 只对新成功序号刷新期限。

@@ -79,6 +79,24 @@ pub enum Reachability {
     Verified,
 }
 
+#[derive(Clone, Copy, Default)]
+struct MappingSdkCounts {
+    attempts: u64,
+    creates: u64,
+    renewals: u64,
+}
+
+impl MappingSdkCounts {
+    fn read(client: &Client) -> Self {
+        let metrics = client.metrics();
+        Self {
+            attempts: metrics.mapping_attempts.get(),
+            creates: metrics.map_successes.get(),
+            renewals: metrics.renew_successes.get(),
+        }
+    }
+}
+
 /// One bound client, its exact tuple and what it last published.
 pub(crate) struct PortMapping {
     /// Kept until `Client::shutdown` confirms the teardown, so ownership survives cancellation.
@@ -86,6 +104,8 @@ pub(crate) struct PortMapping {
     info: tokio::sync::watch::Receiver<MappingSnapshot>,
     seen_info_sequence: u64,
     seen_failure_counts: MappingFailureCounts,
+    seen_sdk_counts: MappingSdkCounts,
+    seen_collection_state: u64,
     binding_revision: u64,
     binding: GatewayBinding,
     socket: usize,
@@ -179,6 +199,7 @@ impl PortMapping {
                 self.published = false;
                 self.observation = None;
                 self.disabled = true;
+                self.rebaseline_sdk_metrics();
                 if let Some(client) = &self.client {
                     client.deactivate();
                 }
@@ -211,6 +232,7 @@ impl PortMapping {
     /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
     fn stop(&mut self) {
         if self.disabled {
+            self.rebaseline_sdk_metrics();
             return;
         }
         self.published = false;
@@ -226,11 +248,57 @@ impl PortMapping {
     /// being re-read as an answer of its own once publication resumes. Only a notification after the
     /// resume may publish again. Nothing here is awaited, spawned or written.
     fn discard(&mut self) {
+        self.rebaseline_sdk_metrics();
         if matches!(self.info.has_changed(), Ok(true)) {
             let latest = self.info.borrow_and_update();
             self.seen_info_sequence = self.seen_info_sequence.max(latest.info_sequence);
             self.seen_failure_counts = latest.failure_counts;
         }
+    }
+
+    /// Advance the SDK baseline even while publication or statistics are disabled.
+    fn rebaseline_sdk_metrics(&mut self) {
+        if let Some(client) = &self.client {
+            self.seen_sdk_counts = MappingSdkCounts::read(client);
+        }
+    }
+
+    /// Separate atomics are not transactional; reject a window whose binding fence changes.
+    fn sample_sdk_metrics(&mut self, registry: &crate::telemetry::Registry) {
+        let Some(client) = &self.client else { return };
+        let collection_before = registry.collection_state();
+        let before = client.binding_state();
+        let latest = MappingSdkCounts::read(client);
+        let after = client.binding_state();
+        let collection_after = registry.collection_state();
+        let previous = std::mem::replace(&mut self.seen_sdk_counts, latest);
+        let previous_collection =
+            std::mem::replace(&mut self.seen_collection_state, collection_after);
+        if collection_before != collection_after
+            || collection_after != previous_collection
+            || collection_after & 1 == 0
+            || !self.published
+            || self.disabled
+            || !before.valid
+            || !after.valid
+            || before.revision != self.binding_revision
+            || after.revision != before.revision
+            || before.revision == u64::MAX
+        {
+            return;
+        }
+        registry.add(
+            crate::telemetry::Counter::PortMappingAttempts,
+            latest.attempts.saturating_sub(previous.attempts),
+        );
+        registry.add(
+            crate::telemetry::Counter::PortMappingSuccess,
+            latest.creates.saturating_sub(previous.creates),
+        );
+        registry.add(
+            crate::telemetry::Counter::PortMappingRenewSuccess,
+            latest.renewals.saturating_sub(previous.renewals),
+        );
     }
 
     fn binding_current(&self) -> bool {
@@ -245,8 +313,8 @@ impl PortMapping {
     ///
     /// An answer that reached its own deadline is withdrawn first, so neither the same value nor
     /// its generation can be read as current again. Only a new success sequence is a new fact:
-    /// re-reading the same value neither republishes nor extends anything, while a renewal that
-    /// keeps the external port still counts as one.
+    /// re-reading the same value neither republishes nor extends anything. A renewal retaining the
+    /// same external port can still be a new observation; task metrics are sampled separately.
     fn refresh(
         &mut self,
         metrics: &crate::telemetry::Registry,
@@ -318,10 +386,6 @@ impl PortMapping {
                     // Seen only after the window it was granted could have ended: no fact at all.
                     None
                 } else if let Some(revision) = self.observation_revision.checked_add(1) {
-                    if self.observation_revision > 0 {
-                        // A second answer of this slot is a renewal of the same leased tuple.
-                        metrics.add(crate::telemetry::Counter::PortMappingRenewSuccess, 1);
-                    }
                     self.observation_revision = revision;
                     Some(MappingObservation {
                         generation: self.generation,
@@ -371,12 +435,12 @@ impl Node {
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
         self.telemetry
-            .add(crate::telemetry::Counter::PortMappingAttempts, 1);
+            .add(crate::telemetry::Counter::PortMappingEnableAttempts, 1);
         let result = self.enable_port_mapping_gated(binding, handle);
         match &result {
             Ok(()) => self
                 .telemetry
-                .add(crate::telemetry::Counter::PortMappingSuccess, 1),
+                .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
             Err(Error::Invalid(code)) => self.telemetry.record_mapping_failure(code),
             Err(_) => self.telemetry.record_mapping_failure(""),
         }
@@ -421,6 +485,8 @@ impl Node {
             .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
         let info = client.watch_mapping_snapshot();
         let binding_revision = client.binding_state().revision;
+        let seen_collection_state = self.telemetry.collection_state();
+        let seen_sdk_counts = MappingSdkCounts::read(&client);
         client.update_local_port(port);
         // The first tick must not date a value that waited out this enable as fresh, and `enable`
         // has no clock of its own, so the slot inherits this Node's latest logical time.
@@ -431,6 +497,8 @@ impl Node {
             info,
             seen_info_sequence: 0,
             seen_failure_counts: MappingFailureCounts::default(),
+            seen_sdk_counts,
+            seen_collection_state,
             binding_revision,
             binding,
             socket,
@@ -584,6 +652,10 @@ impl Node {
             return;
         };
         if state.disabled {
+            self.port_mapping
+                .as_mut()
+                .expect("checked")
+                .rebaseline_sdk_metrics();
             return;
         }
         #[cfg(feature = "connectivity-dht")]
@@ -618,6 +690,7 @@ impl Node {
             #[cfg(feature = "connectivity-dht")]
             self.discovery_revoke_announcement();
             let state = self.port_mapping.as_mut().expect("checked");
+            state.rebaseline_sdk_metrics();
             state.observation = None;
             let delta = kernel.revision.checked_sub(state.binding_revision);
             match delta.and_then(|delta| state.generation.checked_add(delta)) {
@@ -670,6 +743,7 @@ impl Node {
                         state.discard();
                     }
                     state.published = true;
+                    state.sample_sdk_metrics(&self.telemetry);
                     state.refresh(&self.telemetry, now, since)
                 };
                 for (code, count) in [
@@ -725,6 +799,16 @@ impl Node {
             if previous != current {
                 self.discovery_revoke_announcement();
             }
+        }
+    }
+
+    /// Rebase on real collection-switch transitions, including a period with no Node polls.
+    pub(crate) fn port_mapping_metrics_rebaseline(&mut self) {
+        let collection_state = self.telemetry.collection_state();
+        if let Some(state) = self.port_mapping.as_mut() {
+            state.rebaseline_sdk_metrics();
+            // A concurrent transition changes the fingerprint and forces another rebase at poll.
+            state.seen_collection_state = collection_state;
         }
     }
 

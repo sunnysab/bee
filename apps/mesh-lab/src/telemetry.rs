@@ -8,7 +8,7 @@
 //! never touches the Node/Path safety budgets or the accounting `Node::Stats` already keeps.
 //! It also never resets accumulated history, so re-enabling continues from the old totals.
 use mesh_core::transport::TransportKind;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotone counters. `ALL` is the one source of index order and names.
 #[repr(usize)]
@@ -32,10 +32,14 @@ pub enum Counter {
     ReplayRejects,
     PunchStarted,
     PunchSucceeded,
+    /// Logical SDK create/renew tasks started, not wire RPC attempts.
     PortMappingAttempts,
+    /// Accepted SDK create-task successes, not API enables or external reachability.
     PortMappingSuccess,
+    /// Accepted SDK renewal-task successes, including the same external tuple.
     PortMappingRenewSuccess,
     PortMappingGatewayChanged,
+    /// Mapping answers contradicting this slot's local tuple, not all gateway refusals.
     PortMappingConflicts,
     DhtLookupAttempts,
     DhtAnnounceAttempts,
@@ -51,10 +55,14 @@ pub enum Counter {
     /// The flow's active path moved to a different hop sequence, whatever the reason.
     PathSwitches,
     DialTimeouts,
+    /// Calls to the Node mapping enable API, including refused calls.
+    PortMappingEnableAttempts,
+    /// Enable calls that created a local client, not gateway successes.
+    PortMappingEnableAccepted,
 }
 
 impl Counter {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 36] = [
         Self::PacketsSent,
         Self::BytesSent,
         Self::PacketsReceived,
@@ -89,6 +97,8 @@ impl Counter {
         Self::RelayFallback,
         Self::PathSwitches,
         Self::DialTimeouts,
+        Self::PortMappingEnableAttempts,
+        Self::PortMappingEnableAccepted,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -130,6 +140,8 @@ impl Counter {
             Self::RelayFallback => "mesh_relay_fallback_total",
             Self::PathSwitches => "mesh_path_switches_total",
             Self::DialTimeouts => "mesh_dial_timeouts_total",
+            Self::PortMappingEnableAttempts => "mesh_port_mapping_enable_attempts_total",
+            Self::PortMappingEnableAccepted => "mesh_port_mapping_enable_accepted_total",
         }
     }
 }
@@ -527,10 +539,10 @@ impl TransportTotals {
     }
 }
 
-/// Fixed-size, lock-free local registry. All writes are relaxed atomics: cheap on the send and
-/// receive path, and deliberately not a cross-field transaction.
+/// Fixed-size, lock-free local registry. Counter writes are relaxed atomics; switch transitions
+/// use a coherent atomic fingerprint and are deliberately not a cross-field transaction.
 pub struct Registry {
-    enabled: AtomicBool,
+    collection_state: AtomicU64,
     counters: [AtomicU64; Counter::COUNT],
     gauges: [AtomicU64; Gauge::COUNT],
     drops: [AtomicU64; DropReason::COUNT],
@@ -549,7 +561,7 @@ const _: () = assert!(
 impl Registry {
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled: AtomicBool::new(enabled),
+            collection_state: AtomicU64::new(u64::from(enabled)),
             counters: std::array::from_fn(|_| AtomicU64::new(0)),
             gauges: std::array::from_fn(|_| AtomicU64::new(0)),
             drops: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -562,13 +574,40 @@ impl Registry {
     }
 
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.collection_state() & 1 != 0
+    }
+
+    /// Coherent switch and revision; only real changes advance the revision.
+    pub(crate) fn collection_state(&self) -> u64 {
+        self.collection_state.load(Ordering::Acquire)
     }
 
     /// Local collection switch only: false silences this module and leaves every Node/Path
-    /// budget, `Node::Stats` field and already accumulated total untouched.
+    /// budget, `Node::Stats` field and already accumulated total untouched. At revision exhaustion
+    /// collection is permanently disabled instead of reusing a previous fingerprint.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        const TERMINAL: u64 = u64::MAX - 1;
+        let mut state = self.collection_state();
+        loop {
+            if state == TERMINAL || (state & 1 != 0) == enabled {
+                return;
+            }
+            let revision = state >> 1;
+            let next = if revision >= (u64::MAX >> 1) - 1 {
+                TERMINAL
+            } else {
+                ((revision + 1) << 1) | u64::from(enabled)
+            };
+            match self.collection_state.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     /// Saturating add, so a counter pins at `u64::MAX` instead of wrapping or panicking.
@@ -755,6 +794,36 @@ fn monotone_max(atom: &AtomicU64, value: u64) {
             Ok(_) => return,
             Err(actual) => current = actual,
         }
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn switch_revision_changes_only_on_transitions_and_exhaustion_fails_closed() {
+        let registry = Registry::new(true);
+        let initial = registry.collection_state();
+        registry.set_enabled(true);
+        assert_eq!(registry.collection_state(), initial);
+        registry.set_enabled(false);
+        let disabled = registry.collection_state();
+        assert_ne!(disabled, initial);
+        assert!(!registry.enabled());
+        registry.set_enabled(false);
+        assert_eq!(registry.collection_state(), disabled);
+        registry.set_enabled(true);
+        assert!(registry.enabled());
+        assert_ne!(registry.collection_state(), initial);
+        registry
+            .collection_state
+            .store(u64::MAX - 2, Ordering::Release);
+        registry.set_enabled(false);
+        assert_eq!(registry.collection_state(), u64::MAX - 1);
+        registry.set_enabled(true);
+        assert!(!registry.enabled());
+        assert_eq!(registry.collection_state(), u64::MAX - 1);
     }
 }
 

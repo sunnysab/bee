@@ -6,8 +6,11 @@ use std::sync::Arc;
 impl Node {
     /// Turns off only M8 collection, never existing quotas, replay or wire accounting.
     pub fn set_statistics_enabled(&mut self, enabled: bool) {
-        if self.telemetry.enabled() != enabled {
-            self.telemetry.set_enabled(enabled);
+        let before = self.telemetry.collection_state();
+        self.telemetry.set_enabled(enabled);
+        if self.telemetry.collection_state() != before {
+            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+            self.port_mapping_metrics_rebaseline();
             self.telemetry_at = 0;
             self.telemetry_pending_since = None;
         }

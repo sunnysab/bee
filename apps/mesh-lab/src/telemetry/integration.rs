@@ -149,7 +149,7 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
 #[test]
 fn a_failed_collector_does_not_stop_port_mapping() {
     use crate::connectivity::mapping::tests::{
-        announced, binding, injected_watch, lab, test_runtime,
+        announced, binding, bump_mapping_metrics, injected_watch, lab, test_runtime,
     };
     use crate::telemetry::Gauge;
     use std::{
@@ -166,6 +166,7 @@ fn a_failed_collector_does_not_stop_port_mapping() {
     node.enable_port_mapping(binding(*local.ip()), runtime.handle())
         .expect("enabled");
     let answer = injected_watch(&mut node, &runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
     announced(&answer, local, external, lease);
     node.poll(WALL, 0).expect("poll");
     assert_eq!(
@@ -183,7 +184,8 @@ fn a_failed_collector_does_not_stop_port_mapping() {
         "a refused Collector stays an error, not a panic"
     );
 
-    // A real renewal after the refused export is still published, and its counters still move.
+    // Simulate the SDK's renewal counter separately from the injected watch notification.
+    bump_mapping_metrics(&node, 1, 0, 1);
     announced(&answer, local, external, lease);
     node.poll(WALL, 1_600).expect("poll");
     assert_eq!(
@@ -193,7 +195,7 @@ fn a_failed_collector_does_not_stop_port_mapping() {
         1_600
     );
     let snapshot = node.statistics_snapshot(WALL, 1_600);
-    assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 2);
     assert_eq!(snapshot.counters[Counter::PortMappingSuccess as usize], 1);
     assert_eq!(
         snapshot.counters[Counter::PortMappingRenewSuccess as usize],

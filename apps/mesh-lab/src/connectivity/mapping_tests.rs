@@ -233,9 +233,17 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
         Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))
     ));
     assert!(dual.port_mapping.is_none());
-    // A refused enable is one attempt without a success, in the binding bucket of the reasons.
+    // A refused enable is one API attempt and no backend task or accepted enable.
     let refused = dual.statistics_snapshot(WALL, 0);
-    assert_eq!(refused.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(
+        refused.counters[Counter::PortMappingEnableAttempts as usize],
+        1
+    );
+    assert_eq!(
+        refused.counters[Counter::PortMappingEnableAccepted as usize],
+        0
+    );
+    assert_eq!(refused.counters[Counter::PortMappingAttempts as usize], 0);
     assert_eq!(refused.counters[Counter::PortMappingSuccess as usize], 0);
     assert_eq!(
         refused.mapping_failures[MappingFailure::Binding as usize],
@@ -565,7 +573,29 @@ pub(crate) fn injected_watch(
     state.binding_revision = revision;
     state.info = watch;
     state.observation = None;
+    state.rebaseline_sdk_metrics();
     answer
+}
+
+/// Synthetic SDK task counts; watch notifications alone never imply a task outcome.
+pub(crate) fn bump_mapping_metrics(node: &Node, attempts: usize, creates: usize, renewals: usize) {
+    let metrics = node
+        .port_mapping
+        .as_ref()
+        .expect("state")
+        .client
+        .as_ref()
+        .expect("client")
+        .metrics();
+    for _ in 0..attempts {
+        metrics.mapping_attempts.inc();
+    }
+    for _ in 0..creates {
+        metrics.map_successes.inc();
+    }
+    for _ in 0..renewals {
+        metrics.renew_successes.inc();
+    }
 }
 
 /// One answer for the slot's own tuple, exactly as the backend would publish it.
@@ -604,6 +634,173 @@ fn mapped(
         .expect("enabled");
     let answer = injected_watch(&mut node, runtime);
     (node, local, answer)
+}
+
+#[test]
+fn sdk_mapping_deltas_do_not_depend_on_watch_notifications() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let before = node.statistics_snapshot(WALL, 0);
+    assert_eq!(
+        before.counters[Counter::PortMappingEnableAttempts as usize],
+        1
+    );
+    assert_eq!(
+        before.counters[Counter::PortMappingEnableAccepted as usize],
+        1
+    );
+    assert_eq!(before.counters[Counter::PortMappingAttempts as usize], 0);
+    assert_eq!(before.counters[Counter::PortMappingSuccess as usize], 0);
+    bump_mapping_metrics(&node, 3, 1, 2);
+    node.poll(WALL, 0).unwrap();
+    let first = node.statistics_snapshot(WALL, 0);
+    assert_eq!(first.counters[Counter::PortMappingAttempts as usize], 3);
+    assert_eq!(first.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(first.counters[Counter::PortMappingRenewSuccess as usize], 2);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    bump_mapping_metrics(&node, 2, 0, 2);
+    node.poll(WALL, 1).unwrap();
+    node.poll(WALL, 2).unwrap();
+    let after = node.statistics_snapshot(WALL, 2);
+    assert_eq!(after.counters[Counter::PortMappingAttempts as usize], 5);
+    assert_eq!(after.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(after.counters[Counter::PortMappingRenewSuccess as usize], 4);
+    assert!(node.port_mapping_observation().is_some());
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    node.poll(WALL, 3).unwrap();
+    let watch_only = node.statistics_snapshot(WALL, 3);
+    assert_eq!(
+        watch_only.counters[Counter::PortMappingAttempts as usize],
+        5
+    );
+    assert_eq!(watch_only.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        watch_only.counters[Counter::PortMappingRenewSuccess as usize],
+        4
+    );
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn sdk_mapping_deltas_discard_suspended_and_resume_windows() {
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
+        .unwrap();
+    let _answer = injected_watch(&mut node, &runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
+    node.poll(WALL, 0).unwrap();
+    {
+        let view = node.management_view.as_mut().unwrap();
+        view.routes_required = true;
+        view.routes_version = 0;
+    }
+    node.poll(WALL, 100).unwrap();
+    bump_mapping_metrics(&node, 2, 1, 1);
+    node.poll(WALL, 200).unwrap();
+    bump_mapping_metrics(&node, 2, 1, 1);
+    node.management_view.as_mut().unwrap().routes_version = 1;
+    node.poll(WALL, 300).unwrap();
+    let resumed = node.statistics_snapshot(WALL, 300);
+    assert_eq!(resumed.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(resumed.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        resumed.counters[Counter::PortMappingRenewSuccess as usize],
+        0
+    );
+    bump_mapping_metrics(&node, 1, 0, 1);
+    node.poll(WALL, 400).unwrap();
+    let after = node.statistics_snapshot(WALL, 400);
+    assert_eq!(after.counters[Counter::PortMappingAttempts as usize], 2);
+    assert_eq!(after.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(after.counters[Counter::PortMappingRenewSuccess as usize], 1);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn sdk_mapping_deltas_rebase_on_actual_statistics_switches() {
+    let runtime = test_runtime();
+    let (mut node, _, _answer) = mapped(&runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
+    node.poll(WALL, 0).unwrap();
+    node.set_statistics_enabled(false);
+    bump_mapping_metrics(&node, 4, 2, 2);
+    // No poll is needed to discard the disabled window.
+    node.set_statistics_enabled(true);
+    bump_mapping_metrics(&node, 1, 0, 1);
+    node.set_statistics_enabled(true); // A no-op must not discard an authorized window.
+    node.poll(WALL, 1).unwrap();
+    let sample = node.statistics_snapshot(WALL, 1);
+    assert_eq!(sample.counters[Counter::PortMappingAttempts as usize], 2);
+    assert_eq!(sample.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        sample.counters[Counter::PortMappingRenewSuccess as usize],
+        1
+    );
+    node.set_statistics_enabled(false);
+    bump_mapping_metrics(&node, 2, 1, 1);
+    node.poll(WALL, 2).unwrap();
+    node.set_statistics_enabled(true);
+    node.poll(WALL, 3).unwrap();
+    let after = node.statistics_snapshot(WALL, 3);
+    assert_eq!(after.counters[Counter::PortMappingAttempts as usize], 2);
+    assert_eq!(after.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(after.counters[Counter::PortMappingRenewSuccess as usize], 1);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn registry_switch_without_node_poll_does_not_replay_mapping_deltas() {
+    let runtime = test_runtime();
+    let (mut node, _, _answer) = mapped(&runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
+    node.poll(WALL, 0).unwrap();
+    let registry = node.statistics_registry();
+    registry.set_enabled(false);
+    bump_mapping_metrics(&node, 4, 2, 2);
+    registry.set_enabled(true);
+    // No Node poll occurred while collection was disabled: the fingerprint forces a rebase.
+    node.poll(WALL, 1).unwrap();
+    let resumed = node.statistics_snapshot(WALL, 1);
+    assert_eq!(resumed.counters[Counter::PortMappingAttempts as usize], 1);
+    assert_eq!(resumed.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(
+        resumed.counters[Counter::PortMappingRenewSuccess as usize],
+        0
+    );
+    bump_mapping_metrics(&node, 1, 0, 1);
+    registry.set_enabled(true); // A no-op cannot erase this authorized window.
+    node.poll(WALL, 2).unwrap();
+    let after = node.statistics_snapshot(WALL, 2);
+    assert_eq!(after.counters[Counter::PortMappingAttempts as usize], 2);
+    assert_eq!(after.counters[Counter::PortMappingSuccess as usize], 1);
+    assert_eq!(after.counters[Counter::PortMappingRenewSuccess as usize], 1);
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
+#[test]
+fn sdk_mapping_deltas_are_discarded_when_the_slot_stops() {
+    let runtime = test_runtime();
+    let (mut node, _, _answer) = mapped(&runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
+    let closing = node.disable_port_mapping();
+    bump_mapping_metrics(&node, 1, 0, 1);
+    node.poll(WALL, 0).unwrap();
+    let stats = node.statistics_snapshot(WALL, 0);
+    assert_eq!(stats.counters[Counter::PortMappingAttempts as usize], 0);
+    assert_eq!(stats.counters[Counter::PortMappingSuccess as usize], 0);
+    assert_eq!(stats.counters[Counter::PortMappingRenewSuccess as usize], 0);
+    runtime.block_on(closing).unwrap();
+    node.poll(WALL, 1).unwrap();
+    assert!(node.port_mapping.is_none());
 }
 
 #[test]
@@ -656,12 +853,13 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
     let lease = Some(Duration::from_millis(2_000));
 
+    bump_mapping_metrics(&node, 1, 1, 0);
     announced(&answer, local, external, lease);
     node.poll(WALL, 0).expect("poll");
     let first = node.port_mapping_observation().expect("published");
     assert_eq!(first.observed_ms, 0, "a reported lease bounds the answer");
     assert_eq!(first.validation_deadline_ms, 2_000);
-    // The first answer is an enable that worked, not a renewal of an earlier one.
+    // The separately injected SDK create, not the accepted enable or watch value, is counted.
     let counters = node.statistics_snapshot(WALL, 0);
     assert_eq!(counters.counters[Counter::PortMappingAttempts as usize], 1);
     assert_eq!(counters.counters[Counter::PortMappingSuccess as usize], 1);
@@ -684,12 +882,13 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
 
     // A renewal that keeps the external port is still a new backend fact, so it does renew it. The
     // window starts at the previous read, never later, so it never outlives the gateway's lease.
+    bump_mapping_metrics(&node, 1, 0, 1);
     announced(&answer, local, external, lease);
     node.poll(WALL, 1_600).expect("poll");
     let renewed = node.port_mapping_observation().expect("renewed");
     assert_eq!(renewed.observed_ms, 1_600);
     assert_eq!(renewed.validation_deadline_ms, 3_500);
-    // Only the real second answer is a renewal: the poll in between was not one.
+    // The simulated SDK renewal is counted; re-reading or replacing a watch alone is not.
     assert_eq!(
         node.statistics_snapshot(WALL, 1_600).counters[Counter::PortMappingRenewSuccess as usize],
         1
@@ -756,6 +955,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
         snapshot.failure = Some(MappingFailureKind::Unsupported);
         snapshot.failure_counts.unsupported += 1;
     });
+    bump_mapping_metrics(&node, 1, 0, 1);
     announced(&answer, local, external, lease);
     assert!(answer.borrow().failure.is_none());
     node.poll(WALL, 600).unwrap();
@@ -1383,6 +1583,50 @@ fn recheck_real_binding(runtime: &tokio::runtime::Runtime, node: &Node) -> u64 {
         .expect("the real listener is stopped and the same kernel binding is rechecked");
     });
     client.binding_state().revision
+}
+
+#[test]
+fn sdk_mapping_deltas_discard_a_binding_revision_window() {
+    let runtime = test_runtime();
+    let (mut node, _, _answer) = mapped(&runtime);
+    bump_mapping_metrics(&node, 1, 1, 0);
+    node.poll(WALL, 0).unwrap();
+    let first = node.statistics_snapshot(WALL, 0);
+    let attempts = first.counters[Counter::PortMappingAttempts as usize];
+    let creates = first.counters[Counter::PortMappingSuccess as usize];
+    let renewals = first.counters[Counter::PortMappingRenewSuccess as usize];
+    recheck_real_binding(&runtime, &node);
+    bump_mapping_metrics(&node, 3, 1, 2);
+    node.poll(WALL, 100).unwrap(); // The new revision withdraws and rebases before returning.
+    let boundary = node.statistics_snapshot(WALL, 100);
+    assert_eq!(
+        boundary.counters[Counter::PortMappingAttempts as usize],
+        attempts
+    );
+    assert_eq!(
+        boundary.counters[Counter::PortMappingSuccess as usize],
+        creates
+    );
+    assert_eq!(
+        boundary.counters[Counter::PortMappingRenewSuccess as usize],
+        renewals
+    );
+    bump_mapping_metrics(&node, 1, 0, 1);
+    node.poll(WALL, 200).unwrap();
+    let after = node.statistics_snapshot(WALL, 200);
+    assert_eq!(
+        after.counters[Counter::PortMappingAttempts as usize],
+        attempts + 1
+    );
+    assert_eq!(
+        after.counters[Counter::PortMappingSuccess as usize],
+        creates
+    );
+    assert_eq!(
+        after.counters[Counter::PortMappingRenewSuccess as usize],
+        renewals + 1
+    );
+    runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
 #[test]

@@ -17,7 +17,10 @@ use crate::{
         DiscoverySeeds,
         dht::{DhtBackend, verify_announce},
         discovery::{Config as DiscoveryConfig, TestAnnounceOutcome},
-        mapping::{Reachability, injected_discovery_watch, tests::announced},
+        mapping::{
+            Reachability, injected_discovery_watch,
+            tests::{announced, bump_mapping_metrics},
+        },
     },
     enrollment::Config,
     experiment::{WALL, ipv4, ipv6, path, pump, session},
@@ -3277,6 +3280,7 @@ fn restart_without_a_release_requests_a_new_generation() -> Result<()> {
         // Its own enable is a new request, and the answer it publishes is the new one, never A's.
         let answer = injected_discovery_watch(&mut b, &runtime)?;
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        bump_mapping_metrics(&b, 1, 1, 0);
         announced(&answer, local, external_b, Some(Duration::from_secs(120)));
         b.poll(WALL, 0)?;
         let second = b

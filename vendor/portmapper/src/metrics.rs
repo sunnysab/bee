@@ -12,8 +12,12 @@ pub struct Metrics {
     pub probes_started: Counter,
     /// Number of updates to the local port.
     pub local_port_updates: Counter,
-    /// Number of mapping tasks started.
+    /// Number of mapping tasks started (logical tasks, not protocol RPCs).
     pub mapping_attempts: Counter,
+    /// Accepted create-task successes, not external reachability observations.
+    pub map_successes: Counter,
+    /// Accepted renewal-task successes, including renewals retaining the same external tuple.
+    pub renew_successes: Counter,
     /// Number of failed mapping tasks.
     pub mapping_failures: Counter,
     /// Number of times the external address obtained via port mapping was updated.

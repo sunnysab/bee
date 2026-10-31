@@ -6,12 +6,12 @@
 //!
 //! Every instrument is an observable instrument whose callback reads one immutable
 //! [`Snapshot`]: the fixed counters, the fixed gauges, the eight drop reasons, the eight claim
-//! states, the five mapping failure reasons, the four lookup buckets, the four transports and the
+//! states, the nine mapping failure reasons, the four lookup buckets, the four transports and the
 //! two local histograms. No Node, IP, Path, Session, Op, Token, endpoint or header value ever
 //! becomes an attribute, and the collection thread takes no Node lock, reads no file, probes no
 //! system interface and opens no connection of its own.
 //!
-//! Bounds: 57 instruments, with at most nine attribute values each, are fixed at startup, so
+//! Bounds: 62 instruments, with at most nine attribute values each, are fixed at startup, so
 //! the SDK pipeline cardinality cannot grow with traffic, peers or paths. The single
 //! periodic-reader thread is the only queue and it exports the current snapshot once per
 //! interval; a refused or slow Collector therefore costs one bounded HTTP attempt per cycle and

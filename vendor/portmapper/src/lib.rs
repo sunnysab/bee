@@ -869,6 +869,12 @@ enum Strategy {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MappingTaskKind {
+    Create,
+    Renew,
+}
+
 /// A port mapping client.
 #[derive(derive_more::Debug)]
 pub struct Service {
@@ -908,6 +914,8 @@ pub struct Service {
     mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
     /// Local port the in-flight mapping task was started for.
     mapping_task_port: Option<NonZeroU16>,
+    /// Kind of the one owned mapping task; absent when no task can report success.
+    mapping_task_kind: Option<MappingTaskKind>,
     /// One cancellable retry deadline; only bound clients retry automatically.
     retry_at: Option<tokio::time::Instant>,
     retry_delay: Duration,
@@ -994,6 +1002,7 @@ impl Service {
             full_probe,
             mapping_task: None,
             mapping_task_port: None,
+            mapping_task_kind: None,
             retry_at: None,
             retry_delay: RETRY_MIN,
             retry_external: None,
@@ -1083,13 +1092,15 @@ impl Service {
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
             self.full_probe = Probe::empty();
-            if let Some(task) = self.mapping_task.take() {
+            let task = self.mapping_task.take();
+            self.mapping_task_port = None;
+            self.mapping_task_kind = None;
+            if let Some(task) = task {
                 task.abort_handle().abort();
                 if let Ok(Ok(mapping)) = task.await {
                     self.release_discarded(mapping).await;
                 }
             }
-            self.mapping_task_port = None;
             if let Some((task, waiters)) = self.probing_task.take() {
                 task.abort_handle().abort();
                 let _ = task.await;
@@ -1231,6 +1242,8 @@ impl Service {
         }
 
         // Tracked request tasks must stay abortable async, or this join has no bound.
+        self.mapping_task_port = None;
+        self.mapping_task_kind = None;
         if let Some(task) = self.mapping_task.take() {
             task.abort_handle().abort();
             // The join is authoritative: only a task that finished on its own yields a mapping,
@@ -1346,11 +1359,13 @@ impl Service {
         // a result of a task that was started for an older local port is not a fact of the current
         // generation, so it is not published
         let port = self.mapping_task_port.take();
+        let kind = self.mapping_task_kind.take();
         match result {
             Ok(Ok(mapping))
                 if port == self.local_port
                     && port.is_some()
                     && self.binding_valid()
+                    && self.active.load(Ordering::Acquire) == ACTIVE
                     && self.mapping_task_revision == self.binding_revision =>
             {
                 if !self.publish_info(Some(mapping.info())) {
@@ -1358,6 +1373,18 @@ impl Service {
                     let _ = self.current_mapping.update(None);
                     self.release_discarded(mapping).await;
                     return;
+                }
+                // Count only a published result whose owner and binding still authorize it.
+                if self.binding_valid() && self.active.load(Ordering::Acquire) == ACTIVE {
+                    match kind {
+                        Some(MappingTaskKind::Create) => {
+                            self.metrics.map_successes.inc();
+                        }
+                        Some(MappingTaskKind::Renew) => {
+                            self.metrics.renew_successes.inc();
+                        }
+                        None => {}
+                    }
                 }
                 self.retry_at = None;
                 self.retry_delay = RETRY_MIN;
@@ -1411,6 +1438,7 @@ impl Service {
         let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
         self.mapping_task_revision = self.binding_revision;
+        self.mapping_task_kind = Some(MappingTaskKind::Renew);
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
                 tokio::time::timeout(
@@ -1502,6 +1530,7 @@ impl Service {
             // clear the current mapping task if any
             let dropped_task = self.mapping_task.take();
             self.mapping_task_port = None;
+            self.mapping_task_kind = None;
 
             match dropped_task {
                 // a task that had already finished created a mapping, so that mapping is released
@@ -1628,6 +1657,7 @@ impl Service {
         let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
         self.mapping_task_revision = self.binding_revision;
+        self.mapping_task_kind = Some(MappingTaskKind::Create);
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
                 let mapping = async {
@@ -1808,4 +1838,203 @@ fn home_router() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
     };
 
     Ok((local_ip, gateway))
+}
+
+#[cfg(test)]
+mod accepted_mapping_metrics_tests {
+    use super::*;
+    use crate::binding_tests::{
+        bound_lo, next_request, pmp_address_response, pmp_map_response, stub,
+    };
+    use tokio::net::UdpSocket;
+
+    const PORT: u16 = 45_100;
+    const EXTERNAL_PORT: u16 = 42_500;
+
+    fn fixture(gateway: Ipv4Addr, local: Ipv4Addr) -> Service {
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _, _) = Service::new(
+            Config {
+                enable_pcp: false,
+                enable_upnp: false,
+                enable_nat_pmp: true,
+                protocol: Protocol::Udp,
+            },
+            Some(Arc::new(bound_lo(local, gateway))),
+            rx,
+            None,
+            None,
+            Default::default(),
+        );
+        service.binding_tx.send_modify(|state| state.valid = true);
+        service.local_port = NonZeroU16::new(PORT);
+        service.full_probe.last_nat_pmp = Some(Instant::now());
+        service
+    }
+
+    async fn answer_map(server: &UdpSocket) {
+        let mut buffer = [0; 32];
+        let (length, peer) = next_request(server, &mut buffer).await;
+        assert_eq!(length, 12);
+        assert_eq!(buffer[1], 1);
+        assert_eq!(u16::from_be_bytes([buffer[4], buffer[5]]), PORT);
+        assert_ne!(u32::from_be_bytes(buffer[8..12].try_into().unwrap()), 0);
+        server
+            .send_to(&pmp_map_response(PORT, EXTERNAL_PORT, 6), peer)
+            .await
+            .unwrap();
+        let (length, peer) = next_request(server, &mut buffer).await;
+        assert_eq!(&buffer[..length], &[0, 0]);
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)), peer)
+            .await
+            .unwrap();
+    }
+
+    async fn answer_release(server: &UdpSocket) {
+        let mut buffer = [0; 32];
+        let (length, peer) = next_request(server, &mut buffer).await;
+        assert_eq!(length, 12);
+        assert_eq!(u32::from_be_bytes(buffer[8..12].try_into().unwrap()), 0);
+        server
+            .send_to(&pmp_map_response(PORT, EXTERNAL_PORT, 0), peer)
+            .await
+            .unwrap();
+    }
+
+    async fn finish_map(service: &mut Service, server: &UdpSocket) {
+        let task = service.mapping_task.take().expect("started mapping task");
+        let (result, ()) = tokio::join!(task, answer_map(server));
+        service.on_mapping_result(result).await;
+    }
+
+    #[tokio::test]
+    async fn accepted_create_and_same_tuple_renewals_are_cumulative() {
+        let gateway = Ipv4Addr::new(127, 0, 0, 131);
+        let server = stub(gateway).await;
+        let mut service = fixture(gateway, Ipv4Addr::new(127, 0, 0, 132));
+        let mut watch = service.snapshot_tx.subscribe();
+        service.get_mapping(None);
+        assert!(matches!(
+            service.mapping_task_kind,
+            Some(MappingTaskKind::Create)
+        ));
+        finish_map(&mut service, &server).await;
+        let first = watch.borrow_and_update().clone();
+        assert_eq!(service.metrics.map_successes.get(), 1);
+        assert_eq!(service.metrics.renew_successes.get(), 0);
+        let (ip, port) = service.current_mapping.external().unwrap();
+        for _ in 0..2 {
+            service.renew_mapping(ip, port);
+            assert!(matches!(
+                service.mapping_task_kind,
+                Some(MappingTaskKind::Renew)
+            ));
+            finish_map(&mut service, &server).await;
+        }
+        let latest = watch.borrow_and_update().clone();
+        assert_eq!(latest.info_sequence, first.info_sequence + 2);
+        assert_eq!(latest.info.unwrap().external, first.info.unwrap().external);
+        assert_eq!(service.metrics.map_successes.get(), 1);
+        assert_eq!(service.metrics.renew_successes.get(), 2);
+        assert_eq!(service.metrics.mapping_attempts.get(), 3);
+        assert!(service.mapping_task_kind.is_none());
+        tokio::join!(service.shutdown(), answer_release(&server));
+    }
+
+    #[tokio::test]
+    async fn discarded_or_cancelled_results_never_increment_success() {
+        for (index, reason) in ["port", "revision", "revoked", "sequence"]
+            .into_iter()
+            .enumerate()
+        {
+            let gateway = Ipv4Addr::new(127, 0, 1, 10 + index as u8 * 2);
+            let local = Ipv4Addr::new(127, 0, 1, 11 + index as u8 * 2);
+            let server = stub(gateway).await;
+            let mut service = fixture(gateway, local);
+            service.get_mapping(None);
+            let task = service.mapping_task.take().unwrap();
+            let (result, ()) = tokio::join!(task, answer_map(&server));
+            match reason {
+                "port" => service.local_port = NonZeroU16::new(PORT + 1),
+                "revision" => service.mapping_task_revision += 1,
+                "revoked" => service.active.store(INACTIVE, Ordering::Release),
+                "sequence" => service
+                    .snapshot_tx
+                    .send_modify(|snapshot| snapshot.info_sequence = u64::MAX),
+                _ => unreachable!(),
+            }
+            tokio::join!(service.on_mapping_result(result), answer_release(&server));
+            assert_eq!(service.metrics.map_successes.get(), 0, "{reason}");
+            assert_eq!(service.metrics.renew_successes.get(), 0, "{reason}");
+            assert!(service.mapping_task_kind.is_none());
+            service.shutdown().await;
+        }
+        let mut service = fixture(Ipv4Addr::new(127, 0, 1, 21), Ipv4Addr::new(127, 0, 1, 22));
+        let task = tokio::spawn(std::future::pending::<
+            Result<mapping::Mapping, mapping::Error>,
+        >());
+        task.abort();
+        service.mapping_task_port = service.local_port;
+        service.mapping_task_kind = Some(MappingTaskKind::Renew);
+        service.on_mapping_result(task.await).await;
+        assert_eq!(service.metrics.map_successes.get(), 0);
+        assert_eq!(service.metrics.renew_successes.get(), 0);
+        assert!(service.mapping_task_kind.is_none());
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn renewal_fallback_and_cancelled_replacement_keep_their_own_kind() {
+        let gateway = Ipv4Addr::new(127, 0, 1, 23);
+        let server = stub(gateway).await;
+        let mut service = fixture(gateway, Ipv4Addr::new(127, 0, 1, 24));
+        // With no current mapping, renewal delegates to a new create task.
+        service.renew_mapping(
+            Ipv4Addr::new(203, 0, 113, 7),
+            NonZeroU16::new(EXTERNAL_PORT).unwrap(),
+        );
+        assert!(matches!(
+            service.mapping_task_kind,
+            Some(MappingTaskKind::Create)
+        ));
+        // A binding change aborts the old owner; it may not lend its kind to a later task.
+        service.binding_tx.send_modify(|state| {
+            state.revision = 1;
+            state.valid = false;
+        });
+        service.binding_changed().await;
+        assert!(service.mapping_task.is_none() && service.mapping_task_kind.is_none());
+        service.binding_tx.send_modify(|state| state.valid = true);
+        service.retry_at = None;
+        service.full_probe.last_nat_pmp = Some(Instant::now());
+        service.get_mapping(None);
+        assert!(matches!(
+            service.mapping_task_kind,
+            Some(MappingTaskKind::Create)
+        ));
+        finish_map(&mut service, &server).await;
+        assert_eq!(service.metrics.map_successes.get(), 1);
+        assert_eq!(service.metrics.renew_successes.get(), 0);
+        tokio::join!(service.shutdown(), answer_release(&server));
+
+        let mut cancelled = fixture(Ipv4Addr::new(127, 0, 1, 25), Ipv4Addr::new(127, 0, 1, 26));
+        cancelled.get_mapping(None);
+        assert!(matches!(
+            cancelled.mapping_task_kind,
+            Some(MappingTaskKind::Create)
+        ));
+        cancelled.update_local_port(None).await;
+        assert!(cancelled.mapping_task.is_none() && cancelled.mapping_task_kind.is_none());
+        assert_eq!(cancelled.metrics.map_successes.get(), 0);
+        assert_eq!(cancelled.metrics.renew_successes.get(), 0);
+        cancelled.shutdown().await;
+
+        let mut stopped = fixture(Ipv4Addr::new(127, 0, 1, 27), Ipv4Addr::new(127, 0, 1, 28));
+        stopped.get_mapping(None);
+        let metrics = Arc::clone(&stopped.metrics);
+        stopped.shutdown().await;
+        assert_eq!(metrics.map_successes.get(), 0);
+        assert_eq!(metrics.renew_successes.get(), 0);
+    }
 }
