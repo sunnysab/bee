@@ -5,7 +5,7 @@ use super::{
     DiscoverySecret,
     dht::DhtBackend,
     discovery::{
-        Admission, Config, HINT_TTL_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS,
+        Admission, Attempt, Config, HINT_TTL_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS,
         MAX_PREFIXES, PREFIX_LIMIT, Snapshot, batch_valid, managed_policy_allows, own_tuple,
         policy_allows,
     },
@@ -218,7 +218,13 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     assert!(widest <= MAX_POLL_HINTS);
     assert_eq!(admission.attempts.len(), 1, "one pair, not 64 records");
     assert!(admission.attempts.len() <= MAX_CONTAINER);
-    assert_eq!(admission.attempts.get(&(seed, address)), Some(&3));
+    assert_eq!(
+        admission
+            .attempts
+            .get(&(seed, address))
+            .map(|attempt| attempt.count),
+        Some(3)
+    );
 
     // The same duplicates through the existing discovered-Neighbor entry of one authorized node. A
     // silent socket can never complete Cookie/Noise, so nothing may become verified state.
@@ -315,7 +321,12 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     assert!(widest <= MAX_POLL_HINTS);
     assert!(admission.attempts.len() <= MAX_CONTAINER);
     assert!(admission.prefixes.len() <= MAX_PREFIXES);
-    assert!(admission.attempts.values().all(|count| *count <= 3));
+    assert!(
+        admission
+            .attempts
+            .values()
+            .all(|attempt| attempt.count <= 3)
+    );
     // The aggregate work stays bounded by the container size times the per-pair attempt cap: 64
     // distinct candidates cannot multiply into one retryable record each.
     assert!(
@@ -404,7 +415,13 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     let mut admission = Admission::new();
     for index in 0..MAX_CONTAINER {
         let address: SocketAddrV4 = format!("10.0.0.{}:1", index + 1).parse().expect("v4");
-        admission.attempts.insert((seeds[0], address), 1);
+        admission.attempts.insert(
+            (seeds[0], address),
+            Attempt {
+                count: 1,
+                ..Attempt::default()
+            },
+        );
     }
     assert_eq!(admission.attempts.len(), MAX_CONTAINER);
     // The new pair is refused; the live one still spends its remaining attempts.

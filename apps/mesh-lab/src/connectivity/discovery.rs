@@ -22,7 +22,8 @@ use super::{
 };
 use crate::{Bucket, Node};
 use mesh_core::{
-    Error, NetworkId, NodeId, Result, identity::Trust, management::DhtMode, transport::NetScope,
+    Error, NetworkId, NodeId, PathId, Result, identity::Trust, management::DhtMode,
+    transport::NetScope,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,6 +84,8 @@ pub(super) fn close_trace(_label: &str, _took: Duration) {
 
 /// Automatic attempts allowed per (seed, address) and per address before a new batch is needed.
 const HINT_ATTEMPTS: u8 = 3;
+/// A timed-out NeighborAuth delays only the exact discovery pair, without renewing its budget.
+const FAILURE_BACKOFF_MS: u64 = 5_000;
 /// Total attempt records kept for the whole Node; a full table refuses, it never evicts.
 pub(super) const MAX_CONTAINER: usize = 64;
 /// At most 4 attempts per /24, from at most 16 remembered prefixes.
@@ -521,11 +524,18 @@ enum Command {
     TrackedCycle(u64),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Attempt {
+    pub(super) count: u8,
+    pub(super) inflight: Option<(PathId, u64)>,
+    pub(super) failure: Option<(u64, u64)>,
+}
+
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
 pub(super) struct Admission {
     pub(super) seen: u64,
     pub(super) received_at: u64,
-    pub(super) attempts: BTreeMap<(NodeId, SocketAddrV4), u8>,
+    pub(super) attempts: BTreeMap<(NodeId, SocketAddrV4), Attempt>,
     pub(super) prefixes: BTreeMap<[u8; 3], Bucket>,
     seeds: BTreeMap<NodeId, u64>,
     budget: Bucket,
@@ -545,13 +555,48 @@ impl Admission {
         }
     }
 
+    /// Associate only an actually started discovery dial with its existing bounded pair.
+    fn started(&mut self, peer: NodeId, address: SocketAddrV4, id: PathId, generation: u64) {
+        if let Some(entry) = self.attempts.get_mut(&(peer, address)) {
+            entry.inflight = Some((id, generation));
+        }
+    }
+
+    /// Feedback never creates a pair, and old IDs and generations cannot affect a newer dial.
+    fn finished(
+        &mut self,
+        peer: NodeId,
+        address: SocketAddrV4,
+        id: PathId,
+        generation: u64,
+        timed_out: bool,
+        now: u64,
+    ) {
+        let Some(entry) = self.attempts.get_mut(&(peer, address)) else {
+            return;
+        };
+        if entry.inflight != Some((id, generation)) {
+            return;
+        }
+        entry.inflight = None;
+        entry.failure = timed_out.then_some((generation, now.saturating_add(FAILURE_BACKOFF_MS)));
+    }
+
     /// Whether every pair is permanently refused, not merely cooling down or rate limited.
     fn exhausted(&self, snapshot: &Snapshot, seeds: &[NodeId]) -> bool {
         !snapshot.hints.is_empty()
             && !seeds.is_empty()
             && snapshot.hints.iter().all(|address| {
                 seeds.iter().all(|seed| {
-                    let known = self.attempts.get(&(*seed, *address)).copied().unwrap_or(0);
+                    let entry = self.attempts.get(&(*seed, *address));
+                    if entry.is_some_and(|entry| {
+                        entry
+                            .inflight
+                            .is_some_and(|(_, generation)| generation == snapshot.generation)
+                    }) {
+                        return false;
+                    }
+                    let known = entry.map_or(0, |entry| entry.count);
                     known >= HINT_ATTEMPTS
                         || (known == 0 && self.attempts.len() >= MAX_CONTAINER)
                         || (!self.prefixes.contains_key(&prefix_of(*address))
@@ -599,7 +644,24 @@ impl Admission {
             examined += 1;
             for seed in seeds.iter().take(MAX_POLL_SEEDS) {
                 let key = (*seed, address);
-                let known = self.attempts.get(&key).copied().unwrap_or(0);
+                let entry = self.attempts.get_mut(&key);
+                let known = if let Some(entry) = entry {
+                    if entry
+                        .inflight
+                        .is_some_and(|(_, started_generation)| started_generation == generation)
+                    {
+                        continue;
+                    }
+                    if let Some((failed_generation, until)) = entry.failure {
+                        if failed_generation == generation && now < until {
+                            continue;
+                        }
+                        entry.failure = None;
+                    }
+                    entry.count
+                } else {
+                    0
+                };
                 if known >= HINT_ATTEMPTS {
                     continue;
                 }
@@ -629,7 +691,7 @@ impl Admission {
                 if !self.budget.take(1, now) {
                     continue;
                 }
-                *self.attempts.entry(key).or_insert(0) += 1;
+                self.attempts.entry(key).or_default().count += 1;
                 self.seeds.insert(*seed, now);
                 used.insert(*seed);
                 picked.push(key);
@@ -1144,7 +1206,17 @@ impl Discovery {
     /// The shared slot is only borrowed, never emptied: the batch stays available for later polls,
     /// so every address beyond the per-poll budget gets its turn instead of being dropped. A busy
     /// slot reports nothing, and one published error is reported once per sequence.
+    #[cfg(test)]
     fn take(&mut self, now: u64) -> Option<(Option<&'static str>, DialAttempts)> {
+        let seeds = self.seeds.clone();
+        self.take_available(now, &seeds)
+    }
+
+    fn take_available(
+        &mut self,
+        now: u64,
+        seeds: &[NodeId],
+    ) -> Option<(Option<&'static str>, DialAttempts)> {
         let mut slot = match self.results.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -1156,7 +1228,7 @@ impl Discovery {
             return None;
         }
         // Select hints and mark their observation under the same guard used by publication.
-        let mut hints = self.admission.poll(snapshot, &self.seeds, generation, now);
+        let mut hints = self.admission.poll(snapshot, seeds, generation, now);
         let observed = snapshot
             .observed
             .get_or_insert((self.admission.received_at, false));
@@ -1166,7 +1238,8 @@ impl Discovery {
             hints.clear();
         }
         let error = snapshot.error.or(snapshot.announce_error).or_else(|| {
-            (!expired && self.admission.exhausted(snapshot, &self.seeds))
+            // Selected dials are not yet associated: dispatch records their IDs after this call.
+            (!expired && hints.is_empty() && self.admission.exhausted(snapshot, &self.seeds))
                 .then_some("DISCOVERY_ADMISSION_EXHAUSTED")
         });
         drop(slot);
@@ -1390,7 +1463,7 @@ impl Discovery {
                                 self.admission
                                     .attempts
                                     .get(&(*seed, **address))
-                                    .is_some_and(|attempts| *attempts > 0)
+                                    .is_some_and(|attempt| attempt.count > 0)
                             })
                         })
                         .count();
@@ -2342,7 +2415,36 @@ impl Node {
             let candidate = None;
             // Nothing is announced without a decision of this very tick.
             discovery.approve(now, candidate, &mut self.discovery_announcement_window);
-            if let Some((error, hints)) = discovery.take(now) {
+            let generation = discovery.generation.load(Ordering::Acquire);
+            // Cancellation and collision resolution remove the half-open without remote failure.
+            for ((peer, address), attempt) in &mut discovery.admission.attempts {
+                if let Some((id, started_generation)) = attempt.inflight {
+                    let current = started_generation == generation
+                        && self.handshakes.get(&id).is_some_and(|handshake| {
+                            handshake.mode == mesh_core::session::Mode::NeighborAuth
+                                && handshake.initiator
+                                && handshake.peer == *peer
+                                && handshake.address == Some(SocketAddr::V4(*address))
+                        });
+                    if !current {
+                        attempt.inflight = None;
+                    }
+                }
+            }
+            // The real start gate rejects any NeighborAuth already in flight for this peer,
+            // regardless of address or initiator. Skip it before consuming admission budgets.
+            let available: Vec<_> = discovery
+                .seeds
+                .iter()
+                .copied()
+                .filter(|peer| {
+                    !self.handshakes.values().any(|handshake| {
+                        handshake.mode == mesh_core::session::Mode::NeighborAuth
+                            && handshake.peer == *peer
+                    })
+                })
+                .collect();
+            if let Some((error, hints)) = discovery.take_available(now, &available) {
                 let healthy = discovery.seeds.iter().any(|seed| {
                     self.neighbor_epoch(*seed).is_some() && self.endpoint(*seed, now, None).is_ok()
                 });
@@ -2380,8 +2482,12 @@ impl Node {
                                     wall,
                                     now,
                                 ) {
-                                    Ok(_)
-                                    | Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
+                                    Ok(id) => {
+                                        let generation =
+                                            discovery.generation.load(Ordering::Acquire);
+                                        discovery.admission.started(seed, address, id, generation);
+                                    }
+                                    Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
                                     | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
                                     }
                                     Err(error) => {
@@ -2409,6 +2515,30 @@ impl Node {
         }
         self.discovery = Some(discovery);
         Ok(())
+    }
+
+    /// Only silent NeighborAuth timeout and mutual READY reach this feedback path.
+    pub(crate) fn discovery_neighbor_finished(
+        &mut self,
+        peer: NodeId,
+        address: SocketAddr,
+        id: PathId,
+        timed_out: bool,
+        now: u64,
+    ) {
+        let Some(discovery) = self.discovery.as_mut() else {
+            return;
+        };
+        if !discovery.is_allowed() || discovery.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let SocketAddr::V4(address) = address else {
+            return;
+        };
+        let generation = discovery.generation.load(Ordering::Acquire);
+        discovery
+            .admission
+            .finished(peer, address, id, generation, timed_out, now);
     }
 
     fn discovery_local_v4(&self) -> Result<Ipv4Addr> {
@@ -3048,6 +3178,401 @@ mod wait_tests {
     }
 
     #[test]
+    fn discovery_pair_backoff_is_bounded_and_generation_fenced() {
+        let peer = [7u8; 32];
+        let address: SocketAddrV4 = "127.0.0.9:4000".parse().unwrap();
+        let other: SocketAddrV4 = "127.0.1.9:4001".parse().unwrap();
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        };
+        let mut admission = Admission::new();
+        assert_eq!(admission.poll(&batch, &[peer], 1, 0), vec![(peer, address)]);
+        let old = [1u8; 16];
+        let id = [2u8; 16];
+        admission.started(peer, address, id, 1);
+        admission.finished(peer, address, old, 1, true, 10_000);
+        admission.finished(peer, address, id, 2, true, 10_000);
+        admission.finished(peer, other, id, 1, true, 10_000);
+        assert!(admission.attempts[&(peer, address)].failure.is_none());
+        admission.finished(peer, address, id, 1, true, 10_000);
+        assert!(admission.poll(&batch, &[peer], 1, 10_001).is_empty());
+        assert_eq!(admission.attempts[&(peer, address)].count, 1);
+        // The same trusted peer may still use another tuple during this pair's backoff.
+        let alternate = Snapshot {
+            hints: vec![other],
+            ..batch.clone()
+        };
+        assert_eq!(
+            admission.poll(&alternate, &[peer], 1, 11_000),
+            vec![(peer, other)]
+        );
+        assert_eq!(
+            admission.poll(&batch, &[peer], 1, 15_000),
+            vec![(peer, address)]
+        );
+        admission.started(peer, address, old, 1);
+        admission.started(peer, address, id, 1);
+        admission.finished(peer, address, old, 1, true, 15_001);
+        assert_eq!(admission.attempts[&(peer, address)].inflight, Some((id, 1)));
+        assert!(admission.attempts[&(peer, address)].failure.is_none());
+        admission.finished(peer, address, id, 1, false, 15_001);
+        assert!(admission.attempts[&(peer, address)].inflight.is_none());
+        assert!(admission.attempts[&(peer, address)].failure.is_none());
+        assert_eq!(
+            admission.poll(&batch, &[peer], 1, 17_000),
+            vec![(peer, address)]
+        );
+        admission.started(peer, address, id, 1);
+        assert!(!admission.exhausted(&batch, &[peer]));
+        let stale_generation = Snapshot {
+            generation: 2,
+            ..batch.clone()
+        };
+        assert!(admission.exhausted(&stale_generation, &[peer]));
+        assert!(admission.poll(&batch, &[peer], 1, 19_000).is_empty());
+        admission.finished(peer, address, id, 1, true, 19_000);
+        assert!(admission.exhausted(&batch, &[peer]));
+        assert_eq!(admission.attempts[&(peer, address)].count, 3);
+        assert!(admission.poll(&batch, &[peer], 1, HINT_TTL_MS).is_empty());
+
+        // No insertion on a feedback callback, even after the table reaches capacity.
+        for index in 0..MAX_CONTAINER - admission.attempts.len() {
+            let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, index as u8 + 1), 1);
+            admission
+                .attempts
+                .insert((peer, endpoint), Attempt::default());
+        }
+        let length = admission.attempts.len();
+        admission.finished(peer, "127.0.2.1:2".parse().unwrap(), id, 1, true, 20_000);
+        assert_eq!(length, MAX_CONTAINER);
+        assert_eq!(admission.attempts.len(), length);
+        // A policy generation change invalidates both old feedback and old cooldown.
+        let mut next = Admission::new();
+        assert_eq!(next.poll(&batch, &[peer], 1, 0), vec![(peer, address)]);
+        next.started(peer, address, old, 1);
+        next.finished(peer, address, old, 2, true, 10_000);
+        assert!(next.attempts[&(peer, address)].failure.is_none());
+        next.finished(peer, address, old, 1, true, 10_000);
+        let fresh = Snapshot {
+            sequence: 2,
+            generation: 2,
+            ..batch.clone()
+        };
+        assert_eq!(next.poll(&fresh, &[peer], 2, 10_001), vec![(peer, address)]);
+        assert_eq!(next.attempts[&(peer, address)].count, 2);
+    }
+
+    #[test]
+    fn discovery_started_silent_neighbor_timeout_updates_only_its_pair() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let seed = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let SocketAddr::V4(address) = silent.local_addr()? else {
+            unreachable!()
+        };
+        let (mut discovery, _worker) = diagnostic_fixture();
+        discovery.seeds = vec![seed];
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        };
+        *lock(&discovery.results) = Some(batch.clone());
+        nodes[0].discovery = Some(discovery);
+        nodes[0].discovery_tick(WALL, 0)?;
+        let (&id, handshake) = nodes[0]
+            .handshakes
+            .iter()
+            .next()
+            .expect("started NeighborAuth");
+        assert_eq!(handshake.address, Some(SocketAddr::V4(address)));
+        let expiry = handshake.expires;
+        assert_eq!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)].inflight,
+            Some((id, 1))
+        );
+        // Local refusal to start a second dial is not a timeout or failure feedback.
+        assert!(matches!(
+            nodes[0].begin_discovered_neighbor(seed, address.into(), WALL, 0),
+            Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
+        ));
+        assert!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)]
+                .failure
+                .is_none()
+        );
+        nodes[0].maintain(WALL + expiry / 1000, expiry)?;
+        let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
+        assert_eq!(
+            entry.failure,
+            Some((1, expiry.saturating_add(FAILURE_BACKOFF_MS)))
+        );
+        assert!(entry.inflight.is_none());
+        assert!(nodes[0].neighbor_epoch(seed).is_none());
+        assert!(nodes[0].sessions.is_empty() && nodes[0].hop_keys.is_empty());
+        assert!(!nodes[0].routes.contains_key(&seed));
+        let admission = &mut nodes[0].discovery.as_mut().unwrap().admission;
+        assert!(admission.poll(&batch, &[seed], 1, expiry + 1).is_empty());
+        assert_eq!(admission.attempts[&(seed, address)].count, 1);
+        // Stopping discovery discards its bounded table; late callbacks do not recreate it.
+        drop(nodes[0].discovery.take());
+        nodes[0].discovery_neighbor_finished(seed, address.into(), id, true, expiry + 1);
+        assert!(nodes[0].discovery.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn silent_discovery_dial_does_not_spend_busy_attempts_and_cancellation_unblocks() -> Result<()>
+    {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let other = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let SocketAddr::V4(address) = silent.local_addr()? else {
+            unreachable!()
+        };
+        let SocketAddr::V4(alternate) = other.local_addr()? else {
+            unreachable!()
+        };
+        let (mut discovery, _worker) = diagnostic_fixture();
+        assert!(discovery.take(0).is_none());
+        discovery.seeds = vec![peer];
+        *lock(&discovery.results) = Some(Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address, alternate],
+            ..Snapshot::default()
+        });
+        nodes[0].discovery = Some(discovery);
+        nodes[0].poll(WALL, 0)?;
+        let (&first_id, handshake) = nodes[0]
+            .handshakes
+            .iter()
+            .next()
+            .expect("first started dial");
+        assert_eq!(handshake.address, Some(address.into()));
+        assert_eq!(handshake.expires, 10_000);
+        for now in [2_000, 4_000] {
+            nodes[0].poll(WALL + now / 1000, now)?;
+            assert_eq!(nodes[0].handshakes.len(), 1);
+            assert!(nodes[0].handshakes.contains_key(&first_id));
+            let admission = &nodes[0].discovery.as_ref().unwrap().admission;
+            assert_eq!(admission.attempts[&(peer, address)].count, 1);
+            assert!(!admission.attempts.contains_key(&(peer, alternate)));
+        }
+        // Keep the original snapshot sequence and TTL while isolating the backed-off pair.
+        let discovery = nodes[0].discovery.as_ref().unwrap();
+        lock(&discovery.results).as_mut().unwrap().hints = vec![address];
+        nodes[0].poll(WALL + 10, 10_000)?;
+        assert!(nodes[0].handshakes.is_empty());
+        let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)];
+        assert_eq!(entry.count, 1);
+        assert_eq!(entry.failure, Some((1, 10_000 + FAILURE_BACKOFF_MS)));
+        nodes[0].poll(WALL + 14, 14_999)?;
+        assert!(nodes[0].handshakes.is_empty());
+        assert_eq!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)].count,
+            1
+        );
+        let retry_at = 10_000 + FAILURE_BACKOFF_MS;
+        nodes[0].poll(WALL + retry_at / 1000, retry_at)?;
+        let (&second_id, _) = nodes[0]
+            .handshakes
+            .iter()
+            .next()
+            .expect("second started dial");
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)].count,
+            2
+        );
+        // A locally cancelled half-open is reconciled without a failure and a third dial can start.
+        nodes[0].handshakes.remove(&second_id);
+        let after_cancel = retry_at + 2_000;
+        nodes[0].poll(WALL + after_cancel / 1000, after_cancel)?;
+        let (&third_id, _) = nodes[0]
+            .handshakes
+            .iter()
+            .next()
+            .expect("dial after cancellation");
+        assert_ne!(second_id, third_id);
+        let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)];
+        assert_eq!(entry.count, 3);
+        assert_eq!(entry.inflight, Some((third_id, 1)));
+        assert!(entry.failure.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_neighbor_handshake_blocks_peer_selection_without_spending_credit() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let SocketAddr::V4(address) = silent.local_addr()? else {
+            unreachable!()
+        };
+        let id = nodes[0].begin_discovered_neighbor(peer, address.into(), WALL, 0)?;
+        let (mut discovery, _worker) = diagnostic_fixture();
+        discovery.seeds = vec![peer];
+        *lock(&discovery.results) = Some(Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        });
+        nodes[0].discovery = Some(discovery);
+        nodes[0].poll(WALL + 2, 2_000)?;
+        assert!(
+            nodes[0]
+                .discovery
+                .as_ref()
+                .unwrap()
+                .admission
+                .attempts
+                .is_empty()
+        );
+        nodes[0].handshakes.remove(&id);
+        nodes[0].poll(WALL + 4, 4_000)?;
+        let admission = &nodes[0].discovery.as_ref().unwrap().admission;
+        assert_eq!(admission.attempts[&(peer, address)].count, 1);
+        assert!(admission.attempts[&(peer, address)].inflight.is_some());
+        assert!(admission.attempts[&(peer, address)].failure.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_neighbor_ready_clears_its_exact_inflight_association() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let (a_id, b_id) = (a.id(), b.id());
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let a_addr = nodes[0].addresses()?[0];
+        let SocketAddr::V4(b_addr) = nodes[1].addresses()?[0] else {
+            unreachable!()
+        };
+        nodes[1].add_peer(a_id, vec![a_addr])?;
+        let (mut discovery, _worker) = diagnostic_fixture();
+        discovery.seeds = vec![b_id];
+        *lock(&discovery.results) = Some(Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![b_addr],
+            ..Snapshot::default()
+        });
+        nodes[0].discovery = Some(discovery);
+        nodes[0].discovery_tick(WALL, 0)?;
+        assert!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(b_id, b_addr)]
+                .inflight
+                .is_some()
+        );
+        for _ in 0..30 {
+            pump(&mut nodes, 0)?;
+            if nodes[0].neighbor_epoch(b_id).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(nodes[0].neighbor_epoch(b_id).is_some());
+        let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(b_id, b_addr)];
+        assert!(entry.inflight.is_none() && entry.failure.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn non_discovery_and_cancelled_dials_do_not_report_remote_failure() -> Result<()> {
+        let (a, b) = (Identity::generate()?, Identity::generate()?);
+        let peer = b.id();
+        let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let SocketAddr::V4(address) = silent.local_addr()? else {
+            unreachable!()
+        };
+        let (mut discovery, _worker) = diagnostic_fixture();
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            discovery.admission.poll(&batch, &[peer], 1, 0),
+            vec![(peer, address)]
+        );
+        nodes[0].discovery = Some(discovery);
+        // Same tuple, but this dial did not come from the discovery worker's dispatch.
+        let id = nodes[0].begin_discovered_neighbor(peer, address.into(), WALL, 0)?;
+        let expiry = nodes[0].handshakes[&id].expires;
+        nodes[0].maintain(WALL + expiry / 1000, expiry)?;
+        assert!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)]
+                .failure
+                .is_none()
+        );
+        // An associated attempt explicitly removed before its deadline cannot manufacture feedback.
+        let id = nodes[0].begin_discovered_neighbor(peer, address.into(), WALL, expiry + 1)?;
+        nodes[0]
+            .discovery
+            .as_mut()
+            .unwrap()
+            .admission
+            .started(peer, address, id, 1);
+        let expires = nodes[0].handshakes[&id].expires;
+        nodes[0].handshakes.remove(&id);
+        nodes[0].maintain(WALL + expires / 1000, expires)?;
+        assert!(
+            nodes[0].discovery.as_ref().unwrap().admission.attempts[&(peer, address)]
+                .failure
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_feedback_does_not_revoke_healthy_data_path() -> Result<()> {
+        let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false)?;
+        let peer = nodes[1].id();
+        session(&mut nodes, 0, 1, 0)?;
+        let route = path(&mut nodes, &[0, 1], 0)?;
+        let hop = nodes[0].neighbor_epoch(peer);
+        let epoch = nodes[0].session_epoch(peer);
+        let address: SocketAddrV4 = "127.0.0.9:4000".parse().unwrap();
+        let batch = Snapshot {
+            sequence: 1,
+            generation: 1,
+            hints: vec![address],
+            ..Snapshot::default()
+        };
+        let (mut discovery, _worker) = diagnostic_fixture();
+        assert_eq!(
+            discovery.admission.poll(&batch, &[peer], 1, 0),
+            vec![(peer, address)]
+        );
+        let id = [3u8; 16];
+        discovery.admission.started(peer, address, id, 1);
+        nodes[0].discovery = Some(discovery);
+        nodes[0].discovery_neighbor_finished(peer, address.into(), id, true, 1);
+        assert_eq!(nodes[0].neighbor_epoch(peer), hop);
+        assert_eq!(nodes[0].session_epoch(peer), epoch);
+        assert!(nodes[0].is_active(route, 1));
+        let packet = ipv4(b"healthy path survives endpoint feedback");
+        nodes[0].send_ip(route, &packet, 8, None, 1)?;
+        pump(&mut nodes, 1)?;
+        assert!(
+            nodes[1]
+                .receive_ip()
+                .is_some_and(|received| received.packet == packet)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn manual_fixture_does_not_claim_a_join() {
         let (discovery, worker) = diagnostic_fixture();
         let cleanup = DiscoveryCleanup {
@@ -3643,19 +4168,81 @@ mod wait_tests {
         };
         let (mut discovery, mut worker) = diagnostic_fixture();
         discovery.seeds.push(b_id);
-        worker.lookup_result(1, Ok(vec![silent_address]));
         node.discovery = Some(discovery);
-        for now in [0, 1, 2_000, 2_001] {
-            node.discovery_tick(WALL, now)?;
+        let mut started_ids = BTreeSet::new();
+        for attempt in 0..3u64 {
+            let started_at = attempt * 15_000;
+            // A real later publication renews this snapshot's TTL, never the pair's attempt count.
+            worker.lookup_result(1, Ok(vec![silent_address]));
+            node.poll(WALL + started_at / 1000, started_at)?;
+            let (&id, handshake) = node.handshakes.iter().next().expect("actual silent dial");
+            assert_eq!(handshake.peer, b_id);
+            assert_eq!(handshake.address, Some(silent_address.into()));
+            assert_eq!(handshake.expires, started_at + 10_000);
             assert!(
-                !node
-                    .stats
-                    .drop_reasons
-                    .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+                started_ids.insert(id),
+                "each attempt starts a new handshake"
             );
+            assert_eq!(
+                node.discovery.as_ref().unwrap().admission.attempts[&(b_id, silent_address)].count,
+                (attempt + 1) as u8
+            );
+            for offset in [1, 2_000, 4_000, 9_999] {
+                let now = started_at + offset;
+                node.poll(WALL + now / 1000, now)?;
+                assert!(
+                    node.handshakes.contains_key(&id),
+                    "pending dial must not be replaced"
+                );
+                let admission = &node.discovery.as_ref().unwrap().admission;
+                assert_eq!(
+                    admission.attempts[&(b_id, silent_address)].count,
+                    (attempt + 1) as u8
+                );
+                assert!(!admission.exhausted(
+                    &Snapshot {
+                        sequence: 1,
+                        generation: 1,
+                        hints: vec![silent_address],
+                        ..Snapshot::default()
+                    },
+                    &[b_id]
+                ));
+                assert!(
+                    !node
+                        .stats
+                        .drop_reasons
+                        .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+                );
+                assert!(!node.stats.drop_reasons.contains_key("HOP_HANDSHAKE_BUSY"));
+            }
+            let expires = started_at + 10_000;
+            node.poll(WALL + expires / 1000, expires)?;
+            assert!(!node.handshakes.contains_key(&id));
+            let entry =
+                &node.discovery.as_ref().unwrap().admission.attempts[&(b_id, silent_address)];
+            assert_eq!(entry.count, (attempt + 1) as u8);
+            assert_eq!(entry.failure, Some((1, expires + FAILURE_BACKOFF_MS)));
+            if attempt < 2 {
+                for offset in [1, FAILURE_BACKOFF_MS - 1] {
+                    let now = expires + offset;
+                    node.poll(WALL + now / 1000, now)?;
+                    assert!(
+                        node.handshakes.is_empty(),
+                        "backoff must prevent a new dial"
+                    );
+                    assert!(
+                        !node
+                            .stats
+                            .drop_reasons
+                            .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+                    );
+                }
+            }
         }
-        for now in [4_000, 4_001, 4_002] {
-            node.discovery_tick(WALL, now)?;
+        assert_eq!(started_ids.len(), 3);
+        for now in [40_001, 40_002] {
+            node.poll(WALL + now / 1000, now)?;
         }
         assert_eq!(
             node.stats.drop_reasons.get("DISCOVERY_ADMISSION_EXHAUSTED"),
@@ -3668,28 +4255,22 @@ mod wait_tests {
                 .drop_reasons
                 .contains_key("DISCOVERY_LOOKUP_EMPTY")
         );
-        assert!(
-            node.handshakes
-                .values()
-                .any(|h| h.peer == b_id && h.expires > 4_002)
-        );
+        assert!(node.handshakes.is_empty());
         assert!(node.neighbor_epoch(b_id).is_none());
-        // Timeout is the existing handshake lifecycle, not the three admission attempts above.
-        node.poll(WALL, 11_000)?;
         let SocketAddr::V4(fresh) = peer.addresses()?[0] else {
             unreachable!()
         };
         worker.lookup_result(1, Ok(vec![fresh]));
         for _ in 0..64 {
-            node.poll(WALL, 11_001)?;
-            peer.poll(WALL, 11_001)?;
+            node.poll(WALL + 40, 40_003)?;
+            peer.poll(WALL + 40, 40_003)?;
         }
         assert!(node.neighbor_epoch(b_id).is_some());
         assert_eq!(node.neighbor_epoch(b_id), peer.neighbor_epoch(a_id));
         let epoch = node.neighbor_epoch(b_id);
         // A healthy seed suppresses empty lookup diagnostics without rekeying or disconnecting.
         worker.publish_at(1, Vec::new(), Some("DISCOVERY_LOOKUP_EMPTY"));
-        node.discovery_tick(WALL, 11_002)?;
+        node.discovery_tick(WALL + 40, 40_004)?;
         assert!(
             !node
                 .stats

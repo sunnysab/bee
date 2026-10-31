@@ -4477,6 +4477,12 @@ impl Node {
                             (e.origin, *epoch),
                             h.neighbor.expect("verified neighbor payload"),
                         );
+                        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                        if h.initiator
+                            && let Some(address) = h.address
+                        {
+                            self.discovery_neighbor_finished(h.peer, address, *id, false, now);
+                        }
                         if self
                             .neighbors
                             .get(&e.origin)
@@ -4573,6 +4579,14 @@ impl Node {
             let Some(h) = self.handshakes.remove(&id) else {
                 continue;
             };
+            // A feedback entry belongs only to a started discovery-origin NeighborAuth dial.
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            if h.mode == Mode::NeighborAuth
+                && h.initiator
+                && let Some(address) = h.address
+            {
+                self.discovery_neighbor_finished(h.peer, address, id, true, now);
+            }
             // One half-open dial that reached its own deadline instead of a mutual READY.
             self.telemetry
                 .add(crate::telemetry::Counter::DialTimeouts, 1);
