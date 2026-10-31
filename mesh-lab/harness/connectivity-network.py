@@ -101,6 +101,9 @@ RESTART_CASES = {
     'sigkill-restart': 'owned_sigkill_restart_requests_a_new_generation',
     'sigterm-restart': 'owned_sigterm_without_release_reaps_process_and_restarts_mapping',
 }
+TCP_RECOVERY_CASE = 'tcp-dht-recovery'
+TCP_RECOVERY_CASES = {TCP_RECOVERY_CASE: 'owned_tcp_dht_failure_preserves_and_restores_data'}
+TCP_RECOVERY_TIMEOUT = 95  # One existing 75 s case slice plus coordinator overhead.
 RESTART_TIMEOUT = 170  # Two independent 75 s case slices plus coordinator overhead.
 # The hard-NAT case exists to prove that a JOIN fails, so its expected outcome is a recorded
 # refusal instead of a passing connection. `EXPECTED_FAILURE` is an entry status of this runner
@@ -188,6 +191,16 @@ ROLES = {
 def require(ok, code):
     if not ok:
         raise RuntimeError(code)
+
+
+def selected_cases(process_restart, restart_fault, tcp_recovery):
+    require(not (tcp_recovery and (process_restart or restart_fault)), 'CASE_MODES_CONFLICT')
+    require(not restart_fault or process_restart, 'RESTART_FAULT_REQUIRES_RESTART')
+    if tcp_recovery:
+        return TCP_RECOVERY_CASES
+    if restart_fault:
+        return {'sigterm-restart': RESTART_CASES['sigterm-restart']}
+    return RESTART_CASES if process_restart else CASES
 
 
 def expected_outcome(case):
@@ -931,6 +944,51 @@ def restart_evidence_ok(case, evidence):
                 and evidence.get('child_sockets_after_kill') == [], 'RESTART_SOCKET_NOT_PROVEN')
 
 
+def tcp_recovery_evidence_ok(evidence):
+    """Check the fields actually emitted by the Rust case, without inventing phases."""
+    for field in ('same_connection_preserved', 'manual_reconnect', 'worker_generation_unchanged',
+                  'worker_wan_observed_before_drop', 'mesh_udp_frames_unchanged', 'relay_forwarded',
+                  'data_delivered_before', 'data_delivered_after', 'data_delivered_reconnected',
+                  'old_path_inactive', 'new_path_active', 'nft_baseline_restored', 'verdict'):
+        require(evidence.get(field) is True, 'TCP_RECOVERY_FLAG: ' + field)
+    require(evidence.get('tcp_kind') == 'TCP6', 'TCP_RECOVERY_KIND')
+    counters = [evidence.get(field) for field in
+                ('data_counter_before', 'data_counter_after', 'data_counter_reconnected')]
+    require(all(type(value) is int and 0 <= value <= 2**64 - 1 for value in counters),
+            'TCP_RECOVERY_COUNTER_TYPE')
+    unchanged = evidence.get('reconnected_session_epoch_unchanged')
+    require(type(unchanged) is bool and counters[0] < counters[1]
+            and (not unchanged or counters[1] < counters[2]), 'TCP_RECOVERY_COUNTER_ORDER')
+    first, failed = evidence.get('first_batch'), evidence.get('failed_batch')
+    require(type(first) is int and type(failed) is int and 0 < first < failed,
+            'TCP_RECOVERY_BATCH')
+    require(evidence.get('lookup_error') in JOIN_NO_RESULT_CODES, 'TCP_RECOVERY_LOOKUP')
+    require(evidence.get('lookup_error_cause') == 'not_proven_by_empty_or_failed_result',
+            'TCP_RECOVERY_CAUSE')
+    require(evidence.get('physical_udp_drop') in ('sendto refused EPERM', 'sendto refused EACCES',
+                                                  'sent, not received within 2s'),
+            'TCP_RECOVERY_DROP')
+    require(evidence.get('mesh_udp_counter_scope') == 'Mesh frames only; excludes DHT UDP'
+            and evidence.get('tcp_entry') == 'real loopback stream::lab_pair; not native or CLI',
+            'TCP_RECOVERY_SCOPE')
+    require(type(evidence.get('relay_e2e_session_count')) is int
+            and evidence['relay_e2e_session_count'] == 0
+            and evidence.get('teardown_errors') == [] and 'verdict_error' in evidence
+            and evidence['verdict_error'] is None,
+            'TCP_RECOVERY_CLEANUP')
+    for field in ('tcp_local', 'tcp_peer', 'relay_tcp_local', 'relay_tcp_peer'):
+        value = evidence.get(field)
+        require(isinstance(value, str) and value.startswith('[') and ']:' in value,
+                'TCP_RECOVERY_TUPLE')
+        host, _, port = value[1:].partition(']:')
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError as error:
+            raise RuntimeError('TCP_RECOVERY_TUPLE') from error
+        require(address.version == 6 and address.is_loopback and port.isascii()
+                and port.isdecimal() and 0 < int(port) <= 65535, 'TCP_RECOVERY_TUPLE')
+
+
 def result_record(text, case):
     """Exactly one NETWORK_JSON line, and only for the case this process was started for."""
     values = [json.loads(line.partition('NETWORK_JSON ')[2])
@@ -947,7 +1005,9 @@ def result_record(text, case):
     if result['status'] == 'RECORDED':
         require(result.get('error') is None and isinstance(result.get('evidence'), dict),
                 'CASE_RECORDED_WITHOUT_EVIDENCE')
-        if case in RESTART_CASES:
+        if case == TCP_RECOVERY_CASE:
+            tcp_recovery_evidence_ok(result['evidence'])
+        elif case in RESTART_CASES:
             restart_evidence_ok(case, result['evidence'])
         elif case == 'dht-wan-mismatch':
             # A recorded mismatch is the only accepted proof; an unknown WAN must never read as one.
@@ -1261,7 +1321,7 @@ def restart_fault(args, process, module, holder, directory, deadline):
 
 def run_case(args, case, binary):
     run = args.run
-    topology_case = SINGLE_CASE if case in RESTART_CASES else case
+    topology_case = SINGLE_CASE if case in RESTART_CASES or case == TCP_RECOVERY_CASE else case
     directory = run / case
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     module = args.module
@@ -1311,7 +1371,8 @@ def run_case(args, case, binary):
             return environment + ([str(binary), TEST + test, '--exact', '--ignored', '--nocapture',
                                    '--test-threads=1'])
 
-        entry['argv'] = test_argv(RESTART_CASES[case] if case in RESTART_CASES else CASES[case])
+        entry['argv'] = test_argv(selected_cases(args.process_restart, args.restart_fault,
+                                                 args.tcp_recovery)[case])
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
         owner.wait(timeout=remaining(case_started, budget))
@@ -1327,9 +1388,10 @@ def run_case(args, case, binary):
                 ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
-        if case in RESTART_CASES:
+        if case in RESTART_CASES or case == TCP_RECOVERY_CASE:
             entry['attempted'] = True
             record(directory / 'attempted.json', {'attempted': True})
+        if case in RESTART_CASES:
             require(daemon is not None, 'RESTART_GATEWAY_MISSING')
             for holder in holders.values():
                 live(module, holder)
@@ -1444,8 +1506,7 @@ def run_case(args, case, binary):
 
 def owned_matrix(args):
     binary = args.run / 'mesh-lab-tests'
-    selected = ({'sigterm-restart': RESTART_CASES['sigterm-restart']} if args.restart_fault
-                else RESTART_CASES if args.process_restart else CASES)
+    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery)
     manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(selected),
                 'attempted_cases': 0, 'recorded_cases': 0,
                 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
@@ -1471,7 +1532,7 @@ def owned_matrix(args):
             if args.process_restart and entry['status'] != 'RECORDED':
                 break
         manifest['attempted_cases'] = (sum(entry.get('attempted') is True for entry in manifest['cases'])
-                                       if args.process_restart else len(manifest['cases']))
+                                       if args.process_restart or args.tcp_recovery else len(manifest['cases']))
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
         # The deliberate negative is its own line: it satisfies its case without being a pass.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
@@ -1567,6 +1628,8 @@ def cleanup_coordinator(child):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tcp-recovery', action='store_true',
+                        help='run only the fixed TCP/DHT recovery case')
     parser.add_argument('--process-restart', action='store_true',
                         help='run only the fixed SIGKILL and SIGTERM restart cases')
     parser.add_argument('--restart-fault', choices=('parent', 'coordinator'),
@@ -1584,7 +1647,7 @@ def main():
     parser.add_argument('--host-netns', help=argparse.SUPPRESS)
     parser.add_argument('--host-mountns', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    require(not args.restart_fault or args.process_restart, 'RESTART_FAULT_REQUIRES_RESTART')
+    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery)
     if args.self_check:
         return self_check()
     require(args.output is not None, 'OUTPUT_REQUIRED')
@@ -1613,8 +1676,6 @@ def main():
     directory = prepare_run(args)
     before = topology()
     original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    selected = ({'sigterm-restart': RESTART_CASES['sigterm-restart']} if args.restart_fault
-                else RESTART_CASES if args.process_restart else CASES)
     manifest = {'status': 'FAILED', 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
                 'planned_cases': len(selected), 'attempted_cases': 0, 'recorded_cases': 0,
                 'not_measured': ['packet_capture', 'public_reachability']}
@@ -1632,6 +1693,8 @@ def main():
             command.extend(restart_parent_args(os.getpid(), start_time(os.getpid())))
             if args.restart_fault:
                 command.extend(['--restart-fault', args.restart_fault])
+        if args.tcp_recovery:
+            command.append('--tcp-recovery')
         signal.signal(signal.SIGINT, interrupt)
         signal.signal(signal.SIGTERM, interrupt)
         manifest['argv'] = command
@@ -1639,7 +1702,8 @@ def main():
         child = subprocess.Popen(command, start_new_session=True)
         try:
             observed_returncode = observe_coordinator(
-                child, RESTART_TIMEOUT if args.process_restart else OUTER_TIMEOUT)
+                child, RESTART_TIMEOUT if args.process_restart else
+                TCP_RECOVERY_TIMEOUT if args.tcp_recovery else OUTER_TIMEOUT)
         except subprocess.TimeoutExpired:
             manifest['error'] = 'OUTER_TIMEOUT'
             raise
@@ -1647,18 +1711,18 @@ def main():
         for case in selected:
             path = directory / 'matrix' / case / 'case.json'
             if path_kind(path) != 'file':
-                marker_exists = (args.process_restart
+                marker_exists = ((args.process_restart or args.tcp_recovery)
                                  and path_kind(directory / 'matrix' / case / 'attempted.json') == 'file')
                 manifest.setdefault('cases', []).append(
-                    missing_case_record(case, args.process_restart, marker_exists))
-                if args.process_restart:
+                    missing_case_record(case, args.process_restart or args.tcp_recovery, marker_exists))
+                if args.process_restart or args.tcp_recovery:
                     if marker_exists:
                         manifest['attempted_cases'] += 1
                     manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                 continue
             with path.open() as handle:
                 manifest.setdefault('cases', []).append(json.load(handle))
-            if not args.process_restart or manifest['cases'][-1].get('attempted') is True:
+            if not (args.process_restart or args.tcp_recovery) or manifest['cases'][-1].get('attempted') is True:
                 manifest['attempted_cases'] += 1
         manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
                                         for entry in manifest['cases'])
@@ -1686,6 +1750,24 @@ def main():
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     manifest['cleanup_error'] = repr(error)
                     manifest['status'] = 'FAILED'
+            if args.tcp_recovery and 'cases' not in manifest:
+                case_dir = directory / 'matrix' / TCP_RECOVERY_CASE
+                marker = path_kind(case_dir / 'attempted.json') == 'file'
+                manifest['attempted_cases'] = int(marker)
+                case_path = case_dir / 'case.json'
+                if path_kind(case_path) == 'file':
+                    try:
+                        with case_path.open() as handle:
+                            entry = json.load(handle)
+                        manifest['cases'] = [entry]
+                        manifest['attempted_cases'] = int(entry.get('attempted') is True or marker)
+                        manifest['recorded_cases'] = int(entry.get('status') == 'RECORDED')
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        manifest['cases'] = [unobserved_record(TCP_RECOVERY_CASE, 'CASE_RECORD_UNREADABLE')]
+                        manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
+                else:
+                    manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
+                    manifest['cases'] = [missing_case_record(TCP_RECOVERY_CASE, True, marker)]
             try:
                 manifest['host_unchanged'] = topology() == before
             except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -1789,6 +1871,66 @@ def self_check():
     assert missing_case_record('sigterm-restart', True, False)['error'] == (
         'NOT_OBSERVED_BEFORE_ATTEMPT_MARKER')
     assert missing_case_record('double-nat', False, False)['error'] == 'CASE_NOT_RUN'
+    assert tuple(selected_cases(False, None, False)) == tuple(CASES)
+    assert tuple(selected_cases(True, None, False)) == tuple(RESTART_CASES)
+    assert selected_cases(False, None, True) == TCP_RECOVERY_CASES
+    assert CASE_TIMEOUT < TCP_RECOVERY_TIMEOUT <= OUTER_TIMEOUT
+    assert plan_shape(SINGLE_CASE)['namespaces'] == 4
+    for restart, fault, tcp in ((True, None, True), (True, 'parent', True),
+                                (False, 'parent', True), (False, 'parent', False)):
+        try:
+            selected_cases(restart, fault, tcp)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'incompatible case modes accepted'
+    tcp_evidence = {
+        'same_connection_preserved': True, 'manual_reconnect': True,
+        'worker_generation_unchanged': True, 'worker_wan_observed_before_drop': True,
+        'mesh_udp_frames_unchanged': True, 'relay_forwarded': True, 'verdict': True,
+        'first_batch': 1, 'failed_batch': 2, 'lookup_error': 'DISCOVERY_LOOKUP_EMPTY',
+        'lookup_error_cause': 'not_proven_by_empty_or_failed_result',
+        'physical_udp_drop': 'sendto refused EPERM',
+        'mesh_udp_counter_scope': 'Mesh frames only; excludes DHT UDP',
+        'tcp_entry': 'real loopback stream::lab_pair; not native or CLI',
+        'relay_e2e_session_count': 0, 'teardown_errors': [], 'verdict_error': None,
+        'data_delivered_before': True, 'data_delivered_after': True,
+        'data_delivered_reconnected': True, 'tcp_kind': 'TCP6',
+        'old_path_inactive': True, 'new_path_active': True, 'nft_baseline_restored': True,
+        'data_counter_before': 1, 'data_counter_after': 3, 'data_counter_reconnected': 5,
+        'reconnected_session_epoch_unchanged': True,
+        'tcp_local': '[::1]:10001', 'tcp_peer': '[::1]:10002',
+        'relay_tcp_local': '[::1]:10003', 'relay_tcp_peer': '[::1]:10004',
+    }
+    tcp_record = {'case': TCP_RECOVERY_CASE, 'status': 'RECORDED', 'error': None,
+                  'evidence': tcp_evidence, 'kernel_counters': None,
+                  'kernel_counters_status': 'NOT_OBSERVED', 'public_network_tested': False}
+    assert result_record('NETWORK_JSON ' + json.dumps(tcp_record), TCP_RECOVERY_CASE) == tcp_record
+    invalid_tcp = [{key: value for key, value in tcp_evidence.items() if key != 'manual_reconnect'},
+                   {**tcp_evidence, 'first_batch': True},
+                   {**tcp_evidence, 'failed_batch': 1},
+                   {**tcp_evidence, 'manual_reconnect': False},
+                   {**tcp_evidence, 'physical_udp_drop': 'UNKNOWN'},
+                   {key: value for key, value in tcp_evidence.items() if key != 'data_delivered_before'},
+                   {**tcp_evidence, 'data_delivered_reconnected': False},
+                   {**tcp_evidence, 'tcp_kind': 'UDP6'},
+                   {**tcp_evidence, 'old_path_inactive': False},
+                   {**tcp_evidence, 'new_path_active': False},
+                   {**tcp_evidence, 'nft_baseline_restored': False},
+                   {**tcp_evidence, 'data_counter_before': True},
+                   {**tcp_evidence, 'data_counter_after': 1},
+                   {**tcp_evidence, 'data_counter_reconnected': 2},
+                   {**tcp_evidence, 'teardown_errors': ['failure']}]
+    for invalid in invalid_tcp:
+        try:
+            tcp_recovery_evidence_ok(invalid)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'invalid TCP recovery evidence accepted'
+    # A new Session epoch may legitimately start a new counter domain.
+    tcp_recovery_evidence_ok({**tcp_evidence, 'reconnected_session_epoch_unchanged': False,
+                              'data_counter_reconnected': 0})
     assert tuple(CASES) == ('double-nat', 'dht-wan-mismatch', 'ipv6-active', JOIN_CASE,
                             REFUSED_CASE, SINGLE_CASE, UDP_BLOCK_CASE)
     assert restart_environment('sigterm-restart', 42) == ['BEE_RESTART_PARENT_PID=42']

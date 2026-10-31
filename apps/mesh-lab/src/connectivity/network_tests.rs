@@ -1021,10 +1021,7 @@ impl UdpBlock {
             Err(error) => Err(Error::Io(error)),
             Ok(_) => {
                 let mut buffer = [0u8; 32];
-                require(
-                    receiver.recv_from(&mut buffer).is_err(),
-                    "NETWORK_UDP_NOT_DROPPED",
-                )?;
+                udp_drop_receive(receiver.recv_from(&mut buffer).map(|(size, _)| size))?;
                 Ok("sent, not received within 2s")
             }
         }
@@ -1035,6 +1032,39 @@ impl UdpBlock {
         self.active = false;
         Ok(())
     }
+}
+
+/// Only an actual receive timeout proves that a sent datagram did not arrive.
+fn udp_drop_receive(result: std::io::Result<usize>) -> Result<()> {
+    match result {
+        Ok(_) => Err(Error::Invalid("NETWORK_UDP_NOT_DROPPED")),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+#[test]
+fn udp_drop_receive_accepts_only_timeout_errors() {
+    use std::io::{Error as IoError, ErrorKind};
+
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        assert!(udp_drop_receive(Err(IoError::from(kind))).is_ok());
+    }
+    for kind in [ErrorKind::Interrupted, ErrorKind::ConnectionReset] {
+        assert!(matches!(udp_drop_receive(Err(IoError::from(kind))),
+            Err(Error::Io(error)) if error.kind() == kind));
+    }
+    assert!(matches!(
+        udp_drop_receive(Ok(0)),
+        Err(Error::Invalid("NETWORK_UDP_NOT_DROPPED"))
+    ));
 }
 
 impl Drop for UdpBlock {
@@ -1220,6 +1250,371 @@ fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
             "tcp_entry": "stream::lab_pair (existing test-only carrier)",
             "cleanup": "ruleset equals baseline",
         }))
+    })
+}
+
+/// Drive the real nonblocking loopback TCP streams as in the stream regression tests.
+fn tcp_recovery_settle(nodes: &mut [Node], now: u64) -> Result<()> {
+    for _ in 0..30 {
+        pump(nodes, now)?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn tcp_recovery_attach(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Result<()> {
+    let ids = [nodes[a].id(), nodes[b].id()];
+    let addresses = [nodes[a].addresses()?[0], nodes[b].addresses()?[0]];
+    let (client, server) = stream::lab_pair(now)?;
+    nodes[a].attach_tcp(ids[1], 0, addresses[1], client, WALL, now)?;
+    nodes[b].attach_tcp(ids[0], 0, addresses[0], server, WALL, now)?;
+    Ok(())
+}
+
+/// Real loopback TCP is kept alive while the same Node's private DHT worker loses UDP.
+#[test]
+#[ignore = "requires owned client namespace with nft and a private DHT testnet"]
+fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
+    let _input = guard()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = super::super::Scratch::new()?;
+    run_case("tcp-dht-recovery", || {
+        let baseline = nft_ruleset()?;
+        let identities = [
+            Identity::generate()?,
+            Identity::generate()?,
+            Identity::generate()?,
+        ];
+        let mut trust = Trust::new(network_id(&identities[0].public()));
+        for identity in &identities {
+            trust.add(identity.public(), true, true);
+        }
+        let mut nodes = identities
+            .into_iter()
+            .map(|identity| Node::bind(identity, trust.clone(), &[addr(Ipv4Addr::LOCALHOST, 0)]))
+            .collect::<Result<Vec<_>>>()?;
+        let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
+        let addresses = [
+            nodes[0].addresses()?[0],
+            nodes[1].addresses()?[0],
+            nodes[2].addresses()?[0],
+        ];
+        let _key = super::super::protected_key(&scratch, nodes[0].trust.network)?;
+        let testnet = Testnet::builder(3)
+            .bind_address(Ipv4Addr::LOCALHOST)
+            .build()
+            .map_err(|_| Error::Invalid("NETWORK_TESTNET_BUILD"))?;
+        let bootstrap = testnet
+            .bootstrap
+            .iter()
+            .map(|address| address.parse::<SocketAddrV4>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::Invalid("NETWORK_DHT_BOOTSTRAP"))?;
+        require(
+            !bootstrap.is_empty() && bootstrap.iter().all(|address| address.ip().is_loopback()),
+            "NETWORK_DHT_BOOTSTRAP_SCOPE",
+        )?;
+        let mut block = None;
+        let mut facts = json!({});
+        let start = Instant::now();
+        let measured = (|| -> Result<()> {
+            for (a, b) in [(0, 1), (1, 2)] {
+                nodes[a].add_peer(ids[b], vec![addresses[b]])?;
+                nodes[b].add_peer(ids[a], vec![addresses[a]])?;
+            }
+            nodes[0].set_route(ids[2], ids[1])?;
+            nodes[2].set_route(ids[0], ids[1])?;
+            for (a, b) in [(0, 1), (1, 2)] {
+                tcp_recovery_attach(&mut nodes, a, b, 0)?;
+                nodes[a].begin_neighbor(ids[b], WALL, 0)?;
+            }
+            tcp_recovery_settle(&mut nodes, 0)?;
+            require(
+                nodes[1].stats.cookie_retries_sent > 0
+                    && nodes[1].stats.cookies_validated > 0
+                    && nodes[0].stats.signature_checks > 0
+                    && nodes[1].stats.signature_checks > 0,
+                "NETWORK_TCP_AUTH_NOT_PROVEN",
+            )?;
+            session(&mut nodes, 0, 2, 0)?;
+            let route = path(&mut nodes, &[0, 1, 2], 0)?;
+            let before = nodes[0].path_transport(route, false, 0)?;
+            require(before.kind == TransportKind::Tcp6, "NETWORK_TCP_TRANSPORT")?;
+            let tcp = &nodes[0]
+                .tcp
+                .get(&(0, addresses[1]))
+                .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
+                .1;
+            let tuple = (tcp.local_addr()?, tcp.peer_addr()?);
+            let relay_tcp = &nodes[1]
+                .tcp
+                .get(&(0, addresses[2]))
+                .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
+                .1;
+            let relay_tuple = (relay_tcp.local_addr()?, relay_tcp.peer_addr()?);
+            let session_epoch = nodes[0].session_epoch(ids[2]);
+            let hops = [
+                nodes[0].neighbor_epoch(ids[1]),
+                nodes[1].neighbor_epoch(ids[0]),
+                nodes[1].neighbor_epoch(ids[2]),
+                nodes[2].neighbor_epoch(ids[1]),
+            ];
+            require(
+                session_epoch.is_some() && hops_ready(hops),
+                "NETWORK_TCP_EPOCHS",
+            )?;
+            let first_packet = ipv4(b"TCP before DHT failure");
+            let first = nodes[0].send_ip(route, &first_packet, 8, None, 0)?;
+            tcp_recovery_settle(&mut nodes, 0)?;
+            require(
+                nodes[2]
+                    .receive_ip()
+                    .is_some_and(|received| received.packet == first_packet)
+                    && nodes[1].session_count() == 0
+                    && nodes[1].stats.forwarded > 0
+                    && nodes.iter().all(|node| node.stats.tcp_received_frames > 0),
+                "NETWORK_TCP_BASELINE_DATA",
+            )?;
+            let forwarded = nodes[1].stats.forwarded;
+            let udp_frames: Vec<_> = nodes
+                .iter()
+                .map(|node| node.stats.udp_sent_frames)
+                .collect();
+            nodes[0].enable_discovery(
+                DiscoveryConfig {
+                    secret: scratch.record(),
+                    seeds: vec![ids[1]],
+                    bootstrap,
+                    bootstrap_names: Vec::new(),
+                    announce: false,
+                    allow_unverified_announce: false,
+                },
+                runtime.handle(),
+            )?;
+            let mut previous = 0;
+            let mut next_keepalive = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + DISCOVERY_WAIT;
+            let first_batch = loop {
+                require(
+                    Instant::now() < deadline,
+                    "NETWORK_DHT_INITIAL_RESPONSE_TIMEOUT",
+                )?;
+                let now = start.elapsed().as_millis() as u64;
+                pump(&mut nodes, now)?;
+                if Instant::now() >= next_keepalive {
+                    let packet = ipv4(b"TCP during private DHT lookup");
+                    nodes[0].send_ip(route, &packet, 8, None, now)?;
+                    tcp_recovery_settle(&mut nodes, now)?;
+                    require(
+                        nodes[2]
+                            .receive_ip()
+                            .is_some_and(|received| received.packet == packet),
+                        "NETWORK_TCP_KEEPALIVE_DATA",
+                    )?;
+                    next_keepalive = Instant::now() + Duration::from_secs(1);
+                }
+                let discovery = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .ok_or(Error::Invalid("NETWORK_DHT_WORKER_MISSING"))?;
+                let status = discovery.test_status();
+                if let Some(batch) = status.6 {
+                    if status.5.ok() == Some(true) && Instant::now() < deadline {
+                        break batch;
+                    }
+                    if batch.1 > previous {
+                        previous = batch.1;
+                        discovery.test_cycle();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            block = Some(UdpBlock::install()?);
+            let physical = block.as_ref().expect("installed").prove_udp_is_dropped()?;
+            let discovery = nodes[0]
+                .discovery
+                .as_ref()
+                .ok_or(Error::Invalid("NETWORK_DHT_WORKER_MISSING"))?;
+            // Only the schedule is accelerated; the same worker performs the real lookup.
+            discovery.test_cycle();
+            let deadline = Instant::now() + DISCOVERY_WAIT;
+            let (failed_batch, lookup_error) = loop {
+                require(
+                    Instant::now() < deadline,
+                    "NETWORK_DHT_FAILURE_NOT_OBSERVED",
+                )?;
+                let now = start.elapsed().as_millis() as u64;
+                pump(&mut nodes, now)?;
+                if Instant::now() >= next_keepalive {
+                    let packet = ipv4(b"TCP during UDP drop");
+                    nodes[0].send_ip(route, &packet, 8, None, now)?;
+                    tcp_recovery_settle(&mut nodes, now)?;
+                    require(
+                        nodes[2]
+                            .receive_ip()
+                            .is_some_and(|received| received.packet == packet),
+                        "NETWORK_TCP_KEEPALIVE_DATA",
+                    )?;
+                    next_keepalive = Instant::now() + Duration::from_secs(1);
+                }
+                let status = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .ok_or(Error::Invalid("NETWORK_DHT_WORKER_MISSING"))?
+                    .test_status();
+                if let (Some(batch), Some(code)) = (status.6, status.3)
+                    && Instant::now() < deadline
+                    && batch.0 == first_batch.0
+                    && batch.1 > first_batch.1
+                    && RENDEZVOUS_UNAVAILABLE_CODES.contains(&code)
+                {
+                    break (batch, code);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let now = start.elapsed().as_millis() as u64;
+            let second_packet = ipv4(b"TCP preserved after DHT failure");
+            let second = nodes[0].send_ip(route, &second_packet, 8, None, now)?;
+            tcp_recovery_settle(&mut nodes, now)?;
+            let after = nodes[0].path_transport(route, false, now)?;
+            let tuple_after = {
+                let tcp = &nodes[0]
+                    .tcp
+                    .get(&(0, addresses[1]))
+                    .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
+                    .1;
+                (tcp.local_addr()?, tcp.peer_addr()?)
+            };
+            let relay_tuple_after = {
+                let tcp = &nodes[1]
+                    .tcp
+                    .get(&(0, addresses[2]))
+                    .ok_or(Error::Invalid("NETWORK_TCP_CONNECTION_MISSING"))?
+                    .1;
+                (tcp.local_addr()?, tcp.peer_addr()?)
+            };
+            require(
+                nodes[2]
+                    .receive_ip()
+                    .is_some_and(|received| received.packet == second_packet)
+                    && after.kind == before.kind
+                    && after.socket == before.socket
+                    && after.remote_addr == before.remote_addr
+                    && after.epoch == before.epoch
+                    && after.hop_epoch == before.hop_epoch
+                    && tuple_after == tuple
+                    && relay_tuple_after == relay_tuple
+                    && nodes[0].session_epoch(ids[2]) == session_epoch
+                    && [
+                        nodes[0].neighbor_epoch(ids[1]),
+                        nodes[1].neighbor_epoch(ids[0]),
+                        nodes[1].neighbor_epoch(ids[2]),
+                        nodes[2].neighbor_epoch(ids[1]),
+                    ] == hops
+                    && mesh_wire::DataHeader::decode(&second)?.counter
+                        > mesh_wire::DataHeader::decode(&first)?.counter
+                    && nodes[1].session_count() == 0
+                    && nodes[1].stats.forwarded > forwarded
+                    && nodes
+                        .iter()
+                        .map(|node| node.stats.udp_sent_frames)
+                        .collect::<Vec<_>>()
+                        == udp_frames,
+                "NETWORK_TCP_PRESERVATION_FAILED",
+            )?;
+            let disconnects_before = nodes[0].stats.tcp_disconnects;
+            nodes[1].mark_down(ids[0], WALL, now);
+            tcp_recovery_settle(&mut nodes, now)?;
+            require(
+                !nodes[0].is_active(route, now)
+                    && nodes[0].resources().tcp_connections == 0
+                    && nodes[0].stats.tcp_disconnects > disconnects_before,
+                "NETWORK_TCP_EOF_NOT_OBSERVED",
+            )?;
+            let reconnect_at = start.elapsed().as_millis() as u64;
+            let forwarded_before_reconnect = nodes[1].stats.forwarded;
+            let signatures_before_reconnect = nodes[0].stats.signature_checks;
+            tcp_recovery_attach(&mut nodes, 0, 1, reconnect_at)?;
+            nodes[0].begin_neighbor(ids[1], WALL, reconnect_at)?;
+            tcp_recovery_settle(&mut nodes, reconnect_at)?;
+            let restored = path(&mut nodes, &[0, 1, 2], reconnect_at)?;
+            let third_packet = ipv4(b"TCP after manual reconnect");
+            let third = nodes[0].send_ip(restored, &third_packet, 8, None, reconnect_at)?;
+            tcp_recovery_settle(&mut nodes, reconnect_at)?;
+            require(
+                nodes[2]
+                    .receive_ip()
+                    .is_some_and(|received| received.packet == third_packet)
+                    && nodes[0].path_transport(restored, false, reconnect_at)?.kind
+                        == TransportKind::Tcp6
+                    && nodes[0].neighbor_epoch(ids[1]).is_some()
+                    && nodes[0].neighbor_epoch(ids[1]) == nodes[1].neighbor_epoch(ids[0])
+                    && nodes[0].stats.signature_checks > signatures_before_reconnect
+                    && nodes[1].stats.forwarded > forwarded_before_reconnect
+                    && nodes[1].session_count() == 0
+                    && nodes
+                        .iter()
+                        .map(|node| node.stats.udp_sent_frames)
+                        .collect::<Vec<_>>()
+                        == udp_frames,
+                "NETWORK_TCP_RECONNECT_DATA",
+            )?;
+            facts = json!({
+                "tcp_entry": "real loopback stream::lab_pair; not native or CLI",
+                "tcp_local": tuple.0.to_string(), "tcp_peer": tuple.1.to_string(),
+                "relay_tcp_local": relay_tuple.0.to_string(), "relay_tcp_peer": relay_tuple.1.to_string(),
+                "same_connection_preserved": true, "manual_reconnect": true,
+                "data_delivered_before": true, "data_delivered_after": true,
+                "data_delivered_reconnected": true, "tcp_kind": "TCP6",
+                "old_path_inactive": true, "new_path_active": true,
+                "data_counter_before": mesh_wire::DataHeader::decode(&first)?.counter,
+                "data_counter_after": mesh_wire::DataHeader::decode(&second)?.counter,
+                "data_counter_reconnected": mesh_wire::DataHeader::decode(&third)?.counter,
+                "reconnected_session_epoch_unchanged": nodes[0].session_epoch(ids[2]) == session_epoch,
+                "first_batch": first_batch.1, "failed_batch": failed_batch.1,
+                "worker_generation_unchanged": failed_batch.0 == first_batch.0,
+                "worker_wan_observed_before_drop": true, "lookup_error": lookup_error,
+                "lookup_error_cause": "not_proven_by_empty_or_failed_result",
+                "physical_udp_drop": physical, "mesh_udp_frames_unchanged": true,
+                "mesh_udp_counter_scope": "Mesh frames only; excludes DHT UDP",
+                "relay_forwarded": true, "relay_e2e_session_count": 0,
+            });
+            Ok(())
+        })();
+        let mut teardown_errors = Vec::new();
+        let cleanup = nodes[0].stop_discovery();
+        if let Err(error) = runtime.block_on(cleanup.wait()) {
+            teardown_errors.push(error.to_string());
+        }
+        if let Some(block) = block.take()
+            && let Err(error) = block.remove()
+        {
+            teardown_errors.push(error.to_string());
+        }
+        let baseline_restored = match nft_ruleset() {
+            Ok(after) if after == baseline => Some(true),
+            Ok(_) => {
+                teardown_errors.push("NETWORK_UDP_BLOCK_NOT_CLEANED".to_string());
+                Some(false)
+            }
+            Err(error) => {
+                teardown_errors.push(error.to_string());
+                None
+            }
+        };
+        drop(testnet);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        let verdict_error = measured
+            .err()
+            .map(|error| error.to_string())
+            .or_else(|| teardown_errors.first().cloned());
+        facts["nft_baseline_restored"] = json!(baseline_restored);
+        facts["teardown_errors"] = json!(teardown_errors);
+        facts["verdict"] = json!(verdict_error.is_none());
+        facts["verdict_error"] = json!(verdict_error);
+        Ok(facts)
     })
 }
 
