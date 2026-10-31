@@ -34,7 +34,9 @@ use mesh_core::{
 use portmapper::GatewayBinding;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
+    future::Future,
     io::Write,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     os::{
@@ -46,6 +48,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -1615,6 +1618,439 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
         facts["verdict"] = json!(verdict_error.is_none());
         facts["verdict_error"] = json!(verdict_error);
         Ok(facts)
+    })
+}
+
+type LifecycleResources = (BTreeSet<u64>, usize, Vec<(u32, String)>);
+
+/// A point-in-time view of this process only; the fd directory iterator is closed before sampling.
+fn lifecycle_resources() -> Result<LifecycleResources> {
+    let entries = fs::read_dir("/proc/self/fd")?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut sockets = BTreeSet::new();
+    let mut fds = 0;
+    for path in entries {
+        let target = match fs::read_link(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        fds += 1;
+        if let Some(inode) = target
+            .to_str()
+            .and_then(|s| s.strip_prefix("socket:["))
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            sockets.insert(inode);
+        }
+    }
+    let mut threads = Vec::new();
+    for entry in fs::read_dir("/proc/self/task")? {
+        let entry = entry?;
+        let tid = entry
+            .file_name()
+            .to_string_lossy()
+            .parse::<u32>()
+            .map_err(|_| Error::Invalid("LIFECYCLE_THREAD_ID_INVALID"))?;
+        let name = match fs::read_to_string(entry.path().join("comm")) {
+            Ok(name) => name.trim_end_matches('\n').to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        threads.push((tid, name));
+    }
+    threads.sort_unstable_by_key(|(tid, _)| *tid);
+    Ok((sockets, fds, threads))
+}
+
+fn lifecycle_resource_evidence(resources: &LifecycleResources) -> Value {
+    json!({"fds": resources.1, "threads": resources.2.len(), "thread_details": resources.2,
+        "sockets": resources.0.len(), "socket_inodes": resources.0})
+}
+
+/// Ten real mapping and lookup-worker lifecycles on one owned Node and one runtime.
+#[test]
+#[ignore = "requires owned client namespace and the harness stock gateway"]
+fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
+    let input = guard()?;
+    let scratch = super::super::Scratch::new()?;
+    let root = read_identity(&input, "root")?;
+    run_case("lifecycle-cycles", || {
+        let deadline = Instant::now() + Duration::from_secs(70);
+        let (node, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let _key = super::super::protected_key(&scratch, node.trust.network)?;
+        let mut nodes = vec![node];
+        let pre_runtime = match lifecycle_resources() {
+            Ok(resources) => resources,
+            Err(error) => {
+                return Ok(json!({"pre_runtime_resources": null,
+                "post_runtime_resources": null, "verdict": false,
+                "verdict_error": error.to_string(), "cleanup_errors": []}));
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let initial = runtime
+            .block_on(runtime.spawn_blocking(|| ()))
+            .map_err(|_| Error::Invalid("LIFECYCLE_WARMUP_FAILED"))
+            .and_then(|()| lifecycle_resources());
+        let (mut baseline_sockets, mut baseline_fds, initial_threads) = match initial {
+            Ok(resources) => resources,
+            Err(error) => {
+                runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+                let post = lifecycle_resources();
+                return Ok(
+                    json!({"pre_runtime_resources": lifecycle_resource_evidence(&pre_runtime),
+                    "post_runtime_resources": post.as_ref().ok().map(lifecycle_resource_evidence),
+                    "verdict": false, "verdict_error": error.to_string(),
+                    "cleanup_errors": post.err().map(|error| vec![error.to_string()]).unwrap_or_default()}),
+                );
+            }
+        };
+        let initial_resources = json!({"fds": baseline_fds, "threads": initial_threads.len(),
+            "thread_details": initial_threads, "sockets": baseline_sockets.len(),
+            "socket_inodes": baseline_sockets});
+        let mut baseline_threads = initial_threads.len();
+        let mut baseline_thread_details = initial_threads;
+        let mut warmup = json!({"phase": "WARMUP", "cycle": 0, "completed": false});
+        let mut warmup_completed = false;
+        let mut rows = Vec::new();
+        let mut previous_generation = 0;
+        let mut completed_cycles = 0usize;
+        let mut now = 0u64;
+        let mut max_fds = baseline_fds;
+        let mut max_threads = baseline_threads;
+        let mut max_sockets = baseline_sockets.len();
+        let mut cleanup_errors = Vec::new();
+        let measured = (|| -> Result<()> {
+            for cycle in 0..=10u64 {
+                let row = if cycle == 0 {
+                    &mut warmup
+                } else {
+                    rows.push(json!({"phase": "MEASURED", "cycle": cycle, "completed": false}));
+                    rows.last_mut().expect("inserted")
+                };
+                // Keep the existing bounded waits wholly inside the case deadline.
+                require(
+                    deadline.saturating_duration_since(Instant::now()) >= OBSERVATION_WAIT,
+                    "LIFECYCLE_DEADLINE",
+                )?;
+                nodes[0].enable_port_mapping(
+                    GatewayBinding {
+                        local_addr: CLIENT,
+                        gateway_addr: GATEWAY,
+                        interface: "veth-a".to_string(),
+                    },
+                    runtime.handle(),
+                )?;
+                wait_observation(&mut nodes, &runtime, &mut now)?;
+                let mapping = nodes[0]
+                    .port_mapping_observation()
+                    .ok_or(Error::Invalid("LIFECYCLE_MAPPING_MISSING"))?;
+                row["mapping_generation"] = json!(mapping.generation);
+                row["mapping_local"] = json!(mapping.local.to_string());
+                row["mapping_external"] = json!(mapping.external.to_string());
+                require(
+                    mapping.socket == 0
+                        && mapping.local == SocketAddrV4::new(CLIENT, PORT_A)
+                        && mapping.external.port() != 0
+                        && mapping.generation > previous_generation,
+                    "LIFECYCLE_MAPPING_UNEXPECTED",
+                )?;
+                previous_generation = mapping.generation;
+                nodes[0].enable_discovery(
+                    DiscoveryConfig {
+                        secret: scratch.record(),
+                        seeds: Vec::new(),
+                        bootstrap: Vec::new(),
+                        bootstrap_names: Vec::new(),
+                        announce: false,
+                        allow_unverified_announce: false,
+                    },
+                    runtime.handle(),
+                )?;
+                require(
+                    deadline.saturating_duration_since(Instant::now()) >= DISCOVERY_WAIT,
+                    "LIFECYCLE_DEADLINE",
+                )?;
+                wait_batch(&mut nodes, 0, &mut now)?;
+                let discovery = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .ok_or(Error::Invalid("LIFECYCLE_DISCOVERY_MISSING"))?;
+                let status = discovery.test_status();
+                let batch = status
+                    .6
+                    .ok_or(Error::Invalid("LIFECYCLE_BATCH_NOT_OBSERVED"))?;
+                row["discovery_lookup_error"] = json!(status.3);
+                row["discovery_generation"] = json!(batch.0);
+                row["discovery_batch"] = json!(batch.1);
+                require(
+                    status.2
+                        && batch.1 > 0
+                        && (status.3.is_none()
+                            || status
+                                .3
+                                .is_some_and(|code| RENDEZVOUS_UNAVAILABLE_CODES.contains(&code))),
+                    "LIFECYCLE_LOOKUP_NOT_COMPLETED",
+                )?;
+                let dht_local = nodes[0]
+                    .discovery_local_addr()
+                    .ok_or(Error::Invalid("LIFECYCLE_DHT_SOCKET_MISSING"))?;
+                row["dht_local"] = json!(dht_local.to_string());
+                let (active_sockets, active_fds, active_threads) = lifecycle_resources()?;
+                max_fds = max_fds.max(active_fds);
+                max_threads = max_threads.max(active_threads.len());
+                max_sockets = max_sockets.max(active_sockets.len());
+                row["active_fds"] = json!(active_fds);
+                row["active_threads"] = json!(active_threads.len());
+                row["active_thread_details"] = json!(active_threads);
+                row["active_sockets"] = json!(active_sockets.len());
+                require(
+                    dht_local.ip() == &CLIENT
+                        && dht_local.port() != 0
+                        && dht_local.port() != PORT_A,
+                    "LIFECYCLE_DHT_SOCKET_INVALID",
+                )?;
+
+                let mut first = Box::pin(nodes[0].disable_port_mapping());
+                let mut second = Box::pin(nodes[0].disable_port_mapping());
+                let cleanup = nodes[0].stop_discovery();
+                let shared = cleanup.clone();
+                let discovery_poll = {
+                    let _entered = runtime.enter();
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let first_pending = match first.as_mut().poll(&mut cx) {
+                        Poll::Pending => {
+                            row["mapping_first_poll"] = json!("PENDING");
+                            true
+                        }
+                        Poll::Ready(Ok(())) => {
+                            row["mapping_first_poll"] = json!("READY_OK");
+                            false
+                        }
+                        Poll::Ready(Err(error)) => {
+                            row["mapping_first_poll"] = json!(error.to_string());
+                            false
+                        }
+                    };
+                    let second_pending = match second.as_mut().poll(&mut cx) {
+                        Poll::Pending => {
+                            row["mapping_second_poll"] = json!("PENDING");
+                            true
+                        }
+                        Poll::Ready(Ok(())) => {
+                            row["mapping_second_poll"] = json!("READY_OK");
+                            false
+                        }
+                        Poll::Ready(Err(error)) => {
+                            row["mapping_second_poll"] = json!(error.to_string());
+                            false
+                        }
+                    };
+                    require(
+                        first_pending && second_pending,
+                        "LIFECYCLE_MAPPING_NOT_PENDING",
+                    )?;
+                    let mut wait = Box::pin(cleanup.wait());
+                    match wait.as_mut().poll(&mut cx) {
+                        Poll::Pending => "PENDING",
+                        Poll::Ready(Ok(())) => "READY_OK",
+                        Poll::Ready(Err(error)) => {
+                            row["discovery_first_poll"] = json!(error.to_string());
+                            cleanup_errors.push(error.to_string());
+                            return Err(Error::Invalid("LIFECYCLE_DISCOVERY_POLL_FAILED"));
+                        }
+                    }
+                };
+                row["discovery_first_poll"] = json!(discovery_poll);
+                drop(first);
+                require(
+                    nodes[0].port_mapping_observation().is_none(),
+                    "LIFECYCLE_MAPPING_STILL_VISIBLE",
+                )?;
+                require_code(
+                    nodes[0].enable_port_mapping(
+                        GatewayBinding {
+                            local_addr: CLIENT,
+                            gateway_addr: GATEWAY,
+                            interface: "veth-a".to_string(),
+                        },
+                        runtime.handle(),
+                    ),
+                    "PORT_MAPPING_CLEANUP_PENDING",
+                    "LIFECYCLE_ENABLE_NOT_FENCED",
+                )?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                require(!remaining.is_zero(), "LIFECYCLE_DEADLINE")?;
+                runtime
+                    .block_on(async { tokio::time::timeout(remaining, second.as_mut()).await })
+                    .map_err(|_| Error::Invalid("LIFECYCLE_MAPPING_JOIN_TIMEOUT"))??;
+                row["mapping_join"] = json!("OK");
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                require(!remaining.is_zero(), "LIFECYCLE_DEADLINE")?;
+                runtime
+                    .block_on(async { tokio::time::timeout(remaining, shared.wait()).await })
+                    .map_err(|_| Error::Invalid("LIFECYCLE_DISCOVERY_JOIN_TIMEOUT"))??;
+                row["discovery_join"] = json!("OK");
+                now = now.saturating_add(1);
+                nodes[0].poll(WALL + now / 1000, now)?;
+                require(
+                    nodes[0].port_mapping.is_none()
+                        && nodes[0].port_mapping_observation().is_none()
+                        && !nodes[0].discovery_enabled()
+                        && !nodes[0].discovery_cleanup_pending()
+                        && nodes[0].discovery_cleanup.is_none(),
+                    "LIFECYCLE_SLOT_NOT_REAPED",
+                )?;
+                drop(std::net::UdpSocket::bind(dht_local)?);
+                row["dht_socket_rebind"] = json!(true);
+                // A bounded yield allows already-joined threads to leave /proc without changing limits.
+                let stable_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline);
+                loop {
+                    let (sockets, fds, threads) = lifecycle_resources()?;
+                    max_fds = max_fds.max(fds);
+                    max_threads = max_threads.max(threads.len());
+                    max_sockets = max_sockets.max(sockets.len());
+                    row["fds"] = json!(fds);
+                    row["threads"] = json!(threads.len());
+                    row["thread_details"] = json!(threads);
+                    row["sockets"] = json!(sockets.len());
+                    row["extra_socket_inodes"] =
+                        json!(sockets.difference(&baseline_sockets).collect::<Vec<_>>());
+                    row["missing_socket_inodes"] =
+                        json!(baseline_sockets.difference(&sockets).collect::<Vec<_>>());
+                    if sockets == baseline_sockets
+                        && fds == baseline_fds
+                        && (cycle == 0 || threads.len() == baseline_threads)
+                    {
+                        if cycle == 0 {
+                            baseline_sockets = sockets;
+                            baseline_fds = fds;
+                            baseline_threads = threads.len();
+                            baseline_thread_details = threads;
+                            warmup_completed = true;
+                        }
+                        row["completed"] = json!(true);
+                        break;
+                    }
+                    require(
+                        Instant::now() < stable_deadline,
+                        "LIFECYCLE_RESOURCES_NOT_BASELINE",
+                    )?;
+                    std::thread::yield_now();
+                    runtime.block_on(tokio::task::yield_now());
+                }
+                if cycle != 0 {
+                    completed_cycles += 1;
+                }
+            }
+            Ok(())
+        })();
+        // Retry both owned stops on every error; a timed-out cleanup remains an explicit failure.
+        {
+            let mapping_cleanup = nodes[0].disable_port_mapping();
+            let discovery_cleanup = nodes[0].stop_discovery();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                cleanup_errors.push("LIFECYCLE_CLEANUP_DEADLINE".to_string());
+            } else {
+                match runtime
+                    .block_on(async { tokio::time::timeout(remaining, mapping_cleanup).await })
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => cleanup_errors.push(error.to_string()),
+                    Err(_) => cleanup_errors.push("LIFECYCLE_MAPPING_CLEANUP_TIMEOUT".to_string()),
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    cleanup_errors.push("LIFECYCLE_DISCOVERY_CLEANUP_DEADLINE".to_string());
+                } else {
+                    match runtime.block_on(async {
+                        tokio::time::timeout(remaining, discovery_cleanup.wait()).await
+                    }) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => cleanup_errors.push(error.to_string()),
+                        Err(_) => {
+                            cleanup_errors.push("LIFECYCLE_DISCOVERY_CLEANUP_TIMEOUT".to_string())
+                        }
+                    }
+                }
+            }
+            drop(discovery_cleanup);
+        }
+        if let Err(error) = nodes[0].poll(WALL + now / 1000, now) {
+            cleanup_errors.push(error.to_string());
+        }
+        if nodes[0].port_mapping.is_some()
+            || nodes[0].discovery_enabled()
+            || nodes[0].discovery_cleanup_pending()
+            || nodes[0].discovery_cleanup.is_some()
+        {
+            cleanup_errors.push("LIFECYCLE_CLEANUP_SLOT_REMAINS".to_string());
+        }
+        let final_resources = match lifecycle_resources() {
+            Ok((sockets, fds, threads)) => {
+                max_fds = max_fds.max(fds);
+                max_threads = max_threads.max(threads.len());
+                max_sockets = max_sockets.max(sockets.len());
+                if sockets != baseline_sockets
+                    || fds != baseline_fds
+                    || (warmup_completed && threads.len() != baseline_threads)
+                {
+                    cleanup_errors.push("LIFECYCLE_FINAL_RESOURCES_NOT_BASELINE".to_string());
+                }
+                json!({"fds": fds, "threads": threads.len(), "thread_details": threads,
+                    "sockets": sockets.len(),
+                    "extra_socket_inodes": sockets.difference(&baseline_sockets).collect::<Vec<_>>(),
+                    "missing_socket_inodes": baseline_sockets.difference(&sockets).collect::<Vec<_>>()})
+            }
+            Err(error) => {
+                cleanup_errors.push(error.to_string());
+                Value::Null
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            cleanup_errors.push("LIFECYCLE_RUNTIME_SHUTDOWN_DEADLINE".to_string());
+        }
+        runtime.shutdown_timeout(remaining);
+        let post_runtime = match lifecycle_resources() {
+            Ok(resources) => {
+                if resources != pre_runtime {
+                    cleanup_errors.push("LIFECYCLE_POST_RUNTIME_NOT_BASELINE".to_string());
+                }
+                lifecycle_resource_evidence(&resources)
+            }
+            Err(error) => {
+                cleanup_errors.push(error.to_string());
+                Value::Null
+            }
+        };
+        let primary = measured.err().map(|error| error.to_string());
+        let verdict_error = primary.clone().or_else(|| cleanup_errors.first().cloned());
+        let evidence = json!({
+            "pre_runtime_resources": lifecycle_resource_evidence(&pre_runtime),
+            "post_runtime_resources": post_runtime,
+            "warmup": warmup, "initial_resources": initial_resources,
+            "cycles": rows, "completed_cycles": completed_cycles,
+            "final_resources": final_resources,
+            "baseline": if warmup_completed { json!({"fds": baseline_fds, "threads": baseline_threads,
+                         "thread_details": baseline_thread_details,
+                         "sockets": baseline_sockets.len(), "socket_inodes": baseline_sockets}) }
+                         else { Value::Null },
+            "max": {"fds": max_fds, "threads": max_threads, "sockets": max_sockets},
+            "queue_depth": "NOT_MEASURED", "active_tasks": "NOT_MEASURED",
+            "discovery_queue_capacity": 8, "mapping_queue_capacity": 8,
+            "gateway_release": "bounded_attempt_remote_lease_not_measured",
+            "socket_inode_reuse": "may_underreport",
+            "primary_error": primary, "cleanup_errors": cleanup_errors,
+            "verdict": verdict_error.is_none(), "verdict_error": verdict_error,
+        });
+        Ok(evidence)
     })
 }
 

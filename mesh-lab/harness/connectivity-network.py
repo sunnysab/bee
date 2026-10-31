@@ -101,6 +101,8 @@ RESTART_CASES = {
     'sigkill-restart': 'owned_sigkill_restart_requests_a_new_generation',
     'sigterm-restart': 'owned_sigterm_without_release_reaps_process_and_restarts_mapping',
 }
+LIFECYCLE_CASE = 'lifecycle-cycles'
+LIFECYCLE_CASES = {LIFECYCLE_CASE: 'owned_mapping_discovery_cycles_release_resources'}
 TCP_RECOVERY_CASE = 'tcp-dht-recovery'
 TCP_RECOVERY_CASES = {TCP_RECOVERY_CASE: 'owned_tcp_dht_failure_preserves_and_restores_data'}
 TCP_RECOVERY_TIMEOUT = 95  # One existing 75 s case slice plus coordinator overhead.
@@ -193,9 +195,13 @@ def require(ok, code):
         raise RuntimeError(code)
 
 
-def selected_cases(process_restart, restart_fault, tcp_recovery):
+def selected_cases(process_restart, restart_fault, tcp_recovery, lifecycle_cycles=False):
     require(not (tcp_recovery and (process_restart or restart_fault)), 'CASE_MODES_CONFLICT')
+    require(not (lifecycle_cycles and (process_restart or restart_fault or tcp_recovery)),
+            'CASE_MODES_CONFLICT')
     require(not restart_fault or process_restart, 'RESTART_FAULT_REQUIRES_RESTART')
+    if lifecycle_cycles:
+        return LIFECYCLE_CASES
     if tcp_recovery:
         return TCP_RECOVERY_CASES
     if restart_fault:
@@ -989,6 +995,124 @@ def tcp_recovery_evidence_ok(evidence):
                 and port.isdecimal() and 0 < int(port) <= 65535, 'TCP_RECOVERY_TUPLE')
 
 
+def lifecycle_evidence_ok(evidence):
+    """Validate the recorded ten-cycle resources without inventing missing measurements."""
+    require(evidence.get('verdict') is True and 'primary_error' in evidence
+            and evidence['primary_error'] is None and 'verdict_error' in evidence
+            and evidence['verdict_error'] is None and evidence.get('cleanup_errors') == [],
+            'LIFECYCLE_VERDICT')
+    require(evidence.get('queue_depth') == 'NOT_MEASURED'
+            and evidence.get('active_tasks') == 'NOT_MEASURED'
+            and evidence.get('gateway_release') == 'bounded_attempt_remote_lease_not_measured',
+            'LIFECYCLE_SCOPE')
+    count = evidence.get('completed_cycles')
+    rows = evidence.get('cycles')
+    require(type(count) is int and count == 10 and isinstance(rows, list) and len(rows) == 10,
+            'LIFECYCLE_CYCLE_COUNT')
+    baseline = evidence.get('baseline')
+    initial = evidence.get('initial_resources')
+    warmup = evidence.get('warmup')
+    maxima = evidence.get('max')
+    final = evidence.get('final_resources')
+    require(isinstance(baseline, dict) and isinstance(initial, dict)
+            and isinstance(warmup, dict) and isinstance(maxima, dict) and isinstance(final, dict),
+            'LIFECYCLE_RESOURCE_SHAPE')
+    for name in ('fds', 'threads', 'sockets'):
+        require(type(baseline.get(name)) is int and baseline[name] >= 0
+                and type(maxima.get(name)) is int and maxima[name] >= baseline[name],
+                'LIFECYCLE_RESOURCE_TYPE')
+    inodes = baseline.get('socket_inodes')
+    require(isinstance(inodes, list) and all(type(inode) is int and inode > 0 for inode in inodes)
+            and len(set(inodes)) == len(inodes) == baseline['sockets'], 'LIFECYCLE_BASELINE_INODES')
+
+    def thread_details(sample, count_key='threads', detail_key='thread_details'):
+        count = sample.get(count_key)
+        details = sample.get(detail_key)
+        require(type(count) is int and count >= 0 and isinstance(details, list)
+                and len(details) == count, 'LIFECYCLE_THREAD_DETAILS')
+        tids = []
+        for item in details:
+            require(isinstance(item, list) and len(item) == 2 and type(item[0]) is int
+                    and item[0] > 0 and isinstance(item[1], str), 'LIFECYCLE_THREAD_DETAILS')
+            tids.append(item[0])
+        require(len(tids) == len(set(tids)), 'LIFECYCLE_THREAD_DETAILS')
+
+    pre_runtime = evidence.get('pre_runtime_resources')
+    post_runtime = evidence.get('post_runtime_resources')
+    require(isinstance(pre_runtime, dict) and isinstance(post_runtime, dict),
+            'LIFECYCLE_RUNTIME_RESOURCE_SHAPE')
+    for sample in (pre_runtime, post_runtime):
+        thread_details(sample)
+        for name in ('fds', 'threads', 'sockets'):
+            require(type(sample.get(name)) is int and sample[name] >= 0,
+                    'LIFECYCLE_RUNTIME_RESOURCE_TYPE')
+        socket_inodes = sample.get('socket_inodes')
+        require(isinstance(socket_inodes, list)
+                and all(type(inode) is int and inode > 0 for inode in socket_inodes)
+                and len(set(socket_inodes)) == len(socket_inodes) == sample['sockets'],
+                'LIFECYCLE_RUNTIME_RESOURCE_INODES')
+    require(all(pre_runtime[name] == post_runtime[name]
+                for name in ('fds', 'threads', 'thread_details', 'sockets', 'socket_inodes')),
+            'LIFECYCLE_RUNTIME_RESOURCE_DIFFERENCE')
+
+    thread_details(baseline)
+    thread_details(initial)
+    initial_inodes = initial.get('socket_inodes')
+    require(type(initial.get('fds')) is int and initial['fds'] == baseline['fds']
+            and type(initial.get('sockets')) is int and initial['sockets'] == baseline['sockets']
+            and isinstance(initial_inodes, list)
+            and all(type(inode) is int and inode > 0 for inode in initial_inodes)
+            and initial_inodes == inodes, 'LIFECYCLE_WARMUP_INITIAL_RESOURCES')
+
+    def restored(sample):
+        require(isinstance(sample, dict), 'LIFECYCLE_RESOURCE_SHAPE')
+        thread_details(sample)
+        for name in ('fds', 'threads', 'sockets'):
+            require(type(sample.get(name)) is int and sample[name] == baseline[name],
+                    'LIFECYCLE_RESOURCE_DIFFERENCE')
+        require(sample.get('extra_socket_inodes') == [] and sample.get('missing_socket_inodes') == [],
+                'LIFECYCLE_SOCKET_DIFFERENCE')
+
+    restored(final)
+    require(warmup.get('phase') == 'WARMUP' and type(warmup.get('cycle')) is int
+            and warmup['cycle'] == 0 and warmup.get('completed') is True,
+            'LIFECYCLE_WARMUP_INCOMPLETE')
+    previous = 0
+    for cycle, row in enumerate([warmup, *rows]):
+        require(isinstance(row, dict) and type(row.get('cycle')) is int and row['cycle'] == cycle
+                and row.get('phase') == ('WARMUP' if cycle == 0 else 'MEASURED')
+                and row.get('completed') is True, 'LIFECYCLE_CYCLE_ID')
+        generation = row.get('mapping_generation')
+        require(type(generation) is int and generation > previous, 'LIFECYCLE_GENERATION')
+        previous = generation
+        require(row.get('mapping_local') == f'{CLIENT}:47881', 'LIFECYCLE_MAPPING_LOCAL')
+        for name, expected_ip in (('mapping_external', None), ('dht_local', CLIENT)):
+            value = row.get(name)
+            require(isinstance(value, str) and value.count(':') == 1, 'LIFECYCLE_TUPLE')
+            host, port = value.rsplit(':', 1)
+            try:
+                address = ipaddress.IPv4Address(host)
+            except ValueError as error:
+                raise RuntimeError('LIFECYCLE_TUPLE') from error
+            require(port.isascii() and port.isdecimal() and 0 < int(port) <= 65535
+                    and (expected_ip is None or host == expected_ip)
+                    and (name != 'dht_local' or int(port) != 47881)
+                    and not address.is_multicast and not address.is_unspecified, 'LIFECYCLE_TUPLE')
+        require(type(row.get('discovery_generation')) is int and row['discovery_generation'] > 0
+                and type(row.get('discovery_batch')) is int and row['discovery_batch'] > 0
+                and 'discovery_lookup_error' in row
+                and row['discovery_lookup_error'] in (None, *JOIN_NO_RESULT_CODES), 'LIFECYCLE_BATCH')
+        require(row.get('mapping_first_poll') == row.get('mapping_second_poll') == 'PENDING'
+                and row.get('discovery_first_poll') in ('PENDING', 'READY_OK')
+                and row.get('mapping_join') == row.get('discovery_join') == 'OK'
+                and row.get('dht_socket_rebind') is True, 'LIFECYCLE_CLEANUP')
+        restored(row)
+        thread_details(row, 'active_threads', 'active_thread_details')
+        for name in ('fds', 'threads', 'sockets'):
+            active = row.get('active_' + name)
+            require(type(active) is int and 0 <= active <= maxima[name], 'LIFECYCLE_ACTIVE_SAMPLE')
+
+
 def result_record(text, case):
     """Exactly one NETWORK_JSON line, and only for the case this process was started for."""
     values = [json.loads(line.partition('NETWORK_JSON ')[2])
@@ -1005,7 +1129,9 @@ def result_record(text, case):
     if result['status'] == 'RECORDED':
         require(result.get('error') is None and isinstance(result.get('evidence'), dict),
                 'CASE_RECORDED_WITHOUT_EVIDENCE')
-        if case == TCP_RECOVERY_CASE:
+        if case == LIFECYCLE_CASE:
+            lifecycle_evidence_ok(result['evidence'])
+        elif case == TCP_RECOVERY_CASE:
             tcp_recovery_evidence_ok(result['evidence'])
         elif case in RESTART_CASES:
             restart_evidence_ok(case, result['evidence'])
@@ -1321,7 +1447,7 @@ def restart_fault(args, process, module, holder, directory, deadline):
 
 def run_case(args, case, binary):
     run = args.run
-    topology_case = SINGLE_CASE if case in RESTART_CASES or case == TCP_RECOVERY_CASE else case
+    topology_case = SINGLE_CASE if case in RESTART_CASES or case in (TCP_RECOVERY_CASE, LIFECYCLE_CASE) else case
     directory = run / case
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     module = args.module
@@ -1372,7 +1498,7 @@ def run_case(args, case, binary):
                                    '--test-threads=1'])
 
         entry['argv'] = test_argv(selected_cases(args.process_restart, args.restart_fault,
-                                                 args.tcp_recovery)[case])
+                                                 args.tcp_recovery, args.lifecycle_cycles)[case])
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
         owner.wait(timeout=remaining(case_started, budget))
@@ -1388,7 +1514,7 @@ def run_case(args, case, binary):
                 ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
-        if case in RESTART_CASES or case == TCP_RECOVERY_CASE:
+        if case in RESTART_CASES or case in (TCP_RECOVERY_CASE, LIFECYCLE_CASE):
             entry['attempted'] = True
             record(directory / 'attempted.json', {'attempted': True})
         if case in RESTART_CASES:
@@ -1417,6 +1543,10 @@ def run_case(args, case, binary):
             entry['error'] = 'CASE_TIMEOUT'
             stop(process)
         entry['returncode'] = process.returncode
+        if case == LIFECYCLE_CASE:
+            # The target DNAT expression schema has not been verified against this stock daemon.
+            entry['gateway_target_dnat_status'] = 'NOT_MEASURED'
+            entry['gateway_target_dnat_reason'] = 'OWNED_NFT_JSON_SCHEMA_NOT_VERIFIED'
         if mapping_rules is not None:
             installed = mapping_rule_count(
                 ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
@@ -1506,7 +1636,8 @@ def run_case(args, case, binary):
 
 def owned_matrix(args):
     binary = args.run / 'mesh-lab-tests'
-    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery)
+    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery,
+                              args.lifecycle_cycles)
     manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(selected),
                 'attempted_cases': 0, 'recorded_cases': 0,
                 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
@@ -1532,7 +1663,8 @@ def owned_matrix(args):
             if args.process_restart and entry['status'] != 'RECORDED':
                 break
         manifest['attempted_cases'] = (sum(entry.get('attempted') is True for entry in manifest['cases'])
-                                       if args.process_restart or args.tcp_recovery else len(manifest['cases']))
+                                       if args.process_restart or args.tcp_recovery or args.lifecycle_cycles
+                                       else len(manifest['cases']))
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
         # The deliberate negative is its own line: it satisfies its case without being a pass.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
@@ -1628,6 +1760,8 @@ def cleanup_coordinator(child):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--lifecycle-cycles', action='store_true',
+                        help='run only the fixed mapping/discovery lifecycle case')
     parser.add_argument('--tcp-recovery', action='store_true',
                         help='run only the fixed TCP/DHT recovery case')
     parser.add_argument('--process-restart', action='store_true',
@@ -1647,7 +1781,8 @@ def main():
     parser.add_argument('--host-netns', help=argparse.SUPPRESS)
     parser.add_argument('--host-mountns', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery)
+    selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery,
+                              args.lifecycle_cycles)
     if args.self_check:
         return self_check()
     require(args.output is not None, 'OUTPUT_REQUIRED')
@@ -1693,6 +1828,8 @@ def main():
             command.extend(restart_parent_args(os.getpid(), start_time(os.getpid())))
             if args.restart_fault:
                 command.extend(['--restart-fault', args.restart_fault])
+        if args.lifecycle_cycles:
+            command.append('--lifecycle-cycles')
         if args.tcp_recovery:
             command.append('--tcp-recovery')
         signal.signal(signal.SIGINT, interrupt)
@@ -1703,7 +1840,7 @@ def main():
         try:
             observed_returncode = observe_coordinator(
                 child, RESTART_TIMEOUT if args.process_restart else
-                TCP_RECOVERY_TIMEOUT if args.tcp_recovery else OUTER_TIMEOUT)
+                TCP_RECOVERY_TIMEOUT if args.tcp_recovery or args.lifecycle_cycles else OUTER_TIMEOUT)
         except subprocess.TimeoutExpired:
             manifest['error'] = 'OUTER_TIMEOUT'
             raise
@@ -1711,18 +1848,19 @@ def main():
         for case in selected:
             path = directory / 'matrix' / case / 'case.json'
             if path_kind(path) != 'file':
-                marker_exists = ((args.process_restart or args.tcp_recovery)
+                marker_exists = ((args.process_restart or args.tcp_recovery or args.lifecycle_cycles)
                                  and path_kind(directory / 'matrix' / case / 'attempted.json') == 'file')
                 manifest.setdefault('cases', []).append(
-                    missing_case_record(case, args.process_restart or args.tcp_recovery, marker_exists))
-                if args.process_restart or args.tcp_recovery:
+                    missing_case_record(case, args.process_restart or args.tcp_recovery or args.lifecycle_cycles,
+                                        marker_exists))
+                if args.process_restart or args.tcp_recovery or args.lifecycle_cycles:
                     if marker_exists:
                         manifest['attempted_cases'] += 1
                     manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                 continue
             with path.open() as handle:
                 manifest.setdefault('cases', []).append(json.load(handle))
-            if not (args.process_restart or args.tcp_recovery) or manifest['cases'][-1].get('attempted') is True:
+            if not (args.process_restart or args.tcp_recovery or args.lifecycle_cycles) or manifest['cases'][-1].get('attempted') is True:
                 manifest['attempted_cases'] += 1
         manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
                                         for entry in manifest['cases'])
@@ -1750,8 +1888,9 @@ def main():
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     manifest['cleanup_error'] = repr(error)
                     manifest['status'] = 'FAILED'
-            if args.tcp_recovery and 'cases' not in manifest:
-                case_dir = directory / 'matrix' / TCP_RECOVERY_CASE
+            if (args.tcp_recovery or args.lifecycle_cycles) and 'cases' not in manifest:
+                case = LIFECYCLE_CASE if args.lifecycle_cycles else TCP_RECOVERY_CASE
+                case_dir = directory / 'matrix' / case
                 marker = path_kind(case_dir / 'attempted.json') == 'file'
                 manifest['attempted_cases'] = int(marker)
                 case_path = case_dir / 'case.json'
@@ -1763,11 +1902,11 @@ def main():
                         manifest['attempted_cases'] = int(entry.get('attempted') is True or marker)
                         manifest['recorded_cases'] = int(entry.get('status') == 'RECORDED')
                     except (OSError, ValueError, TypeError, AttributeError):
-                        manifest['cases'] = [unobserved_record(TCP_RECOVERY_CASE, 'CASE_RECORD_UNREADABLE')]
+                        manifest['cases'] = [unobserved_record(case, 'CASE_RECORD_UNREADABLE')]
                         manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                 else:
                     manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
-                    manifest['cases'] = [missing_case_record(TCP_RECOVERY_CASE, True, marker)]
+                    manifest['cases'] = [missing_case_record(case, True, marker)]
             try:
                 manifest['host_unchanged'] = topology() == before
             except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -1874,6 +2013,85 @@ def self_check():
     assert tuple(selected_cases(False, None, False)) == tuple(CASES)
     assert tuple(selected_cases(True, None, False)) == tuple(RESTART_CASES)
     assert selected_cases(False, None, True) == TCP_RECOVERY_CASES
+    assert selected_cases(False, None, False, True) == LIFECYCLE_CASES
+    assert case_budget(LIFECYCLE_CASE) == CASE_TIMEOUT
+    assert tuple(LIFECYCLE_CASES.items()) == (
+        ('lifecycle-cycles', 'owned_mapping_discovery_cycles_release_resources'),)
+    assert 'prerouting_miniupnpd' in router_rules()
+    for restart, fault, tcp in ((True, None, False), (True, 'parent', False),
+                                (False, None, True), (False, 'parent', False)):
+        try:
+            selected_cases(restart, fault, tcp, True)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'incompatible lifecycle mode accepted'
+    details = [[20, 'main'], [21, 'worker'], [22, 'runtime'], [23, 'poll'], [24, 'task']]
+    active_details = details + [[25, 'dht']]
+    resource = {'fds': 10, 'threads': 5, 'thread_details': details, 'sockets': 2,
+                'extra_socket_inodes': [], 'missing_socket_inodes': []}
+    lifecycle_row = {**resource, 'mapping_local': f'{CLIENT}:47881',
+                     'mapping_external': '172.31.252.2:47881', 'dht_local': f'{CLIENT}:49000',
+                     'discovery_generation': 1, 'discovery_batch': 1,
+                     'discovery_lookup_error': 'DISCOVERY_LOOKUP_EMPTY',
+                     'mapping_first_poll': 'PENDING', 'mapping_second_poll': 'PENDING',
+                     'discovery_first_poll': 'READY_OK', 'mapping_join': 'OK',
+                     'discovery_join': 'OK', 'dht_socket_rebind': True,
+                     'active_fds': 13, 'active_threads': 6, 'active_thread_details': active_details,
+                     'active_sockets': 4}
+    lifecycle = {'verdict': True, 'verdict_error': None, 'primary_error': None,
+                 'cleanup_errors': [], 'completed_cycles': 10,
+                 'queue_depth': 'NOT_MEASURED', 'active_tasks': 'NOT_MEASURED',
+                 'gateway_release': 'bounded_attempt_remote_lease_not_measured',
+                 'pre_runtime_resources': {'fds': 7, 'threads': 3, 'thread_details': details[:3],
+                                           'sockets': 2, 'socket_inodes': [10, 11]},
+                 'post_runtime_resources': {'fds': 7, 'threads': 3, 'thread_details': details[:3],
+                                            'sockets': 2, 'socket_inodes': [10, 11]},
+                 'initial_resources': {'fds': 10, 'threads': 3, 'thread_details': details[:3],
+                                       'sockets': 2, 'socket_inodes': [10, 11]},
+                 'baseline': {'fds': 10, 'threads': 5, 'thread_details': details,
+                              'sockets': 2, 'socket_inodes': [10, 11]},
+                 'warmup': {**lifecycle_row, 'phase': 'WARMUP', 'cycle': 0,
+                            'completed': True, 'mapping_generation': 1},
+                 'max': {'fds': 13, 'threads': 6, 'sockets': 4}, 'final_resources': resource,
+                 'cycles': [{**lifecycle_row, 'phase': 'MEASURED', 'completed': True,
+                             'cycle': i, 'mapping_generation': i + 1}
+                            for i in range(1, 11)]}
+    lifecycle_evidence_ok(lifecycle)
+    lifecycle_pending = {**lifecycle, 'cycles': [
+        {**row, 'discovery_first_poll': 'PENDING'} for row in lifecycle['cycles']]}
+    lifecycle_evidence_ok(lifecycle_pending)
+    lifecycle_record = {'case': LIFECYCLE_CASE, 'status': 'RECORDED', 'error': None,
+                        'evidence': lifecycle, 'kernel_counters': None,
+                        'kernel_counters_status': 'NOT_OBSERVED', 'public_network_tested': False}
+    assert result_record('NETWORK_JSON ' + json.dumps(lifecycle_record), LIFECYCLE_CASE) == lifecycle_record
+    for broken in (
+            {**lifecycle, 'cycles': lifecycle['cycles'][:-1]},
+            {**lifecycle, 'completed_cycles': True},
+            {key: value for key, value in lifecycle.items() if key != 'post_runtime_resources'},
+            {**lifecycle, 'post_runtime_resources': None},
+            {**lifecycle, 'post_runtime_resources': {**lifecycle['post_runtime_resources'], 'fds': 8}},
+            {**lifecycle, 'post_runtime_resources': {**lifecycle['post_runtime_resources'],
+                                                     'thread_details': [[20, 'main'], [21, 'worker'], [26, 'other']]}},
+            {**lifecycle, 'post_runtime_resources': {**lifecycle['post_runtime_resources'],
+                                                     'socket_inodes': [10, True]}},
+            {**lifecycle, 'warmup': {**lifecycle['warmup'], 'completed': False}},
+            {key: value for key, value in lifecycle.items() if key != 'warmup'},
+            {**lifecycle, 'warmup': {**lifecycle['warmup'], 'phase': 'MEASURED'}},
+            {**lifecycle, 'warmup': {**lifecycle['warmup'], 'mapping_generation': 2}},
+            {**lifecycle, 'baseline': {**lifecycle['baseline'], 'thread_details': [[True, 'bad']]}},
+            {**lifecycle, 'initial_resources': {**lifecycle['initial_resources'], 'threads': True}},
+            {**lifecycle, 'cycles': [{**lifecycle['cycles'][0], 'fds': 11}] + lifecycle['cycles'][1:]},
+            {**lifecycle, 'cycles': [{**lifecycle['cycles'][0], 'mapping_generation': True}] + lifecycle['cycles'][1:]},
+            {**lifecycle, 'cycles': lifecycle['cycles'][:1] + [{**lifecycle['cycles'][1], 'mapping_generation': 1}] + lifecycle['cycles'][2:]},
+            {**lifecycle, 'cycles': [{**lifecycle['cycles'][0], 'discovery_join': 'PENDING'}] + lifecycle['cycles'][1:]},
+            {**lifecycle, 'final_resources': {**resource, 'missing_socket_inodes': [11]}}):
+        try:
+            lifecycle_evidence_ok(broken)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'invalid lifecycle evidence accepted'
     assert CASE_TIMEOUT < TCP_RECOVERY_TIMEOUT <= OUTER_TIMEOUT
     assert plan_shape(SINGLE_CASE)['namespaces'] == 4
     for restart, fault, tcp in ((True, None, True), (True, 'parent', True),
