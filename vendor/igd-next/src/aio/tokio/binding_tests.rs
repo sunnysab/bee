@@ -342,6 +342,41 @@ impl GroupResponder {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn non_linux_binding_is_rejected_before_discovery_or_control_io() {
+    use crate::aio::Provider;
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let binding = GatewayBinding {
+        local_addr: Ipv4Addr::LOCALHOST,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".to_owned(),
+    };
+
+    assert_unsupported(
+        "non-Linux search",
+        search_gateway(options_with(binding.clone(), udp.local_addr().unwrap())).await,
+    );
+    let url = format!("http://{}/ctl", tcp.local_addr().unwrap());
+    let result = super::Tokio::send_async_bound(&url, "action", "body", Some(&binding)).await;
+    assert!(
+        matches!(result, Err(crate::RequestError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported),
+        "bound control must be unsupported, got {result:?}"
+    );
+
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), udp.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(100), tcp.accept())
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn gateway_bound_rejects_invalid_binding_without_io() {
     let listener = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).await.unwrap();

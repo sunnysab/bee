@@ -29,7 +29,7 @@ pub struct GatewayBinding {
 - `SearchOptions::gateway_binding: Option<GatewayBinding>`，默认 `None`。默认路径与上游完全一致，
   没有任何额外校验、绑定或行为变化。
 - 设置后：
-  - `M-SEARCH` 以单播方式发往 `gateway_addr`，端口沿用 `broadcast_address` 的端口（默认 1900）；
+  - `M-SEARCH` 发往原配置的 `broadcast_address`（默认 SSDP 组播地址），不改写为网关单播；
   - UDP socket 绑定到 `local_addr`，并用 `SO_BINDTODEVICE` 固定在 `interface` 上；
   - SSDP 应答必须来自 `gateway_addr`，`LOCATION` / 设备 URL / SCPD URL 也只允许指向
     `gateway_addr`（此时 `allowed_gateway_ips` 不生效，不能扩大信任范围）；
@@ -46,7 +46,7 @@ pub struct GatewayBinding {
 
 - `src/common/options.rs`：新增 `GatewayBinding` 及其校验（`local`/`gateway` 不得为 unspecified、
   组播、广播；设备名须为 1–15 字节 ASCII 且不含 NUL 与 `/`；Linux 之外直接拒绝）。
-- `src/aio/tokio.rs`：单播 SSDP + 绑定 socket（`socket2::SockRef::bind_device`）；
+- `src/aio/tokio.rs`：保留原 SSDP 目标地址并使用绑定 socket（`socket2::SockRef::bind_device`）；
   新增 `connector()` helper，用 `hyper_util::client::legacy::connect::HttpConnector` 的
   `set_local_address` / `set_interface` 复用同一上下文，供设备描述、SCPD、SOAP 三条路径共用。
   现有的 IPv6 link-local 原生连接分支保持原样，绑定请求不会落入该分支。
@@ -140,3 +140,13 @@ skip 逻辑。
 
 `common` 仍是私有模块；解析、长度上限、XML 深度上限和错误类型均未改。该入口只服务
 `fuzz/fuzz_targets/mapping_wire.rs`，不是稳定 API。
+
+## 增量：非 Linux 平台编译修复
+
+`HttpConnector::set_interface` 仅在 Linux 编译调用，修复 Windows 目标缺少该方法导致的编译错误。
+绑定功能仍仅支持 Linux IPv4：控制请求在 `send_async_bound` 校验，设备描述与 SCPD 请求均由
+已在发包前校验的 `discover` 发起；非 Linux 的绑定不会退化为仅绑定源地址。无绑定请求继续使用
+原有普通连接路径，Linux 的地址、设备及 SSDP 行为不变。
+
+新增非 Linux 条件测试，检查绑定搜索和控制请求均在 UDP 或 TCP 发包前返回 Unsupported。
+本次修改尚未执行 Windows 交叉编译或测试，须由父代理验证；上述历史验证结果不代表本次修改通过。

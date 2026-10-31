@@ -86,11 +86,13 @@ fn unsupported(reason: &str) -> std::io::Error {
 /// Build the legacy HTTP connector, sourcing connections from `binding` when it is set.
 ///
 /// Both the source address and the network device belong to the connector, so every request
-/// (including pooled connections) keeps the configured context.
+/// (including pooled connections) keeps the configured context. Bound callers must validate first:
+/// `send_async_bound` validates control requests and `discover` validates both discovery GETs.
 fn connector(binding: Option<&GatewayBinding>) -> HttpConnector {
     let mut connector = HttpConnector::new();
     if let Some(binding) = binding {
         connector.set_local_address(Some(IpAddr::V4(binding.local_addr)));
+        #[cfg(target_os = "linux")]
         connector.set_interface(binding.interface.clone());
     }
     connector

@@ -6,7 +6,9 @@
 
 use std::{io, net::Ipv4Addr};
 
-use netwatch::{BindOptions, UdpSocket};
+#[cfg(target_os = "linux")]
+use netwatch::BindOptions;
+use netwatch::UdpSocket;
 
 /// Trusted egress context, shared with [`crate::Client::new_bound`] callers.
 pub use igd_next::GatewayBinding;
@@ -15,12 +17,21 @@ pub use igd_next::GatewayBinding;
 ///
 /// The device is set through `SO_BINDTODEVICE` for every bind, including the rebinds
 /// [`netwatch::UdpSocket`] performs on network changes.
+#[cfg(target_os = "linux")]
 fn bind_bound(binding: &GatewayBinding) -> io::Result<UdpSocket> {
     let interface = binding.interface.clone();
     let options = BindOptions::new().configure_socket(move |socket, _family| {
         socket2::SockRef::from(&socket).bind_device(Some(interface.as_bytes()))
     });
     UdpSocket::bind_with((binding.local_addr, 0), options)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_bound(_binding: &GatewayBinding) -> io::Result<UdpSocket> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "bound sockets are only supported on Linux",
+    ))
 }
 
 /// Binds a UDP socket for one request.
@@ -52,4 +63,23 @@ pub(crate) fn check(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_udp_is_unsupported() {
+        let binding = GatewayBinding {
+            local_addr: Ipv4Addr::LOCALHOST,
+            gateway_addr: Ipv4Addr::LOCALHOST,
+            interface: "test".to_string(),
+        };
+        let error = match udp(Some(&binding), Ipv4Addr::LOCALHOST) {
+            Err(error) => error,
+            Ok(_) => panic!("bound UDP must be unsupported"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
 }

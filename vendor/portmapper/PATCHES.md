@@ -1,5 +1,9 @@
 # portmapper 补丁说明
 
+## 跨平台编译修复
+
+Linux 专用的设备绑定实现及其导入增加平台条件；非 Linux 的 bound UDP 在创建 socket 前返回 `Unsupported`，普通未绑定 UDP 路径不变。新增非 Linux 条件回归；本轮仅修复编译，未实测平台网络，未执行构建或测试。
+
 003 已实际通过 SDK owned 51/51（旧49+新增2）、Node mapping-only/combined 各23/23（23 unique）、普通 UID1000 secret 6/6；003 SDK Clippy101原日志保留。004 仅等价修 cfg(test) hex helper 后，SDK all-target Clippy -D warnings、raw parser exact实际1/1与fmt均通过；该1项包含在原51中，不是新增第52项。真实OS事件/FD矩阵与D3 frozen PUT仍未测，不宣称D1完成。
 
 本目录是 crates.io 上 `portmapper 0.20.0` 的 vendored 副本（仓库 <https://github.com/n0-computer/net-tools>，
