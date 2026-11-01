@@ -6,6 +6,7 @@
 //! services. Keys are handed in by the caller and are never logged; no peer, path or scheduling
 //! state is kept here.
 use mainline::{Dht, Id, RequestError};
+pub(super) use mesh_core::native::public_dht_target as public_target;
 use mesh_core::{Error, Result, transport::NetScope};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -367,32 +368,6 @@ pub(super) fn unicast(address: SocketAddrV4, scope: NetScope) -> bool {
         && !ip.is_multicast()
         && !ip.is_broadcast()
         && scope.permits_address(IpAddr::V4(*ip))
-}
-
-/// Conservative public DHT target classification, not permission or a reachability guarantee.
-pub(super) fn public_target(address: SocketAddrV4) -> bool {
-    if address.port() == 0 {
-        return false;
-    }
-    // https://www.iana.org/assignments/iana-ipv4-special-registry/
-    // Conservatively reject entire special-use blocks, including globally reachable exceptions.
-    let [a, b, c, _] = address.ip().octets();
-    !matches!(
-        (a, b, c),
-        (0 | 10 | 127 | 224..=255, _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 31, 196)
-            | (192, 52, 193)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (192, 175, 48)
-            | (198, 18..=19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-    )
 }
 
 fn loopback_target(address: SocketAddrV4) -> bool {

@@ -1741,6 +1741,8 @@ pub(crate) mod native_tests {
                 control_objects_per_second: rate,
             },
             cleanup_id: [6; 16],
+            public_dht: false,
+            discovery_peers: false,
         };
         NativePermit::authorize(spec.clone(), &spec).unwrap()
     }

@@ -69,6 +69,10 @@ struct RawPermit {
     max_bytes_per_second: u64,
     control_objects_per_second: u16,
     cleanup_id: String,
+    #[serde(default)]
+    public_dht: bool,
+    #[serde(default)]
+    discovery_peers: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +97,10 @@ struct RawSubject {
     max_bytes_per_second: u64,
     control_objects_per_second: u16,
     cleanup_id: String,
+    #[serde(default)]
+    public_dht: bool,
+    #[serde(default)]
+    discovery_peers: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +291,8 @@ impl RawSubject {
                 control_objects_per_second: self.control_objects_per_second,
             },
             cleanup_id: hex(&self.cleanup_id)?,
+            public_dht: self.public_dht,
+            discovery_peers: self.discovery_peers,
         })
     }
 }
@@ -306,6 +316,8 @@ impl RawPermit {
             max_bytes_per_second: self.max_bytes_per_second,
             control_objects_per_second: self.control_objects_per_second,
             cleanup_id: self.cleanup_id,
+            public_dht: self.public_dht,
+            discovery_peers: self.discovery_peers,
         };
         subject.into_spec(
             hex(&self.network_id)?,
@@ -1073,6 +1085,45 @@ pub(crate) mod tests {
         narrowed["max_connections"] = json!(1);
         assert!(mint(&narrowed, &authority).is_ok());
     }
+    #[test]
+    fn discovery_role_fields_are_strict_and_bound_to_authority() {
+        let (permit, auth, local) = fixture();
+        let document = auth.to_string();
+        let authority = expected(&document).authority([4; 32], local).unwrap();
+        let old = spec(&permit).unwrap();
+        assert!(!old.public_dht && !old.discovery_peers);
+        assert!(!authority.public_dht && !authority.discovery_peers);
+        for role in ["public_dht", "discovery_peers"] {
+            let mut child = permit.clone();
+            child[role] = json!(true);
+            assert!(mint(&child, &authority).is_err());
+            child[role] = json!("true");
+            assert!(parse::<RawPermit>(child.to_string().as_bytes()).is_err());
+            let mut bad_auth = auth.clone();
+            bad_auth["subjects"][0][role] = json!(1);
+            assert!(parse::<RawAuthorization>(bad_auth.to_string().as_bytes()).is_err());
+            let duplicate_permit = permit.to_string().replacen(
+                "{",
+                &format!("{{\"{role}\":true,\"{role}\":false,"),
+                1,
+            );
+            assert!(parse::<RawPermit>(duplicate_permit.as_bytes()).is_err());
+            let subject = auth["subjects"][0].to_string();
+            let duplicated =
+                subject.replacen("{", &format!("{{\"{role}\":true,\"{role}\":false,"), 1);
+            let duplicate_auth = auth.to_string().replacen(&subject, &duplicated, 1);
+            assert!(parse::<RawAuthorization>(duplicate_auth.as_bytes()).is_err());
+            let mut wider = auth.clone();
+            wider["subjects"][0][role] = json!(true);
+            let wider_text = wider.to_string();
+            let wider_authority = expected(&wider_text).authority([4; 32], local).unwrap();
+            let mut narrowed = permit.clone();
+            narrowed["operator_authorization_sha256"] =
+                json!(encode(&Sha256::digest(wider_text.as_bytes())));
+            assert!(mint(&narrowed, &wider_authority).is_ok());
+        }
+    }
+
     #[test]
     fn host_facade_keeps_one_shared_core_capability() {
         let (value, auth, local) = fixture();

@@ -545,6 +545,8 @@ mod tests {
                 control_objects_per_second: 2,
             },
             cleanup_id: [1; 16],
+            public_dht: false,
+            discovery_peers: false,
         };
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
         let mut members = Members::new(NET, vec![root().public()]).unwrap();

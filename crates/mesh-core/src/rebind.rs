@@ -874,6 +874,8 @@ mod tests {
                 control_objects_per_second: 1,
             },
             cleanup_id: [8; 16],
+            public_dht: false,
+            discovery_peers: false,
         };
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
         let mut v4 = obs(challenge(1, 0x22), 1_000);

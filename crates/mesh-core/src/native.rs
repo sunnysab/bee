@@ -4,7 +4,7 @@
 //! Metadata is not a capability, and this module does not grant Mesh membership.
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,10 @@ pub struct Spec {
     pub listeners: Vec<Listener>,
     pub limits: Limits,
     pub cleanup_id: [u8; 16],
+    /// Independently authorized public DHT target metadata; not a socket permission.
+    pub public_dht: bool,
+    /// Independently authorized dynamic public IPv4 UDP peer metadata.
+    pub discovery_peers: bool,
 }
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
@@ -98,6 +102,32 @@ fn usable_ip(ip: IpAddr) -> bool {
         IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
     }
 }
+/// Conservative public DHT target classification, not permission or a reachability guarantee.
+pub fn public_dht_target(address: SocketAddrV4) -> bool {
+    if address.port() == 0 {
+        return false;
+    }
+    // https://www.iana.org/assignments/iana-ipv4-special-registry/
+    // Conservatively reject entire special-use blocks, including globally reachable exceptions.
+    let [a, b, c, _] = address.ip().octets();
+    !matches!(
+        (a, b, c),
+        (0 | 10 | 127 | 224..=255, _, _)
+            | (100, 64..=127, _)
+            | (169, 254, _)
+            | (172, 16..=31, _)
+            | (192, 0, 0 | 2)
+            | (192, 31, 196)
+            | (192, 52, 193)
+            | (192, 88, 99)
+            | (192, 168, _)
+            | (192, 175, 48)
+            | (198, 18..=19, _)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    )
+}
+
 fn usable_socket(address: SocketAddr) -> bool {
     usable_ip(address.ip())
         && address.port() != 0
@@ -366,6 +396,8 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
                             .all(|s| a.sources.iter().any(|p| s.subset_of(p)))
                 })
             })
+            && (!spec.public_dht || authority.public_dht)
+            && (!spec.discovery_peers || authority.discovery_peers)
             && spec.limits.max_connections <= authority.limits.max_connections
             && spec.limits.max_bytes_per_second <= authority.limits.max_bytes_per_second
             && spec.limits.control_objects_per_second
@@ -381,6 +413,8 @@ pub struct NativePermit {
 }
 struct Inner {
     spec: Spec,
+    /// Bounded original reservations survive a subject narrowing its endpoint subset.
+    authority_endpoints: Vec<Endpoint>,
     topology: Topology,
     fixture: Option<Fixture>,
     deadline: Instant,
@@ -425,6 +459,13 @@ impl NativePermit {
         authority: &Spec,
         fixture: Fixture,
     ) -> Result<Self> {
+        require(
+            !spec.public_dht
+                && !spec.discovery_peers
+                && !authority.public_dht
+                && !authority.discovery_peers,
+            "NATIVE_FIXTURE_ROLE_DENIED",
+        )?;
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
@@ -448,6 +489,14 @@ impl NativePermit {
         wall: Duration,
         tick: Instant,
     ) -> Result<Self> {
+        require(
+            !topology.is_isolated()
+                || (!spec.public_dht
+                    && !spec.discovery_peers
+                    && !authority.public_dht
+                    && !authority.discovery_peers),
+            "NATIVE_FIXTURE_ROLE_DENIED",
+        )?;
         require(
             topology.is_isolated() == fixture.is_some(),
             "NATIVE_FIXTURE_NAMESPACE",
@@ -479,6 +528,7 @@ impl NativePermit {
         Ok(Self {
             inner: Arc::new(Inner {
                 spec,
+                authority_endpoints: authority.allowed_endpoints.clone(),
                 topology,
                 fixture,
                 deadline,
@@ -548,6 +598,24 @@ impl NativePermit {
         if let Ok(mut state) = self.inner.state.lock() {
             state.closed = true;
         }
+    }
+    /// Declared DHT role metadata only; actual operations must recheck the lease.
+    pub fn public_dht(&self) -> bool {
+        self.inner.spec.public_dht
+    }
+    /// Declared dynamic peer role metadata only; this does not establish a peer identity.
+    pub fn discovery_peers(&self) -> bool {
+        self.inner.spec.discovery_peers
+    }
+    /// Check public DHT target metadata against the live lease, without spending I/O credit.
+    pub fn check_public_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner.spec.public_dht
+                && public_dht_target(remote)
+                && usable_socket(SocketAddr::V4(remote)),
+            "NATIVE_DHT_ENDPOINT_DENIED",
+        )
     }
     /// Immutable declared metadata; observing it does not authorize an OS operation.
     pub fn interfaces(&self) -> &[Interface] {
@@ -652,6 +720,51 @@ impl NativePermit {
             }),
             "NATIVE_PEER_DENIED",
         )
+    }
+    /// Discovery metadata precheck, not permission to send or accept on a listener.
+    /// Source CIDRs, membership and Cookie/Noise/READY remain separate requirements.
+    pub fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+        if self.check_endpoint(protocol, remote).is_ok() {
+            return Ok(());
+        }
+        self.check()?;
+        require(
+            self.dynamic_discovery_target(protocol, remote),
+            "NATIVE_ENDPOINT_DENIED",
+        )
+    }
+    /// Discovery metadata precheck for an already allowlisted identity; not membership or I/O.
+    pub fn check_discovery_peer(
+        &self,
+        protocol: Protocol,
+        peer: NodeId,
+        remote: SocketAddr,
+    ) -> Result<()> {
+        if self.check_peer(protocol, peer, remote).is_ok() {
+            return Ok(());
+        }
+        self.check()?;
+        require(
+            self.dynamic_discovery_target(protocol, remote)
+                && self
+                    .inner
+                    .spec
+                    .hosts
+                    .iter()
+                    .any(|host| node_id(&host.public_key) == peer),
+            "NATIVE_PEER_DENIED",
+        )
+    }
+    fn dynamic_discovery_target(&self, protocol: Protocol, remote: SocketAddr) -> bool {
+        self.inner.spec.discovery_peers
+            && protocol == Protocol::Udp
+            && matches!(remote, SocketAddr::V4(address) if public_dht_target(address))
+            && usable_socket(remote)
+            && !self
+                .inner
+                .authority_endpoints
+                .iter()
+                .any(|endpoint| endpoint.protocol == protocol && endpoint.address == remote)
     }
     /// Source policy only; callers must still perform Cookie/Noise and peer authorization.
     pub fn check_accept(
@@ -822,6 +935,8 @@ mod tests {
                 control_objects_per_second: 2,
             },
             cleanup_id: [8; 16],
+            public_dht: false,
+            discovery_peers: false,
         }
     }
     fn mint(s: Spec, a: &Spec) -> Result<NativePermit> {
@@ -1304,6 +1419,262 @@ mod tests {
         assert!(p.charge_at(1, false, w, t).is_err());
     }
     #[test]
+    fn public_roles_are_independent_bounded_and_revocable() {
+        let mut base = fixture();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        base.created_at = now;
+        base.expires_at = now + 100;
+        let public: SocketAddr = "8.8.8.8:6881".parse().unwrap();
+        let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
+        base.allowed_endpoints.push(Endpoint {
+            host: Host::Archlinux30,
+            protocol: Protocol::Udp,
+            address: assigned,
+        });
+        let peer = node_id(&[6; 32]);
+        let static_remote = base.allowed_endpoints[0].address;
+        let local = base.listeners[0].address;
+        let off = NativePermit::authorize(base.clone(), &base).unwrap();
+        assert!(off.check_peer(Protocol::Udp, peer, static_remote).is_ok());
+        assert!(off.check_peer(Protocol::Udp, peer, public).is_err());
+        assert!(off.check_endpoint(Protocol::Udp, public).is_err());
+        assert!(
+            off.check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+        for (dht, peers) in [(true, false), (false, true), (true, true)] {
+            let mut granted = base.clone();
+            granted.public_dht = dht;
+            granted.discovery_peers = peers;
+            assert!(NativePermit::authorize(granted.clone(), &base).is_err());
+            assert!(NativePermit::authorize(base.clone(), &granted).is_ok());
+            let permit = NativePermit::authorize(granted.clone(), &granted).unwrap();
+            assert_eq!(
+                (permit.public_dht(), permit.discovery_peers()),
+                (dht, peers)
+            );
+            assert_eq!(
+                permit
+                    .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                    .is_ok(),
+                dht
+            );
+            assert!(matches!(
+                permit.check_endpoint(Protocol::Udp, public),
+                Err(Error::Invalid("NATIVE_ENDPOINT_DENIED"))
+            ));
+            assert!(matches!(
+                permit.check_peer(Protocol::Udp, peer, public),
+                Err(Error::Invalid("NATIVE_PEER_DENIED"))
+            ));
+            assert_eq!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, public)
+                    .is_ok(),
+                peers
+            );
+            assert_eq!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, public)
+                    .is_ok(),
+                peers
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, [99; 32], public)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, assigned)
+                    .is_ok()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, node_id(&[7; 32]), assigned)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Tcp, peer, public)
+                    .is_err()
+            );
+            assert!(permit.check_accept(Protocol::Udp, local, public).is_err());
+            assert!(
+                permit
+                    .check_peer(Protocol::Udp, peer, static_remote)
+                    .is_ok()
+            );
+            for text in [
+                "10.1.2.3:6881",
+                "127.0.0.1:6881",
+                "192.0.2.1:6881",
+                "8.8.8.8:47818",
+                "8.8.8.8:0",
+                "[2001:4860:4860::8888]:6881",
+            ] {
+                let address: SocketAddr = text.parse().unwrap();
+                assert!(permit.check_endpoint(Protocol::Udp, address).is_err());
+                assert!(permit.check_peer(Protocol::Udp, peer, address).is_err());
+                assert!(
+                    permit
+                        .check_discovery_endpoint(Protocol::Udp, address)
+                        .is_err()
+                );
+                assert!(
+                    permit
+                        .check_discovery_peer(Protocol::Udp, peer, address)
+                        .is_err()
+                );
+                if let SocketAddr::V4(address) = address {
+                    assert!(permit.check_public_dht_endpoint(address).is_err());
+                }
+            }
+            // Metadata checks never spend or reset the shared credits.
+            let clone = permit.clone();
+            let (wall, tick) = {
+                let state = permit.state().unwrap();
+                (state.last_wall, state.last_tick)
+            };
+            permit.charge_at(10, false, wall, tick).unwrap();
+            permit.charge_at(2, true, wall, tick).unwrap();
+            assert!(clone.charge_at(1, false, wall, tick).is_err());
+            assert!(clone.charge_at(1, true, wall, tick).is_err());
+            permit.close();
+            assert!(clone.check_peer(Protocol::Udp, peer, public).is_err());
+            assert!(clone.check_endpoint(Protocol::Udp, public).is_err());
+            assert!(
+                clone
+                    .check_discovery_endpoint(Protocol::Udp, public)
+                    .is_err()
+            );
+            assert!(
+                clone
+                    .check_discovery_peer(Protocol::Udp, peer, public)
+                    .is_err()
+            );
+            assert!(
+                clone
+                    .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                    .is_err()
+            );
+        }
+        let mut both = base.clone();
+        both.public_dht = true;
+        both.discovery_peers = true;
+        let tick = Instant::now();
+        let expired =
+            NativePermit::authorize_at(both.clone(), &both, Duration::from_secs(now), tick)
+                .unwrap();
+        assert!(
+            expired
+                .state_at(
+                    Duration::from_secs(now + 100),
+                    tick + Duration::from_secs(100)
+                )
+                .is_err()
+        );
+        assert!(
+            expired
+                .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+        assert!(expired.check_peer(Protocol::Udp, peer, public).is_err());
+        assert!(
+            expired
+                .check_discovery_peer(Protocol::Udp, peer, public)
+                .is_err()
+        );
+        assert!(
+            expired
+                .check_discovery_endpoint(Protocol::Udp, public)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn authority_reservations_survive_child_endpoint_removal() {
+        let mut authority = fixture();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        authority.created_at = now;
+        authority.expires_at = now + 100;
+        authority.discovery_peers = true;
+        let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
+        let fresh: SocketAddr = "8.8.8.8:6881".parse().unwrap();
+        authority.allowed_endpoints.push(Endpoint {
+            host: Host::Archlinux30,
+            protocol: Protocol::Udp,
+            address: assigned,
+        });
+        let a = node_id(&[6; 32]);
+        let b = node_id(&[7; 32]);
+        let kept = NativePermit::authorize(authority.clone(), &authority).unwrap();
+        assert!(
+            kept.check_discovery_peer(Protocol::Udp, a, assigned)
+                .is_ok()
+        );
+        assert!(
+            kept.check_discovery_peer(Protocol::Udp, b, assigned)
+                .is_err()
+        );
+        let mut narrowed = authority.clone();
+        narrowed.allowed_endpoints.pop();
+        let permit = NativePermit::authorize(narrowed, &authority).unwrap();
+        assert!(
+            permit
+                .check_discovery_endpoint(Protocol::Udp, assigned)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, a, assigned)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, b, assigned)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_discovery_endpoint(Protocol::Udp, fresh)
+                .is_ok()
+        );
+        assert!(permit.check_discovery_peer(Protocol::Udp, b, fresh).is_ok());
+        assert!(permit.check_endpoint(Protocol::Udp, fresh).is_err());
+        assert!(permit.check_peer(Protocol::Udp, b, fresh).is_err());
+    }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_fixture_refuses_both_new_roles() {
+        let base = live(&isolated());
+        for (dht, peers) in [(true, false), (false, true), (true, true)] {
+            let mut changed = base.clone();
+            changed.public_dht = dht;
+            changed.discovery_peers = peers;
+            assert!(
+                NativePermit::authorize_isolated_fixture(
+                    changed.clone(),
+                    &changed,
+                    fixture_facts()
+                )
+                .is_err()
+            );
+            assert!(
+                NativePermit::authorize_isolated_fixture(base.clone(), &changed, fixture_facts())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn cgnat_is_not_tailnet_detection_and_old_enum_stays_closed() {
         let mut s = fixture();
         let now = SystemTime::now()
@@ -1488,6 +1859,8 @@ mod tests {
                 control_objects_per_second: 32,
             },
             cleanup_id: [8; 16],
+            public_dht: false,
+            discovery_peers: false,
         }
     }
     #[cfg(feature = "isolated-kernel-fixture")]

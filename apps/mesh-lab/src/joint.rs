@@ -1209,6 +1209,8 @@ impl Context {
                 control_objects_per_second: 32,
             },
             cleanup_id: self.cleanup_id,
+            public_dht: false,
+            discovery_peers: false,
         }
     }
     fn node(
