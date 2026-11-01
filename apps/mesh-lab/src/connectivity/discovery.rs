@@ -1380,6 +1380,15 @@ impl Discovery {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> Option<(u64, Snapshot)> {
+        let slot = self.results.try_lock().ok()?;
+        Some((
+            self.generation.load(Ordering::Acquire),
+            slot.as_ref()?.clone(),
+        ))
+    }
+
     fn local_addr(&self) -> Option<SocketAddrV4> {
         let slot = self.backend.try_lock().ok()?;
         slot.as_ref().map(|backend| backend.local_addr())

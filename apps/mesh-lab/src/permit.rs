@@ -727,18 +727,22 @@ impl HostPermit {
         host_userns_inode: u64,
         host_netns_inode: u64,
     ) -> Result<Self> {
-        if spec.public_dht
+        let fixture = if spec.public_dht
             || spec.discovery_peers
             || authority.public_dht
             || authority.discovery_peers
         {
             let build = fixture_build_authority()?;
             check_fixture_discovery_authority(&spec, authority, &build)?;
-            isolated::facts(host_userns_inode, host_netns_inode)?;
+            let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
             discovery::routes::check()?;
-            return Err(Error::Invalid("NATIVE_FIXTURE_DISCOVERY_NOT_READY"));
-        }
-        let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
+            if spec.discovery_peers || authority.discovery_peers {
+                return Err(Error::Invalid("NATIVE_FIXTURE_DISCOVERY_NOT_READY"));
+            }
+            fixture
+        } else {
+            isolated::facts(host_userns_inode, host_netns_inode)?
+        };
         let permit = Self {
             native: NativePermit::authorize_isolated_fixture(spec, authority, fixture)?,
         };
