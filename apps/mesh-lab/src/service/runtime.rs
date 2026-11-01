@@ -46,10 +46,10 @@ pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub(crate) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let m = f.metadata()?;
     // SAFETY: geteuid only returns this process's effective uid.
@@ -1352,6 +1352,26 @@ mod tests {
     fn write_protected(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[test]
+    fn protected_rejects_fifo_without_writer_and_keeps_regular_file_readable() {
+        let dir = Dir::new();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.0.join("ticket");
+        write_protected(&file, b"protected test data");
+        assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
+        let fifo = dir.0.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: name is a live NUL-terminated path inside the test-owned directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let started = Instant::now();
+        assert!(matches!(
+            protected(&fifo, 189),
+            Err(Error::Invalid("UNSAFE_M6_CONFIG_FILE"))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
     }
     /// No pins and no permit both fail closed before any durable or OS resource exists. Only file
     /// metadata, JSON parsing and the permit loader run here: no namespace, capability or socket.

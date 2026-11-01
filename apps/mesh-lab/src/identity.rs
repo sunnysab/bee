@@ -43,7 +43,7 @@ pub fn create(path: &Path) -> Result<Identity> {
 pub fn load(path: &Path) -> Result<Identity> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     file.try_lock()
         .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
@@ -64,10 +64,20 @@ mod tests {
             u64::from_be_bytes(mesh_core::random().unwrap())
         ));
         std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("identity");
         assert!(load(&path).is_err());
         let id = create(&path).unwrap().id();
         assert!(create(&path).is_err());
+        assert_eq!(load(&path).unwrap().id(), id);
+        let fifo = dir.join("fifo");
+        let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: fifo_name is a live NUL-terminated path inside the test-owned directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(load(&fifo).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(load(&path).unwrap().id(), id);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 132);
         assert_eq!(
