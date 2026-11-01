@@ -17,8 +17,8 @@ use super::{ActorMessage, RequestError, ResponseSender};
 use crate::{
     common::{Id, PutRequestSpecific},
     rpc::{
-        client_limits, config::Config, GetAdmission, GetMutableOutcome, GetRequestSpecific, Info,
-        PutError, PutOutcome, PutQueryError, Response, Rpc,
+        client_limits, config::Config, DatagramIo, GetAdmission, GetMutableOutcome,
+        GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError, Response, Rpc,
     },
     Node,
 };
@@ -128,6 +128,19 @@ impl ActorCounters {
     }
 }
 
+/// Publish completion only after the actor's owned I/O has unwound or returned.
+pub(crate) struct Completion {
+    pub(crate) counters: Arc<CounterSet>,
+    pub(crate) finished: Arc<AtomicBool>,
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.counters.set_gauges(0, 0);
+        self.counters.close();
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
 /// Actor thread handle shared by every clone of a [super::Dht].
 ///
 /// It deliberately holds only the stop and finished flags, never the whole control handle, so the
@@ -137,8 +150,14 @@ pub(crate) struct Shutdown {
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     thread: ThreadId,
-    join: Mutex<Option<JoinHandle<()>>>,
+    join: Mutex<JoinState>,
     owners: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct JoinState {
+    handle: Option<JoinHandle<()>>,
+    clean: Option<bool>,
 }
 
 impl Shutdown {
@@ -151,7 +170,10 @@ impl Shutdown {
             stop,
             finished,
             thread: join.thread().id(),
-            join: Mutex::new(Some(join)),
+            join: Mutex::new(JoinState {
+                handle: Some(join),
+                clean: None,
+            }),
             owners: AtomicUsize::new(1),
         }
     }
@@ -197,24 +219,27 @@ impl Shutdown {
         true
     }
 
-    /// Join the actor thread unless it was already joined, never joining ourselves.
-    pub(crate) fn join(&self) {
+    /// Join exactly once and retain the actual result for every concurrent or later caller.
+    pub(crate) fn join(&self) -> bool {
         if thread::current().id() == self.thread {
-            return;
+            return false;
         }
 
-        let handle = self.join.lock().ok().and_then(|mut slot| slot.take());
-
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        let mut state = self
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = state.handle.take() {
+            state.clean = Some(handle.join().is_ok());
         }
+        state.clean == Some(true)
     }
 
     /// Stop the actor and release its thread.
     pub(crate) fn stop_and_join(&self) {
         self.request_stop();
         self.wait_finished(DROP_JOIN_WAIT);
-        self.join();
+        let _ = self.join();
     }
 }
 
@@ -237,6 +262,7 @@ pub(crate) enum ControlMessage {
 /// Run the actor thread until it is asked to stop or nobody can reach it any more.
 pub(crate) fn run(
     config: Config,
+    io: Option<Box<dyn DatagramIo>>,
     work: Receiver<ActorMessage>,
     control: Receiver<ControlMessage>,
     stop: &AtomicBool,
@@ -248,17 +274,18 @@ pub(crate) fn run(
         // only replaces the dispatcher of this thread for the duration of the actor, and default
         // nodes keep their upstream logging.
         tracing::subscriber::with_default(SilentSubscriber, move || {
-            run_actor(config, work, control, stop, counters)
+            run_actor(config, io, work, control, stop, counters)
         });
 
         return;
     }
 
-    run_actor(config, work, control, stop, counters);
+    run_actor(config, io, work, control, stop, counters);
 }
 
 fn run_actor(
     config: Config,
+    io: Option<Box<dyn DatagramIo>>,
     work: Receiver<ActorMessage>,
     control: Receiver<ControlMessage>,
     stop: &AtomicBool,
@@ -266,7 +293,11 @@ fn run_actor(
 ) {
     let strict = config.client_only;
 
-    let rpc = match Rpc::new(config) {
+    let rpc = match io {
+        Some(io) => Rpc::new_inner(config, Some(io)),
+        None => Rpc::new(config),
+    };
+    let rpc = match rpc {
         Ok(rpc) => rpc,
         Err(error) => {
             // Report the real start error instead of leaving the constructor waiting.

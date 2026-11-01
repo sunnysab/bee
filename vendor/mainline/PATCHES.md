@@ -1,5 +1,13 @@
 # mainline 本地补丁：严格只读客户端（client-only）
 
+## 受控 datagram I/O 接口（待验证）
+
+新增最小 `DatagramIo` 与 `DhtBuilder::build_with_io`，把已绑定传输的唯一所有权转移给现有 client-only actor；必须显式配置 bootstrap，实际地址必须是具体 IPv4，且与显式 bind 参数一致。`Config` 不保存 socket，SDK 不改提供者的 fd 标志或超时，也不重新绑定。默认路径仍使用原先的 UDP 绑定回退和超时。请求依次经过 generation guard、静态 filter、提供者目标预检，再分配事务及额度；仅受控传输的发送失败或不完整会移除 inflight 并拒绝派发，默认 UDP 发送错误仍保留原有事务语义。接收的异常长度被拒绝。
+
+actor 正常退出或单次 unwind 时，I/O owner 析构后发布完成；实际 join 的干净或 panic 结果由所有并发和后续关闭调用共享，panic 返回持续的 `RequestError::Closed`，不会冒称干净退出。调用线程首次 `local_addr` panic 在启动线程前直接传播；不承诺处理 abort 或 unwind 期间再次 panic。
+
+提供者负责有界收发、发送时再次执行自己的授权与逐包预算；预检不能替代这些检查。此接口不是应用权限入口，也不代表 Native 或公网功能已完成。新增测试覆盖本地真实 actor 收发和回收，以及传输拒绝、错误长度与构造拒绝。本次未执行测试、格式化或构建，须由执行者验证。
+
 ## 来源与版本
 
 - crate：`mainline` **8.0.1**（`https://github.com/pubky/mainline`），许可证 **MIT**。

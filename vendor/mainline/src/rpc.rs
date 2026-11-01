@@ -7,7 +7,7 @@ mod info;
 mod iterative_query;
 mod put_query;
 pub(crate) mod server;
-mod socket;
+pub(crate) mod socket;
 
 #[cfg(test)]
 mod client_limits_tests;
@@ -44,7 +44,7 @@ pub use closest_nodes::ClosestNodes;
 pub use info::Info;
 pub use iterative_query::{GetMutableOutcome, GetRequestSpecific};
 pub use put_query::{ConcurrencyError, PutError, PutOutcome, PutQueryError};
-pub use socket::DEFAULT_REQUEST_TIMEOUT;
+pub use socket::{DatagramIo, DEFAULT_REQUEST_TIMEOUT};
 
 /// Default bootstrap nodes used to discover peers when no custom bootstrap list is configured.
 pub const DEFAULT_BOOTSTRAP_NODES: [&str; 4] = [
@@ -136,13 +136,20 @@ impl Rpc {
     /// Returns an instance ready to accept `get`/`put` requests and handle incoming
     /// messages via [`Rpc::handle_message`] if you integrate it with your socket loop.
     pub fn new(config: config::Config) -> Result<Self, std::io::Error> {
+        Self::new_inner(config, None)
+    }
+
+    pub(crate) fn new_inner(
+        config: config::Config,
+        io: Option<Box<dyn DatagramIo>>,
+    ) -> Result<Self, std::io::Error> {
         let id = if let Some(ip) = config.public_ip {
             Id::from_ip(ip.into())
         } else {
             Id::random()
         };
 
-        let socket = KrpcSocket::new(&config)?;
+        let socket = KrpcSocket::new_inner(&config, io)?;
 
         let max_cached_queries = if config.client_only {
             client_limits::MAX_CACHED_ITERATIVE_QUERIES

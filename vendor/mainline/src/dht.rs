@@ -2,10 +2,13 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs},
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     thread,
     time::Duration,
 };
+
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use flume::{Receiver, Sender};
 
@@ -19,13 +22,15 @@ use crate::{
         client_limits, config::Config, to_socket_address, ConcurrencyError, GetMutableOutcome,
         GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError,
     },
-    Node, ServerSettings,
+    DatagramIo, Node, ServerSettings,
 };
 
 mod lifecycle;
 
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod controlled_io_tests;
 #[cfg(test)]
 mod put_permit_tests;
 
@@ -43,7 +48,7 @@ pub enum RequestError {
     #[error("dht actor or client query budget is at capacity")]
     Busy,
 
-    /// The actor thread has shut down; nothing was enqueued.
+    /// The actor has shut down, or its joined thread terminated abnormally.
     #[error("dht actor is shut down")]
     Closed,
 
@@ -205,6 +210,16 @@ impl DhtBuilder {
         self
     }
 
+    /// Build a client-only actor using the uniquely owned, already bound datagram transport.
+    ///
+    /// Requires an explicit bootstrap list and a concrete IPv4 address matching any explicit bind
+    /// settings. The provider owns bounded I/O and authorization; this API grants no permissions.
+    /// A panic in the initial `local_addr` call propagates on the caller thread before spawning;
+    /// the supplied I/O owner is dropped during unwinding.
+    pub fn build_with_io(&self, io: Box<dyn DatagramIo>) -> Result<Dht, std::io::Error> {
+        Dht::new_inner(self.0.clone(), Some(io))
+    }
+
     /// Create a Dht node.
     pub fn build(&self) -> Result<Dht, std::io::Error> {
         Dht::new(self.0.clone())
@@ -221,6 +236,13 @@ impl Dht {
     /// is rejected, before any thread is spawned, when it does not. `Some(vec![])` is a valid
     /// explicit list and builds an isolated node that never resolves the default DNS names.
     pub fn new(config: Config) -> Result<Self, std::io::Error> {
+        Self::new_inner(config, None)
+    }
+
+    fn new_inner(config: Config, io: Option<Box<dyn DatagramIo>>) -> Result<Self, std::io::Error> {
+        if let Some(io) = io.as_ref() {
+            crate::rpc::socket::KrpcSocket::validate_io(&config, io.as_ref())?;
+        }
         let strict = config.client_only;
 
         if strict && config.bootstrap.is_none() {
@@ -254,9 +276,18 @@ impl Dht {
                 let counters = Arc::clone(&counters);
 
                 move || {
-                    lifecycle::run(config, work_receiver, control_receiver, &stop, &counters);
-                    counters.close();
-                    finished.store(true, Ordering::Release);
+                    let _completion = lifecycle::Completion {
+                        counters: Arc::clone(&counters),
+                        finished,
+                    };
+                    lifecycle::run(
+                        config,
+                        io,
+                        work_receiver,
+                        control_receiver,
+                        &stop,
+                        &counters,
+                    );
                 }
             })?;
 
@@ -293,7 +324,8 @@ impl Dht {
     /// Returns `Ok` only after the thread has ended, so its socket is already closed and the port
     /// can be bound again. When the timeout expires the handle is kept, so a later call - or the
     /// final [Drop] - continues reaping the same thread. Nothing is detached and no early success
-    /// is reported.
+    /// is reported. An actor panic returns sticky [`RequestError::Closed`] after the real join;
+    /// process aborts and a second panic during unwinding cannot be recovered.
     pub fn shutdown_timeout(&self, timeout: Duration) -> Result<(), RequestError> {
         self.shutdown.request_stop();
 
@@ -301,9 +333,11 @@ impl Dht {
             return Err(RequestError::Busy);
         }
 
-        self.shutdown.join();
-
-        Ok(())
+        if self.shutdown.join() {
+            Ok(())
+        } else {
+            Err(RequestError::Closed)
+        }
     }
 
     /// Ask the actor thread to stop, without waiting for it.
