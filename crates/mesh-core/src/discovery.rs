@@ -50,6 +50,14 @@ impl EndpointHint {
         }
     }
 
+    fn check_native_peer(&self, permit: &NativePermit, peer: NodeId) -> Result<()> {
+        if permit.discovery_peers() && self.transport == TransportKind::Udp4 {
+            permit.check_discovery_peer(self.protocol(), peer, self.address)
+        } else {
+            permit.check_peer(self.protocol(), peer, self.address)
+        }
+    }
+
     /// Rejects anything that is not a unicast, family-consistent probe target.
     fn validate(&self) -> Result<()> {
         if self.address.port() == 0 {
@@ -244,7 +252,7 @@ impl Directory {
         let mut hints: Vec<EndpointHint> = Vec::with_capacity(update.hints.len());
         for hint in update.hints {
             if let Some(permit) = &self.native {
-                if let Err(error) = permit.check_peer(hint.protocol(), update.peer, hint.address) {
+                if let Err(error) = hint.check_native_peer(permit, update.peer) {
                     self.check_native()?;
                     return Err(error);
                 }
@@ -349,11 +357,10 @@ impl Directory {
                 if validated.contains(&(*id, hint.address.is_ipv6()))
                     || peer.counts[index] >= HINT_ATTEMPTS
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
-                    || self.native.as_ref().is_some_and(|permit| {
-                        permit
-                            .check_peer(hint.protocol(), *id, hint.address)
-                            .is_err()
-                    })
+                    || self
+                        .native
+                        .as_ref()
+                        .is_some_and(|permit| hint.check_native_peer(permit, *id).is_err())
                 {
                     continue;
                 }
@@ -480,6 +487,10 @@ mod tests {
     }
 
     fn native_fixture() -> (NativePermit, Members, NodeId, u64) {
+        native_fixture_with_role(false)
+    }
+
+    fn native_fixture_with_role(role: bool) -> (NativePermit, Members, NodeId, u64) {
         use crate::native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Spec};
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -546,9 +557,15 @@ mod tests {
             },
             cleanup_id: [1; 16],
             public_dht: false,
-            discovery_peers: false,
+            discovery_peers: role,
         };
-        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        let mut authority = spec.clone();
+        authority.allowed_endpoints.push(Endpoint {
+            host: Host::Work,
+            protocol: Protocol::Udp,
+            address: "8.8.8.8:9000".parse().unwrap(),
+        });
+        let permit = NativePermit::authorize(spec, &authority).unwrap();
         let mut members = Members::new(NET, vec![root().public()]).unwrap();
         let mut claims = ticket(subject).claims;
         claims.not_before = wall;
@@ -566,6 +583,41 @@ mod tests {
             expires: wall + 30,
             hints,
         }
+    }
+
+    #[test]
+    fn native_dynamic_hints_are_udp4_only_and_preserve_reservations() {
+        let (permit, members, peer, wall) = native_fixture_with_role(true);
+        let mut directory = Directory::new_native(permit).unwrap();
+        let dynamic = hint("8.8.4.4:9000", TransportKind::Udp4, 0);
+        assert!(
+            directory
+                .update(
+                    native_update(peer, wall, vec![dynamic.clone()]),
+                    &members,
+                    wall,
+                    0
+                )
+                .unwrap()
+        );
+        assert_eq!(directory.next_attempt(0), Some((peer, dynamic.address)));
+        directory.remove(&peer);
+        for target in [
+            hint("8.8.8.8:9000", TransportKind::Udp4, 0),
+            hint("8.8.4.4:9000", TransportKind::Tcp4, 0),
+            hint("[2001:4860:4860::8888]:9000", TransportKind::Udp6, 0),
+        ] {
+            assert!(
+                directory
+                    .update(native_update(peer, wall, vec![target]), &members, wall, 0)
+                    .is_err()
+            );
+        }
+        assert!(
+            dynamic
+                .check_native_peer(directory.native.as_ref().unwrap(), [8; 32])
+                .is_err()
+        );
     }
 
     #[test]

@@ -228,6 +228,36 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
 }
 
 #[test]
+fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
+    let mut nodes = bound(true, 3)?;
+    let (first, second) = (nodes[1].id(), nodes[2].id());
+    let (first_address, second_address) = (nodes[1].addresses()?[0], nodes[2].addresses()?[0]);
+
+    let first_handshake = nodes[0].begin_discovered_neighbor(first, first_address, WALL, 0)?;
+    assert_eq!(nodes[0].pending.len(), 1);
+    let (&first_message, pending) = nodes[0].pending.iter().next().unwrap();
+    let first_packet = pending.packet.bytes.clone();
+    let sent = nodes[0].stats.udp_sent_frames;
+
+    // Exhaust the shared node budget after the first attempt, before the second transmit.
+    nodes[0].output.tokens = 0;
+    assert!(matches!(
+        nodes[0].begin_discovered_neighbor(second, second_address, WALL, 0),
+        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+    ));
+    assert_eq!(nodes[0].stats.udp_sent_frames, sent);
+    assert_eq!(nodes[0].pending.len(), 1);
+    assert_eq!(nodes[0].pending[&first_message].packet.bytes, first_packet);
+    assert_eq!(nodes[0].pending[&first_message].packet.next, first);
+    assert!(nodes[0].handshakes.contains_key(&first_handshake));
+    assert!(!nodes[0].handshakes.values().any(|h| h.peer == second));
+    assert!(!nodes[0].neighbors.contains_key(&second));
+    assert!(!nodes[0].routes.contains_key(&second));
+    assert_eq!(nodes[0].tuple_owner(second_address), None);
+    Ok(())
+}
+
+#[test]
 fn refused_and_expired_attempts_keep_no_transport_hop_or_live_attempt() -> Result<()> {
     let mut nodes = bound(true, 2)?;
     let target = nodes[1].id();

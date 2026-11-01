@@ -5,6 +5,7 @@ pub(crate) mod dht;
 pub(crate) mod tcp;
 use crate::permit::HostPermit;
 use mesh_core::native::{Interface, Protocol};
+use mesh_core::transport::TransportKind;
 use mesh_core::{Error, NodeId, Result};
 use mesh_wire::{FrameKind, classify};
 use std::ffi::CString;
@@ -229,6 +230,15 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
     result
 }
 
+pub(crate) fn discovery_udp4(
+    role: bool,
+    local: SocketAddr,
+    remote: SocketAddr,
+    transport: Option<TransportKind>,
+) -> bool {
+    role && local.is_ipv4() && remote.is_ipv4() && transport == Some(TransportKind::Udp4)
+}
+
 fn charge_control(permit: &HostPermit, bytes: &[u8]) -> Result<()> {
     if classify(bytes) != FrameKind::Data {
         permit.core().charge_control(1)?;
@@ -243,9 +253,26 @@ pub(crate) fn send_udp(
     remote: SocketAddr,
     bytes: &[u8],
 ) -> Result<usize> {
-    check_udp_socket(permit, socket)?;
+    let local = check_udp_socket(permit, socket)?;
+    let dynamic = discovery_udp4(
+        permit.core().discovery_peers(),
+        local,
+        remote,
+        Some(TransportKind::Udp4),
+    );
     match peer {
+        Some(peer) if dynamic => permit
+            .core()
+            .check_discovery_peer(Protocol::Udp, peer, remote)?,
         Some(peer) => permit.core().check_peer(Protocol::Udp, peer, remote)?,
+        None if dynamic => {
+            if classify(bytes) == FrameKind::Data {
+                return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
+            }
+            permit
+                .core()
+                .check_discovery_endpoint(Protocol::Udp, remote)?;
+        }
         None => permit.core().check_endpoint(Protocol::Udp, remote)?,
     }
     permit.core().charge_bytes(bytes.len())?;
@@ -273,7 +300,18 @@ pub(crate) fn recv_udp(
     };
     permit.core().charge_bytes(n)?;
     permit.core().check_accept(Protocol::Udp, local, remote)?;
-    permit.core().check_endpoint(Protocol::Udp, remote)?;
+    if discovery_udp4(
+        permit.core().discovery_peers(),
+        local,
+        remote,
+        Some(TransportKind::Udp4),
+    ) {
+        permit
+            .core()
+            .check_discovery_endpoint(Protocol::Udp, remote)?;
+    } else {
+        permit.core().check_endpoint(Protocol::Udp, remote)?;
+    }
     charge_control(permit, &buffer[..n])?;
     Ok((n, remote))
 }
@@ -458,6 +496,18 @@ pub(crate) mod socket_test {
 mod tests {
     use super::*;
     use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn dynamic_selection_requires_role_and_physical_udp4() {
+        let v4 = "8.8.4.4:9000".parse().unwrap();
+        let v6 = "[2001:4860:4860::8888]:9000".parse().unwrap();
+        assert!(discovery_udp4(true, v4, v4, Some(TransportKind::Udp4)));
+        assert!(!discovery_udp4(false, v4, v4, Some(TransportKind::Udp4)));
+        assert!(!discovery_udp4(true, v4, v4, Some(TransportKind::Tcp4)));
+        assert!(!discovery_udp4(true, v4, v4, None));
+        assert!(!discovery_udp4(true, v6, v6, Some(TransportKind::Udp6)));
+        assert!(!discovery_udp4(true, v6, v4, Some(TransportKind::Udp4)));
+    }
 
     #[test]
     fn sockaddr_preserves_family_network_order_and_scope() {

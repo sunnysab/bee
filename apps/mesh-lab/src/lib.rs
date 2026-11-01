@@ -104,6 +104,78 @@ const REBIND_CHALLENGE_TTL_MS: u64 = 5_000;
 /// Bound on destinations that are temporarily addressable for one charged probe.
 const REBIND_MAX_ENDPOINTS: usize = 8;
 
+fn tuple_is_validated(
+    validated: &BTreeMap<(usize, SocketAddr), u64>,
+    socket: usize,
+    address: SocketAddr,
+    now: u64,
+) -> bool {
+    validated
+        .get(&(socket, address))
+        .is_some_and(|until| *until > now)
+}
+
+#[cfg(target_os = "linux")]
+fn validated_native_direct(
+    dynamic_udp4: bool,
+    direct: bool,
+    known: Option<NodeId>,
+    claimed: NodeId,
+    validated: bool,
+) -> bool {
+    dynamic_udp4 && direct && validated && known == Some(claimed)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod native_direct_tuple_tests {
+    use super::*;
+
+    #[test]
+    fn reauthentication_requires_current_exact_direct_udp4_tuple() {
+        let peer = [1; 32];
+        let address: SocketAddr = "8.8.4.4:9000".parse().unwrap();
+        let other: SocketAddr = "8.8.4.4:9001".parse().unwrap();
+        let tuples = BTreeMap::from([((2, address), 101)]);
+        let valid = tuple_is_validated(&tuples, 2, address, 100);
+        assert!(validated_native_direct(true, true, Some(peer), peer, valid));
+        for invalid in [
+            tuple_is_validated(&tuples, 3, address, 100),
+            tuple_is_validated(&tuples, 2, other, 100),
+            tuple_is_validated(&tuples, 2, address, 101),
+        ] {
+            assert!(!validated_native_direct(
+                true,
+                true,
+                Some(peer),
+                peer,
+                invalid
+            ));
+        }
+        assert!(!validated_native_direct(true, true, None, peer, valid));
+        assert!(!validated_native_direct(
+            true,
+            true,
+            Some([2; 32]),
+            peer,
+            valid
+        ));
+        assert!(!validated_native_direct(
+            false,
+            true,
+            Some(peer),
+            peer,
+            valid
+        ));
+        assert!(!validated_native_direct(
+            true,
+            false,
+            Some(peer),
+            peer,
+            valid
+        ));
+    }
+}
+
 struct Bucket {
     tokens: u64,
     last: u64,
@@ -770,6 +842,82 @@ impl Node {
         self.scope.permits_address(address.ip())
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "connectivity", feature = "connectivity-dht")
+    ))]
+    fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            return permit.core().discovery_peers()
+                && address.is_ipv4()
+                && permit
+                    .core()
+                    .check_discovery_peer(mesh_core::native::Protocol::Udp, peer, address)
+                    .is_ok();
+        }
+        self.peer_address_permitted(peer, address)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_discovery_management(&self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        if self.management_plane.is_some() && self.management_view.is_none() {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        if let Some(view) = &self.management_view {
+            let wall = view.wall_at(Some(now)).max(wall);
+            if !view.active()
+                || view.state.member(&self.id(), wall).is_none()
+                || view.state.member(&peer, wall).is_none()
+            {
+                return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            }
+        }
+        Ok(())
+    }
+
+    // Callers must first validate the identity and tuple; this only reserves a bounded placeholder.
+    fn reserve_discovery_tuple(
+        &mut self,
+        peer: NodeId,
+        address: SocketAddr,
+    ) -> Result<(bool, bool)> {
+        if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
+            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"));
+        }
+        let created = !self.neighbors.contains_key(&peer);
+        if created {
+            if self.neighbors.len() >= self.limits.neighbors {
+                return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
+            }
+            self.neighbors.insert(
+                peer,
+                Neighbor {
+                    mtus: BTreeMap::new(),
+                    configured: BTreeSet::new(),
+                    validated: BTreeMap::new(),
+                    endpoints: BTreeMap::new(),
+                    dynamic: true,
+                    input: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
+                    output: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
+                    signatures: Bucket::new(
+                        self.limits.neighbor.burst,
+                        self.limits.neighbor.per_second,
+                    ),
+                },
+            );
+        }
+        let neighbor = self.neighbors.get_mut(&peer).expect("reserved neighbor");
+        let known = neighbor.endpoints.contains_key(&address);
+        if !known && neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
+            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+        }
+        if !known {
+            neighbor.endpoints.insert(address, 0);
+        }
+        Ok((created, known))
+    }
+
     fn send_udp_checked(
         &mut self,
         index: usize,
@@ -1075,6 +1223,16 @@ impl Node {
             ),
             Err(_) => return Err(Error::Invalid("UNKNOWN_ENDPOINT")),
         };
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native
+            && permit.core().discovery_peers()
+            && local.is_ipv4()
+            && address.is_ipv4()
+        {
+            permit
+                .core()
+                .check_discovery_peer(mesh_core::native::Protocol::Udp, peer, address)?;
+        }
         if self.trust.member(&peer).is_err() || !self.neighbors.contains_key(&peer) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
@@ -2146,7 +2304,11 @@ impl Node {
             now,
             Some(target),
         )?;
-        self.transmit(&packet, now)?;
+        if let Err(error) = self.transmit(&packet, now) {
+            let message_id: PathId = packet.bytes[9..25].try_into().expect("encoded header");
+            self.pending.remove(&message_id);
+            return Err(error);
+        }
         self.handshakes.insert(
             id,
             HalfOpen {
@@ -3243,14 +3405,12 @@ impl Node {
             address,
             socket: socket_index,
         };
-        if self
+        let local = self
             .sockets
             .get(socket_index)
             .ok_or(Error::Invalid("NO_SOCKET"))?
-            .local_addr()?
-            .is_ipv6()
-            != address.is_ipv6()
-        {
+            .local_addr()?;
+        if local.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
         let known = self
@@ -3259,10 +3419,7 @@ impl Node {
             .find(|(_, n)| n.endpoints.contains_key(&address))
             .map(|(id, _)| *id);
         let validated = known.is_some_and(|peer| {
-            self.neighbors[&peer]
-                .validated
-                .get(&(socket_index, address))
-                .is_some_and(|until| *until > now)
+            tuple_is_validated(&self.neighbors[&peer].validated, socket_index, address, now)
         });
         if require_hop_auth && !validated {
             self.stats.unverified_input_bytes = self
@@ -3283,15 +3440,30 @@ impl Node {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
         #[cfg(target_os = "linux")]
+        let dynamic_udp4 = self.native.as_ref().is_some_and(|permit| {
+            native::discovery_udp4(permit.core().discovery_peers(), local, address, transport)
+        });
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
-            permit.core().check_accept(
-                mesh_core::native::Protocol::Udp,
-                self.sockets[socket_index].local_addr()?,
-                address,
-            )?;
             permit
                 .core()
-                .check_endpoint(mesh_core::native::Protocol::Udp, address)?;
+                .check_accept(mesh_core::native::Protocol::Udp, local, address)?;
+            if dynamic_udp4 {
+                permit
+                    .core()
+                    .check_discovery_endpoint(mesh_core::native::Protocol::Udp, address)?;
+                if let Some(peer) = known {
+                    permit.core().check_discovery_peer(
+                        mesh_core::native::Protocol::Udp,
+                        peer,
+                        address,
+                    )?;
+                }
+            } else {
+                permit
+                    .core()
+                    .check_endpoint(mesh_core::native::Protocol::Udp, address)?;
+            }
         } else if !self.scope.permits_address(address.ip()) {
             return Err(Error::Invalid("SCOPE_ENDPOINT_DENIED"));
         }
@@ -3588,6 +3760,60 @@ impl Node {
                 if parsed.network != &self.trust.network {
                     return Err(Error::Invalid("NETWORK_DENIED"));
                 }
+                #[cfg(target_os = "linux")]
+                let mut verified_native_direct = false;
+                #[cfg(not(target_os = "linux"))]
+                let verified_native_direct = false;
+                #[cfg(target_os = "linux")]
+                if dynamic_udp4 {
+                    let direct = parsed.header.message_type == 1
+                        && matches!(
+                            Payload::decode(parsed.header.message_type, parsed.payload)?,
+                            Payload::Signal {
+                                mode: Mode::NeighborAuth,
+                                step: 1,
+                                ..
+                            }
+                        );
+                    if initial || solicited || direct {
+                        let claimed = mesh_core::identity::node_id(parsed.origin_public);
+                        if known.is_some_and(|known| known != claimed) {
+                            return Err(Error::Invalid("WRONG_DIRECT_ORIGIN"));
+                        }
+                        let permit = self.native.as_ref().expect("dynamic native permit");
+                        permit.core().check_discovery_peer(
+                            mesh_core::native::Protocol::Udp,
+                            claimed,
+                            address,
+                        )?;
+                        let unconfigured = permit
+                            .core()
+                            .check_peer(mesh_core::native::Protocol::Udp, claimed, address)
+                            .is_err();
+                        if initial && !direct && unconfigured {
+                            return Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"));
+                        }
+                        if unconfigured && (initial || direct || solicited) {
+                            self.check_discovery_management(claimed, wall, now)?;
+                        }
+                        verified_native_direct = unconfigured
+                            && validated_native_direct(
+                                dynamic_udp4,
+                                direct,
+                                known,
+                                claimed,
+                                validated,
+                            );
+                        if unconfigured
+                            && (initial || direct)
+                            && !verified_native_direct
+                            && self.neighbors.contains_key(&claimed)
+                            && !self.discovery_placeholder(claimed)
+                        {
+                            return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
+                        }
+                    }
+                }
                 self.admission.signature(now)?;
                 if let Some(neighbor) = self.neighbors.get_mut(&peer)
                     && !neighbor.signatures.take(1, now)
@@ -3627,6 +3853,24 @@ impl Node {
                 } else {
                     peer
                 };
+                #[cfg(target_os = "linux")]
+                let unconfigured_native = dynamic_udp4
+                    && self.native.as_ref().is_some_and(|permit| {
+                        permit
+                            .core()
+                            .check_peer(mesh_core::native::Protocol::Udp, peer, address)
+                            .is_err()
+                    });
+                #[cfg(not(target_os = "linux"))]
+                let unconfigured_native = false;
+                #[cfg(target_os = "linux")]
+                if initial && unconfigured_native {
+                    self.check_member_lease(peer, now, false)?;
+                    if let Some(enrollment) = &self.enrollment {
+                        enrollment.members.get(&self.id(), wall, now)?;
+                        enrollment.members.get(&peer, wall, now)?;
+                    }
+                }
                 if require_hop_auth && !initial && !solicited && !rebind && !validated {
                     return Err(Error::Invalid("COOKIE_REQUIRED"));
                 }
@@ -3702,6 +3946,7 @@ impl Node {
                 }
                 let dynamic = initial && !self.neighbors.contains_key(&peer);
                 let previous_route = self.routes.get(&peer).copied();
+                let mut reserved_tuple = false;
                 // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
                 // candidate lives in `endpoints` with a zero deadline, so reading that table here
                 // would let it skip the PathChallenge and become a verified transport. A discovered
@@ -3711,6 +3956,7 @@ impl Node {
                 // such a peer must return through the PathChallenge path.
                 if initial
                     && !dynamic
+                    && !verified_native_direct
                     && !self.discovery_placeholder(peer)
                     && !self.neighbors[&peer].configured.contains(&address)
                 {
@@ -3727,6 +3973,10 @@ impl Node {
                         );
                     #[cfg(not(target_os = "linux"))]
                     let reintroduce = false;
+                    if unconfigured_native {
+                        self.replay.forget(&envelope);
+                        return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
+                    }
                     if !reintroduce {
                         self.replay.forget(&envelope);
                         return Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"));
@@ -3757,7 +4007,7 @@ impl Node {
                         self.replay.forget(&envelope);
                         return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
                     }
-                    if let Err(error) = self.add_peer(peer, vec![address]) {
+                    if !unconfigured_native && let Err(error) = self.add_peer(peer, vec![address]) {
                         self.replay.forget(&envelope);
                         return Err(error);
                     }
@@ -3767,7 +4017,27 @@ impl Node {
                         // A Cookie-authenticated transport reservation is not a ready Neighbor.
                         self.routes.remove(&peer);
                     }
-                    self.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
+                    if !unconfigured_native {
+                        self.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
+                    }
+                }
+                if initial && unconfigured_native {
+                    if peer == self.id()
+                        || self
+                            .sockets
+                            .iter()
+                            .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
+                    {
+                        self.replay.forget(&envelope);
+                        return Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"));
+                    }
+                    match self.reserve_discovery_tuple(peer, address) {
+                        Ok((_, known)) => reserved_tuple = !known,
+                        Err(error) => {
+                            self.replay.forget(&envelope);
+                            return Err(error);
+                        }
+                    }
                 }
                 let mut outputs = Vec::new();
                 // ACK transport receipt, not business success. Probe completion uses its challenge ACK.
@@ -3811,6 +4081,12 @@ impl Node {
                                 let Ok(raw) = mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX) else { return true; };
                                 !matches!(Payload::decode(raw.header.message_type, raw.payload), Ok(Payload::Signal {id:pending_id,..}) if pending_id == id)
                             });
+                        }
+                        if reserved_tuple
+                            && !dynamic
+                            && let Some(neighbor) = self.neighbors.get_mut(&peer)
+                        {
+                            neighbor.endpoints.remove(&address);
                         }
                         if dynamic {
                             self.neighbors.remove(&peer);

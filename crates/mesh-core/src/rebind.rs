@@ -678,7 +678,11 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
         if candidate.local_interface != interface {
             return Err(Error::Invalid("REBIND_NATIVE_INTERFACE"));
         }
-        permit.check_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
+        if permit.discovery_peers() && candidate.transport == TransportKind::Udp4 {
+            permit.check_discovery_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
+        } else {
+            permit.check_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
+        }
     } else {
         candidate.scope.ensure_lab()?;
         if !candidate.scope.permits_address(candidate.local_addr.ip())
@@ -806,6 +810,10 @@ mod tests {
     }
 
     fn native_fixture() -> (NativePermit, Observation, Observation) {
+        native_fixture_with_role(false)
+    }
+
+    fn native_fixture_with_role(role: bool) -> (NativePermit, Observation, Observation) {
         use crate::identity::node_id;
         use crate::native::{
             Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Source, Spec,
@@ -875,9 +883,15 @@ mod tests {
             },
             cleanup_id: [8; 16],
             public_dht: false,
-            discovery_peers: false,
+            discovery_peers: role,
         };
-        let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
+        let mut authority = spec.clone();
+        authority.allowed_endpoints.push(Endpoint {
+            host: Host::Work,
+            protocol: Protocol::Udp,
+            address: "8.8.8.8:4000".parse().unwrap(),
+        });
+        let permit = NativePermit::authorize(spec, &authority).unwrap();
         let mut v4 = obs(challenge(1, 0x22), 1_000);
         v4.scope = NetScope::ControlledPublic;
         v4.local_interface = 7;
@@ -892,6 +906,23 @@ mod tests {
         v6.challenge.local_addr = local6;
         v6.challenge.remote_addr = remote6;
         (permit, v4, v6)
+    }
+
+    #[test]
+    fn native_dynamic_rebinding_preserves_identity_and_parent_reservations() {
+        let (permit, mut v4, mut v6) = native_fixture_with_role(true);
+        v4.challenge.remote_addr = "8.8.4.4:4000".parse().unwrap();
+        let mut r = Rebindings::new_native(Config::default(), permit).unwrap();
+        r.observe(v4, 0).unwrap();
+        v4.challenge.transport += 1;
+        v4.challenge.remote_addr = "8.8.8.8:4000".parse().unwrap();
+        assert!(r.observe(v4, 0).is_err());
+        v4.challenge.remote_addr = "8.8.4.4:4000".parse().unwrap();
+        v4.challenge.peer = [99; 32];
+        assert!(r.observe(v4, 0).is_err());
+        v6.challenge.remote_addr = "[2001:4860:4860::8888]:4000".parse().unwrap();
+        assert!(r.observe(v6, 0).is_err());
+        assert_eq!(r.candidate_count(), 1);
     }
 
     #[test]

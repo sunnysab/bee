@@ -4,12 +4,20 @@
 //! exactly one attempt at the existing Cookie → signature → membership → Noise → mutual READY
 //! chain. Nothing here creates a Path, Hop key, Session, Label, route or forward permission, and
 //! nothing here writes `configured` or calls the trusted admission helpers.
-use crate::{Bucket, Neighbor, Node, PEER_IO_BUDGET_BYTES, REBIND_MAX_ENDPOINTS};
+use crate::Node;
 use mesh_core::{Error, NodeId, PathId, Result, session::Mode, transport::NetScope};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-};
+use std::net::SocketAddr;
+
+fn supported_scope(
+    hop_auth: bool,
+    scope: NetScope,
+    native_role: bool,
+    address: SocketAddr,
+) -> bool {
+    hop_auth
+        && (matches!(scope, NetScope::LoopbackLab | NetScope::IsolatedLab)
+            || (scope == NetScope::ControlledPublic && native_role && address.is_ipv4()))
+}
 
 impl Node {
     /// Dials one discovered address for a Neighbor already trusted by identity.
@@ -36,12 +44,23 @@ impl Node {
         now: u64,
     ) -> Result<PathId> {
         self.check_native()?;
-        // Explicit lab scopes only: a Native permit or a ControlledPublic deployment must decide
-        // this through its own reviewed gate, never through a lookup result.
-        if !self.require_hop_auth
-            || !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab)
-        {
+        let native_role = self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.core().discovery_peers());
+        let native_allowed =
+            self.scope == NetScope::ControlledPublic && native_role && address.is_ipv4();
+        if !supported_scope(self.require_hop_auth, self.scope, native_role, address) {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
+        }
+        if native_allowed {
+            self.check_native_sockets()?;
+            self.check_member_lease(peer, now, false)?;
+            if let Some(enrollment) = &self.enrollment {
+                enrollment.members.get(&self.id(), wall, now)?;
+                enrollment.members.get(&peer, wall, now)?;
+            }
+            self.check_discovery_management(peer, wall, now)?;
         }
         // The identity, not the address, is what the caller may assert.
         if peer == self.id() {
@@ -62,7 +81,7 @@ impl Node {
         if address.port() == 0
             || address.ip().is_unspecified()
             || address.ip().is_multicast()
-            || !self.peer_address_permitted(peer, address)
+            || !self.discovered_peer_address_permitted(peer, address)
             // Our own socket is not a remote transport for anybody.
             || self
                 .sockets
@@ -74,46 +93,7 @@ impl Node {
         if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
             return Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"));
         }
-        let mut created = false;
-        if !self.neighbors.contains_key(&peer) {
-            if self.neighbors.len() >= self.limits.neighbors {
-                return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
-            }
-            let (burst, per_second) = (self.limits.neighbor.burst, self.limits.neighbor.per_second);
-            // Placeholder for a trusted identity: no configured address, no validated tuple and no
-            // route. `dynamic` is the existing marker for "not operator-configured", so the
-            // ordinary idle reaping and the post-auth route publication apply unchanged.
-            self.neighbors.insert(
-                peer,
-                Neighbor {
-                    mtus: BTreeMap::new(),
-                    configured: BTreeSet::new(),
-                    validated: BTreeMap::new(),
-                    endpoints: BTreeMap::new(),
-                    dynamic: true,
-                    input: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
-                    output: Bucket::new(PEER_IO_BUDGET_BYTES, PEER_IO_BUDGET_BYTES),
-                    signatures: Bucket::new(burst, per_second),
-                },
-            );
-            created = true;
-        }
-        let known = self.neighbors[&peer].endpoints.contains_key(&address);
-        if !known && self.neighbors[&peer].endpoints.len() >= REBIND_MAX_ENDPOINTS {
-            if created {
-                self.neighbors.remove(&peer);
-            }
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
-        }
-        if !known {
-            // Zero deadline: addressable for this attempt only. A live deadline would make the
-            // address a send target and a PROBE destination before any authentication.
-            self.neighbors
-                .get_mut(&peer)
-                .expect("checked neighbor")
-                .endpoints
-                .insert(address, 0);
-        }
+        let (created, known) = self.reserve_discovery_tuple(peer, address)?;
         let result = self.begin_handshake_at_active(
             peer,
             Mode::NeighborAuth,
@@ -139,5 +119,33 @@ impl Node {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovered_scope_requires_hop_auth_and_explicit_native_udp4_role() {
+        let v4 = "8.8.4.4:9000".parse().unwrap();
+        let v6 = "[2001:4860:4860::8888]:9000".parse().unwrap();
+        assert!(!supported_scope(false, NetScope::LoopbackLab, false, v4));
+        assert!(supported_scope(true, NetScope::LoopbackLab, false, v4));
+        assert!(supported_scope(true, NetScope::IsolatedLab, false, v6));
+        assert!(!supported_scope(
+            true,
+            NetScope::ControlledPublic,
+            false,
+            v4
+        ));
+        assert!(!supported_scope(true, NetScope::ControlledPublic, true, v6));
+        assert!(!supported_scope(
+            false,
+            NetScope::ControlledPublic,
+            true,
+            v4
+        ));
+        assert!(supported_scope(true, NetScope::ControlledPublic, true, v4));
     }
 }
