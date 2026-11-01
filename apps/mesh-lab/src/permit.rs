@@ -872,15 +872,23 @@ mod isolated {
         // SAFETY: geteuid has no arguments and does not modify process state.
         require(unsafe { libc::geteuid() } == 0, "NATIVE_FIXTURE_ACTOR")
     }
+    fn allowed_address(ip: IpAddr, discovery: bool) -> bool {
+        ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            || (discovery
+                && matches!(ip, IpAddr::V4(v) if matches!(v.octets(),
+                [11, 0, 0, 1..=3] | [10, 231, 0, 2])))
+    }
     /// Only `lo` as the kernel reports it; the loopback flag and addresses are real facts.
-    fn check_interface(declared: &Interface) -> Result<()> {
+    fn check_interface(declared: &Interface, discovery: bool) -> Result<()> {
         require(declared.name == "lo", "NATIVE_FIXTURE_INTERFACE")?;
         let actual = kernel(declared)?;
         require(
             actual.loopback
-                && actual.addresses.iter().all(|ip| {
-                    *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || *ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
-                })
+                && actual
+                    .addresses
+                    .iter()
+                    .all(|ip| allowed_address(*ip, discovery))
                 && actual.index == declared.index
                 && declared
                     .addresses
@@ -943,10 +951,33 @@ mod isolated {
             facts(fixture.host_userns, fixture.host_netns)? == *fixture,
             "NATIVE_FIXTURE_NAMESPACE",
         )?;
+        let discovery = native.public_dht() || native.discovery_peers();
         for declared in native.interfaces() {
-            check_interface(declared)?;
+            check_interface(declared, discovery)?;
+        }
+        if discovery {
+            super::discovery::routes::check()?;
         }
         Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn observed_fixture_addresses_are_role_specific() {
+        for ip in ["127.0.0.1", "::1"] {
+            let ip = ip.parse().unwrap();
+            assert!(allowed_address(ip, false));
+            assert!(allowed_address(ip, true));
+        }
+        for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3", "10.231.0.2"] {
+            let ip = ip.parse().unwrap();
+            assert!(!allowed_address(ip, false));
+            assert!(allowed_address(ip, true));
+        }
+        for ip in ["127.0.0.2", "11.0.0.4", "10.231.0.3", "8.8.8.8", "::2"] {
+            let ip = ip.parse().unwrap();
+            assert!(!allowed_address(ip, false));
+            assert!(!allowed_address(ip, true));
+        }
     }
     #[cfg(test)]
     #[test]

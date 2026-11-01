@@ -154,13 +154,24 @@ fn isolated_socket(address: SocketAddr) -> bool {
             _ => true,
         }
 }
+#[cfg(feature = "isolated-kernel-fixture")]
+fn discovery_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3]))
+}
+#[cfg(feature = "isolated-kernel-fixture")]
+fn mesh_port(port: u16) -> bool {
+    matches!(port, 47817 | 47819 | 47821 | 47900..=47915)
+}
+
 /// Where declared facts may live: `Normal` is the production policy; `Isolated` exists only in a
 /// test build and no production constructor can select it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Topology {
     Normal,
     #[cfg(feature = "isolated-kernel-fixture")]
     Isolated,
+    #[cfg(feature = "isolated-kernel-fixture")]
+    IsolatedDiscovery,
 }
 impl Topology {
     fn ip(self, ip: IpAddr) -> bool {
@@ -168,6 +179,8 @@ impl Topology {
             Self::Normal => usable_ip(ip),
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => isolated_ip(ip),
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedDiscovery => isolated_ip(ip) || discovery_ip(ip),
         }
     }
     fn socket(self, address: SocketAddr) -> bool {
@@ -175,11 +188,63 @@ impl Topology {
             Self::Normal => usable_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => isolated_socket(address),
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedDiscovery => {
+                self.ip(address.ip())
+                    && (mesh_port(address.port()) || (6881..=6883).contains(&address.port()))
+                    && match address {
+                        SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
+                        _ => true,
+                    }
+            }
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn isolated_for(spec: &Spec) -> Self {
+        if spec.public_dht || spec.discovery_peers {
+            Self::IsolatedDiscovery
+        } else {
+            Self::Isolated
+        }
+    }
+    fn dht_target(self, address: SocketAddrV4) -> bool {
+        if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
+            return false;
+        }
+        match self {
+            Self::Normal => true,
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::Isolated => false,
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedDiscovery => {
+                discovery_ip(IpAddr::V4(*address.ip())) && (6881..=6883).contains(&address.port())
+            }
+        }
+    }
+    fn discovery_static_target(self, address: SocketAddr) -> bool {
+        match self {
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedDiscovery if discovery_ip(address.ip()) => mesh_port(address.port()),
+            _ => true,
+        }
+    }
+    fn peer_target(self, address: SocketAddrV4) -> bool {
+        if !public_dht_target(address) || !usable_socket(SocketAddr::V4(address)) {
+            return false;
+        }
+        match self {
+            Self::Normal => true,
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::Isolated => false,
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedDiscovery => {
+                discovery_ip(IpAddr::V4(*address.ip())) && mesh_port(address.port())
+            }
         }
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn is_isolated(self) -> bool {
-        matches!(self, Self::Isolated)
+        matches!(self, Self::Isolated | Self::IsolatedDiscovery)
     }
     #[cfg(not(feature = "isolated-kernel-fixture"))]
     fn is_isolated(self) -> bool {
@@ -459,20 +524,14 @@ impl NativePermit {
         authority: &Spec,
         fixture: Fixture,
     ) -> Result<Self> {
-        require(
-            !spec.public_dht
-                && !spec.discovery_peers
-                && !authority.public_dht
-                && !authority.discovery_peers,
-            "NATIVE_FIXTURE_ROLE_DENIED",
-        )?;
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+        let topology = Topology::isolated_for(&spec);
         Self::mint(
             spec,
             authority,
-            Topology::Isolated,
+            topology,
             Some(fixture),
             wall,
             Instant::now(),
@@ -490,14 +549,6 @@ impl NativePermit {
         tick: Instant,
     ) -> Result<Self> {
         require(
-            !topology.is_isolated()
-                || (!spec.public_dht
-                    && !spec.discovery_peers
-                    && !authority.public_dht
-                    && !authority.discovery_peers),
-            "NATIVE_FIXTURE_ROLE_DENIED",
-        )?;
-        require(
             topology.is_isolated() == fixture.is_some(),
             "NATIVE_FIXTURE_NAMESPACE",
         )?;
@@ -506,7 +557,19 @@ impl NativePermit {
         if let Some(fixture) = fixture {
             require(fixture.valid(), "NATIVE_FIXTURE_NAMESPACE")?;
         }
-        validate(authority, topology)?;
+        #[cfg(feature = "isolated-kernel-fixture")]
+        let authority_topology = if topology.is_isolated() {
+            require(
+                topology == Topology::isolated_for(&spec),
+                "NATIVE_FIXTURE_ROLE_DENIED",
+            )?;
+            Topology::isolated_for(authority)
+        } else {
+            topology
+        };
+        #[cfg(not(feature = "isolated-kernel-fixture"))]
+        let authority_topology = topology;
+        validate(authority, authority_topology)?;
         validate(&spec, topology)?;
         subset(&spec, authority)?;
         require(
@@ -611,9 +674,7 @@ impl NativePermit {
     pub fn check_public_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
         self.check()?;
         require(
-            self.inner.spec.public_dht
-                && public_dht_target(remote)
-                && usable_socket(SocketAddr::V4(remote)),
+            self.inner.spec.public_dht && self.inner.topology.dht_target(remote),
             "NATIVE_DHT_ENDPOINT_DENIED",
         )
     }
@@ -724,6 +785,11 @@ impl NativePermit {
     /// Discovery metadata precheck, not permission to send or accept on a listener.
     /// Source CIDRs, membership and Cookie/Noise/READY remain separate requirements.
     pub fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner.topology.discovery_static_target(remote),
+            "NATIVE_ENDPOINT_DENIED",
+        )?;
         if self.check_endpoint(protocol, remote).is_ok() {
             return Ok(());
         }
@@ -740,6 +806,11 @@ impl NativePermit {
         peer: NodeId,
         remote: SocketAddr,
     ) -> Result<()> {
+        self.check()?;
+        require(
+            self.inner.topology.discovery_static_target(remote),
+            "NATIVE_PEER_DENIED",
+        )?;
         if self.check_peer(protocol, peer, remote).is_ok() {
             return Ok(());
         }
@@ -758,8 +829,7 @@ impl NativePermit {
     fn dynamic_discovery_target(&self, protocol: Protocol, remote: SocketAddr) -> bool {
         self.inner.spec.discovery_peers
             && protocol == Protocol::Udp
-            && matches!(remote, SocketAddr::V4(address) if public_dht_target(address))
-            && usable_socket(remote)
+            && matches!(remote, SocketAddr::V4(address) if self.inner.topology.peer_target(address))
             && !self
                 .inner
                 .authority_endpoints
@@ -1653,25 +1723,252 @@ mod tests {
 
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
-    fn isolated_fixture_refuses_both_new_roles() {
+    fn isolated_discovery_roles_have_distinct_bounded_metadata() {
         let base = live(&isolated());
-        for (dht, peers) in [(true, false), (false, true), (true, true)] {
-            let mut changed = base.clone();
-            changed.public_dht = dht;
-            changed.discovery_peers = peers;
+        for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3"] {
+            for port in [6881, 6882, 6883] {
+                let address = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.dht_target(address));
+                assert!(!Topology::IsolatedDiscovery.peer_target(address));
+            }
+            for port in [47817, 47819, 47821, 47900, 47915] {
+                let address = format!("{ip}:{port}").parse().unwrap();
+                assert!(Topology::IsolatedDiscovery.peer_target(address));
+                assert!(!Topology::IsolatedDiscovery.dht_target(address));
+            }
+        }
+        let peer = node_id(&[6; 32]);
+        let reserved: SocketAddr = "11.0.0.1:47900".parse().unwrap();
+        let dynamic: SocketAddr = "11.0.0.2:47915".parse().unwrap();
+        let dht = "11.0.0.3:6881".parse().unwrap();
+        for (dht_role, peer_role) in [(true, false), (false, true), (true, true)] {
+            let mut authority = base.clone();
+            authority.public_dht = dht_role;
+            authority.discovery_peers = peer_role;
+            authority.interfaces[0]
+                .addresses
+                .push("11.0.0.1".parse().unwrap());
+            authority.allowed_endpoints.push(Endpoint {
+                host: Host::Work,
+                protocol: Protocol::Udp,
+                address: reserved,
+            });
+            let mut child = authority.clone();
+            child.allowed_endpoints.pop();
+            let permit = NativePermit::authorize_isolated_fixture(
+                child.clone(),
+                &authority,
+                fixture_facts(),
+            )
+            .unwrap();
+            assert_eq!(permit.check_public_dht_endpoint(dht).is_ok(), dht_role);
+            assert_eq!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
+                    .is_ok(),
+                peer_role
+            );
+            assert!(permit.check_endpoint(Protocol::Udp, dynamic).is_err());
+            assert!(permit.check_peer(Protocol::Udp, peer, dynamic).is_err());
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, [99; 32], dynamic)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Tcp, peer, dynamic)
+                    .is_err()
+            );
+            assert!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, reserved)
+                    .is_err()
+            );
+            for target in [
+                "11.0.0.1:6880",
+                "11.0.0.1:6884",
+                "11.0.0.1:47900",
+                "11.0.0.4:6881",
+                "10.231.0.2:6881",
+                "8.8.8.8:6881",
+            ] {
+                assert!(
+                    permit
+                        .check_public_dht_endpoint(target.parse().unwrap())
+                        .is_err(),
+                    "{target}"
+                );
+            }
+            for target in [
+                "11.0.0.1:6881",
+                "11.0.0.1:47818",
+                "11.0.0.1:47916",
+                "11.0.0.4:47901",
+                "10.231.0.2:47901",
+                "8.8.8.8:47901",
+            ] {
+                assert!(
+                    permit
+                        .check_discovery_endpoint(Protocol::Udp, target.parse().unwrap())
+                        .is_err(),
+                    "{target}"
+                );
+            }
+            let mut invalid = child.clone();
+            invalid.interfaces[0]
+                .addresses
+                .push("10.231.0.2".parse().unwrap());
             assert!(
                 NativePermit::authorize_isolated_fixture(
-                    changed.clone(),
-                    &changed,
+                    invalid.clone(),
+                    &invalid,
                     fixture_facts()
                 )
                 .is_err()
             );
+            let mut invalid = child.clone();
+            invalid.allowed_endpoints[0].address = "10.231.0.2:47900".parse().unwrap();
             assert!(
-                NativePermit::authorize_isolated_fixture(base.clone(), &changed, fixture_facts())
+                NativePermit::authorize_isolated_fixture(
+                    invalid.clone(),
+                    &invalid,
+                    fixture_facts()
+                )
+                .is_err()
+            );
+            let mut invalid = child.clone();
+            invalid.listeners[0].sources[0].prefix = 8;
+            assert!(
+                NativePermit::authorize_isolated_fixture(
+                    invalid.clone(),
+                    &invalid,
+                    fixture_facts()
+                )
+                .is_err()
+            );
+            let mut denied = authority.clone();
+            denied.public_dht = false;
+            denied.discovery_peers = false;
+            assert!(
+                NativePermit::authorize_isolated_fixture(child, &denied, fixture_facts()).is_err()
+            );
+            permit.close();
+            assert!(permit.check_public_dht_endpoint(dht).is_err());
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
                     .is_err()
             );
         }
+        let old = mint_live(base.clone()).unwrap();
+        assert!(old.check_public_dht_endpoint(dht).is_err());
+        assert!(
+            old.check_discovery_endpoint(Protocol::Udp, dynamic)
+                .is_err()
+        );
+        let mut old_widened = base.clone();
+        old_widened.interfaces[0]
+            .addresses
+            .push("11.0.0.1".parse().unwrap());
+        assert!(mint_live(old_widened).is_err());
+        let mut parent = base.clone();
+        parent.public_dht = true;
+        parent.interfaces[0]
+            .addresses
+            .push("11.0.0.1".parse().unwrap());
+        assert!(
+            NativePermit::authorize_isolated_fixture(base.clone(), &parent, fixture_facts())
+                .is_ok()
+        );
+        let mut child = base.clone();
+        child.interfaces[0]
+            .addresses
+            .push("11.0.0.1".parse().unwrap());
+        assert!(NativePermit::authorize_isolated_fixture(child, &parent, fixture_facts()).is_err());
+        for (dht, peers) in [(true, false), (false, true)] {
+            let mut child = base.clone();
+            child.public_dht = dht;
+            child.discovery_peers = peers;
+            assert!(
+                NativePermit::authorize_isolated_fixture(child, &base, fixture_facts()).is_err()
+            );
+        }
+        let mut expired_spec = base.clone();
+        expired_spec.public_dht = true;
+        expired_spec.discovery_peers = true;
+        let tick = Instant::now();
+        let expired = NativePermit::mint(
+            expired_spec.clone(),
+            &expired_spec,
+            Topology::IsolatedDiscovery,
+            Some(fixture_facts()),
+            Duration::from_secs(expired_spec.created_at),
+            tick,
+        )
+        .unwrap();
+        assert!(
+            expired
+                .state_at(Duration::from_secs(expired_spec.expires_at), tick)
+                .is_err()
+        );
+        assert!(expired.check_public_dht_endpoint(dht).is_err());
+        assert!(
+            expired
+                .check_discovery_peer(Protocol::Udp, peer, dynamic)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_discovery_static_dht_port_is_not_mesh_metadata() {
+        let mut spec = live(&isolated());
+        spec.public_dht = true;
+        spec.discovery_peers = true;
+        let peer = node_id(&[6; 32]);
+        let dht: SocketAddr = "11.0.0.1:6881".parse().unwrap();
+        let mesh: SocketAddr = "11.0.0.1:47900".parse().unwrap();
+        let loopback = spec.allowed_endpoints[0].address;
+        for address in [dht, mesh] {
+            spec.allowed_endpoints.push(Endpoint {
+                host: Host::Work,
+                protocol: Protocol::Udp,
+                address,
+            });
+        }
+        let permit = mint_live(spec).unwrap();
+        assert!(permit.check_endpoint(Protocol::Udp, dht).is_ok());
+        assert!(permit.check_peer(Protocol::Udp, peer, dht).is_ok());
+        assert!(permit.check_discovery_endpoint(Protocol::Udp, dht).is_err());
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, dht)
+                .is_err()
+        );
+        for address in [mesh, loopback] {
+            assert!(
+                permit
+                    .check_discovery_endpoint(Protocol::Udp, address)
+                    .is_ok()
+            );
+            assert!(
+                permit
+                    .check_discovery_peer(Protocol::Udp, peer, address)
+                    .is_ok()
+            );
+        }
+        permit.close();
+        assert!(
+            permit
+                .check_discovery_endpoint(Protocol::Udp, mesh)
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_discovery_peer(Protocol::Udp, peer, mesh)
+                .is_err()
+        );
     }
 
     #[test]
