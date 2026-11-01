@@ -375,6 +375,17 @@ impl Members {
         Ok(&entry.ticket.claims)
     }
 
+    /// Remaining lease in milliseconds, bounded by wall time and the table's monotonic ceiling.
+    pub fn remaining(&self, id: &NodeId, wall: u64, now: u64) -> Result<u64> {
+        let claims = self.get(id, wall, now)?;
+        let entry = self.entries.get(id).expect("get checked entry");
+        Ok(claims
+            .expires
+            .saturating_sub(wall)
+            .saturating_mul(1000)
+            .min(entry.deadline.saturating_sub(now.max(self.clock))))
+    }
+
     /// Verifies public historical evidence against this registry's fixed roots, without admission.
     pub fn verify_historical_ticket(&self, ticket: &Ticket, issued: u64) -> Result<()> {
         ticket.verify(self.network, &self.authorities, issued)
@@ -811,6 +822,21 @@ mod tests {
             Err(Error::Invalid("STALE_REVISION"))
         ));
         assert_eq!(members.resources(), 1);
+    }
+
+    #[test]
+    fn remaining_is_checked_and_bounded_by_both_clocks() {
+        let root = authority(1);
+        let mut members = table();
+        let ticket = Ticket::sign(claims([9; 32], 1), &root).unwrap();
+        let id = node_id(&[9; 32]);
+        members.apply(ticket, 1000, 0).unwrap();
+        assert_eq!(members.remaining(&id, 1059, 10_000).unwrap(), 1000);
+        assert_eq!(members.remaining(&id, 1000, 59_000).unwrap(), 1000);
+        members.expire(1000, 59_500);
+        assert_eq!(members.remaining(&id, 1000, 0).unwrap(), 500);
+        assert!(members.remaining(&id, 1000, 60_000).is_err());
+        assert!(members.remaining(&id, 1060, 0).is_err());
     }
 
     #[test]

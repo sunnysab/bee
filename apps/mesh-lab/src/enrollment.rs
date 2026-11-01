@@ -224,18 +224,35 @@ impl Node {
     pub fn admit_member_ticket(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<bool> {
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         let prior = self.trust.members.contains_key(&id);
-        let state = self
-            .enrollment
-            .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        let mut next = state.members.clone();
-        let (changed, active) =
-            state.preflight_member_ticket(&ticket, &mut next, prior, wall, now)?;
-        state
-            .authorization
-            .remember(ticket.clone(), true, active, false)?;
-        state.members = next;
-        state.wall = wall;
+        let admission = (|| {
+            let state = self
+                .enrollment
+                .as_mut()
+                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            let mut next = state.members.clone();
+            let (changed, active) =
+                state.preflight_member_ticket(&ticket, &mut next, prior, wall, now)?;
+            state
+                .authorization
+                .remember(ticket.clone(), true, active, false)?;
+            state.members = next;
+            state.wall = wall;
+            Ok((changed, active))
+        })();
+        let (changed, active) = match admission {
+            Ok(result) => result,
+            Err(error) => {
+                #[cfg(feature = "connectivity-dht")]
+                if self
+                    .enrollment
+                    .as_ref()
+                    .is_some_and(|state| state.authorization.ensure_healthy().is_err())
+                {
+                    self.withdraw_native_discovery();
+                }
+                return Err(error);
+            }
+        };
         if id == self.id() && active {
             self.enrollment.as_mut().expect("present").own = ticket.clone();
         }

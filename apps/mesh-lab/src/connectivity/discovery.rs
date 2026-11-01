@@ -19,6 +19,9 @@
 #[cfg(test)]
 #[path = "batch_tests.rs"]
 mod batch_tests;
+#[cfg(test)]
+#[path = "membership_tests.rs"]
+mod membership_tests;
 
 use super::{
     DiscoverySecret, DiscoverySeeds,
@@ -285,6 +288,10 @@ pub(super) fn managed_policy_allows(gate: Option<(bool, Option<DhtMode>)>) -> bo
         None => true,
         Some((healthy, dht)) => policy_allows(healthy, dht),
     }
+}
+
+fn native_participation_allows(gate: Option<(bool, Option<DhtMode>)>, member: Result<()>) -> bool {
+    member.is_ok() && gate.is_some_and(|(healthy, dht)| policy_allows(healthy, dht))
 }
 
 /// Announcement is stricter than participation: only the committed `Announce` mode publishes, while
@@ -719,10 +726,38 @@ impl Admission {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MemberFence {
+    revision: u64,
+    deadline: Instant,
+    wall: u64,
+    sampled: Instant,
+}
+
+impl MemberFence {
+    fn current_at(&self, now: Instant) -> bool {
+        now < self.deadline
+    }
+
+    fn wall_at(&self, now: Instant) -> u64 {
+        self.wall
+            .saturating_add(now.saturating_duration_since(self.sampled).as_secs())
+    }
+}
+
+fn member_fence_current(member: &Option<Arc<Mutex<MemberFence>>>) -> bool {
+    member.as_ref().is_none_or(|member| {
+        member
+            .try_lock()
+            .is_ok_and(|fence| fence.current_at(Instant::now()))
+    })
+}
+
 #[derive(Clone)]
 struct NativeContext {
     permit: crate::permit::HostPermit,
     source: SocketAddrV4,
+    member: Arc<Mutex<MemberFence>>,
 }
 
 /// Node-side control, snapshot slot, admission table and the latest host decision of one worker.
@@ -733,6 +768,7 @@ pub(crate) struct Discovery {
     /// ever asks for a stop through this pointer, so an in-flight lookup ends quickly.
     backend: Arc<Mutex<Option<Arc<DhtBackend>>>>,
     allowed: Arc<AtomicBool>,
+    member: Option<Arc<Mutex<MemberFence>>>,
     stopping: Arc<AtomicBool>,
     /// Cancellation a busy slot could not deliver; the worker still owes the actor that stop.
     stop_requested: Arc<AtomicBool>,
@@ -1001,6 +1037,7 @@ impl Discovery {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Outcome::default());
         let started = Instant::now();
+        let member = native.as_ref().map(|native| Arc::clone(&native.member));
         #[cfg(all(test, feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
         let worker = Worker {
@@ -1047,6 +1084,7 @@ impl Discovery {
             results,
             backend,
             allowed,
+            member,
             stopping,
             stop_requested,
             generation,
@@ -1082,7 +1120,42 @@ impl Discovery {
     }
 
     fn is_allowed(&self) -> bool {
-        self.allowed.load(Ordering::Acquire)
+        self.allowed.load(Ordering::Acquire) && member_fence_current(&self.member)
+    }
+
+    fn refresh_member(&mut self, next: MemberFence) -> bool {
+        let Some(member) = self.member.as_ref().cloned() else {
+            return true;
+        };
+        let mut fence = lock(&member);
+        if fence.current_at(Instant::now()) {
+            if next.revision < fence.revision {
+                drop(fence);
+                self.withdraw();
+                return false;
+            }
+            *fence = MemberFence {
+                revision: next.revision,
+                deadline: if next.revision == fence.revision {
+                    fence.deadline.min(next.deadline)
+                } else {
+                    next.deadline
+                },
+                wall: next.wall,
+                sampled: next.sampled,
+            };
+            return fence.current_at(Instant::now());
+        }
+        let revision = fence.revision;
+        drop(fence);
+        if self.allowed.load(Ordering::Acquire) {
+            self.withdraw();
+        }
+        if next.revision <= revision {
+            return false;
+        }
+        *lock(&member) = next;
+        next.current_at(Instant::now())
     }
 
     /// Fail closed if the worker has ended or its completion state cannot be inspected.
@@ -1259,12 +1332,18 @@ impl Discovery {
         now: u64,
         seeds: &[NodeId],
     ) -> Option<(Option<&'static str>, DialAttempts)> {
+        if !self.is_allowed() {
+            return None;
+        }
         let mut slot = match self.results.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
         let snapshot = slot.as_mut()?;
+        if !self.is_allowed() {
+            return None;
+        }
         let generation = self.generation.load(Ordering::Acquire);
         if snapshot.generation != generation {
             return None;
@@ -1663,7 +1742,7 @@ impl Worker {
                     return false;
                 }
             }
-            if !self.allowed.load(Ordering::Acquire) {
+            if !self.allowed.load(Ordering::Acquire) || !self.member_current() {
                 #[cfg(all(test, feature = "connectivity-mapping"))]
                 self.finish_test_cycle();
                 // Withdrawn policy: confirm the actor is gone, then park until it is allowed again.
@@ -1734,10 +1813,15 @@ impl Worker {
                 let current = Arc::clone(&self.generation);
                 let allowed = Arc::clone(&self.allowed);
                 let stopping = Arc::clone(&self.stopping);
+                let member = self
+                    .native
+                    .as_ref()
+                    .map(|native| Arc::clone(&native.member));
                 let guard = Arc::new(move || {
                     current.load(Ordering::Acquire) == open_generation
                         && allowed.load(Ordering::Acquire)
                         && !stopping.load(Ordering::Acquire)
+                        && member_fence_current(&member)
                 });
                 let opened = if let Some(native) = &self.native {
                     DhtBackend::open_native_guarded(
@@ -1762,6 +1846,7 @@ impl Worker {
                         let mut slot = lock(&self.backend);
                         if self.stopping.load(Ordering::Acquire)
                             || !self.allowed.load(Ordering::Acquire)
+                            || !self.member_current()
                             || !batch_valid(
                                 open_generation,
                                 self.generation.load(Ordering::Acquire),
@@ -1800,6 +1885,7 @@ impl Worker {
             }
             if self.stopping.load(Ordering::Acquire)
                 || !self.allowed.load(Ordering::Acquire)
+                || !self.member_current()
                 || actor_generation != self.generation.load(Ordering::Acquire)
             {
                 continue;
@@ -1843,6 +1929,15 @@ impl Worker {
             }
         }
         self.close()
+    }
+
+    fn member_current(&self) -> bool {
+        self.native.as_ref().is_none_or(|native| {
+            native
+                .member
+                .try_lock()
+                .is_ok_and(|fence| fence.current_at(Instant::now()))
+        })
     }
 
     fn backend_fatal(&self) -> bool {
@@ -1933,7 +2028,9 @@ impl Worker {
         }
         // A query that overlapped a withdrawal, a restore or any other generation change is void:
         // its addresses must not be re-stamped with the newer generation.
-        if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
+        if !batch_valid(generation, self.generation.load(Ordering::Acquire))
+            || !self.member_current()
+        {
             return;
         }
         self.lookup_result(generation, found);
@@ -2011,6 +2108,10 @@ impl Worker {
         let allowed = Arc::clone(&self.allowed);
         let stopping = Arc::clone(&self.stopping);
         let started = self.started;
+        let member = self
+            .native
+            .as_ref()
+            .map(|native| Arc::clone(&native.member));
         let expires = if key.rotated {
             approval.expires.min(self.rotation_deadline.unwrap_or(0))
         } else {
@@ -2028,6 +2129,7 @@ impl Worker {
             current.load(Ordering::Acquire) == approval.generation
                 && allowed.load(Ordering::Acquire)
                 && !stopping.load(Ordering::Acquire)
+                && member_fence_current(&member)
                 && elapsed(started) < expires
                 && epoch.load(Ordering::Acquire) == approval.epoch
                 && {
@@ -2341,9 +2443,12 @@ impl Node {
                 permit.core().check_public_dht_endpoint(*target)?;
             }
             let source = permit.core().dht_source_for_mesh(mesh)?;
+            let now = self.discovery_now(0);
+            let member = self.native_member_fence(now, 0)?;
             Some(NativeContext {
                 permit: permit.clone(),
                 source,
+                member: Arc::new(Mutex::new(member)),
             })
         } else {
             if !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
@@ -2353,7 +2458,11 @@ impl Node {
         };
         let local = self.discovery_local_v4()?;
         config.validate(trust, self.id(), self.scope)?;
-        let at = self.management_view.as_ref().map_or(0, |view| view.now);
+        let at = if native.is_some() {
+            self.discovery_now(0)
+        } else {
+            self.management_view.as_ref().map_or(0, |view| view.now)
+        };
         if !self.discovery_permitted(at)
             || (native.is_some()
                 && !self
@@ -2510,14 +2619,35 @@ impl Node {
     /// fails the surrounding poll.
     pub(crate) fn discovery_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_discovery();
-        let permitted = self.discovery_permitted(now);
+        let now = if self.native.is_some() {
+            self.discovery_now(now)
+        } else {
+            now
+        };
+        let lease = self
+            .native
+            .as_ref()
+            .map(|_| self.native_member_fence(now, wall));
+        let permitted = if let Some(lease) = &lease {
+            native_participation_allows(
+                self.discovery_gate(now),
+                lease
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|_| Error::Invalid("NOT_AUTHORIZED")),
+            )
+        } else {
+            self.discovery_permitted(now)
+        };
         let Some(mut discovery) = self.discovery.take() else {
             return Ok(());
         };
+        let permitted = permitted
+            && lease.is_none_or(|lease| lease.is_ok_and(|fence| discovery.refresh_member(fence)));
         if !permitted {
             // One withdrawal per policy change, not per poll: the generation is a hint watermark and
             // voids the approval as well, so no separate revoke command is needed here.
-            if discovery.is_allowed() {
+            if discovery.allowed.load(Ordering::Acquire) {
                 discovery.withdraw();
             }
         } else {
@@ -2595,6 +2725,9 @@ impl Node {
                     match self.addresses() {
                         Ok(own) => {
                             for (seed, address) in hints {
+                                if !discovery.is_allowed() {
+                                    break;
+                                }
                                 // The seed is the identity and the address is only a destination; a
                                 // refusal here leaves the ordinary Neighbor heuristics untouched.
                                 if own_tuple(&own, address) {
@@ -2896,10 +3029,88 @@ impl Node {
         ))
     }
 
+    fn discovery_now(&self, now: u64) -> u64 {
+        self.management_view.as_ref().map_or(now, |view| {
+            now.max(view.now.saturating_add(elapsed(view.observed)))
+        })
+    }
+
+    fn native_member_fence(&self, now: u64, wall: u64) -> Result<MemberFence> {
+        let sampled = Instant::now();
+        let view = self
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("M8_VIEW_UNAVAILABLE"))?;
+        let now = self.discovery_now(now);
+        let mut wall = wall.max(view.wall_at(Some(now)));
+        let mut anchor = (wall, sampled);
+        if let Some(member) = self
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.member.as_ref())
+        {
+            let fence = member
+                .try_lock()
+                .map_err(|_| Error::Invalid("NOT_AUTHORIZED"))?;
+            let prior_wall = fence.wall_at(sampled);
+            if prior_wall >= wall {
+                wall = prior_wall;
+                anchor = (fence.wall, fence.sampled);
+            }
+        }
+        let state = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        state.authorization.ensure_healthy()?;
+        let ticket = state
+            .members
+            .ticket(&self.id())
+            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
+        if ticket != &state.own || state.authorization.denied(ticket) {
+            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+        }
+        self.trust.member(&self.id())?;
+        let remaining = state.members.remaining(&self.id(), wall, now)?;
+        // Whole-second wall samples can be almost one second older than this instant.
+        let wall_remaining = ticket
+            .claims
+            .expires
+            .saturating_sub(wall)
+            .saturating_mul(1000)
+            .saturating_sub(999);
+        // The projected monotonic sample is truncated to milliseconds, so round down once more.
+        let deadline = sampled
+            .checked_add(Duration::from_millis(
+                remaining.saturating_sub(1).min(wall_remaining),
+            ))
+            .unwrap_or(sampled);
+        let fence = MemberFence {
+            revision: ticket.claims.revision,
+            deadline,
+            wall: anchor.0,
+            sampled: anchor.1,
+        };
+        if !fence.current_at(Instant::now()) {
+            return Err(Error::Invalid("NOT_AUTHORIZED"));
+        }
+        Ok(fence)
+    }
+
+    pub(crate) fn withdraw_native_discovery(&mut self) {
+        if self.native.is_some()
+            && let Some(discovery) = self.discovery.as_mut()
+            && discovery.allowed.load(Ordering::Acquire)
+        {
+            discovery.withdraw();
+        }
+    }
+
     fn discovery_permitted(&self, now: u64) -> bool {
         if self.native.is_some() {
-            self.discovery_gate(now)
-                .is_some_and(|(healthy, dht)| policy_allows(healthy, dht))
+            let now = self.discovery_now(now);
+            let member = self.native_member_fence(now, 0).map(|_| ());
+            native_participation_allows(self.discovery_gate(now), member)
         } else {
             managed_policy_allows(self.discovery_gate(now))
         }
@@ -3356,7 +3567,7 @@ mod wait_tests {
         Ok(())
     }
 
-    fn diagnostic_fixture() -> (Discovery, Worker) {
+    pub(super) fn diagnostic_fixture() -> (Discovery, Worker) {
         let (control, receiver) = mpsc::sync_channel(CONTROL_QUEUE);
         let results = Arc::new(Mutex::new(None));
         let backend = Arc::new(Mutex::new(None));
@@ -3411,6 +3622,7 @@ mod wait_tests {
             results,
             backend,
             allowed,
+            member: None,
             stopping,
             stop_requested,
             generation,

@@ -2877,12 +2877,18 @@ impl Node {
         if let Some(e) = self.enrollment.as_mut()
             && let Err(error) = e.authorization.deny(peer)
         {
+            #[cfg(feature = "connectivity-dht")]
+            self.withdraw_native_discovery();
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
         self.retire_member(peer, wall, now);
     }
     fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        if peer == self.id() {
+            self.withdraw_native_discovery();
+        }
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() && peer == self.id() {
             self.sessions.clear();
@@ -2984,7 +2990,11 @@ impl Node {
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         // shortcut: M5 durable floors still commit inline; isolate them before latency-sensitive deployment.
-        self.enrollment_tick(wall, now)?;
+        if let Err(error) = self.enrollment_tick(wall, now) {
+            #[cfg(feature = "connectivity-dht")]
+            self.withdraw_native_discovery();
+            return Err(error);
+        }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
             && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
