@@ -14,6 +14,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+mod discovery;
+
 const MAX_JSON: usize = 64 * 1024;
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -414,6 +416,10 @@ struct RawFixtureAuthorization {
     created_at: u64,
     expires_at: u64,
     cleanup_id: String,
+    #[serde(default)]
+    public_dht: bool,
+    #[serde(default)]
+    discovery_peers: bool,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -422,6 +428,8 @@ pub(crate) struct FixtureAuthorization {
     pub(crate) created_at: u64,
     pub(crate) expires_at: u64,
     pub(crate) cleanup_id: [u8; 16],
+    pub(crate) public_dht: bool,
+    pub(crate) discovery_peers: bool,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -447,6 +455,8 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         created_at: raw.created_at,
         expires_at: raw.expires_at,
         cleanup_id: hex(&raw.cleanup_id)?,
+        public_dht: raw.public_dht,
+        discovery_peers: raw.discovery_peers,
     })
 }
 
@@ -458,6 +468,36 @@ pub(crate) fn fixture_build_authority() -> Result<FixtureAuthorization> {
         .map_err(|_| Error::Invalid("FIXTURE_CLOCK"))?
         .as_secs();
     fixture_authority(Expected::build()?, wall)
+}
+
+#[cfg(feature = "isolated-kernel-fixture")]
+fn check_fixture_discovery_authority(
+    spec: &Spec,
+    authority: &Spec,
+    build: &FixtureAuthorization,
+) -> Result<()> {
+    for candidate in [spec, authority] {
+        require(
+            candidate.pins == build.pins
+                && candidate.cleanup_id == build.cleanup_id
+                && candidate.created_at >= build.created_at
+                && candidate.expires_at <= build.expires_at
+                && candidate
+                    .expires_at
+                    .checked_sub(candidate.created_at)
+                    .is_some_and(|window| (1..=90).contains(&window))
+                && (!candidate.public_dht || build.public_dht)
+                && (!candidate.discovery_peers || build.discovery_peers),
+            "NATIVE_FIXTURE_AUTHORITY_DENIED",
+        )?;
+    }
+    require(
+        spec.created_at >= authority.created_at
+            && spec.expires_at <= authority.expires_at
+            && (!spec.public_dht || authority.public_dht)
+            && (!spec.discovery_peers || authority.discovery_peers),
+        "NATIVE_FIXTURE_AUTHORITY_DENIED",
+    )
 }
 
 fn check_file_metadata(metadata: &std::fs::Metadata, euid: u32) -> Result<()> {
@@ -650,6 +690,16 @@ impl HostPermit {
         }
         result
     }
+    /// Verify only that this socket belongs to the current network namespace.
+    /// This grants no source, listener, device, or I/O authority.
+    pub fn check_socket_namespace(&self, socket: &std::net::UdpSocket) -> Result<()> {
+        self.check()?;
+        let result = discovery::check_socket_namespace(socket);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
     fn check_topology(&self) -> Result<()> {
         #[cfg(feature = "isolated-kernel-fixture")]
         {
@@ -677,6 +727,15 @@ impl HostPermit {
         host_userns_inode: u64,
         host_netns_inode: u64,
     ) -> Result<Self> {
+        if spec.public_dht
+            || spec.discovery_peers
+            || authority.public_dht
+            || authority.discovery_peers
+        {
+            let build = fixture_build_authority()?;
+            check_fixture_discovery_authority(&spec, authority, &build)?;
+            return Err(Error::Invalid("NATIVE_FIXTURE_DISCOVERY_NOT_READY"));
+        }
         let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
         let permit = Self {
             native: NativePermit::authorize_isolated_fixture(spec, authority, fixture)?,
@@ -1627,6 +1686,93 @@ pub(crate) mod tests {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
+    fn fixture_discovery_precheck_binds_both_specs_to_fixed_authority() {
+        let source = "31".repeat(32);
+        let document = json!({"version":1, "purpose":"isolated_kernel_fixture_authorization",
+            "source_manifest_sha256":source, "created_at":10, "expires_at":90,
+            "cleanup_id":"34".repeat(16), "public_dht":true, "discovery_peers":true})
+        .to_string();
+        let hash = encode(&Sha256::digest(document.as_bytes()));
+        let build = fixture_authority(
+            Expected::from_build_values(
+                Some(&source),
+                Some(&"32".repeat(32)),
+                Some(&hash),
+                Some(&document),
+            )
+            .unwrap(),
+            20,
+        )
+        .unwrap();
+        let (value, _, _) = fixture();
+        let mut authority = spec(&value).unwrap();
+        authority.pins = build.pins.clone();
+        authority.cleanup_id = build.cleanup_id;
+        authority.created_at = 10;
+        authority.expires_at = 90;
+        authority.public_dht = true;
+        authority.discovery_peers = true;
+        let child = authority.clone();
+        assert!(check_fixture_discovery_authority(&child, &authority, &build).is_ok());
+
+        let changes: &[fn(&mut Spec)] = &[
+            |s| s.pins.source = [9; 32],
+            |s| s.pins.review = [9; 32],
+            |s| s.pins.authorization = [9; 32],
+            |s| s.cleanup_id = [9; 16],
+            |s| s.created_at = 9,
+            |s| s.expires_at = 91,
+            |s| s.expires_at = s.created_at,
+        ];
+        for change in changes {
+            let mut bad = child.clone();
+            change(&mut bad);
+            assert!(check_fixture_discovery_authority(&bad, &authority, &build).is_err());
+            assert!(check_fixture_discovery_authority(&child, &bad, &build).is_err());
+        }
+        for role in 0..2 {
+            let mut denied = FixtureAuthorization {
+                pins: build.pins.clone(),
+                created_at: build.created_at,
+                expires_at: build.expires_at,
+                cleanup_id: build.cleanup_id,
+                public_dht: true,
+                discovery_peers: true,
+            };
+            if role == 0 {
+                denied.public_dht = false;
+            } else {
+                denied.discovery_peers = false;
+            }
+            assert!(check_fixture_discovery_authority(&child, &authority, &denied).is_err());
+            let mut narrowed = authority.clone();
+            if role == 0 {
+                narrowed.public_dht = false;
+            } else {
+                narrowed.discovery_peers = false;
+            }
+            assert!(check_fixture_discovery_authority(&child, &narrowed, &build).is_err());
+        }
+        let mut narrowed = authority.clone();
+        narrowed.created_at += 1;
+        assert!(check_fixture_discovery_authority(&child, &narrowed, &build).is_err());
+        assert!(
+            fixture_authority(
+                Expected::from_build_values(
+                    Some(&source),
+                    Some(&"32".repeat(32)),
+                    Some(&hash),
+                    Some(&document),
+                )
+                .unwrap(),
+                90
+            )
+            .is_err()
+        );
+        assert!(Expected::from_build_values(None, None, None, None).is_err());
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
     fn isolated_build_authority_requires_exact_source_purpose_window_and_fresh_cleanup() {
         let source = "31".repeat(32);
         let good = serde_json::json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
@@ -1646,7 +1792,17 @@ pub(crate) mod tests {
             .unwrap();
             fixture_authority(expected, wall)
         };
-        assert!(check(good.clone(), 10).is_ok());
+        let defaults = check(good.clone(), 10).unwrap();
+        assert!(!defaults.public_dht && !defaults.discovery_peers);
+        for role in ["public_dht", "discovery_peers"] {
+            let mut enabled = good.clone();
+            enabled[role] = json!(true);
+            let authority = check(enabled.clone(), 10).unwrap();
+            assert_eq!(authority.public_dht, role == "public_dht");
+            assert_eq!(authority.discovery_peers, role == "discovery_peers");
+            enabled[role] = json!("true");
+            assert!(check(enabled, 10).is_err());
+        }
         assert!(check(good.clone(), 89).is_ok());
         assert!(check(good.clone(), 9).is_err());
         assert!(check(good.clone(), 90).is_err());
