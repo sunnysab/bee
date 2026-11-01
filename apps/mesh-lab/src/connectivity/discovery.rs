@@ -16,6 +16,10 @@
 //! its own blocking thread. A stop is signalled synchronously (hints and approvals of the old
 //! generation are void at once) and the caller gets a ticket that owns nothing of the Node, so
 //! business polling never waits for the SDK's blocking join.
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
+
 use super::{
     DiscoverySecret, DiscoverySeeds,
     dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS, unicast},
