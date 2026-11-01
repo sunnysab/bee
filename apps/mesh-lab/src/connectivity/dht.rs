@@ -42,6 +42,8 @@ pub struct DhtBackend {
     local: SocketAddrV4,
     #[cfg(test)]
     pub(super) lookup_pause: Mutex<Option<LookupPause>>,
+    #[cfg(test)]
+    lookup_observation: Mutex<Option<(usize, usize, usize, usize)>>,
 }
 
 /// Ownership of the actor thread: only the open state owns it.
@@ -129,7 +131,14 @@ impl DhtBackend {
             local,
             #[cfg(test)]
             lookup_pause: Mutex::new(None),
+            #[cfg(test)]
+            lookup_observation: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_lookup_observation(&self) -> Option<(usize, usize, usize, usize)> {
+        *lock(&self.lookup_observation)
     }
 
     /// The actual UDP socket address of the DHT actor.
@@ -168,6 +177,10 @@ impl DhtBackend {
     #[allow(deprecated)]
     pub fn lookup(&self, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
         let _active = self.enter()?;
+        #[cfg(test)]
+        {
+            *lock(&self.lookup_observation) = None;
+        }
         let client = self.client()?;
         let (peers, status) = client.try_get_peers(Id::from(key)).map_err(request_error)?;
         #[cfg(test)]
@@ -177,11 +190,19 @@ impl DhtBackend {
         }
 
         let mut found = Vec::new();
+        #[cfg(test)]
+        let (mut raw, mut zero, mut private) = (0usize, 0usize, 0usize);
         // The two blocking halves are timed apart: a stream that never ends is a different defect
         // from a status that never arrives.
         super::discovery::timed("dht.lookup.peers_stream", || {
             for batch in peers {
                 for peer in batch {
+                    #[cfg(test)]
+                    {
+                        raw = raw.saturating_add(1);
+                        zero = zero.saturating_add(usize::from(peer.port() == 0));
+                        private = private.saturating_add(usize::from(peer.ip().is_private()));
+                    }
                     if found.len() < MAX_RESULTS
                         && unicast(peer, self.scope)
                         && !found.contains(&peer)
@@ -192,6 +213,10 @@ impl DhtBackend {
             }
         });
         super::discovery::timed("dht.lookup.status", || status.recv()).map_err(request_error)?;
+        #[cfg(test)]
+        {
+            *lock(&self.lookup_observation) = Some((raw, zero, private, found.len()));
+        }
 
         Ok(found)
     }
