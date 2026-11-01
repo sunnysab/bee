@@ -734,6 +734,8 @@ impl HostPermit {
         {
             let build = fixture_build_authority()?;
             check_fixture_discovery_authority(&spec, authority, &build)?;
+            isolated::facts(host_userns_inode, host_netns_inode)?;
+            discovery::routes::check()?;
             return Err(Error::Invalid("NATIVE_FIXTURE_DISCOVERY_NOT_READY"));
         }
         let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
