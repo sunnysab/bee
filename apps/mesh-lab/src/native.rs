@@ -1,4 +1,6 @@
 //! Crate-private, permit-checked native I/O; endpoint policy never grants Mesh identity.
+#[cfg(feature = "connectivity-dht")]
+pub(crate) mod dht;
 #[cfg(target_os = "linux")]
 pub(crate) mod tcp;
 use crate::permit::HostPermit;
@@ -199,7 +201,11 @@ pub(crate) fn bind_udp(permit: &HostPermit, local: SocketAddr) -> Result<UdpSock
 /// Rechecks the lease, OS interface, exact registered listener and bound device.
 pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Result<SocketAddr> {
     let result = (|| {
-        permit.check()?;
+        if permit.core().public_dht() || permit.core().discovery_peers() {
+            permit.check_socket_namespace(socket)?;
+        } else {
+            permit.check()?;
+        }
         let local = socket.local_addr()?;
         #[cfg(test)]
         let local = socket_test::local(socket).unwrap_or(local);

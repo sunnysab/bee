@@ -730,6 +730,35 @@ impl NativePermit {
         )?;
         self.interface_index(local.ip())
     }
+    /// Select one declared DHT source for an actual IPv4 Mesh socket; metadata only.
+    pub fn dht_source_for_mesh(&self, mesh: SocketAddrV4) -> Result<SocketAddrV4> {
+        self.check()?;
+        require(self.inner.spec.public_dht, "NATIVE_DHT_ROLE_DENIED")?;
+        require(mesh.port() != 0, "NATIVE_DHT_SOURCE_MISSING")?;
+        let spec = &self.inner.spec;
+        let mut candidates = spec.allowed_endpoints.iter().filter_map(|endpoint| {
+            let SocketAddr::V4(address) = endpoint.address else {
+                return None;
+            };
+            (endpoint.protocol == Protocol::Udp
+                && address.ip() == mesh.ip()
+                && address != mesh
+                && spec.hosts.iter().any(|host| {
+                    host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
+                })
+                && spec.listeners.iter().any(|listener| {
+                    listener.protocol == Protocol::Udp && listener.address == endpoint.address
+                }))
+            .then_some(address)
+        });
+        let source = candidates
+            .next()
+            .ok_or(Error::Invalid("NATIVE_DHT_SOURCE_MISSING"))?;
+        require(candidates.next().is_none(), "NATIVE_DHT_SOURCE_AMBIGUOUS")?;
+        self.check_outbound_source(Protocol::Udp, SocketAddr::V4(source))?;
+        self.check_bind(Protocol::Udp, SocketAddr::V4(source))?;
+        Ok(source)
+    }
     pub fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
         self.check()?;
         require(
@@ -880,6 +909,26 @@ impl NativePermit {
     pub fn charge_control(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
         Self::deduct(&mut state, amount, true)
+    }
+    /// Atomically charge bytes and one control unit for a datagram attempt.
+    pub fn charge_datagram(&self, amount: usize) -> Result<()> {
+        let mut state = self.state()?;
+        Self::deduct_datagram(&mut state, amount)
+    }
+    #[cfg(test)]
+    fn charge_datagram_at(&self, amount: usize, wall: Duration, tick: Instant) -> Result<()> {
+        let mut state = self.state_at(wall, tick)?;
+        Self::deduct_datagram(&mut state, amount)
+    }
+    fn deduct_datagram(state: &mut State, amount: usize) -> Result<()> {
+        let cost = (amount as u128).saturating_mul(UNIT);
+        require(
+            cost <= state.bytes && UNIT <= state.control,
+            "NATIVE_RATE_LIMIT",
+        )?;
+        state.bytes -= cost;
+        state.control -= UNIT;
+        Ok(())
     }
     #[cfg(test)]
     fn charge_at(&self, amount: usize, control: bool, wall: Duration, tick: Instant) -> Result<()> {
@@ -1172,6 +1221,98 @@ mod tests {
         assert!(mint(any, &a).is_err());
     }
     #[test]
+    fn dht_target_refusal_preserves_lease_and_rate_budget_refills() {
+        let mut spec = fixture();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        spec.created_at = wall.as_secs();
+        spec.expires_at = spec.created_at + 100;
+        spec.public_dht = true;
+        let tick = Instant::now();
+        let permit = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
+        assert!(
+            permit
+                .check_public_dht_endpoint("8.8.8.8:47818".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            permit
+                .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_ok()
+        );
+        let tick = Instant::now();
+        let budget = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
+        budget.charge_at(10, false, wall, tick).unwrap();
+        assert!(budget.charge_at(1, false, wall, tick).is_err());
+        budget
+            .charge_at(1, false, wall, tick + Duration::from_millis(100))
+            .unwrap();
+    }
+
+    #[test]
+    fn dht_source_selector_requires_one_local_owned_registered_listener() {
+        let mut spec = fixture();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        spec.created_at = now;
+        spec.expires_at = now + 100;
+        spec.public_dht = true;
+        let mesh: SocketAddrV4 = "100.64.1.2:4000".parse().unwrap();
+        let source: SocketAddrV4 = "100.64.1.2:4001".parse().unwrap();
+        let permit = |s: &Spec| NativePermit::authorize(s.clone(), s).unwrap();
+        assert!(permit(&spec).dht_source_for_mesh(mesh).is_err());
+        spec.allowed_endpoints.push(Endpoint {
+            host: Host::Local,
+            protocol: Protocol::Udp,
+            address: SocketAddr::V4(source),
+        });
+        assert!(permit(&spec).dht_source_for_mesh(mesh).is_err());
+        let mut listener = spec.listeners[0].clone();
+        listener.address = SocketAddr::V4(source);
+        spec.listeners.push(listener.clone());
+        assert_eq!(permit(&spec).dht_source_for_mesh(mesh).unwrap(), source);
+        assert!(permit(&spec).dht_source_for_mesh(source).is_err());
+        assert!(
+            permit(&spec)
+                .dht_source_for_mesh("100.64.1.4:4000".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            permit(&spec)
+                .dht_source_for_mesh("100.64.1.2:0".parse().unwrap())
+                .is_err()
+        );
+        let mut remote = spec.clone();
+        remote.allowed_endpoints.last_mut().unwrap().host = Host::Archlinux30;
+        assert!(permit(&remote).dht_source_for_mesh(mesh).is_err());
+        let mut relabeled = spec.clone();
+        relabeled.hosts[0].public_key = [6; 32];
+        relabeled.hosts[1].public_key = [2; 32];
+        relabeled.allowed_endpoints.last_mut().unwrap().host = Host::Archlinux30;
+        assert_eq!(
+            permit(&relabeled).dht_source_for_mesh(mesh).unwrap(),
+            source
+        );
+        let mut no_role = spec.clone();
+        no_role.public_dht = false;
+        assert!(permit(&no_role).dht_source_for_mesh(mesh).is_err());
+        let mut ambiguous = spec.clone();
+        let mut second = ambiguous.allowed_endpoints.last().unwrap().clone();
+        second.address.set_port(4002);
+        ambiguous.allowed_endpoints.push(second);
+        listener.address.set_port(4002);
+        ambiguous.listeners.push(listener);
+        assert!(matches!(
+            permit(&ambiguous).dht_source_for_mesh(mesh),
+            Err(Error::Invalid("NATIVE_DHT_SOURCE_AMBIGUOUS"))
+        ));
+        let closed = permit(&spec);
+        closed.close();
+        assert!(closed.dht_source_for_mesh(mesh).is_err());
+    }
+
+    #[test]
     fn outbound_only_permit_has_no_listener_authority() {
         let mut spec = fixture();
         let wall = SystemTime::now()
@@ -1319,6 +1460,51 @@ mod tests {
         p.close();
         assert!(c.check().is_err());
     }
+    #[test]
+    fn datagram_budget_is_atomic_shared_and_charged_per_attempt() {
+        let spec = fixture();
+        let tick = Instant::now();
+        let wall = Duration::from_secs(1000);
+        let new = || NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
+
+        let permit = new();
+        let clone = permit.clone();
+        assert!(permit.charge_datagram_at(11, wall, tick).is_err());
+        clone.charge_at(2, true, wall, tick).unwrap();
+        clone.charge_at(10, false, wall, tick).unwrap();
+
+        let permit = new();
+        let clone = permit.clone();
+        permit.charge_at(2, true, wall, tick).unwrap();
+        assert!(permit.charge_datagram_at(5, wall, tick).is_err());
+        clone.charge_at(10, false, wall, tick).unwrap();
+
+        let permit = new();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let permit = permit.clone();
+                std::thread::spawn(move || permit.charge_datagram_at(3, wall, tick).is_ok())
+            })
+            .collect();
+        let successes = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 2);
+        permit.charge_at(4, false, wall, tick).unwrap();
+        assert!(permit.charge_at(1, true, wall, tick).is_err());
+        permit.close();
+        assert!(permit.charge_datagram_at(0, wall, tick).is_err());
+
+        let permit = new();
+        permit.charge_datagram_at(4, wall, tick).unwrap();
+        // A charged attempt has no refund callback, regardless of the later syscall result.
+        permit.charge_at(6, false, wall, tick).unwrap();
+        permit.charge_at(1, true, wall, tick).unwrap();
+        assert!(permit.charge_datagram_at(0, wall, tick).is_err());
+    }
+
     #[test]
     fn clone_budgets_and_drop_leases() {
         let s = fixture();

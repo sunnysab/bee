@@ -218,7 +218,11 @@ impl Config {
             if address.port() == 0 {
                 return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
             }
-            if !unicast(*address, scope) {
+            if !(if scope == NetScope::ControlledPublic {
+                super::dht::public_target(*address)
+            } else {
+                unicast(*address, scope)
+            }) {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
             }
         }
@@ -715,6 +719,12 @@ impl Admission {
     }
 }
 
+#[derive(Clone)]
+struct NativeContext {
+    permit: crate::permit::HostPermit,
+    source: SocketAddrV4,
+}
+
 /// Node-side control, snapshot slot, admission table and the latest host decision of one worker.
 pub(crate) struct Discovery {
     control: SyncSender<Command>,
@@ -978,6 +988,7 @@ impl Discovery {
         scope: mesh_core::transport::NetScope,
         runtime: &tokio::runtime::Handle,
         telemetry: Arc<crate::telemetry::Registry>,
+        native: Option<NativeContext>,
     ) -> Self {
         let (control, receiver) = mpsc::sync_channel(CONTROL_QUEUE);
         let results = Arc::new(Mutex::new(None));
@@ -999,6 +1010,7 @@ impl Discovery {
             bootstrap: config.bootstrap,
             bootstrap_names: config.bootstrap_names,
             scope,
+            native,
             control: receiver,
             results: Arc::clone(&results),
             backend: Arc::clone(&backend),
@@ -1541,6 +1553,7 @@ struct Worker {
     bootstrap: Vec<SocketAddrV4>,
     bootstrap_names: Vec<String>,
     scope: mesh_core::transport::NetScope,
+    native: Option<NativeContext>,
     control: Receiver<Command>,
     results: Arc<Mutex<Option<Snapshot>>>,
     backend: Arc<Mutex<Option<Arc<DhtBackend>>>>,
@@ -1622,6 +1635,20 @@ impl Worker {
             }
             // A cancellation the Node could not deliver is handed over on this thread's turn.
             self.deliver_stop();
+            if open && self.backend_fatal() {
+                self.publish(Vec::new(), Some("DHT_NATIVE_IO_FAILED"));
+                open = false;
+                if !self.close() {
+                    return false;
+                }
+                match self.wait(RETRY_MS) {
+                    Woke::Stop | Woke::Gone => return self.close(),
+                    Woke::Rotate(overlap) => pending_rotate = Some(overlap),
+                    Woke::Timeout => {}
+                }
+                due = 0;
+                continue;
+            }
             // The Node converts its own deadlines with this sample, so every iteration publishes it.
             self.clock.store(self.now(), Ordering::Release);
             #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -1712,14 +1739,24 @@ impl Worker {
                         && allowed.load(Ordering::Acquire)
                         && !stopping.load(Ordering::Acquire)
                 });
-                match DhtBackend::open_guarded(
-                    self.local,
-                    &self.bootstrap,
-                    self.scope,
-                    Some(guard),
-                    #[cfg(test)]
-                    self.open_pause.take(),
-                ) {
+                let opened = if let Some(native) = &self.native {
+                    DhtBackend::open_native_guarded(
+                        native.permit.clone(),
+                        native.source,
+                        &self.bootstrap,
+                        guard,
+                    )
+                } else {
+                    DhtBackend::open_guarded(
+                        self.local,
+                        &self.bootstrap,
+                        self.scope,
+                        Some(guard),
+                        #[cfg(test)]
+                        self.open_pause.take(),
+                    )
+                };
+                match opened {
                     Ok(backend) => {
                         let backend = Arc::new(backend);
                         let mut slot = lock(&self.backend);
@@ -1791,8 +1828,14 @@ impl Worker {
                     self.cycle(secret.as_ref().expect("loaded"))
                 });
                 due = self.now().saturating_add(LOOKUP_PERIOD_MS);
+                if self.backend_fatal() {
+                    continue;
+                }
             }
-            let wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
+            let mut wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
+            if open && self.native.is_some() {
+                wait = wait.min(PARK_MS);
+            }
             match self.wait(wait) {
                 Woke::Stop | Woke::Gone => break,
                 Woke::Rotate(overlap) => pending_rotate = Some(overlap),
@@ -1800,6 +1843,12 @@ impl Worker {
             }
         }
         self.close()
+    }
+
+    fn backend_fatal(&self) -> bool {
+        lock(&self.backend)
+            .as_ref()
+            .is_some_and(|backend| backend.native_fatal())
     }
 
     /// This worker's monotonic clock, the domain of the secret window and of every approval.
@@ -1873,6 +1922,8 @@ impl Worker {
             Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
             Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
             Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
+            Err(Error::Invalid("DHT_NATIVE_IO_FAILED")) => Err("DHT_NATIVE_IO_FAILED"),
+            Err(Error::Invalid("DHT_NATIVE_IO_RETRY")) => Err("DHT_NATIVE_IO_RETRY"),
             Err(_) => Err("DISCOVERY_LOOKUP_FAILED"),
         };
         if let Ok(peers) = &found {
@@ -2204,7 +2255,7 @@ impl Node {
             }
         }
         self.reap_discovery();
-        let (_, config) = self.validate_discovery_start(config, &staged.trust(wall, now))?;
+        let (_, config, _) = self.validate_discovery_start(config, &staged.trust(wall, now))?;
         for ticket in seeds.tickets.iter().cloned() {
             self.admit_member_ticket(ticket, wall, now)?;
         }
@@ -2236,7 +2287,7 @@ impl Node {
         runtime: &tokio::runtime::Handle,
     ) -> Result<()> {
         self.reap_discovery();
-        let (local, config) = self.validate_discovery_start(config, &self.trust)?;
+        let (local, config, native) = self.validate_discovery_start(config, &self.trust)?;
         let network = self.trust.network;
         let scope = self.scope;
         self.discovery = Some(Discovery::start(
@@ -2246,6 +2297,7 @@ impl Node {
             scope,
             runtime,
             self.telemetry.clone(),
+            native,
         ));
         Ok(())
     }
@@ -2254,32 +2306,63 @@ impl Node {
         &self,
         config: Config,
         trust: &Trust,
-    ) -> Result<(Ipv4Addr, Config)> {
+    ) -> Result<(Ipv4Addr, Config, Option<NativeContext>)> {
         if self.discovery.is_some() {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
         if self.discovery_cleanup.is_some() {
             return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
         }
-        if !self.require_hop_auth
-            || self.native.is_some()
-            || self.tcp_only
-            || !matches!(
-                self.scope,
-                mesh_core::transport::NetScope::LoopbackLab
-                    | mesh_core::transport::NetScope::IsolatedLab
-            )
-        {
+        if !self.require_hop_auth || self.tcp_only {
             return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
         }
-        // The actual unique IPv4 local address decides the DHT bind; there is no port parameter.
+        let native = if let Some(permit) = &self.native {
+            if self.scope != NetScope::ControlledPublic
+                || permit.network_id() != trust.network
+                || permit.local_node_id() != self.id()
+                || !permit.core().public_dht()
+                || !config.bootstrap_names.is_empty()
+                || !(1..=MAX_BOOTSTRAP).contains(&config.bootstrap.len())
+            {
+                return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+            }
+            permit.check()?;
+            let mut found = None;
+            for socket in &self.sockets {
+                if socket.local_addr()?.is_ipv4() && found.replace(socket).is_some() {
+                    return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
+                }
+            }
+            let socket = found.ok_or(Error::Invalid("DISCOVERY_LOCAL_IPV4"))?;
+            let SocketAddr::V4(mesh) = crate::native::check_udp_socket(permit, socket)? else {
+                return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
+            };
+            for target in &config.bootstrap {
+                permit.core().check_public_dht_endpoint(*target)?;
+            }
+            let source = permit.core().dht_source_for_mesh(mesh)?;
+            Some(NativeContext {
+                permit: permit.clone(),
+                source,
+            })
+        } else {
+            if !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
+                return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+            }
+            None
+        };
         let local = self.discovery_local_v4()?;
         config.validate(trust, self.id(), self.scope)?;
         let at = self.management_view.as_ref().map_or(0, |view| view.now);
-        if !self.discovery_permitted(at) {
+        if !self.discovery_permitted(at)
+            || (native.is_some()
+                && !self
+                    .discovery_gate(at)
+                    .is_some_and(|(healthy, dht)| policy_allows(healthy, dht)))
+        {
             return Err(Error::Invalid("DISCOVERY_POLICY_DENIED"));
         }
-        Ok((local, config))
+        Ok((local, config, native))
     }
 
     /// Signal the worker and hand back a ticket that owns only the SDK and worker handles.
@@ -2814,7 +2897,12 @@ impl Node {
     }
 
     fn discovery_permitted(&self, now: u64) -> bool {
-        managed_policy_allows(self.discovery_gate(now))
+        if self.native.is_some() {
+            self.discovery_gate(now)
+                .is_some_and(|(healthy, dht)| policy_allows(healthy, dht))
+        } else {
+            managed_policy_allows(self.discovery_gate(now))
+        }
     }
 }
 
@@ -3289,6 +3377,7 @@ mod wait_tests {
             bootstrap: Vec::new(),
             bootstrap_names: Vec::new(),
             scope: mesh_core::transport::NetScope::LoopbackLab,
+            native: None,
             control: receiver,
             results: Arc::clone(&results),
             backend: Arc::clone(&backend),
@@ -3355,6 +3444,21 @@ mod wait_tests {
             test_binding: Some(BindingFence::synthetic()),
         };
         (discovery, worker)
+    }
+
+    #[test]
+    fn fatal_status_is_not_empty_lookup_and_worker_closes_its_backend() {
+        let (_discovery, mut worker) = diagnostic_fixture();
+        let backend = Arc::new(DhtBackend::test_fatal_backend());
+        assert!(matches!(
+            backend.lookup([0; 20]),
+            Err(Error::Invalid("DHT_NATIVE_IO_FAILED"))
+        ));
+        *lock(&worker.backend) = Some(backend);
+        assert!(worker.backend_fatal());
+        assert!(worker.close());
+        assert!(lock(&worker.backend).is_none());
+        assert!(!worker.backend_fatal());
     }
 
     #[test]

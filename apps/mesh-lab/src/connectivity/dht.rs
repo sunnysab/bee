@@ -5,6 +5,7 @@
 //! scope, so a poisoned node table cannot turn this node into a prober of loopback or private UDP
 //! services. Keys are handed in by the caller and are never logged; no peer, path or scheduling
 //! state is kept here.
+use crate::native::dht::IoStatus;
 use mainline::{Dht, Id, RequestError};
 pub(super) use mesh_core::native::public_dht_target as public_target;
 use mesh_core::{Error, Result, transport::NetScope};
@@ -41,6 +42,7 @@ pub struct DhtBackend {
     active: Mutex<()>,
     scope: NetScope,
     local: SocketAddrV4,
+    native_status: Option<Arc<IoStatus>>,
     #[cfg(test)]
     pub(super) lookup_pause: Mutex<Option<LookupPause>>,
     #[cfg(test)]
@@ -131,6 +133,56 @@ impl DhtBackend {
             active: Mutex::new(()),
             scope,
             local,
+            native_status: None,
+            #[cfg(test)]
+            lookup_pause: Mutex::new(None),
+            #[cfg(test)]
+            lookup_observation: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn open_native_guarded(
+        permit: crate::permit::HostPermit,
+        local: SocketAddrV4,
+        bootstrap: &[SocketAddrV4],
+        guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self> {
+        if !(1..=MAX_BOOTSTRAP).contains(&bootstrap.len()) {
+            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+        }
+        permit.check()?;
+        for target in bootstrap {
+            if !public_target(*target) {
+                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+            }
+            permit.core().check_public_dht_endpoint(*target)?;
+        }
+        let status = Arc::new(IoStatus::default());
+        let initial = status.sample()?;
+        let io = crate::native::dht::NativeDhtIo::new(permit, local, Arc::clone(&status))?;
+        let mut builder = Dht::builder();
+        builder
+            .client_only()
+            .bind_address(*local.ip())
+            .port(local.port())
+            .bootstrap(bootstrap)
+            .request_filter(public_target)
+            .request_guard(guard)
+            .request_timeout(REQUEST_TIMEOUT);
+        let client = builder
+            .build_with_io(Box::new(io))
+            .map_err(|_| Error::Invalid("DHT_BUILD_FAILED"))?;
+        let actual = client.try_info().map_err(request_error)?.local_addr();
+        if actual != local {
+            return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
+        }
+        status.finish(initial)?;
+        Ok(Self {
+            state: Mutex::new(State::Open(client)),
+            active: Mutex::new(()),
+            scope: NetScope::ControlledPublic,
+            local,
+            native_status: Some(status),
             #[cfg(test)]
             lookup_pause: Mutex::new(None),
             #[cfg(test)]
@@ -179,6 +231,11 @@ impl DhtBackend {
     #[allow(deprecated)]
     pub fn lookup(&self, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
         let _active = self.enter()?;
+        let epoch = self
+            .native_status
+            .as_ref()
+            .map(|status| status.sample())
+            .transpose()?;
         #[cfg(test)]
         {
             *lock(&self.lookup_observation) = None;
@@ -206,7 +263,7 @@ impl DhtBackend {
                         private = private.saturating_add(usize::from(peer.ip().is_private()));
                     }
                     if found.len() < MAX_RESULTS
-                        && unicast(peer, self.scope)
+                        && scoped_target(peer, self.scope)
                         && !found.contains(&peer)
                     {
                         found.push(peer);
@@ -215,6 +272,9 @@ impl DhtBackend {
             }
         });
         super::discovery::timed("dht.lookup.status", || status.recv()).map_err(request_error)?;
+        if let (Some(status), Some(epoch)) = (&self.native_status, epoch) {
+            status.finish(epoch)?;
+        }
         #[cfg(test)]
         {
             *lock(&self.lookup_observation) = Some((raw, zero, private, found.len()));
@@ -243,20 +303,60 @@ impl DhtBackend {
         external: SocketAddrV4,
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<()> {
+        if self.scope == NetScope::ControlledPublic && guard.is_none() {
+            return Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"));
+        }
         let _active = self.enter()?;
+        let epoch = self
+            .native_status
+            .as_ref()
+            .map(|status| status.sample())
+            .transpose()?;
         let client = self.client()?;
         let info = client.try_info().map_err(request_error)?;
-        verify_announce(
-            info.public_address(),
-            external,
-            self.local.port(),
-            self.scope,
-        )?;
+        if self.scope == NetScope::ControlledPublic {
+            verify_announce_tuple(
+                info.public_address(),
+                external,
+                self.local.port(),
+                self.scope,
+            )?;
+        } else {
+            verify_announce(
+                info.public_address(),
+                external,
+                self.local.port(),
+                self.scope,
+            )?;
+        }
         client
             .try_announce_peer_guarded(Id::from(key), Some(external.port()), guard)
             .map_err(request_error)?;
+        if let (Some(status), Some(epoch)) = (&self.native_status, epoch) {
+            status.finish(epoch)?;
+        }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_fatal_backend() -> Self {
+        let status = Arc::new(IoStatus::default());
+        status.test_mark_fatal();
+        Self {
+            state: Mutex::new(State::Closed),
+            active: Mutex::new(()),
+            scope: NetScope::ControlledPublic,
+            local: "11.0.0.1:6881".parse().unwrap(),
+            native_status: Some(status),
+            lookup_pause: Mutex::new(None),
+            lookup_observation: Mutex::new(None),
+        }
+    }
+    pub(super) fn native_fatal(&self) -> bool {
+        self.native_status
+            .as_ref()
+            .is_some_and(|status| status.fatal())
     }
 
     /// Cancel the in-flight query for `key`.
@@ -348,16 +448,33 @@ pub(super) fn verify_announce(
     scope: NetScope,
 ) -> Result<()> {
     scope.ensure_lab()?;
+    verify_announce_tuple(public, external, dht_port, scope)
+}
+
+fn verify_announce_tuple(
+    public: Option<SocketAddrV4>,
+    external: SocketAddrV4,
+    dht_port: u16,
+    scope: NetScope,
+) -> Result<()> {
     if external.port() == 0 || external.port() == dht_port {
         return Err(Error::Invalid("DHT_MESH_PORT_REFUSED"));
     }
-    if !unicast(external, scope) {
+    if !scoped_target(external, scope) {
         return Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"));
     }
     match public {
         None => Err(Error::Invalid("DHT_WAN_UNKNOWN")),
         Some(public) if public.ip() != external.ip() => Err(Error::Invalid("DHT_WAN_MISMATCH")),
         Some(_) => Ok(()),
+    }
+}
+
+fn scoped_target(address: SocketAddrV4, scope: NetScope) -> bool {
+    if scope == NetScope::ControlledPublic {
+        public_target(address)
+    } else {
+        unicast(address, scope)
     }
 }
 
@@ -391,4 +508,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod native_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn public_results_and_announces_keep_separate_gates() {
+        let public: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
+        let private: SocketAddrV4 = "10.231.0.2:47900".parse().unwrap();
+        assert!(scoped_target(public, NetScope::ControlledPublic));
+        assert!(!scoped_target(private, NetScope::ControlledPublic));
+        assert!(verify_announce(Some(public), public, 6881, NetScope::ControlledPublic).is_err());
+        assert!(verify_announce_tuple(None, public, 6881, NetScope::ControlledPublic).is_err());
+        assert!(
+            verify_announce_tuple(Some(public), public, 6881, NetScope::ControlledPublic).is_ok()
+        );
+        let backend = DhtBackend {
+            state: Mutex::new(State::Closed),
+            active: Mutex::new(()),
+            scope: NetScope::ControlledPublic,
+            local: "11.0.0.1:6881".parse().unwrap(),
+            native_status: None,
+            lookup_pause: Mutex::new(None),
+            lookup_observation: Mutex::new(None),
+        };
+        assert!(matches!(
+            backend.announce_guarded([0; 20], public, None),
+            Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"))
+        ));
+    }
 }
