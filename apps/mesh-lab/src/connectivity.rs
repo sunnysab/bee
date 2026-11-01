@@ -35,6 +35,10 @@ pub mod fuzzing {
 }
 
 #[cfg(feature = "connectivity-dht")]
+mod profile;
+#[cfg(feature = "connectivity-dht")]
+pub use profile::NetworkProfile;
+#[cfg(feature = "connectivity-dht")]
 pub mod dht;
 #[cfg(all(test, feature = "connectivity-dht"))]
 mod dht_tests;

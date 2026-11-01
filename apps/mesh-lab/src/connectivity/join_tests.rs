@@ -17,6 +17,8 @@ mod automatic_join_tests;
 ))]
 #[path = "perf_tests.rs"]
 mod perf;
+#[path = "profile_tests.rs"]
+mod profile_tests;
 #[path = "seed_tests.rs"]
 mod protected_seeds;
 use crate::{

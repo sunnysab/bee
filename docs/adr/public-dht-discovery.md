@@ -2,7 +2,7 @@
 
 > **后续实施更新：**用户已批准的 PM-03 最小诊断接口已在 `dec62b8e` 实现并完成相关验证，见[本阶段证据](../evidence/connectivity/pm03-diagnostics/001/README.md)。下方 `d0c9ec17`、1126/0/29 和 970/0/13 仍是上次完整回归基线，不是最新实施源码的全量结果；本阶段不再等待 SDK 接口决定，原完整目标仍为 PARTIAL / NOT_COMPLETE。
 
-> **当前状态：PARTIAL / NOT_COMPLETE，禁止公网部署。** `4d57c5cc`已真实补齐私有DHT多候选生产链、退避/TTL/冷却、同次查询零端口及RFC1918过滤，完整回归1157/0/33ignored与default972/0/13。当前公共入口仍lab-only；本地alias到受保护凭据也没有完整宿主解析。见[最终门禁](../evidence/connectivity/final-gate.md)、[补证](../evidence/connectivity/private-dht-batch/001/README.md)及[原合同复核/待决定方案](../evidence/connectivity/private-dht-batch/002-contract-review/README.md)。现有Native/SDK冻结权限不因该方案自动放宽；alias仍按下文旧显示契约，修订待决定。017/018/019及正文各阶段源码、状态与待办均为历史，不覆盖此处当前结论。
+> **当前状态：PARTIAL / NOT_COMPLETE，禁止公网部署。** `4d57c5cc`已真实补齐私有DHT多候选生产链、退避/TTL/冷却、同次查询零端口及RFC1918过滤，完整回归1157/0/33ignored与default972/0/13。当前公共入口仍lab-only；本工作树的程序化 `NetworkProfile::select → start` 已实现本地alias精确选择与受保护资料启动，父实测4/0、Clippy通过，尚待合流及新的完整回归。见[最终门禁](../evidence/connectivity/final-gate.md)、[补证](../evidence/connectivity/private-dht-batch/001/README.md)及[原合同复核/待决定方案](../evidence/connectivity/private-dht-batch/002-contract-review/README.md)。现有Native/SDK权限不会因alias选择自动放宽；alias当前采用下文明确修订的本地选择器契约，旧显示-only陈述仅为历史。017/018/019及正文各阶段源码、状态与待办均为历史，不覆盖此处当前结论。
 >
 > **当前公告契约：**在 feature、实验 scope 等既有门闩内，公告资格是本地 `announce` opt-in ∩ 显式 `allow_unverified_announce` ∩ 当前成员资格 ∩（managed 时健康的 M8 已提交视图及 `Announce` 权限）∩ 实际 Mesh UDP socket 的映射 ∩ DHT 出口 IPv4 与映射外网 IPv4 吻合 ∩ 映射新鲜期限 ∩ 当前 generation/permit epoch ∩ 有效且 revision 匹配的 live binding；公告使用 `Some(external_mesh_port)`。`reachable` 不参与公告许可，`Unknown` 也可能公告。`Verified` 只表示本地 socket 收到已认证的对端入站，LAN 直拨也满足；没有外网见证不能声称 external tuple 已验证或公网可达。远端地址仍是不可信提示，须经 Cookie、成员/ACL、Noise 和 READY，不能凭公告授身份或权限。本说明纠正文档语义，不表示新增验证代码。
 >
@@ -122,7 +122,9 @@ Status: D0 CONTRACTS FROZEN（scoped，仅契约与本阶段；`FREEZE_D0_CONTRA
 
 本地显式可选入口是 `connectivity::DiscoverySeeds::{create, load}` 和
 `Node::enable_discovery_with_seeds(seeds, config, runtime, wall, now)`。
-`NetworkName` 只作宿主自己的显示别名，不参与绑定、派生、授权或文件定位。
+此前 `NetworkName` 仅用于显示、不参与文件定位的约束，是为防止名称充当网络身份、授权或秘密派生输入。现修订为：可信宿主可用本地 alias 精确选择操作员预置的完整保护记录；alias 仍不参与网络 ID 或密钥派生、授权、路径拼接，也不作为日志或指标标签。选择不从 DHT 接受记录，也不扫描目录。
+
+Linux 的 `connectivity-dht` feature 提供 `connectivity::NetworkProfile::select(alias, profiles)` 与选中记录的 `start(runtime, wall, now)`：宿主显式提供 identity、ticket、固定 authorities、sequence、绑定地址、实验 scope、Limits、discovery 配置及 MST1 路径。集合至多 16 条，alias 最长 128 字节，仅接受 ASCII 字母、数字、点、下划线和连字符，大小写精确匹配；空、非法、重复或未知值拒绝。`start` 在 poll 外复用受保护身份与票据读取、票据验证、MST1 加载及现有成员绑定和 discovery 启动；`Config.seeds` 被 MST1 覆盖而不是合并。MDS1 仍由 worker 异步读取，坏或缺失记录可能在返回成功后报告 `DISCOVERY_SECRET_MISSING`；成功仅表示 Node 和 worker 已提交，不表示查询或 JOIN 完成。宿主须继续 poll、处理诊断并等待 stop/cleanup；journal 与逐票据持久化可能部分成功，不承诺跨票据事务。此 API 只走原 lab scope，不提供 Native 入口或失败回退，也不改变公网禁令。
 这里提供宿主 Rust API，不新增 CLI、运行时或常驻读取任务，也不自动扫描配置目录。
 
 ### 格式与文件边界
