@@ -43,6 +43,12 @@ pub enum Purpose {
 /// `recv` must reject truncated datagrams, and return at most the supplied buffer length.
 /// `connect` must not transmit data. No operation may silently replace or rebind the socket.
 pub trait Datagram: std::fmt::Debug + Send + Sync {
+    /// Stable local provenance metadata in this factory's private domain, not a secret,
+    /// authorization, or wire value. The default `None` provides no origin validation.
+    fn mapping_scope(&self) -> Option<u64> {
+        None
+    }
+
     /// Actual local socket address.
     fn local_addr(&self) -> io::Result<SocketAddr>;
     /// Connect to the checked peer without sending.
@@ -92,6 +98,22 @@ pub trait Factory: std::fmt::Debug + Send + Sync {
     /// Create a socket for precisely this binding, protocol and purpose.
     fn datagram(&self, binding: &GatewayBinding, protocol: Protocol, purpose: Purpose)
         -> io::Result<Box<dyn Datagram>>;
+
+    /// Create a datagram with optional mapping provenance.
+    ///
+    /// The legacy default ignores `scope` and performs no origin validation; it is not a
+    /// secure fallback. A host enforcing provenance must override this method, reject missing
+    /// cleanup scopes and reject scopes supplied for live requests. Wrappers must forward this
+    /// method and `Datagram::mapping_scope` to preserve provenance.
+    fn datagram_scoped(
+        &self,
+        binding: &GatewayBinding,
+        protocol: Protocol,
+        purpose: Purpose,
+        _scope: Option<u64>,
+    ) -> io::Result<Box<dyn Datagram>> {
+        self.datagram(binding, protocol, purpose)
+    }
 
     /// Execute one HTTP request without fallback; dropping the future cancels its I/O.
     fn http<'a>(

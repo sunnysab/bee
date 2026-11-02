@@ -1,5 +1,11 @@
 # igd-next 补丁说明
 
+## 增量：受控数据报的可选来源标签
+
+`Datagram::mapping_scope` 和 `Factory::datagram_scoped` 提供 factory 私域内稳定的本地 provenance 标签；标签不是秘密、权限或 wire 内容。默认 getter 返回 `None`，默认 scoped 构造忽略标签并委托旧方法，不提供来源校验，也不是安全 fallback。需要保留标签的包装器必须同时转发 scoped 构造和 getter。Native 必须自行覆写并核验，不可仅凭标签授权。
+
+本增量仅为 SDK plumbing。父代理已执行 IGD all-feature 55 单元与 3 文档、SDK 98 单元通过，另 2 SDK ignored 未执行；SDK/IGD Clippy、最小 feature、Windows GNU SDK 编译及 workspace 构建/Clippy 通过，独立源码审查限定本 SDK plumbing 为 ACCEPT，不关闭 Native FD 草案的 BLOCK。未开放 Native，未证明真实网关清理，也不把 SDK 编译当 Windows App/runtime 通过。UPnP 来源处理后续审查，取消时 provisional lease 残留未解决。
+
 本目录是 crates.io 上 `igd-next 0.18.0` 的 vendored 副本，包含下述绑定补丁及后续增量。
 
 ## 来源与许可

@@ -51,6 +51,7 @@ pub struct Mapping {
     /// Trusted egress the mapping was created through, `None` for the default route.
     binding: Option<GatewayBinding>,
     io_factory: Option<std::sync::Arc<dyn igd_next::aio::controlled::Factory>>,
+    mapping_scope: Option<u64>,
 }
 
 #[allow(missing_docs)]
@@ -266,6 +267,7 @@ impl Mapping {
                     gateway,
                     binding: binding.cloned(),
                     io_factory: guard.and_then(|g| g.io()).cloned(),
+                    mapping_scope: socket.mapping_scope(),
                 })
             }
             protocol::OpcodeData::Announce => Err(e!(Error::InvalidAnnounce)),
@@ -282,6 +284,7 @@ impl Mapping {
             external_port,
             binding: owned_binding,
             io_factory,
+            mapping_scope,
             ..
         } = self;
 
@@ -295,7 +298,7 @@ impl Mapping {
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
-        let socket = binding::request_udp(
+        let socket = binding::request_udp_scoped(
             binding,
             local_ip,
             io_factory.as_deref(),
@@ -305,6 +308,7 @@ impl Mapping {
                 external_port: external_port.get(),
                 nonce: Some(nonce),
             },
+            mapping_scope,
         )?;
         socket.connect((gateway, protocol::SERVER_PORT).into())?;
 
@@ -428,6 +432,7 @@ pub(crate) mod test_support {
             nonce,
             binding,
             io_factory: None,
+            mapping_scope: None,
         }
     }
 }

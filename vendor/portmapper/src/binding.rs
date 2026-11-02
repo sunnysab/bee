@@ -18,6 +18,13 @@ pub(crate) enum RequestSocket {
 }
 
 impl RequestSocket {
+    pub(crate) fn mapping_scope(&self) -> Option<u64> {
+        match self {
+            Self::Default(_) => None,
+            Self::Controlled(socket) => socket.mapping_scope(),
+        }
+    }
+
     pub(crate) fn connect(&self, target: std::net::SocketAddr) -> io::Result<()> {
         match self {
             Self::Default(socket) => socket.connect(target),
@@ -61,6 +68,17 @@ pub(crate) fn request_udp(
     protocol: Protocol,
     purpose: Purpose,
 ) -> io::Result<RequestSocket> {
+    request_udp_scoped(binding, local_ip, factory, protocol, purpose, None)
+}
+
+pub(crate) fn request_udp_scoped(
+    binding: Option<&GatewayBinding>,
+    local_ip: Ipv4Addr,
+    factory: Option<&dyn Factory>,
+    protocol: Protocol,
+    purpose: Purpose,
+    scope: Option<u64>,
+) -> io::Result<RequestSocket> {
     match factory {
         Some(factory) => {
             let binding = binding.ok_or_else(|| {
@@ -75,7 +93,7 @@ pub(crate) fn request_udp(
                     "request does not match the gateway binding",
                 ));
             }
-            let socket = factory.datagram(binding, protocol, purpose)?;
+            let socket = factory.datagram_scoped(binding, protocol, purpose, scope)?;
             if socket.local_addr()?.ip() != std::net::IpAddr::V4(local_ip) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

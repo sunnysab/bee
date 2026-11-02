@@ -618,6 +618,510 @@ async fn service_withdraws_nat_pmp_renewal_after_address_failure_even_if_cleanup
 }
 
 #[derive(Debug)]
+struct ScopeFactory {
+    inner: LoopbackFactory,
+    next: std::sync::atomic::AtomicU64,
+    requests: Mutex<Vec<(Purpose, Option<u64>)>>,
+}
+
+#[derive(Debug)]
+struct ScopeDatagram {
+    inner: Box<dyn Datagram>,
+    scope: Option<u64>,
+}
+
+impl Datagram for ScopeDatagram {
+    fn mapping_scope(&self) -> Option<u64> {
+        self.scope
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn connect(&self, target: SocketAddr) -> io::Result<()> {
+        self.inner.connect(target)
+    }
+    fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
+        self.inner.send(bytes)
+    }
+    fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
+        self.inner.recv(bytes)
+    }
+}
+
+impl Factory for ScopeFactory {
+    fn datagram(
+        &self,
+        binding: &GatewayBinding,
+        protocol: IoProtocol,
+        purpose: Purpose,
+    ) -> io::Result<Box<dyn Datagram>> {
+        self.datagram_scoped(binding, protocol, purpose, None)
+    }
+    fn datagram_scoped(
+        &self,
+        binding: &GatewayBinding,
+        protocol: IoProtocol,
+        purpose: Purpose,
+        scope: Option<u64>,
+    ) -> io::Result<Box<dyn Datagram>> {
+        self.requests.lock().unwrap().push((purpose, scope));
+        let socket_scope = if purpose == Purpose::Live {
+            Some(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        } else {
+            None
+        };
+        Ok(Box::new(ScopeDatagram {
+            inner: self.inner.datagram(binding, protocol, purpose)?,
+            scope: socket_scope,
+        }))
+    }
+}
+
+fn scope_factory(bound: GatewayBinding, protocol: IoProtocol) -> Arc<ScopeFactory> {
+    Arc::new(ScopeFactory {
+        inner: LoopbackFactory {
+            expected: bound,
+            protocol,
+            purposes: Mutex::new(Vec::new()),
+        },
+        next: std::sync::atomic::AtomicU64::new(1),
+        requests: Mutex::new(Vec::new()),
+    })
+}
+
+#[tokio::test]
+async fn mapping_scopes_follow_request_sockets_and_owned_cleanup() {
+    for (index, protocol) in [IoProtocol::Pcp, IoProtocol::NatPmp]
+        .into_iter()
+        .enumerate()
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let gateway = Ipv4Addr::new(127, 0, 6, 1 + index as u8 * 2);
+            let local = Ipv4Addr::new(127, 0, 6, 2 + index as u8 * 2);
+            let bound = bound_lo(local, gateway);
+            let server = stub(gateway).await;
+            let factory = scope_factory(bound.clone(), protocol);
+            let guard = RequestGuard::new(|| Ok(())).with_io(factory.clone());
+            let server_task = tokio::spawn(async move {
+                let mut buf = [0u8; 128];
+                let mut nonce = [0; 12];
+                for step in 0..if protocol == IoProtocol::Pcp { 4 } else { 5 } {
+                    let (n, peer) = next_request(&server, &mut buf).await;
+                    if protocol == IoProtocol::Pcp {
+                        assert_eq!(n, 60);
+                        if step == 0 {
+                            nonce.copy_from_slice(&buf[24..36]);
+                        }
+                        assert_eq!(&buf[24..36], &nonce);
+                        if step >= 2 {
+                            assert_eq!(&buf[4..8], &[0; 4]);
+                            continue;
+                        }
+                        let mut response = [0u8; 60];
+                        response[0] = 2;
+                        response[1] = 0x81;
+                        response[4..8].copy_from_slice(&7200u32.to_be_bytes());
+                        response[24..60].copy_from_slice(&buf[24..60]);
+                        response[42..44].copy_from_slice(&42501u16.to_be_bytes());
+                        response[44..60]
+                            .copy_from_slice(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+                        server.send_to(&response, peer).await.unwrap();
+                    } else {
+                        assert_eq!(n, 12);
+                        if step == 2 || step == 3 {
+                            assert_eq!(&buf[6..12], &[0; 6]);
+                            continue;
+                        }
+                        server
+                            .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+                            .await
+                            .unwrap();
+                        let (n, query_peer) = next_request(&server, &mut buf).await;
+                        assert_eq!(query_peer, peer);
+                        assert_eq!(&buf[..n], &[0, 0]);
+                        if step == 4 {
+                            server.send_to(&[0], peer).await.unwrap();
+                            let (n, _) = next_request(&server, &mut buf).await;
+                            assert_eq!(n, 12);
+                            assert_eq!(&buf[6..12], &[0; 6]);
+                        } else {
+                            server
+                                .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            if protocol == IoProtocol::Pcp {
+                let first = pcp::Mapping::new(
+                    Protocol::Udp,
+                    local,
+                    NonZeroU16::new(4000).unwrap(),
+                    gateway,
+                    None,
+                    Some(&bound),
+                    Some(&guard),
+                )
+                .await
+                .unwrap();
+                let old = first.clone();
+                let renewed = first.renew(Some(&bound), Some(&guard)).await.unwrap();
+                old.release(Some(&bound)).await.unwrap();
+                renewed.release(Some(&bound)).await.unwrap();
+            } else {
+                let first = nat_pmp::Mapping::new(
+                    Protocol::Udp,
+                    local,
+                    NonZeroU16::new(4000).unwrap(),
+                    gateway,
+                    None,
+                    Some(&bound),
+                    Some(&guard),
+                )
+                .await
+                .unwrap();
+                let old = first.clone();
+                let renewed = first.renew(Some(&bound), Some(&guard)).await.unwrap();
+                old.release(Some(&bound)).await.unwrap();
+                renewed.release(Some(&bound)).await.unwrap();
+                assert!(first.renew(Some(&bound), Some(&guard)).await.is_err());
+            }
+            server_task.await.unwrap();
+            let requests = factory.requests.lock().unwrap();
+            assert_eq!(requests[0], (Purpose::Live, None));
+            assert_eq!(requests[1], (Purpose::Live, None));
+            assert!(matches!(requests[2], (Purpose::Cleanup { .. }, Some(1))));
+            assert!(matches!(requests[3], (Purpose::Cleanup { .. }, Some(2))));
+            if protocol == IoProtocol::NatPmp {
+                assert_eq!(requests[4], (Purpose::Live, None));
+                assert!(matches!(requests[5], (Purpose::Cleanup { .. }, Some(3))));
+                assert_eq!(requests.len(), 6);
+            } else {
+                assert_eq!(requests.len(), 4);
+            }
+        })
+        .await
+        .expect("the scope scenario finishes in time");
+    }
+}
+
+#[tokio::test]
+async fn cancel_renewal_passes_old_scope_even_for_same_external_port() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let gateway = Ipv4Addr::new(127, 0, 6, 5);
+        let local = Ipv4Addr::new(127, 0, 6, 6);
+        let bound = bound_lo(local, gateway);
+        let server = stub(gateway).await;
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _, _) = Service::new(
+            Config {
+                enable_upnp: false,
+                enable_pcp: false,
+                enable_nat_pmp: true,
+                protocol: Protocol::Udp,
+            },
+            Some(Arc::new(bound)),
+            rx,
+            None,
+            None,
+            Default::default(),
+        );
+        service.io_factory = Some(factory.clone());
+        // The binding watch is a test fixture, not native authority.
+        service.binding_tx.send_modify(|state| state.valid = true);
+        service.local_port = NonZeroU16::new(4000);
+        service.full_probe.last_nat_pmp = Some(Instant::now());
+        service.get_mapping(None);
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        server
+            .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+            .await
+            .unwrap();
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(&buf[..n], &[0, 0]);
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+            .await
+            .unwrap();
+        let task = service.mapping_task.take().unwrap();
+        service.on_mapping_result(task.await).await;
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        server
+            .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+            .await
+            .unwrap();
+        let (n, address_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(peer, address_peer);
+        assert_eq!(&buf[..n], &[0, 0]);
+        assert!(!service.mapping_task.as_ref().unwrap().is_finished());
+        service.update_local_port(None).await;
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
+        {
+            let requests = factory.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0], (Purpose::Live, None));
+            assert_eq!(requests[1], (Purpose::Live, None));
+            assert_eq!(
+                requests[2],
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42501,
+                        nonce: None
+                    },
+                    Some(1)
+                )
+            );
+            assert_eq!(factory.next.load(std::sync::atomic::Ordering::Relaxed), 3);
+        }
+        service.shutdown().await;
+    })
+    .await
+    .expect("the cancellation scenario finishes in time");
+}
+
+#[tokio::test]
+async fn default_socket_and_legacy_factory_have_no_scope() {
+    let default = binding::request_udp(
+        None,
+        Ipv4Addr::LOCALHOST,
+        None,
+        IoProtocol::NatPmp,
+        Purpose::Live,
+    )
+    .unwrap();
+    assert_eq!(default.mapping_scope(), None);
+    let bound = bound_lo(Ipv4Addr::new(127, 0, 6, 8), Ipv4Addr::new(127, 0, 6, 7));
+    let factory = LoopbackFactory {
+        expected: bound.clone(),
+        protocol: IoProtocol::NatPmp,
+        purposes: Mutex::new(Vec::new()),
+    };
+    let purpose: crate::controlled::Purpose = Purpose::Cleanup {
+        internal_port: 4000,
+        external_port: 42501,
+        nonce: None,
+    };
+    let socket = binding::request_udp_scoped(
+        Some(&bound),
+        bound.local_addr,
+        Some(&factory),
+        IoProtocol::NatPmp,
+        purpose,
+        Some(9),
+    )
+    .unwrap();
+    assert_eq!(socket.mapping_scope(), None);
+    assert_eq!(*factory.purposes.lock().unwrap(), vec![purpose]);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TraceEvent {
+    Send(IoProtocol, Purpose, Vec<u8>),
+    Recv(IoProtocol, Purpose, Vec<u8>),
+}
+
+#[derive(Debug)]
+struct TraceFactory {
+    inner: LoopbackFactory,
+    events: Arc<Mutex<Vec<TraceEvent>>>,
+}
+
+#[derive(Debug)]
+struct TraceDatagram {
+    inner: Box<dyn Datagram>,
+    protocol: IoProtocol,
+    purpose: Purpose,
+    events: Arc<Mutex<Vec<TraceEvent>>>,
+}
+
+impl Factory for TraceFactory {
+    fn datagram(
+        &self,
+        binding: &GatewayBinding,
+        protocol: IoProtocol,
+        purpose: Purpose,
+    ) -> io::Result<Box<dyn Datagram>> {
+        Ok(Box::new(TraceDatagram {
+            inner: self.inner.datagram(binding, protocol, purpose)?,
+            protocol,
+            purpose,
+            events: self.events.clone(),
+        }))
+    }
+}
+
+impl Datagram for TraceDatagram {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn connect(&self, target: SocketAddr) -> io::Result<()> {
+        self.inner.connect(target)
+    }
+
+    fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let n = self.inner.send(bytes).await?;
+            if n == bytes.len() {
+                self.events.lock().unwrap().push(TraceEvent::Send(
+                    self.protocol,
+                    self.purpose,
+                    bytes.to_vec(),
+                ));
+            }
+            Ok(n)
+        })
+    }
+
+    fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let n = self.inner.recv(bytes).await?;
+            self.events.lock().unwrap().push(TraceEvent::Recv(
+                self.protocol,
+                self.purpose,
+                bytes[..n].to_vec(),
+            ));
+            Ok(n)
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelling_pmp_renewal_releases_old_mapping_after_confirmed_map() {
+    for (index, renewed_port) in [42501, 42502].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let gateway = Ipv4Addr::new(127, 0, 5, 1 + index as u8 * 2);
+            let local = Ipv4Addr::new(127, 0, 5, 2 + index as u8 * 2);
+            let bound = bound_lo(local, gateway);
+            let server = stub(gateway).await;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let factory = Arc::new(TraceFactory {
+                inner: LoopbackFactory {
+                    expected: bound.clone(),
+                    protocol: IoProtocol::NatPmp,
+                    purposes: Mutex::new(Vec::new()),
+                },
+                events: events.clone(),
+            });
+            let (_tx, rx) = mpsc::channel(1);
+            let (mut service, address, _) = Service::new(
+                Config {
+                    enable_upnp: false,
+                    enable_pcp: false,
+                    enable_nat_pmp: true,
+                    protocol: Protocol::Udp,
+                },
+                Some(Arc::new(bound)),
+                rx,
+                None,
+                None,
+                Default::default(),
+            );
+            service.io_factory = Some(factory);
+            // This fixture simulates the binding watch; it is not a native host integration.
+            service.binding_tx.send_modify(|state| state.valid = true);
+            service.local_port = NonZeroU16::new(4000);
+            service.full_probe.last_nat_pmp = Some(Instant::now());
+            service.get_mapping(None);
+
+            let mut buf = [0u8; 32];
+            let (n, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+            server
+                .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+                .await
+                .unwrap();
+            let (n, address_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(address_peer, peer);
+            assert_eq!(&buf[..n], &[0, 0]);
+            server
+                .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+                .await
+                .unwrap();
+            let task = service.mapping_task.take().unwrap();
+            service.on_mapping_result(task.await).await;
+            assert_eq!(address.borrow().unwrap().port(), 42501);
+            let (ip, port) = service.current_mapping.external().unwrap();
+            service.renew_mapping(ip, port);
+
+            let (n, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+            assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
+            assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+            let renewal_request = buf[..n].to_vec();
+            let ack = pmp_map_response(4000, renewed_port, 7200);
+            server.send_to(&ack, peer).await.unwrap();
+            let (n, address_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(address_peer, peer);
+            assert_eq!(&buf[..n], &[0, 0]);
+            assert_eq!(service.current_mapping.external().unwrap().1.get(), 42501);
+            assert!(!service.mapping_task.as_ref().unwrap().is_finished());
+
+            // Leave the address query unanswered so cancellation joins the renewal task.
+            service.update_local_port(None).await;
+            assert!(service.mapping_task.is_none());
+            assert!(service.current_mapping.current().is_none());
+            assert!(address.borrow().is_none());
+            let (n, cleanup_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(cleanup_peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+            assert_eq!(&buf[6..12], &[0; 6]);
+            let cleanup = buf[..n].to_vec();
+            {
+                let trace = events.lock().unwrap();
+                assert_eq!(trace.len(), 8);
+                assert_eq!(
+                    trace[4],
+                    TraceEvent::Send(IoProtocol::NatPmp, Purpose::Live, renewal_request)
+                );
+                assert_eq!(
+                    trace[5],
+                    TraceEvent::Recv(IoProtocol::NatPmp, Purpose::Live, ack)
+                );
+                assert_eq!(
+                    trace[6],
+                    TraceEvent::Send(IoProtocol::NatPmp, Purpose::Live, vec![0, 0])
+                );
+                assert_eq!(
+                    trace[7],
+                    TraceEvent::Send(
+                        IoProtocol::NatPmp,
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: 42501,
+                            nonce: None
+                        },
+                        cleanup,
+                    )
+                );
+            }
+            service.shutdown().await;
+            assert!(server.try_recv_from(&mut buf).is_err());
+        })
+        .await
+        .expect("the complete cancellation scenario finishes in time");
+    }
+}
+
+#[derive(Debug)]
 struct BadSocket {
     oversized: bool,
 }

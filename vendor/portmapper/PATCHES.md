@@ -1,5 +1,11 @@
 # portmapper 补丁说明
 
+## 增量：PCP/NAT-PMP cleanup 来源标签
+
+PCP 与 NAT-PMP 在 MAP 响应验证后保存实际请求 socket 的可选 scope，续租使用新 socket 的值，clone 保留旧值；release 向原 factory 传回被释放 mapping 的值。PMP 在地址查询之前保存，查询失败时 owned cleanup 因此携带新值。默认 socket 与旧 factory 使用 `None`；旧 factory 的默认 scoped 方法忽略 scope，不做来源校验。标签不是权限或 wire 身份，需要 Native 独立检查；包装器须同时转发 scoped 构造和 getter。
+
+新增 loopback 回归源码覆盖新旧 scope、PCP nonce、PMP 地址失败及同端口取消，属于 SDK plumbing 而非 Native FD authority。此前取消诊断 1 通过、SDK 95 通过/2 忽略是增量前基线。本增量父代理已执行 SDK 98 通过/0 失败/2 忽略、IGD all-feature 55 单元及 3 文档通过，SDK/IGD Clippy、最小 feature、Windows GNU SDK 编译和 workspace 构建/Clippy 通过；独立源码审查限定本 SDK plumbing 为 ACCEPT，不关闭 Native FD 草案的 BLOCK。子场景和重复不累加，两个 ignored 未在本增量显式执行。Native 未开放，UPnP 后审；取消时已确认的 provisional lease 仍可能遗留，不能宣称远端清零。
+
 ## 显式 lo alias 的受检 binding
 
 SDK monitor 对显式 `lo` binding 新增非 127 IPv4 alias 路径：local 和 gateway 都须是该接口实际持有的精确地址；混合 127 与非 127 地址不接受。原双 127 地址仍按既有 loopback 前缀规则匹配，不要求 gateway 是单独配置的地址。两种 lo 路径都须在同一 netlink 校验轮次证明内核 `lo` 的接口索引、名称、UP、LOOPBACK 和链路类型，以及 local/gateway 两次精确 local route；规则 dump、事件代次和非 lo 默认路由验证保留。校验轮次共享 1 秒、64 KiB 和 128 条消息上限。
