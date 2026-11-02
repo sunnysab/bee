@@ -637,6 +637,38 @@ fn mapped(
     (node, local, answer)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_wake_mechanism_discards_only_the_suspended_watch() {
+    // This exercises the private control mechanism on a Lab client, not Native authority or FD IO.
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    let state = node.port_mapping.as_mut().unwrap();
+    state.suspend();
+    let generation = state.generation;
+    state.suspend();
+    assert_eq!(
+        state.generation, generation,
+        "repeat suspension is not a new transition"
+    );
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    assert!(state.info.has_changed().unwrap());
+    state.wake_native_client();
+    assert!(state.published);
+    assert!(
+        !state.info.has_changed().unwrap(),
+        "old watch was discarded before wake"
+    );
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    state.wake_native_client();
+    assert!(
+        state.info.has_changed().unwrap(),
+        "a later watch must remain unread"
+    );
+    runtime.block_on(node.disable_port_mapping()).unwrap();
+}
+
 #[test]
 fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
     let runtime = test_runtime();

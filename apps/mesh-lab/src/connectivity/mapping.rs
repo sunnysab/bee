@@ -247,8 +247,8 @@ impl PortMapping {
         }
     }
 
-    /// Withdraws the publication of this generation without giving up a lease a confirmed policy
-    /// already produced; a later confirmed allow may publish again under the next generation.
+    /// Withdraws publication. Lab keeps its lease; Native retains its client for cleanup and
+    /// requires a fresh RPC under the next authorized generation.
     fn suspend(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(factory) = &self.native {
@@ -268,8 +268,35 @@ impl PortMapping {
         }
         self.published = false;
         self.observation = None;
-        self.advance();
         self.discard();
+        self.advance();
+        #[cfg(target_os = "linux")]
+        if self.native.is_some()
+            && !self.disabled
+            && let Some(client) = &self.client
+        {
+            client.deactivate();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wake_native_client(&mut self) {
+        let valid = self
+            .client
+            .as_ref()
+            .expect("owned client")
+            .binding_state()
+            .valid;
+        if !self.published || !valid {
+            if !self.published {
+                self.discard();
+                self.published = true;
+            }
+            self.client
+                .as_ref()
+                .expect("owned client")
+                .update_local_port(NonZeroU16::new(self.local.port()).expect("bound port"));
+        }
     }
 
     /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
@@ -374,6 +401,12 @@ impl PortMapping {
     ) -> MappingFailureCounts {
         if !self.binding_current() {
             self.observation = None;
+            #[cfg(target_os = "linux")]
+            if self.native.is_some() && self.published {
+                self.observation_owner = None;
+                self.rebaseline_sdk_metrics();
+                return MappingFailureCounts::default();
+            }
             self.discard();
             return MappingFailureCounts::default();
         }
@@ -769,9 +802,10 @@ impl Node {
 
     /// Per-tick re-read: authority, the original tuple, TCP-only mode and the observation's own
     /// deadline. A lost authority withdraws the local observation and the publication of this
-    /// generation before the backend is released; an ordinary durable commit in flight only suspends
-    /// publication and keeps the lease a confirmed policy already owns, and an answer that arrives
-    /// while nothing may be published is dropped instead of being republished on resume. An expired
+    /// generation before the backend is released; an ordinary durable commit in flight suspends
+    /// publication. Lab keeps its lease, while Native requests cleanup and needs a fresh RPC after
+    /// confirmation. An answer that arrives while nothing may be published is dropped instead of
+    /// being republished on resume. An expired
     /// observation is withdrawn with its generation while the slot, its client and every Session stay
     /// as they are: this is a local revalidation bound, not a gateway lease revocation. No Session,
     /// Counter, Path or Label is touched, nothing is awaited and no mapping IO happens here.
@@ -813,6 +847,29 @@ impl Node {
             self.port_mapping_stop();
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(factory) = self
+            .port_mapping
+            .as_ref()
+            .and_then(|state| state.native.clone())
+            && let Ok(Policy::Allow { member_expires }) = self.port_mapping_policy(now)
+        {
+            let confirmation = self.native_member_fence(now, 0).and_then(|member| {
+                let view = self
+                    .management_view
+                    .as_ref()
+                    .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+                factory.confirm_member(member, view).map_err(Error::from)
+            });
+            if confirmation.is_err() {
+                self.port_mapping_stop();
+                return;
+            }
+            let state = self.port_mapping.as_mut().expect("checked");
+            state.confirmed = Some(member_expires);
+            state.wake_native_client();
+        }
+        let state = self.port_mapping.as_ref().expect("checked");
         let kernel = state.client.as_ref().expect("owned client").binding_state();
         if kernel.revision != state.binding_revision {
             // The trusted egress behind this slot moved: the old binding revision cannot be reused.
@@ -866,24 +923,6 @@ impl Node {
         }
         match self.port_mapping_policy(now) {
             Ok(Policy::Allow { member_expires }) => {
-                #[cfg(target_os = "linux")]
-                if let Some(factory) = self
-                    .port_mapping
-                    .as_ref()
-                    .and_then(|state| state.native.clone())
-                {
-                    let confirmed = self.native_member_fence(now, 0).and_then(|member| {
-                        let view = self
-                            .management_view
-                            .as_ref()
-                            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
-                        factory.confirm_member(member, view).map_err(Error::from)
-                    });
-                    if confirmed.is_err() {
-                        self.port_mapping_stop();
-                        return;
-                    }
-                }
                 let counts = {
                     let state = self.port_mapping.as_mut().expect("checked");
                     state.confirmed = Some(member_expires);
@@ -909,8 +948,8 @@ impl Node {
                 }
             }
             // Nothing is confirmed right now, so no observation and no publication survives. The
-            // lease stays with the backend only while the previous allow still covers this
-            // window; nothing here is authorized by the unconfirmed candidate itself.
+            // Lab keeps its lease while the previous allow covers this window; Native asks the
+            // SDK to clean up, retaining the client. The candidate itself authorizes nothing.
             Ok(Policy::Pending { wall }) => {
                 if confirmed.is_some_and(|expires| wall < expires) {
                     #[cfg(feature = "connectivity-dht")]
