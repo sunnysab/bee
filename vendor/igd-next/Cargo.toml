@@ -27,7 +27,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Internet Gateway Protocol client"
-homepage = "https://github.com/dariusc93/rust-igd"
 readme = "README.md"
 keywords = [
     "igd",

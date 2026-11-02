@@ -34,7 +34,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Simple, robust, BitTorrent's Mainline DHT implementation"
-homepage = "https://github.com/pubky/mainline"
 readme = "README.md"
 keywords = [
     "bittorrent",
