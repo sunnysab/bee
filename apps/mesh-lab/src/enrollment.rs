@@ -242,13 +242,16 @@ impl Node {
         let (changed, active) = match admission {
             Ok(result) => result,
             Err(error) => {
-                #[cfg(feature = "connectivity-dht")]
+                #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
                 if self
                     .enrollment
                     .as_ref()
                     .is_some_and(|state| state.authorization.ensure_healthy().is_err())
                 {
+                    #[cfg(feature = "connectivity-dht")]
                     self.withdraw_native_discovery();
+                    #[cfg(feature = "connectivity-mapping")]
+                    self.port_mapping_stop_native();
                 }
                 return Err(error);
             }

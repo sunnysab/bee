@@ -896,6 +896,13 @@ impl Node {
         self.port_mapping_polled_at.max(view)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn port_mapping_stop_native(&mut self) {
+        if self.native.is_some() {
+            self.port_mapping_stop();
+        }
+    }
+
     /// Withdraws the publication of this generation, then asks the backend to release the mapping.
     /// The slot stays disabled, so a later allow cannot revive it.
     fn port_mapping_stop(&mut self) {

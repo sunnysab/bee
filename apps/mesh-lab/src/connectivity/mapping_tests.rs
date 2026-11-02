@@ -921,6 +921,30 @@ fn sdk_mapping_deltas_are_discarded_when_the_slot_stops() {
     assert!(node.port_mapping.is_none());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_stop_leaves_lab_mapping_unchanged() {
+    let runtime = test_runtime();
+    let (mut node, local, answer) = mapped(&runtime);
+    let external = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_000);
+    announced(&answer, local, external, Some(Duration::from_secs(10)));
+    node.poll(WALL, 0).expect("poll");
+    let before = node.port_mapping_observation().expect("published");
+
+    node.port_mapping_stop_native();
+
+    let state = node.port_mapping.as_ref().expect("still owned");
+    assert!(state.published && !state.disabled);
+    assert_eq!(state.generation, before.generation);
+    let after = node.port_mapping_observation().expect("still published");
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.external, before.external);
+    assert_eq!(after.validation_deadline_ms, before.validation_deadline_ms);
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("stopped");
+}
+
 #[test]
 fn an_unknown_lease_expires_at_its_bound_and_a_poll_never_revives_it() {
     let runtime = test_runtime();
