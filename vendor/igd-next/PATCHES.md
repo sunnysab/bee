@@ -157,4 +157,4 @@ skip 逻辑。
 
 当前尚未实现受控 SSDP/HTTP。带 factory 的 Tokio gateway search、发现、SSDP send、设备描述/SCPD GET 及 SOAP 在创建 socket 或发送请求前返回 `ErrorKind::Unsupported`，不能悄悄回退默认传输。没有 factory 的原 guard 和普通调用不因本增量改变。IPv6 firewall 的原 guarded 拒绝规则保留。
 
-新增直接入口拒绝及正常绑定发现对照的测试源码。最终源码仅完成编译与 Clippy；用户要求直接放行，豁免追加运行验证与再次实现审查。portmapper 默认多协议恢复的最后修复未实跑，不使用历史测试替代；完整范围见相邻 portmapper 的 `PATCHES.md`。未新增依赖，未实现 Native HostPermit mapping adapter，也未开放公网部署。
+新增直接入口拒绝及正常绑定发现对照的测试源码。首次放行仅做编译和 Clippy，按用户要求豁免追加运行验证；之后用户允许 sudo 自建 Docker 环境，相同产品源码的 all-feature 库测试实际执行 46/0。portmapper 默认多协议恢复也在私有 Docker 网络内验证，新的运行契约验收为 SDK UDP 的 SCOPED_PASS；历史三轮 BLOCK 与首次豁免记录保留，不冒称第四轮实现审查。完整证据见 `docs/evidence/connectivity/controlled-mapping-io/002-docker/`。未新增依赖，未实现 Native HostPermit mapping adapter 或受控 UPnP HTTP，也未开放公网部署。

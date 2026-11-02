@@ -12,7 +12,9 @@ NAT-PMP 的 MAP 响应确认有界租约后先保留 owned mapping；第二次�
 
 ## 默认客户端丢失映射后的探测恢复
 
-默认客户端已有成功映射撤回后，每次有界 retry 都先探测启用的协议；没有可用协议就等待下一退避，不盲目固定 UPnP 或 PCP。成功 probe 才按既有优先级建图，停用或端口变化时取消恢复 probe。此前从未成功映射的默认客户端仍不自动重试。用户明确要求直接放行，本次仅完成最终编译与静态检查，豁免追加网络实测及再次实现审查；新增多协议回归源码未执行，不能将之前结果归为本次通过，原三轮 BLOCK 也不改写为 ACCEPT。
+默认客户端已有成功映射撤回后，每次有界 retry 都先探测启用的协议；没有可用协议就等待下一退避，不盲目固定 UPnP 或 PCP。成功 probe 才按既有优先级建图，停用或端口变化时取消恢复 probe。此前从未成功映射的默认客户端仍不自动重试。
+
+首次放行曾按用户授权豁免运行验证；随后用户允许 sudo 自建 Docker 环境。相同产品源码的 Docker 实测为普通 SDK 85/0（1 ignored）、该 exact 恢复用例额外 1/0，覆盖仅 NAT-PMP、默认三协议、PCP+NAT-PMP 三种配置且 gateway 仅支持 NAT-PMP。新的运行契约验收确认原三项 P2 resolved，当前 SDK UDP 为 SCOPED_PASS；历史三轮 BLOCK 与豁免记录不改写。完整证据见 `docs/evidence/connectivity/controlled-mapping-io/002-docker/`，不扩大为真实 NAT 或 Native mapping 验收。
 
 ## 映射任务成功计数
 
@@ -110,8 +112,8 @@ client.shutdown().await?;                                    // 显式收尾
   `SHUTDOWN_TIMEOUT`(5s)，join 装不进去时调用者 abort 服务任务并返回 `ShutdownTimeout`，不把未完成
   的收尾报成干净成功；release 被截断时日志会写明。
 - 每次映射尝试有 10s 总超时，单次释放有 2s 超时。
-- D1 恢复补丁（本轮尚未运行验证）：仅 bound 客户端自动重试。首次申请、续租、到期重建失败后，在**同一个 Service 任务**内保留一个 timer 槽，不向工作队列追加消息、不 spawn retry loop；250ms 起指数退避，封顶 2s，成功后重置。已有 grant 未到期时沿用原协议/PCP nonce 续租，到期后清除事实并重新探测同一绑定，再申请映射。
-- bound 首次申请与重建先走现有 probe，优先 PCP、PMP、最后真实发现的 UPnP，不再把“UPnP 开关开启”等同于“路由器支持”；普通 `Client::new` / `with_metrics` 仍保留原策略与外部触发语义，不自动重试。
+- D1 历史恢复补丁当时仅为 bound 客户端增加自动重试（该增量交付时尚未运行验证）。当前 bound 行为仍是：首次申请、续租、到期重建失败后，在**同一个 Service 任务**内保留一个 timer 槽，不向工作队列追加消息、不 spawn retry loop；250ms 起指数退避，封顶 2s，成功后重置。已有 grant 未到期时沿用原协议/PCP nonce 续租，到期后清除事实并重新探测同一绑定，再申请映射。
+- bound 首次申请与重建先走现有 probe，优先 PCP、PMP、最后真实发现的 UPnP，不把“UPnP 开关开启”等同于“路由器支持”。普通 `Client::new` / `with_metrics` **首次失败且从未成功发布映射时**仍保留外部触发语义、不自动重试；但成功发布后因不确定租约撤回映射时，会自动有界重探测和恢复。当前默认客户端恢复及 Docker 验证见本文“默认客户端丢失映射后的探测恢复”与 `docs/evidence/connectivity/controlled-mapping-io/002-docker/README.md`。
 - pending retry、未消费的已完成 mapping 结果也算占用单槽，`procure_mapping` 不会覆盖它们或绕过退避。端口变化/停用先清 retry，再取消并 await 旧 mapping/probe；已完成的成功结果仍限时释放。停用前积压的端口更新不能绕过 `Control::Deactivate` 重新申请，只有显式更新把控制状态改回 Run 才恢复。shutdown 的单调 stop 优先于已到期 retry。
 - 绑定仍是不可变的 `GatewayBinding`：重试从不选择另一个默认网关，也不跨 WAN。bound Service 现在持有真实 Linux RTNETLINK 监听与累计 revision fence；绑定不再匹配内核时暂停映射与 retry，同一绑定恢复后才走既有 bounded retry。普通 unbound Client 不创建监听，详见下节。
 
@@ -203,7 +205,7 @@ loopback 地址；需要固定端口 5351 的用例各用不同 loopback IP，�
 - 网关起初不可用、首次映射被拒绝后恢复，无需再次更新端口；其中一例驱动真实 Service retry timer，其他用例直接触发单槽 deadline，避免长 sleep。
 - 续租失败后恢复、到期重建失败后恢复，保留实际返回 external port 与 lease；`CurrentMapping::ready_deadline` 只在测试编译，让现有生命周期事件可立即就绪，不修改生产 timer。
 - 单 pending、退避封顶、重复 procure 不产生第二个 mapping、停用取消 in-flight 与 pending retry、积压工作不能复活停用状态、stop 优先于已就绪 retry。
-- 错误绑定和不可用网关不向另一个 loopback WAN 发包；普通非 bound Client 失败后不自动重试的正控。
+- 错误绑定和不可用网关不向另一个 loopback WAN 发包；普通非 bound Client 从未成功发布映射时，首次失败后不自动重试的正控。
 - 这些是确定性 SDK 回归，不替代真实 miniupnpd 的短租约授权、物理续租/到期与 10 轮重启证据；既有失败证据保持不变。
 
 运行需要 `CAP_NET_RAW`（`SO_BINDTODEVICE`）且只有 `lo` 的网络命名空间：
