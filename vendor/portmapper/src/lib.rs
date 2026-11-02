@@ -116,8 +116,10 @@ mod upnp_tests;
 mod util;
 
 pub use binding::GatewayBinding;
-/// Host-provided transport interfaces for controlled PCP, NAT-PMP and UPnP I/O.
-pub use igd_next::aio::controlled;
+/// Host transports and checked mapping wire views.
+pub mod controlled;
+#[cfg(test)]
+mod controlled_tests;
 pub use mapping::{MappingInfo, MappingProtocol};
 
 /// Wire response decoders exposed for out-of-tree fuzzing only; not a stable API.

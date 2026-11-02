@@ -82,8 +82,17 @@ impl Request {
         }
     }
 
-    #[cfg(test)]
-    /// Decode a map request.
+    pub(crate) fn inspect(buf: &[u8]) -> Option<Self> {
+        match buf {
+            [0, 0] => Some(Self::ExternalAddress),
+            [0, 1, 0, 0, ..] if buf.len() == 12 && (buf[4] != 0 || buf[5] != 0) => {
+                Some(Self::decode_map(buf, MapProtocol::Udp))
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode a map request after its length has been checked.
     fn decode_map(buf: &[u8], proto: MapProtocol) -> Request {
         // buf[2] reserved
         // buf[3] reserved

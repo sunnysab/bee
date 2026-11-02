@@ -1,5 +1,9 @@
 # portmapper 补丁说明
 
+## 受检 PCP/NAT-PMP wire 视图
+
+新增 `controlled::{pcp_request, pcp_response, nat_pmp_request, nat_pmp_response}` 纯数据视图，不创建 socket、不授予权限或证明 owner。原 IGD controlled 类型仍直接重导出，类型 identity 不变。仅接受固定长度的 IPv4-mapped PCP UDP 子集及 NAT-PMP UDP 子集；包括 THIRD_PARTY 在内的 PCP options 即使合法也被新接口拒绝，旧 SDK decoder 行为不变。非成功响应不能产生成功视图，未来适配层仍应将原始响应交给 SDK 原有错误及 fallback 路径。零 lifetime 和外部端口是 wire 值，不自行判定授权或 cleanup 成功。当前新增纯测试已由父代理执行：SDK 全套 91 通过、1 忽略，另在 owned dummy namespace 精确执行恢复用例 1 通过，共 92 个不同测试；新增 3 项是全套子集。SDK Clippy、无默认 feature 检查、Windows GNU SDK 编译及 workspace 构建通过，独立实现审查限定本纯检视接口为 ACCEPT；不代表 Native I/O、Windows App 或整体计划验收。
+
 ## 受控网关 I/O 传输接线
 
 新增 `Client::new_bound_controlled(config, binding, Arc<dyn controlled::Factory>)` 和 `controlled` 模块重导出。PCP、NAT-PMP 与 UPnP 的 probe、创建、续租、重试和 owned release 保留 factory 与 binding，不回退默认 socket；缺少 SSDP 或 HTTP 能力时直接失败。UPnP 复用网关和续租要求 factory 为同一 Arc 且 binding 相同。撤销后的受控 UPnP cleanup 使用原 factory、binding、端口和有期限的 Cleanup 上下文，仅允许有界枚举及匹配 owner 后删除；没有 factory 的释放路径保持原样。宿主必须自行核验实际 FD、目标、字节、期限及可信 owner，factory 和 purpose 均不是授权凭据。
