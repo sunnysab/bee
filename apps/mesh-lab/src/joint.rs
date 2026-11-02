@@ -1211,6 +1211,7 @@ impl Context {
             cleanup_id: self.cleanup_id,
             public_dht: false,
             discovery_peers: false,
+            gateway_mapping: None,
         }
     }
     fn node(

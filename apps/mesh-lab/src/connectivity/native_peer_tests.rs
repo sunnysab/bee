@@ -113,6 +113,7 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             cleanup_id: build.cleanup_id,
             public_dht: which == 0,
             discovery_peers: true,
+            gateway_mapping: None,
         };
         HostPermit::isolated_fixture(spec.clone(), &spec, user, net)
     };

@@ -94,6 +94,7 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
         cleanup_id: build.cleanup_id,
         public_dht: true,
         discovery_peers: false,
+        gateway_mapping: None,
     };
     let host_userns = anchor("BEE_NATIVE_HOST_USERNS")?;
     let host_netns = anchor("BEE_NATIVE_HOST_NETNS")?;

@@ -1743,6 +1743,7 @@ pub(crate) mod native_tests {
             cleanup_id: [6; 16],
             public_dht: false,
             discovery_peers: false,
+            gateway_mapping: None,
         };
         NativePermit::authorize(spec.clone(), &spec).unwrap()
     }

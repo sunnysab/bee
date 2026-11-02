@@ -8,6 +8,9 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod mapping;
+pub use mapping::{GatewayMapping, MappingProtocol};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {
     pub source: [u8; 32],
@@ -84,6 +87,8 @@ pub struct Spec {
     pub public_dht: bool,
     /// Independently authorized dynamic public IPv4 UDP peer metadata.
     pub discovery_peers: bool,
+    /// Independent gateway mapping metadata; not an I/O capability.
+    pub gateway_mapping: Option<GatewayMapping>,
 }
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
@@ -172,6 +177,10 @@ enum Topology {
     Isolated,
     #[cfg(feature = "isolated-kernel-fixture")]
     IsolatedDiscovery,
+    #[cfg(feature = "isolated-kernel-fixture")]
+    IsolatedMapping {
+        discovery: bool,
+    },
 }
 impl Topology {
     fn ip(self, ip: IpAddr) -> bool {
@@ -180,7 +189,9 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => isolated_ip(ip),
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery => isolated_ip(ip) || discovery_ip(ip),
+            Self::IsolatedDiscovery | Self::IsolatedMapping { .. } => {
+                isolated_ip(ip) || discovery_ip(ip)
+            }
         }
     }
     fn socket(self, address: SocketAddr) -> bool {
@@ -189,9 +200,18 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => isolated_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery => {
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
                 self.ip(address.ip())
                     && (mesh_port(address.port()) || (6881..=6883).contains(&address.port()))
+                    && match address {
+                        SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
+                        _ => true,
+                    }
+            }
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedMapping { discovery: false } => {
+                self.ip(address.ip())
+                    && mesh_port(address.port())
                     && match address {
                         SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
                         _ => true,
@@ -201,7 +221,11 @@ impl Topology {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn isolated_for(spec: &Spec) -> Self {
-        if spec.public_dht || spec.discovery_peers {
+        if spec.gateway_mapping.is_some() {
+            Self::IsolatedMapping {
+                discovery: spec.public_dht || spec.discovery_peers,
+            }
+        } else if spec.public_dht || spec.discovery_peers {
             Self::IsolatedDiscovery
         } else {
             Self::Isolated
@@ -216,15 +240,21 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery => {
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
                 discovery_ip(IpAddr::V4(*address.ip())) && (6881..=6883).contains(&address.port())
             }
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedMapping { discovery: false } => false,
         }
     }
     fn discovery_static_target(self, address: SocketAddr) -> bool {
         match self {
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery if discovery_ip(address.ip()) => mesh_port(address.port()),
+            Self::IsolatedDiscovery | Self::IsolatedMapping { .. }
+                if discovery_ip(address.ip()) =>
+            {
+                mesh_port(address.port())
+            }
             _ => true,
         }
     }
@@ -237,14 +267,19 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery => {
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
                 discovery_ip(IpAddr::V4(*address.ip())) && mesh_port(address.port())
             }
+            #[cfg(feature = "isolated-kernel-fixture")]
+            Self::IsolatedMapping { discovery: false } => false,
         }
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn is_isolated(self) -> bool {
-        matches!(self, Self::Isolated | Self::IsolatedDiscovery)
+        matches!(
+            self,
+            Self::Isolated | Self::IsolatedDiscovery | Self::IsolatedMapping { .. }
+        )
     }
     #[cfg(not(feature = "isolated-kernel-fixture"))]
     fn is_isolated(self) -> bool {
@@ -422,6 +457,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             )?;
         }
     }
+    mapping::validate(spec, topology)?;
     require(
         (1..=64).contains(&spec.limits.max_connections)
             && (1..=16_777_216).contains(&spec.limits.max_bytes_per_second)
@@ -463,6 +499,10 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
             })
             && (!spec.public_dht || authority.public_dht)
             && (!spec.discovery_peers || authority.discovery_peers)
+            && mapping::subset(
+                spec.gateway_mapping.as_ref(),
+                authority.gateway_mapping.as_ref(),
+            )
             && spec.limits.max_connections <= authority.limits.max_connections
             && spec.limits.max_bytes_per_second <= authority.limits.max_bytes_per_second
             && spec.limits.control_objects_per_second
@@ -1056,6 +1096,7 @@ mod tests {
             cleanup_id: [8; 16],
             public_dht: false,
             discovery_peers: false,
+            gateway_mapping: None,
         }
     }
     fn mint(s: Spec, a: &Spec) -> Result<NativePermit> {
@@ -2344,6 +2385,7 @@ mod tests {
             cleanup_id: [8; 16],
             public_dht: false,
             discovery_peers: false,
+            gateway_mapping: None,
         }
     }
     #[cfg(feature = "isolated-kernel-fixture")]

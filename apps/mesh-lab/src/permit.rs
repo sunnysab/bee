@@ -1,7 +1,7 @@
 //! Fixed-build native permit loader. This module performs no network I/O.
 use mesh_core::native::{
-    Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, NativePermit, Pins, Protocol,
-    Source, Spec,
+    Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener,
+    MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
 };
 use mesh_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;
@@ -10,11 +10,13 @@ use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 mod discovery;
+#[cfg(test)]
+mod mapping_tests;
 
 const MAX_JSON: usize = 64 * 1024;
 fn require(ok: bool, code: &'static str) -> Result<()> {
@@ -75,6 +77,8 @@ struct RawPermit {
     public_dht: bool,
     #[serde(default)]
     discovery_peers: bool,
+    #[serde(default)]
+    gateway_mapping: Option<RawGatewayMapping>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +107,54 @@ struct RawSubject {
     public_dht: bool,
     #[serde(default)]
     discovery_peers: bool,
+    #[serde(default)]
+    gateway_mapping: Option<RawGatewayMapping>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGatewayMapping {
+    gateway: String,
+    mesh: String,
+    protocols: Vec<RawMappingProtocol>,
+    upnp_http_ports: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+enum RawMappingProtocol {
+    #[serde(rename = "pcp")]
+    Pcp,
+    #[serde(rename = "nat-pmp")]
+    NatPmp,
+    #[serde(rename = "upnp")]
+    Upnp,
+}
+
+impl RawGatewayMapping {
+    fn into_mapping(self) -> Result<GatewayMapping> {
+        let mapping = GatewayMapping {
+            gateway: self
+                .gateway
+                .parse::<Ipv4Addr>()
+                .map_err(|_| Error::Invalid("NATIVE_IP"))?,
+            mesh: self
+                .mesh
+                .parse::<SocketAddrV4>()
+                .map_err(|_| Error::Invalid("NATIVE_SOCKET"))?,
+            protocols: self
+                .protocols
+                .into_iter()
+                .map(|protocol| match protocol {
+                    RawMappingProtocol::Pcp => MappingProtocol::Pcp,
+                    RawMappingProtocol::NatPmp => MappingProtocol::NatPmp,
+                    RawMappingProtocol::Upnp => MappingProtocol::Upnp,
+                })
+                .collect(),
+            upnp_http_ports: self.upnp_http_ports,
+        };
+        mapping.validate_declaration()?;
+        Ok(mapping)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +347,10 @@ impl RawSubject {
             cleanup_id: hex(&self.cleanup_id)?,
             public_dht: self.public_dht,
             discovery_peers: self.discovery_peers,
+            gateway_mapping: self
+                .gateway_mapping
+                .map(RawGatewayMapping::into_mapping)
+                .transpose()?,
         })
     }
 }
@@ -320,6 +376,7 @@ impl RawPermit {
             cleanup_id: self.cleanup_id,
             public_dht: self.public_dht,
             discovery_peers: self.discovery_peers,
+            gateway_mapping: self.gateway_mapping,
         };
         subject.into_spec(
             hex(&self.network_id)?,
@@ -420,6 +477,8 @@ struct RawFixtureAuthorization {
     public_dht: bool,
     #[serde(default)]
     discovery_peers: bool,
+    #[serde(default)]
+    gateway_mapping: Option<RawGatewayMapping>,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -430,6 +489,7 @@ pub(crate) struct FixtureAuthorization {
     pub(crate) cleanup_id: [u8; 16],
     pub(crate) public_dht: bool,
     pub(crate) discovery_peers: bool,
+    pub(crate) gateway_mapping: Option<GatewayMapping>,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -450,6 +510,21 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
             && wall < raw.expires_at,
         "FIXTURE_AUTHORIZATION_WINDOW",
     )?;
+    let gateway_mapping = raw
+        .gateway_mapping
+        .map(RawGatewayMapping::into_mapping)
+        .transpose()?;
+    if let Some(mapping) = &gateway_mapping {
+        require(
+            mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
+                && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
+                && mapping
+                    .upnp_http_ports
+                    .iter()
+                    .all(|port| (49000..=49003).contains(port)),
+            "FIXTURE_MAPPING_DENIED",
+        )?;
+    }
     Ok(FixtureAuthorization {
         pins: expected.pins,
         created_at: raw.created_at,
@@ -457,6 +532,7 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         cleanup_id: hex(&raw.cleanup_id)?,
         public_dht: raw.public_dht,
         discovery_peers: raw.discovery_peers,
+        gateway_mapping,
     })
 }
 
@@ -477,6 +553,16 @@ fn check_fixture_discovery_authority(
     build: &FixtureAuthorization,
 ) -> Result<()> {
     for candidate in [spec, authority] {
+        if let Some(mapping) = &candidate.gateway_mapping {
+            mapping.validate_declaration()?;
+            require(
+                build
+                    .gateway_mapping
+                    .as_ref()
+                    .is_some_and(|parent| mapping.is_subset_of(parent)),
+                "NATIVE_FIXTURE_AUTHORITY_DENIED",
+            )?;
+        }
         require(
             candidate.pins == build.pins
                 && candidate.cleanup_id == build.cleanup_id
@@ -495,8 +581,26 @@ fn check_fixture_discovery_authority(
         spec.created_at >= authority.created_at
             && spec.expires_at <= authority.expires_at
             && (!spec.public_dht || authority.public_dht)
-            && (!spec.discovery_peers || authority.discovery_peers),
+            && (!spec.discovery_peers || authority.discovery_peers)
+            && match (&spec.gateway_mapping, &authority.gateway_mapping) {
+                (None, _) => true,
+                (Some(child), Some(parent)) => child.is_subset_of(parent),
+                (Some(_), None) => false,
+            },
         "NATIVE_FIXTURE_AUTHORITY_DENIED",
+    )
+}
+
+#[cfg(feature = "isolated-kernel-fixture")]
+fn fixture_mapping_ready(
+    spec: &Spec,
+    authority: &Spec,
+    build: &FixtureAuthorization,
+) -> Result<()> {
+    check_fixture_discovery_authority(spec, authority, build)?;
+    require(
+        spec.gateway_mapping.is_none() && authority.gateway_mapping.is_none(),
+        "NATIVE_FIXTURE_MAPPING_NOT_READY",
     )
 }
 
@@ -731,9 +835,11 @@ impl HostPermit {
             || spec.discovery_peers
             || authority.public_dht
             || authority.discovery_peers
+            || spec.gateway_mapping.is_some()
+            || authority.gateway_mapping.is_some()
         {
             let build = fixture_build_authority()?;
-            check_fixture_discovery_authority(&spec, authority, &build)?;
+            fixture_mapping_ready(&spec, authority, &build)?;
             let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
             discovery::routes::check()?;
             fixture
@@ -1090,10 +1196,10 @@ pub(crate) mod tests {
         assert!(node.native.is_some() && node.enrollment.is_none() && node.pending.is_empty());
     }
 
-    fn encode(bytes: &[u8]) -> String {
+    pub(super) fn encode(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
-    fn fixture() -> (Value, Value, NodeId) {
+    pub(super) fn fixture() -> (Value, Value, NodeId) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1131,7 +1237,7 @@ pub(crate) mod tests {
         object.insert("hosts".into(), hosts);
         (permit, authorization, local)
     }
-    fn expected(document: &str) -> Expected<'_> {
+    pub(super) fn expected(document: &str) -> Expected<'_> {
         Expected::from_build_values(
             Some(&encode(&[1; 32])),
             Some(&encode(&[2; 32])),
@@ -1140,7 +1246,7 @@ pub(crate) mod tests {
         )
         .unwrap()
     }
-    fn spec(value: &Value) -> Result<Spec> {
+    pub(super) fn spec(value: &Value) -> Result<Spec> {
         parse::<RawPermit>(value.to_string().as_bytes())?.into_spec()
     }
     fn mint(value: &Value, authority: &Spec) -> Result<NativePermit> {
@@ -1772,6 +1878,7 @@ pub(crate) mod tests {
                 cleanup_id: build.cleanup_id,
                 public_dht: true,
                 discovery_peers: true,
+                gateway_mapping: None,
             };
             if role == 0 {
                 denied.public_dht = false;

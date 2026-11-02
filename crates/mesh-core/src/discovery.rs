@@ -558,6 +558,7 @@ mod tests {
             cleanup_id: [1; 16],
             public_dht: false,
             discovery_peers: role,
+            gateway_mapping: None,
         };
         let mut authority = spec.clone();
         authority.allowed_endpoints.push(Endpoint {
