@@ -692,6 +692,235 @@ fn scope_factory(bound: GatewayBinding, protocol: IoProtocol) -> Arc<ScopeFactor
     })
 }
 
+// The loopback factory labels sockets; it does not model native host authorization.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
+    async fn next_map(
+        server: &tokio::net::UdpSocket,
+        local: Ipv4Addr,
+        cleanups: &mut usize,
+    ) -> Result<SocketAddr, String> {
+        let mut buf = [0u8; 32];
+        for _ in 0..12 {
+            let (n, peer) =
+                tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                    .await
+                    .map_err(|_| "timed out waiting for a PMP request".to_string())?
+                    .map_err(|e| e.to_string())?;
+            if peer.ip() != local || peer.port() == 0 {
+                return Err(format!("unexpected request source: {peer}"));
+            }
+            if buf[..n] == [0, 0] {
+                server
+                    .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else if n == 12 && buf[..2] == [0, 1] && u16::from_be_bytes([buf[4], buf[5]]) == 4000
+            {
+                if buf[8..12] == [0; 4] {
+                    if buf[6..8] != [0; 2] {
+                        return Err("unexpected cleanup port".into());
+                    }
+                    *cleanups += 1;
+                } else {
+                    return Ok(peer);
+                }
+            } else {
+                return Err(format!("unexpected PMP request: {:?}", &buf[..n]));
+            }
+        }
+        Err("too many PMP requests before MAP".into())
+    }
+
+    async fn finish_map(server: &tokio::net::UdpSocket, peer: SocketAddr) -> Result<(), String> {
+        server
+            .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 32];
+        let (n, query_peer) =
+            tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await
+                .map_err(|_| "timed out waiting for MAP address query".to_string())?
+                .map_err(|e| e.to_string())?;
+        if query_peer != peer || buf[..n] != [0, 0] {
+            return Err(format!(
+                "unexpected MAP address query from {query_peer}: {:?}",
+                &buf[..n]
+            ));
+        }
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn success(
+        watch: &mut watch::Receiver<MappingSnapshot>,
+        after: u64,
+    ) -> Result<MappingSnapshot, String> {
+        loop {
+            let snapshot = watch.borrow_and_update().clone();
+            if snapshot.info.is_some() && snapshot.info_sequence > after {
+                return Ok(snapshot);
+            }
+            tokio::time::timeout(Duration::from_secs(2), watch.changed())
+                .await
+                .map_err(|_| "timed out waiting for mapping publication".to_string())?
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let local = Ipv4Addr::new(127, 0, 14, 2);
+        let gateway = Ipv4Addr::new(127, 0, 14, 1);
+        let bound = bound_lo(local, gateway);
+        let server = stub(gateway).await;
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let client = Client::new_bound_controlled(
+            Config {
+                enable_upnp: false,
+                enable_pcp: false,
+                enable_nat_pmp: true,
+                protocol: Protocol::Udp,
+            },
+            bound,
+            factory.clone(),
+        )
+        .expect("real network listener must start in the owned namespace");
+        let mut snapshots = client.watch_mapping_snapshot();
+        let address = client.watch_external_address();
+        let info = client.watch_mapping_info();
+        let port = NonZeroU16::new(4000).unwrap();
+        let mut cleanups = 0;
+        let scenario = tokio::time::timeout(Duration::from_secs(7), async {
+            client.update_local_port(port);
+            let peer = next_map(&server, local, &mut cleanups).await?;
+            finish_map(&server, peer).await?;
+            let first = success(&mut snapshots, 0).await?;
+            let first_address = *address.borrow();
+            client.deactivate();
+            let inactive = client.service.active.load(Ordering::Acquire) == INACTIVE;
+            client.update_local_port(port);
+            let control = *client.service.control.as_ref().unwrap().borrow();
+            let second_peer = next_map(&server, local, &mut cleanups).await?;
+            let during = snapshots.borrow().clone();
+            let during_address = *address.borrow();
+            let during_info = info.borrow().clone();
+            let requests_before_ack = factory.requests.lock().unwrap().clone();
+            let cleanups_before_ack = cleanups;
+            finish_map(&server, second_peer).await?;
+            let second = success(&mut snapshots, first.info_sequence).await?;
+            Ok::<_, String>((
+                first,
+                first_address,
+                inactive,
+                control,
+                during,
+                during_address,
+                during_info,
+                requests_before_ack,
+                cleanups_before_ack,
+                second,
+            ))
+        })
+        .await;
+        let shutdown = client.shutdown().await;
+        let stopped = snapshots.borrow().clone();
+        let stopped_address = *address.borrow();
+        let stopped_info = info.borrow().clone();
+        let mut buf = [0u8; 32];
+        let final_cleanup =
+            tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf)).await;
+        let requests = factory.requests.lock().unwrap().clone();
+
+        assert!(
+            shutdown.is_ok(),
+            "client and listener must be joined: {shutdown:?}"
+        );
+        let (
+            first,
+            first_address,
+            inactive,
+            control,
+            during,
+            during_address,
+            during_info,
+            before,
+            count,
+            second,
+        ) = scenario
+            .expect("reactivation scenario timed out")
+            .expect("PMP fixture failed");
+        let scope_a = first.mapping_scope.expect("first MAP scope");
+        let scope_b = second.mapping_scope.expect("second MAP scope");
+        assert!(
+            inactive && control == Control::Run,
+            "Deactivate and Run must coalesce before the service runs"
+        );
+        assert_ne!(scope_a, scope_b);
+        assert!(second.info_sequence > first.info_sequence);
+        assert_eq!(first.info, second.info);
+        assert_eq!(
+            first_address,
+            Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42501))
+        );
+        assert!(
+            during.info.is_none()
+                && during.mapping_scope.is_none()
+                && during_address.is_none()
+                && during_info.is_none()
+        );
+        let cleanup = Purpose::Cleanup {
+            internal_port: 4000,
+            external_port: 42501,
+            nonce: None,
+        };
+        let old_cleanup = before
+            .iter()
+            .position(|entry| *entry == (cleanup, Some(scope_a)))
+            .expect("old cleanup must precede replacement MAP");
+        assert!(before[old_cleanup + 1..].contains(&(Purpose::Live, None)));
+        assert_eq!(
+            count, 1,
+            "old cleanup must reach the gateway before replacement MAP"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|entry| **entry == (cleanup, Some(scope_a)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|entry| **entry == (cleanup, Some(scope_b)))
+                .count(),
+            1
+        );
+        let (n, peer) = final_cleanup
+            .expect("final cleanup timed out")
+            .expect("final cleanup receive failed");
+        assert_eq!(peer.ip(), local);
+        assert_ne!(peer.port(), 0);
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+        assert_eq!(&buf[6..12], &[0; 6]);
+        assert!(
+            stopped.info.is_none()
+                && stopped.mapping_scope.is_none()
+                && stopped_address.is_none()
+                && stopped_info.is_none()
+        );
+    })
+    .await
+    .expect("the coalesced reactivation scenario finishes in time");
+}
+
 #[tokio::test]
 async fn mapping_scopes_follow_request_sockets_and_owned_cleanup() {
     for (index, protocol) in [IoProtocol::Pcp, IoProtocol::NatPmp]
