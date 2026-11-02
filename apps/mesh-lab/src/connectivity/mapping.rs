@@ -512,12 +512,14 @@ impl Node {
             {
                 return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
             }
+            let view = self.management_view.as_ref().expect("checked");
             let member = self.native_member_fence(0, 0)?;
             Some(crate::native::mapping::Factory::prepare(
                 permit.clone(),
                 &self.sockets[socket],
                 &binding,
                 member,
+                view,
             )?)
         } else {
             None
@@ -799,9 +801,13 @@ impl Node {
                     .as_ref()
                     .and_then(|state| state.native.clone())
                 {
-                    let confirmed = self
-                        .native_member_fence(now, 0)
-                        .and_then(|member| factory.confirm_member(member).map_err(Error::from));
+                    let confirmed = self.native_member_fence(now, 0).and_then(|member| {
+                        let view = self
+                            .management_view
+                            .as_ref()
+                            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+                        factory.confirm_member(member, view).map_err(Error::from)
+                    });
                     if confirmed.is_err() {
                         self.port_mapping_stop();
                         return;
@@ -894,6 +900,23 @@ impl Node {
     fn port_mapping_epoch(&self) -> u64 {
         let view = self.management_view.as_ref().map_or(0, |view| view.now);
         self.port_mapping_polled_at.max(view)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn port_mapping_suspend_native(&mut self) {
+        if self
+            .port_mapping
+            .as_ref()
+            .is_none_or(|state| state.native.is_none())
+        {
+            return;
+        }
+        #[cfg(feature = "connectivity-dht")]
+        self.discovery_revoke_announcement();
+        let state = self.port_mapping.as_mut().expect("checked");
+        state.suspend();
+        self.port_mapping_serial = self.port_mapping_serial.max(state.generation);
+        self.sync_mapping_publication(self.port_mapping_epoch());
     }
 
     #[cfg(target_os = "linux")]

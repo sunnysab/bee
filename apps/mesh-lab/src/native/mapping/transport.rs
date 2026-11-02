@@ -12,7 +12,10 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
@@ -117,8 +120,35 @@ fn cleanup_request(protocol: Protocol, purpose: Purpose, ip: Ipv4Addr) -> io::Re
     }
 }
 
+fn management_current(ready: bool, version: u64, expected: u64) -> bool {
+    expected != u64::MAX && ready && version == expected
+}
+
+fn management_allowed(
+    view: &crate::ManagementView,
+    member: MemberFence,
+    node: mesh_core::NodeId,
+    version: u64,
+) -> bool {
+    let now = Instant::now();
+    view.active()
+        && member.current_at(now)
+        && member.m8_head == view.state.head()
+        && view
+            .state
+            .connectivity_policy(&node, member.wall_at(now))
+            .is_some_and(|policy| policy.mapping_allow)
+        && management_current(
+            view.ready.load(Ordering::Acquire),
+            view.version.load(Ordering::Acquire),
+            version,
+        )
+}
+
 struct State {
     policy: Policy,
+    management_version: u64,
+    management_high_water: u64,
     member: MemberFence,
     allowed: bool,
     binding: Option<watch::Receiver<BindingState>>,
@@ -161,6 +191,8 @@ struct Inner {
     observer: UdpSocket,
     device: CString,
     interface: u32,
+    ready: Arc<AtomicBool>,
+    version: Arc<AtomicU64>,
     state: Mutex<State>,
 }
 impl Inner {
@@ -168,6 +200,17 @@ impl Inner {
         self.state
             .lock()
             .map_err(|_| deny("NATIVE_MAPPING_POISONED"))
+    }
+    fn management_current(&self, state: &mut State) -> bool {
+        let ready = self.ready.load(Ordering::Acquire);
+        let version = self.version.load(Ordering::Acquire);
+        if version == u64::MAX || version < state.management_high_water {
+            state.policy.poison();
+            state.allowed = false;
+            return false;
+        }
+        state.management_high_water = version;
+        management_current(ready, version, state.management_version)
     }
     fn target(&self) -> SocketAddr {
         SocketAddrV4::new(self.binding.gateway_addr, 5351).into()
@@ -237,7 +280,12 @@ impl Factory {
         mesh: &UdpSocket,
         binding: &GatewayBinding,
         member: MemberFence,
+        view: &crate::ManagementView,
     ) -> io::Result<(Arc<Self>, Config)> {
+        let version = view.version.load(Ordering::Acquire);
+        if !management_allowed(view, member, permit.local_node_id(), version) {
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
         binding.validate().map_err(deny)?;
         permit.check_socket_namespace(mesh).map_err(core_error)?;
         let actual = super::super::check_udp_socket(&permit, mesh).map_err(core_error)?;
@@ -274,8 +322,12 @@ impl Factory {
                 observer,
                 device,
                 interface: index,
+                ready: view.ready.clone(),
+                version: view.version.clone(),
                 state: Mutex::new(State {
                     policy,
+                    management_version: version,
+                    management_high_water: version,
                     member,
                     allowed: true,
                     binding: None,
@@ -294,9 +346,32 @@ impl Factory {
         state.binding = Some(binding);
         Ok(())
     }
-    pub(crate) fn confirm_member(&self, member: MemberFence) -> io::Result<()> {
+    pub(crate) fn confirm_member(
+        &self,
+        member: MemberFence,
+        view: &crate::ManagementView,
+    ) -> io::Result<()> {
         let mut state = self.inner.state()?;
         let now = Instant::now();
+        let version = self.inner.version.load(Ordering::Acquire);
+        if version == u64::MAX || version < state.management_high_water {
+            state.policy.poison();
+            state.allowed = false;
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
+        state.management_high_water = version;
+        if !Arc::ptr_eq(&self.inner.ready, &view.ready)
+            || !Arc::ptr_eq(&self.inner.version, &view.version)
+            || !management_allowed(view, member, self.inner.permit.local_node_id(), version)
+        {
+            state.allowed = false;
+            state.policy.revoke();
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
+        if version != state.management_version {
+            state.policy.revoke();
+            state.management_version = version;
+        }
         let merged = match state.member.merge(member, now) {
             Ok(member) => member,
             Err(error) => {
@@ -309,6 +384,11 @@ impl Factory {
         state.allowed = true;
         if let Some((revision, valid)) = state.binding() {
             state.policy.refresh(merged, revision, valid, now);
+        }
+        if !self.inner.management_current(&mut state) {
+            state.allowed = false;
+            state.policy.revoke();
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
         }
         Ok(())
     }
@@ -378,7 +458,10 @@ impl controlled::Factory for Factory {
                     .binding()
                     .ok_or_else(|| deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"))?;
                 let member = state.member;
-                if !state.allowed || !state.policy.refresh(member, revision, valid, now) {
+                if !state.allowed
+                    || !state.policy.refresh(member, revision, valid, now)
+                    || !self.inner.management_current(&mut state)
+                {
                     return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
                 }
             }
@@ -429,22 +512,23 @@ impl controlled::Factory for Factory {
     }
 }
 impl Datagram {
-    fn current(&self, state: &State, connected: bool) -> io::Result<()> {
+    fn current(&self, state: &mut State, connected: bool) -> io::Result<()> {
         self.inner
             .socket(self.socket.get_ref(), self.protocol, connected)?;
         if self.purpose == Purpose::Live
             && (!state.allowed
                 || !state
                     .policy
-                    .current(self.context, state.binding(), Instant::now()))
+                    .current(self.context, state.binding(), Instant::now())
+                || !self.inner.management_current(state))
         {
             return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
         }
         Ok(())
     }
     fn deadline(&self) -> io::Result<tokio::time::Instant> {
-        let state = self.inner.state()?;
-        self.current(&state, true)?;
+        let mut state = self.inner.state()?;
+        self.current(&mut state, true)?;
         let now = Instant::now();
         let duration = if self.purpose == Purpose::Live {
             Duration::from_secs(10)
@@ -468,7 +552,7 @@ impl Datagram {
     }
     fn try_send(&self, bytes: &[u8]) -> io::Result<usize> {
         let mut state = self.inner.state()?;
-        self.current(&state, true)?;
+        self.current(&mut state, true)?;
         let mut phase = self
             .phase
             .lock()
@@ -592,7 +676,8 @@ impl Datagram {
             && (!eligible
                 || !state
                     .policy
-                    .current(self.context, state.binding(), Instant::now()))
+                    .current(self.context, state.binding(), Instant::now())
+                || !self.inner.management_current(&mut state))
         {
             return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
         }
@@ -600,7 +685,7 @@ impl Datagram {
     }
     fn try_recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
         let mut state = self.inner.state()?;
-        self.current(&state, true)?;
+        self.current(&mut state, true)?;
         if self.purpose != Purpose::Live {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -625,7 +710,10 @@ impl Datagram {
         };
         match response {
             // Preserve the SDK's own failure/fallback classification without granting ownership.
-            Err(InspectError::NonSuccess) => return Ok(read),
+            Err(InspectError::NonSuccess) => {
+                self.current(&mut state, true)?;
+                return Ok(read);
+            }
             Err(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -657,6 +745,7 @@ impl Datagram {
                 };
             }
         }
+        self.current(&mut state, true)?;
         Ok(read)
     }
 }
@@ -666,18 +755,18 @@ impl controlled::Datagram for Datagram {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        let state = self.inner.state()?;
-        self.current(&state, false)?;
+        let mut state = self.inner.state()?;
+        self.current(&mut state, false)?;
         self.socket.get_ref().local_addr()
     }
     fn connect(&self, target: SocketAddr) -> io::Result<()> {
-        let state = self.inner.state()?;
+        let mut state = self.inner.state()?;
         if target != self.inner.target() {
             return Err(deny("NATIVE_MAPPING_TARGET_DENIED"));
         }
-        self.current(&state, false)?;
+        self.current(&mut state, false)?;
         self.socket.get_ref().connect(target)?;
-        self.current(&state, true)
+        self.current(&mut state, true)
     }
     fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
         Box::pin(async move {
@@ -897,6 +986,37 @@ mod tests {
         ));
     }
 
+    // Atomic fence model only; this does not exercise a Native FD or HostPermit.
+    #[test]
+    fn management_atomic_fence_rejects_unready_changed_and_max() {
+        let ready = AtomicBool::new(true);
+        let version = AtomicU64::new(7);
+        assert!(management_current(
+            ready.load(Ordering::Acquire),
+            version.load(Ordering::Acquire),
+            7
+        ));
+        ready.store(false, Ordering::Release);
+        assert!(!management_current(
+            ready.load(Ordering::Acquire),
+            version.load(Ordering::Acquire),
+            7
+        ));
+        ready.store(true, Ordering::Release);
+        version.store(8, Ordering::Release);
+        assert!(!management_current(
+            ready.load(Ordering::Acquire),
+            version.load(Ordering::Acquire),
+            7
+        ));
+        version.store(u64::MAX, Ordering::Release);
+        assert!(!management_current(
+            ready.load(Ordering::Acquire),
+            version.load(Ordering::Acquire),
+            u64::MAX
+        ));
+    }
+
     #[test]
     fn socket_serial_overflow_is_terminal_without_reusing_an_identity() {
         let now = Instant::now();
@@ -911,6 +1031,8 @@ mod tests {
         let mut state = State {
             policy: Policy::new(Ipv4Addr::new(11, 0, 0, 1), 4000),
             member,
+            management_version: 1,
+            management_high_water: 1,
             allowed: true,
             binding: None,
             socket_serial: u64::MAX - 2,

@@ -918,6 +918,17 @@ impl Node {
     }
 
     pub fn require_address_routes(&mut self) -> Result<()> {
+        if self.management_plane.is_none() {
+            return Err(Error::Invalid("M8_NOT_ENABLED"));
+        }
+        #[cfg(feature = "connectivity-mapping")]
+        if self
+            .management_plane
+            .as_ref()
+            .is_some_and(|plane| !plane.routes_required)
+        {
+            self.port_mapping_suspend_native();
+        }
         let plane = self
             .management_plane
             .as_mut()
@@ -1072,6 +1083,18 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
+        #[cfg(feature = "connectivity-mapping")]
+        if self
+            .management_view
+            .as_ref()
+            .is_some_and(|view| view.state.head() != plane.state.head())
+            || plane.busy
+            || plane.disabled
+            || plane.materialization_failed
+            || plane.state.is_unavailable()
+        {
+            self.port_mapping_suspend_native();
+        }
         if let Some(service) = &mut self.service_plane {
             service.set_management_limit(
                 plane.state.clone(),
