@@ -1167,13 +1167,22 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(e.autonomy.directory.resources(), (1, 1));
             let dials = e.autonomy.dials;
+            let remaining = node.signer.remaining();
+            let pending: std::collections::BTreeSet<_> = node.pending.keys().copied().collect();
             let result = node.native_operation(|node| {
                 // The real handshake signs a request, then rejects the non-native local FD.
                 let result = node.discover_peers(WALL, 0);
                 assert!(result.is_err());
                 let e = node.enrollment.as_ref().expect("deferred metadata");
                 assert_eq!(e.autonomy.dials, dials);
-                assert!(!node.pending.is_empty(), "handshake reached signed send");
+                assert_eq!(node.signer.remaining(), remaining - 1);
+                assert_eq!(
+                    node.pending
+                        .keys()
+                        .copied()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    pending
+                );
                 assert!(
                     node.handshakes.is_empty(),
                     "failed dial must not become half-open"

@@ -962,6 +962,8 @@ mod tests {
         let bound = node.addresses().unwrap()[0];
         let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
         crate::permit::tests::with_synthetic_native(node, &publics, |node| {
+            let remaining = node.signer.remaining();
+            let pending: std::collections::BTreeSet<_> = node.pending.keys().copied().collect();
             let result = node.native_operation(|node| {
                 let result = node.controller_tick(WALL + 2, 2000);
                 assert!(result.is_err());
@@ -975,29 +977,13 @@ mod tests {
                     1,
                     "failed local intent must not be reinserted"
                 );
-                assert!(
-                    node.pending.values().any(|p| {
-                        mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, 1200)
-                            .ok()
-                            .and_then(|f| {
-                                mesh_core::control::Payload::decode(
-                                    f.header.message_type,
-                                    f.payload,
-                                )
-                                .ok()
-                            })
-                            .is_some_and(|p| {
-                                matches!(
-                                    p,
-                                    mesh_core::control::Payload::Signal {
-                                        mode: Mode::EndToEnd,
-                                        step: 1,
-                                        ..
-                                    }
-                                )
-                            })
-                    }),
-                    "reconcile reached the signed E2E request send"
+                assert_eq!(node.signer.remaining(), remaining - 1);
+                assert_eq!(
+                    node.pending
+                        .keys()
+                        .copied()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    pending
                 );
                 result
             });
