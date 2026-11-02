@@ -22,6 +22,8 @@ mod binding;
 #[cfg(test)]
 #[path = "binding_tests.rs"]
 mod binding_tests;
+#[cfg(test)]
+mod controlled_io_tests;
 mod current_mapping;
 mod network;
 use igd_next::aio::RequestGuard;
@@ -156,7 +158,7 @@ const MAX_PROBE_WAITERS: usize = 8;
 /// Upper bound for one mapping attempt.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Bound retries stay in the service's single timer slot, never in its work queue.
+/// Automatic retries stay in the service's single timer slot, never in its work queue.
 const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(2);
 
@@ -404,6 +406,24 @@ impl Client {
     /// A bound client keeps the task of its service, so [`Client::shutdown`] can end it and
     /// release the mapping. It also needs a tokio runtime.
     pub fn new_bound(config: Config, binding: GatewayBinding) -> Result<Self, BindingError> {
+        Self::new_bound_inner(config, binding, None)
+    }
+
+    /// Creates a bound client using host-provided controlled datagrams. UPnP is unsupported.
+    /// The factory is transport plumbing; it is not itself authorization.
+    pub fn new_bound_controlled(
+        config: Config,
+        binding: GatewayBinding,
+        factory: Arc<dyn igd_next::aio::controlled::Factory>,
+    ) -> Result<Self, BindingError> {
+        Self::new_bound_inner(config, binding, Some(factory))
+    }
+
+    fn new_bound_inner(
+        config: Config,
+        binding: GatewayBinding,
+        factory: Option<Arc<dyn igd_next::aio::controlled::Factory>>,
+    ) -> Result<Self, BindingError> {
         if !cfg!(target_os = "linux") {
             return Err(e!(BindingError::UnsupportedPlatform));
         }
@@ -434,6 +454,7 @@ impl Client {
             metrics.clone(),
         );
 
+        service.io_factory = factory;
         let binding_state = service.binding_tx.subscribe();
         let mapping_snapshot = service.snapshot_tx.subscribe();
         service.listener = Some(
@@ -686,8 +707,9 @@ impl Probe {
             enable_nat_pmp,
             protocol: _,
         } = config;
+        let controlled_upnp = guard.as_ref().and_then(RequestGuard::io).is_some();
         let mut upnp_probing_task = util::MaybeFuture {
-            inner: (enable_upnp && !upnp).then(|| {
+            inner: (enable_upnp && !upnp && !controlled_upnp).then(|| {
                 let metrics = metrics.clone();
                 let bound = bound.clone();
                 let guard = guard.clone();
@@ -734,7 +756,15 @@ impl Probe {
         let mut nat_pmp_done = nat_pmp_probing_task.inner.is_none();
 
         let mut probe = Probe::empty();
-        let (mut pcp_failure, mut nat_pmp_failure, mut upnp_failure) = (None, None, None);
+        let (mut pcp_failure, mut nat_pmp_failure, mut upnp_failure) = (
+            None,
+            None,
+            if enable_upnp && controlled_upnp {
+                Some(MappingFailureKind::Unsupported)
+            } else {
+                None
+            },
+        );
 
         while !upnp_done || !pcp_done || !nat_pmp_done {
             tokio::select! {
@@ -881,6 +911,7 @@ pub struct Service {
     config: Config,
     /// Trusted egress of a bound client. It never changes while the client exists.
     bound: Option<Arc<GatewayBinding>>,
+    io_factory: Option<Arc<dyn igd_next::aio::controlled::Factory>>,
     /// Local port to map.
     local_port: Option<NonZeroU16>,
     /// Channel over which the service is informed of messages.
@@ -916,7 +947,7 @@ pub struct Service {
     mapping_task_port: Option<NonZeroU16>,
     /// Kind of the one owned mapping task; absent when no task can report success.
     mapping_task_kind: Option<MappingTaskKind>,
-    /// One cancellable retry deadline; only bound clients retry automatically.
+    /// One cancellable retry deadline, also used to recover a lost default mapping.
     retry_at: Option<tokio::time::Instant>,
     retry_delay: Duration,
     retry_external: Option<(Ipv4Addr, NonZeroU16)>,
@@ -983,6 +1014,7 @@ impl Service {
         let service = Service {
             config,
             bound,
+            io_factory: None,
             local_port: None,
             rx,
             control,
@@ -1066,7 +1098,7 @@ impl Service {
         let reader = self.binding_tx.subscribe();
         let active = self.active.clone();
         let revision = self.binding_revision;
-        Some(RequestGuard::new(move || {
+        let guard = RequestGuard::new(move || {
             let state = read_binding(&reader);
             if state.valid
                 && state.revision == revision
@@ -1080,7 +1112,11 @@ impl Service {
                     "binding authorization was revoked",
                 ))
             }
-        }))
+        });
+        Some(match &self.io_factory {
+            Some(factory) => guard.with_io(factory.clone()),
+            None => guard,
+        })
     }
 
     async fn binding_changed(&mut self) {
@@ -1311,13 +1347,16 @@ impl Service {
             // ignore the error. If the receiver is no longer there we don't really care
             let _ = tx.send(result.clone());
         }
-        if self.bound.is_some()
+        if (self.bound.is_some() || self.retry_external.is_some())
             && self.local_port.is_some()
             && self.current_mapping.current().is_none()
             && self.mapping_task.is_none()
             && self.retry_at.is_none()
         {
-            if result.is_err() {
+            if !result
+                .as_ref()
+                .is_ok_and(|output| output.upnp || output.pcp || output.nat_pmp)
+            {
                 self.schedule_retry();
             } else {
                 self.get_mapping(self.retry_external);
@@ -1327,7 +1366,8 @@ impl Service {
 
     /// Retry in this service, not a detached task or another queued message.
     fn schedule_retry(&mut self) {
-        if self.bound.is_some()
+        if (self.bound.is_some()
+            || (self.retry_external.is_some() && self.current_mapping.current().is_none()))
             && self.binding_valid()
             && self.local_port.is_some()
             && self.retry_at.is_none()
@@ -1343,12 +1383,20 @@ impl Service {
             // Keep the existing mapping's protocol and nonce until its lease really expires.
             self.renew_mapping(ip, port);
         } else {
-            // Failed availability is not permanent; re-probe the same immutable binding.
+            // Reset cached availability before retrying; bound clients retain their immutable binding.
             self.full_probe = Probe::empty();
             self.full_probe.last_probe = Instant::now()
                 .checked_sub(AVAILABILITY_TRUST_DURATION)
                 .unwrap_or_else(Instant::now);
-            self.get_mapping(self.retry_external);
+            if self.bound.is_none() && self.retry_external.is_some() {
+                let (tx, _rx) = oneshot::channel();
+                self.probe_request(tx);
+                if self.probing_task.is_none() {
+                    self.schedule_retry();
+                }
+            } else {
+                self.get_mapping(self.retry_external);
+            }
         }
     }
 
@@ -1398,6 +1446,20 @@ impl Service {
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                if matches!(kind, Some(MappingTaskKind::Renew))
+                    && e.lease_uncertain()
+                    && port.is_some()
+                    && port == self.local_port
+                    && self.mapping_task_revision == self.binding_revision
+                    && matches!(
+                        self.current_mapping.current(),
+                        Some(mapping::Mapping::NatPmp(_))
+                    )
+                {
+                    // Cleanup was already attempted; the old published lease is no longer reliable.
+                    self.publish_info(None);
+                    let _ = self.current_mapping.update(None);
+                }
                 self.publish_failure(e.failure_kind(), port, self.mapping_task_revision);
                 self.schedule_retry();
             }
@@ -1516,10 +1578,10 @@ impl Service {
             self.publish_info(None);
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
+            let cancel_probe = self.bound.is_some()
+                || (self.retry_external.is_some() && self.current_mapping.current().is_none());
             self.retry_external = None;
-            if self.bound.is_some()
-                && let Some((task, waiters)) = self.probing_task.take()
-            {
+            if cancel_probe && let Some((task, waiters)) = self.probing_task.take() {
                 task.abort_handle().abort();
                 let _ = task.await;
                 for tx in waiters {
@@ -1600,7 +1662,13 @@ impl Service {
 
         let (local_ip, gateway) = match self.ip_and_gateway() {
             Ok(ip_and_gw) => ip_and_gw,
-            Err(e) => return debug!("can't get mapping: {e}"),
+            Err(e) => {
+                debug!("can't get mapping: {e}");
+                if self.bound.is_none() && self.retry_external.is_some() {
+                    self.schedule_retry();
+                }
+                return;
+            }
         };
 
         let ProbeOutput { upnp, pcp, nat_pmp } = self.full_probe.output();

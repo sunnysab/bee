@@ -377,6 +377,119 @@ async fn non_linux_binding_is_rejected_before_discovery_or_control_io() {
         .is_err());
 }
 
+#[derive(Debug, Default)]
+struct RejectControlledFactory(std::sync::atomic::AtomicUsize);
+
+impl crate::aio::controlled::Factory for RejectControlledFactory {
+    fn datagram(
+        &self,
+        _binding: &GatewayBinding,
+        _protocol: crate::aio::controlled::Protocol,
+        _purpose: crate::aio::controlled::Purpose,
+    ) -> std::io::Result<Box<dyn crate::aio::controlled::Datagram>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "test factory rejected",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn controlled_guard_rejects_direct_discovery_and_http_without_io() {
+    use crate::aio::{Provider, RequestGuard};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let factory = Arc::new(RejectControlledFactory::default());
+    let checks = Arc::new(AtomicUsize::new(0));
+    let observed_checks = checks.clone();
+    let guard = RequestGuard::new(move || {
+        observed_checks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .with_io(factory.clone());
+    let options = || SearchOptions {
+        bind_addr: occupied.local_addr().unwrap(),
+        broadcast_address: udp.local_addr().unwrap(),
+        request_guard: Some(guard.clone()),
+        ..Default::default()
+    };
+
+    assert_unsupported("gateway search", search_gateway(options()).await);
+    assert!(
+        matches!(super::search_device(options(), super::SearchTarget::Wan).await,
+        Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+    assert!(matches!(super::discover(options(), super::SearchTarget::Wan).await,
+        Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported));
+    #[cfg(feature = "ipv6")]
+    assert_unsupported("firewall search", super::search_ipv6_firewall_gateway(options()).await);
+
+    let addr = tcp.local_addr().unwrap();
+    let url = format!("http://{addr}/ctl");
+    let result = super::Tokio::send_async_guarded(&url, "action", "body", None, Some(&guard)).await;
+    assert!(
+        matches!(result, Err(crate::RequestError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+    assert!(
+        matches!(super::get_control_urls(&addr, "/root", &[], None, Some(&guard)).await,
+        Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+    assert!(
+        matches!(super::get_control_schemas(&addr, "/schema", None, Some(&guard)).await,
+        Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+    let mut socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    assert!(
+        matches!(super::send_search_request(&mut socket, udp.local_addr().unwrap(), Some(&guard)).await,
+        Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+
+    assert_eq!(
+        factory.0.load(Ordering::SeqCst),
+        0,
+        "factory must not be used for unsupported UPnP"
+    );
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "controlled I/O must be rejected before the logical guard"
+    );
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), udp.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(100), tcp.accept())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn gateway_with_controlled_guard_rejects_soap_without_fallback() {
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
+    let options = bound_options(&stub, Ipv4Addr::LOCALHOST);
+    let mut gateway = search_gateway(options).await.expect("ordinary discovery succeeds");
+    let hits_before = stub.hits().len();
+    let factory = Arc::new(RejectControlledFactory::default());
+    gateway.request_guard = Some(crate::aio::RequestGuard::new(|| Ok(())).with_io(factory.clone()));
+    let result = gateway.get_external_ip().await;
+    assert!(
+        matches!(result, Err(crate::GetExternalIpError::RequestError(crate::RequestError::IoError(ref error)))
+        if error.kind() == std::io::ErrorKind::Unsupported)
+    );
+    assert_eq!(
+        stub.hits().len(),
+        hits_before,
+        "controlled SOAP must not use the default HTTP transport"
+    );
+    assert_eq!(factory.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn gateway_bound_rejects_invalid_binding_without_io() {
     let listener = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).await.unwrap();

@@ -50,6 +50,7 @@ pub struct Mapping {
     nonce: [u8; 12],
     /// Trusted egress the mapping was created through, `None` for the default route.
     binding: Option<GatewayBinding>,
+    io_factory: Option<std::sync::Arc<dyn igd_next::aio::controlled::Factory>>,
 }
 
 #[allow(missing_docs)]
@@ -138,6 +139,18 @@ impl Mapping {
         binding: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
+        if let Some(factory) = &self.io_factory
+            && (binding != self.binding.as_ref()
+                || !guard
+                    .and_then(|g| g.io())
+                    .is_some_and(|io| std::sync::Arc::ptr_eq(io, factory)))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "renewal lost controlled I/O",
+            )
+            .into());
+        }
         Self::map(
             self.nonce,
             self.protocol,
@@ -164,7 +177,13 @@ impl Mapping {
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
-        let socket = binding::udp(binding, local_ip)?;
+        let socket = binding::request_udp(
+            binding,
+            local_ip,
+            guard.and_then(|g| g.io()).map(|f| f.as_ref()),
+            igd_next::aio::controlled::Protocol::Pcp,
+            igd_next::aio::controlled::Purpose::Live,
+        )?;
         socket.connect((gateway, protocol::SERVER_PORT).into())?;
 
         let (requested_address, requested_port) = match preferred_external_address {
@@ -246,6 +265,7 @@ impl Mapping {
                     local_port,
                     gateway,
                     binding: binding.cloned(),
+                    io_factory: guard.and_then(|g| g.io()).cloned(),
                 })
             }
             protocol::OpcodeData::Announce => Err(e!(Error::InvalidAnnounce)),
@@ -259,13 +279,33 @@ impl Mapping {
             local_ip,
             local_port,
             gateway,
+            external_port,
+            binding: owned_binding,
+            io_factory,
             ..
         } = self;
 
+        if io_factory.is_some() && binding != owned_binding.as_ref() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cleanup binding does not match the owned lease",
+            )
+            .into());
+        }
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
-        let socket = binding::udp(binding, local_ip)?;
+        let socket = binding::request_udp(
+            binding,
+            local_ip,
+            io_factory.as_deref(),
+            igd_next::aio::controlled::Protocol::Pcp,
+            igd_next::aio::controlled::Purpose::Cleanup {
+                internal_port: local_port.get(),
+                external_port: external_port.get(),
+                nonce: Some(nonce),
+            },
+        )?;
         socket.connect((gateway, protocol::SERVER_PORT).into())?;
 
         let local_port = local_port.into();
@@ -334,7 +374,13 @@ async fn probe_available_fallible(
     binding::check(binding, local_ip, gateway)?;
 
     // create the socket and send the request
-    let socket = binding::udp(binding, local_ip)?;
+    let socket = binding::request_udp(
+        binding,
+        local_ip,
+        guard.and_then(|g| g.io()).map(|f| f.as_ref()),
+        igd_next::aio::controlled::Protocol::Pcp,
+        igd_next::aio::controlled::Purpose::Live,
+    )?;
     socket.connect((gateway, protocol::SERVER_PORT).into())?;
     let req = protocol::Request::announce(local_ip.to_ipv6_mapped());
     crate::check_request(binding, guard)?;
@@ -381,6 +427,7 @@ pub(crate) mod test_support {
             lifetime_seconds: 60,
             nonce,
             binding,
+            io_factory: None,
         }
     }
 }

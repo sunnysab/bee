@@ -1,5 +1,19 @@
 # portmapper 补丁说明
 
+## 受控 UDP 传输接线
+
+新增 `Client::new_bound_controlled(config, binding, Arc<dyn igd_next::aio::controlled::Factory>)`。PCP 与 NAT-PMP 的 probe、创建、续租、重试和已有的 owned release 使用 factory 创建的独占数据报对象，不使用 netwatch 重绑定或默认 socket 回退。映射保留 factory，撤销后的 cleanup 显式携带原 binding、内部/外部端口和 PCP nonce；host 必须在实际 socket、目标和每次 I/O 的字节上执行授权，并限制 cleanup 只能删除该 lease。factory 是接口而不是权限证明，宿主仍须实现期限和失权检查。受控 UPnP 在 probe 前跳过并记录 Unsupported，不发送 SSDP/HTTP；无 controlled 的初次失败仍保留原自动重试语义。
+
+`Datagram::recv` 的实现必须检测截断并拒绝；适配层额外拒绝返回长度超过缓冲区，以及非完整 send。新增测试 `controlled_nat_pmp_map_and_owned_cleanup_use_factory`、`controlled_binding_mismatch_never_calls_factory`、`factory_rejection_does_not_fall_back_and_upnp_is_unsupported`、`controlled_partial_send_and_invalid_receive_length_fail_closed`。测试 provider 只是 loopback plumbing，不是生产授权。
+
+NAT-PMP 的 MAP 响应确认有界租约后先保留 owned mapping；第二次外网地址查询的 guard、send、recv、超时、解码或响应类型失败均在 `RELEASE_TIMEOUT` 内尝试 release，并返回原失败。受控和普通路径共用同一处理；清理被拒、超时、任务取消或报文丢失时无法承诺远端已删除，网关也可能忽略请求的有界租期。
+
+新增 `pcp_map_renew_and_cleanup_keep_owned_nonce_on_both_transports`（受控与默认 PCP loopback）、`nat_pmp_address_failures_release_only_owned_mapping_and_keep_error`（受控解码失败、默认超时、真实超长受控数据报）和 `nat_pmp_cleanup_denial_preserves_address_error`。最后恢复策略修复的验证范围见下节；不能据此开放真实网络或宣称三协议均受控。
+
+## 默认客户端丢失映射后的探测恢复
+
+默认客户端已有成功映射撤回后，每次有界 retry 都先探测启用的协议；没有可用协议就等待下一退避，不盲目固定 UPnP 或 PCP。成功 probe 才按既有优先级建图，停用或端口变化时取消恢复 probe。此前从未成功映射的默认客户端仍不自动重试。用户明确要求直接放行，本次仅完成最终编译与静态检查，豁免追加网络实测及再次实现审查；新增多协议回归源码未执行，不能将之前结果归为本次通过，原三轮 BLOCK 也不改写为 ACCEPT。
+
 ## 映射任务成功计数
 
 SDK `Client::metrics()` 新增固定 `map_successes` 与 `renew_successes` 计数器，分别累计当前端口、binding revision 和 active 围栏仍有效且成功发布的 create / renew 逻辑任务结果；同一外部 tuple 的真实续租也计数。renew 在没有当前 mapping 时退化为 create。取消、丢弃、失权和序号耗尽的结果不计成功。`mapping_attempts` 是启动的 create/renew 逻辑任务数，不是 PCP、NAT-PMP 或 UPnP RPC 数；`mapping_failures` 包含不同阶段和取消/join 情况，不能以两者相减推成功。成功计数不是公网可达性证明，也不意味着网关日后一定保留 lease。

@@ -77,6 +77,17 @@ pub enum Error {
 }
 
 impl Error {
+    /// A confirmed NAT-PMP renewal may have changed or deleted the current lease.
+    pub(crate) fn lease_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::NatPmp {
+                source: nat_pmp::Error::LeaseUncertain { .. },
+                ..
+            }
+        )
+    }
+
     /// Classifies only facts supplied by the structured error chain.
     pub(crate) fn failure_kind(&self) -> crate::MappingFailureKind {
         match self {
@@ -115,6 +126,7 @@ pub(crate) fn pcp_failure_kind(error: &pcp::Error) -> crate::MappingFailureKind 
 pub(crate) fn nat_pmp_failure_kind(error: &nat_pmp::Error) -> crate::MappingFailureKind {
     use crate::MappingFailureKind::{Other, Refused, Unsupported};
     match error {
+        nat_pmp::Error::LeaseUncertain { source, .. } => nat_pmp_failure_kind(source),
         nat_pmp::Error::Io { source, .. } => io_failure_kind(source),
         nat_pmp::Error::Protocol { source, .. } => match source {
             nat_pmp::protocol::Error::NotAuthorizedOrRefused { .. } => Refused,

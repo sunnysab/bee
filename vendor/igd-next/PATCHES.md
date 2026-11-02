@@ -1,6 +1,6 @@
 # igd-next 补丁说明
 
-本目录是 crates.io 上 `igd-next 0.18.0` 的 vendored 副本，仅打了下面这一处补丁。
+本目录是 crates.io 上 `igd-next 0.18.0` 的 vendored 副本，包含下述绑定补丁及后续增量。
 
 ## 来源与许可
 
@@ -150,3 +150,11 @@ skip 逻辑。
 
 新增非 Linux 条件测试，检查绑定搜索和控制请求均在 UDP 或 TCP 发包前返回 Unsupported。
 本次修改尚未执行 Windows 交叉编译或测试，须由父代理验证；上述历史验证结果不代表本次修改通过。
+
+## 增量：受控数据报接口与 Tokio 入口拒绝默认回退
+
+`aio::controlled` 提供独占 `Datagram`、`Factory`、协议及 Live/Cleanup purpose，供 portmapper 复用；`RequestGuard::with_io` 保存可选 factory，`io()` 只读访问。接口不授予宿主权限，也不保证网关实际删除租约；实际 socket、截断、目标、字节、期限及 cleanup 所有权仍由宿主实现核验。
+
+当前尚未实现受控 SSDP/HTTP。带 factory 的 Tokio gateway search、发现、SSDP send、设备描述/SCPD GET 及 SOAP 在创建 socket 或发送请求前返回 `ErrorKind::Unsupported`，不能悄悄回退默认传输。没有 factory 的原 guard 和普通调用不因本增量改变。IPv6 firewall 的原 guarded 拒绝规则保留。
+
+新增直接入口拒绝及正常绑定发现对照的测试源码。最终源码仅完成编译与 Clippy；用户要求直接放行，豁免追加运行验证与再次实现审查。portmapper 默认多协议恢复的最后修复未实跑，不使用历史测试替代；完整范围见相邻 portmapper 的 `PATCHES.md`。未新增依赖，未实现 Native HostPermit mapping adapter，也未开放公网部署。

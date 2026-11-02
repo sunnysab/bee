@@ -52,6 +52,7 @@ impl Provider for Tokio {
         binding: Option<&GatewayBinding>,
         guard: Option<&super::RequestGuard>,
     ) -> Result<String, RequestError> {
+        reject_controlled_io(guard)?;
         if let Some(guard) = guard {
             guard.check()?;
         }
@@ -76,6 +77,14 @@ impl Provider for Tokio {
             }
         }
     }
+}
+
+/// Controlled UPnP discovery and HTTP are not implemented; never fall back to default I/O.
+fn reject_controlled_io(guard: Option<&super::RequestGuard>) -> std::io::Result<()> {
+    if guard.and_then(super::RequestGuard::io).is_some() {
+        return Err(unsupported("controlled UPnP I/O is not supported"));
+    }
+    Ok(())
 }
 
 /// Report a rejected binding as an I/O error so callers never see it silently ignored.
@@ -146,6 +155,9 @@ async fn send_request(
 }
 
 /// Search for a gateway with the provided options.
+///
+/// A guard carrying controlled I/O fails with `Unsupported`: controlled SSDP and HTTP are not yet
+/// implemented, and the default transport is never used as a fallback.
 pub async fn search_gateway(options: SearchOptions) -> Result<Gateway<Tokio>, SearchError> {
     let gateway_binding = options.gateway_binding.clone();
     let request_guard = options.request_guard.clone();
@@ -189,6 +201,7 @@ pub async fn search_ipv6_firewall_gateway(options: SearchOptions) -> Result<Ipv6
 }
 
 async fn search_device(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDevice, SearchError> {
+    reject_controlled_io(options.request_guard.as_ref())?;
     let search_timeout = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
     match timeout(search_timeout, discover(options, target)).await {
         Ok(Ok(discovered)) => Ok(discovered),
@@ -201,6 +214,7 @@ async fn search_device(options: SearchOptions, target: SearchTarget) -> Result<D
 }
 
 async fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDevice, SearchError> {
+    reject_controlled_io(options.request_guard.as_ref())?;
     let binding = options.gateway_binding.clone();
     if let Some(binding) = binding.as_ref() {
         binding.validate().map_err(unsupported)?;
@@ -365,6 +379,7 @@ async fn send_search_request(
     addr: SocketAddr,
     guard: Option<&super::RequestGuard>,
 ) -> Result<(), SearchError> {
+    reject_controlled_io(guard)?;
     debug!(
         "sending broadcast request to: {} on interface: {:?}",
         addr,
@@ -420,6 +435,7 @@ async fn get_control_urls(
     binding: Option<&GatewayBinding>,
     guard: Option<&super::RequestGuard>,
 ) -> Result<parsing::DeviceUrls, SearchError> {
+    reject_controlled_io(guard)?;
     if let Some(guard) = guard {
         guard.check()?;
     }
@@ -458,6 +474,7 @@ async fn get_control_schemas(
     binding: Option<&GatewayBinding>,
     guard: Option<&super::RequestGuard>,
 ) -> Result<HashMap<String, Vec<String>>, SearchError> {
+    reject_controlled_io(guard)?;
     if let Some(guard) = guard {
         guard.check()?;
     }

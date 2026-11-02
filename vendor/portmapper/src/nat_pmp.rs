@@ -46,6 +46,7 @@ pub struct Mapping {
     lifetime_seconds: u32,
     /// Trusted egress the mapping was created through, `None` for the default route.
     binding: Option<GatewayBinding>,
+    io_factory: Option<std::sync::Arc<dyn igd_next::aio::controlled::Factory>>,
 }
 
 #[allow(missing_docs)]
@@ -65,6 +66,11 @@ pub enum Error {
     },
     #[error(transparent)]
     Protocol { source: protocol::Error },
+    #[error("address lookup failed after the mapping changed")]
+    LeaseUncertain {
+        #[error(std_err)]
+        source: Box<Error>,
+    },
 }
 
 impl super::mapping::PortMapped for Mapping {
@@ -112,6 +118,10 @@ impl Mapping {
             guard,
         )
         .await
+        .map_err(|error| match error {
+            Error::LeaseUncertain { source, .. } => *source,
+            error => error,
+        })
     }
 
     /// Renews this mapping before the server drops it, keeping the transport it was created with.
@@ -120,6 +130,18 @@ impl Mapping {
         binding: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
+        if let Some(factory) = &self.io_factory
+            && (binding != self.binding.as_ref()
+                || !guard
+                    .and_then(|g| g.io())
+                    .is_some_and(|io| std::sync::Arc::ptr_eq(io, factory)))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "renewal lost controlled I/O",
+            )
+            .into());
+        }
         Self::map(
             self.protocol,
             self.local_ip,
@@ -145,7 +167,13 @@ impl Mapping {
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
-        let socket = binding::udp(binding, local_ip)?;
+        let socket = binding::request_udp(
+            binding,
+            local_ip,
+            guard.and_then(|g| g.io()).map(|f| f.as_ref()),
+            igd_next::aio::controlled::Protocol::NatPmp,
+            igd_next::aio::controlled::Purpose::Live,
+        )?;
         socket.connect((gateway, protocol::SERVER_PORT).into())?;
 
         let req = Request::Mapping {
@@ -189,51 +217,45 @@ impl Mapping {
             .try_into()
             .map_err(|_| e!(Error::ZeroExternalPort))?;
 
-        // now send the second request to get the external address
-        let req = Request::ExternalAddress;
-        if let Err(error) = crate::check_request(binding, guard) {
-            let owned = Self {
-                protocol: proto,
-                local_ip,
-                local_port,
-                gateway,
-                external_port,
-                external_addr: Ipv4Addr::UNSPECIFIED,
-                lifetime_seconds,
-                binding: binding.cloned(),
-            };
-            let _ = tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
-            return Err(error.into());
-        }
-        socket.send(&req.encode()).await?;
-
-        // wait for the response and decode it
-        let mut buffer = vec![0; Response::MAX_SIZE];
-        let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
-            })??;
-        let response = Response::decode(&buffer[..read])?;
-
-        let external_addr = match response {
-            Response::PublicAddress {
-                epoch_time: _,
-                public_ip,
-            } => public_ip,
-            _ => return Err(e!(Error::UnexpectedServerResponse)),
-        };
-
-        Ok(Mapping {
+        // Keep the confirmed lease available for cleanup throughout the address lookup.
+        let mut owned = Self {
             protocol: proto,
-            external_port,
-            external_addr,
-            lifetime_seconds,
             local_ip,
             local_port,
             gateway,
+            external_port,
+            external_addr: Ipv4Addr::UNSPECIFIED,
+            lifetime_seconds,
             binding: binding.cloned(),
-        })
+            io_factory: guard.and_then(|g| g.io()).cloned(),
+        };
+        let address: Result<Ipv4Addr, Error> = async {
+            crate::check_request(binding, guard)?;
+            socket.send(&Request::ExternalAddress.encode()).await?;
+
+            let mut buffer = vec![0; Response::MAX_SIZE];
+            let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout"))??;
+            match Response::decode(&buffer[..read])? {
+                Response::PublicAddress { public_ip, .. } => Ok(public_ip),
+                _ => Err(e!(Error::UnexpectedServerResponse)),
+            }
+        }
+        .await;
+
+        match address {
+            Ok(address) => {
+                owned.external_addr = address;
+                Ok(owned)
+            }
+            Err(error) => {
+                let _ = tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
+                Err(e!(Error::LeaseUncertain {
+                    source: Box::new(error)
+                }))
+            }
+        }
     }
 
     /// Releases the mapping.
@@ -247,13 +269,33 @@ impl Mapping {
             local_ip,
             local_port,
             gateway,
+            external_port,
+            binding: owned_binding,
+            io_factory,
             ..
         } = self;
 
+        if io_factory.is_some() && binding != owned_binding.as_ref() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cleanup binding does not match the owned lease",
+            )
+            .into());
+        }
         binding::check(binding, local_ip, gateway)?;
 
         // create the socket and send the request
-        let socket = binding::udp(binding, local_ip)?;
+        let socket = binding::request_udp(
+            binding,
+            local_ip,
+            io_factory.as_deref(),
+            igd_next::aio::controlled::Protocol::NatPmp,
+            igd_next::aio::controlled::Purpose::Cleanup {
+                internal_port: local_port.get(),
+                external_port: external_port.get(),
+                nonce: None,
+            },
+        )?;
         socket.connect((gateway, protocol::SERVER_PORT).into())?;
 
         let req = Request::Mapping {
@@ -317,7 +359,13 @@ async fn probe_available_fallible(
     binding::check(binding, local_ip, gateway)?;
 
     // create the socket and send the request
-    let socket = binding::udp(binding, local_ip)?;
+    let socket = binding::request_udp(
+        binding,
+        local_ip,
+        guard.and_then(|g| g.io()).map(|f| f.as_ref()),
+        igd_next::aio::controlled::Protocol::NatPmp,
+        igd_next::aio::controlled::Purpose::Live,
+    )?;
     socket.connect((gateway, protocol::SERVER_PORT).into())?;
     let req = Request::ExternalAddress;
     crate::check_request(binding, guard)?;

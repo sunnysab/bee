@@ -522,6 +522,203 @@ async fn sequence_exhaustion_blocks_new_attempts() {
     service.shutdown().await;
 }
 
+async fn answer_recovery_probe(server: &UdpSocket, pcp_enabled: bool) {
+    let mut buf = [0u8; 64];
+    let (mut pmp_seen, mut pcp_seen) = (false, !pcp_enabled);
+    while !pmp_seen || !pcp_seen {
+        let (len, peer) = next_request(server, &mut buf).await;
+        match &buf[..len] {
+            [0, 0] => {
+                assert!(!pmp_seen);
+                pmp_seen = true;
+                server
+                    .send_to(&pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)), peer)
+                    .await
+                    .unwrap();
+            }
+            packet if packet.len() >= 2 && packet[0] == 2 && packet[1] == 0 => {
+                assert!(!pcp_seen);
+                pcp_seen = true;
+                let mut unsupported = [0u8; 24];
+                unsupported[0] = 2;
+                unsupported[1] = 0x80;
+                unsupported[3] = 1;
+                server.send_to(&unsupported, peer).await.unwrap();
+            }
+            _ => panic!("unexpected gateway probe"),
+        }
+    }
+}
+
+/// Requires an isolated namespace with a dummy default gateway; never run on a real network.
+#[tokio::test]
+#[ignore = "requires owned netns with 192.0.2.2/24 and default gateway 192.0.2.1 on a dummy interface"]
+async fn unbound_uncertain_renewal_withdraws_and_recovers_on_retry_timer() {
+    let (local, gateway) = home_router().expect("the owned namespace has a default route");
+    assert_eq!(local, Ipv4Addr::new(192, 0, 2, 2));
+    assert_eq!(gateway, Ipv4Addr::new(192, 0, 2, 1));
+    for config in [
+        Config {
+            enable_pcp: false,
+            enable_upnp: false,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        },
+        Config::default(),
+        Config {
+            enable_pcp: true,
+            enable_upnp: false,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        },
+    ] {
+        let pcp_enabled = config.enable_pcp;
+        let server = stub(gateway).await;
+        let (tx, rx) = mpsc::channel(1);
+        let (mut service, mut external, mut info) =
+            Service::new(config, None, rx, None, None, Default::default());
+        service.local_port = NonZeroU16::new(PORT);
+        assert!(service.bound.is_none() && service.io_factory.is_none());
+        let (probe_tx, _probe_rx) = oneshot::channel();
+        service.probe_request(probe_tx);
+        tokio::join!(
+            probe_done(&mut service),
+            answer_recovery_probe(&server, pcp_enabled)
+        );
+        assert!(service.full_probe.output().nat_pmp);
+        assert!(!service.full_probe.output().pcp);
+        service.get_mapping(None);
+        tokio::join!(mapping_done(&mut service), map(&server, 60));
+        assert!(external.borrow_and_update().is_some());
+        assert!(info.borrow_and_update().is_some());
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let bad_address = async {
+            let mut buf = [0u8; 32];
+            let (len, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(len, 12);
+            assert_eq!(peer.ip(), local);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), PORT);
+            assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+            server
+                .send_to(&pmp_map_response(PORT, EXTERNAL_PORT, 60), peer)
+                .await
+                .unwrap();
+            let (len, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(&buf[..len], &[0, 0]);
+            server.send_to(&[0], peer).await.unwrap();
+            let (len, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(len, 12);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), PORT);
+            assert_eq!(&buf[6..12], &[0; 6]);
+        };
+        tokio::join!(mapping_done(&mut service), bad_address);
+        assert!(external.has_changed().unwrap());
+        assert!(external.borrow_and_update().is_none());
+        assert!(info.has_changed().unwrap());
+        assert!(info.borrow_and_update().is_none());
+        assert!(service.current_mapping.current().is_none());
+        assert!(
+            service.retry_at.is_some(),
+            "a withdrawn default mapping needs a bounded retry"
+        );
+        assert_eq!(service.retry_delay, RETRY_MIN * 2);
+
+        let running = tokio::spawn(service.run());
+        let router = tokio::spawn(async move {
+            // Each bounded retry rediscovers all enabled protocols before selecting NAT-PMP.
+            answer_recovery_probe(&server, pcp_enabled).await;
+            rejected_map(&server, 2).await;
+            answer_recovery_probe(&server, pcp_enabled).await;
+            map(&server, 60).await;
+            let mut buf = [0u8; 32];
+            let (len, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(len, 12);
+            assert_eq!(&buf[6..12], &[0; 6]);
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while info.borrow_and_update().is_none() {
+                info.changed().await.expect("service remains live");
+            }
+        })
+        .await
+        .expect("the retry timer rebuilds the mapping after the gateway recovers");
+        assert_eq!(
+            info.borrow().as_ref().unwrap().external.port(),
+            EXTERNAL_PORT
+        );
+        assert_eq!(external.borrow().unwrap().port(), EXTERNAL_PORT);
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(3), running)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), router)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unbound_recovery_backoff_stays_bounded_and_stops_on_deactivation() {
+    let mut service = service(None);
+    service.retry_external = Some((
+        Ipv4Addr::new(203, 0, 113, 7),
+        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
+    ));
+    for _ in 0..20 {
+        service.retry_at = None;
+        service.schedule_retry();
+        assert!(service.retry_at.is_some());
+        assert!(service.retry_delay <= RETRY_MAX);
+    }
+    let first = service.retry_at;
+    service.schedule_retry();
+    assert_eq!(service.retry_at, first, "only one retry timer is owned");
+    service.update_local_port(None).await;
+    assert!(service.retry_at.is_none());
+    assert!(service.retry_external.is_none());
+    assert_eq!(service.retry_delay, RETRY_MIN);
+    service.schedule_retry();
+    assert!(service.retry_at.is_none());
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn unbound_recovery_empty_probe_schedules_backoff_and_port_change_cancels_probe() {
+    let mut service = service(None);
+    service.retry_external = Some((
+        Ipv4Addr::new(203, 0, 113, 7),
+        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
+    ));
+    service.probe_task_port = service.local_port;
+    service.on_probe_result(Ok(Probe::empty()), Vec::new());
+    assert!(service.retry_at.is_some());
+    assert!(
+        service.mapping_task.is_none(),
+        "an empty probe must not select a blind fallback"
+    );
+    assert_eq!(service.retry_delay, RETRY_MIN * 2);
+
+    let (tx, rx) = oneshot::channel();
+    service.probing_task = Some((
+        AbortOnDropHandle::new(tokio::spawn(std::future::pending::<Probe>())),
+        vec![tx],
+    ));
+    service.update_local_port(None).await;
+    assert!(service.probing_task.is_none());
+    assert!(service.retry_at.is_none());
+    assert!(service.retry_external.is_none());
+    assert!(matches!(
+        rx.await.unwrap(),
+        Err(ProbeError::ChannelClosed { .. })
+    ));
+    service.shutdown().await;
+}
+
 #[tokio::test]
 async fn ordinary_client_keeps_its_existing_retry_semantics() {
     let mut service = service(None);

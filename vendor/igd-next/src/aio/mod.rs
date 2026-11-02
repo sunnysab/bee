@@ -2,6 +2,9 @@
 
 mod gateway;
 
+/// Host-provided controlled I/O interfaces.
+pub mod controlled;
+
 #[cfg(feature = "aio_tokio")]
 pub mod tokio;
 

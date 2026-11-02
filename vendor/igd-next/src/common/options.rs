@@ -4,17 +4,38 @@ use std::{fmt, io, sync::Arc};
 
 /// Read-only authorization checked before each logical discovery or control request.
 #[derive(Clone)]
-pub struct RequestGuard(Arc<dyn Fn() -> io::Result<()> + Send + Sync>);
+pub struct RequestGuard {
+    check: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
+    #[cfg(feature = "aio_tokio")]
+    io: Option<Arc<dyn crate::aio::controlled::Factory>>,
+}
 
 impl RequestGuard {
     /// Creates a guard; `None` preserves the original unguarded behavior.
     pub fn new(check: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(check))
+        Self {
+            check: Arc::new(check),
+            #[cfg(feature = "aio_tokio")]
+            io: None,
+        }
     }
 
     /// Authorizes one request; an already started request cannot be recalled.
     pub fn check(&self) -> io::Result<()> {
-        (self.0)()
+        (self.check)()
+    }
+
+    /// Attaches host-controlled I/O without changing the logical request check.
+    #[cfg(feature = "aio_tokio")]
+    pub fn with_io(mut self, io: Arc<dyn crate::aio::controlled::Factory>) -> Self {
+        self.io = Some(io);
+        self
+    }
+
+    /// Returns the optional host-controlled I/O factory.
+    #[cfg(feature = "aio_tokio")]
+    pub fn io(&self) -> Option<&Arc<dyn crate::aio::controlled::Factory>> {
+        self.io.as_ref()
     }
 }
 

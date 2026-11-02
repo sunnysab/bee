@@ -6,9 +6,87 @@
 
 use std::{io, net::Ipv4Addr};
 
+use igd_next::aio::controlled::{Datagram, Factory, Protocol, Purpose};
 #[cfg(target_os = "linux")]
 use netwatch::BindOptions;
 use netwatch::UdpSocket;
+
+#[derive(Debug)]
+pub(crate) enum RequestSocket {
+    Default(UdpSocket),
+    Controlled(Box<dyn Datagram>),
+}
+
+impl RequestSocket {
+    pub(crate) fn connect(&self, target: std::net::SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Default(socket) => socket.connect(target),
+            Self::Controlled(socket) => socket.connect(target),
+        }
+    }
+
+    pub(crate) async fn send(&self, bytes: &[u8]) -> io::Result<usize> {
+        let sent = match self {
+            Self::Default(socket) => return socket.send(bytes).await,
+            Self::Controlled(socket) => socket.send(bytes).await?,
+        };
+        if sent != bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial datagram send",
+            ));
+        }
+        Ok(sent)
+    }
+
+    pub(crate) async fn recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = match self {
+            Self::Default(socket) => return socket.recv(bytes).await,
+            Self::Controlled(socket) => socket.recv(bytes).await?,
+        };
+        if read > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid datagram length",
+            ));
+        }
+        Ok(read)
+    }
+}
+
+pub(crate) fn request_udp(
+    binding: Option<&GatewayBinding>,
+    local_ip: Ipv4Addr,
+    factory: Option<&dyn Factory>,
+    protocol: Protocol,
+    purpose: Purpose,
+) -> io::Result<RequestSocket> {
+    match factory {
+        Some(factory) => {
+            let binding = binding.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "controlled socket requires a binding",
+                )
+            })?;
+            if binding.local_addr != local_ip {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "request does not match the gateway binding",
+                ));
+            }
+            let socket = factory.datagram(binding, protocol, purpose)?;
+            if socket.local_addr()?.ip() != std::net::IpAddr::V4(local_ip) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "controlled socket has the wrong local address",
+                ));
+            }
+            Ok(RequestSocket::Controlled(socket))
+        }
+        None => Ok(RequestSocket::Default(udp(binding, local_ip)?)),
+    }
+}
 
 /// Trusted egress context, shared with [`crate::Client::new_bound`] callers.
 pub use igd_next::GatewayBinding;
