@@ -1,10 +1,12 @@
-//! Pure mapping ownership and epoch contract; this module grants no I/O authority.
+//! Mapping ownership facts and private prepared transport; metadata is not I/O authority.
+mod transport;
 use super::member::MemberFence;
 use portmapper::controlled::{
     NatPmpRequestView, NatPmpResponseView, PcpRequestView, PcpResponseView, Purpose,
 };
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
+pub(crate) use transport::Factory;
 
 const CAPACITY: usize = 32;
 const MAX_LEASE: u32 = 7200;
@@ -23,11 +25,12 @@ struct Token {
     operation: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Record {
     token: Token,
     request: Request,
     sent_at: Option<Instant>,
+    wire: Option<Vec<u8>>,
     superseded: bool,
     external: Option<u16>,
     expires: Instant,
@@ -202,11 +205,68 @@ impl Policy {
             token,
             request,
             sent_at: None,
+            wire: None,
             superseded: false,
             external: None,
             expires,
         });
         Some(token)
+    }
+
+    // Reserve a checked MAP exchange and retain the actual request bytes for retry matching.
+    fn begin_exchange(
+        &mut self,
+        socket: u64,
+        operation: u64,
+        request: Request,
+        wire: &[u8],
+        binding: Option<(u64, bool)>,
+        now: Instant,
+    ) -> Option<Token> {
+        let checked = match request {
+            Request::Pcp(_) => Request::Pcp(portmapper::controlled::pcp_request(wire).ok()?),
+            Request::Pmp(_) => Request::Pmp(portmapper::controlled::nat_pmp_request(wire).ok()?),
+        };
+        if checked != request {
+            return None;
+        }
+        let token = self.begin(socket, operation, request, binding, now)?;
+        self.records.last_mut()?.wire = Some(wire.to_vec());
+        Some(token)
+    }
+
+    // Records an observed complete retry without moving the first-send lease ceiling.
+    fn retry_sent(
+        &mut self,
+        token: Token,
+        socket: u64,
+        wire: &[u8],
+        binding: Option<(u64, bool)>,
+        now: Instant,
+    ) -> bool {
+        let Some(index) = self.records.iter().position(|r| r.token == token) else {
+            self.poison();
+            return false;
+        };
+        let record = &self.records[index];
+        if socket != token.socket || record.wire.as_deref() != Some(wire) {
+            // An observed send with an unproven request identity cannot preserve any owner.
+            self.poison();
+            return false;
+        }
+        let request = record.request;
+        let valid = self.current(token, binding, now)
+            && record.sent_at.is_some_and(|sent| now >= sent)
+            && record.external.is_none()
+            && !record.superseded
+            && now < record.expires;
+        for (other, record) in self.records.iter_mut().enumerate() {
+            if other != index && same_mapping(record.request, request) {
+                record.superseded = true;
+            }
+        }
+        self.records[index].superseded |= !valid;
+        valid
     }
 
     // Records an observed complete send; the result only says whether it can be confirmed.
@@ -216,7 +276,7 @@ impl Policy {
             self.poison();
             return false;
         };
-        let record = self.records[index];
+        let record = self.records[index].clone();
         let confirmable = self.current(token, binding, now)
             && record.sent_at.is_none()
             && !record.superseded
@@ -322,7 +382,18 @@ impl Policy {
     }
 
     // Cleanup remains possible after member withdrawal, but never treats Purpose as ownership.
+    #[cfg(test)]
     fn cleanup(&mut self, purpose: Purpose, request: Request, now: Instant) -> bool {
+        self.cleanup_with_scope(purpose, request, now, None)
+    }
+
+    fn cleanup_with_scope(
+        &mut self,
+        purpose: Purpose,
+        request: Request,
+        now: Instant,
+        scope: Option<u64>,
+    ) -> bool {
         if self.terminal {
             return false;
         }
@@ -339,7 +410,10 @@ impl Policy {
             return false;
         }
         self.records.iter().any(|record| {
-            if record.superseded || record.external != Some(external_port) {
+            if scope.is_some_and(|scope| scope != record.token.socket)
+                || record.superseded
+                || record.external != Some(external_port)
+            {
                 return false;
             }
             match (record.request, request) {
@@ -477,6 +551,52 @@ mod tests {
             external_port,
             nonce,
         }
+    }
+
+    #[test]
+    fn cleanup_scope_distinguishes_same_port_renewal_and_failed_send() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let old = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(old, binding, now));
+        assert!(p.confirm(old, pmp_ack(4242, 60), binding, now));
+        let cleanup = purpose(None, 4242);
+        let unsent = p.begin(2, 2, pmp(60, 4242), binding, now).unwrap();
+        p.failed_before_send(unsent);
+        assert!(p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(1)));
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(2)));
+        let new = p.begin(3, 3, pmp(60, 4242), binding, now).unwrap();
+        assert!(p.full_sent(new, binding, now));
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(1)));
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(3)));
+        assert!(p.confirm(new, pmp_ack(4242, 60), binding, now));
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(1)));
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(2)));
+        assert!(p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(3)));
+        p.revoke();
+        assert!(!p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(1)));
+        assert!(p.cleanup_with_scope(cleanup, pmp(0, 0), now, Some(3)));
+    }
+
+    #[test]
+    fn cleanup_scope_distinguishes_same_nonce_and_expires_without_reviving_old_scope() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let old = p.begin(1, 1, pcp(60, 7), binding, now).unwrap();
+        assert!(p.full_sent(old, binding, now));
+        assert!(p.confirm(old, pcp_ack(7), binding, now));
+        let cleanup = purpose(Some([7; 12]), 4242);
+        let new = p.begin(2, 2, pcp(60, 7), binding, now).unwrap();
+        assert!(p.full_sent(new, binding, now));
+        assert!(!p.cleanup_with_scope(cleanup, pcp(0, 7), now, Some(1)));
+        assert!(p.confirm(new, pcp_ack(7), binding, now));
+        assert!(!p.cleanup_with_scope(cleanup, pcp(0, 7), now, Some(1)));
+        assert!(p.cleanup_with_scope(cleanup, pcp(0, 7), now, Some(2)));
+        let expired = now + Duration::from_secs(61);
+        assert!(!p.cleanup_with_scope(cleanup, pcp(0, 7), expired, Some(1)));
+        assert!(!p.cleanup_with_scope(cleanup, pcp(0, 7), expired, Some(2)));
     }
 
     #[test]
@@ -780,6 +900,75 @@ mod tests {
             pmp(0, 0),
             now + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn same_wire_retry_keeps_first_send_deadline() {
+        let now = Instant::now();
+        let b = Some((1, true));
+        let mut wire = [0u8; 12];
+        wire[1] = 1;
+        wire[4..6].copy_from_slice(&47817u16.to_be_bytes());
+        wire[8..12].copy_from_slice(&60u32.to_be_bytes());
+        let request = Request::Pmp(nat_pmp_request(&wire).unwrap());
+        let mut p = setup(now);
+        let token = p.begin_exchange(1, 1, request, &wire, b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        assert!(p.retry_sent(token, 1, &wire, b, now + Duration::from_secs(1)));
+        assert!(p.confirm(token, pmp_ack(4242, 3), b, now + Duration::from_secs(2)));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(2)));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(3)));
+
+        let mut p = setup(now);
+        let token = p.begin_exchange(1, 1, request, &wire, b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        assert!(p.retry_sent(token, 1, &wire, b, now + Duration::from_secs(2)));
+        assert!(!p.confirm(token, pmp_ack(4242, 1), b, now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn retry_requires_actual_bytes_socket_and_current_epoch() {
+        let now = Instant::now();
+        let b = Some((1, true));
+        let mut wire = [0u8; 12];
+        wire[1] = 1;
+        wire[4..6].copy_from_slice(&47817u16.to_be_bytes());
+        wire[8..12].copy_from_slice(&60u32.to_be_bytes());
+        let request = Request::Pmp(nat_pmp_request(&wire).unwrap());
+        for mismatch in 0..3 {
+            let mut p = setup(now);
+            let token = p.begin_exchange(1, 1, request, &wire, b, now).unwrap();
+            assert!(p.full_sent(token, b, now));
+            let mut sent = wire;
+            if mismatch == 0 {
+                sent[7] = 1;
+            }
+            if mismatch == 2 {
+                p.revoke();
+            }
+            assert!(!p.retry_sent(token, if mismatch == 1 { 2 } else { 1 }, &sent, b, now));
+            assert!(!p.confirm(token, pmp_ack(4242, 60), b, now));
+        }
+    }
+
+    #[test]
+    fn retry_never_revives_a_superseded_exchange() {
+        let now = Instant::now();
+        let b = Some((1, true));
+        let mut wire = [0u8; 12];
+        wire[1] = 1;
+        wire[4..6].copy_from_slice(&47817u16.to_be_bytes());
+        wire[8..12].copy_from_slice(&60u32.to_be_bytes());
+        let request = Request::Pmp(nat_pmp_request(&wire).unwrap());
+        let mut p = setup(now);
+        let old = p.begin_exchange(1, 1, request, &wire, b, now).unwrap();
+        assert!(p.full_sent(old, b, now));
+        let new = p.begin_exchange(2, 2, request, &wire, b, now).unwrap();
+        assert!(p.full_sent(new, b, now));
+        assert!(!p.confirm(old, pmp_ack(4242, 60), b, now));
+        assert!(!p.retry_sent(old, 1, &wire, b, now));
+        assert!(!p.confirm(old, pmp_ack(4242, 60), b, now));
+        assert!(!p.confirm(new, pmp_ack(4243, 60), b, now));
     }
 
     #[test]

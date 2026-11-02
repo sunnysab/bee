@@ -1,0 +1,925 @@
+//! Prepared Native UDP transport. The Node scope and fixture gates remain closed.
+use super::{MemberFence, Policy, Request, Response, Token};
+use crate::permit::HostPermit;
+use mesh_core::native::{ConnectionLease, MappingProtocol, Protocol as Transport};
+use portmapper::controlled::{
+    self, InspectError, IoFuture, NatPmpRequestView, NatPmpResponseView, PcpRequestView,
+    PcpResponseView, Protocol, Purpose,
+};
+use portmapper::{BindingState, Config, GatewayBinding};
+use std::ffi::CString;
+use std::fmt;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
+
+fn deny(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+fn core_error(error: mesh_core::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, error)
+}
+
+// The outer adapter must establish HostPermit, FD, member, binding and peer authority first.
+fn receive(
+    permit: &mesh_core::native::NativePermit,
+    socket: &UdpSocket,
+    bytes: &mut [u8],
+) -> io::Result<(usize, Option<SocketAddrV4>)> {
+    permit.check().map_err(core_error)?;
+    // SAFETY: zero initializes writable sockaddr_in storage for recvfrom.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+    // SAFETY: socket is owned and both writable buffers have their stated lengths.
+    let read = unsafe {
+        libc::recvfrom(
+            socket.as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_TRUNC,
+            std::ptr::from_mut(&mut address).cast(),
+            &mut length,
+        )
+    };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = read as usize;
+    if let Err(error) = permit.charge_datagram(read) {
+        // The packet is already consumed; terminate instead of accepting uncharged retries.
+        permit.close();
+        return Err(core_error(error));
+    }
+    let source = (length as usize == std::mem::size_of_val(&address)
+        && address.sin_family == libc::AF_INET as libc::sa_family_t)
+        .then(|| {
+            SocketAddrV4::new(
+                Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be(address.sin_port),
+            )
+        });
+    Ok((read, source))
+}
+fn checked_request(protocol: Protocol, bytes: &[u8]) -> io::Result<Request> {
+    match protocol {
+        Protocol::Pcp => controlled::pcp_request(bytes).map(Request::Pcp),
+        Protocol::NatPmp => controlled::nat_pmp_request(bytes).map(Request::Pmp),
+        Protocol::UpnpSsdp => return Err(io::ErrorKind::Unsupported.into()),
+    }
+    .map_err(|_| deny("NATIVE_MAPPING_WIRE_DENIED"))
+}
+fn check_scope(purpose: Purpose, scope: Option<u64>) -> io::Result<()> {
+    match (purpose, scope) {
+        (Purpose::Live, None) => Ok(()),
+        (Purpose::Cleanup { .. }, Some(scope)) if scope != 0 && scope != u64::MAX => Ok(()),
+        _ => Err(deny("NATIVE_MAPPING_SCOPE_DENIED")),
+    }
+}
+
+fn mapping_protocol(protocol: Protocol) -> io::Result<MappingProtocol> {
+    match protocol {
+        Protocol::Pcp => Ok(MappingProtocol::Pcp),
+        Protocol::NatPmp => Ok(MappingProtocol::NatPmp),
+        Protocol::UpnpSsdp => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+fn cleanup_request(protocol: Protocol, purpose: Purpose, ip: Ipv4Addr) -> io::Result<Request> {
+    let Purpose::Cleanup {
+        internal_port,
+        external_port,
+        nonce,
+    } = purpose
+    else {
+        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+    };
+    if internal_port == 0 || external_port == 0 {
+        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+    }
+    match (protocol, nonce) {
+        (Protocol::Pcp, Some(nonce)) => Ok(Request::Pcp(PcpRequestView::Map {
+            client_ip: ip,
+            nonce,
+            internal_port,
+            suggested_external_port: 0,
+            suggested_external_ip: Ipv4Addr::UNSPECIFIED,
+            lifetime: 0,
+        })),
+        (Protocol::NatPmp, None) => Ok(Request::Pmp(NatPmpRequestView::Map {
+            internal_port,
+            suggested_external_port: 0,
+            lifetime: 0,
+        })),
+        _ => Err(deny("NATIVE_MAPPING_CLEANUP_DENIED")),
+    }
+}
+
+struct State {
+    policy: Policy,
+    member: MemberFence,
+    allowed: bool,
+    binding: Option<watch::Receiver<BindingState>>,
+    socket_serial: u64,
+    operation_serial: u64,
+}
+impl State {
+    fn binding(&self) -> Option<(u64, bool)> {
+        let receiver = self.binding.as_ref()?;
+        if receiver.has_changed().is_err() {
+            return None;
+        }
+        let value = *receiver.borrow();
+        Some((value.revision, value.valid))
+    }
+    fn serial(&mut self, socket: bool) -> io::Result<u64> {
+        let counter = if socket {
+            &mut self.socket_serial
+        } else {
+            &mut self.operation_serial
+        };
+        match counter.checked_add(1).filter(|next| *next != u64::MAX) {
+            Some(next) => {
+                *counter = next;
+                Ok(next)
+            }
+            None => {
+                self.policy.poison();
+                self.allowed = false;
+                Err(deny("NATIVE_MAPPING_SERIAL_EXHAUSTED"))
+            }
+        }
+    }
+}
+
+struct Inner {
+    permit: HostPermit,
+    binding: GatewayBinding,
+    mesh: SocketAddrV4,
+    observer: UdpSocket,
+    device: CString,
+    interface: u32,
+    state: Mutex<State>,
+}
+impl Inner {
+    fn state(&self) -> io::Result<MutexGuard<'_, State>> {
+        self.state
+            .lock()
+            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))
+    }
+    fn target(&self) -> SocketAddr {
+        SocketAddrV4::new(self.binding.gateway_addr, 5351).into()
+    }
+    fn observed_mesh(&self) -> io::Result<()> {
+        self.permit
+            .check_socket_namespace(&self.observer)
+            .map_err(core_error)?;
+        let actual =
+            super::super::check_udp_socket(&self.permit, &self.observer).map_err(core_error)?;
+        if actual != SocketAddr::V4(self.mesh) {
+            self.permit.close();
+            return Err(deny("NATIVE_MAPPING_MESH_CHANGED"));
+        }
+        self.permit
+            .core()
+            .mapping_for_mesh(self.mesh)
+            .map_err(core_error)?;
+        Ok(())
+    }
+    fn socket(&self, socket: &UdpSocket, protocol: Protocol, connected: bool) -> io::Result<()> {
+        self.observed_mesh()?;
+        self.permit
+            .check_socket_namespace(socket)
+            .map_err(core_error)?;
+        self.permit
+            .core()
+            .check_mapping_target(mapping_protocol(protocol)?, Transport::Udp, self.target())
+            .map_err(core_error)?;
+        let local = socket.local_addr()?;
+        // SAFETY: F_GETFL/F_GETFD inspect the live owned FD and have no pointer arguments.
+        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
+        let descriptor = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+        if local.ip() != std::net::IpAddr::V4(*self.mesh.ip())
+            || local.port() == 0
+            || flags < 0
+            || flags & libc::O_NONBLOCK == 0
+            || descriptor < 0
+            || descriptor & libc::FD_CLOEXEC == 0
+            || connected && socket.peer_addr()? != self.target()
+        {
+            self.permit.close();
+            return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
+        }
+        if let Err(error) =
+            super::super::check_device(socket.as_raw_fd(), &self.device, self.interface)
+        {
+            self.permit.close();
+            return Err(core_error(error));
+        }
+        Ok(())
+    }
+}
+
+/// Private prepared adapter, not an independent permission or a public construction API.
+pub(crate) struct Factory {
+    inner: Arc<Inner>,
+}
+impl fmt::Debug for Factory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeMappingFactory")
+    }
+}
+impl Factory {
+    pub(crate) fn prepare(
+        permit: HostPermit,
+        mesh: &UdpSocket,
+        binding: &GatewayBinding,
+        member: MemberFence,
+    ) -> io::Result<(Arc<Self>, Config)> {
+        binding.validate().map_err(deny)?;
+        permit.check_socket_namespace(mesh).map_err(core_error)?;
+        let actual = super::super::check_udp_socket(&permit, mesh).map_err(core_error)?;
+        let SocketAddr::V4(local) = actual else {
+            return Err(deny("NATIVE_MAPPING_IPV4_REQUIRED"));
+        };
+        let grant = permit.core().mapping_for_mesh(local).map_err(core_error)?;
+        let interface = super::super::interface(&permit, actual).map_err(core_error)?;
+        if binding.local_addr != *local.ip()
+            || binding.gateway_addr != grant.gateway
+            || binding.interface != interface.name
+            || !member.current_at(Instant::now())
+            || grant.protocols.contains(&MappingProtocol::Upnp)
+        {
+            return Err(deny("NATIVE_MAPPING_CONTEXT_DENIED"));
+        }
+        let config = Config {
+            enable_pcp: grant.protocols.contains(&MappingProtocol::Pcp),
+            enable_nat_pmp: grant.protocols.contains(&MappingProtocol::NatPmp),
+            enable_upnp: false,
+            protocol: portmapper::Protocol::Udp,
+        };
+        let device = super::super::device_name(&interface.name).map_err(core_error)?;
+        let index = interface.index;
+        let observer = mesh.try_clone()?;
+        let mut policy = Policy::new(*local.ip(), local.port());
+        // Preserve the verified member floor without inventing a valid binding observation.
+        policy.fence = Some(member);
+        let factory = Self {
+            inner: Arc::new(Inner {
+                permit,
+                binding: binding.clone(),
+                mesh: local,
+                observer,
+                device,
+                interface: index,
+                state: Mutex::new(State {
+                    policy,
+                    member,
+                    allowed: true,
+                    binding: None,
+                    socket_serial: 0,
+                    operation_serial: 0,
+                }),
+            }),
+        };
+        Ok((Arc::new(factory), config))
+    }
+    pub(crate) fn attach(&self, binding: watch::Receiver<BindingState>) -> io::Result<()> {
+        let mut state = self.inner.state()?;
+        if state.binding.is_some() {
+            return Err(deny("NATIVE_MAPPING_BINDING_ALREADY_SET"));
+        }
+        state.binding = Some(binding);
+        Ok(())
+    }
+    pub(crate) fn confirm_member(&self, member: MemberFence) -> io::Result<()> {
+        let mut state = self.inner.state()?;
+        let now = Instant::now();
+        let merged = match state.member.merge(member, now) {
+            Ok(member) => member,
+            Err(error) => {
+                state.allowed = false;
+                state.policy.revoke();
+                return Err(core_error(error));
+            }
+        };
+        state.member = merged;
+        state.allowed = true;
+        if let Some((revision, valid)) = state.binding() {
+            state.policy.refresh(merged, revision, valid, now);
+        }
+        Ok(())
+    }
+    pub(crate) fn revoke(&self) {
+        if let Ok(mut state) = self.inner.state() {
+            state.allowed = false;
+            state.policy.revoke();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Idle,
+    Announce,
+    Address,
+    Map { token: Token, confirmed: bool },
+}
+struct Datagram {
+    inner: Arc<Inner>,
+    socket: AsyncFd<UdpSocket>,
+    _connection: ConnectionLease,
+    protocol: Protocol,
+    purpose: Purpose,
+    cleanup_scope: Option<u64>,
+    context: Token,
+    phase: Mutex<Phase>,
+}
+impl fmt::Debug for Datagram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeMappingDatagram")
+    }
+}
+impl controlled::Factory for Factory {
+    fn datagram(
+        &self,
+        binding: &GatewayBinding,
+        protocol: Protocol,
+        purpose: Purpose,
+    ) -> io::Result<Box<dyn controlled::Datagram>> {
+        self.datagram_scoped(binding, protocol, purpose, None)
+    }
+
+    fn datagram_scoped(
+        &self,
+        binding: &GatewayBinding,
+        protocol: Protocol,
+        purpose: Purpose,
+        scope: Option<u64>,
+    ) -> io::Result<Box<dyn controlled::Datagram>> {
+        check_scope(purpose, scope)?;
+        if binding != &self.inner.binding {
+            return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
+        }
+        let protocol_grant = mapping_protocol(protocol)?;
+        let mut state = self.inner.state()?;
+        self.inner.observed_mesh()?;
+        self.inner
+            .permit
+            .core()
+            .check_mapping_target(protocol_grant, Transport::Udp, self.inner.target())
+            .map_err(core_error)?;
+        let now = Instant::now();
+        match purpose {
+            Purpose::Live => {
+                let (revision, valid) = state
+                    .binding()
+                    .ok_or_else(|| deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"))?;
+                let member = state.member;
+                if !state.allowed || !state.policy.refresh(member, revision, valid, now) {
+                    return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                }
+            }
+            Purpose::Cleanup { .. } => {
+                let request = cleanup_request(protocol, purpose, *self.inner.mesh.ip())?;
+                if !state
+                    .policy
+                    .cleanup_with_scope(purpose, request, now, scope)
+                {
+                    return Err(deny("NATIVE_MAPPING_OWNER_UNKNOWN"));
+                }
+            }
+        }
+        let context = Token {
+            epoch: state.policy.epoch,
+            binding: state.policy.binding.unwrap_or(0),
+            socket: state.serial(true)?,
+            operation: 0,
+        };
+        let connection = self
+            .inner
+            .permit
+            .core()
+            .acquire_connection()
+            .map_err(core_error)?;
+        let socket = UdpSocket::from(super::super::udp_fd(false)?);
+        super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
+            .map_err(core_error)?;
+        let local = super::super::Address::new(SocketAddrV4::new(*self.inner.mesh.ip(), 0).into());
+        let (address, length) = local.parts();
+        // SAFETY: address and length refer to a live, initialized sockaddr for this family.
+        if unsafe { libc::bind(socket.as_raw_fd(), address, length) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.inner.socket(&socket, protocol, false)?;
+        // SAFETY: the owned UdpSocket stays in AsyncFd until drop; its FD is never swapped.
+        let socket = unsafe { AsyncFd::register(socket) }?;
+        Ok(Box::new(Datagram {
+            inner: self.inner.clone(),
+            socket,
+            _connection: connection,
+            protocol,
+            purpose,
+            cleanup_scope: scope,
+            context,
+            phase: Mutex::new(Phase::Idle),
+        }))
+    }
+}
+impl Datagram {
+    fn current(&self, state: &State, connected: bool) -> io::Result<()> {
+        self.inner
+            .socket(self.socket.get_ref(), self.protocol, connected)?;
+        if self.purpose == Purpose::Live
+            && (!state.allowed
+                || !state
+                    .policy
+                    .current(self.context, state.binding(), Instant::now()))
+        {
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
+        Ok(())
+    }
+    fn deadline(&self) -> io::Result<tokio::time::Instant> {
+        let state = self.inner.state()?;
+        self.current(&state, true)?;
+        let now = Instant::now();
+        let duration = if self.purpose == Purpose::Live {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(2)
+        };
+        let mut deadline = now
+            .checked_add(duration.min(self.inner.permit.core().remaining().map_err(core_error)?))
+            .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
+        if self.purpose == Purpose::Live {
+            let member = state
+                .policy
+                .fence
+                .ok_or_else(|| deny("NATIVE_MAPPING_NOT_CURRENT"))?;
+            deadline = deadline.min(member.deadline);
+            if let Some(m8) = member.m8_deadline {
+                deadline = deadline.min(m8);
+            }
+        }
+        Ok(deadline.into())
+    }
+    fn try_send(&self, bytes: &[u8]) -> io::Result<usize> {
+        let mut state = self.inner.state()?;
+        self.current(&state, true)?;
+        let mut phase = self
+            .phase
+            .lock()
+            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
+        let request = checked_request(self.protocol, bytes)?;
+        let mut new_token = None;
+        let mut retry = None;
+        let next = if self.purpose != Purpose::Live {
+            check_scope(self.purpose, self.cleanup_scope)?;
+            if !state.policy.cleanup_with_scope(
+                self.purpose,
+                request,
+                Instant::now(),
+                self.cleanup_scope,
+            ) {
+                return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+            }
+            *phase
+        } else {
+            match request {
+                Request::Pcp(PcpRequestView::Announce { client_ip })
+                    if client_ip == *self.inner.mesh.ip()
+                        && matches!(*phase, Phase::Idle | Phase::Announce) =>
+                {
+                    Phase::Announce
+                }
+                Request::Pmp(NatPmpRequestView::ExternalAddress)
+                    if matches!(
+                        *phase,
+                        Phase::Idle
+                            | Phase::Address
+                            | Phase::Map {
+                                confirmed: true,
+                                ..
+                            }
+                    ) =>
+                {
+                    Phase::Address
+                }
+                Request::Pcp(PcpRequestView::Map { .. })
+                | Request::Pmp(NatPmpRequestView::Map { .. }) => match *phase {
+                    Phase::Idle => {
+                        let operation = state.serial(false)?;
+                        let binding = state.binding();
+                        let token = state
+                            .policy
+                            .begin_exchange(
+                                self.context.socket,
+                                operation,
+                                request,
+                                bytes,
+                                binding,
+                                Instant::now(),
+                            )
+                            .ok_or_else(|| deny("NATIVE_MAPPING_REQUEST_DENIED"))?;
+                        new_token = Some(token);
+                        Phase::Map {
+                            token,
+                            confirmed: false,
+                        }
+                    }
+                    Phase::Map {
+                        token,
+                        confirmed: false,
+                    } => {
+                        let record = state
+                            .policy
+                            .records
+                            .iter()
+                            .find(|record| record.token == token)
+                            .ok_or_else(|| deny("NATIVE_MAPPING_EXCHANGE_MISSING"))?;
+                        if record.wire.as_deref() != Some(bytes)
+                            || record.sent_at.is_none()
+                            || record.superseded
+                            || Instant::now() >= record.expires
+                        {
+                            return Err(deny("NATIVE_MAPPING_RETRY_DENIED"));
+                        }
+                        retry = Some(token);
+                        *phase
+                    }
+                    _ => return Err(deny("NATIVE_MAPPING_NEW_EXCHANGE_REQUIRES_NEW_SOCKET")),
+                },
+                _ => return Err(deny("NATIVE_MAPPING_REQUEST_DENIED")),
+            }
+        };
+        // The pre-syscall clock is a conservative earliest possible grant start.
+        let sent_at = Instant::now();
+        let result = self
+            .inner
+            .permit
+            .core()
+            .charge_datagram(bytes.len())
+            .map_err(core_error)
+            .and_then(|()| self.socket.get_ref().send(bytes));
+        let sent = match result {
+            Ok(sent) => sent,
+            Err(error) => {
+                if let Some(token) = new_token {
+                    state.policy.failed_before_send(token);
+                }
+                return Err(error);
+            }
+        };
+        if sent != bytes.len() {
+            state.policy.poison();
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        *phase = next;
+        let binding = state.binding();
+        let eligible = if let Some(token) = new_token {
+            state.policy.full_sent(token, binding, sent_at)
+        } else if let Some(token) = retry {
+            state
+                .policy
+                .retry_sent(token, self.context.socket, bytes, binding, sent_at)
+        } else {
+            true
+        };
+        if self.purpose == Purpose::Live
+            && (!eligible
+                || !state
+                    .policy
+                    .current(self.context, state.binding(), Instant::now()))
+        {
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
+        Ok(sent)
+    }
+    fn try_recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut state = self.inner.state()?;
+        self.current(&state, true)?;
+        if self.purpose != Purpose::Live {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut phase = self
+            .phase
+            .lock()
+            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
+        if matches!(*phase, Phase::Idle) {
+            return Err(deny("NATIVE_MAPPING_NO_REQUEST"));
+        }
+        let (read, source) = receive(self.inner.permit.core(), self.socket.get_ref(), bytes)?;
+        if read > bytes.len() || source.map(SocketAddr::V4) != Some(self.inner.target()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH",
+            ));
+        }
+        let response = match self.protocol {
+            Protocol::Pcp => controlled::pcp_response(&bytes[..read]).map(Response::Pcp),
+            Protocol::NatPmp => controlled::nat_pmp_response(&bytes[..read]).map(Response::Pmp),
+            Protocol::UpnpSsdp => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        match response {
+            // Preserve the SDK's own failure/fallback classification without granting ownership.
+            Err(InspectError::NonSuccess) => return Ok(read),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "NATIVE_MAPPING_BAD_REPLY",
+                ));
+            }
+            Ok(Response::Pcp(PcpResponseView::Announce { .. }))
+                if matches!(*phase, Phase::Announce) => {}
+            Ok(Response::Pmp(NatPmpResponseView::PublicAddress { .. }))
+                if matches!(*phase, Phase::Address) => {}
+            Ok(response) => {
+                let Phase::Map {
+                    token,
+                    confirmed: false,
+                } = *phase
+                else {
+                    return Err(deny("NATIVE_MAPPING_UNEXPECTED_REPLY"));
+                };
+                let binding = state.binding();
+                if !state
+                    .policy
+                    .confirm(token, response, binding, Instant::now())
+                {
+                    return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
+                }
+                *phase = Phase::Map {
+                    token,
+                    confirmed: true,
+                };
+            }
+        }
+        Ok(read)
+    }
+}
+impl controlled::Datagram for Datagram {
+    fn mapping_scope(&self) -> Option<u64> {
+        (self.purpose == Purpose::Live).then_some(self.context.socket)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        let state = self.inner.state()?;
+        self.current(&state, false)?;
+        self.socket.get_ref().local_addr()
+    }
+    fn connect(&self, target: SocketAddr) -> io::Result<()> {
+        let state = self.inner.state()?;
+        if target != self.inner.target() {
+            return Err(deny("NATIVE_MAPPING_TARGET_DENIED"));
+        }
+        self.current(&state, false)?;
+        self.socket.get_ref().connect(target)?;
+        self.current(&state, true)
+    }
+    fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let deadline = self.deadline()?;
+            loop {
+                let mut ready = tokio::time::timeout_at(deadline, self.socket.writable())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if let Ok(result) = ready.try_io(|_| self.try_send(bytes)) {
+                    return result;
+                }
+            }
+        })
+    }
+    fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let deadline = self.deadline()?;
+            loop {
+                let mut ready = tokio::time::timeout_at(deadline, self.socket.readable())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if let Ok(result) = ready.try_io(|_| self.try_recv(bytes)) {
+                    return result;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Pure Core metadata, not a HostPermit or Native FD/fixture authorization.
+    fn metadata_budget(bytes: u64, control: u16) -> mesh_core::native::NativePermit {
+        use mesh_core::native::{
+            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, NativePermit, Pins,
+            Source, Spec,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let address: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let spec = Spec {
+            network_id: [1; 32],
+            local_node_id: mesh_core::identity::node_id(&[7; 32]),
+            pins: Pins {
+                source: [2; 32],
+                review: [3; 32],
+                authorization: [4; 32],
+            },
+            created_at: now - 1,
+            expires_at: now + 60,
+            hosts: vec![HostBinding {
+                host: Host::Local,
+                public_key: [7; 32],
+                group: Group::Local,
+            }],
+            interfaces: vec![Interface {
+                name: "eth0".into(),
+                index: 2,
+                addresses: vec![address.ip()],
+            }],
+            allowed_endpoints: vec![Endpoint {
+                host: Host::Local,
+                protocol: Transport::Udp,
+                address,
+            }],
+            listeners: vec![Listener {
+                protocol: Transport::Udp,
+                address,
+                sources: vec![Source {
+                    network: "192.0.2.0".parse().unwrap(),
+                    prefix: 24,
+                }],
+            }],
+            limits: Limits {
+                max_connections: 2,
+                max_bytes_per_second: bytes,
+                control_objects_per_second: control,
+            },
+            cleanup_id: [5; 16],
+            public_dht: false,
+            discovery_peers: false,
+            gateway_mapping: None,
+        };
+        NativePermit::authorize(spec.clone(), &spec).unwrap()
+    }
+
+    fn local_pair() -> (UdpSocket, UdpSocket) {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        (receiver, sender)
+    }
+
+    fn assert_over_budget_closes(control_exhausted: bool) {
+        let budget = metadata_budget(32, 2);
+        if control_exhausted {
+            budget.charge_datagram(0).unwrap();
+            budget.charge_datagram(0).unwrap();
+        }
+        let (receiver, sender) = local_pair();
+        let size = if control_exhausted { 1 } else { 64 };
+        sender.send(&vec![7; size]).unwrap();
+        sender.send(&[9]).unwrap();
+        let mut buffer = [0; 8];
+        assert!(receive(&budget, &receiver, &mut buffer).is_err());
+        assert!(
+            budget.check().is_err(),
+            "consumed over-budget receive must close the shared capability"
+        );
+        assert!(budget.acquire_connection().is_err());
+        assert!(receive(&budget, &receiver, &mut buffer).is_err());
+        assert_eq!(receiver.recv(&mut buffer).unwrap(), 1);
+        assert_eq!(
+            buffer[0], 9,
+            "closed capability must leave the next packet queued"
+        );
+    }
+
+    #[test]
+    fn consumed_oversized_receive_closes_before_another_read_or_exchange() {
+        assert_over_budget_closes(false);
+    }
+
+    #[test]
+    fn consumed_control_exhausted_receive_closes_before_another_read_or_exchange() {
+        assert_over_budget_closes(true);
+    }
+
+    #[test]
+    fn received_length_and_control_are_charged_as_one_budget_attempt() {
+        let budget = metadata_budget(32, 2);
+        let (receiver, sender) = local_pair();
+        sender.send(&[7; 8]).unwrap();
+        let (read, source) = receive(&budget, &receiver, &mut [0; 16]).unwrap();
+        assert_eq!(read, 8);
+        assert_eq!(
+            source.map(SocketAddr::V4),
+            Some(sender.local_addr().unwrap())
+        );
+        assert!(budget.charge_datagram(25).is_err());
+        budget.charge_datagram(24).unwrap();
+        assert!(budget.charge_datagram(0).is_err());
+    }
+
+    #[test]
+    fn scope_metadata_requires_a_live_allocator_or_an_explicit_cleanup_origin() {
+        let cleanup = Purpose::Cleanup {
+            internal_port: 4000,
+            external_port: 5000,
+            nonce: None,
+        };
+        assert!(check_scope(Purpose::Live, None).is_ok());
+        assert!(check_scope(Purpose::Live, Some(1)).is_err());
+        assert!(check_scope(cleanup, None).is_err());
+        assert!(check_scope(cleanup, Some(0)).is_err());
+        assert!(check_scope(cleanup, Some(u64::MAX)).is_err());
+        assert!(check_scope(cleanup, Some(1)).is_ok());
+    }
+
+    #[test]
+    fn wire_and_cleanup_metadata_cannot_switch_protocol_or_purpose() {
+        assert_eq!(
+            checked_request(Protocol::NatPmp, &[0, 0]).unwrap(),
+            Request::Pmp(NatPmpRequestView::ExternalAddress)
+        );
+        assert!(checked_request(Protocol::Pcp, &[0, 0]).is_err());
+        assert!(checked_request(Protocol::UpnpSsdp, &[0, 0]).is_err());
+        assert!(mapping_protocol(Protocol::UpnpSsdp).is_err());
+        let ip = Ipv4Addr::new(11, 0, 0, 1);
+        assert!(cleanup_request(Protocol::NatPmp, Purpose::Live, ip).is_err());
+        let pcp = Purpose::Cleanup {
+            internal_port: 4000,
+            external_port: 5000,
+            nonce: Some([7; 12]),
+        };
+        assert!(cleanup_request(Protocol::NatPmp, pcp, ip).is_err());
+        assert!(matches!(
+            cleanup_request(Protocol::Pcp, pcp, ip),
+            Ok(Request::Pcp(PcpRequestView::Map {
+                lifetime: 0,
+                suggested_external_port: 0,
+                ..
+            }))
+        ));
+        let pmp = Purpose::Cleanup {
+            internal_port: 4000,
+            external_port: 5000,
+            nonce: None,
+        };
+        assert!(cleanup_request(Protocol::Pcp, pmp, ip).is_err());
+        assert!(
+            cleanup_request(
+                Protocol::NatPmp,
+                Purpose::Cleanup {
+                    internal_port: 4000,
+                    external_port: 0,
+                    nonce: None
+                },
+                ip
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            cleanup_request(Protocol::NatPmp, pmp, ip),
+            Ok(Request::Pmp(NatPmpRequestView::Map {
+                lifetime: 0,
+                suggested_external_port: 0,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn socket_serial_overflow_is_terminal_without_reusing_an_identity() {
+        let now = Instant::now();
+        let member = MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(60),
+            m8_head: (1, [1; 32]),
+            m8_deadline: Some(now + Duration::from_secs(30)),
+            wall: 1,
+            sampled: now,
+        };
+        let mut state = State {
+            policy: Policy::new(Ipv4Addr::new(11, 0, 0, 1), 4000),
+            member,
+            allowed: true,
+            binding: None,
+            socket_serial: u64::MAX - 2,
+            operation_serial: 0,
+        };
+        assert_eq!(state.serial(true).unwrap(), u64::MAX - 1);
+        assert!(state.serial(true).is_err());
+        assert_eq!(state.socket_serial, u64::MAX - 1);
+        assert!(state.policy.terminal && !state.allowed);
+        assert_eq!(state.binding(), None);
+    }
+}

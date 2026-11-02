@@ -101,6 +101,8 @@ impl MappingSdkCounts {
 pub(crate) struct PortMapping {
     /// Kept until `Client::shutdown` confirms the teardown, so ownership survives cancellation.
     client: Option<Client>,
+    #[cfg(target_os = "linux")]
+    native: Option<Arc<crate::native::mapping::Factory>>,
     info: tokio::sync::watch::Receiver<MappingSnapshot>,
     seen_info_sequence: u64,
     seen_failure_counts: MappingFailureCounts,
@@ -200,6 +202,10 @@ impl PortMapping {
                 self.observation = None;
                 self.disabled = true;
                 self.rebaseline_sdk_metrics();
+                #[cfg(target_os = "linux")]
+                if let Some(factory) = &self.native {
+                    factory.revoke();
+                }
                 if let Some(client) = &self.client {
                     client.deactivate();
                 }
@@ -211,6 +217,10 @@ impl PortMapping {
     /// Withdraws the publication of this generation without giving up a lease a confirmed policy
     /// already produced; a later confirmed allow may publish again under the next generation.
     fn suspend(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(factory) = &self.native {
+            factory.revoke();
+        }
         #[cfg(all(test, feature = "connectivity-dht"))]
         if let Some((epoch, previous)) = self.suspend_permit_checkpoint.take() {
             assert_ne!(
@@ -231,6 +241,10 @@ impl PortMapping {
 
     /// Terminal local withdraw: this slot never publishes again, whatever recovers afterwards.
     fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(factory) = &self.native {
+            factory.revoke();
+        }
         if self.disabled {
             self.rebaseline_sdk_metrics();
             return;
@@ -465,7 +479,15 @@ impl Node {
         }
         self.port_mapping_scope()?;
         self.trust.member(&self.id())?;
-        let member_expires = match self.port_mapping_policy(0)? {
+        #[cfg(target_os = "linux")]
+        let policy_at = if self.native.is_some() {
+            self.native_member_now(0)
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "linux"))]
+        let policy_at = 0;
+        let member_expires = match self.port_mapping_policy(policy_at)? {
             Policy::Allow { member_expires } => member_expires,
             // No confirmed authority, so no new lease may be requested for a candidate.
             Policy::Pending { .. } => return Err(Error::Invalid("PORT_MAPPING_POLICY_PENDING")),
@@ -481,8 +503,42 @@ impl Node {
             return Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"));
         };
         let _entered = handle.enter();
+        #[cfg(target_os = "linux")]
+        let native = if let Some(permit) = &self.native {
+            if self
+                .management_view
+                .as_ref()
+                .is_none_or(|view| !view.active())
+            {
+                return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+            }
+            let member = self.native_member_fence(0, 0)?;
+            Some(crate::native::mapping::Factory::prepare(
+                permit.clone(),
+                &self.sockets[socket],
+                &binding,
+                member,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let client = match &native {
+            Some((factory, config)) => {
+                Client::new_bound_controlled(config.clone(), binding.clone(), factory.clone())
+            }
+            None => Client::new_bound(Config::default(), binding.clone()),
+        }
+        .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
+        #[cfg(not(target_os = "linux"))]
         let client = Client::new_bound(Config::default(), binding.clone())
             .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
+        #[cfg(target_os = "linux")]
+        let native = native.map(|(factory, _)| factory);
+        #[cfg(target_os = "linux")]
+        if let Some(factory) = &native {
+            factory.attach(client.watch_binding_state())?;
+        }
         let info = client.watch_mapping_snapshot();
         let binding_revision = client.binding_state().revision;
         let seen_collection_state = self.telemetry.collection_state();
@@ -494,6 +550,8 @@ impl Node {
         self.port_mapping_serial = generation;
         self.port_mapping = Some(PortMapping {
             client: Some(client),
+            #[cfg(target_os = "linux")]
+            native,
             info,
             seen_info_sequence: 0,
             seen_failure_counts: MappingFailureCounts::default(),
@@ -735,6 +793,20 @@ impl Node {
         }
         match self.port_mapping_policy(now) {
             Ok(Policy::Allow { member_expires }) => {
+                #[cfg(target_os = "linux")]
+                if let Some(factory) = self
+                    .port_mapping
+                    .as_ref()
+                    .and_then(|state| state.native.clone())
+                {
+                    let confirmed = self
+                        .native_member_fence(now, 0)
+                        .and_then(|member| factory.confirm_member(member).map_err(Error::from));
+                    if confirmed.is_err() {
+                        self.port_mapping_stop();
+                        return;
+                    }
+                }
                 let counts = {
                     let state = self.port_mapping.as_mut().expect("checked");
                     state.confirmed = Some(member_expires);
@@ -926,6 +998,15 @@ impl Node {
             return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
         }
         Ok((index, local))
+    }
+}
+
+impl Drop for PortMapping {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(factory) = &self.native {
+            factory.revoke();
+        }
     }
 }
 
