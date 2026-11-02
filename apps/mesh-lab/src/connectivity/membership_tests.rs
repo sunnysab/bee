@@ -35,6 +35,188 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
     Ok((authority, subject, members, ticket))
 }
 
+#[cfg(unix)]
+#[test]
+fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Result<()> {
+    use crate::{Node, enrollment, management};
+    use mesh_core::{
+        management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy},
+        transport::NetScope,
+    };
+    use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "bee-member-fence-{}-{:032x}",
+        std::process::id(),
+        u128::from_be_bytes(mesh_core::random::<16>()?)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let scratch = Scratch(path);
+    const WALL: u64 = 1000;
+    let authority = Identity::generate()?;
+    let subject = Identity::generate()?;
+    let id = subject.id();
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: [7; 32],
+            subject: subject.public(),
+            revision: 1,
+            not_before: WALL,
+            expires: WALL + 120,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes + management::MEMORY_BOUND,
+        ..Default::default()
+    };
+    let mut node = Node::bind_member(
+        subject,
+        enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("sequence"),
+        },
+        &["127.0.0.1:0".parse().unwrap()],
+        NetScope::LoopbackLab,
+        limits,
+        WALL,
+        0,
+    )?;
+    let root = Identity::generate()?;
+    let operations = [
+        Action::AddMember(AddMember {
+            node: id,
+            expires: WALL + 2,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: id,
+            mapping_allow: false,
+            dht_allow: DhtMode::Lookup,
+        }),
+        Action::AddMember(AddMember {
+            node: id,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, action)| {
+        Op::signed(
+            &root,
+            Claims {
+                network: [7; 32],
+                epoch: 1,
+                author_seq: index as u64 + 1,
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )
+    })
+    .collect::<Result<Vec<_>>>()?;
+    node.enable_management(
+        management::Config {
+            state_file: scratch.0.join("management"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        Some(root),
+        WALL,
+        0,
+    )?;
+    let mut operations = operations.into_iter();
+    for (index, op) in operations.by_ref().take(2).enumerate() {
+        node.submit_config(op, WALL, 0)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            node.poll(WALL, 0)?;
+            if node.management_ready()
+                && node
+                    .management_state()
+                    .is_some_and(|state| state.head().0 == index as u64 + 1)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "management commit was not published"
+            );
+            std::thread::yield_now();
+        }
+    }
+    let view = node.management_view.as_ref().unwrap();
+    assert!(view.active());
+    assert!(view.state.member(&id, WALL).is_some());
+    assert!(view.state.member(&id, WALL + 3).is_none());
+    assert_eq!(node.discovery_gate(0), Some((true, Some(DhtMode::Lookup))));
+    assert!(
+        node.enrollment
+            .as_ref()
+            .unwrap()
+            .members
+            .get(&id, WALL + 3, 3000)
+            .is_ok()
+    );
+
+    let snapshot = node.native_member_fence(0, WALL)?;
+    assert!(snapshot.current_at(snapshot.sampled));
+    assert!(
+        !snapshot.current_at(snapshot.sampled + Duration::from_secs(3)),
+        "the production fence must not outlive the confirmed M8 member"
+    );
+
+    node.submit_config(operations.next().unwrap(), WALL + 3, 3000)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        node.poll(WALL + 3, 3000)?;
+        if node.management_ready()
+            && node
+                .management_state()
+                .is_some_and(|state| state.head().0 == 3)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "renewed management commit was not published"
+        );
+        std::thread::yield_now();
+    }
+    let view = node.management_view.as_ref().unwrap();
+    assert!(view.active());
+    assert_eq!(view.state.member(&id, WALL + 3).unwrap().expires, WALL + 60);
+    assert_eq!(
+        node.discovery_gate(3000),
+        Some((true, Some(DhtMode::Lookup)))
+    );
+    let renewed = node.native_member_fence(3000, WALL + 3)?;
+    assert_eq!(snapshot.revision, 1);
+    assert_eq!(renewed.revision, snapshot.revision);
+    assert!(renewed.m8_head.0 > snapshot.m8_head.0);
+    assert!(renewed.current_at(renewed.sampled));
+    assert!(renewed.m8_deadline.unwrap() > snapshot.m8_deadline.unwrap());
+    assert!(renewed.current_at(renewed.sampled + Duration::from_secs(3)));
+    Ok(())
+}
+
 #[test]
 fn native_participation_refuses_expired_ticket_despite_live_m8_policy() -> Result<()> {
     let (_, subject, members, _) = member()?;
@@ -93,6 +275,8 @@ fn member_fence_has_exclusive_monotonic_deadline() {
     let fence = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(1),
+        m8_head: (1, [1; 32]),
+        m8_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -110,6 +294,8 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let member = Arc::new(Mutex::new(MemberFence {
         revision: 1,
         deadline: now - Duration::from_secs(1),
+        m8_head: (1, [1; 32]),
+        m8_deadline: None,
         wall: 1000,
         sampled: now,
     }));
@@ -121,6 +307,8 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let same = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
+        m8_head: (1, [1; 32]),
+        m8_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -144,12 +332,313 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
 }
 
 #[test]
+fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
+    use std::sync::mpsc;
+
+    for m8_renewal in [true, false] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut discovery, _worker) = diagnostic_fixture();
+            let now = Instant::now();
+            let old_deadline = now + Duration::from_millis(1500);
+            let original = MemberFence {
+                revision: 1,
+                deadline: if m8_renewal {
+                    now + Duration::from_secs(30)
+                } else {
+                    old_deadline
+                },
+                m8_head: (2, [2; 32]),
+                m8_deadline: m8_renewal.then_some(old_deadline),
+                wall: 1000,
+                sampled: now,
+            };
+            let next = MemberFence {
+                revision: if m8_renewal { 1 } else { 2 },
+                deadline: now + Duration::from_secs(30),
+                m8_head: if m8_renewal {
+                    (3, [3; 32])
+                } else {
+                    original.m8_head
+                },
+                m8_deadline: m8_renewal.then_some(now + Duration::from_secs(30)),
+                ..original
+            };
+            let member = Arc::new(Mutex::new(original));
+            discovery.member = Some(Arc::clone(&member));
+            let seed = [7; 32];
+            let hint = "127.0.0.9:4000".parse().unwrap();
+            discovery.seeds.push(seed);
+            let generation = discovery.generation.load(Ordering::Acquire);
+            *lock(&discovery.results) = Some(super::Snapshot {
+                generation,
+                sequence: 1,
+                hints: vec![hint],
+                ..Default::default()
+            });
+            discovery.approved = Some((generation, "127.0.0.1:1234".parse().unwrap(), 100));
+            let epoch = discovery.permit_epoch.load(Ordering::Acquire);
+            super::REFRESH_PAUSE.with(|slot| *slot.borrow_mut() = Some((entered_tx, release_rx)));
+            let refreshed = discovery.refresh_member(next);
+            let withdrawn = !discovery.allowed.load(Ordering::Acquire);
+            let new_generation = discovery.generation.load(Ordering::Acquire);
+            let new_epoch = discovery.permit_epoch.load(Ordering::Acquire);
+            let approval_gone = discovery.approved.is_none();
+            // A later allow is legitimate; it must not make the old actor's guard current.
+            discovery.allow();
+            let old_guard = super::member_generation_current(
+                &discovery.member,
+                &discovery.generation,
+                generation,
+                &discovery.allowed,
+                &discovery.stopping,
+            );
+            let old_hints = discovery.take(0);
+            let _ = done_tx.send((
+                refreshed,
+                withdrawn,
+                generation,
+                new_generation,
+                epoch,
+                new_epoch,
+                approval_gone,
+                old_guard,
+                old_hints,
+            ));
+        });
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+        let crossed = if let Ok((_, deadline)) = &entered {
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < *deadline && Instant::now() < timeout {
+                std::thread::yield_now();
+            }
+            Instant::now() >= *deadline
+        } else {
+            false
+        };
+        let _ = release_tx.send(());
+        let result = done_rx.recv_timeout(Duration::from_secs(10));
+        if result.is_ok() {
+            worker.join().expect("refresh worker panicked");
+        }
+        let (expired, _) = entered.expect("refresh did not reach the pause");
+        assert!(
+            !expired && crossed,
+            "the old deadline must pass after the current check"
+        );
+        let (
+            refreshed,
+            withdrawn,
+            generation,
+            new_generation,
+            epoch,
+            new_epoch,
+            approval_gone,
+            old_guard,
+            old_hints,
+        ) = result.expect("refresh did not finish");
+        assert!(refreshed);
+        assert!(
+            withdrawn,
+            "renewal crossed the old deadline without withdrawal"
+        );
+        assert_eq!(new_generation, generation + 1);
+        assert_eq!(new_epoch, epoch + 1);
+        assert!(approval_gone);
+        assert!(!old_guard, "the old actor guard must not revive");
+        assert!(old_hints.is_none(), "old generation hints must not revive");
+    }
+}
+
+#[test]
+fn guard_rechecks_generation_after_member_sample() {
+    use std::sync::mpsc;
+    let (discovery, _worker) = diagnostic_fixture();
+    let now = Instant::now();
+    let member = Some(Arc::new(Mutex::new(MemberFence {
+        revision: 1,
+        deadline: now + Duration::from_secs(30),
+        m8_head: (1, [1; 32]),
+        m8_deadline: None,
+        wall: 1000,
+        sampled: now,
+    })));
+    let expected = discovery.generation.load(Ordering::Acquire);
+    let generation = Arc::clone(&discovery.generation);
+    let allowed = Arc::clone(&discovery.allowed);
+    let stopping = Arc::clone(&discovery.stopping);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        super::GUARD_PAUSE.with(|slot| *slot.borrow_mut() = Some((entered_tx, release_rx)));
+        let result =
+            super::member_generation_current(&member, &generation, expected, &allowed, &stopping);
+        let _ = done_tx.send(result);
+    });
+    let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+    discovery.generation.fetch_add(1, Ordering::AcqRel);
+    let _ = release_tx.send(());
+    let result = done_rx.recv_timeout(Duration::from_secs(10));
+    if result.is_ok() {
+        worker.join().expect("guard worker panicked");
+    }
+    entered.expect("guard did not reach the pause");
+    assert!(!result.expect("guard did not finish"));
+}
+
+#[test]
+fn refresh_withdraws_for_infinite_m8_extension_but_not_narrowing() {
+    let now = Instant::now();
+    for (next_deadline, withdraw) in [(None, true), (Some(now + Duration::from_secs(5)), false)] {
+        let (mut discovery, _worker) = diagnostic_fixture();
+        let original = MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(30),
+            m8_head: (1, [1; 32]),
+            m8_deadline: Some(now + Duration::from_secs(10)),
+            wall: 1000,
+            sampled: now,
+        };
+        discovery.member = Some(Arc::new(Mutex::new(original)));
+        let generation = discovery.generation.load(Ordering::Acquire);
+        assert!(discovery.refresh_member(MemberFence {
+            m8_head: (2, [2; 32]),
+            m8_deadline: next_deadline,
+            ..original
+        }));
+        assert_eq!(discovery.allowed.load(Ordering::Acquire), !withdraw);
+        assert_eq!(
+            discovery.generation.load(Ordering::Acquire),
+            generation + u64::from(withdraw)
+        );
+    }
+}
+
+#[test]
+fn refresh_m8_renewal_with_same_ticket_withdraws_before_recovery() {
+    let (mut discovery, _worker) = diagnostic_fixture();
+    let now = Instant::now();
+    let original = MemberFence {
+        revision: 1,
+        deadline: now + Duration::from_secs(20),
+        m8_head: (2, [2; 32]),
+        m8_deadline: Some(now - Duration::from_secs(1)),
+        wall: 1000,
+        sampled: now,
+    };
+    let member = Arc::new(Mutex::new(original));
+    discovery.member = Some(Arc::clone(&member));
+    discovery.approved = Some((1, "127.0.0.1:1234".parse().unwrap(), 100));
+    let generation = discovery.generation.load(Ordering::Acquire);
+    let epoch = discovery.permit_epoch.load(Ordering::Acquire);
+    let renewed = MemberFence {
+        deadline: now + Duration::from_secs(40),
+        m8_head: (3, [3; 32]),
+        m8_deadline: Some(now + Duration::from_secs(30)),
+        ..original
+    };
+    assert!(discovery.refresh_member(renewed));
+    assert!(!discovery.allowed.load(Ordering::Acquire));
+    assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
+    assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), epoch + 1);
+    assert!(discovery.approved.is_none());
+    assert!(!batch_valid(
+        generation,
+        discovery.generation.load(Ordering::Acquire)
+    ));
+    assert_eq!(lock(&member).deadline, original.deadline);
+    assert_eq!(lock(&member).m8_deadline, renewed.m8_deadline);
+    discovery.allow();
+    assert!(member_fence_current(&discovery.member));
+}
+
+#[test]
+fn new_m8_head_cannot_revive_expired_same_ticket() {
+    let (mut discovery, _worker) = diagnostic_fixture();
+    let now = Instant::now();
+    let original = MemberFence {
+        revision: 1,
+        deadline: now - Duration::from_secs(1),
+        m8_head: (2, [2; 32]),
+        m8_deadline: None,
+        wall: 1000,
+        sampled: now,
+    };
+    let member = Arc::new(Mutex::new(original));
+    discovery.member = Some(Arc::clone(&member));
+    assert!(!discovery.refresh_member(MemberFence {
+        deadline: now + Duration::from_secs(30),
+        m8_head: (3, [3; 32]),
+        ..original
+    }));
+    assert_eq!(lock(&member).deadline, original.deadline);
+    assert!(!discovery.allowed.load(Ordering::Acquire));
+}
+
+#[test]
+fn same_m8_head_never_extends_its_ceiling_even_with_new_ticket() {
+    let (mut discovery, _worker) = diagnostic_fixture();
+    let now = Instant::now();
+    let original = MemberFence {
+        revision: 1,
+        deadline: now + Duration::from_secs(20),
+        m8_head: (2, [2; 32]),
+        m8_deadline: Some(now + Duration::from_secs(5)),
+        wall: 1000,
+        sampled: now,
+    };
+    let member = Arc::new(Mutex::new(original));
+    discovery.member = Some(Arc::clone(&member));
+    assert!(discovery.refresh_member(MemberFence {
+        revision: 2,
+        deadline: now + Duration::from_secs(40),
+        m8_deadline: None,
+        ..original
+    }));
+    let current = *lock(&member);
+    assert_eq!(current.m8_deadline, original.m8_deadline);
+    assert_eq!(current.deadline, now + Duration::from_secs(40));
+    assert!(!current.current_at(now + Duration::from_secs(5)));
+}
+
+#[test]
+fn m8_head_rollback_and_same_sequence_fork_fail_closed() {
+    let now = Instant::now();
+    let original = MemberFence {
+        revision: 2,
+        deadline: now + Duration::from_secs(20),
+        m8_head: (2, [2; 32]),
+        m8_deadline: None,
+        wall: 1000,
+        sampled: now,
+    };
+    for head in [(1, [1; 32]), (2, [3; 32])] {
+        let (mut discovery, _worker) = diagnostic_fixture();
+        let member = Arc::new(Mutex::new(original));
+        discovery.member = Some(Arc::clone(&member));
+        let generation = discovery.generation.load(Ordering::Acquire);
+        assert!(!discovery.refresh_member(MemberFence {
+            m8_head: head,
+            ..original
+        }));
+        assert!(!discovery.allowed.load(Ordering::Acquire));
+        assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
+        assert_eq!(lock(&member).m8_head, original.m8_head);
+    }
+}
+
+#[test]
 fn member_fence_same_ticket_never_extends_original_ceiling() {
     let (mut discovery, _worker) = diagnostic_fixture();
     let now = Instant::now();
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(10),
+        m8_head: (1, [1; 32]),
+        m8_deadline: None,
         wall: 1000,
         sampled: now,
     };

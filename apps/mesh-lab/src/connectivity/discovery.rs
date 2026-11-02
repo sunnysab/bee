@@ -726,17 +726,34 @@ impl Admission {
     }
 }
 
+#[cfg(test)]
+type RefreshPause = (mpsc::Sender<(bool, Instant)>, mpsc::Receiver<()>);
+
+#[cfg(test)]
+thread_local! {
+    static REFRESH_PAUSE: std::cell::RefCell<Option<RefreshPause>> =
+        const { std::cell::RefCell::new(None) };
+    static GUARD_PAUSE: std::cell::RefCell<Option<(
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Clone, Copy)]
 struct MemberFence {
     revision: u64,
+    /// Original enrollment ticket ceiling, independent of management renewals.
     deadline: Instant,
+    m8_head: (u64, [u8; 32]),
+    /// None only for an explicitly permanent management member.
+    m8_deadline: Option<Instant>,
     wall: u64,
     sampled: Instant,
 }
 
 impl MemberFence {
     fn current_at(&self, now: Instant) -> bool {
-        now < self.deadline
+        now < self.deadline && self.m8_deadline.is_none_or(|deadline| now < deadline)
     }
 
     fn wall_at(&self, now: Instant) -> u64 {
@@ -751,6 +768,28 @@ fn member_fence_current(member: &Option<Arc<Mutex<MemberFence>>>) -> bool {
             .try_lock()
             .is_ok_and(|fence| fence.current_at(Instant::now()))
     })
+}
+
+fn member_generation_current(
+    member: &Option<Arc<Mutex<MemberFence>>>,
+    generation: &AtomicU64,
+    expected: u64,
+    allowed: &AtomicBool,
+    stopping: &AtomicBool,
+) -> bool {
+    if !member_fence_current(member) {
+        return false;
+    }
+    #[cfg(test)]
+    GUARD_PAUSE.with(|slot| {
+        if let Some((entered, release)) = slot.borrow_mut().take() {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    allowed.load(Ordering::Acquire)
+        && !stopping.load(Ordering::Acquire)
+        && generation.load(Ordering::Acquire) == expected
 }
 
 #[derive(Clone)]
@@ -1128,34 +1167,59 @@ impl Discovery {
             return true;
         };
         let mut fence = lock(&member);
-        if fence.current_at(Instant::now()) {
-            if next.revision < fence.revision {
-                drop(fence);
+        if next.revision < fence.revision
+            || next.m8_head.0 < fence.m8_head.0
+            || (next.m8_head.0 == fence.m8_head.0 && next.m8_head.1 != fence.m8_head.1)
+        {
+            drop(fence);
+            if self.allowed.load(Ordering::Acquire) {
                 self.withdraw();
-                return false;
             }
-            *fence = MemberFence {
-                revision: next.revision,
-                deadline: if next.revision == fence.revision {
-                    fence.deadline.min(next.deadline)
-                } else {
-                    next.deadline
-                },
-                wall: next.wall,
-                sampled: next.sampled,
-            };
-            return fence.current_at(Instant::now());
-        }
-        let revision = fence.revision;
-        drop(fence);
-        if self.allowed.load(Ordering::Acquire) {
-            self.withdraw();
-        }
-        if next.revision <= revision {
             return false;
         }
-        *lock(&member) = next;
-        next.current_at(Instant::now())
+        let expired = !fence.current_at(Instant::now());
+        #[cfg(test)]
+        REFRESH_PAUSE.with(|slot| {
+            if let Some((entered, release)) = slot.borrow_mut().take() {
+                let deadline = fence
+                    .m8_deadline
+                    .map_or(fence.deadline, |m8| m8.min(fence.deadline));
+                let _ = entered.send((expired, deadline));
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        let merged = MemberFence {
+            deadline: if next.revision == fence.revision {
+                fence.deadline.min(next.deadline)
+            } else {
+                next.deadline
+            },
+            m8_deadline: if next.m8_head == fence.m8_head {
+                match (fence.m8_deadline, next.m8_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, deadline) => deadline,
+                }
+            } else {
+                next.m8_deadline
+            },
+            ..next
+        };
+        let extends_m8 = match (fence.m8_deadline, merged.m8_deadline) {
+            (Some(old), Some(new)) => new > old,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if expired || merged.deadline > fence.deadline || extends_m8 {
+            drop(fence);
+            if self.allowed.load(Ordering::Acquire) {
+                self.withdraw();
+            }
+            *lock(&member) = merged;
+        } else {
+            *fence = merged;
+        }
+        merged.current_at(Instant::now())
     }
 
     /// Fail closed if the worker has ended or its completion state cannot be inspected.
@@ -1827,10 +1891,13 @@ impl Worker {
                     .as_ref()
                     .map(|native| Arc::clone(&native.member));
                 let guard = Arc::new(move || {
-                    current.load(Ordering::Acquire) == open_generation
-                        && allowed.load(Ordering::Acquire)
-                        && !stopping.load(Ordering::Acquire)
-                        && member_fence_current(&member)
+                    member_generation_current(
+                        &member,
+                        &current,
+                        open_generation,
+                        &allowed,
+                        &stopping,
+                    )
                 });
                 let opened = if let Some(native) = &self.native {
                     DhtBackend::open_native_guarded(
@@ -2135,10 +2202,7 @@ impl Worker {
             external: approval.external,
         };
         let guard = Arc::new(move || {
-            current.load(Ordering::Acquire) == approval.generation
-                && allowed.load(Ordering::Acquire)
-                && !stopping.load(Ordering::Acquire)
-                && member_fence_current(&member)
+            member_generation_current(&member, &current, approval.generation, &allowed, &stopping)
                 && elapsed(started) < expires
                 && epoch.load(Ordering::Acquire) == approval.epoch
                 && {
@@ -2151,6 +2215,9 @@ impl Worker {
                         false
                     }
                 }
+                && allowed.load(Ordering::Acquire)
+                && !stopping.load(Ordering::Acquire)
+                && current.load(Ordering::Acquire) == approval.generation
         });
         self.telemetry
             .add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
@@ -3067,6 +3134,26 @@ impl Node {
                 anchor = (fence.wall, fence.sampled);
             }
         }
+        let m8_member = view
+            .active()
+            .then(|| view.state.member(&self.id(), wall))
+            .flatten()
+            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
+        let m8_deadline = if m8_member.expires == mesh_core::management::PERMANENT {
+            None
+        } else {
+            let millis = m8_member
+                .expires
+                .checked_sub(wall)
+                .and_then(|seconds| seconds.checked_mul(1000))
+                .ok_or(Error::Invalid("NOT_AUTHORIZED"))?
+                .saturating_sub(999);
+            Some(
+                sampled
+                    .checked_add(Duration::from_millis(millis))
+                    .ok_or(Error::Invalid("NOT_AUTHORIZED"))?,
+            )
+        };
         let state = self
             .enrollment
             .as_ref()
@@ -3097,6 +3184,8 @@ impl Node {
         let fence = MemberFence {
             revision: ticket.claims.revision,
             deadline,
+            m8_head: view.state.head(),
+            m8_deadline,
             wall: anchor.0,
             sampled: anchor.1,
         };
