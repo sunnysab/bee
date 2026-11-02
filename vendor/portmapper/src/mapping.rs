@@ -208,17 +208,17 @@ impl Mapping {
         local_port: NonZeroU16,
         gateway: Ipv4Addr,
         external_addr: Option<(Ipv4Addr, NonZeroU16)>,
-        bound: Option<&GatewayBinding>,
-        guard: Option<&crate::RequestGuard>,
+        request: crate::RequestContext<'_>,
+        pending: &nat_pmp::Pending,
     ) -> Result<Self, Error> {
-        nat_pmp::Mapping::new(
+        nat_pmp::Mapping::new_with_pending(
             protocol,
             local_ip,
             local_port,
             gateway,
             external_addr.map(|(_addr, port)| port),
-            bound,
-            guard,
+            request,
+            Some(pending),
         )
         .await
         .map(Self::NatPmp)
@@ -255,6 +255,7 @@ impl Mapping {
         &self,
         bound: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
+        pending: &nat_pmp::Pending,
     ) -> Result<Self, Error> {
         match self {
             Mapping::Upnp(m) => m
@@ -268,7 +269,13 @@ impl Mapping {
                 .map(Self::Pcp)
                 .map_err(Error::from),
             Mapping::NatPmp(m) => m
-                .renew(bound, guard)
+                .renew_with_pending(
+                    crate::RequestContext {
+                        binding: bound,
+                        guard,
+                    },
+                    Some(pending),
+                )
                 .await
                 .map(Self::NatPmp)
                 .map_err(Error::from),

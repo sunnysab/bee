@@ -562,12 +562,6 @@ async fn service_withdraws_nat_pmp_renewal_after_address_failure_even_if_cleanup
             assert_eq!(&buf[..n], &[0, 0]);
             if !deny_cleanup {
                 server.send_to(&[0], peer).await.unwrap();
-                let (n, cleanup_peer) = next_request(&server, &mut buf).await;
-                assert_eq!(cleanup_peer.ip(), local);
-                assert_eq!(n, 12);
-                assert_eq!(&buf[..2], &[0, 1]);
-                assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45101);
-                assert_eq!(&buf[6..12], &[0; 6]);
             }
         };
         let (result, ()) = tokio::join!(task, answer_renewal);
@@ -582,6 +576,15 @@ async fn service_withdraws_nat_pmp_renewal_after_address_failure_even_if_cleanup
             }
         );
         service.on_mapping_result(result).await;
+        if !deny_cleanup {
+            let mut buf = [0u8; 32];
+            let (n, cleanup_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(cleanup_peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45101);
+            assert_eq!(&buf[6..12], &[0; 6]);
+        }
         assert!(address.has_changed().unwrap());
         assert!(address.borrow_and_update().is_none());
         assert!(info.has_changed().unwrap());
@@ -807,7 +810,7 @@ async fn mapping_scopes_follow_request_sockets_and_owned_cleanup() {
 }
 
 #[tokio::test]
-async fn cancel_renewal_passes_old_scope_even_for_same_external_port() {
+async fn cancel_renewal_passes_provisional_then_old_scope_for_same_external_port() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let gateway = Ipv4Addr::new(127, 0, 6, 5);
         let local = Ipv4Addr::new(127, 0, 6, 6);
@@ -865,13 +868,27 @@ async fn cancel_renewal_passes_old_scope_even_for_same_external_port() {
         let (n, _) = next_request(&server, &mut buf).await;
         assert_eq!(n, 12);
         assert_eq!(&buf[6..12], &[0; 6]);
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
         {
             let requests = factory.requests.lock().unwrap();
-            assert_eq!(requests.len(), 3);
+            assert_eq!(requests.len(), 4);
             assert_eq!(requests[0], (Purpose::Live, None));
             assert_eq!(requests[1], (Purpose::Live, None));
             assert_eq!(
                 requests[2],
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42501,
+                        nonce: None
+                    },
+                    Some(2)
+                )
+            );
+            assert_eq!(
+                requests[3],
                 (
                     Purpose::Cleanup {
                         internal_port: 4000,
@@ -887,6 +904,996 @@ async fn cancel_renewal_passes_old_scope_even_for_same_external_port() {
     })
     .await
     .expect("the cancellation scenario finishes in time");
+}
+
+// This fixture uses a simulated binding watch and loopback I/O, not native authorization.
+async fn provisional_renewal_fixture(
+    gateway: Ipv4Addr,
+    local: Ipv4Addr,
+    renewed_port: u16,
+) -> (
+    Service,
+    tokio::net::UdpSocket,
+    Arc<ScopeFactory>,
+    watch::Receiver<Option<SocketAddrV4>>,
+    watch::Receiver<Option<MappingInfo>>,
+) {
+    let bound = bound_lo(local, gateway);
+    let server = stub(gateway).await;
+    let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+    let (_tx, rx) = mpsc::channel(1);
+    let (mut service, address, info) = Service::new(
+        Config {
+            enable_upnp: false,
+            enable_pcp: false,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        },
+        Some(Arc::new(bound)),
+        rx,
+        None,
+        None,
+        Default::default(),
+    );
+    service.io_factory = Some(factory.clone());
+    service.binding_tx.send_modify(|state| state.valid = true);
+    service.local_port = NonZeroU16::new(4000);
+    service.full_probe.last_nat_pmp = Some(Instant::now());
+    service.get_mapping(None);
+
+    let mut buf = [0u8; 32];
+    let (n, peer) = next_request(&server, &mut buf).await;
+    assert_eq!(peer.ip(), local);
+    assert_eq!(n, 12);
+    assert_eq!(&buf[..2], &[0, 1]);
+    assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+    server
+        .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+        .await
+        .unwrap();
+    let (n, address_peer) = next_request(&server, &mut buf).await;
+    assert_eq!(address_peer, peer);
+    assert_eq!(&buf[..n], &[0, 0]);
+    server
+        .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+        .await
+        .unwrap();
+    let task = service.mapping_task.take().unwrap();
+    service.on_mapping_result(task.await).await;
+    assert_eq!(address.borrow().unwrap().port(), 42501);
+    assert_eq!(info.borrow().as_ref().unwrap().external.port(), 42501);
+    assert_eq!(
+        service
+            .snapshot_tx
+            .borrow()
+            .info
+            .as_ref()
+            .unwrap()
+            .external
+            .port(),
+        42501
+    );
+
+    let (ip, port) = service.current_mapping.external().unwrap();
+    service.renew_mapping(ip, port);
+    let (n, peer) = next_request(&server, &mut buf).await;
+    assert_eq!(peer.ip(), local);
+    assert_eq!(n, 12);
+    assert_eq!(&buf[..2], &[0, 1]);
+    assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+    assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
+    assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+    server
+        .send_to(&pmp_map_response(4000, renewed_port, 7200), peer)
+        .await
+        .unwrap();
+    let (n, address_peer) = next_request(&server, &mut buf).await;
+    assert_eq!(address_peer, peer);
+    assert_eq!(&buf[..n], &[0, 0]);
+    assert!(!service.mapping_task.as_ref().unwrap().is_finished());
+    assert_eq!(service.current_mapping.external().unwrap().1.get(), 42501);
+    assert_eq!(factory.next.load(std::sync::atomic::Ordering::Relaxed), 3);
+    (service, server, factory, address, info)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_deactivate_withdraws_before_listener_join() {
+    struct HeldDrop {
+        stopping: Arc<tokio::sync::Notify>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl Drop for HeldDrop {
+        fn drop(&mut self) {
+            self.stopping.notify_one();
+            let _ = self.release.recv_timeout(Duration::from_secs(2));
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let gateway = Ipv4Addr::new(127, 0, 11, 1);
+        let local = Ipv4Addr::new(127, 0, 11, 2);
+        let (mut service, server, factory, address, info) =
+            provisional_renewal_fixture(gateway, local, 42502).await;
+        let snapshot = service.snapshot_tx.subscribe();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let stopping = Arc::new(tokio::sync::Notify::new());
+        let (release, released) = std::sync::mpsc::channel();
+        let listener_task = tokio::spawn({
+            let ready = ready.clone();
+            let stopping = stopping.clone();
+            async move {
+                let _held = HeldDrop {
+                    stopping,
+                    release: released,
+                };
+                ready.notify_one();
+                std::future::pending::<()>().await;
+            }
+        });
+        // This exercises Listener::stop and a simulated binding watch, not kernel netlink latency.
+        service.network_managed = true;
+        service.listener = Some(network::Listener::from_test_task(listener_task));
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .expect("the listener task constructs its drop guard");
+
+        let driver = tokio::spawn(async move {
+            service.update_local_port(None).await;
+            let cleaned = service.mapping_task.is_none()
+                && service.mapping_pending.is_none()
+                && service.probing_task.is_none()
+                && service.current_mapping.current().is_none()
+                && service.listener.is_none();
+            service.shutdown().await;
+            cleaned
+        });
+        let joined_listener = tokio::time::timeout(Duration::from_secs(2), stopping.notified())
+            .await
+            .is_ok();
+        let address_withdrawn = address.borrow().is_none();
+        let info_withdrawn = info.borrow().is_none();
+        let snapshot_withdrawn = snapshot.borrow().info.is_none();
+        let released = release.send(()).is_ok();
+        let cleaned = driver.await.expect("the service driver ends without panic");
+        let requests = { factory.requests.lock().unwrap().clone() };
+        assert!(joined_listener && released && cleaned);
+        assert_eq!(
+            requests,
+            vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42502,
+                        nonce: None
+                    },
+                    Some(2)
+                ),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42501,
+                        nonce: None
+                    },
+                    Some(1)
+                ),
+            ]
+        );
+        let mut buf = [0u8; 32];
+        for _ in 0..2 {
+            let (n, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+            assert_eq!(&buf[6..12], &[0; 6]);
+        }
+        assert!(server.try_recv_from(&mut buf).is_err());
+        assert!(
+            address.borrow().is_none()
+                && info.borrow().is_none()
+                && snapshot.borrow().info.is_none()
+        );
+        assert!(
+            address_withdrawn,
+            "the external address must be withdrawn before joining the listener"
+        );
+        assert!(
+            info_withdrawn,
+            "mapping info must be withdrawn before joining the listener"
+        );
+        assert!(
+            snapshot_withdrawn,
+            "the snapshot must be withdrawn before joining the listener"
+        );
+    })
+    .await
+    .expect("the managed deactivation scenario finishes in time");
+}
+
+#[tokio::test]
+async fn deactivate_cleans_confirmed_provisional_before_old_mapping() {
+    for (index, renewed_port) in [42501, 42502].into_iter().enumerate() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let gateway = Ipv4Addr::new(127, 0, 7, 1 + index as u8 * 2);
+            let local = Ipv4Addr::new(127, 0, 7, 2 + index as u8 * 2);
+            let (mut service, server, factory, address, info) =
+                provisional_renewal_fixture(gateway, local, renewed_port).await;
+            service.update_local_port(None).await;
+            let requests = { factory.requests.lock().unwrap().clone() };
+            let withdrawn = address.borrow().is_none()
+                && info.borrow().is_none()
+                && service.snapshot_tx.borrow().info.is_none()
+                && service.current_mapping.current().is_none();
+            service.shutdown().await;
+
+            assert!(withdrawn);
+            assert_eq!(
+                requests,
+                vec![
+                    (Purpose::Live, None),
+                    (Purpose::Live, None),
+                    (
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: renewed_port,
+                            nonce: None
+                        },
+                        Some(2)
+                    ),
+                    (
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: 42501,
+                            nonce: None
+                        },
+                        Some(1)
+                    ),
+                ],
+                "confirmed provisional cleanup must precede old mapping cleanup"
+            );
+            // Check requests first so a missing cleanup fails without waiting for a packet.
+            let mut buf = [0u8; 32];
+            for _ in 0..2 {
+                let (n, peer) = next_request(&server, &mut buf).await;
+                assert_eq!(peer.ip(), local);
+                assert_eq!(n, 12);
+                assert_eq!(&buf[..2], &[0, 1]);
+                assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+                assert_eq!(&buf[6..12], &[0; 6]);
+            }
+        })
+        .await
+        .expect("the deactivate scenario finishes in time");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_renewal_join_withdraws_old_publication_and_cleans_provisional() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let gateway = Ipv4Addr::new(127, 0, 7, 5);
+        let local = Ipv4Addr::new(127, 0, 7, 6);
+        let (mut service, server, factory, address, info) =
+            provisional_renewal_fixture(gateway, local, 42502).await;
+        let task = service.mapping_task.take().unwrap();
+        task.abort_handle().abort();
+        let result = task.await;
+        assert!(result.as_ref().unwrap_err().is_cancelled());
+        service.on_mapping_result(result).await;
+        let snapshot = service.snapshot_tx.borrow().clone();
+        let withdrawn = address.borrow().is_none()
+            && info.borrow().is_none()
+            && service.current_mapping.current().is_none();
+        let retry_scheduled = service.retry_at.is_some();
+        let requests = { factory.requests.lock().unwrap().clone() };
+        service.shutdown().await;
+
+        assert!(
+            snapshot.info.is_none(),
+            "a confirmed renewal invalidates the old snapshot"
+        );
+        assert!(withdrawn, "old mapping and publications must be withdrawn");
+        assert!(retry_scheduled);
+        assert_eq!(
+            requests,
+            vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42502,
+                        nonce: None
+                    },
+                    Some(2)
+                ),
+            ]
+        );
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(peer.ip(), local);
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+        assert_eq!(&buf[6..12], &[0; 6]);
+    })
+    .await
+    .expect("the cancelled join scenario finishes in time");
+}
+
+#[tokio::test]
+async fn provisional_cleanup_precedes_current_on_binding_change_and_shutdown() {
+    for shutdown in [false, true] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let gateway = Ipv4Addr::new(127, 0, 7, if shutdown { 9 } else { 7 });
+            let local = Ipv4Addr::new(127, 0, 7, if shutdown { 10 } else { 8 });
+            let (mut service, server, factory, _, _) =
+                provisional_renewal_fixture(gateway, local, 42502).await;
+            if shutdown {
+                service.shutdown().await;
+            } else {
+                service.binding_tx.send_modify(|state| state.valid = false);
+                service.binding_changed().await;
+                service.shutdown().await;
+            }
+            let requests = { factory.requests.lock().unwrap().clone() };
+            assert_eq!(
+                requests,
+                vec![
+                    (Purpose::Live, None),
+                    (Purpose::Live, None),
+                    (
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: 42502,
+                            nonce: None
+                        },
+                        Some(2)
+                    ),
+                    (
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: 42501,
+                            nonce: None
+                        },
+                        Some(1)
+                    ),
+                ]
+            );
+            let mut buf = [0u8; 32];
+            for _ in 0..2 {
+                let (n, peer) = next_request(&server, &mut buf).await;
+                assert_eq!(peer.ip(), local);
+                assert_eq!(n, 12);
+                assert_eq!(&buf[6..12], &[0; 6]);
+            }
+        })
+        .await
+        .expect("the teardown scenario finishes in time");
+    }
+}
+
+// These tests wrap real loopback datagrams; scope labels are not native authorization.
+#[derive(Debug, Clone, Copy)]
+enum HoldSend {
+    RenewQuery,
+    FirstCleanup,
+}
+
+#[derive(Debug)]
+struct HoldFactory {
+    inner: Arc<ScopeFactory>,
+    mode: HoldSend,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    sent: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Debug)]
+struct HoldDatagram {
+    inner: Box<dyn Datagram>,
+    mode: HoldSend,
+    purpose: Purpose,
+    cleanup_scope: Option<u64>,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    sent: Arc<tokio::sync::Notify>,
+}
+
+impl Factory for HoldFactory {
+    fn datagram(
+        &self,
+        binding: &GatewayBinding,
+        protocol: IoProtocol,
+        purpose: Purpose,
+    ) -> io::Result<Box<dyn Datagram>> {
+        self.datagram_scoped(binding, protocol, purpose, None)
+    }
+
+    fn datagram_scoped(
+        &self,
+        binding: &GatewayBinding,
+        protocol: IoProtocol,
+        purpose: Purpose,
+        scope: Option<u64>,
+    ) -> io::Result<Box<dyn Datagram>> {
+        Ok(Box::new(HoldDatagram {
+            inner: self
+                .inner
+                .datagram_scoped(binding, protocol, purpose, scope)?,
+            mode: self.mode,
+            purpose,
+            cleanup_scope: scope,
+            held: self.held.clone(),
+            sent: self.sent.clone(),
+        }))
+    }
+}
+
+impl Datagram for HoldDatagram {
+    fn mapping_scope(&self) -> Option<u64> {
+        self.inner.mapping_scope()
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn connect(&self, target: SocketAddr) -> io::Result<()> {
+        self.inner.connect(target)
+    }
+    fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
+        self.inner.recv(bytes)
+    }
+    fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let n = self.inner.send(bytes).await?;
+            let target = match self.mode {
+                HoldSend::RenewQuery => {
+                    self.purpose == Purpose::Live
+                        && self.mapping_scope() == Some(2)
+                        && bytes == [0, 0]
+                }
+                HoldSend::FirstCleanup => {
+                    matches!(self.purpose, Purpose::Cleanup { .. }) && self.cleanup_scope == Some(2)
+                }
+            };
+            if n == bytes.len()
+                && target
+                && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.sent.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(n)
+        })
+    }
+}
+
+async fn initial_pmp_fixture(
+    bound: GatewayBinding,
+    factory: Arc<dyn Factory>,
+) -> (
+    Service,
+    tokio::net::UdpSocket,
+    watch::Receiver<Option<SocketAddrV4>>,
+    watch::Receiver<Option<MappingInfo>>,
+) {
+    let server = stub(bound.gateway_addr).await;
+    let (_tx, rx) = mpsc::channel(1);
+    let (mut service, address, info) = Service::new(
+        Config {
+            enable_upnp: false,
+            enable_pcp: false,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        },
+        Some(Arc::new(bound.clone())),
+        rx,
+        None,
+        None,
+        Default::default(),
+    );
+    service.io_factory = Some(factory);
+    service.binding_tx.send_modify(|state| state.valid = true);
+    service.local_port = NonZeroU16::new(4000);
+    service.full_probe.last_nat_pmp = Some(Instant::now());
+    service.get_mapping(None);
+    let mut buf = [0u8; 32];
+    let (n, peer) = next_request(&server, &mut buf).await;
+    assert_eq!(peer.ip(), bound.local_addr);
+    assert_eq!(n, 12);
+    assert_eq!(&buf[..2], &[0, 1]);
+    assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+    server
+        .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+        .await
+        .unwrap();
+    let (n, query_peer) = next_request(&server, &mut buf).await;
+    assert_eq!(query_peer, peer);
+    assert_eq!(&buf[..n], &[0, 0]);
+    server
+        .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+        .await
+        .unwrap();
+    let task = service.mapping_task.take().unwrap();
+    service.on_mapping_result(task.await).await;
+    assert_eq!(address.borrow().unwrap().port(), 42501);
+    assert_eq!(info.borrow().as_ref().unwrap().external.port(), 42501);
+    (service, server, address, info)
+}
+
+#[tokio::test]
+async fn provisional_and_old_cleanup_share_one_deadline() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut published_during_cleanup = Vec::new();
+        for case in 0..3u8 {
+            let gateway = Ipv4Addr::new(127, 0, 9, 1 + case * 2);
+            let local = Ipv4Addr::new(127, 0, 9, 2 + case * 2);
+            let bound = bound_lo(local, gateway);
+            let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+            let sent = Arc::new(tokio::sync::Notify::new());
+            let wrapper = Arc::new(HoldFactory {
+                inner: factory.clone(),
+                mode: HoldSend::FirstCleanup,
+                held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                sent: sent.clone(),
+            });
+            let (mut service, server, address, info) = initial_pmp_fixture(bound, wrapper).await;
+            let snapshot = service.snapshot_tx.subscribe();
+            let (ip, port) = service.current_mapping.external().unwrap();
+            service.renew_mapping(ip, port);
+            let mut buf = [0u8; 32];
+            let (n, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+            assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
+            assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+            server
+                .send_to(&pmp_map_response(4000, 42502, 7200), peer)
+                .await
+                .unwrap();
+            let (n, query_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(query_peer, peer);
+            assert_eq!(&buf[..n], &[0, 0]);
+            assert!(!service.mapping_task.as_ref().unwrap().is_finished());
+
+            let started = Instant::now();
+            let (elapsed, (during, packet, cleanup_peer, withdrawn)) = tokio::join!(
+                async {
+                    match case {
+                        0 => {
+                            service.update_local_port(None).await;
+                            let elapsed = started.elapsed();
+                            assert!(service.mapping_task.is_none());
+                            assert!(service.mapping_pending.is_none());
+                            assert!(service.current_mapping.current().is_none());
+                            service.shutdown().await;
+                            elapsed
+                        }
+                        1 => {
+                            service.binding_tx.send_modify(|state| state.valid = false);
+                            service.binding_changed().await;
+                            let elapsed = started.elapsed();
+                            assert!(service.mapping_task.is_none());
+                            assert!(service.mapping_pending.is_none());
+                            assert!(service.current_mapping.current().is_none());
+                            service.shutdown().await;
+                            elapsed
+                        }
+                        _ => {
+                            service.shutdown().await;
+                            started.elapsed()
+                        }
+                    }
+                },
+                async {
+                    sent.notified().await;
+                    let during = { factory.requests.lock().unwrap().clone() };
+                    let mut packet = [0u8; 32];
+                    let (n, peer) = next_request(&server, &mut packet).await;
+                    let withdrawn = address.borrow().is_none()
+                        && info.borrow().is_none() && snapshot.borrow().info.is_none();
+                    (during, packet[..n].to_vec(), peer, withdrawn)
+                }
+            );
+            if !withdrawn {
+                published_during_cleanup.push(case);
+            }
+            let after = { factory.requests.lock().unwrap().clone() };
+            let expected = vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42502,
+                        nonce: None,
+                    },
+                    Some(2),
+                ),
+            ];
+            assert_eq!(during, expected, "no replacement may start during cleanup");
+            assert_eq!(
+                after, expected,
+                "expired shared budget must not start old cleanup"
+            );
+            assert_eq!(cleanup_peer.ip(), local);
+            assert_eq!(packet.len(), 12);
+            assert_eq!(&packet[..2], &[0, 1]);
+            assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 4000);
+            assert_eq!(&packet[6..12], &[0; 6]);
+            assert!(server.try_recv_from(&mut buf).is_err());
+            assert!(address.borrow().is_none());
+            assert!(info.borrow().is_none());
+            assert!(snapshot.borrow().info.is_none());
+            let budget = if case == 2 {
+                TEARDOWN_BUDGET
+            } else {
+                RELEASE_TIMEOUT
+            };
+            assert!(
+                elapsed < budget + Duration::from_secs(2),
+                "teardown exceeded its shared budget"
+            );
+        }
+        assert!(published_during_cleanup.is_empty(),
+            "all publications must be withdrawn before pending cleanup: {published_during_cleanup:?}");
+    })
+    .await
+    .expect("the shared deadline scenarios finish in time");
+}
+
+#[tokio::test]
+async fn expired_cleanup_deadline_does_not_construct_or_send() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 2), Ipv4Addr::new(127, 0, 8, 1));
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (mut service, server, address, info) =
+            initial_pmp_fixture(bound, factory.clone()).await;
+        let before = { factory.requests.lock().unwrap().clone() };
+        let old_mapping = service.withdraw_mapping().unwrap();
+        service
+            .release_discarded(old_mapping, Instant::now() - Duration::from_millis(1))
+            .await;
+        let after = { factory.requests.lock().unwrap().clone() };
+        let withdrawn = address.borrow().is_none()
+            && info.borrow().is_none()
+            && service.snapshot_tx.borrow().info.is_none()
+            && service.current_mapping.current().is_none();
+        let no_wire = server.try_recv_from(&mut [0u8; 32]).is_err();
+        service.shutdown().await;
+        assert_eq!(before, vec![(Purpose::Live, None)]);
+        assert!(withdrawn);
+        assert_eq!(after, before, "expired deadline must not construct cleanup");
+        assert!(no_wire, "expired deadline must not send cleanup");
+    })
+    .await
+    .expect("the expired deadline scenario finishes in time");
+}
+
+#[tokio::test]
+async fn no_ack_cancelled_join_keeps_old_publication() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 4), Ipv4Addr::new(127, 0, 8, 3));
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (mut service, server, address, info) =
+            initial_pmp_fixture(bound, factory.clone()).await;
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let mut buf = [0u8; 32];
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+        let task = service.mapping_task.take().unwrap();
+        task.abort_handle().abort();
+        let result = task.await;
+        assert!(result.as_ref().unwrap_err().is_cancelled());
+        service.on_mapping_result(result).await;
+        let retained = address.borrow().as_ref().map(|v| v.port()) == Some(42501)
+            && info.borrow().as_ref().map(|v| v.external.port()) == Some(42501)
+            && service
+                .snapshot_tx
+                .borrow()
+                .info
+                .as_ref()
+                .map(|v| v.external.port())
+                == Some(42501)
+            && service
+                .current_mapping
+                .external()
+                .map(|(_, port)| port.get())
+                == Some(42501);
+        let retry = service.retry_at.is_some();
+        let pending_empty = service.mapping_pending.is_none();
+        let before_shutdown = { factory.requests.lock().unwrap().clone() };
+        service.shutdown().await;
+        let after_shutdown = { factory.requests.lock().unwrap().clone() };
+        assert!(retained && retry && pending_empty);
+        assert_eq!(
+            before_shutdown,
+            vec![(Purpose::Live, None), (Purpose::Live, None)]
+        );
+        assert!(matches!(
+            after_shutdown.as_slice(),
+            [
+                _,
+                _,
+                (
+                    Purpose::Cleanup {
+                        external_port: 42501,
+                        ..
+                    },
+                    Some(1)
+                )
+            ]
+        ));
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
+    })
+    .await
+    .expect("the no-ack scenario finishes in time");
+}
+
+#[tokio::test]
+async fn completed_mapping_result_deduplicates_pending_clone() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 6), Ipv4Addr::new(127, 0, 8, 5));
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (mut service, server, _, _) = initial_pmp_fixture(bound, factory.clone()).await;
+        let before = { factory.requests.lock().unwrap().clone() };
+        let cleared = service.mapping_pending.is_none();
+        service.update_local_port(None).await;
+        let after = { factory.requests.lock().unwrap().clone() };
+        service.shutdown().await;
+        assert!(cleared);
+        assert_eq!(before, vec![(Purpose::Live, None)]);
+        assert!(matches!(
+            after.as_slice(),
+            [
+                _,
+                (
+                    Purpose::Cleanup {
+                        external_port: 42501,
+                        ..
+                    },
+                    Some(1)
+                )
+            ]
+        ));
+        let mut buf = [0u8; 32];
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
+        assert!(server.try_recv_from(&mut buf).is_err());
+    })
+    .await
+    .expect("the completed result scenario finishes in time");
+}
+
+#[tokio::test]
+async fn failed_query_retains_provisional_until_service_takeover() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 8), Ipv4Addr::new(127, 0, 8, 7));
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (mut service, server, address, info) =
+            initial_pmp_fixture(bound, factory.clone()).await;
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        server
+            .send_to(&pmp_map_response(4000, 42502, 7200), peer)
+            .await
+            .unwrap();
+        let (n, query_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(query_peer, peer);
+        assert_eq!(&buf[..n], &[0, 0]);
+        server.send_to(&[0], peer).await.unwrap();
+        let task = service.mapping_task.take().unwrap();
+        let result = task.await;
+        assert!(result.as_ref().unwrap().is_err());
+        let retained = service
+            .mapping_pending
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_some();
+        let no_early_cleanup = factory
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(purpose, _)| *purpose == Purpose::Live);
+        service.on_mapping_result(result).await;
+        let withdrawn = address.borrow().is_none()
+            && info.borrow().is_none()
+            && service.snapshot_tx.borrow().info.is_none()
+            && service.current_mapping.current().is_none();
+        let cleared = service.mapping_pending.is_none();
+        let retry = service.retry_at.is_some();
+        let requests = { factory.requests.lock().unwrap().clone() };
+        service.shutdown().await;
+        assert!(retained && no_early_cleanup && withdrawn && cleared && retry);
+        let attempts = requests
+            .iter()
+            .filter(|(purpose, scope)| {
+                matches!(
+                    purpose,
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42502,
+                        nonce: None
+                    }
+                ) && *scope == Some(2)
+            })
+            .count();
+        assert_eq!(attempts, 1, "the Service takes over the retained lease");
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
+    })
+    .await
+    .expect("the failed query handoff finishes in time");
+}
+
+#[tokio::test]
+async fn query_failure_withdraws_publication_before_cleanup_wait() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let gateway = Ipv4Addr::new(127, 0, 10, 1);
+        let local = Ipv4Addr::new(127, 0, 10, 2);
+        let bound = bound_lo(local, gateway);
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let wrapper = Arc::new(HoldFactory {
+            inner: factory.clone(),
+            mode: HoldSend::FirstCleanup,
+            held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sent: sent.clone(),
+        });
+        // This binding watch and loopback factory do not model native authorization.
+        let (mut service, server, address, info) = initial_pmp_fixture(bound, wrapper).await;
+        let snapshot = service.snapshot_tx.subscribe();
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(peer.ip(), local);
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
+        assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+        server
+            .send_to(&pmp_map_response(4000, 42502, 7200), peer)
+            .await
+            .unwrap();
+        let (n, query_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(query_peer, peer);
+        assert_eq!(&buf[..n], &[0, 0]);
+        assert_eq!(address.borrow().unwrap().port(), 42501);
+        assert_eq!(info.borrow().as_ref().unwrap().external.port(), 42501);
+        assert_eq!(
+            snapshot.borrow().info.as_ref().unwrap().external.port(),
+            42501
+        );
+
+        let task = service.mapping_task.take().unwrap();
+        let abort = task.abort_handle();
+        let driver = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                service.on_mapping_result(task.await).await;
+                service.shutdown().await;
+            })
+            .await
+        });
+        server.send_to(&[0], peer).await.unwrap();
+        let held = tokio::time::timeout(Duration::from_secs(2), sent.notified())
+            .await
+            .is_ok();
+        let requests = { factory.requests.lock().unwrap().clone() };
+        let withdrawn_before_abort = address.borrow().is_none()
+            && info.borrow().is_none()
+            && snapshot.borrow().info.is_none();
+        abort.abort();
+        let joined = driver.await;
+
+        assert!(
+            joined.expect("the service driver does not panic").is_ok(),
+            "the service driver finishes within its deadline"
+        );
+        assert!(held, "the confirmed renewal cleanup send was held");
+        assert_eq!(
+            requests,
+            vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42502,
+                        nonce: None
+                    },
+                    Some(2)
+                ),
+            ]
+        );
+        let (n, cleanup_peer) =
+            tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
+                .await
+                .expect("the held cleanup reaches the loopback gateway in time")
+                .expect("the loopback gateway receives the cleanup");
+        let packet = &buf[..n];
+        assert_eq!(cleanup_peer.ip(), local);
+        assert_eq!(packet.len(), 12);
+        assert_eq!(&packet[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([packet[4], packet[5]]), 4000);
+        assert_eq!(&packet[6..12], &[0; 6]);
+        assert!(
+            withdrawn_before_abort,
+            "confirmed renewal publication must be withdrawn before cleanup waits"
+        );
+    })
+    .await
+    .expect("the query failure scenario finishes in time");
+}
+
+#[tokio::test]
+async fn outer_timeout_after_confirmed_renewal_withdraws_and_cleans() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 10), Ipv4Addr::new(127, 0, 8, 9));
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let wrapper = Arc::new(HoldFactory {
+            inner: factory.clone(),
+            mode: HoldSend::RenewQuery,
+            held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sent: sent.clone(),
+        });
+        let (mut service, server, address, info) = initial_pmp_fixture(bound, wrapper).await;
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        server
+            .send_to(&pmp_map_response(4000, 42502, 7200), peer)
+            .await
+            .unwrap();
+        let (n, query_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(query_peer, peer);
+        assert_eq!(&buf[..n], &[0, 0]);
+        sent.notified().await;
+        let task = service.mapping_task.take().unwrap();
+        let result = task.await;
+        assert!(matches!(&result, Ok(Err(mapping::Error::Timeout { .. }))));
+        service.on_mapping_result(result).await;
+        let withdrawn = address.borrow().is_none()
+            && info.borrow().is_none()
+            && service.snapshot_tx.borrow().info.is_none()
+            && service.current_mapping.current().is_none();
+        let retry = service.retry_at.is_some();
+        let cleared = service.mapping_pending.is_none();
+        let requests = { factory.requests.lock().unwrap().clone() };
+        service.shutdown().await;
+        assert!(withdrawn && retry && cleared);
+        assert!(requests.iter().any(|(purpose, scope)| matches!(
+            purpose,
+            Purpose::Cleanup {
+                internal_port: 4000,
+                external_port: 42502,
+                nonce: None
+            }
+        ) && *scope == Some(2)));
+        let (n, _) = next_request(&server, &mut buf).await;
+        assert_eq!(n, 12);
+        assert_eq!(&buf[6..12], &[0; 6]);
+    })
+    .await
+    .expect("the actual operation timeout scenario finishes in time");
 }
 
 #[tokio::test]
@@ -997,7 +2004,7 @@ impl Datagram for TraceDatagram {
 }
 
 #[tokio::test]
-async fn cancelling_pmp_renewal_releases_old_mapping_after_confirmed_map() {
+async fn cancelling_pmp_renewal_releases_provisional_and_old_after_confirmed_map() {
     for (index, renewed_port) in [42501, 42502].into_iter().enumerate() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let gateway = Ipv4Addr::new(127, 0, 5, 1 + index as u8 * 2);
@@ -1085,9 +2092,13 @@ async fn cancelling_pmp_renewal_releases_old_mapping_after_confirmed_map() {
             assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
             assert_eq!(&buf[6..12], &[0; 6]);
             let cleanup = buf[..n].to_vec();
+            let (n, cleanup_peer) = next_request(&server, &mut buf).await;
+            assert_eq!(cleanup_peer.ip(), local);
+            assert_eq!(n, 12);
+            assert_eq!(&buf[..n], cleanup.as_slice());
             {
                 let trace = events.lock().unwrap();
-                assert_eq!(trace.len(), 8);
+                assert_eq!(trace.len(), 9);
                 assert_eq!(
                     trace[4],
                     TraceEvent::Send(IoProtocol::NatPmp, Purpose::Live, renewal_request)
@@ -1102,6 +2113,18 @@ async fn cancelling_pmp_renewal_releases_old_mapping_after_confirmed_map() {
                 );
                 assert_eq!(
                     trace[7],
+                    TraceEvent::Send(
+                        IoProtocol::NatPmp,
+                        Purpose::Cleanup {
+                            internal_port: 4000,
+                            external_port: renewed_port,
+                            nonce: None
+                        },
+                        cleanup.clone(),
+                    )
+                );
+                assert_eq!(
+                    trace[8],
                     TraceEvent::Send(
                         IoProtocol::NatPmp,
                         Purpose::Cleanup {

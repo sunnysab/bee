@@ -35,6 +35,13 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
+    #[cfg(test)]
+    pub(crate) fn from_test_task(task: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            _task: AbortOnDropHandle::new(task),
+        }
+    }
+
     pub(crate) async fn stop(self) {
         self._task.abort_handle().abort();
         let _ = self._task.await;

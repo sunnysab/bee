@@ -938,6 +938,7 @@ pub struct Service {
     /// This task will be cancelled if a request to set the local port arrives before it's
     /// finished.
     mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
+    mapping_pending: Option<nat_pmp::Pending>,
     /// Local port the in-flight mapping task was started for.
     mapping_task_port: Option<NonZeroU16>,
     /// Kind of the one owned mapping task; absent when no task can report success.
@@ -1028,6 +1029,7 @@ impl Service {
             mapping_task_revision: 0,
             full_probe,
             mapping_task: None,
+            mapping_pending: None,
             mapping_task_port: None,
             mapping_task_kind: None,
             retry_at: None,
@@ -1117,21 +1119,14 @@ impl Service {
     async fn binding_changed(&mut self) {
         let state = *self.binding_rx.borrow_and_update();
         if state.revision != self.binding_revision || !state.valid {
+            let deadline = Instant::now() + RELEASE_TIMEOUT;
             // The listener already fenced readers; clear publication before any cancellation/release.
             self.binding_revision = state.revision;
-            self.publish_info(None);
+            let old_mapping = self.withdraw_mapping();
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
             self.full_probe = Probe::empty();
-            let task = self.mapping_task.take();
-            self.mapping_task_port = None;
-            self.mapping_task_kind = None;
-            if let Some(task) = task {
-                task.abort_handle().abort();
-                if let Ok(Ok(mapping)) = task.await {
-                    self.release_discarded(mapping).await;
-                }
-            }
+            self.cancel_mapping(deadline).await;
             if let Some((task, waiters)) = self.probing_task.take() {
                 task.abort_handle().abort();
                 let _ = task.await;
@@ -1139,26 +1134,51 @@ impl Service {
                     let _ = tx.send(Err(e!(ProbeError::NoGateway)));
                 }
             }
-            self.invalidate_mapping(Instant::now() + RELEASE_TIMEOUT)
-                .await;
+            if let Some(old_mapping) = old_mapping {
+                self.release_discarded(old_mapping, deadline).await;
+            }
         }
         if self.binding_valid() && self.local_port.is_some() {
             self.schedule_retry();
         }
     }
 
-    /// Clears the current mapping and releases it before `deadline`.
-    async fn invalidate_mapping(&mut self, deadline: Instant) {
-        // the published facts go first: nobody may act on a mapping that is being released
+    /// Withdraws every publication while preserving the old owner for ordered cleanup.
+    fn withdraw_mapping(&mut self) -> Option<mapping::Mapping> {
         self.publish_info(None);
-        let bound = self.bound.clone();
-        if let Some(old_mapping) = self.current_mapping.update(None) {
-            match tokio::time::timeout_at(deadline.into(), old_mapping.release(bound.as_deref()))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => debug!("failed to release mapping {e}"),
-                Err(_) => debug!("timed out releasing mapping"),
+        self.current_mapping.update(None)
+    }
+
+    fn take_pending(&mut self) -> Result<Option<nat_pmp::Mapping>, ()> {
+        let Some(pending) = self.mapping_pending.take() else {
+            return Ok(None);
+        };
+        match pending.lock() {
+            Ok(mut slot) => Ok(slot.take()),
+            Err(_) => {
+                tracing::warn!("NAT-PMP provisional mapping slot poisoned");
+                Err(())
+            }
+        }
+    }
+
+    async fn cancel_mapping(&mut self, deadline: Instant) {
+        self.mapping_task_port = None;
+        self.mapping_task_kind = None;
+        let result = if let Some(task) = self.mapping_task.take() {
+            task.abort_handle().abort();
+            Some(task.await)
+        } else {
+            None
+        };
+        let pending = self.take_pending();
+        match result {
+            Some(Ok(Ok(mapping))) => self.release_discarded(mapping, deadline).await,
+            _ => {
+                if let Ok(Some(mapping)) = pending {
+                    self.release_discarded(mapping::Mapping::NatPmp(mapping), deadline)
+                        .await;
+                }
             }
         }
     }
@@ -1167,9 +1187,13 @@ impl Service {
     ///
     /// Such a mapping already exists on the gateway, so it is released instead of leaking there
     /// until its lease runs out.
-    async fn release_discarded(&self, mapping: mapping::Mapping) {
+    async fn release_discarded(&self, mapping: mapping::Mapping, deadline: Instant) {
+        if Instant::now() >= deadline {
+            debug!("teardown budget exhausted before releasing unused mapping");
+            return;
+        }
         let bound = self.bound.clone();
-        match tokio::time::timeout(RELEASE_TIMEOUT, mapping.release(bound.as_deref())).await {
+        match tokio::time::timeout_at(deadline.into(), mapping.release(bound.as_deref())).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => debug!("failed to release an unused mapping {e}"),
             Err(_) => debug!("timed out releasing an unused mapping"),
@@ -1267,26 +1291,13 @@ impl Service {
             self.active.store(STOPPED, Ordering::Release);
             self.binding_tx.send_modify(BindingState::invalidate);
         }
-        self.publish_info(None);
+        let old_mapping = self.withdraw_mapping();
         if let Some(listener) = self.listener.take() {
             listener.stop().await;
         }
 
         // Tracked request tasks must stay abortable async, or this join has no bound.
-        self.mapping_task_port = None;
-        self.mapping_task_kind = None;
-        if let Some(task) = self.mapping_task.take() {
-            task.abort_handle().abort();
-            // The join is authoritative: only a task that finished on its own yields a mapping,
-            // which is then released within the shared budget. A cancelled task ends here.
-            if let Ok(Ok(mapping)) = task.await {
-                let _ = tokio::time::timeout_at(
-                    deadline.into(),
-                    mapping.release(self.bound.as_deref()),
-                )
-                .await;
-            }
-        }
+        self.cancel_mapping(deadline).await;
 
         if let Some((task, waiters)) = self.probing_task.take() {
             task.abort_handle().abort();
@@ -1297,7 +1308,9 @@ impl Service {
             }
         }
 
-        self.invalidate_mapping(deadline).await;
+        if let Some(old_mapping) = old_mapping {
+            self.release_discarded(old_mapping, deadline).await;
+        }
     }
 
     fn on_probe_result(
@@ -1403,6 +1416,41 @@ impl Service {
         // generation, so it is not published
         let port = self.mapping_task_port.take();
         let kind = self.mapping_task_kind.take();
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
+        let pending = self.take_pending();
+        let uncertain = pending.is_err()
+            || pending.as_ref().is_ok_and(Option::is_some)
+            || matches!(&result, Ok(Err(error)) if error.lease_uncertain());
+        if !matches!(&result, Ok(Ok(_)))
+            && uncertain
+            && matches!(kind, Some(MappingTaskKind::Renew))
+            && port.is_some()
+            && port == self.local_port
+            && self.mapping_task_revision == self.binding_revision
+            && matches!(
+                self.current_mapping.current(),
+                Some(mapping::Mapping::NatPmp(_))
+            )
+        {
+            self.publish_info(None);
+            let _ = self.current_mapping.update(None);
+        }
+        match pending {
+            Ok(Some(mapping)) if !matches!(&result, Ok(Ok(_))) => {
+                self.release_discarded(mapping::Mapping::NatPmp(mapping), deadline)
+                    .await;
+            }
+            Err(()) if matches!(&result, Ok(Ok(_))) => {
+                self.publish_info(None);
+                let _ = self.current_mapping.update(None);
+                if let Ok(Ok(mapping)) = result {
+                    self.release_discarded(mapping, deadline).await;
+                }
+                self.schedule_retry();
+                return;
+            }
+            _ => {}
+        }
         match result {
             Ok(Ok(mapping))
                 if port == self.local_port
@@ -1414,7 +1462,7 @@ impl Service {
                 if !self.publish_info(Some(mapping.info())) {
                     self.publish_info(None);
                     let _ = self.current_mapping.update(None);
-                    self.release_discarded(mapping).await;
+                    self.release_discarded(mapping, deadline).await;
                     return;
                 }
                 // Count only a published result whose owner and binding still authorize it.
@@ -1436,25 +1484,11 @@ impl Service {
             }
             Ok(Ok(mapping)) => {
                 debug!("releasing a mapping that was created for an older local port");
-                self.release_discarded(mapping).await;
+                self.release_discarded(mapping, deadline).await;
             }
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
-                if matches!(kind, Some(MappingTaskKind::Renew))
-                    && e.lease_uncertain()
-                    && port.is_some()
-                    && port == self.local_port
-                    && self.mapping_task_revision == self.binding_revision
-                    && matches!(
-                        self.current_mapping.current(),
-                        Some(mapping::Mapping::NatPmp(_))
-                    )
-                {
-                    // Cleanup was already attempted; the old published lease is no longer reliable.
-                    self.publish_info(None);
-                    let _ = self.current_mapping.update(None);
-                }
                 self.publish_failure(e.failure_kind(), port, self.mapping_task_revision);
                 self.schedule_retry();
             }
@@ -1495,12 +1529,14 @@ impl Service {
         let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
         self.mapping_task_revision = self.binding_revision;
+        let pending = Arc::new(std::sync::Mutex::new(None));
+        self.mapping_pending = Some(pending.clone());
         self.mapping_task_kind = Some(MappingTaskKind::Renew);
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
                 tokio::time::timeout(
                     OPERATION_TIMEOUT,
-                    current.renew(bound.as_deref(), guard.as_ref()),
+                    current.renew(bound.as_deref(), guard.as_ref(), &pending),
                 )
                 .await
                 .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
@@ -1532,6 +1568,22 @@ impl Service {
     /// If the port changed, any port mapping task is cancelled. If the new port is some, it will
     /// start a new port mapping task.
     async fn update_local_port(&mut self, local_port: Option<NonZeroU16>) {
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
+        let port_changed = local_port != self.local_port;
+        let replace_subscription = self.network_managed
+            && local_port.is_some()
+            && (self.listener.is_none() || self.active.load(Ordering::Acquire) != ACTIVE);
+        let withdrawing =
+            port_changed || replace_subscription || (self.network_managed && local_port.is_none());
+        let external_addr = self.current_mapping.external();
+        let cancel_probe = self.bound.is_some()
+            || (self.retry_external.is_some() && self.current_mapping.current().is_none());
+        let old_mapping = if withdrawing {
+            self.withdraw_mapping()
+        } else {
+            None
+        };
+        let mut activation_allowed = true;
         if self.network_managed {
             if local_port.is_none() {
                 // Remove the subscription before cancelling work; reactivation needs a fresh check.
@@ -1541,7 +1593,7 @@ impl Service {
                 if let Some(listener) = self.listener.take() {
                     listener.stop().await;
                 }
-            } else if self.listener.is_none() || self.active.load(Ordering::Acquire) != ACTIVE {
+            } else if replace_subscription {
                 self.binding_tx.send_modify(BindingState::invalidate);
                 if let Some(listener) = self.listener.take() {
                     listener.stop().await;
@@ -1552,29 +1604,29 @@ impl Service {
                     .compare_exchange(INACTIVE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
                 {
-                    return;
-                }
-                let binding = self.bound.as_ref().expect("managed bound service").clone();
-                match network::start(binding, self.binding_tx.clone(), self.active.clone()) {
-                    Ok(listener) => self.listener = Some(listener),
-                    Err(_) => {
-                        self.binding_tx.send_modify(|state| {
-                            state.revision = u64::MAX;
-                            state.valid = false;
-                        });
+                    activation_allowed = false;
+                } else {
+                    let binding = self.bound.as_ref().expect("managed bound service").clone();
+                    match network::start(binding, self.binding_tx.clone(), self.active.clone()) {
+                        Ok(listener) => self.listener = Some(listener),
+                        Err(_) => {
+                            self.binding_tx.send_modify(|state| {
+                                state.revision = u64::MAX;
+                                state.valid = false;
+                            });
+                        }
                     }
                 }
             }
         }
-        // ignore requests to update the local port in a way that does not produce a change
-        if local_port != self.local_port {
-            self.metrics.local_port_updates.inc();
-            let old_port = std::mem::replace(&mut self.local_port, local_port);
-            self.publish_info(None);
+        // A replaced subscription also retires the old epoch, even when the port is unchanged.
+        if withdrawing {
+            if port_changed {
+                self.metrics.local_port_updates.inc();
+            }
+            self.local_port = local_port;
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
-            let cancel_probe = self.bound.is_some()
-                || (self.retry_external.is_some() && self.current_mapping.current().is_none());
             self.retry_external = None;
             if cancel_probe && let Some((task, waiters)) = self.probing_task.take() {
                 task.abort_handle().abort();
@@ -1584,45 +1636,16 @@ impl Service {
                 }
             }
 
-            // clear the current mapping task if any
-            let dropped_task = self.mapping_task.take();
-            self.mapping_task_port = None;
-            self.mapping_task_kind = None;
+            self.cancel_mapping(deadline).await;
 
-            match dropped_task {
-                // a task that had already finished created a mapping, so that mapping is released
-                // instead of being left on the gateway
-                Some(task) if task.is_finished() => {
-                    if let Ok(Ok(mapping)) = task.await {
-                        self.release_discarded(mapping).await;
-                    }
-                }
-                Some(task) => {
-                    debug!(
-                        "canceling mapping task: {old_port:?} -> {:?}",
-                        self.local_port
-                    );
-                    task.abort_handle().abort();
-                    if let Ok(Ok(mapping)) = task.await {
-                        self.release_discarded(mapping).await;
-                    }
-                }
-                None => {}
-            }
-
-            // get the current external port if any to try to get it again
-            let external_addr = self.current_mapping.external();
-
-            // since the port has changed, the current mapping is no longer valid and should be
-            // released
-
-            if external_addr.is_some() {
-                self.invalidate_mapping(Instant::now() + RELEASE_TIMEOUT)
-                    .await;
+            if let Some(old_mapping) = old_mapping {
+                self.release_discarded(old_mapping, deadline).await;
             }
 
             // start a new mapping task to account for the new port if necessary
-            self.get_mapping(external_addr);
+            if activation_allowed {
+                self.get_mapping(external_addr);
+            }
         } else if self.current_mapping.external().is_none() {
             // if the local port has not changed, but there is no active mapping try to get one
             self.get_mapping(None)
@@ -1720,6 +1743,8 @@ impl Service {
         let guard = self.request_guard();
         self.mapping_task_port = Some(local_port);
         self.mapping_task_revision = self.binding_revision;
+        let pending = Arc::new(std::sync::Mutex::new(None));
+        self.mapping_pending = Some(pending.clone());
         self.mapping_task_kind = Some(MappingTaskKind::Create);
         self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
             async move {
@@ -1744,8 +1769,11 @@ impl Service {
                                 local_port,
                                 gateway,
                                 external_addr,
-                                bound.as_deref(),
-                                guard.as_ref(),
+                                RequestContext {
+                                    binding: bound.as_deref(),
+                                    guard: guard.as_ref(),
+                                },
+                                &pending,
                             )
                             .await
                         }

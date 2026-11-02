@@ -1,5 +1,15 @@
 # portmapper 补丁说明
 
+## 增量：PMP provisional owned 保留
+
+每个既有 mapping task 持有独立有界槽；PMP MAP ACK 后、地址查询前保留 owned clone。Service 在 authoritative join 后优先处理完整返回 mapping，否则接管 provisional，再处理旧 owner。tracked query error 直接交回 Service，先撤 current、snapshot、mapping info 和 legacy address，再尽力 cleanup 与 retry；direct helper 保留原 release。无 ACK 的健康空槽不撤旧有效 lease。
+
+端口／binding／shutdown 和 subscription 替换在首次 listener/cancel/join await 前取出旧 owner并撤全部发布，保留 preferred external；新 owner先清、旧 owner随后，使用同一绝对deadline。activation失败不丢已取出的owner，不启动新任务。过期deadline在构造release future前显式拒绝。poison不恢复，可能无法移交或清除新lease；scope不是权限，清理不承诺wire恰好一次。
+
+父代理保留六类实际回归红测、所有原始失败和同一审查人的三轮BLOCK；追加listener时序定点复核后限定ACCEPT。最新SDK109通过／0失败／2忽略，SDKClippy、最小feature、Windows GNU SDK编译和workspace构建/Clippy通过；ignored未显式执行，单例和子场景不额外加总。IGD55单元＋3文档属于此前独立检查，其源码未变。
+
+受控listener测试使用生产stop与有界task Drop挂起join，不证明实际netlink延迟；activation失败分支仅源码核对。源码与交接机制验收不是Native FD/runtime、Windows App、远端删除或完整D0–D6验收。预算耗尽、丢ACK、poison和强杀仍可残留租约。
+
 ## 增量：PCP/NAT-PMP cleanup 来源标签
 
 PCP 与 NAT-PMP 在 MAP 响应验证后保存实际请求 socket 的可选 scope，续租使用新 socket 的值，clone 保留旧值；release 向原 factory 传回被释放 mapping 的值。PMP 在地址查询之前保存，查询失败时 owned cleanup 因此携带新值。默认 socket 与旧 factory 使用 `None`；旧 factory 的默认 scoped 方法忽略 scope，不做来源校验。标签不是权限或 wire 身份，需要 Native 独立检查；包装器须同时转发 scoped 构造和 getter。

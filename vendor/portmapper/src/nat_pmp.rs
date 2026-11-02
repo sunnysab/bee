@@ -98,8 +98,11 @@ fn transport(protocol: MapProtocol) -> Protocol {
     }
 }
 
+pub(crate) type Pending = std::sync::Arc<std::sync::Mutex<Option<Mapping>>>;
+
 impl Mapping {
     /// Attempt to register a new mapping with the NAT-PMP server on the provided gateway.
+    #[cfg(test)]
     pub async fn new(
         protocol: Protocol,
         local_ip: Ipv4Addr,
@@ -109,14 +112,35 @@ impl Mapping {
         binding: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
+        Self::new_with_pending(
+            protocol,
+            local_ip,
+            local_port,
+            gateway,
+            external_port,
+            crate::RequestContext { binding, guard },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_pending(
+        protocol: Protocol,
+        local_ip: Ipv4Addr,
+        local_port: NonZeroU16,
+        gateway: Ipv4Addr,
+        external_port: Option<NonZeroU16>,
+        request: crate::RequestContext<'_>,
+        pending: Option<&Pending>,
+    ) -> Result<Self, Error> {
         Self::map(
             map_protocol(protocol),
             local_ip,
             local_port,
             gateway,
             external_port,
-            binding,
-            guard,
+            request,
+            pending,
         )
         .await
         .map_err(|error| match error {
@@ -126,11 +150,22 @@ impl Mapping {
     }
 
     /// Renews this mapping before the server drops it, keeping the transport it was created with.
+    #[cfg(test)]
     pub(crate) async fn renew(
         &self,
         binding: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
+        self.renew_with_pending(crate::RequestContext { binding, guard }, None)
+            .await
+    }
+
+    pub(crate) async fn renew_with_pending(
+        &self,
+        request: crate::RequestContext<'_>,
+        pending: Option<&Pending>,
+    ) -> Result<Self, Error> {
+        let crate::RequestContext { binding, guard } = request;
         if let Some(factory) = &self.io_factory
             && (binding != self.binding.as_ref()
                 || !guard
@@ -149,8 +184,8 @@ impl Mapping {
             self.local_port,
             self.gateway,
             Some(self.external_port),
-            binding,
-            guard,
+            request,
+            pending,
         )
         .await
     }
@@ -161,9 +196,10 @@ impl Mapping {
         local_port: NonZeroU16,
         gateway: Ipv4Addr,
         external_port: Option<NonZeroU16>,
-        binding: Option<&GatewayBinding>,
-        guard: Option<&crate::RequestGuard>,
+        request: crate::RequestContext<'_>,
+        pending: Option<&Pending>,
     ) -> Result<Self, Error> {
+        let crate::RequestContext { binding, guard } = request;
         crate::check_request(binding, guard)?;
         binding::check(binding, local_ip, gateway)?;
 
@@ -231,6 +267,24 @@ impl Mapping {
             io_factory: guard.and_then(|g| g.io()).cloned(),
             mapping_scope: socket.mapping_scope(),
         };
+        if let Some(pending) = pending {
+            let stored = match pending.lock() {
+                Ok(mut slot) if slot.is_none() => {
+                    *slot = Some(owned.clone());
+                    true
+                }
+                _ => false,
+            };
+            if !stored {
+                tracing::warn!("failed to retain confirmed NAT-PMP mapping");
+                // The Service must withdraw publication before attempting cleanup.
+                return Err(e!(Error::LeaseUncertain {
+                    source: Box::new(Error::from(std::io::Error::other(
+                        "provisional mapping slot unavailable"
+                    )))
+                }));
+            }
+        }
         let address: Result<Ipv4Addr, Error> = async {
             crate::check_request(binding, guard)?;
             socket.send(&Request::ExternalAddress.encode()).await?;
@@ -252,7 +306,11 @@ impl Mapping {
                 Ok(owned)
             }
             Err(error) => {
-                let _ = tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
+                if pending.is_none() {
+                    // Direct calls have no Service publication or handoff slot.
+                    let _ =
+                        tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
+                }
                 Err(e!(Error::LeaseUncertain {
                     source: Box::new(error)
                 }))
