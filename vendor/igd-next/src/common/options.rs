@@ -8,6 +8,8 @@ pub struct RequestGuard {
     check: Arc<dyn Fn() -> io::Result<()> + Send + Sync>,
     #[cfg(feature = "aio_tokio")]
     io: Option<Arc<dyn crate::aio::controlled::Factory>>,
+    #[cfg(feature = "aio_tokio")]
+    purpose: crate::aio::controlled::Purpose,
 }
 
 impl RequestGuard {
@@ -17,6 +19,8 @@ impl RequestGuard {
             check: Arc::new(check),
             #[cfg(feature = "aio_tokio")]
             io: None,
+            #[cfg(feature = "aio_tokio")]
+            purpose: crate::aio::controlled::Purpose::Live,
         }
     }
 
@@ -30,6 +34,19 @@ impl RequestGuard {
     pub fn with_io(mut self, io: Arc<dyn crate::aio::controlled::Factory>) -> Self {
         self.io = Some(io);
         self
+    }
+
+    /// Sets caller-reported context, not an authorization capability.
+    #[cfg(feature = "aio_tokio")]
+    pub fn with_purpose(mut self, purpose: crate::aio::controlled::Purpose) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
+    /// Returns caller-reported context, not an authorization capability.
+    #[cfg(feature = "aio_tokio")]
+    pub fn purpose(&self) -> crate::aio::controlled::Purpose {
+        self.purpose
     }
 
     /// Returns the optional host-controlled I/O factory.

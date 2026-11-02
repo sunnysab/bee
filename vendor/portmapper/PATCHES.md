@@ -1,14 +1,16 @@
 # portmapper 补丁说明
 
-## 受控 UDP 传输接线
+## 受控网关 I/O 传输接线
 
-新增 `Client::new_bound_controlled(config, binding, Arc<dyn igd_next::aio::controlled::Factory>)`。PCP 与 NAT-PMP 的 probe、创建、续租、重试和已有的 owned release 使用 factory 创建的独占数据报对象，不使用 netwatch 重绑定或默认 socket 回退。映射保留 factory，撤销后的 cleanup 显式携带原 binding、内部/外部端口和 PCP nonce；host 必须在实际 socket、目标和每次 I/O 的字节上执行授权，并限制 cleanup 只能删除该 lease。factory 是接口而不是权限证明，宿主仍须实现期限和失权检查。受控 UPnP 在 probe 前跳过并记录 Unsupported，不发送 SSDP/HTTP；无 controlled 的初次失败仍保留原自动重试语义。
+新增 `Client::new_bound_controlled(config, binding, Arc<dyn controlled::Factory>)` 和 `controlled` 模块重导出。PCP、NAT-PMP 与 UPnP 的 probe、创建、续租、重试和 owned release 保留 factory 与 binding，不回退默认 socket；缺少 SSDP 或 HTTP 能力时直接失败。UPnP 复用网关和续租要求 factory 为同一 Arc 且 binding 相同。撤销后的受控 UPnP cleanup 使用原 factory、binding、端口和有期限的 Cleanup 上下文，仅允许有界枚举及匹配 owner 后删除；没有 factory 的释放路径保持原样。宿主必须自行核验实际 FD、目标、字节、期限及可信 owner，factory 和 purpose 均不是授权凭据。
 
-`Datagram::recv` 的实现必须检测截断并拒绝；适配层额外拒绝返回长度超过缓冲区，以及非完整 send。新增测试 `controlled_nat_pmp_map_and_owned_cleanup_use_factory`、`controlled_binding_mismatch_never_calls_factory`、`factory_rejection_does_not_fall_back_and_upnp_is_unsupported`、`controlled_partial_send_and_invalid_receive_length_fail_closed`。测试 provider 只是 loopback plumbing，不是生产授权。
+本增量增加真实 loopback SSDP/HTTP 的协议链、factory/binding 不匹配、撤销、无主、外人、拒绝及超时回归源码；当前 SDK plumbing 已完成父代理全套测试及独立限定审查，不代表 Native adapter 或整个计划已完成。枚举最多 128 项、1 秒且可能读取其他 owner；scan/delete 非原子，拒绝、超时或竞争均不能证明远端删除。
+
+`Datagram::recv` 的实现必须检测截断并拒绝；适配层额外拒绝返回长度超过缓冲区，以及非完整 send。新增测试 `controlled_nat_pmp_map_and_owned_cleanup_use_factory`、`controlled_binding_mismatch_never_calls_factory`、`factory_rejection_does_not_fall_back_and_upnp_requires_ssdp`、`controlled_partial_send_and_invalid_receive_length_fail_closed`。测试 provider 只是 loopback plumbing，不是生产授权。
 
 NAT-PMP 的 MAP 响应确认有界租约后先保留 owned mapping；第二次外网地址查询的 guard、send、recv、超时、解码或响应类型失败均在 `RELEASE_TIMEOUT` 内尝试 release，并返回原失败。受控和普通路径共用同一处理；清理被拒、超时、任务取消或报文丢失时无法承诺远端已删除，网关也可能忽略请求的有界租期。
 
-新增 `pcp_map_renew_and_cleanup_keep_owned_nonce_on_both_transports`（受控与默认 PCP loopback）、`nat_pmp_address_failures_release_only_owned_mapping_and_keep_error`（受控解码失败、默认超时、真实超长受控数据报）和 `nat_pmp_cleanup_denial_preserves_address_error`。最后恢复策略修复的验证范围见下节；不能据此开放真实网络或宣称三协议均受控。
+新增 `pcp_map_renew_and_cleanup_keep_owned_nonce_on_both_transports`（受控与默认 PCP loopback）、`nat_pmp_address_failures_release_only_owned_mapping_and_keep_error`（受控解码失败、默认超时、真实超长受控数据报）和 `nat_pmp_cleanup_denial_preserves_address_error`。最后恢复策略修复的验证范围见下节；不能据此开放真实网络或宣称 Native 三协议均已授权。
 
 ## 默认客户端丢失映射后的探测恢复
 
@@ -124,7 +126,7 @@ client.shutdown().await?;                                    // 显式收尾
 - 恢复用新鲜 netwatch 接口快照及有界 `/proc/net/route`，精确核对 UP、local IP、interface、唯一默认 GW；LAN 不接受仅同子网。lo 除 UP/已配置前缀外，必须在同 fd 串行对 local/gateway 精确 RTM_GETROUTE 得到对应设备的 RTN_LOCAL；保留地址但删除/替换 local route 不授权，不要求全局默认网关。
 - 同 fd、单 pending sequence 的 IPv4 rule dump 先排除非默认 policy routing：只认 local/main/default 三条无 selector 规则，最多三条/64KiB/1s deadline；中途事件使 dump epoch 过期，250ms 后再查。复杂策略路由明确 failclosed，不用 main table 猜实际出口。
 - 每轮一个最大64KiB datagram；接收缓冲申请256KiB，无应用层事件队列。kernel sender 校验、截断/ENOBUFS/解码错误/dump中断或超时均终态 failclosed；revision 饱和到 `u64::MAX` 不复活。非 Linux bound 明确返回 `BindingError::UnsupportedPlatform`，不做不安全回退。
-- Service 显式传递只读 RequestGuard 至 probe/create/renew；PCP/PMP 每 send、UPnP SSDP/描述/schema/SOAP 及内部 fallback/SamePort 每逻辑请求前检查 live/closed/valid/expected revision/active，bound 缺 guard 拒绝、unbound None 保持。检查通过线性化一个已开始请求，无法召回在途包；后续请求必须重新守卫。结果也核 active 与请求 revision。失效仅允许原有 bounded-owned release；UPnP 只在 release 副本清 guard 且保留所有权扫描，PMP 两步间撤销释放第一步 lease。
+- Service 显式传递只读 RequestGuard 至 probe/create/renew；PCP/PMP 每 send、UPnP SSDP/描述/schema/SOAP 及内部 fallback/SamePort 每逻辑请求前检查 live/closed/valid/expected revision/active，bound 缺 guard 拒绝、unbound None 保持。检查通过线性化一个已开始请求，无法召回在途包；后续请求必须重新守卫。结果也核 active 与请求 revision。失效仅允许原有 bounded-owned release；UPnP 仅清除 SDK live guard；受控路径保留原 factory 与期限化 Cleanup 上下文，普通路径使用原有方式，PMP 两步间撤销释放第一步 lease。
 - 保留实际 validated revision，在同次 send_modify 比较 epoch 与 active 才写 valid；停用/停止不能被旧验证重授权。binding_state getter 先读 state 再查 closed，最后 valid 值关闭即无效；D3 必须采用同样读序，不能先查 open 再读缓存。
 - Service 先撤事实再取消旧 probe/map；请求 revision 不符的晚到成功只尽力 release，不能回灌。deactivate/shutdown 撤事实并 abort/join listener、回收 fd，再走原有清理；caller5s、retained owner、取消安全和 sticky errors 不变。
 - `src/network_events_tests.rs` 补 kernel 边界、累计合并、旧 RPC fence、规则拒绝、暂停/恢复、停止与溢出回归。普通 Node 注入 watch 测试仍保留真实 Client，并先等待真实 lo 核验；生命周期 fence 回归不是 OS 事件注入证据。

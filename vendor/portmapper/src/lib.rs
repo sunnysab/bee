@@ -116,6 +116,8 @@ mod upnp_tests;
 mod util;
 
 pub use binding::GatewayBinding;
+/// Host-provided transport interfaces for controlled PCP, NAT-PMP and UPnP I/O.
+pub use igd_next::aio::controlled;
 pub use mapping::{MappingInfo, MappingProtocol};
 
 /// Wire response decoders exposed for out-of-tree fuzzing only; not a stable API.
@@ -409,7 +411,7 @@ impl Client {
         Self::new_bound_inner(config, binding, None)
     }
 
-    /// Creates a bound client using host-provided controlled datagrams. UPnP is unsupported.
+    /// Creates a bound client using host-provided controlled I/O. Missing capabilities fail closed.
     /// The factory is transport plumbing; it is not itself authorization.
     pub fn new_bound_controlled(
         config: Config,
@@ -707,9 +709,8 @@ impl Probe {
             enable_nat_pmp,
             protocol: _,
         } = config;
-        let controlled_upnp = guard.as_ref().and_then(RequestGuard::io).is_some();
         let mut upnp_probing_task = util::MaybeFuture {
-            inner: (enable_upnp && !upnp && !controlled_upnp).then(|| {
+            inner: (enable_upnp && !upnp).then(|| {
                 let metrics = metrics.clone();
                 let bound = bound.clone();
                 let guard = guard.clone();
@@ -756,15 +757,7 @@ impl Probe {
         let mut nat_pmp_done = nat_pmp_probing_task.inner.is_none();
 
         let mut probe = Probe::empty();
-        let (mut pcp_failure, mut nat_pmp_failure, mut upnp_failure) = (
-            None,
-            None,
-            if enable_upnp && controlled_upnp {
-                Some(MappingFailureKind::Unsupported)
-            } else {
-                None
-            },
-        );
+        let (mut pcp_failure, mut nat_pmp_failure, mut upnp_failure) = (None, None, None);
 
         while !upnp_done || !pcp_done || !nat_pmp_done {
             tokio::select! {

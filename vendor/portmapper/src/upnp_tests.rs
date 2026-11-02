@@ -323,6 +323,453 @@ fn assert_internal_ports(seen: &Mutex<Vec<Seen>>) {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod controlled_upnp {
+    use super::*;
+    use igd_next::aio::controlled::{
+        Datagram, Factory, HttpRequest, IoFuture, Protocol as IoProtocol, Purpose,
+    };
+    use std::{
+        io,
+        net::SocketAddr,
+        sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    };
+    use tokio::net::UdpSocket;
+
+    #[derive(Debug)]
+    struct Socket(UdpSocket);
+    impl Datagram for Socket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+        fn connect(&self, _: SocketAddr) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn send<'a>(&'a self, _: &'a [u8]) -> IoFuture<'a, usize> {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+        fn recv<'a>(&'a self, _: &'a mut [u8]) -> IoFuture<'a, usize> {
+            Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+        }
+        fn send_to<'a>(&'a self, bytes: &'a [u8], target: SocketAddr) -> IoFuture<'a, usize> {
+            Box::pin(async move { self.0.send_to(bytes, target).await })
+        }
+        fn recv_from<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, (usize, SocketAddr)> {
+            Box::pin(async move {
+                let mut data = vec![0; bytes.len() + 1];
+                let (n, source) = self.0.recv_from(&mut data).await?;
+                if n > bytes.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated SSDP"));
+                }
+                bytes[..n].copy_from_slice(&data[..n]);
+                Ok((n, source))
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct IoFactory {
+        binding: GatewayBinding,
+        events: Mutex<Vec<(Purpose, String, SocketAddr)>>,
+        cleanup_mode: AtomicU8,
+    }
+    impl Factory for IoFactory {
+        fn datagram(
+            &self,
+            binding: &GatewayBinding,
+            protocol: IoProtocol,
+            purpose: Purpose,
+        ) -> io::Result<Box<dyn Datagram>> {
+            assert_eq!(binding, &self.binding);
+            assert_eq!(protocol, IoProtocol::UpnpSsdp);
+            assert_eq!(purpose, Purpose::Live);
+            let socket = std::net::UdpSocket::bind((binding.local_addr, 0))?;
+            socket.set_nonblocking(true)?;
+            Ok(Box::new(Socket(UdpSocket::from_std(socket)?)))
+        }
+        fn http<'a>(
+            &'a self,
+            binding: &'a GatewayBinding,
+            purpose: Purpose,
+            request: HttpRequest,
+        ) -> IoFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                assert_eq!(binding, &self.binding);
+                let action = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("soapaction"))
+                    .map(|(_, value)| {
+                        value
+                            .trim_matches('"')
+                            .rsplit('#')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned()
+                    })
+                    .unwrap_or_else(|| request.path_and_query.clone());
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((purpose, action, request.target));
+                if matches!(purpose, Purpose::Cleanup { .. }) {
+                    match self.cleanup_mode.load(Ordering::SeqCst) {
+                        1 => return Err(io::ErrorKind::PermissionDenied.into()),
+                        2 => return std::future::pending().await,
+                        _ => {}
+                    }
+                }
+                let socket = tokio::net::TcpSocket::new_v4()?;
+                socket.bind((binding.local_addr, 0).into())?;
+                let target = request.target;
+                let stream = socket.connect(target).await?;
+                assert_eq!(stream.local_addr()?.ip(), binding.local_addr);
+                assert_eq!(stream.peer_addr()?, target);
+                igd_next::aio::tokio::http_with_io(
+                    stream,
+                    request,
+                    tokio::time::Instant::now() + Duration::from_secs(2),
+                )
+                .await
+            })
+        }
+    }
+
+    struct Fixture {
+        bound: GatewayBinding,
+        ssdp: SocketAddr,
+        http: SocketAddr,
+        factory: Arc<IoFactory>,
+        foreign: Arc<AtomicBool>,
+        missing: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<String>>>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+    impl Fixture {
+        async fn start() -> Self {
+            let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 72), Ipv4Addr::new(127, 0, 0, 73));
+            let udp = UdpSocket::bind((bound.gateway_addr, 0)).await.unwrap();
+            let ssdp = udp.local_addr().unwrap();
+            let tcp = TcpListener::bind((bound.gateway_addr, 0)).await.unwrap();
+            let http = tcp.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let foreign = Arc::new(AtomicBool::new(false));
+            let missing = Arc::new(AtomicBool::new(false));
+            let udp_task = tokio::spawn(async move {
+                let mut buf = [0; 2048];
+                while let Ok((_, source)) = udp.recv_from(&mut buf).await {
+                    assert_eq!(source.ip(), Ipv4Addr::new(127, 0, 0, 72));
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nLOCATION: http://{http}/root.xml\r\n\r\n");
+                    udp.send_to(reply.as_bytes(), source).await.unwrap();
+                }
+            });
+            let observed = seen.clone();
+            let foreign_entry = foreign.clone();
+            let missing_entry = missing.clone();
+            let tcp_task = tokio::spawn(async move {
+                while let Ok((mut stream, peer)) = tcp.accept().await {
+                    assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 72));
+                    let seen = observed.clone();
+                    let foreign = foreign_entry.clone();
+                    let missing = missing_entry.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_request(&mut stream).await else {
+                            return;
+                        };
+                        let line = req.head.lines().next().unwrap_or("");
+                        let (status, body) = if line.starts_with("GET /root.xml ") {
+                            (
+                                "200 OK",
+                                format!(
+                                    "<root><device><serviceList><service><serviceType>{SERVICE_TYPE}</serviceType><controlURL>/ctl</controlURL><SCPDURL>/schema.xml</SCPDURL></service></serviceList></device></root>"
+                                ),
+                            )
+                        } else if line.starts_with("GET /schema.xml ") {
+                            let actions = [
+                                "GetExternalIPAddress",
+                                "AddAnyPortMapping",
+                                "AddPortMapping",
+                                "GetGenericPortMappingEntry",
+                                "DeletePortMapping",
+                            ];
+                            let content = actions.iter().map(|action| {
+                                let fields = if *action == "DeletePortMapping" { vec!["NewRemoteHost".into(), "NewExternalPort".into(), "NewProtocol".into()] } else { arguments() };
+                                let args = fields.iter().map(|arg| format!("<argument><name>{arg}</name><direction>in</direction></argument>")).collect::<String>();
+                                format!("<action><name>{action}</name><argumentList>{args}</argumentList></action>")
+                            }).collect::<String>();
+                            (
+                                "200 OK",
+                                format!("<scpd><actionList>{content}</actionList></scpd>"),
+                            )
+                        } else {
+                            let action = header(&req.head, "soapaction")
+                                .unwrap_or("")
+                                .trim_matches('"')
+                                .rsplit('#')
+                                .next()
+                                .unwrap_or("")
+                                .to_owned();
+                            seen.lock().unwrap().push(action.clone());
+                            match action.as_str() {
+                                "GetExternalIPAddress" => ok(
+                                    "GetExternalIPAddressResponse",
+                                    "<NewExternalIPAddress>203.0.113.7</NewExternalIPAddress>",
+                                ),
+                                "AddAnyPortMapping" => ok(
+                                    "AddAnyPortMappingResponse",
+                                    &format!("<NewReservedPort>{EXTERNAL_PORT}</NewReservedPort>"),
+                                ),
+                                "AddPortMapping" => ok("AddPortMappingResponse", ""),
+                                "GetGenericPortMappingEntry" if missing.load(Ordering::SeqCst) => {
+                                    fault(713, "SpecifiedArrayIndexInvalid")
+                                }
+                                "GetGenericPortMappingEntry" => {
+                                    let desc = if foreign.load(Ordering::SeqCst) {
+                                        "foreign"
+                                    } else {
+                                        "pm-test"
+                                    };
+                                    ok(
+                                        "GetGenericPortMappingEntryResponse",
+                                        &format!(
+                                            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{EXTERNAL_PORT}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{LOCAL_PORT}</NewInternalPort><NewInternalClient>127.0.0.72</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{desc}</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"
+                                        ),
+                                    )
+                                }
+                                "DeletePortMapping" => ok("DeletePortMappingResponse", ""),
+                                _ => fault(401, "Invalid Action"),
+                            }
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            let factory = Arc::new(IoFactory {
+                binding: bound.clone(),
+                events: Mutex::new(Vec::new()),
+                cleanup_mode: AtomicU8::new(0),
+            });
+            Self {
+                bound,
+                ssdp,
+                http,
+                factory,
+                foreign,
+                missing,
+                seen,
+                tasks: vec![udp_task, tcp_task],
+            }
+        }
+        async fn discover(&self, guard: &RequestGuard) -> upnp::Gateway {
+            let mut options = igd_next::SearchOptions::default();
+            options.bind_addr = (Ipv4Addr::UNSPECIFIED, 0).into();
+            options.broadcast_address = self.ssdp;
+            options.gateway_binding = Some(self.bound.clone());
+            options.request_guard = Some(guard.clone());
+            options.timeout = Some(Duration::from_secs(2));
+            igd_next::aio::tokio::search_gateway(options).await.unwrap()
+        }
+        async fn map(&self, gateway: upnp::Gateway, guard: &RequestGuard) -> upnp::Mapping {
+            upnp::Mapping::new(
+                Protocol::Udp,
+                self.bound.local_addr,
+                NonZeroU16::new(LOCAL_PORT).unwrap(),
+                Some(gateway),
+                None,
+                RequestContext {
+                    binding: Some(&self.bound),
+                    guard: Some(guard),
+                },
+                "pm-test",
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    #[derive(Debug)]
+    struct MissingHttp(Arc<IoFactory>);
+    impl Factory for MissingHttp {
+        fn datagram(
+            &self,
+            binding: &GatewayBinding,
+            protocol: IoProtocol,
+            purpose: Purpose,
+        ) -> io::Result<Box<dyn Datagram>> {
+            self.0.datagram(binding, protocol, purpose)
+        }
+    }
+    #[derive(Debug)]
+    struct MissingDatagram;
+    impl Factory for MissingDatagram {
+        fn datagram(
+            &self,
+            _: &GatewayBinding,
+            _: IoProtocol,
+            _: Purpose,
+        ) -> io::Result<Box<dyn Datagram>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn controlled_upnp_missing_transport_capability_never_falls_back() {
+        let fixture = Fixture::start().await;
+        let mut options = igd_next::SearchOptions::default();
+        options.broadcast_address = fixture.ssdp;
+        options.gateway_binding = Some(fixture.bound.clone());
+        options.timeout = Some(Duration::from_secs(2));
+        options.request_guard =
+            Some(RequestGuard::new(|| Ok(())).with_io(Arc::new(MissingDatagram)));
+        let result = igd_next::aio::tokio::search_gateway(options).await;
+        assert!(
+            matches!(result, Err(igd_next::SearchError::IoError(ref e)) if e.kind() == io::ErrorKind::Unsupported)
+        );
+        let mut options = igd_next::SearchOptions::default();
+        options.broadcast_address = fixture.ssdp;
+        options.gateway_binding = Some(fixture.bound.clone());
+        options.timeout = Some(Duration::from_secs(2));
+        options.request_guard = Some(
+            RequestGuard::new(|| Ok(())).with_io(Arc::new(MissingHttp(fixture.factory.clone()))),
+        );
+        let result = igd_next::aio::tokio::search_gateway(options).await;
+        assert!(
+            matches!(result, Err(igd_next::SearchError::IoError(ref e)) if e.kind() == io::ErrorKind::Unsupported)
+        );
+        assert!(fixture.seen.lock().unwrap().is_empty());
+        assert!(fixture.factory.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn controlled_upnp_discover_map_renew_and_cleanup_after_revocation() {
+        let fixture = Fixture::start().await;
+        let live = Arc::new(AtomicBool::new(true));
+        let active = live.clone();
+        let guard = RequestGuard::new(move || {
+            if active.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        })
+        .with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let mapping = fixture.map(gateway, &guard).await;
+        let mapping = mapping
+            .renew(Some(&fixture.bound), Some(&guard))
+            .await
+            .unwrap();
+        live.store(false, Ordering::SeqCst);
+        mapping.release(Some(&fixture.bound)).await.unwrap();
+        let events = fixture.factory.events.lock().unwrap();
+        assert!(events.iter().all(|(_, _, target)| *target == fixture.http));
+        let cleanup = Purpose::Cleanup {
+            internal_port: LOCAL_PORT,
+            external_port: EXTERNAL_PORT,
+            nonce: None,
+        };
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(purpose, _, _)| *purpose == cleanup)
+                .map(|(_, action, _)| action.as_str())
+                .collect::<Vec<_>>(),
+            vec!["GetGenericPortMappingEntry", "DeletePortMapping"]
+        );
+        assert!(events.iter().any(|(purpose, action, _)| *purpose == Purpose::Live && action == "AddPortMapping"));
+        assert_eq!(
+            fixture.seen.lock().unwrap().last().unwrap(),
+            "DeletePortMapping"
+        );
+    }
+
+    #[tokio::test]
+    async fn controlled_upnp_reuse_rejects_changed_context_and_cleanup_refuses_unowned() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let mapping = fixture.map(gateway.clone(), &guard).await;
+        let other = Arc::new(IoFactory {
+            binding: fixture.bound.clone(),
+            events: Mutex::new(Vec::new()),
+            cleanup_mode: AtomicU8::new(0),
+        });
+        let other_guard = RequestGuard::new(|| Ok(())).with_io(other.clone());
+        let no_factory = RequestGuard::new(|| Ok(()));
+        let changed_binding = bound_lo(fixture.bound.local_addr, Ipv4Addr::new(127, 0, 0, 74));
+        let before = fixture.factory.events.lock().unwrap().len();
+        for (binding, next) in [
+            (Some(&fixture.bound), Some(&other_guard)),
+            (Some(&fixture.bound), Some(&no_factory)),
+            (Some(&changed_binding), Some(&guard)),
+        ] {
+            assert!(matches!(
+                mapping.renew(binding, next).await,
+                Err(upnp::Error::BindingMismatch { .. })
+            ));
+            let result = upnp::Mapping::new(
+                Protocol::Udp,
+                fixture.bound.local_addr,
+                NonZeroU16::new(LOCAL_PORT).unwrap(),
+                Some(gateway.clone()),
+                None,
+                RequestContext {
+                    binding,
+                    guard: next,
+                },
+                "pm-test",
+            )
+            .await;
+            assert!(matches!(result, Err(upnp::Error::BindingMismatch { .. })));
+        }
+        assert_eq!(fixture.factory.events.lock().unwrap().len(), before);
+        assert!(other.events.lock().unwrap().is_empty());
+        assert!(matches!(
+            mapping.clone().release(Some(&changed_binding)).await,
+            Err(upnp::Error::BindingMismatch { .. })
+        ));
+        fixture.foreign.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            mapping.clone().release(Some(&fixture.bound)).await,
+            Err(upnp::Error::NotOwned { .. })
+        ));
+        fixture.foreign.store(false, Ordering::SeqCst);
+        fixture.missing.store(true, Ordering::SeqCst);
+        mapping.clone().release(Some(&fixture.bound)).await.unwrap();
+        fixture.missing.store(false, Ordering::SeqCst);
+        fixture.factory.cleanup_mode.store(1, Ordering::SeqCst);
+        assert!(matches!(
+            mapping.clone().release(Some(&fixture.bound)).await,
+            Err(upnp::Error::OwnershipUnknown { .. })
+        ));
+        fixture.factory.cleanup_mode.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            mapping.release(Some(&fixture.bound)).await,
+            Err(upnp::Error::OwnershipUnknown { .. })
+        ));
+        assert!(
+            !fixture
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|action| action == "DeletePortMapping")
+        );
+    }
+}
+
 /// A bounded lease that the gateway refuses must stay a failure: no permanent request is made.
 #[tokio::test]
 async fn a_refused_bounded_lease_fails_once() {

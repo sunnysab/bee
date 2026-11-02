@@ -442,7 +442,7 @@ async fn controlled_guard_rejects_direct_discovery_and_http_without_io() {
         matches!(super::get_control_schemas(&addr, "/schema", None, Some(&guard)).await,
         Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
     );
-    let mut socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut socket = super::SearchSocket::Default(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
     assert!(
         matches!(super::send_search_request(&mut socket, udp.local_addr().unwrap(), Some(&guard)).await,
         Err(SearchError::IoError(ref error)) if error.kind() == std::io::ErrorKind::Unsupported)
@@ -451,12 +451,12 @@ async fn controlled_guard_rejects_direct_discovery_and_http_without_io() {
     assert_eq!(
         factory.0.load(Ordering::SeqCst),
         0,
-        "factory must not be used for unsupported UPnP"
+        "factory must not be used when binding is missing"
     );
     assert_eq!(
         checks.load(Ordering::SeqCst),
-        0,
-        "controlled I/O must be rejected before the logical guard"
+        3,
+        "each direct HTTP request checks its guard before rejecting a missing binding"
     );
     let mut buf = [0u8; 64];
     assert!(
@@ -488,6 +488,615 @@ async fn gateway_with_controlled_guard_rejects_soap_without_fallback() {
         "controlled SOAP must not use the default HTTP transport"
     );
     assert_eq!(factory.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HttpFactory;
+
+#[cfg(target_os = "linux")]
+impl crate::aio::controlled::Factory for HttpFactory {
+    fn datagram(
+        &self,
+        _: &GatewayBinding,
+        _: crate::aio::controlled::Protocol,
+        _: crate::aio::controlled::Purpose,
+    ) -> std::io::Result<Box<dyn crate::aio::controlled::Datagram>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn http<'a>(
+        &'a self,
+        _: &'a GatewayBinding,
+        _: crate::aio::controlled::Purpose,
+        request: crate::aio::controlled::HttpRequest,
+    ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            let stream = tokio::net::TcpStream::connect(request.target).await?;
+            super::http_with_io(stream, request, tokio::time::Instant::now() + Duration::from_secs(2)).await
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_http_loopback_description_schema_and_soap() {
+    use crate::aio::{Provider, RequestGuard};
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, false, "/ctl").await;
+    let binding = stub.binding(Ipv4Addr::LOCALHOST);
+    let guard = RequestGuard::new(|| Ok(())).with_io(Arc::new(HttpFactory));
+    let urls = super::get_control_urls(
+        &stub.http_addr,
+        "/rootDesc.xml",
+        &[IpAddr::V4(stub.ip)],
+        Some(&binding),
+        Some(&guard),
+    )
+    .await
+    .unwrap();
+    let wan = urls.wan.unwrap();
+    let schemas = super::get_control_schemas(&stub.http_addr, &wan.control_schema_url, Some(&binding), Some(&guard))
+        .await
+        .unwrap();
+    assert!(schemas.contains_key("GetExternalIPAddress"));
+    let text = super::Tokio::send_async_guarded(
+        &format!("http://{}/ctl?q=1", stub.http_addr),
+        "\"urn:test#GetExternalIPAddress\"",
+        "body",
+        Some(&binding),
+        Some(&guard),
+    )
+    .await
+    .unwrap();
+    assert!(text.contains("GetExternalIPAddressResponse"));
+    assert_eq!(stub.paths(), vec!["/rootDesc.xml", "/wan.xml", "/ctl?q=1"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_http_cleanup_and_framing_reject_before_callback() {
+    use crate::aio::controlled::{HttpRequest, Method, Purpose};
+    let binding = GatewayBinding {
+        local_addr: Ipv4Addr::LOCALHOST,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".into(),
+    };
+    let guard = crate::aio::RequestGuard::new(|| Ok(()))
+        .with_io(Arc::new(RejectControlledFactory::default()))
+        .with_purpose(Purpose::Cleanup {
+            internal_port: 1,
+            external_port: 2,
+            nonce: None,
+        });
+    let request = |action: &str| HttpRequest {
+        target: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+        method: Method::Post,
+        path_and_query: "/ctl".into(),
+        headers: vec![("SOAPAction".into(), format!("\"urn:test#{action}\""))],
+        body: vec![],
+    };
+    for action in ["AddPortMapping", "AddAnyPortMapping", "GetExternalIPAddress"] {
+        assert_eq!(
+            super::controlled_request(Some(&binding), &guard, request(action))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    for action in ["GetGenericPortMappingEntry", "DeletePortMapping"] {
+        assert_eq!(
+            super::controlled_request(Some(&binding), &guard, request(action))
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+    let mut bad = request("DeletePortMapping");
+    bad.headers.push(("Transfer-Encoding".into(), "chunked".into()));
+    assert_eq!(
+        super::controlled_request(Some(&binding), &guard, bad)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let mut bad = request("DeletePortMapping");
+    bad.target = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 9));
+    assert_eq!(
+        super::controlled_request(Some(&binding), &guard, bad)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct OversizeFactory;
+
+#[cfg(target_os = "linux")]
+impl crate::aio::controlled::Factory for OversizeFactory {
+    fn datagram(
+        &self,
+        _: &GatewayBinding,
+        _: crate::aio::controlled::Protocol,
+        _: crate::aio::controlled::Purpose,
+    ) -> std::io::Result<Box<dyn crate::aio::controlled::Datagram>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn http<'a>(
+        &'a self,
+        _: &'a GatewayBinding,
+        _: crate::aio::controlled::Purpose,
+        _: crate::aio::controlled::HttpRequest,
+    ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
+        Box::pin(async { Ok(vec![0; crate::common::options::MAX_RESPONSE_BYTES + 1]) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_http_rejects_oversize_and_invalid_framing() {
+    use crate::aio::controlled::{HttpRequest, Method};
+    let binding = GatewayBinding {
+        local_addr: Ipv4Addr::LOCALHOST,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".into(),
+    };
+    let guard = crate::aio::RequestGuard::new(|| Ok(())).with_io(Arc::new(OversizeFactory));
+    let request = HttpRequest {
+        target: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+        method: Method::Get,
+        path_and_query: "/".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    assert_eq!(
+        super::controlled_request(Some(&binding), &guard, request.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    for path in ["http://example.com/", "//example.com/", "/x\r\nX: y", "/x#fragment"] {
+        let mut bad = request.clone();
+        bad.path_and_query = path.into();
+        assert_eq!(
+            super::controlled_request(Some(&binding), &guard, bad)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    for headers in [
+        vec![("Host".into(), "other".into())],
+        vec![("Content-Type".into(), "x\nother".into())],
+        vec![("SOAPAction".into(), "x".into()), ("soapaction".into(), "y".into())],
+    ] {
+        let mut bad = request.clone();
+        bad.headers = headers;
+        assert_eq!(
+            super::controlled_request(Some(&binding), &guard, bad)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[tokio::test]
+async fn controlled_http_codec_deadline_and_cancellation_close_stream() {
+    use crate::aio::controlled::{HttpRequest, Method};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let request = || HttpRequest {
+        target,
+        method: Method::Get,
+        path_and_query: "/".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let error = super::http_with_io(
+        stream,
+        request(),
+        tokio::time::Instant::now() + Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let mut data = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(data.starts_with(b"GET / HTTP/1.1\r\n"));
+
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let task = tokio::spawn(super::http_with_io(
+        stream,
+        request(),
+        tokio::time::Instant::now() + Duration::from_secs(10),
+    ));
+    let mut buf = [0; 1024];
+    tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SsdpMode {
+    Real,
+    CreateError,
+    WrongLocal,
+    Partial,
+    Oversize,
+    RecvError,
+    HttpUnsupported,
+    HttpDenied,
+    HttpSchemaUnsupported,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct SsdpFactory {
+    mode: SsdpMode,
+    sends: Arc<std::sync::atomic::AtomicUsize>,
+    receives: Arc<std::sync::atomic::AtomicUsize>,
+    http: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl SsdpFactory {
+    fn new(mode: SsdpMode) -> Self {
+        Self {
+            mode,
+            sends: Arc::default(),
+            receives: Arc::default(),
+            http: Arc::default(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct SsdpDatagram {
+    socket: UdpSocket,
+    mode: SsdpMode,
+    sends: Arc<std::sync::atomic::AtomicUsize>,
+    receives: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::aio::controlled::Datagram for SsdpDatagram {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+    fn connect(&self, _: SocketAddr) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn send<'a>(&'a self, _: &'a [u8]) -> crate::aio::controlled::IoFuture<'a, usize> {
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
+    fn recv<'a>(&'a self, _: &'a mut [u8]) -> crate::aio::controlled::IoFuture<'a, usize> {
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
+    fn send_to<'a>(&'a self, bytes: &'a [u8], target: SocketAddr) -> crate::aio::controlled::IoFuture<'a, usize> {
+        Box::pin(async move {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.mode == SsdpMode::Partial {
+                return Ok(bytes.len() - 1);
+            }
+            self.socket.send_to(bytes, target).await
+        })
+    }
+    fn recv_from<'a>(&'a self, bytes: &'a mut [u8]) -> crate::aio::controlled::IoFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            self.receives.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.mode {
+                SsdpMode::Oversize => Ok((bytes.len() + 1, self.socket.local_addr()?)),
+                SsdpMode::RecvError => Err(std::io::ErrorKind::WouldBlock.into()),
+                _ => {
+                    let mut packet = vec![0; bytes.len() + 1];
+                    let (len, from) = self.socket.recv_from(&mut packet).await?;
+                    if len > bytes.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "truncated SSDP datagram",
+                        ));
+                    }
+                    bytes[..len].copy_from_slice(&packet[..len]);
+                    Ok((len, from))
+                }
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::aio::controlled::Factory for SsdpFactory {
+    fn datagram(
+        &self,
+        binding: &GatewayBinding,
+        protocol: crate::aio::controlled::Protocol,
+        purpose: crate::aio::controlled::Purpose,
+    ) -> std::io::Result<Box<dyn crate::aio::controlled::Datagram>> {
+        assert_eq!(protocol, crate::aio::controlled::Protocol::UpnpSsdp);
+        assert_eq!(purpose, crate::aio::controlled::Purpose::Live);
+        if self.mode == SsdpMode::CreateError {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let local = if self.mode == SsdpMode::WrongLocal {
+            Ipv4Addr::new(127, 0, 0, 2)
+        } else {
+            binding.local_addr
+        };
+        let socket = std::net::UdpSocket::bind((local, 0))?;
+        socket.set_nonblocking(true)?;
+        socket2::SockRef::from(&socket).set_multicast_if_v4(&binding.local_addr)?;
+        Ok(Box::new(SsdpDatagram {
+            socket: UdpSocket::from_std(socket)?,
+            mode: self.mode,
+            sends: self.sends.clone(),
+            receives: self.receives.clone(),
+        }))
+    }
+    fn http<'a>(
+        &'a self,
+        binding: &'a GatewayBinding,
+        purpose: crate::aio::controlled::Purpose,
+        request: crate::aio::controlled::HttpRequest,
+    ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
+        let count = self.http.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.mode {
+            SsdpMode::HttpSchemaUnsupported if count > 0 => {
+                Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+            }
+            SsdpMode::HttpUnsupported => Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) }),
+            SsdpMode::HttpDenied => Box::pin(async { Err(std::io::ErrorKind::PermissionDenied.into()) }),
+            _ => {
+                Box::pin(
+                    async move { crate::aio::controlled::Factory::http(&HttpFactory, binding, purpose, request).await },
+                )
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn controlled_options(stub: &Fixture, factory: Arc<SsdpFactory>) -> SearchOptions {
+    let mut options = bound_options(stub, Ipv4Addr::LOCALHOST);
+    options.request_guard = Some(crate::aio::RequestGuard::new(|| Ok(())).with_io(factory));
+    options
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_ssdp_multicast_source_filter_and_http_chain() {
+    use std::sync::atomic::Ordering;
+    let gateway = Fixture::start(Ipv4Addr::LOCALHOST, false, "/ctl").await;
+    let forger = Fixture::start(Ipv4Addr::new(127, 0, 0, 2), false, "/ctl").await;
+    let group = GroupResponder::start().await;
+    let factory = Arc::new(SsdpFactory::new(SsdpMode::Real));
+    let mut options = controlled_options(&gateway, factory.clone());
+    options.broadcast_address = group.group;
+    options.timeout = Some(Duration::from_secs(2));
+    let search = tokio::spawn(search_gateway(options));
+    let client = group.recv_search().await;
+    assert_eq!(client.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    forger
+        .send_ssdp(&format!("http://{}/rootDesc.xml", gateway.http_addr), client)
+        .await;
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", forger.http_addr), client)
+        .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(factory.http.load(Ordering::SeqCst), 0);
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", gateway.http_addr), client)
+        .await;
+    let found = tokio::time::timeout(Duration::from_secs(3), search)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.get_external_ip().await.unwrap(), IpAddr::V4(EXTERNAL_IP));
+    assert_eq!(gateway.paths(), vec!["/rootDesc.xml", "/wan.xml", "/ctl"]);
+    assert!(forger.paths().is_empty());
+    assert_eq!(factory.http.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_ssdp_errors_are_fatal_and_bounded() {
+    use std::sync::atomic::Ordering;
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
+    for (mode, kind) in [
+        (SsdpMode::CreateError, std::io::ErrorKind::Unsupported),
+        (SsdpMode::WrongLocal, std::io::ErrorKind::Unsupported),
+        (SsdpMode::Partial, std::io::ErrorKind::WriteZero),
+        (SsdpMode::Oversize, std::io::ErrorKind::InvalidData),
+        (SsdpMode::RecvError, std::io::ErrorKind::WouldBlock),
+        (SsdpMode::HttpUnsupported, std::io::ErrorKind::Unsupported),
+        (SsdpMode::HttpDenied, std::io::ErrorKind::PermissionDenied),
+    ] {
+        let factory = Arc::new(SsdpFactory::new(mode));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            search_gateway(controlled_options(&stub, factory.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(SearchError::IoError(ref e)) if e.kind() == kind),
+            "{mode:?}: {result:?}"
+        );
+        if mode == SsdpMode::Partial {
+            assert_eq!(factory.sends.load(Ordering::SeqCst), 1);
+        }
+        if matches!(mode, SsdpMode::Oversize | SsdpMode::RecvError) {
+            assert_eq!(factory.receives.load(Ordering::SeqCst), 1);
+        }
+        if matches!(mode, SsdpMode::HttpUnsupported | SsdpMode::HttpDenied) {
+            assert_eq!(factory.http.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(factory.http.load(Ordering::SeqCst), 0);
+        }
+    }
+    assert!(stub.paths().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_ssdp_invalid_xml_is_skipped_but_schema_io_error_is_fatal() {
+    use std::sync::atomic::Ordering;
+    let bad = Fixture::start_with_device(Ipv4Addr::LOCALHOST, false, "<broken".into()).await;
+    let gateway = Fixture::start(Ipv4Addr::LOCALHOST, false, "/ctl").await;
+    let factory = Arc::new(SsdpFactory::new(SsdpMode::HttpSchemaUnsupported));
+    let mut options = controlled_options(&gateway, factory.clone());
+    options.timeout = Some(Duration::from_secs(2));
+    let search = tokio::spawn(search_gateway(options));
+    let client = gateway.recv_ssdp().await;
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", bad.http_addr), client)
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while bad.hits().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Use a separate factory mode to let the bad description pass through the real codec;
+    // the second callback is the next description and must fail immediately.
+    gateway
+        .send_ssdp(&format!("http://{}/rootDesc.xml", gateway.http_addr), client)
+        .await;
+    let result = tokio::time::timeout(Duration::from_secs(3), search)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(SearchError::IoError(ref e)) if e.kind() == std::io::ErrorKind::Unsupported));
+    assert_eq!(factory.http.load(Ordering::SeqCst), 2);
+    assert_eq!(bad.paths(), vec!["/rootDesc.xml"]);
+    assert!(gateway.paths().is_empty());
+
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, true, "/ctl").await;
+    let factory = Arc::new(SsdpFactory::new(SsdpMode::HttpSchemaUnsupported));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        search_gateway(controlled_options(&stub, factory.clone())),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(SearchError::IoError(ref e)) if e.kind() == std::io::ErrorKind::Unsupported));
+    assert_eq!(factory.http.load(Ordering::SeqCst), 2);
+    assert_eq!(stub.paths(), vec!["/rootDesc.xml"]);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_ssdp_explicit_bind_port_mismatch_is_rejected() {
+    let stub = Fixture::start(Ipv4Addr::LOCALHOST, false, "/ctl").await;
+    let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let factory = Arc::new(SsdpFactory::new(SsdpMode::Real));
+    let mut options = controlled_options(&stub, factory.clone());
+    options.bind_addr = occupied.local_addr().unwrap();
+    assert_unsupported("controlled bind port", search_gateway(options).await);
+    assert_eq!(factory.sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn controlled_http_codec_preserves_fault_and_wire_framing_and_bounds_response() {
+    use crate::aio::controlled::{HttpRequest, Method};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.ends_with(b"\r\n\r\nbody") {
+                break;
+            }
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let lower = text.to_ascii_lowercase();
+        assert!(text.starts_with("POST /ctl?q=1 HTTP/1.1\r\n"));
+        assert!(lower.contains(&format!("\r\nhost: {target}\r\n")));
+        assert!(lower.contains("\r\ncontent-length: 4\r\n"));
+        assert!(lower.contains("\r\nconnection: close\r\n"));
+        assert!(lower.contains("\r\nsoapaction: \"urn:test#deleteportmapping\"\r\n"));
+        assert!(lower.contains("\r\ncontent-type: text/xml\r\n"));
+        assert!(!lower.contains("transfer-encoding:"));
+        let body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>725</errorCode><errorDescription>OnlyPermanentLeasesSupported</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut stream).await.unwrap();
+        let len = crate::common::options::MAX_RESPONSE_BYTES + 1;
+        stream
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let _ = stream.write_all(&vec![b'x'; len]).await;
+    });
+    let request = HttpRequest {
+        target,
+        method: Method::Post,
+        path_and_query: "/ctl?q=1".into(),
+        headers: vec![
+            ("SOAPAction".into(), "\"urn:test#DeletePortMapping\"".into()),
+            ("Content-Type".into(), "text/xml".into()),
+        ],
+        body: b"body".to_vec(),
+    };
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    let body = super::http_with_io(
+        stream,
+        request.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let parsed = crate::common::parsing::parse_response(String::from_utf8(body).unwrap(), "DeletePortMappingResponse");
+    assert!(matches!(parsed, Err(crate::RequestError::ErrorCode(725, _))));
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    assert!(
+        super::http_with_io(stream, request, tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -954,6 +1563,9 @@ async fn gateway_bound_search_socket_is_pinned_to_device() {
     let socket = super::search_socket(&options, Some(&binding))
         .await
         .expect("the bound socket must be created");
+    let super::SearchSocket::Default(socket) = socket else {
+        panic!("expected default socket")
+    };
     assert_eq!(socket.local_addr().unwrap().ip(), IpAddr::V4(local));
     let std_socket = socket.into_std().expect("the UDP socket must convert to std");
     let device = socket2::SockRef::from(&std_socket)

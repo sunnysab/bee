@@ -157,9 +157,15 @@ impl Factory for RejectFactory {
     fn datagram(
         &self,
         _: &GatewayBinding,
-        _: IoProtocol,
+        protocol: IoProtocol,
         _: Purpose,
     ) -> io::Result<Box<dyn Datagram>> {
+        if protocol == IoProtocol::UpnpSsdp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SSDP not implemented",
+            ));
+        }
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "rejected by test factory",
@@ -168,7 +174,7 @@ impl Factory for RejectFactory {
 }
 
 #[tokio::test]
-async fn factory_rejection_does_not_fall_back_and_upnp_is_unsupported() {
+async fn factory_rejection_does_not_fall_back_and_upnp_requires_ssdp() {
     let bound = bound_lo(Ipv4Addr::new(127, 0, 2, 6), Ipv4Addr::new(127, 0, 2, 7));
     let guard = RequestGuard::new(|| Ok(())).with_io(Arc::new(RejectFactory));
     assert!(
@@ -211,7 +217,7 @@ async fn factory_rejection_does_not_fall_back_and_upnp_is_unsupported() {
     )
     .await;
     assert!(!probe.output().upnp);
-    assert_eq!(probe.failure, Some(MappingFailureKind::Unsupported));
+    assert_eq!(probe.failure, Some(MappingFailureKind::Other));
 }
 
 #[tokio::test]

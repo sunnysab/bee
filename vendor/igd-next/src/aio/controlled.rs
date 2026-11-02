@@ -1,8 +1,12 @@
-//! Host-provided datagram transport for controlled mapping requests.
+//! Host-provided transports for controlled mapping requests.
 
 use std::{future::Future, io, net::SocketAddr, pin::Pin};
 
 use crate::GatewayBinding;
+
+/// HTTP/1 codec for a caller-owned stream; it performs no authorization or connection.
+#[cfg(feature = "aio_tokio")]
+pub use super::tokio::http_with_io;
 
 /// A cancellable I/O operation owned by its caller.
 pub type IoFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
@@ -14,7 +18,7 @@ pub enum Protocol {
     Pcp,
     /// NAT Port Mapping Protocol.
     NatPmp,
-    /// UPnP SSDP discovery (not yet supported by portmapper).
+    /// UPnP SSDP discovery over an unconnected controlled datagram.
     UpnpSsdp,
 }
 
@@ -23,7 +27,7 @@ pub enum Protocol {
 pub enum Purpose {
     /// Probe, create, or renew while the host permits live operations.
     Live,
-    /// Delete only the specified owned lease, even if live authorization was revoked.
+    /// Bounded ownership queries and deletion of the specified lease when the host permits cleanup.
     Cleanup {
         /// Internal port of the owned lease.
         internal_port: u16,
@@ -47,6 +51,38 @@ pub trait Datagram: std::fmt::Debug + Send + Sync {
     fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize>;
     /// Receive from the connected peer, rejecting truncation.
     fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize>;
+    /// Send to an explicit destination without connecting the socket.
+    fn send_to<'a>(&'a self, _bytes: &'a [u8], _target: SocketAddr) -> IoFuture<'a, usize> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    }
+    /// Receive an unconnected datagram and its source; reject truncation.
+    fn recv_from<'a>(&'a self, _bytes: &'a mut [u8]) -> IoFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    }
+}
+
+/// HTTP method supported by the controlled transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// Fetch a device description or schema.
+    Get,
+    /// Send a SOAP action.
+    Post,
+}
+
+/// Owned HTTP request metadata; this is not authorization.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    /// Literal destination.
+    pub target: SocketAddr,
+    /// Request method.
+    pub method: Method,
+    /// Origin-form path and optional query.
+    pub path_and_query: String,
+    /// Additional SOAPAction and Content-Type headers.
+    pub headers: Vec<(String, String)>,
+    /// Request body.
+    pub body: Vec<u8>,
 }
 
 /// Creates an owned checked socket; this interface is plumbing, not host authorization.
@@ -56,4 +92,19 @@ pub trait Factory: std::fmt::Debug + Send + Sync {
     /// Create a socket for precisely this binding, protocol and purpose.
     fn datagram(&self, binding: &GatewayBinding, protocol: Protocol, purpose: Purpose)
         -> io::Result<Box<dyn Datagram>>;
+
+    /// Execute one HTTP request without fallback; dropping the future cancels its I/O.
+    fn http<'a>(
+        &'a self,
+        _binding: &'a GatewayBinding,
+        _purpose: Purpose,
+        _request: HttpRequest,
+    ) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "controlled HTTP is not supported",
+            ))
+        })
+    }
 }

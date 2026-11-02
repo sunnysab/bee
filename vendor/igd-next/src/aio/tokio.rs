@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use tokio::{net::UdpSocket, time::timeout};
 
+use super::controlled::{Datagram, HttpRequest, Method, Protocol, Purpose};
 use super::{Provider, HEADER_NAME, MAX_RESPONSE_SIZE};
 #[cfg(feature = "ipv6")]
 use crate::aio::Ipv6FirewallGateway;
@@ -26,6 +27,32 @@ use log::debug;
 
 #[cfg(test)]
 mod binding_tests;
+
+#[derive(Debug)]
+enum SearchSocket {
+    Default(UdpSocket),
+    Controlled(Box<dyn Datagram>),
+}
+
+#[derive(Debug)]
+struct ControlledHttpError(std::io::Error);
+
+impl std::fmt::Display for ControlledHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for ControlledHttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+fn controlled_http_error(error: std::io::Error) -> SearchError {
+    SearchError::IoError(std::io::Error::new(error.kind(), ControlledHttpError(error)))
+}
+fn is_controlled_http_error(error: &SearchError) -> bool {
+    matches!(error, SearchError::IoError(e) if e.get_ref().is_some_and(|source| source.is::<ControlledHttpError>()))
+}
 
 enum SearchTarget {
     Wan,
@@ -52,9 +79,30 @@ impl Provider for Tokio {
         binding: Option<&GatewayBinding>,
         guard: Option<&super::RequestGuard>,
     ) -> Result<String, RequestError> {
-        reject_controlled_io(guard)?;
         if let Some(guard) = guard {
             guard.check()?;
+            if guard.io().is_some() {
+                let parsed = url::Url::parse(url).map_err(|_| unsupported("invalid controlled HTTP URL"))?;
+                let ip: IpAddr = parsed
+                    .host_str()
+                    .ok_or_else(|| unsupported("missing HTTP host"))?
+                    .parse()
+                    .map_err(|_| unsupported("controlled HTTP requires a literal IPv4 address"))?;
+                let addr = SocketAddr::new(ip, parsed.port_or_known_default().unwrap_or(0));
+                let target = endpoint::target(addr, url).map_err(|_| unsupported("invalid controlled HTTP URL"))?;
+                let request = HttpRequest {
+                    target: target.addr,
+                    method: Method::Post,
+                    path_and_query: target.path_and_query,
+                    headers: vec![
+                        (HEADER_NAME.into(), action.into()),
+                        ("Content-Type".into(), "text/xml".into()),
+                    ],
+                    body: body.as_bytes().to_vec(),
+                };
+                let bytes = timeout(DEFAULT_REQUEST_TIMEOUT, controlled_request(binding, guard, request)).await??;
+                return Ok(String::from_utf8(bytes)?);
+            }
         }
         Self::send_async_bound(url, action, body, binding).await
     }
@@ -77,14 +125,6 @@ impl Provider for Tokio {
             }
         }
     }
-}
-
-/// Controlled UPnP discovery and HTTP are not implemented; never fall back to default I/O.
-fn reject_controlled_io(guard: Option<&super::RequestGuard>) -> std::io::Result<()> {
-    if guard.and_then(super::RequestGuard::io).is_some() {
-        return Err(unsupported("controlled UPnP I/O is not supported"));
-    }
-    Ok(())
 }
 
 /// Report a rejected binding as an I/O error so callers never see it silently ignored.
@@ -156,8 +196,7 @@ async fn send_request(
 
 /// Search for a gateway with the provided options.
 ///
-/// A guard carrying controlled I/O fails with `Unsupported`: controlled SSDP and HTTP are not yet
-/// implemented, and the default transport is never used as a fallback.
+/// Controlled discovery requires a valid IPv4 binding and a supporting factory.
 pub async fn search_gateway(options: SearchOptions) -> Result<Gateway<Tokio>, SearchError> {
     let gateway_binding = options.gateway_binding.clone();
     let request_guard = options.request_guard.clone();
@@ -201,7 +240,6 @@ pub async fn search_ipv6_firewall_gateway(options: SearchOptions) -> Result<Ipv6
 }
 
 async fn search_device(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDevice, SearchError> {
-    reject_controlled_io(options.request_guard.as_ref())?;
     let search_timeout = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
     match timeout(search_timeout, discover(options, target)).await {
         Ok(Ok(discovered)) => Ok(discovered),
@@ -214,7 +252,6 @@ async fn search_device(options: SearchOptions, target: SearchTarget) -> Result<D
 }
 
 async fn discover(options: SearchOptions, target: SearchTarget) -> Result<DiscoveredDevice, SearchError> {
-    reject_controlled_io(options.request_guard.as_ref())?;
     let binding = options.gateway_binding.clone();
     if let Some(binding) = binding.as_ref() {
         binding.validate().map_err(unsupported)?;
@@ -247,6 +284,9 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
         let (response_body, from) = match timeout(response_timeout, search_response).await {
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
+                if matches!(&socket, SearchSocket::Controlled(_)) {
+                    return Err(err);
+                }
                 debug!("error while receiving broadcast response: {err}");
                 continue;
             }
@@ -294,6 +334,9 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
         {
             Ok(v) => v,
             Err(e) => {
+                if is_controlled_http_error(&e) {
+                    return Err(e);
+                }
                 debug!("error getting control URLs: {}", e);
                 continue;
             }
@@ -314,6 +357,9 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
                 {
                     Ok(schema) => Some(schema),
                     Err(e) => {
+                        if is_controlled_http_error(&e) {
+                            return Err(e);
+                        }
                         debug!("error getting control schemas: {}", e);
                         continue;
                     }
@@ -338,21 +384,42 @@ async fn discover(options: SearchOptions, target: SearchTarget) -> Result<Discov
 }
 
 /// Create the SSDP socket, bound to the configured device and local address when a binding is set.
-async fn search_socket(options: &SearchOptions, binding: Option<&GatewayBinding>) -> Result<UdpSocket, SearchError> {
+async fn search_socket(options: &SearchOptions, binding: Option<&GatewayBinding>) -> Result<SearchSocket, SearchError> {
+    let controlled = options.request_guard.as_ref().filter(|guard| guard.io().is_some());
     let Some(binding) = binding else {
-        return Ok(UdpSocket::bind(options.bind_addr).await?);
+        if controlled.is_some() {
+            return Err(unsupported("controlled SSDP requires a gateway binding").into());
+        }
+        return Ok(SearchSocket::Default(UdpSocket::bind(options.bind_addr).await?));
     };
-
+    binding.validate().map_err(unsupported)?;
+    if options.bind_addr.is_ipv6() || (controlled.is_some() && options.broadcast_address.is_ipv6()) {
+        return Err(unsupported("a gateway binding cannot be combined with an IPv6 search").into());
+    }
     if !options.bind_addr.ip().is_unspecified() && options.bind_addr.ip() != IpAddr::V4(binding.local_addr) {
         return Err(unsupported("the configured bind address contradicts the gateway binding").into());
     }
-
-    // The binding address wins over the default unspecified one, and the device pin keeps packets
-    // of other interfaces away from this socket.
+    if let Some(guard) = controlled {
+        guard.check()?;
+        if guard.purpose() != Purpose::Live {
+            return Err(unsupported("controlled SSDP requires live purpose").into());
+        }
+        let socket = guard
+            .io()
+            .expect("factory checked")
+            .datagram(binding, Protocol::UpnpSsdp, Purpose::Live)?;
+        let local = socket.local_addr()?;
+        if local.ip() != IpAddr::V4(binding.local_addr)
+            || local.port() == 0
+            || (options.bind_addr.port() != 0 && local.port() != options.bind_addr.port())
+        {
+            return Err(unsupported("controlled SSDP socket contradicts the gateway binding").into());
+        }
+        return Ok(SearchSocket::Controlled(socket));
+    }
     let bind_addr = SocketAddr::new(IpAddr::V4(binding.local_addr), options.bind_addr.port());
     let socket = bound_udp_socket(bind_addr, binding)?;
-
-    Ok(UdpSocket::from_std(socket)?)
+    Ok(SearchSocket::Default(UdpSocket::from_std(socket)?))
 }
 
 /// Bind an SSDP socket to `bind_addr` and pin it to the binding's device.
@@ -375,22 +442,31 @@ fn bind_to_device(_socket: &std::net::UdpSocket, _interface: &str) -> std::io::R
 }
 
 async fn send_search_request(
-    socket: &mut UdpSocket,
+    socket: &mut SearchSocket,
     addr: SocketAddr,
     guard: Option<&super::RequestGuard>,
 ) -> Result<(), SearchError> {
-    reject_controlled_io(guard)?;
-    debug!(
-        "sending broadcast request to: {} on interface: {:?}",
-        addr,
-        socket.local_addr()
-    );
+    if matches!(&*socket, SearchSocket::Default(_)) && guard.and_then(super::RequestGuard::io).is_some() {
+        return Err(unsupported("controlled SSDP cannot use a default socket").into());
+    }
+    debug!("sending broadcast request to: {addr}");
     let mut sent_any = false;
     let mut last_send_error: Option<std::io::Error> = None;
     for request in search_requests(&addr) {
         if let Some(guard) = guard {
             guard.check()?;
         }
+        if let SearchSocket::Controlled(socket) = &*socket {
+            let sent = socket.send_to(request.as_bytes(), addr).await?;
+            if sent != request.len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "partial SSDP datagram").into());
+            }
+            sent_any = true;
+            continue;
+        }
+        let SearchSocket::Default(socket) = &*socket else {
+            unreachable!()
+        };
         match socket.send_to(request.as_bytes(), &addr).await {
             Ok(_) => sent_any = true,
             Err(e) => {
@@ -406,9 +482,17 @@ async fn send_search_request(
     }
 }
 
-async fn receive_search_response(socket: &mut UdpSocket) -> Result<(Vec<u8>, SocketAddr), SearchError> {
+async fn receive_search_response(socket: &mut SearchSocket) -> Result<(Vec<u8>, SocketAddr), SearchError> {
     let mut buff = [0u8; MAX_RESPONSE_SIZE];
-    let (n, from) = socket.recv_from(&mut buff).map_err(SearchError::from).await?;
+    let (n, from) = match socket {
+        SearchSocket::Default(socket) => socket.recv_from(&mut buff).await?,
+        SearchSocket::Controlled(socket) => socket.recv_from(&mut buff).await?,
+    };
+    if n > buff.len() {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "SSDP datagram exceeds receive buffer").into(),
+        );
+    }
     debug!("received broadcast response from: {}", from);
     Ok((buff[..n].to_vec(), from))
 }
@@ -435,12 +519,31 @@ async fn get_control_urls(
     binding: Option<&GatewayBinding>,
     guard: Option<&super::RequestGuard>,
 ) -> Result<parsing::DeviceUrls, SearchError> {
-    reject_controlled_io(guard)?;
     if let Some(guard) = guard {
-        guard.check()?;
+        guard.check().map_err(|e| {
+            if guard.io().is_some() {
+                controlled_http_error(e)
+            } else {
+                e.into()
+            }
+        })?;
     }
     let target = endpoint::target(*addr, path)?;
-    let resp = if crate::common::linklocal::is_scoped_link_local(&target.addr) {
+    let resp = if let Some(guard) = guard.filter(|guard| guard.io().is_some()) {
+        controlled_request(
+            binding,
+            guard,
+            HttpRequest {
+                target: target.addr,
+                method: Method::Get,
+                path_and_query: target.path_and_query.clone(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .await
+        .map_err(controlled_http_error)?
+    } else if crate::common::linklocal::is_scoped_link_local(&target.addr) {
         raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
             .await
             .map_err(|_| SearchError::InvalidResponse)?
@@ -474,12 +577,31 @@ async fn get_control_schemas(
     binding: Option<&GatewayBinding>,
     guard: Option<&super::RequestGuard>,
 ) -> Result<HashMap<String, Vec<String>>, SearchError> {
-    reject_controlled_io(guard)?;
     if let Some(guard) = guard {
-        guard.check()?;
+        guard.check().map_err(|e| {
+            if guard.io().is_some() {
+                controlled_http_error(e)
+            } else {
+                e.into()
+            }
+        })?;
     }
     let target = endpoint::target(*addr, control_schema_url)?;
-    let resp = if crate::common::linklocal::is_scoped_link_local(&target.addr) {
+    let resp = if let Some(guard) = guard.filter(|guard| guard.io().is_some()) {
+        controlled_request(
+            binding,
+            guard,
+            HttpRequest {
+                target: target.addr,
+                method: Method::Get,
+                path_and_query: target.path_and_query.clone(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .await
+        .map_err(controlled_http_error)?
+    } else if crate::common::linklocal::is_scoped_link_local(&target.addr) {
         raw_http_request(target.addr, "GET", &target.path_and_query, &[], None)
             .await
             .map_err(|_| SearchError::InvalidResponse)?
@@ -506,6 +628,89 @@ async fn get_control_schemas(
     parsing::parse_schemas(c)
 }
 
+fn validate_http_request(request: &HttpRequest) -> std::io::Result<()> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid controlled HTTP request");
+    let path = &request.path_and_query;
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.bytes().any(|b| b <= b' ' || b == 127 || b == b'#')
+        || path.parse::<hyper::http::uri::PathAndQuery>().is_err()
+    {
+        return Err(invalid());
+    }
+    let mut names = std::collections::HashSet::new();
+    for (name, value) in &request.headers {
+        let lower = name.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "soapaction" | "content-type")
+            || !names.insert(lower)
+            || value.bytes().any(|b| b < 32 || b == 127)
+            || hyper::header::HeaderValue::from_str(value).is_err()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+async fn controlled_request(
+    binding: Option<&GatewayBinding>,
+    guard: &super::RequestGuard,
+    request: HttpRequest,
+) -> std::io::Result<Vec<u8>> {
+    let binding = binding.ok_or_else(|| unsupported("controlled HTTP requires a gateway binding"))?;
+    binding.validate().map_err(unsupported)?;
+    if request.target.ip() != IpAddr::V4(binding.gateway_addr) || request.target.port() == 0 {
+        return Err(unsupported("controlled HTTP target is outside the binding"));
+    }
+    validate_http_request(&request)?;
+    if matches!(guard.purpose(), Purpose::Cleanup { .. }) {
+        let action = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(HEADER_NAME))
+            .map(|(_, value)| value.trim_matches('"').rsplit('#').next().unwrap_or(""));
+        if request.method != Method::Post || !matches!(action, Some("GetGenericPortMappingEntry" | "DeletePortMapping"))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "HTTP action is not permitted during cleanup",
+            ));
+        }
+    }
+    let bytes = guard
+        .io()
+        .ok_or_else(|| unsupported("controlled HTTP requires a factory"))?
+        .http(binding, guard.purpose(), request)
+        .await?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP response body is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Speak HTTP/1 over a caller-owned stream, with an absolute deadline covering all I/O.
+/// This codec does not authorize the stream, request, target or purpose.
+pub async fn http_with_io<S>(
+    stream: S,
+    request: HttpRequest,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    validate_http_request(&request)?;
+    if !request.target.is_ipv4() || request.target.port() == 0 {
+        return Err(unsupported("controlled HTTP requires a literal IPv4 target"));
+    }
+    tokio::time::timeout_at(deadline, http_exchange(stream, request))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP request timed out"))?
+        .map_err(std::io::Error::other)
+}
+
 /// Reach a link-local gateway by connecting directly to its scoped socket address (which a URL
 /// cannot carry) and speaking HTTP/1.1 over hyper's low-level connection API.
 async fn raw_http_request(
@@ -515,26 +720,44 @@ async fn raw_http_request(
     extra_headers: &[(&str, &str)],
     body: Option<String>,
 ) -> Result<Vec<u8>, RequestError> {
-    use hyper::header::{CONNECTION, HOST};
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let request = HttpRequest {
+        target: addr,
+        method: if method == "POST" { Method::Post } else { Method::Get },
+        path_and_query: path.to_owned(),
+        headers: extra_headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: body.unwrap_or_default().into_bytes(),
+    };
+    http_exchange(stream, request).await
+}
 
+async fn http_exchange<S>(stream: S, request: HttpRequest) -> Result<Vec<u8>, RequestError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    use hyper::header::{CONNECTION, HOST};
     use std::task::Poll;
 
-    let host = crate::common::linklocal::host_without_zone(&addr);
-    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let host = crate::common::linklocal::host_without_zone(&request.target);
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
 
-    let body = body.unwrap_or_default();
     let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
+        .method(match request.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+        })
+        .uri(&request.path_and_query)
         .header(HOST, host)
         .header(CONNECTION, "close")
-        .header(CONTENT_LENGTH, body.len() as u64);
-    for (name, value) in extra_headers {
-        builder = builder.header(*name, *value);
+        .header(CONTENT_LENGTH, request.body.len() as u64);
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
     }
-    let req = builder.body(Full::new(Bytes::from(body)))?;
+    let req = builder.body(Full::new(Bytes::from(request.body)))?;
 
     let request = async move {
         let resp = sender.send_request(req).await?;

@@ -62,7 +62,7 @@ pub struct Mapping {
     protocol: PortMappingProtocol,
     /// The internet Gateway device (router) used to create this mapping.
     #[debug("{}", gateway)]
-    gateway: Gateway,
+    gateway: Box<Gateway>,
     /// The external address obtained by this mapping.
     external_ip: Ipv4Addr,
     /// External port obtained by this mapping.
@@ -102,6 +102,26 @@ pub enum Error {
     AddAnyPort { source: AddAnyPortError },
     #[error("IO")]
     Io { source: std::io::Error },
+}
+
+fn same_transport(
+    gateway: &Gateway,
+    binding: Option<&GatewayBinding>,
+    guard: Option<&crate::RequestGuard>,
+) -> bool {
+    if gateway.gateway_binding.as_ref() != binding {
+        return false;
+    }
+    let old = gateway
+        .request_guard
+        .as_ref()
+        .and_then(crate::RequestGuard::io);
+    let new = guard.and_then(crate::RequestGuard::io);
+    match (old, new) {
+        (None, None) => true,
+        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+        _ => false,
+    }
 }
 
 fn require_lease_duration(gateway: &Gateway, action: &str) -> Result<(), Error> {
@@ -179,7 +199,7 @@ impl Mapping {
         // search for a gateway if there is not one already
         let gateway = match gateway {
             // a reused gateway must be bound the same way, or its requests leave the binding
-            Some(known) if known.gateway_binding.as_ref() == bound => known,
+            Some(known) if same_transport(&known, bound, guard) => known,
             Some(_) => return Err(e!(Error::BindingMismatch)),
             None => search(bound, guard).await?,
         };
@@ -220,7 +240,7 @@ impl Mapping {
             if added.is_ok() {
                 return Ok(Mapping {
                     protocol,
-                    gateway,
+                    gateway: Box::new(gateway),
                     external_ip,
                     external_port,
                     local_ip: local_addr,
@@ -249,7 +269,7 @@ impl Mapping {
 
         Ok(Mapping {
             protocol,
-            gateway,
+            gateway: Box::new(gateway),
             external_ip,
             external_port,
             local_ip: local_addr,
@@ -268,6 +288,9 @@ impl Mapping {
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
         crate::check_request(bound, guard)?;
+        if !same_transport(&self.gateway, bound, guard) {
+            return Err(e!(Error::BindingMismatch));
+        }
         let mut gateway = self.gateway.clone();
         gateway.request_guard = guard.cloned();
         if bound.is_some() {
@@ -288,7 +311,7 @@ impl Mapping {
             transport(self.protocol),
             self.local_ip,
             self.local_port,
-            Some(gateway),
+            Some(*gateway),
             Some(self.external_port),
             crate::RequestContext {
                 binding: bound,
@@ -318,28 +341,70 @@ impl Mapping {
             ..
         } = self;
 
-        // Only this owned, bounded release path may operate after revocation.
-        gateway.request_guard = None;
-        if bound.is_some() {
-            let scan = ownership(
-                &gateway,
-                protocol,
-                external_port,
-                local_ip,
-                local_port,
-                &description,
-            )
-            .await;
-            // never delete an entry that is not confirmed ours
-            scan.allowed()?;
-            if scan == Ownership::Free {
-                debug!("port mapping entry is already gone");
-                return Ok(());
-            }
+        let factory = gateway
+            .request_guard
+            .as_ref()
+            .and_then(crate::RequestGuard::io)
+            .cloned();
+        let controlled = factory.is_some();
+        if controlled && (bound.is_none() || gateway.gateway_binding.as_ref() != bound) {
+            return Err(e!(Error::BindingMismatch));
         }
-
-        gateway.remove_port(protocol, external_port.into()).await?;
-        Ok(())
+        let deadline = tokio::time::Instant::now() + crate::RELEASE_TIMEOUT;
+        // Cleanup context is not authority; the host must check the actual operation and owner.
+        gateway.request_guard = factory.map(|factory| {
+            crate::RequestGuard::new(move || {
+                if tokio::time::Instant::now() < deadline {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "cleanup deadline expired",
+                    ))
+                }
+            })
+            .with_io(factory)
+            .with_purpose(aigd::controlled::Purpose::Cleanup {
+                internal_port: local_port.get(),
+                external_port: external_port.get(),
+                nonce: None,
+            })
+        });
+        let release = async {
+            if bound.is_some() {
+                let scan = ownership(
+                    &gateway,
+                    protocol,
+                    external_port,
+                    local_ip,
+                    local_port,
+                    &description,
+                )
+                .await;
+                // The scan and delete are not atomic; only a confirmed match may be deleted.
+                scan.allowed()?;
+                if scan == Ownership::Free {
+                    debug!("port mapping entry is already gone");
+                    return Ok(());
+                }
+            }
+            gateway.remove_port(protocol, external_port.into()).await?;
+            Ok(())
+        };
+        if controlled {
+            tokio::time::timeout_at(deadline, release)
+                .await
+                .map_err(|_| {
+                    e!(Error::Io {
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "cleanup deadline expired"
+                        )
+                    })
+                })?
+        } else {
+            release.await
+        }
     }
 
     /// What is known about this mapping.

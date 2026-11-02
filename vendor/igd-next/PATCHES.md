@@ -149,12 +149,20 @@ skip 逻辑。
 原有普通连接路径，Linux 的地址、设备及 SSDP 行为不变。
 
 新增非 Linux 条件测试，检查绑定搜索和控制请求均在 UDP 或 TCP 发包前返回 Unsupported。
-本次修改尚未执行 Windows 交叉编译或测试，须由父代理验证；上述历史验证结果不代表本次修改通过。
+该非 Linux 增量交付当时尚未执行 Windows 交叉编译或测试；后续受控 SSDP/HTTP 增量的 Windows 编译结果见下节，不将历史 40 项绑定测试冒充平台运行测试。
 
-## 增量：受控数据报接口与 Tokio 入口拒绝默认回退
+## 增量：受控 SSDP 与 HTTP SDK 接口
+
+`aio::controlled` 提供 `Datagram::send_to` / `recv_from`、`Factory::http`、owned `HttpRequest` 与 `Method`，以及不连接、不解析 DNS、不后台脱管的 `http_with_io` stream codec。默认方法返回 Unsupported，缺实现不会回退。`RequestGuard` 默认 Live，可携带 Cleanup 上下文；purpose 和请求体均不是授权凭据。
+
+Tokio 受控发现将 SSDP 目标与实际回复源分开，校验 binding、实际 local 地址/端口和网关来源；描述、schema 与 SOAP 使用同一 factory。HTTP 结构约束 origin-form、限额和 framing，SOAP fault body 保留给原 parser。Cleanup 只允许 generic 索引枚举与删除，不允许创建或续租；宿主仍须核验真实 owner、FD、设备、目标、实际字节及 deadline。索引枚举可读到其他 owner，扫描与删除非原子。
+
+本增量已完成 owned namespace 的 IGD 55/0、文档 3/0 和受控 loopback 全链测试；默认路径、错误、取消和无 fallback 断言一并通过。源码独立审查已限定接受 SDK plumbing；IGD 与 portmapper 的 x86_64-pc-windows-gnu all-target/all-feature check 也通过，但未运行 Windows 测试；历史记录保留原源码归属。没有接入 Native HostPermit 或证明真实 NAT 转发。
+
+## 历史增量：受控数据报接口与 Tokio 入口拒绝默认回退（已被上节取代）
 
 `aio::controlled` 提供独占 `Datagram`、`Factory`、协议及 Live/Cleanup purpose，供 portmapper 复用；`RequestGuard::with_io` 保存可选 factory，`io()` 只读访问。接口不授予宿主权限，也不保证网关实际删除租约；实际 socket、截断、目标、字节、期限及 cleanup 所有权仍由宿主实现核验。
 
-当前尚未实现受控 SSDP/HTTP。带 factory 的 Tokio gateway search、发现、SSDP send、设备描述/SCPD GET 及 SOAP 在创建 socket 或发送请求前返回 `ErrorKind::Unsupported`，不能悄悄回退默认传输。没有 factory 的原 guard 和普通调用不因本增量改变。IPv6 firewall 的原 guarded 拒绝规则保留。
+当时尚未实现受控 SSDP/HTTP。带 factory 的 Tokio gateway search、发现、SSDP send、设备描述/SCPD GET 及 SOAP 在创建 socket 或发送请求前返回 `ErrorKind::Unsupported`，不能悄悄回退默认传输。没有 factory 的原 guard 和普通调用不因本增量改变。IPv6 firewall 的原 guarded 拒绝规则保留。
 
 新增直接入口拒绝及正常绑定发现对照的测试源码。首次放行仅做编译和 Clippy，按用户要求豁免追加运行验证；之后用户允许 sudo 自建 Docker 环境，相同产品源码的 all-feature 库测试实际执行 46/0。portmapper 默认多协议恢复也在私有 Docker 网络内验证，新的运行契约验收为 SDK UDP 的 SCOPED_PASS；历史三轮 BLOCK 与首次豁免记录保留，不冒称第四轮实现审查。完整证据见 `docs/evidence/connectivity/controlled-mapping-io/002-docker/`。未新增依赖，未实现 Native HostPermit mapping adapter 或受控 UPnP HTTP，也未开放公网部署。
