@@ -75,18 +75,8 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
     if !interface.is_up() {
         return false;
     }
-    // Linux assigns the configured loopback prefix locally; the listener separately requires
-    // exact RTM_GETROUTE proofs for both addresses before publishing this interface check.
-    if binding.interface == "lo"
-        && binding.local_addr.is_loopback()
-        && binding.gateway_addr.is_loopback()
-    {
-        return interface.addrs().any(|address| match address {
-            netwatch::interfaces::IpNet::V4(net) => {
-                net.contains(&binding.local_addr) && net.contains(&binding.gateway_addr)
-            }
-            _ => false,
-        });
+    if binding.interface == "lo" {
+        return loopback_addresses(binding, interface.addrs());
     }
     if !interface
         .addrs()
@@ -124,6 +114,31 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str) -> bool {
     defaults == 1 && matching
 }
 
+fn loopback_addresses(
+    binding: &GatewayBinding,
+    addresses: impl Iterator<Item = netwatch::interfaces::IpNet>,
+) -> bool {
+    let both_loopback = binding.local_addr.is_loopback() && binding.gateway_addr.is_loopback();
+    if binding.local_addr.is_loopback() != binding.gateway_addr.is_loopback() {
+        return false;
+    }
+    let mut local = false;
+    let mut gateway = false;
+    for address in addresses {
+        if let netwatch::interfaces::IpNet::V4(net) = address {
+            if both_loopback
+                && net.contains(&binding.local_addr)
+                && net.contains(&binding.gateway_addr)
+            {
+                return true;
+            }
+            local |= net.addr() == binding.local_addr;
+            gateway |= net.addr() == binding.gateway_addr;
+        }
+    }
+    !both_loopback && local && gateway
+}
+
 async fn validate(binding: &GatewayBinding) -> bool {
     use tokio::io::AsyncReadExt;
     // Bound the kernel text snapshot, including pathological route tables.
@@ -145,6 +160,7 @@ mod linux {
     };
     use netlink_packet_route::{
         AddressFamily, RouteNetlinkMessage,
+        link::{LinkAttribute, LinkFlags, LinkLayerType, LinkMessage},
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteType},
         rule::{RuleAction, RuleAttribute, RuleMessage},
     };
@@ -210,8 +226,10 @@ mod linux {
         revision: u64,
         rules: u8,
         bytes: usize,
+        messages: usize,
         done: bool,
         deadline: Instant,
+        link: Option<u32>,
         local: Option<(std::net::Ipv4Addr, u32, bool)>,
         local_ok: bool,
     }
@@ -254,10 +272,21 @@ mod linux {
                     return Err(invalid());
                 }
                 dump.bytes += length;
-                if dump.bytes > BUFFER_SIZE {
+                dump.messages += 1;
+                if dump.bytes > BUFFER_SIZE || dump.messages > 128 {
                     return Err(invalid());
                 }
                 match message.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link))
+                        if dump.link.is_some() =>
+                    {
+                        dump.local_ok = loopback_link(&link, dump.link.expect("link query"));
+                        dump.done = true;
+                    }
+                    NetlinkPayload::Error(_) if dump.link.is_some() => {
+                        dump.local_ok = false;
+                        dump.done = true;
+                    }
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route))
                         if dump.local.is_some() =>
                     {
@@ -270,7 +299,7 @@ mod linux {
                         dump.done = true;
                     }
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRule(rule))
-                        if dump.local.is_none() =>
+                        if dump.local.is_none() && dump.link.is_none() =>
                     {
                         let bit = default_rule(&rule)?;
                         if dump.rules & bit != 0 {
@@ -332,10 +361,69 @@ mod linux {
             revision,
             rules: 0,
             bytes: 0,
+            messages: 0,
             done: false,
             deadline: Instant::now() + DUMP_TIMEOUT,
+            link: None,
             local: None,
             local_ok: true,
+        })
+    }
+
+    fn loopback_link(link: &LinkMessage, index: u32) -> bool {
+        let mut names = link
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                LinkAttribute::IfName(name) => Some(name.as_str()),
+                _ => None,
+            });
+        index != 0
+            && link.header.index == index
+            && link.header.link_layer_type == LinkLayerType::Loopback
+            && link
+                .header
+                .flags
+                .contains(LinkFlags::Up | LinkFlags::Loopback)
+            && names.next() == Some("lo")
+            && names.next().is_none()
+    }
+
+    fn request_link(fd: &AsyncFd<Socket>, sequence: u32, previous: Dump) -> io::Result<Dump> {
+        if Instant::now() >= previous.deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "kernel link query timed out",
+            ));
+        }
+        let name = c"lo";
+        // SAFETY: the C string is NUL-terminated and lives through the read-only call.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Err(invalid());
+        }
+        let mut link = LinkMessage::default();
+        link.header.index = index;
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetLink(link));
+        message.header.sequence_number = sequence;
+        message.header.flags = NLM_F_REQUEST;
+        message.finalize();
+        let mut bytes = vec![0; message.header.length as usize];
+        message.serialize(&mut bytes);
+        if fd.get_ref().send_to(&bytes, &SocketAddr::new(0, 0), 0)? != bytes.len() {
+            return Err(invalid());
+        }
+        Ok(Dump {
+            sequence,
+            revision: previous.revision,
+            rules: 7,
+            bytes: previous.bytes,
+            messages: previous.messages,
+            done: false,
+            deadline: previous.deadline,
+            link: Some(index),
+            local: None,
+            local_ok: false,
         })
     }
 
@@ -370,12 +458,10 @@ mod linux {
                 "kernel local route query timed out",
             ));
         }
-        let name = std::ffi::CString::new(binding.interface.as_str()).map_err(|_| invalid())?;
-        // SAFETY: name is NUL-terminated and lives through this read-only libc call.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
-            return Err(invalid());
-        }
+        let index = previous
+            .link
+            .or_else(|| previous.local.map(|(_, index, _)| index))
+            .ok_or_else(invalid)?;
         let target = if second {
             binding.gateway_addr
         } else {
@@ -401,8 +487,10 @@ mod linux {
             revision: previous.revision,
             rules: 7,
             bytes: previous.bytes,
+            messages: previous.messages,
             done: false,
             deadline: previous.deadline,
+            link: None,
             local: Some((target, index, second)),
             local_ok: false,
         })
@@ -484,14 +572,19 @@ mod linux {
                         if dump.as_ref().is_some_and(|dump| dump.done) {
                             let finished = dump.take().expect("finished dump");
                             if finished.revision == state.borrow().revision && active.load(Ordering::Acquire) == ACTIVE {
-                                let loopback = binding.interface == "lo" && binding.local_addr.is_loopback() && binding.gateway_addr.is_loopback();
-                                let next_local = if loopback && finished.local.is_none() { Some(false) }
+                                let next_link = binding.interface == "lo" && finished.link.is_none() && finished.local.is_none();
+                                let next_local = if finished.link.is_some() && finished.local_ok { Some(false) }
                                     else if finished.local.is_some_and(|(_, _, second)| !second) && finished.local_ok { Some(true) }
                                     else { None };
-                                if let Some(second) = next_local {
+                                if next_link || next_local.is_some() {
                                     let Some(next) = sequence.checked_add(1) else { record_event(&state, Err(invalid())); break; };
                                     sequence = next;
-                                    match request_local(&fd, sequence, finished, &binding, second) {
+                                    let request = if next_link {
+                                        request_link(&fd, sequence, finished)
+                                    } else {
+                                        request_local(&fd, sequence, finished, &binding, next_local.expect("local query"))
+                                    };
+                                    match request {
                                         Ok(request) => dump = Some(request),
                                         Err(error) => { record_event(&state, Err(error)); break; }
                                     }
@@ -717,6 +810,74 @@ mod linux {
 
     #[cfg(test)]
     #[test]
+    fn loopback_link_requires_exact_kernel_identity_and_flags() {
+        let mut link = LinkMessage::default();
+        link.header.index = 1;
+        link.header.link_layer_type = LinkLayerType::Loopback;
+        link.header.flags = LinkFlags::Up | LinkFlags::Loopback;
+        link.attributes.push(LinkAttribute::IfName("lo".into()));
+        assert!(loopback_link(&link, 1));
+        assert!(!loopback_link(&link, 0));
+        assert!(!loopback_link(&link, 2));
+        for flags in [LinkFlags::empty(), LinkFlags::Up, LinkFlags::Loopback] {
+            let mut bad = link.clone();
+            bad.header.flags = flags;
+            assert!(!loopback_link(&bad, 1));
+        }
+        let mut bad = link.clone();
+        bad.header.link_layer_type = LinkLayerType::Ether;
+        assert!(!loopback_link(&bad, 1));
+        bad = link.clone();
+        bad.attributes = vec![LinkAttribute::IfName("other".into())];
+        assert!(!loopback_link(&bad, 1));
+        bad = link.clone();
+        bad.attributes.push(LinkAttribute::IfName("lo".into()));
+        assert!(!loopback_link(&bad, 1));
+        bad.attributes.clear();
+        assert!(!loopback_link(&bad, 1));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn link_reply_checks_sender_sequence_and_shared_budgets() {
+        let mut link = LinkMessage::default();
+        link.header.index = 1;
+        link.header.link_layer_type = LinkLayerType::Loopback;
+        link.header.flags = LinkFlags::Up | LinkFlags::Loopback;
+        link.attributes.push(LinkAttribute::IfName("lo".into()));
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewLink(link));
+        message.header.sequence_number = 2;
+        message.finalize();
+        let mut bytes = vec![0; message.header.length as usize];
+        message.serialize(&mut bytes);
+        let mut dump = Dump {
+            sequence: 2,
+            revision: 4,
+            rules: 7,
+            bytes: 0,
+            messages: 0,
+            done: false,
+            deadline: Instant::now() + DUMP_TIMEOUT,
+            link: Some(1),
+            local: None,
+            local_ok: false,
+        };
+        assert!(decode(&bytes, 1, false, Some(&mut dump)).is_err());
+        dump.sequence = 3;
+        assert!(decode(&bytes, 0, false, Some(&mut dump)).is_err());
+        dump.sequence = 2;
+        dump.messages = 128;
+        assert!(decode(&bytes, 0, false, Some(&mut dump)).is_err());
+        dump.messages = 0;
+        dump.bytes = BUFFER_SIZE;
+        assert!(decode(&bytes, 0, false, Some(&mut dump)).is_err());
+        dump.bytes = 0;
+        assert_eq!(decode(&bytes, 0, false, Some(&mut dump)).unwrap(), 0);
+        assert!(dump.done && dump.local_ok);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn local_query_requires_a_real_local_route_for_the_exact_address_and_device() {
         let target = std::net::Ipv4Addr::new(127, 0, 0, 123);
         let mut route = RouteMessage::default();
@@ -736,6 +897,16 @@ mod linux {
         route.header.kind = RouteType::Local;
         assert!(!local_route(&route, target, 2));
         assert!(!local_route(&route, std::net::Ipv4Addr::LOCALHOST, 1));
+        use netlink_packet_route::route::RouteVia;
+        for attribute in [
+            RouteAttribute::Gateway(RouteAddress::Inet(target)),
+            RouteAttribute::MultiPath(vec![]),
+            RouteAttribute::Via(RouteVia::Inet(target)),
+        ] {
+            route.attributes.push(attribute);
+            assert!(!local_route(&route, target, 1));
+            route.attributes.pop();
+        }
     }
 
     #[cfg(test)]
@@ -755,8 +926,10 @@ mod linux {
             revision: 4,
             rules: 0,
             bytes: 0,
+            messages: 0,
             done: false,
             deadline: Instant::now() + DUMP_TIMEOUT,
+            link: None,
             local: None,
             local_ok: true,
         };
@@ -813,8 +986,10 @@ mod linux {
             revision: 4,
             rules: 0,
             bytes: 0,
+            messages: 0,
             done: false,
             deadline: Instant::now() + DUMP_TIMEOUT,
+            link: None,
             local: None,
             local_ok: true,
         };

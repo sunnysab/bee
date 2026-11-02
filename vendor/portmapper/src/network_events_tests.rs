@@ -45,6 +45,48 @@ fn address_interface_and_gateway_must_all_match_and_recovery_is_exact() {
 }
 
 #[test]
+fn loopback_addresses_require_exact_aliases_but_preserve_127_prefix() {
+    use netwatch::interfaces::IpNet;
+    let mut binding = GatewayBinding {
+        interface: "lo".into(),
+        local_addr: Ipv4Addr::new(11, 0, 0, 1),
+        gateway_addr: Ipv4Addr::new(11, 0, 0, 3),
+    };
+    let addresses = |items: &[&str]| {
+        items
+            .iter()
+            .map(|value| IpNet::V4(value.parse().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert!(loopback_addresses(
+        &binding,
+        addresses(&["11.0.0.1/32", "11.0.0.3/32"]).into_iter()
+    ));
+    assert!(!loopback_addresses(
+        &binding,
+        addresses(&["11.0.0.1/8"]).into_iter()
+    ));
+    assert!(!loopback_addresses(
+        &binding,
+        addresses(&["11.0.0.3/32"]).into_iter()
+    ));
+    binding.local_addr = Ipv4Addr::new(127, 0, 0, 1);
+    assert!(!loopback_addresses(
+        &binding,
+        addresses(&["127.0.0.1/8", "11.0.0.3/32"]).into_iter()
+    ));
+    binding.gateway_addr = Ipv4Addr::new(127, 0, 0, 2);
+    assert!(loopback_addresses(
+        &binding,
+        addresses(&["127.0.0.1/8"]).into_iter()
+    ));
+    assert!(!loopback_addresses(
+        &binding,
+        addresses(&["127.0.0.1/32"]).into_iter()
+    ));
+}
+
+#[test]
 fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     let (tx, rx) = watch::channel(BindingState {
         revision: 7,
@@ -431,6 +473,127 @@ async fn an_old_rpc_success_cannot_publish_in_a_restored_epoch() {
     assert!(service.current_mapping.current().is_none());
     router.await.unwrap();
     service.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an owned network namespace with lo /32 aliases and no default route"]
+async fn owned_loopback_alias_binding_validates_without_default_route() {
+    use igd_next::aio::controlled::{Datagram, Factory, Protocol as IoProtocol, Purpose};
+    use std::{io, sync::atomic::AtomicUsize, time::Duration};
+
+    #[derive(Debug, Default)]
+    struct NoDatagrams(AtomicUsize);
+    impl Factory for NoDatagrams {
+        fn datagram(
+            &self,
+            _binding: &GatewayBinding,
+            _protocol: IoProtocol,
+            _purpose: Purpose,
+        ) -> io::Result<Box<dyn Datagram>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected datagram",
+            ))
+        }
+    }
+
+    let binding = GatewayBinding {
+        interface: "lo".into(),
+        local_addr: Ipv4Addr::new(11, 0, 0, 1),
+        gateway_addr: Ipv4Addr::new(11, 0, 0, 3),
+    };
+    let state = tokio::time::timeout(Duration::from_secs(3), State::new())
+        .await
+        .expect("fixture precondition: interface snapshot timed out");
+    let lo = state
+        .interfaces
+        .get("lo")
+        .expect("fixture precondition: missing lo");
+    assert!(lo.is_up(), "fixture precondition: lo is down");
+    for ip in [binding.local_addr, binding.gateway_addr] {
+        assert!(
+            lo.addrs().any(|addr| match addr {
+                netwatch::interfaces::IpNet::V4(net) => {
+                    net.addr() == ip && net.prefix_len() == 32
+                }
+                _ => false,
+            }),
+            "fixture precondition: lo must own exact /32 alias {ip}"
+        );
+    }
+    let flags = std::fs::read_to_string("/sys/class/net/lo/flags")
+        .expect("fixture precondition: cannot read lo flags");
+    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
+        .expect("fixture precondition: invalid lo flags");
+    assert_ne!(
+        flags & libc::IFF_LOOPBACK as u32,
+        0,
+        "fixture precondition: lo is not loopback"
+    );
+    let routes = std::fs::read_to_string("/proc/net/route")
+        .expect("fixture precondition: cannot read routes");
+    assert!(
+        routes.lines().next().is_some(),
+        "fixture precondition: missing route header"
+    );
+    for line in routes.lines().skip(1) {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        assert!(
+            fields.len() >= 11,
+            "fixture precondition: malformed route table"
+        );
+        assert!(
+            fields[1] != "00000000" || fields[7] != "00000000",
+            "fixture precondition: unexpected default route"
+        );
+    }
+    let factory = Arc::new(NoDatagrams::default());
+    let client = crate::Client::new_bound_controlled(
+        Config {
+            enable_upnp: false,
+            enable_pcp: true,
+            enable_nat_pmp: true,
+            protocol: Protocol::Udp,
+        },
+        binding,
+        factory.clone(),
+    )
+    .expect("fixture precondition: controlled client construction failed");
+    let mut watch = client.watch_binding_state();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let observed = tokio::time::timeout_at(deadline, async {
+        loop {
+            let state = *watch.borrow_and_update();
+            if state.valid && client.binding_state().valid {
+                return Ok(());
+            }
+            if state.revision == u64::MAX {
+                return Err("binding monitor failed closed");
+            }
+            watch.changed().await.map_err(|_| "binding watch closed")?;
+        }
+    })
+    .await;
+    let shutdown = tokio::time::timeout(Duration::from_secs(6), client.shutdown()).await;
+    shutdown
+        .expect("fixture precondition: client shutdown timed out")
+        .expect("fixture precondition: client shutdown failed");
+    assert_eq!(
+        factory.0.load(Ordering::SeqCst),
+        0,
+        "no mapping datagram is expected"
+    );
+    if let Ok(result) = &observed {
+        result
+            .as_ref()
+            .expect("fixture precondition: binding watch closed");
+    }
+    assert!(
+        observed.is_ok(),
+        "lo alias binding must validate exact local routes without a default route"
+    );
 }
 
 #[tokio::test]

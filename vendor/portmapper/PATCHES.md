@@ -1,5 +1,11 @@
 # portmapper 补丁说明
 
+## 显式 lo alias 的受检 binding
+
+SDK monitor 对显式 `lo` binding 新增非 127 IPv4 alias 路径：local 和 gateway 都须是该接口实际持有的精确地址；混合 127 与非 127 地址不接受。原双 127 地址仍按既有 loopback 前缀规则匹配，不要求 gateway 是单独配置的地址。两种 lo 路径都须在同一 netlink 校验轮次证明内核 `lo` 的接口索引、名称、UP、LOOPBACK 和链路类型，以及 local/gateway 两次精确 local route；规则 dump、事件代次和非 lo 默认路由验证保留。校验轮次共享 1 秒、64 KiB 和 128 条消息上限。
+
+此前父代理在 owned namespace 的两个 11/32 alias、无 default route 条件下，真实 ignored 测试到达目标断言并失败；修正后相同 fixture 精确测试通过。当前 SDK 全套 94 通过、2 忽略，两个 ignored exact 分别额外通过，共 96 个不同测试；SDK Clippy、Windows GNU SDK 编译及 workspace 构建/Clippy 通过，独立安全审查限定本 SDK monitor 变更为 ACCEPT；不代表 Native FD 或运行时验收。该 SDK 内核监控不是 Native HostPermit、实际 FD 或 gate 授权。
+
 ## 受检 PCP/NAT-PMP wire 视图
 
 新增 `controlled::{pcp_request, pcp_response, nat_pmp_request, nat_pmp_response}` 纯数据视图，不创建 socket、不授予权限或证明 owner。原 IGD controlled 类型仍直接重导出，类型 identity 不变。仅接受固定长度的 IPv4-mapped PCP UDP 子集及 NAT-PMP UDP 子集；包括 THIRD_PARTY 在内的 PCP options 即使合法也被新接口拒绝，旧 SDK decoder 行为不变。非成功响应不能产生成功视图，未来适配层仍应将原始响应交给 SDK 原有错误及 fallback 路径。零 lifetime 和外部端口是 wire 值，不自行判定授权或 cleanup 成功。当前新增纯测试已由父代理执行：SDK 全套 91 通过、1 忽略，另在 owned dummy namespace 精确执行恢复用例 1 通过，共 92 个不同测试；新增 3 项是全套子集。SDK Clippy、无默认 feature 检查、Windows GNU SDK 编译及 workspace 构建通过，独立实现审查限定本纯检视接口为 ACCEPT；不代表 Native I/O、Windows App 或整体计划验收。
