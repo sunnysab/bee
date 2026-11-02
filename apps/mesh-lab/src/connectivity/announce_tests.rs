@@ -733,6 +733,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         portmapper::MappingSnapshot {
             revision,
             info_sequence: next,
+            mapping_scope: None,
             failure: None,
             failure_counts: answer.borrow().failure_counts,
             info: Some(portmapper::MappingInfo {

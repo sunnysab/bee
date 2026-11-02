@@ -373,6 +373,10 @@ impl Mapping {
         Ok(())
     }
 
+    pub(crate) fn mapping_scope(&self) -> Option<u64> {
+        self.mapping_scope
+    }
+
     /// What is known about this mapping.
     pub(crate) fn info(&self) -> MappingInfo {
         MappingInfo {

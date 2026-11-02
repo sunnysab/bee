@@ -292,6 +292,15 @@ impl Mapping {
         Ok(())
     }
 
+    /// The MAP socket label retained by this mapping, when available.
+    pub(crate) fn mapping_scope(&self) -> Option<u64> {
+        match self {
+            Mapping::Upnp(_) => None,
+            Mapping::Pcp(m) => m.mapping_scope(),
+            Mapping::NatPmp(m) => m.mapping_scope(),
+        }
+    }
+
     /// What is known about this mapping.
     pub(crate) fn info(&self) -> MappingInfo {
         match self {

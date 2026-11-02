@@ -1,5 +1,13 @@
 # portmapper 补丁说明
 
+## 增量：MappingSnapshot 的实际 MAP 来源
+
+同协议同外部 tuple 的两次成功可由不同 MAP socket 发出；新成功已被网关确认但 Service 尚未发布时，独立 watch 或最新可见 socket 无法与尚未消费的旧成功原子关联。`MappingSnapshot` 新增可选 `mapping_scope`，与 info 和成功序列在同一个 snapshot 发布。PCP/PMP 从实际成功返回的 Mapping 所保存的 MAP socket scope 读取，UPnP 和无来源的旧路径为 `None`；它是来源标签而非授权，`None` 不能作为 Native fallback。发布早于安装 current mapping，故取值来自本次返回的 mapping 而不是旧 current；原发布、计数和安装顺序保持不变。撤回同时清除 scope，序列耗尽仍拒绝成功发布。
+
+公开结构体字段扩展要求 struct literal 显式补 `mapping_scope: None`：父代理已列出 App 的 `announce_tests.rs:743`、`mapping_tests.rs:565`，并已修改 SDK `network_events_tests.rs` 的四处 literal。父代理已同步这些非Native fixture并通过workspace构建/Clippy；外部穷尽literal调用方也需同步。`MappingInfo`、trait、Codec 和依赖不变，不公开协议 getter、不输出 nonce。
+
+父代理确认 seed 的目标 PMP 回归在编译修正后以指定 scope 断言失败（实际全 `None`），不是通过结果。本增量新增 PCP 真实 loopback Service 同 tuple 续租与停止撤销回归；父代理已执行SDK111通过／0失败／2忽略、IGD55单元＋3文档、SDKClippy、最小feature、Windows GNU SDK编译和workspace构建/Clippy，独立源码审查限定SDK source为ACCEPT。PMP/PCP都覆盖A/B未发布时序，停止后scope清空的显式断言在PCP用例，不冒称PMP另有该断言。模拟 binding watch 不代表 Native FD 授权或整体验收。
+
 ## 增量：PMP provisional owned 保留
 
 每个既有 mapping task 持有独立有界槽；PMP MAP ACK 后、地址查询前保留 owned clone。Service 在 authoritative join 后优先处理完整返回 mapping，否则接管 provisional，再处理旧 owner。tracked query error 直接交回 Service，先撤 current、snapshot、mapping info 和 legacy address，再尽力 cleanup 与 retry；direct helper 保留原 release。无 ACK 的健康空槽不撤旧有效 lease。

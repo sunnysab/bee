@@ -564,6 +564,7 @@ pub(crate) fn injected_watch(
     let revision = reader.borrow().revision;
     let (answer, watch) = watch::channel(MappingSnapshot {
         revision,
+        mapping_scope: None,
         info: None,
         info_sequence: 0,
         failure: None,

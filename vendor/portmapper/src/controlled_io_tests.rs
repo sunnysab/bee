@@ -1421,6 +1421,217 @@ async fn initial_pmp_fixture(
 }
 
 #[tokio::test]
+async fn mapping_snapshot_keeps_the_published_map_scope_until_next_success() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let gateway = Ipv4Addr::new(127, 0, 12, 1);
+        let local = Ipv4Addr::new(127, 0, 12, 2);
+        let bound = bound_lo(local, gateway);
+        let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
+        let (mut service, server, _, _) = initial_pmp_fixture(bound, factory.clone()).await;
+        let mut watch = service.snapshot_tx.subscribe();
+        let first = watch.borrow_and_update().clone();
+
+        let (ip, port) = service.current_mapping.external().unwrap();
+        service.renew_mapping(ip, port);
+        let mut buf = [0u8; 32];
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(peer.ip(), local);
+        assert_ne!(peer.port(), 0);
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+        assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
+        assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
+        server
+            .send_to(&pmp_map_response(4000, 42501, 7200), peer)
+            .await
+            .unwrap();
+        let (n, query_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(query_peer, peer);
+        assert_eq!(&buf[..n], &[0, 0]);
+        server
+            .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
+            .await
+            .unwrap();
+        let result = service.mapping_task.take().unwrap().await;
+        assert!(matches!(&result, Ok(Ok(_))));
+        let before = watch.borrow().clone();
+        let changed_before = watch.has_changed().unwrap();
+        let allocated = factory.next.load(std::sync::atomic::Ordering::Relaxed);
+        service.on_mapping_result(result).await;
+        let changed_after = watch.has_changed().unwrap();
+        let after = watch.borrow_and_update().clone();
+        service.shutdown().await;
+
+        let requests = factory.requests.lock().unwrap().clone();
+        assert_eq!(allocated, 3);
+        assert_eq!(
+            requests,
+            vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42501,
+                        nonce: None,
+                    },
+                    Some(2),
+                ),
+            ]
+        );
+        let (n, cleanup_peer) = next_request(&server, &mut buf).await;
+        assert_eq!(cleanup_peer.ip(), local);
+        assert_ne!(cleanup_peer.port(), 0);
+        assert_eq!(n, 12);
+        assert_eq!(&buf[..2], &[0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 4000);
+        assert_eq!(&buf[6..12], &[0; 6]);
+        assert!(server.try_recv_from(&mut buf).is_err());
+        assert!(!changed_before);
+        assert!(changed_after);
+        assert_eq!(before.info_sequence, first.info_sequence);
+        assert_eq!(before.info, first.info);
+        assert_eq!(after.info_sequence, first.info_sequence + 1);
+        assert_eq!(after.info, first.info);
+        assert_eq!(
+            (
+                first.mapping_scope,
+                before.mapping_scope,
+                after.mapping_scope
+            ),
+            (Some(1), Some(1), Some(2)),
+            "published success must carry its own MAP socket scope"
+        );
+    })
+    .await
+    .expect("the snapshot origin scenario finishes in time");
+}
+
+#[tokio::test]
+async fn pcp_snapshot_tracks_the_published_map_socket_scope() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let gateway = Ipv4Addr::new(127, 0, 13, 1);
+        let local = Ipv4Addr::new(127, 0, 13, 2);
+        let bound = bound_lo(local, gateway);
+        let server = stub(gateway).await;
+        let factory = scope_factory(bound.clone(), IoProtocol::Pcp);
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _, _) = Service::new(
+            Config {
+                enable_upnp: false,
+                enable_pcp: true,
+                enable_nat_pmp: false,
+                protocol: Protocol::Udp,
+            },
+            Some(Arc::new(bound)),
+            rx,
+            None,
+            None,
+            Default::default(),
+        );
+        service.io_factory = Some(factory.clone());
+        // This fixture models the binding watch, not native authorization.
+        service.binding_tx.send_modify(|state| state.valid = true);
+        service.local_port = NonZeroU16::new(4000);
+        service.full_probe.last_pcp = Some(Instant::now());
+        service.get_mapping(None);
+        let mut watch = service.snapshot_tx.subscribe();
+        let mut buf = [0u8; 128];
+        let mut nonce = [0u8; 12];
+        let mut first = None;
+        let mut before = None;
+        let mut changed_before = false;
+        for step in 0..2 {
+            let (n, peer) = next_request(&server, &mut buf).await;
+            assert_eq!(peer.ip(), local);
+            assert_ne!(peer.port(), 0);
+            assert_eq!(n, 60);
+            assert_eq!(&buf[..2], &[2, 1]);
+            assert_eq!(&buf[8..24], &local.to_ipv6_mapped().octets());
+            assert_eq!(buf[36], 17);
+            assert_eq!(u16::from_be_bytes([buf[40], buf[41]]), 4000);
+            assert_ne!(u32::from_be_bytes(buf[4..8].try_into().unwrap()), 0);
+            if step == 0 {
+                nonce.copy_from_slice(&buf[24..36]);
+            } else {
+                assert_eq!(&buf[24..36], &nonce);
+                assert_eq!(u16::from_be_bytes([buf[42], buf[43]]), 42501);
+            }
+            let mut response = [0u8; 60];
+            response[0] = 2;
+            response[1] = 0x81;
+            response[4..8].copy_from_slice(&7200u32.to_be_bytes());
+            response[24..60].copy_from_slice(&buf[24..60]);
+            response[42..44].copy_from_slice(&42501u16.to_be_bytes());
+            response[44..60].copy_from_slice(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+            server.send_to(&response, peer).await.unwrap();
+            let result = service.mapping_task.take().unwrap().await;
+            assert!(matches!(&result, Ok(Ok(_))));
+            if step == 1 {
+                before = Some(watch.borrow().clone());
+                changed_before = watch.has_changed().unwrap();
+            }
+            service.on_mapping_result(result).await;
+            if step == 0 {
+                first = Some(watch.borrow_and_update().clone());
+                let (ip, port) = service.current_mapping.external().unwrap();
+                service.renew_mapping(ip, port);
+            }
+        }
+        let changed_after = watch.has_changed().unwrap();
+        let after = watch.borrow_and_update().clone();
+        service.shutdown().await;
+        let stopped = watch.borrow().clone();
+        let requests = factory.requests.lock().unwrap().clone();
+        let (n, peer) = next_request(&server, &mut buf).await;
+        assert_eq!(peer.ip(), local);
+        assert_ne!(peer.port(), 0);
+        assert_eq!(n, 60);
+        assert_eq!(&buf[..2], &[2, 1]);
+        assert_eq!(&buf[4..8], &[0; 4]);
+        assert_eq!(&buf[24..36], &nonce);
+        assert!(server.try_recv_from(&mut buf).is_err());
+        assert_eq!(
+            requests,
+            vec![
+                (Purpose::Live, None),
+                (Purpose::Live, None),
+                (
+                    Purpose::Cleanup {
+                        internal_port: 4000,
+                        external_port: 42501,
+                        nonce: Some(nonce),
+                    },
+                    Some(2),
+                ),
+            ]
+        );
+        let first = first.unwrap();
+        let before = before.unwrap();
+        assert!(!changed_before);
+        assert!(changed_after);
+        assert_eq!(before.info_sequence, first.info_sequence);
+        assert_eq!(before.info, first.info);
+        assert_eq!(after.info_sequence, first.info_sequence + 1);
+        assert_eq!(after.info, first.info);
+        assert_eq!(
+            (
+                first.mapping_scope,
+                before.mapping_scope,
+                after.mapping_scope
+            ),
+            (Some(1), Some(1), Some(2)),
+            "published success must carry its own MAP socket scope"
+        );
+        assert!(stopped.info.is_none());
+        assert_eq!(stopped.mapping_scope, None);
+    })
+    .await
+    .expect("the PCP snapshot origin scenario finishes in time");
+}
+
+#[tokio::test]
 async fn provisional_and_old_cleanup_share_one_deadline() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut published_during_cleanup = Vec::new();

@@ -91,12 +91,16 @@ pub struct MappingFailureCounts {
 }
 
 /// Mapping details paired with the kernel revision that authorized their request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MappingSnapshot {
     /// Kernel binding epoch of this publication.
     pub revision: u64,
     /// The current mapping, if any.
     pub info: Option<MappingInfo>,
+    /// Label of the MAP socket associated with this publication, not authorization.
+    ///
+    /// `None` means the scope is unavailable; it must not be treated as an ownership fallback.
+    pub mapping_scope: Option<u64>,
     /// Sequence of genuine mapping or renewal successes; never reused after exhaustion.
     pub info_sequence: u64,
     /// Most recent failure, cleared on success or withdrawal.
@@ -985,6 +989,7 @@ impl Service {
         let (snapshot_tx, _) = watch::channel(MappingSnapshot {
             revision: 0,
             info: None,
+            mapping_scope: None,
             info_sequence: 0,
             failure: None,
             failure_counts: MappingFailureCounts::default(),
@@ -1043,15 +1048,17 @@ impl Service {
         (service, watcher, info)
     }
 
-    fn publish_info(&self, info: Option<MappingInfo>) -> bool {
+    fn publish_info(&self, mapping: Option<&mapping::Mapping>) -> bool {
         let mut snapshot = self.snapshot_tx.borrow().clone();
-        if info.is_some() {
+        if mapping.is_some() {
             let Some(sequence) = snapshot.info_sequence.checked_add(1) else {
                 return false;
             };
             snapshot.info_sequence = sequence;
         }
         snapshot.revision = self.binding_revision;
+        let info = mapping.map(mapping::Mapping::info);
+        snapshot.mapping_scope = mapping.and_then(mapping::Mapping::mapping_scope);
         snapshot.info = info.clone();
         snapshot.failure = None;
         self.snapshot_tx.send_replace(snapshot);
@@ -1459,7 +1466,7 @@ impl Service {
                     && self.active.load(Ordering::Acquire) == ACTIVE
                     && self.mapping_task_revision == self.binding_revision =>
             {
-                if !self.publish_info(Some(mapping.info())) {
+                if !self.publish_info(Some(&mapping)) {
                     self.publish_info(None);
                     let _ = self.current_mapping.update(None);
                     self.release_discarded(mapping, deadline).await;

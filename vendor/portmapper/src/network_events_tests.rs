@@ -104,6 +104,7 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     );
     let (facts, latest) = watch::channel(MappingSnapshot {
         revision: 7,
+        mapping_scope: None,
         info: None,
         info_sequence: 0,
         failure: None,
@@ -111,6 +112,7 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     });
     facts.send_replace(MappingSnapshot {
         revision: 8,
+        mapping_scope: None,
         info: None,
         info_sequence: 0,
         failure: None,
@@ -118,6 +120,7 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     });
     facts.send_replace(MappingSnapshot {
         revision: 9,
+        mapping_scope: None,
         info: None,
         info_sequence: 0,
         failure: None,
@@ -133,6 +136,7 @@ fn coalesced_events_keep_a_cumulative_revision_and_overflow_is_terminal() {
     };
     facts.send_replace(MappingSnapshot {
         revision: 9,
+        mapping_scope: None,
         info: Some(info),
         info_sequence: 1,
         failure: None,
