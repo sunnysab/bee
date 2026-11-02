@@ -247,13 +247,13 @@ impl Topology {
             Self::IsolatedMapping { discovery: false } => false,
         }
     }
-    fn discovery_static_target(self, address: SocketAddr) -> bool {
+    fn discovery_static_target(self, _address: SocketAddr) -> bool {
         match self {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedDiscovery | Self::IsolatedMapping { .. }
-                if discovery_ip(address.ip()) =>
+                if discovery_ip(_address.ip()) =>
             {
-                mesh_port(address.port())
+                mesh_port(_address.port())
             }
             _ => true,
         }

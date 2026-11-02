@@ -431,6 +431,11 @@ impl ManagementView {
 }
 
 pub struct Node {
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "connectivity-dht", feature = "connectivity-mapping")
+    ))]
+    native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     management_view: Option<ManagementView>,
     #[cfg(target_os = "linux")]
     management_plane: Option<management::Plane>,
@@ -647,6 +652,11 @@ impl Node {
             sockets.push(socket.into());
         }
         Ok(Self {
+            #[cfg(all(
+                target_os = "linux",
+                any(feature = "connectivity-dht", feature = "connectivity-mapping")
+            ))]
+            native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             management_view: None,
             #[cfg(target_os = "linux")]
             management_plane: None,
@@ -3152,11 +3162,13 @@ impl Node {
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
         // shortcut: M5 durable floors still commit inline; isolate them before latency-sensitive deployment.
-        if let Err(error) = self.enrollment_tick(wall, now) {
-            #[cfg(feature = "connectivity-dht")]
+        let enrollment = self.enrollment_tick(wall, now);
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        if enrollment.is_err() {
             self.withdraw_native_discovery();
-            return Err(error);
         }
+        #[cfg(target_os = "linux")]
+        enrollment?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
             && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
@@ -3168,6 +3180,14 @@ impl Node {
         if let Err(error) = self.management_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(feature = "connectivity-dht", feature = "connectivity-mapping")
+        ))]
+        if self.native.is_some() {
+            // Preserve the owner's deadline ceiling even without an active consumer.
+            let _ = self.native_member_fence(now, wall);
         }
         // Re-reads local mapping authority only; the backend owns all mapping IO and renewal.
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]

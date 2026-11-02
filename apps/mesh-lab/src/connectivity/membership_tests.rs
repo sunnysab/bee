@@ -92,6 +92,8 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
         WALL,
         0,
     )?;
+    assert!(node.native_member_fence(0, 0).is_err());
+    assert!(node.native_member_anchor.lock().unwrap().fence.is_none());
     let root = Identity::generate()?;
     let operations = [
         Action::AddMember(AddMember {
@@ -176,11 +178,46 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
             .is_ok()
     );
 
+    assert!(node.native.is_none());
+    assert!(node.native_member_anchor.lock().unwrap().fence.is_none());
     let snapshot = node.native_member_fence(0, WALL)?;
     assert!(snapshot.current_at(snapshot.sampled));
     assert!(
         !snapshot.current_at(snapshot.sampled + Duration::from_secs(3)),
         "the production fence must not outlive the confirmed M8 member"
+    );
+
+    assert!(node.discovery.is_none());
+    node.poll(WALL, 0)?;
+    assert!(node.discovery.is_none());
+    let resampled = node.native_member_fence(0, WALL)?;
+    assert_eq!(resampled.revision, snapshot.revision);
+    assert_eq!(resampled.m8_head, snapshot.m8_head);
+    assert!(
+        resampled.deadline <= snapshot.deadline,
+        "same-ticket ceiling must survive workerless resampling"
+    );
+    assert!(
+        resampled.m8_deadline.unwrap() <= snapshot.m8_deadline.unwrap(),
+        "same-head M8 ceiling must survive workerless resampling"
+    );
+    let _cleanup = node.stop_discovery();
+    let after_stop = node.native_member_fence(0, WALL)?;
+    assert!(after_stop.deadline <= snapshot.deadline);
+    assert!(after_stop.m8_deadline.unwrap() <= snapshot.m8_deadline.unwrap());
+
+    assert!(
+        after_stop.current_at(Instant::now()),
+        "fixture deadline elapsed before the forward wall observation"
+    );
+    assert!(node.native_member_fence(0, WALL + 3).is_err());
+    assert!(
+        after_stop.current_at(Instant::now()),
+        "fixture deadline elapsed before the wall rollback"
+    );
+    assert!(
+        node.native_member_fence(0, WALL).is_err(),
+        "expired M8 observation must not be revived by wall rollback"
     );
 
     node.submit_config(operations.next().unwrap(), WALL + 3, 3000)?;
@@ -210,10 +247,19 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     let renewed = node.native_member_fence(3000, WALL + 3)?;
     assert_eq!(snapshot.revision, 1);
     assert_eq!(renewed.revision, snapshot.revision);
+    assert!(renewed.deadline <= snapshot.deadline);
     assert!(renewed.m8_head.0 > snapshot.m8_head.0);
     assert!(renewed.current_at(renewed.sampled));
     assert!(renewed.m8_deadline.unwrap() > snapshot.m8_deadline.unwrap());
     assert!(renewed.current_at(renewed.sampled + Duration::from_secs(3)));
+    let guard = node.native_member_anchor.lock().unwrap();
+    assert!(node.native_member_fence(3000, WALL + 3).is_err());
+    drop(guard);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = node.native_member_anchor.lock().unwrap();
+        panic!("synthetic anchor poison");
+    }));
+    assert!(node.native_member_fence(3000, WALL + 3).is_err());
     Ok(())
 }
 
@@ -627,6 +673,41 @@ fn m8_head_rollback_and_same_sequence_fork_fail_closed() {
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
         assert_eq!(lock(&member).m8_head, original.m8_head);
+    }
+}
+
+#[test]
+fn worker_member_lock_poison_and_contention_withdraw() {
+    let now = Instant::now();
+    for poison in [false, true] {
+        let (mut discovery, _worker) = diagnostic_fixture();
+        let original = MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(30),
+            m8_head: (1, [1; 32]),
+            m8_deadline: None,
+            wall: 1000,
+            sampled: now,
+        };
+        let member = Arc::new(Mutex::new(original));
+        discovery.member = Some(Arc::clone(&member));
+        let generation = discovery.generation.load(Ordering::Acquire);
+        if poison {
+            let copy = Arc::clone(&member);
+            let _ = std::thread::spawn(move || {
+                let _guard = copy.lock().unwrap();
+                panic!("synthetic member poison");
+            })
+            .join();
+            assert!(!discovery.refresh_member(original));
+            assert!(!member_fence_current(&discovery.member));
+        } else {
+            let _guard = member.lock().unwrap();
+            assert!(!discovery.refresh_member(original));
+            assert!(!member_fence_current(&discovery.member));
+        }
+        assert!(!discovery.allowed.load(Ordering::Acquire));
+        assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
     }
 }
 

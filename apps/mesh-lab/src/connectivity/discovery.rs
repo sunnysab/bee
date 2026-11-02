@@ -27,7 +27,7 @@ use super::{
     DiscoverySecret, DiscoverySeeds,
     dht::{DhtBackend, MAX_BOOTSTRAP, MAX_RESULTS, unicast},
 };
-use crate::{Bucket, Node};
+use crate::{Bucket, Node, native::member::MemberFence};
 use mesh_core::{
     Error, NetworkId, NodeId, PathId, Result, identity::Trust, management::DhtMode,
     transport::NetScope,
@@ -739,29 +739,6 @@ thread_local! {
     )>> = const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone, Copy)]
-struct MemberFence {
-    revision: u64,
-    /// Original enrollment ticket ceiling, independent of management renewals.
-    deadline: Instant,
-    m8_head: (u64, [u8; 32]),
-    /// None only for an explicitly permanent management member.
-    m8_deadline: Option<Instant>,
-    wall: u64,
-    sampled: Instant,
-}
-
-impl MemberFence {
-    fn current_at(&self, now: Instant) -> bool {
-        now < self.deadline && self.m8_deadline.is_none_or(|deadline| now < deadline)
-    }
-
-    fn wall_at(&self, now: Instant) -> u64 {
-        self.wall
-            .saturating_add(now.saturating_duration_since(self.sampled).as_secs())
-    }
-}
-
 fn member_fence_current(member: &Option<Arc<Mutex<MemberFence>>>) -> bool {
     member.as_ref().is_none_or(|member| {
         member
@@ -1166,17 +1143,25 @@ impl Discovery {
         let Some(member) = self.member.as_ref().cloned() else {
             return true;
         };
-        let mut fence = lock(&member);
-        if next.revision < fence.revision
-            || next.m8_head.0 < fence.m8_head.0
-            || (next.m8_head.0 == fence.m8_head.0 && next.m8_head.1 != fence.m8_head.1)
-        {
-            drop(fence);
-            if self.allowed.load(Ordering::Acquire) {
-                self.withdraw();
+        let mut fence = match member.try_lock() {
+            Ok(fence) => fence,
+            Err(_) => {
+                if self.allowed.load(Ordering::Acquire) {
+                    self.withdraw();
+                }
+                return false;
             }
-            return false;
-        }
+        };
+        let merged = match fence.merge(next, next.sampled) {
+            Ok(merged) => merged,
+            Err(_) => {
+                drop(fence);
+                if self.allowed.load(Ordering::Acquire) {
+                    self.withdraw();
+                }
+                return false;
+            }
+        };
         let expired = !fence.current_at(Instant::now());
         #[cfg(test)]
         REFRESH_PAUSE.with(|slot| {
@@ -1188,23 +1173,6 @@ impl Discovery {
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }
         });
-        let merged = MemberFence {
-            deadline: if next.revision == fence.revision {
-                fence.deadline.min(next.deadline)
-            } else {
-                next.deadline
-            },
-            m8_deadline: if next.m8_head == fence.m8_head {
-                match (fence.m8_deadline, next.m8_deadline) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, deadline) => deadline,
-                }
-            } else {
-                next.m8_deadline
-            },
-            ..next
-        };
         let extends_m8 = match (fence.m8_deadline, merged.m8_deadline) {
             (Some(old), Some(new)) => new > old,
             (Some(_), None) => true,
@@ -1215,7 +1183,10 @@ impl Discovery {
             if self.allowed.load(Ordering::Acquire) {
                 self.withdraw();
             }
-            *lock(&member) = merged;
+            let Ok(mut fence) = member.try_lock() else {
+                return false;
+            };
+            *fence = merged;
         } else {
             *fence = merged;
         }
@@ -1444,7 +1415,7 @@ impl Discovery {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "connectivity-mapping"))]
     pub(super) fn test_snapshot(&self) -> Option<(u64, Snapshot)> {
         let slot = self.results.try_lock().ok()?;
         Some((
@@ -2519,7 +2490,7 @@ impl Node {
                 permit.core().check_public_dht_endpoint(*target)?;
             }
             let source = permit.core().dht_source_for_mesh(mesh)?;
-            let now = self.discovery_now(0);
+            let now = self.native_member_now(0);
             let member = self.native_member_fence(now, 0)?;
             Some(NativeContext {
                 permit: permit.clone(),
@@ -2535,7 +2506,7 @@ impl Node {
         let local = self.discovery_local_v4()?;
         config.validate(trust, self.id(), self.scope)?;
         let at = if native.is_some() {
-            self.discovery_now(0)
+            self.native_member_now(0)
         } else {
             self.management_view.as_ref().map_or(0, |view| view.now)
         };
@@ -2696,7 +2667,7 @@ impl Node {
     pub(crate) fn discovery_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_discovery();
         let now = if self.native.is_some() {
-            self.discovery_now(now)
+            self.native_member_now(now)
         } else {
             now
         };
@@ -3105,96 +3076,6 @@ impl Node {
         ))
     }
 
-    fn discovery_now(&self, now: u64) -> u64 {
-        self.management_view.as_ref().map_or(now, |view| {
-            now.max(view.now.saturating_add(elapsed(view.observed)))
-        })
-    }
-
-    fn native_member_fence(&self, now: u64, wall: u64) -> Result<MemberFence> {
-        let sampled = Instant::now();
-        let view = self
-            .management_view
-            .as_ref()
-            .ok_or(Error::Invalid("M8_VIEW_UNAVAILABLE"))?;
-        let now = self.discovery_now(now);
-        let mut wall = wall.max(view.wall_at(Some(now)));
-        let mut anchor = (wall, sampled);
-        if let Some(member) = self
-            .discovery
-            .as_ref()
-            .and_then(|discovery| discovery.member.as_ref())
-        {
-            let fence = member
-                .try_lock()
-                .map_err(|_| Error::Invalid("NOT_AUTHORIZED"))?;
-            let prior_wall = fence.wall_at(sampled);
-            if prior_wall >= wall {
-                wall = prior_wall;
-                anchor = (fence.wall, fence.sampled);
-            }
-        }
-        let m8_member = view
-            .active()
-            .then(|| view.state.member(&self.id(), wall))
-            .flatten()
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
-        let m8_deadline = if m8_member.expires == mesh_core::management::PERMANENT {
-            None
-        } else {
-            let millis = m8_member
-                .expires
-                .checked_sub(wall)
-                .and_then(|seconds| seconds.checked_mul(1000))
-                .ok_or(Error::Invalid("NOT_AUTHORIZED"))?
-                .saturating_sub(999);
-            Some(
-                sampled
-                    .checked_add(Duration::from_millis(millis))
-                    .ok_or(Error::Invalid("NOT_AUTHORIZED"))?,
-            )
-        };
-        let state = self
-            .enrollment
-            .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        state.authorization.ensure_healthy()?;
-        let ticket = state
-            .members
-            .ticket(&self.id())
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
-        if ticket != &state.own || state.authorization.denied(ticket) {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
-        }
-        self.trust.member(&self.id())?;
-        let remaining = state.members.remaining(&self.id(), wall, now)?;
-        // Whole-second wall samples can be almost one second older than this instant.
-        let wall_remaining = ticket
-            .claims
-            .expires
-            .saturating_sub(wall)
-            .saturating_mul(1000)
-            .saturating_sub(999);
-        // The projected monotonic sample is truncated to milliseconds, so round down once more.
-        let deadline = sampled
-            .checked_add(Duration::from_millis(
-                remaining.saturating_sub(1).min(wall_remaining),
-            ))
-            .unwrap_or(sampled);
-        let fence = MemberFence {
-            revision: ticket.claims.revision,
-            deadline,
-            m8_head: view.state.head(),
-            m8_deadline,
-            wall: anchor.0,
-            sampled: anchor.1,
-        };
-        if !fence.current_at(Instant::now()) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
-        }
-        Ok(fence)
-    }
-
     pub(crate) fn withdraw_native_discovery(&mut self) {
         if self.native.is_some()
             && let Some(discovery) = self.discovery.as_mut()
@@ -3206,7 +3087,7 @@ impl Node {
 
     fn discovery_permitted(&self, now: u64) -> bool {
         if self.native.is_some() {
-            let now = self.discovery_now(now);
+            let now = self.native_member_now(now);
             let member = self.native_member_fence(now, 0).map(|_| ());
             native_participation_allows(self.discovery_gate(now), member)
         } else {

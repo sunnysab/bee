@@ -1,6 +1,8 @@
 //! Crate-private, permit-checked native I/O; endpoint policy never grants Mesh identity.
 #[cfg(feature = "connectivity-dht")]
 pub(crate) mod dht;
+#[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+pub(crate) mod member;
 #[cfg(target_os = "linux")]
 pub(crate) mod tcp;
 use crate::permit::HostPermit;
