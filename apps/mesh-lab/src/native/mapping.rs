@@ -1,0 +1,813 @@
+//! Pure mapping ownership and epoch contract; this module grants no I/O authority.
+use super::member::MemberFence;
+use portmapper::controlled::{
+    NatPmpRequestView, NatPmpResponseView, PcpRequestView, PcpResponseView, Purpose,
+};
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+const CAPACITY: usize = 32;
+const MAX_LEASE: u32 = 7200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Pcp(PcpRequestView),
+    Pmp(NatPmpRequestView),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Token {
+    epoch: u64,
+    binding: u64,
+    socket: u64,
+    operation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Record {
+    token: Token,
+    request: Request,
+    sent_at: Option<Instant>,
+    superseded: bool,
+    external: Option<u16>,
+    expires: Instant,
+}
+
+struct Policy {
+    mesh_ip: Ipv4Addr,
+    mesh_port: u16,
+    fence: Option<MemberFence>,
+    binding: Option<u64>,
+    live: bool,
+    epoch: u64,
+    last_operation: Option<u64>,
+    terminal: bool,
+    records: Vec<Record>,
+}
+
+impl Policy {
+    fn new(mesh_ip: Ipv4Addr, mesh_port: u16) -> Self {
+        Self {
+            mesh_ip,
+            mesh_port,
+            fence: None,
+            binding: None,
+            live: false,
+            epoch: 0,
+            last_operation: None,
+            terminal: mesh_port == 0,
+            records: Vec::new(),
+        }
+    }
+
+    fn invalidate(&mut self) -> bool {
+        match self.epoch.checked_add(1).filter(|n| *n != u64::MAX) {
+            Some(next) => {
+                self.epoch = next;
+                true
+            }
+            None => {
+                self.terminal = true;
+                false
+            }
+        }
+    }
+
+    fn revoke(&mut self) {
+        self.live = false;
+        self.invalidate();
+    }
+
+    fn poison(&mut self) {
+        self.terminal = true;
+        self.live = false;
+    }
+
+    fn refresh(&mut self, next: MemberFence, binding: u64, valid: bool, now: Instant) -> bool {
+        if self.terminal {
+            return false;
+        }
+        if binding == u64::MAX {
+            self.poison();
+            return false;
+        }
+        if self.binding.is_some_and(|high| binding < high) {
+            self.revoke();
+            return false;
+        }
+        let binding_changed = self.binding != Some(binding);
+        self.binding = Some(binding);
+        if !valid || !next.current_at(now) {
+            self.revoke();
+            return false;
+        }
+        let merged = match self.fence {
+            Some(old) => match old.merge(next, now) {
+                Ok(merged) => {
+                    let extends = merged.deadline > old.deadline
+                        || match (old.m8_deadline, merged.m8_deadline) {
+                            (Some(a), Some(b)) => b > a,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                    if (!self.live || !old.current_at(now) || extends || binding_changed)
+                        && !self.invalidate()
+                    {
+                        return false;
+                    }
+                    merged
+                }
+                Err(_) => {
+                    self.revoke();
+                    return false;
+                }
+            },
+            None => {
+                if !self.invalidate() {
+                    return false;
+                }
+                next
+            }
+        };
+        self.fence = Some(merged);
+        if !merged.current_at(now) {
+            self.revoke();
+            return false;
+        }
+        self.live = true;
+        true
+    }
+
+    fn current(&self, token: Token, binding: Option<(u64, bool)>, now: Instant) -> bool {
+        !self.terminal
+            && self.live
+            && token.epoch == self.epoch
+            && self.binding == Some(token.binding)
+            && binding == Some((token.binding, true))
+            && self.fence.is_some_and(|f| f.current_at(now))
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.records.retain(|r| now < r.expires);
+    }
+
+    fn begin(
+        &mut self,
+        socket: u64,
+        operation: u64,
+        request: Request,
+        binding: Option<(u64, bool)>,
+        now: Instant,
+    ) -> Option<Token> {
+        let token = Token {
+            epoch: self.epoch,
+            binding: self.binding?,
+            socket,
+            operation,
+        };
+        if !self.current(token, binding, now) {
+            return None;
+        }
+        let lease = match request {
+            Request::Pcp(PcpRequestView::Map {
+                client_ip,
+                internal_port,
+                lifetime,
+                ..
+            }) if client_ip == self.mesh_ip && internal_port == self.mesh_port => lifetime,
+            Request::Pmp(NatPmpRequestView::Map {
+                internal_port,
+                lifetime,
+                ..
+            }) if internal_port == self.mesh_port => lifetime,
+            _ => return None,
+        };
+        if !(1..=MAX_LEASE).contains(&lease) {
+            return None;
+        }
+        self.prune(now);
+        if self.records.len() >= CAPACITY
+            || self
+                .records
+                .iter()
+                .any(|r| r.token.socket == socket && r.external.is_none())
+            || self.last_operation.is_some_and(|last| operation <= last)
+            || operation == u64::MAX
+        {
+            return None;
+        }
+        let expires = now.checked_add(Duration::from_secs(u64::from(lease)))?;
+        self.last_operation = Some(operation);
+        self.records.push(Record {
+            token,
+            request,
+            sent_at: None,
+            superseded: false,
+            external: None,
+            expires,
+        });
+        Some(token)
+    }
+
+    // Records an observed complete send; the result only says whether it can be confirmed.
+    fn full_sent(&mut self, token: Token, binding: Option<(u64, bool)>, now: Instant) -> bool {
+        let Some(index) = self.records.iter().position(|r| r.token == token) else {
+            // Without the request key, no existing cleanup right can be proven safe.
+            self.poison();
+            return false;
+        };
+        let record = self.records[index];
+        let confirmable = self.current(token, binding, now)
+            && record.sent_at.is_none()
+            && !record.superseded
+            && now < record.expires;
+        let request = record.request;
+        let lease = match request {
+            Request::Pcp(PcpRequestView::Map { lifetime, .. })
+            | Request::Pmp(NatPmpRequestView::Map { lifetime, .. }) => lifetime,
+            _ => {
+                self.poison();
+                return false;
+            }
+        };
+        for (other_index, record) in self.records.iter_mut().enumerate() {
+            if other_index != index && same_mapping(record.request, request) {
+                record.superseded = true;
+            }
+        }
+        // A repeated observation lacks a distinct dispatch identity, so it cannot confirm.
+        self.records[index].superseded |= !confirmable;
+        self.records[index].sent_at = Some(now);
+        let Some(expires) = now.checked_add(Duration::from_secs(u64::from(lease))) else {
+            self.poison();
+            return false;
+        };
+        self.records[index].expires = expires;
+        confirmable
+    }
+
+    fn failed_before_send(&mut self, token: Token) {
+        self.records
+            .retain(|r| r.token != token || r.sent_at.is_some());
+    }
+
+    fn confirm(
+        &mut self,
+        token: Token,
+        response: Response,
+        binding: Option<(u64, bool)>,
+        now: Instant,
+    ) -> bool {
+        if !self.current(token, binding, now) {
+            return false;
+        }
+        let Some(record) = self.records.iter_mut().find(|r| {
+            r.token == token
+                && r.sent_at.is_some()
+                && !r.superseded
+                && r.external.is_none()
+                && now < r.expires
+        }) else {
+            return false;
+        };
+        let (port, lifetime, requested) = match (record.request, response) {
+            (
+                Request::Pcp(PcpRequestView::Map {
+                    nonce,
+                    internal_port,
+                    lifetime,
+                    ..
+                }),
+                Response::Pcp(PcpResponseView::Map {
+                    nonce: got,
+                    internal_port: port,
+                    external_port,
+                    external_ip,
+                    lifetime: granted,
+                    ..
+                }),
+            ) if nonce == got && internal_port == port && !external_ip.is_unspecified() => {
+                (external_port, granted, lifetime)
+            }
+            (
+                Request::Pmp(NatPmpRequestView::Map {
+                    internal_port,
+                    lifetime,
+                    ..
+                }),
+                Response::Pmp(NatPmpResponseView::Map {
+                    internal_port: port,
+                    external_port,
+                    lifetime: granted,
+                    ..
+                }),
+            ) if internal_port == port => (external_port, granted, lifetime),
+            _ => return false,
+        };
+        if port == 0 || lifetime == 0 || lifetime > requested {
+            return false;
+        }
+        let Some(expires) = record
+            .sent_at
+            .and_then(|sent| sent.checked_add(Duration::from_secs(u64::from(lifetime))))
+        else {
+            return false;
+        };
+        if now >= expires {
+            return false;
+        }
+        record.expires = record.expires.min(expires);
+        record.external = Some(port);
+        true
+    }
+
+    // Cleanup remains possible after member withdrawal, but never treats Purpose as ownership.
+    fn cleanup(&mut self, purpose: Purpose, request: Request, now: Instant) -> bool {
+        if self.terminal {
+            return false;
+        }
+        self.prune(now);
+        let Purpose::Cleanup {
+            internal_port,
+            external_port,
+            nonce,
+        } = purpose
+        else {
+            return false;
+        };
+        if internal_port != self.mesh_port || external_port == 0 {
+            return false;
+        }
+        self.records.iter().any(|record| {
+            if record.superseded || record.external != Some(external_port) {
+                return false;
+            }
+            match (record.request, request) {
+                (
+                    Request::Pcp(PcpRequestView::Map { nonce: owned, .. }),
+                    Request::Pcp(PcpRequestView::Map {
+                        client_ip,
+                        nonce: wire,
+                        internal_port: port,
+                        suggested_external_port,
+                        suggested_external_ip,
+                        lifetime,
+                    }),
+                ) => {
+                    nonce == Some(owned)
+                        && wire == owned
+                        && client_ip == self.mesh_ip
+                        && port == internal_port
+                        && suggested_external_port == 0
+                        && suggested_external_ip.is_unspecified()
+                        && lifetime == 0
+                }
+                (
+                    Request::Pmp(NatPmpRequestView::Map { .. }),
+                    Request::Pmp(NatPmpRequestView::Map {
+                        internal_port: port,
+                        suggested_external_port,
+                        lifetime,
+                    }),
+                ) => {
+                    nonce.is_none()
+                        && port == internal_port
+                        && suggested_external_port == 0
+                        && lifetime == 0
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
+fn same_mapping(a: Request, b: Request) -> bool {
+    match (a, b) {
+        (
+            Request::Pcp(PcpRequestView::Map {
+                internal_port: a, ..
+            }),
+            Request::Pcp(PcpRequestView::Map {
+                internal_port: b, ..
+            }),
+        )
+        | (
+            Request::Pmp(NatPmpRequestView::Map {
+                internal_port: a, ..
+            }),
+            Request::Pmp(NatPmpRequestView::Map {
+                internal_port: b, ..
+            }),
+        ) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Response {
+    Pcp(PcpResponseView),
+    Pmp(NatPmpResponseView),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portmapper::controlled::{nat_pmp_request, nat_pmp_response, pcp_request, pcp_response};
+
+    fn fence(now: Instant) -> MemberFence {
+        MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(10),
+            m8_head: (1, [1; 32]),
+            m8_deadline: Some(now + Duration::from_secs(10)),
+            wall: 100,
+            sampled: now,
+        }
+    }
+    fn setup(now: Instant) -> Policy {
+        let mut policy = Policy::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+        assert!(policy.refresh(fence(now), 1, true, now));
+        policy
+    }
+    fn pmp(lifetime: u32, external: u16) -> Request {
+        let mut bytes = [0u8; 12];
+        bytes[1] = 1;
+        bytes[4..6].copy_from_slice(&47817u16.to_be_bytes());
+        bytes[6..8].copy_from_slice(&external.to_be_bytes());
+        bytes[8..12].copy_from_slice(&lifetime.to_be_bytes());
+        Request::Pmp(nat_pmp_request(&bytes).unwrap())
+    }
+    fn pmp_ack(external: u16, lifetime: u32) -> Response {
+        let mut bytes = [0u8; 16];
+        bytes[1] = 129;
+        bytes[8..10].copy_from_slice(&47817u16.to_be_bytes());
+        bytes[10..12].copy_from_slice(&external.to_be_bytes());
+        bytes[12..16].copy_from_slice(&lifetime.to_be_bytes());
+        Response::Pmp(nat_pmp_response(&bytes).unwrap())
+    }
+    fn pcp(lifetime: u32, nonce: u8) -> Request {
+        let mut bytes = [0u8; 60];
+        bytes[0] = 2;
+        bytes[1] = 1;
+        bytes[4..8].copy_from_slice(&lifetime.to_be_bytes());
+        bytes[18..20].copy_from_slice(&[255, 255]);
+        bytes[20..24].copy_from_slice(&[11, 0, 0, 1]);
+        bytes[24..36].fill(nonce);
+        bytes[36] = 17;
+        bytes[40..42].copy_from_slice(&47817u16.to_be_bytes());
+        bytes[54..56].copy_from_slice(&[255, 255]);
+        Request::Pcp(pcp_request(&bytes).unwrap())
+    }
+    fn pcp_ack(nonce: u8) -> Response {
+        let mut bytes = [0u8; 60];
+        bytes[0] = 2;
+        bytes[1] = 129;
+        bytes[4..8].copy_from_slice(&60u32.to_be_bytes());
+        bytes[24..36].fill(nonce);
+        bytes[36] = 17;
+        bytes[40..42].copy_from_slice(&47817u16.to_be_bytes());
+        bytes[42..44].copy_from_slice(&4242u16.to_be_bytes());
+        bytes[54..56].copy_from_slice(&[255, 255]);
+        bytes[56..60].copy_from_slice(&[203, 0, 113, 7]);
+        Response::Pcp(pcp_response(&bytes).unwrap())
+    }
+    fn purpose(nonce: Option<[u8; 12]>, external_port: u16) -> Purpose {
+        Purpose::Cleanup {
+            internal_port: 47817,
+            external_port,
+            nonce,
+        }
+    }
+
+    #[test]
+    fn pmp_ack_survives_address_failure_and_cleanup_is_only_attempted() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let token = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        assert!(!p.confirm(token, pmp_ack(4242, 60), binding, now));
+        assert!(p.full_sent(token, binding, now));
+        assert!(!p.confirm(token, pmp_ack(0, 60), binding, now));
+        assert!(!p.confirm(token, pmp_ack(4242, 61), binding, now));
+        assert!(!p.confirm(token, pcp_ack(7), binding, now));
+        assert!(p.confirm(token, pmp_ack(4242, 60), binding, now));
+        // No public address response arrives; the MAP acknowledgement is already owned.
+        p.revoke();
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        assert!(!p.cleanup(purpose(None, 4243), pmp(0, 0), now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(1, 0), now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 4242), now));
+        assert!(!p.cleanup(purpose(Some([1; 12]), 4242), pmp(0, 0), now));
+    }
+
+    #[test]
+    fn pcp_wire_nonce_and_response_must_match() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        let token = p.begin(1, 1, pcp(60, 7), b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        assert!(!p.confirm(token, pcp_ack(8), b, now));
+        assert!(!p.cleanup(purpose(Some([7; 12]), 4242), pcp(0, 7), now));
+        assert!(p.confirm(token, pcp_ack(7), b, now));
+        assert!(p.cleanup(purpose(Some([7; 12]), 4242), pcp(0, 7), now));
+        assert!(!p.cleanup(purpose(Some([8; 12]), 4242), pcp(0, 7), now));
+        assert!(!p.cleanup(purpose(Some([7; 12]), 4242), pcp(0, 8), now));
+        assert!(!p.cleanup(purpose(Some([7; 12]), 4242), pcp(1, 7), now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+    }
+
+    #[test]
+    fn old_tokens_never_revive_after_renewal_or_binding_change() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        let token = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        let mut next = fence(now);
+        next.deadline += Duration::from_secs(20);
+        assert!(p.refresh(next, 1, true, now));
+        assert!(p.current(token, b, now)); // Same ticket cannot extend the ceiling.
+        next.revision = 2;
+        assert!(p.refresh(next, 1, true, now));
+        assert!(!p.confirm(token, pmp_ack(4242, 60), b, now));
+        assert!(!p.current(token, b, now));
+        let fresh = p.begin(2, 2, pmp(60, 0), b, now).unwrap();
+        assert!(!p.current(fresh, None, now));
+        assert!(!p.current(fresh, Some((2, true)), now));
+        assert!(p.refresh(next, 2, true, now));
+        assert!(!p.current(fresh, Some((2, true)), now));
+        let later = now + Duration::from_secs(11);
+        let old = p.begin(3, 3, pmp(60, 0), Some((2, true)), now).unwrap();
+        let mut renewed = fence(later);
+        renewed.revision = 3;
+        renewed.m8_head = (2, [2; 32]);
+        assert!(p.refresh(renewed, 2, true, later));
+        assert!(!p.current(old, Some((2, true)), later));
+    }
+
+    #[test]
+    fn policy_regression_revoke_preserves_same_revision_ceilings() {
+        let now = Instant::now();
+        let original = fence(now);
+        let mut p = setup(now);
+        p.revoke();
+        let mut later = original;
+        later.deadline += Duration::from_secs(20);
+        later.m8_deadline = later
+            .m8_deadline
+            .map(|deadline| deadline + Duration::from_secs(20));
+        assert!(p.refresh(later, 1, true, now));
+        let restored = p.fence.unwrap();
+        assert!(restored.deadline <= original.deadline);
+        assert!(restored.m8_deadline <= original.m8_deadline);
+    }
+
+    #[test]
+    fn policy_regression_max_binding_revision_is_terminal() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        assert!(!p.refresh(fence(now), u64::MAX, true, now));
+        assert!(!p.refresh(fence(now), 2, true, now));
+    }
+
+    #[test]
+    fn policy_regression_pmp_old_cleanup_rejected_after_new_send() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let old = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(old, binding, now));
+        assert!(p.confirm(old, pmp_ack(4242, 60), binding, now));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        let new = p.begin(2, 2, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(new, binding, now));
+        let old_allowed_while_pending = p.cleanup(purpose(None, 4242), pmp(0, 0), now);
+        assert!(p.confirm(new, pmp_ack(4243, 60), binding, now));
+        let old_allowed_after_confirm = p.cleanup(purpose(None, 4242), pmp(0, 0), now);
+        let new_allowed = p.cleanup(purpose(None, 4243), pmp(0, 0), now);
+        assert!(
+            !old_allowed_while_pending,
+            "old owner survived an unknown new MAP"
+        );
+        assert!(
+            !old_allowed_after_confirm,
+            "old owner survived the new MAP acknowledgement"
+        );
+        assert!(new_allowed);
+    }
+
+    #[test]
+    fn policy_regression_cleanup_expires_with_granted_lease() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let token = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(token, binding, now));
+        assert!(p.confirm(token, pmp_ack(4242, 1), binding, now));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn superseded_pending_ack_and_expiry_never_restore_old_owner() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        let old = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(old, b, now));
+        let new = p.begin(2, 2, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(new, b, now));
+        assert!(!p.confirm(old, pmp_ack(4242, 60), b, now));
+        assert!(p.confirm(new, pmp_ack(4243, 1), b, now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        assert!(!p.cleanup(purpose(None, 4243), pmp(0, 0), now + Duration::from_secs(2)));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(2)));
+
+        let mut p = setup(now);
+        let old = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(old, b, now));
+        assert!(p.confirm(old, pmp_ack(4242, 60), b, now));
+        let new = p.begin(2, 2, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(new, b, now));
+        assert!(p.confirm(new, pmp_ack(4243, 1), b, now));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn unsent_failure_preserves_owner_but_pcp_send_supersedes_it() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        let old = p.begin(1, 1, pcp(60, 7), b, now).unwrap();
+        assert!(p.full_sent(old, b, now));
+        assert!(p.confirm(old, pcp_ack(7), b, now));
+        let unsent = p.begin(2, 2, pcp(60, 7), b, now).unwrap();
+        p.failed_before_send(unsent);
+        assert!(p.cleanup(purpose(Some([7; 12]), 4242), pcp(0, 7), now));
+        let new = p.begin(3, 3, pcp(60, 7), b, now).unwrap();
+        assert!(p.full_sent(new, b, now));
+        assert!(!p.cleanup(purpose(Some([7; 12]), 4242), pcp(0, 7), now));
+    }
+
+    #[test]
+    fn binding_high_water_survives_revoke_and_invalid_update() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        assert!(p.refresh(fence(now), 3, true, now));
+        p.revoke();
+        assert!(!p.refresh(fence(now), 2, true, now));
+        assert!(!p.refresh(fence(now), 4, false, now));
+        assert!(!p.refresh(fence(now), 3, true, now));
+        assert!(p.refresh(fence(now), 4, true, now));
+        assert!(!p.refresh(fence(now), u64::MAX, false, now));
+        assert!(!p.refresh(fence(now), 4, true, now));
+    }
+
+    #[test]
+    fn granted_deadline_is_measured_from_send_not_ack() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        let token = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        assert!(p.confirm(token, pmp_ack(4242, 3), b, now + Duration::from_secs(2)));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(2)));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn policy_regression_stale_full_send_invalidates_old_cleanup() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let old = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(old, binding, now));
+        assert!(p.confirm(old, pmp_ack(4242, 60), binding, now));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        let next = p.begin(2, 2, pmp(60, 0), binding, now).unwrap();
+        p.revoke();
+        // This event models a complete send observed after revocation, not network I/O.
+        let _ = p.full_sent(next, binding, now + Duration::from_millis(1));
+        assert!(!p.cleanup(
+            purpose(None, 4242),
+            pmp(0, 0),
+            now + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn policy_regression_reverse_full_send_invalidates_earlier_owner() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let binding = Some((1, true));
+        let a = p.begin(1, 1, pmp(60, 0), binding, now).unwrap();
+        let b = p.begin(2, 2, pmp(60, 0), binding, now).unwrap();
+        assert!(p.full_sent(b, binding, now));
+        assert!(p.confirm(b, pmp_ack(4243, 60), binding, now));
+        assert!(p.cleanup(purpose(None, 4243), pmp(0, 0), now));
+        // A complete send is observed after B even though A's reservation was superseded.
+        let _ = p.full_sent(a, binding, now + Duration::from_millis(1));
+        assert!(!p.confirm(
+            a,
+            pmp_ack(4242, 60),
+            binding,
+            now + Duration::from_millis(1)
+        ));
+        assert!(!p.confirm(
+            b,
+            pmp_ack(4243, 60),
+            binding,
+            now + Duration::from_millis(1)
+        ));
+        assert!(!p.cleanup(
+            purpose(None, 4243),
+            pmp(0, 0),
+            now + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn full_send_without_record_is_terminal_after_cancel_or_prune() {
+        for prune in [false, true] {
+            let now = Instant::now();
+            let mut p = setup(now);
+            let b = Some((1, true));
+            let old = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+            assert!(p.full_sent(old, b, now));
+            assert!(p.confirm(old, pmp_ack(4242, 60), b, now));
+            let next = p.begin(2, 2, pmp(1, 0), b, now).unwrap();
+            let at = if prune {
+                let later = now + Duration::from_secs(1);
+                p.prune(later);
+                later
+            } else {
+                p.failed_before_send(next);
+                now
+            };
+            assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), at));
+            assert!(!p.full_sent(next, b, at));
+            assert!(p.terminal);
+            assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), at));
+            assert!(!p.refresh(fence(now), 1, true, at));
+        }
+    }
+
+    #[test]
+    fn expired_full_send_and_duplicate_send_invalidate_owner() {
+        let now = Instant::now();
+        let b = Some((1, true));
+        let mut p = setup(now);
+        let old = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(old, b, now));
+        assert!(p.confirm(old, pmp_ack(4242, 60), b, now));
+        let next = p.begin(2, 2, pmp(1, 0), b, now).unwrap();
+        let at = now + Duration::from_secs(1);
+        assert!(!p.full_sent(next, b, at));
+        assert!(!p.confirm(next, pmp_ack(4243, 1), b, at));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), at));
+
+        let mut p = setup(now);
+        let token = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        assert!(p.full_sent(token, b, now));
+        assert!(p.confirm(token, pmp_ack(4242, 60), b, now));
+        assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
+        assert!(!p.full_sent(token, b, now + Duration::from_millis(1)));
+        assert!(!p.confirm(token, pmp_ack(4242, 60), b, now + Duration::from_millis(1)));
+        assert!(!p.cleanup(
+            purpose(None, 4242),
+            pmp(0, 0),
+            now + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn failures_bounds_and_terminal_state_fail_closed() {
+        let now = Instant::now();
+        let mut p = setup(now);
+        let b = Some((1, true));
+        assert!(p.begin(1, 1, pmp(0, 0), b, now).is_none());
+        assert!(p.begin(1, 1, pmp(MAX_LEASE + 1, 0), b, now).is_none());
+        let t = p.begin(1, 1, pmp(60, 0), b, now).unwrap();
+        p.failed_before_send(t);
+        assert!(p.begin(1, 1, pmp(60, 0), b, now).is_none());
+        assert!(!p.confirm(t, pmp_ack(4242, 60), b, now));
+        assert!(nat_pmp_response(&[0, 129, 0, 1]).is_err());
+        assert!(nat_pmp_response(&[0, 129]).is_err());
+        for i in 0..CAPACITY {
+            assert!(
+                p.begin(i as u64, i as u64 + 2, pmp(60, 0), b, now)
+                    .is_some()
+            );
+        }
+        assert!(p.begin(100, 100, pmp(60, 0), b, now).is_none());
+        p.poison();
+        assert!(!p.refresh(fence(now), 1, true, now));
+        let mut p = setup(now);
+        p.epoch = u64::MAX - 1;
+        p.revoke();
+        assert!(p.terminal);
+        assert!(!p.refresh(fence(now), 1, true, now));
+    }
+}
