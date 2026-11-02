@@ -108,7 +108,7 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
     }
     let mut peers = spec.clone();
     peers.discovery_peers = true;
-    assert!(HostPermit::isolated_fixture(peers.clone(), &peers, host_userns, host_netns).is_err());
+    assert!(HostPermit::isolated_fixture(peers, &spec, host_userns, host_netns).is_err());
     let permit = HostPermit::isolated_fixture(spec.clone(), &spec, host_userns, host_netns)?;
     Ok((spec, permit, identities))
 }
