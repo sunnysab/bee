@@ -402,6 +402,8 @@ pub(super) struct Snapshot {
 struct BindingFence {
     reader: tokio::sync::watch::Receiver<portmapper::BindingState>,
     expected_revision: u64,
+    #[cfg(target_os = "linux")]
+    native: Option<crate::native::mapping::MappingFence>,
     // Pure control/clock fixtures only; production Node capture always leaves this empty.
     #[cfg(test)]
     _synthetic_source: Option<tokio::sync::watch::Sender<portmapper::BindingState>>,
@@ -411,10 +413,25 @@ struct BindingFence {
 impl BindingFence {
     fn current(&self) -> bool {
         let state = *self.reader.borrow();
-        self.reader.has_changed().is_ok()
+        let current = self.reader.has_changed().is_ok()
             && state.valid
             && state.revision != u64::MAX
-            && state.revision == self.expected_revision
+            && state.revision == self.expected_revision;
+        #[cfg(target_os = "linux")]
+        let current = current && self.native.as_ref().is_none_or(|fence| fence.current());
+        current
+    }
+
+    fn same_fact(&self, other: &Self) -> bool {
+        let same = self.expected_revision == other.expected_revision;
+        #[cfg(target_os = "linux")]
+        let same = same
+            && match (&self.native, &other.native) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_fact(b),
+                _ => false,
+            };
+        same
     }
 
     /// Synthetic source for legacy control/clock units only, never for a Node/kernel fixture.
@@ -427,6 +444,8 @@ impl BindingFence {
         Self {
             reader,
             expected_revision: 7,
+            #[cfg(target_os = "linux")]
+            native: None,
             _synthetic_source: Some(source),
         }
     }
@@ -471,8 +490,11 @@ impl Candidate {
             && self.external == other.external;
         #[cfg(feature = "connectivity-mapping")]
         let same = same
-            && self.binding.as_ref().map(|fence| fence.expected_revision)
-                == other.binding.as_ref().map(|fence| fence.expected_revision);
+            && match (&self.binding, &other.binding) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_fact(b),
+                _ => false,
+            };
         same
     }
 }
@@ -1415,7 +1437,11 @@ impl Discovery {
         true
     }
 
-    #[cfg(all(test, feature = "connectivity-mapping"))]
+    #[cfg(all(
+        test,
+        feature = "connectivity-mapping",
+        feature = "isolated-kernel-fixture"
+    ))]
     pub(super) fn test_snapshot(&self) -> Option<(u64, Snapshot)> {
         let slot = self.results.try_lock().ok()?;
         Some((
@@ -3033,6 +3059,12 @@ impl Node {
         let state = self.port_mapping.as_ref()?;
         let revision = state.observation_revision();
         let (reader, expected_revision) = state.announcement_binding()?;
+        #[cfg(target_os = "linux")]
+        let native = if self.native.is_some() {
+            Some(state.announcement_owner()?)
+        } else {
+            None
+        };
         announce_candidate(
             gate,
             Some((observation.external, observation.validation_deadline_ms)),
@@ -3049,6 +3081,8 @@ impl Node {
             binding: Some(BindingFence {
                 reader,
                 expected_revision,
+                #[cfg(target_os = "linux")]
+                native,
                 #[cfg(test)]
                 _synthetic_source: None,
             }),
@@ -4583,6 +4617,8 @@ mod wait_tests {
                 binding: Some(BindingFence {
                     reader,
                     expected_revision: 7,
+                    #[cfg(target_os = "linux")]
+                    native: None,
                     _synthetic_source: None,
                 }),
             };

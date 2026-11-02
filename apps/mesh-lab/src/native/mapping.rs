@@ -6,7 +6,7 @@ use portmapper::controlled::{
 };
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
-pub(crate) use transport::Factory;
+pub(crate) use transport::{Factory, MappingFence};
 
 const CAPACITY: usize = 32;
 const MAX_LEASE: u32 = 7200;
@@ -32,6 +32,7 @@ struct Record {
     sent_at: Option<Instant>,
     wire: Option<Vec<u8>>,
     superseded: bool,
+    publication_withdrawn: bool,
     external: Option<u16>,
     expires: Instant,
 }
@@ -207,6 +208,7 @@ impl Policy {
             sent_at: None,
             wire: None,
             superseded: false,
+            publication_withdrawn: false,
             external: None,
             expires,
         });
@@ -456,25 +458,13 @@ impl Policy {
 }
 
 fn same_mapping(a: Request, b: Request) -> bool {
-    match (a, b) {
-        (
-            Request::Pcp(PcpRequestView::Map {
-                internal_port: a, ..
-            }),
-            Request::Pcp(PcpRequestView::Map {
-                internal_port: b, ..
-            }),
-        )
-        | (
-            Request::Pmp(NatPmpRequestView::Map {
-                internal_port: a, ..
-            }),
-            Request::Pmp(NatPmpRequestView::Map {
-                internal_port: b, ..
-            }),
-        ) => a == b,
-        _ => false,
-    }
+    // Neither wire protocol proves that this gateway keeps independent UDP mapping tables.
+    let port = |request| match request {
+        Request::Pcp(PcpRequestView::Map { internal_port, .. })
+        | Request::Pmp(NatPmpRequestView::Map { internal_port, .. }) => Some(internal_port),
+        _ => None,
+    };
+    port(a).zip(port(b)).is_some_and(|(a, b)| a == b)
 }
 
 #[derive(Clone, Copy)]
@@ -487,6 +477,41 @@ enum Response {
 mod tests {
     use super::*;
     use portmapper::controlled::{nat_pmp_request, nat_pmp_response, pcp_request, pcp_response};
+
+    #[test]
+    fn competing_map_protocols_retire_the_same_mesh_tuple() {
+        // Conservative metadata contract, not evidence of a particular router's shared table.
+        let now = Instant::now();
+        let mut retained = Vec::new();
+        for (case, (old, ack, new)) in [
+            (pmp(120, 4242), pmp_ack(4242, 60), pcp(120, 7)),
+            (pcp(120, 7), pcp_ack(7), pmp(120, 4242)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut policy = setup(now);
+            let binding = Some((1, true));
+            let first = policy.begin(1, 1, old, binding, now).unwrap();
+            assert!(policy.full_sent(first, binding, now));
+            assert!(policy.confirm(first, ack, binding, now));
+            let second = policy.begin(2, 2, new, binding, now).unwrap();
+            assert!(policy.full_sent(second, binding, now));
+            if !policy
+                .records
+                .iter()
+                .find(|record| record.token == first)
+                .unwrap()
+                .superseded
+            {
+                retained.push(case);
+            }
+        }
+        assert!(
+            retained.is_empty(),
+            "competing protocol retained old owner: {retained:?}"
+        );
+    }
 
     fn fence(now: Instant) -> MemberFence {
         MemberFence {

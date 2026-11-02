@@ -3,7 +3,8 @@
 //! Only the actual tuple of one already bound IPv4 socket is handed to the backend; a mapping
 //! answer is a fact about that tuple, never a reachability proof, a route, a Label or a hint. The
 //! backend owns its service, its socket and its renewal; a poll only re-reads local authority, the
-//! original tuple and the latest published value without any IO, await or join. An answer is also
+//! original tuple and the latest published value without await or join. Native publication also
+//! checks its held mesh FD and current host authority. An answer is also
 //! bounded in time: only a genuinely new backend value refreshes it, and a poll that re-reads the
 //! same value never extends that window.
 use crate::Node;
@@ -27,6 +28,28 @@ use std::{
 /// UPnP requests a lease but never confirms one, so a finite window is used instead of trusting the
 /// fact forever. It is this Node's own revalidation bound, never presented as a gateway lease.
 const UNKNOWN_LEASE_TTL_MS: u64 = 30_000;
+
+#[cfg(target_os = "linux")]
+fn owner_deadline(now: u64, sdk_deadline: u64, remaining: Duration) -> u64 {
+    sdk_deadline.min(now.saturating_add(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod owner_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn actual_owner_can_only_shorten_the_sdk_window() {
+        assert_eq!(owner_deadline(100, 500, Duration::from_millis(20)), 120);
+        assert_eq!(owner_deadline(100, 110, Duration::from_millis(20)), 110);
+        assert_eq!(owner_deadline(100, 500, Duration::from_nanos(1)), 100);
+        assert_eq!(
+            owner_deadline(u64::MAX - 5, u64::MAX, Duration::from_secs(1)),
+            u64::MAX
+        );
+        assert_eq!(owner_deadline(5, 123, Duration::MAX), 123);
+    }
+}
 
 /// Latest mapping facts of one exact local socket tuple.
 ///
@@ -103,6 +126,8 @@ pub(crate) struct PortMapping {
     client: Option<Client>,
     #[cfg(target_os = "linux")]
     native: Option<Arc<crate::native::mapping::Factory>>,
+    #[cfg(target_os = "linux")]
+    observation_owner: Option<crate::native::mapping::MappingFence>,
     info: tokio::sync::watch::Receiver<MappingSnapshot>,
     seen_info_sequence: u64,
     seen_failure_counts: MappingFailureCounts,
@@ -160,6 +185,14 @@ impl PortMapping {
             self.client.as_ref()?.watch_binding_state(),
             self.binding_revision,
         ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn announcement_owner(&self) -> Option<crate::native::mapping::MappingFence> {
+        self.observation.as_ref()?;
+        self.native.as_ref()?;
+        let fence = self.observation_owner.as_ref()?;
+        fence.current().then(|| fence.clone())
     }
 
     /// Records the only inbound proof this slot accepts: an authenticated path a peer initiated
@@ -262,6 +295,10 @@ impl PortMapping {
     /// being re-read as an answer of its own once publication resumes. Only a notification after the
     /// resume may publish again. Nothing here is awaited, spawned or written.
     fn discard(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.observation_owner = None;
+        }
         self.rebaseline_sdk_metrics();
         if matches!(self.info.has_changed(), Ok(true)) {
             let latest = self.info.borrow_and_update();
@@ -387,6 +424,10 @@ impl PortMapping {
             return counts;
         }
         let reachable = self.reachability();
+        #[cfg(target_os = "linux")]
+        {
+            self.observation_owner = None;
+        }
         self.observation = match latest.info {
             Some(info) if info.local == self.local => {
                 // A reported lease bounds the answer at the gateway's own deadline, an unknown one
@@ -396,6 +437,26 @@ impl PortMapping {
                     u64::try_from(lease.as_millis()).unwrap_or(u64::MAX)
                 });
                 let deadline = since.saturating_add(ttl);
+                #[cfg(target_os = "linux")]
+                let deadline = if let Some(factory) = &self.native {
+                    let Some(owner) = factory.mapping_fence(
+                        Some(info.protocol),
+                        info.external,
+                        latest.mapping_scope,
+                    ) else {
+                        self.observation = None;
+                        return counts;
+                    };
+                    let Some(expires) = owner.deadline() else {
+                        self.observation = None;
+                        return counts;
+                    };
+                    let remaining = expires.saturating_duration_since(std::time::Instant::now());
+                    self.observation_owner = Some(owner);
+                    owner_deadline(now, deadline, remaining)
+                } else {
+                    deadline
+                };
                 if deadline <= now {
                     // Seen only after the window it was granted could have ended: no fact at all.
                     None
@@ -554,6 +615,8 @@ impl Node {
             client: Some(client),
             #[cfg(target_os = "linux")]
             native,
+            #[cfg(target_os = "linux")]
+            observation_owner: None,
             info,
             seen_info_sequence: 0,
             seen_failure_counts: MappingFailureCounts::default(),
@@ -586,6 +649,14 @@ impl Node {
             return None;
         }
         let mut observation = state.observation.clone()?;
+        #[cfg(not(target_os = "linux"))]
+        if self.native.is_some() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if self.native.is_some() {
+            state.announcement_owner()?;
+        }
         // An inbound proof is a fact about the socket, not about the backend's last answer, so it
         // is read here instead of waiting for a new answer to be published.
         observation.reachable = state.reachability();

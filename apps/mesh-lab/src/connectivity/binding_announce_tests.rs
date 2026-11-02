@@ -231,6 +231,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
         let old = BindingFence {
             reader,
             expected_revision,
+            native: None,
             _synthetic_source: None,
         };
         assert!(old.current());
@@ -327,6 +328,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
         let fresh = BindingFence {
             reader,
             expected_revision,
+            native: None,
             _synthetic_source: None,
         };
         assert!(fresh.current());

@@ -40,6 +40,8 @@ struct Flood {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MappingFingerprint {
+    #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+    native: Option<crate::native::mapping::MappingFence>,
     generation: u64,
     socket: usize,
     local: SocketAddrV4,
@@ -163,9 +165,9 @@ impl Node {
         #[cfg(feature = "connectivity-mapping")]
         {
             if self.tcp_only
-                || self.native.is_some()
                 || !self.require_hop_auth
-                || !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab)
+                || (self.native.is_none()
+                    && !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab))
                 || self.trust.member(&self.id()).is_err()
             {
                 return None;
@@ -186,6 +188,12 @@ impl Node {
                 return None;
             }
             Some(MappingFingerprint {
+                #[cfg(target_os = "linux")]
+                native: if self.native.is_some() {
+                    Some(self.port_mapping.as_ref()?.announcement_owner()?)
+                } else {
+                    None
+                },
                 generation: observation.generation,
                 socket: observation.socket,
                 local: observation.local,

@@ -13,7 +13,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -145,8 +145,31 @@ fn management_allowed(
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Visible {
+    token: Token,
+    protocol: Protocol,
+    external: SocketAddrV4,
+}
+
+impl Visible {
+    fn matches_origin(
+        self,
+        scope: Option<u64>,
+        protocol: Protocol,
+        external: SocketAddrV4,
+    ) -> bool {
+        scope == Some(self.token.socket) && self.protocol == protocol && self.external == external
+    }
+}
+
+fn unicast(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
+}
+
 struct State {
     policy: Policy,
+    visible: Option<Visible>,
     management_version: u64,
     management_high_water: u64,
     member: MemberFence,
@@ -156,6 +179,45 @@ struct State {
     operation_serial: u64,
 }
 impl State {
+    fn owns_fact(&self, fact: Visible, now: Instant) -> bool {
+        self.visible == Some(fact) && self.confirmed_fact(fact, now)
+    }
+
+    fn show(&mut self, fact: Visible, now: Instant) -> bool {
+        if !unicast(*fact.external.ip()) || !self.confirmed_fact(fact, now) {
+            return false;
+        }
+        self.visible = Some(fact);
+        true
+    }
+
+    fn confirmed_fact(&self, fact: Visible, now: Instant) -> bool {
+        self.allowed
+            && self.policy.current(fact.token, self.binding(), now)
+            && self.policy.records.iter().any(|record| {
+                record.token == fact.token
+                    && !record.publication_withdrawn
+                    && !record.superseded
+                    && now < record.expires
+                    && record.external == Some(fact.external.port())
+                    && matches!(
+                        (record.request, fact.protocol),
+                        (Request::Pcp(_), Protocol::Pcp) | (Request::Pmp(_), Protocol::NatPmp)
+                    )
+            })
+    }
+
+    fn withdraw_owner(&mut self, scope: u64) {
+        for record in &mut self.policy.records {
+            if record.token.socket == scope {
+                record.publication_withdrawn = true;
+            }
+        }
+        if self.visible.is_some_and(|fact| fact.token.socket == scope) {
+            self.visible = None;
+        }
+    }
+
     fn binding(&self) -> Option<(u64, bool)> {
         let receiver = self.binding.as_ref()?;
         if receiver.has_changed().is_err() {
@@ -212,6 +274,16 @@ impl Inner {
         state.management_high_water = version;
         management_current(ready, version, state.management_version)
     }
+    fn visible_current(&self, state: &mut State, fact: Visible) -> bool {
+        if !state.owns_fact(fact, Instant::now())
+            || !self.management_current(state)
+            || self.observed_mesh().is_err()
+        {
+            return false;
+        }
+        state.owns_fact(fact, Instant::now()) && self.management_current(state)
+    }
+
     fn target(&self) -> SocketAddr {
         SocketAddrV4::new(self.binding.gateway_addr, 5351).into()
     }
@@ -265,6 +337,54 @@ impl Inner {
     }
 }
 
+/// Non-owning reader of one exact, already confirmed mapping fact.
+#[derive(Clone)]
+pub(crate) struct MappingFence {
+    inner: Weak<Inner>,
+    fact: Visible,
+}
+impl MappingFence {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let inner = self.inner.upgrade()?;
+        let mut state = inner.state().ok()?;
+        if !inner.visible_current(&mut state, self.fact) {
+            return None;
+        }
+        let record = state
+            .policy
+            .records
+            .iter()
+            .find(|record| record.token == self.fact.token)?;
+        let deadline = record.expires.min(state.member.deadline);
+        Some(
+            state
+                .member
+                .m8_deadline
+                .map_or(deadline, |member| member.min(deadline)),
+        )
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.deadline().is_some()
+    }
+
+    pub(crate) fn same_fact(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.inner, &other.inner) && self.fact == other.fact
+    }
+}
+
+impl PartialEq for MappingFence {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_fact(other)
+    }
+}
+impl Eq for MappingFence {}
+impl fmt::Debug for MappingFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeMappingFence")
+    }
+}
+
 /// Private prepared adapter, not an independent permission or a public construction API.
 pub(crate) struct Factory {
     inner: Arc<Inner>,
@@ -275,6 +395,30 @@ impl fmt::Debug for Factory {
     }
 }
 impl Factory {
+    pub(crate) fn mapping_fence(
+        &self,
+        protocol: Option<portmapper::MappingProtocol>,
+        external: SocketAddrV4,
+        scope: Option<u64>,
+    ) -> Option<MappingFence> {
+        let protocol = match protocol? {
+            portmapper::MappingProtocol::Pcp => Protocol::Pcp,
+            portmapper::MappingProtocol::NatPmp => Protocol::NatPmp,
+            portmapper::MappingProtocol::Upnp => return None,
+        };
+        let mut state = self.inner.state().ok()?;
+        let fact = state.visible?;
+        if !fact.matches_origin(scope, protocol, external)
+            || !self.inner.visible_current(&mut state, fact)
+        {
+            return None;
+        }
+        Some(MappingFence {
+            inner: Arc::downgrade(&self.inner),
+            fact,
+        })
+    }
+
     pub(crate) fn prepare(
         permit: HostPermit,
         mesh: &UdpSocket,
@@ -326,6 +470,7 @@ impl Factory {
                 version: view.version.clone(),
                 state: Mutex::new(State {
                     policy,
+                    visible: None,
                     management_version: version,
                     management_high_water: version,
                     member,
@@ -404,7 +549,7 @@ impl Factory {
 enum Phase {
     Idle,
     Announce,
-    Address,
+    Address { mapping: Option<Token> },
     Map { token: Token, confirmed: bool },
 }
 struct Datagram {
@@ -570,6 +715,9 @@ impl Datagram {
             ) {
                 return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
             }
+            if let Some(scope) = self.cleanup_scope {
+                state.withdraw_owner(scope);
+            }
             *phase
         } else {
             match request {
@@ -583,14 +731,22 @@ impl Datagram {
                     if matches!(
                         *phase,
                         Phase::Idle
-                            | Phase::Address
+                            | Phase::Address { .. }
                             | Phase::Map {
                                 confirmed: true,
                                 ..
                             }
                     ) =>
                 {
-                    Phase::Address
+                    let mapping = match *phase {
+                        Phase::Map {
+                            token,
+                            confirmed: true,
+                        } => Some(token),
+                        Phase::Address { mapping } => mapping,
+                        _ => None,
+                    };
+                    Phase::Address { mapping }
                 }
                 Request::Pcp(PcpRequestView::Map { .. })
                 | Request::Pmp(NatPmpRequestView::Map { .. }) => match *phase {
@@ -722,8 +878,30 @@ impl Datagram {
             }
             Ok(Response::Pcp(PcpResponseView::Announce { .. }))
                 if matches!(*phase, Phase::Announce) => {}
-            Ok(Response::Pmp(NatPmpResponseView::PublicAddress { .. }))
-                if matches!(*phase, Phase::Address) => {}
+            Ok(Response::Pmp(NatPmpResponseView::PublicAddress { ip, .. }))
+                if matches!(*phase, Phase::Address { .. }) =>
+            {
+                if let Phase::Address {
+                    mapping: Some(token),
+                } = *phase
+                {
+                    let port = state
+                        .policy
+                        .records
+                        .iter()
+                        .find(|record| record.token == token)
+                        .and_then(|record| record.external)
+                        .ok_or_else(|| deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"))?;
+                    let fact = Visible {
+                        token,
+                        protocol: Protocol::NatPmp,
+                        external: SocketAddrV4::new(ip, port),
+                    };
+                    if !state.show(fact, Instant::now()) {
+                        return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
+                    }
+                }
+            }
             Ok(response) => {
                 let Phase::Map {
                     token,
@@ -738,6 +916,21 @@ impl Datagram {
                     .confirm(token, response, binding, Instant::now())
                 {
                     return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
+                }
+                if let Response::Pcp(PcpResponseView::Map {
+                    external_ip,
+                    external_port,
+                    ..
+                }) = response
+                {
+                    let fact = Visible {
+                        token,
+                        protocol: Protocol::Pcp,
+                        external: SocketAddrV4::new(external_ip, external_port),
+                    };
+                    if !state.show(fact, Instant::now()) {
+                        return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
+                    }
                 }
                 *phase = Phase::Map {
                     token,
@@ -1030,6 +1223,7 @@ mod tests {
         };
         let mut state = State {
             policy: Policy::new(Ipv4Addr::new(11, 0, 0, 1), 4000),
+            visible: None,
             member,
             management_version: 1,
             management_high_water: 1,
@@ -1043,5 +1237,125 @@ mod tests {
         assert_eq!(state.socket_serial, u64::MAX - 1);
         assert!(state.policy.terminal && !state.allowed);
         assert_eq!(state.binding(), None);
+    }
+
+    #[test]
+    fn unconsumed_success_cannot_borrow_a_new_owner_on_the_same_tuple() {
+        // Origin matching is metadata, not a Native HostPermit or FD fixture.
+        let current = Visible {
+            token: Token {
+                epoch: 1,
+                binding: 1,
+                socket: 2,
+                operation: 2,
+            },
+            protocol: Protocol::NatPmp,
+            external: SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 5000),
+        };
+        assert!(
+            !current.matches_origin(Some(1), current.protocol, current.external),
+            "unconsumed success A must not borrow owner B on the same tuple"
+        );
+        assert!(!current.matches_origin(None, current.protocol, current.external));
+        assert!(current.matches_origin(Some(2), current.protocol, current.external));
+    }
+
+    #[test]
+    fn visible_mapping_needs_an_address_and_the_current_confirmed_owner() {
+        // Metadata contract only; no HostPermit, Native Factory or authorized FD is constructed.
+        let now = Instant::now();
+        let member = MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(60),
+            m8_head: (1, [1; 32]),
+            m8_deadline: Some(now + Duration::from_secs(30)),
+            wall: 1,
+            sampled: now,
+        };
+        let (_source, reader) = watch::channel(BindingState {
+            revision: 1,
+            valid: true,
+        });
+        let mut policy = Policy::new(Ipv4Addr::new(11, 0, 0, 1), 4000);
+        assert!(policy.refresh(member, 1, true, now));
+        let mut state = State {
+            policy,
+            visible: None,
+            member,
+            management_version: 1,
+            management_high_water: 1,
+            allowed: true,
+            binding: Some(reader),
+            socket_serial: 0,
+            operation_serial: 0,
+        };
+        let mut request = [0u8; 12];
+        request[1] = 1;
+        request[4..6].copy_from_slice(&4000u16.to_be_bytes());
+        request[8..12].copy_from_slice(&30u32.to_be_bytes());
+        let request = Request::Pmp(controlled::nat_pmp_request(&request).unwrap());
+        let mut reply = [0u8; 16];
+        reply[1] = 129;
+        reply[8..10].copy_from_slice(&4000u16.to_be_bytes());
+        reply[10..12].copy_from_slice(&5000u16.to_be_bytes());
+        reply[12..16].copy_from_slice(&30u32.to_be_bytes());
+        let reply = Response::Pmp(controlled::nat_pmp_response(&reply).unwrap());
+        let binding = Some((1, true));
+        let first = state.policy.begin(1, 1, request, binding, now).unwrap();
+        assert!(state.policy.full_sent(first, binding, now));
+        assert!(state.policy.confirm(first, reply, binding, now));
+        assert!(
+            state.visible.is_none(),
+            "PMP MAP ACK alone has no external IP"
+        );
+        let fact = Visible {
+            token: first,
+            protocol: Protocol::NatPmp,
+            external: SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 5000),
+        };
+        assert!(state.show(fact, now));
+        assert!(state.owns_fact(fact, now));
+        let second = state.policy.begin(2, 2, request, binding, now).unwrap();
+        assert!(state.policy.full_sent(second, binding, now));
+        assert!(
+            !state.owns_fact(fact, now),
+            "a new complete send retires the old publication"
+        );
+        assert!(state.policy.confirm(second, reply, binding, now));
+        let next = Visible {
+            token: second,
+            ..fact
+        };
+        assert_ne!(next.token, fact.token);
+        assert!(state.show(next, now));
+        assert!(
+            !state.show(fact, now),
+            "a late old query cannot replace the new visible owner"
+        );
+        assert!(state.owns_fact(next, now));
+        assert!(!state.owns_fact(next, now + Duration::from_secs(30)));
+        state.withdraw_owner(second.socket);
+        assert!(!state.owns_fact(next, now));
+        assert!(
+            !state.show(next, now),
+            "a late address reply cannot revive a cleanup intent"
+        );
+        let gone = MappingFence {
+            inner: Weak::new(),
+            fact: next,
+        };
+        assert!(
+            !gone.current(),
+            "a reader cannot keep a dropped owner alive"
+        );
+        let old = MappingFence {
+            inner: Weak::new(),
+            fact,
+        };
+        assert_ne!(
+            old, gone,
+            "same tuple with a new scope is not the old fingerprint"
+        );
+        assert_eq!(gone, gone.clone());
     }
 }

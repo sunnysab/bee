@@ -108,9 +108,12 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
     let fence = super::BindingFence {
         reader,
         expected_revision: 11,
+        #[cfg(target_os = "linux")]
+        native: None,
         _synthetic_source: None,
     };
     assert!(fence.current());
+    assert!(fence.same_fact(&fence.clone()));
     assert!(
         !None::<super::BindingFence>
             .as_ref()
@@ -132,9 +135,12 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
     let fresh = super::BindingFence {
         reader: fence.reader.clone(),
         expected_revision: 12,
+        #[cfg(target_os = "linux")]
+        native: None,
         _synthetic_source: None,
     };
     assert!(fresh.current());
+    assert!(!fence.same_fact(&fresh));
     source.send_replace(portmapper::BindingState {
         revision: u64::MAX,
         valid: true,
@@ -143,6 +149,8 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
     let terminal = super::BindingFence {
         reader: fresh.reader.clone(),
         expected_revision: u64::MAX,
+        #[cfg(target_os = "linux")]
+        native: None,
         _synthetic_source: None,
     };
     assert!(!terminal.current());
@@ -158,6 +166,8 @@ fn binding_fence_reader_does_not_keep_a_closed_source_authorized() {
     let fence = super::BindingFence {
         reader,
         expected_revision: 3,
+        #[cfg(target_os = "linux")]
+        native: None,
         _synthetic_source: None,
     };
     assert!(fence.current());
