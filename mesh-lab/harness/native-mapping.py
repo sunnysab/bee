@@ -432,7 +432,7 @@ def run(args):
     binary = Path(artifacts[0]['executable'])
     require(binary.resolve().is_relative_to(build_dir.resolve()), 'artifact outside private target')
     executable, digest = sealed_binary(binary)
-    anchors, gate_read, gate_write, ruleset = [], None, None, None
+    anchors, gate_read, gate_write, ruleset, post = [], None, None, None, None
     try:
         listed = subprocess.check_output([f'/proc/self/fd/{executable}', '--list'], pass_fds=(executable,),
                                          timeout=5, env=env, close_fds=True)
@@ -451,6 +451,8 @@ def run(args):
         ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
         ruleset_path = directory / 'nftables.ruleset'
         ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        post_path = directory / 'nftables-after.ruleset'
+        post = os.open(post_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         setup = f'''set -euo pipefail
 read -r permission <&{gate_read}
 test "$permission" = go
@@ -480,7 +482,11 @@ nft list ruleset > /proc/self/fd/{ruleset}
 printf 'ready\n' >&{ready_write}
 read -r rules_ok <&{verify_read}
 test "$rules_ok" = go
-exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
+set +e
+setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
+payload_status=$?
+nft list ruleset > /proc/self/fd/{post}
+exit "$payload_status"
 '''
         command = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
                    '--mount-proc', '--kill-child=KILL', 'bash', '-c', setup]
@@ -493,17 +499,24 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
             allowance = min(35, clock_check(grant, clock) - 5)
             owned_gate, gate_write = gate_write, None
             code = bounded_process(command, launch_env, out, err, allowance,
-                                   pass_fds=(executable, gate_read, ruleset, verify_read, ready_write),
+                                   pass_fds=(executable, gate_read, ruleset, post, verify_read,
+                                             ready_write),
                                    gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40),
                                    verify=(ruleset_path, verify_write, ready_read, ready_write))
         clock_check(grant, clock, 5)
         check_ruleset(directory / 'nftables.ruleset')
+        # Counters come from the namespace after the payload, so they describe this run.
+        check_ruleset(post_path)
+        counters = [line.strip() for line in post_path.read_text().splitlines()
+                    if 'counter' in line and ' drop' in line]
         output = (directory / 'run.stderr').read_text(errors='replace')
         observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
         write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
                    'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
+                   'nftables_after_sha256': sha(post_path.read_bytes()),
+                   'nftables_drop_counters': counters,
                    'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
                    'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                    'remote_nat_delete_proven': False,
@@ -512,8 +525,9 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
     finally:
         for fd in anchors:
             os.close(fd)
-        if ruleset is not None:
-            os.close(ruleset)
+        for fd in (ruleset, post):
+            if fd is not None:
+                os.close(fd)
         if gate_read is not None:
             os.close(gate_read)
         if gate_write is not None:
