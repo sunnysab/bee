@@ -383,13 +383,13 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
-/// Drops this Node attributed to a datagram from a source it never validated. The forwarded probe
-/// is the only mesh-socket datagram in this fixture, and no mapping or policy failure uses this
-/// code, so the count is attributable to the probe.
-fn unknown_endpoint_drops(node: &Node) -> u64 {
+/// Drops this Node attributed to a mesh datagram from an endpoint its permit does not declare.
+/// The forwarded probe is the only mesh-socket datagram in this fixture and its source is exactly
+/// that undeclared endpoint, so the count is attributable to the probe.
+fn undeclared_source_drops(node: &Node) -> u64 {
     node.stats
         .drop_reasons
-        .get("UNKNOWN_ENDPOINT")
+        .get("NATIVE_ENDPOINT_DENIED")
         .copied()
         .unwrap_or(0)
 }
@@ -679,32 +679,32 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
         );
         let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
-        let unknown_before = unknown_endpoint_drops(&node);
+        let denied_before = undeclared_source_drops(&node);
         observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
         let mut facts = (0usize, 0usize, BTreeSet::new(), None);
         let probe_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < probe_deadline {
             node.poll(wall()?, started.elapsed().as_millis() as u64)?;
             facts = forwarder.facts();
-            if facts.0 >= 1 && unknown_endpoint_drops(&node) > unknown_before {
+            if facts.0 >= 1 && undeclared_source_drops(&node) > denied_before {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         let (external_hits, internal_hits, forward_sources, forward_error) = facts;
         drop(forwarder);
-        let unknown = unknown_endpoint_drops(&node).saturating_sub(unknown_before);
-        // The probe comes from a source this Node never validated, so reaching the socket and being
-        // counted as UNKNOWN_ENDPOINT is the arrival proof; a reply is neither expected nor possible.
+        let denied = undeclared_source_drops(&node).saturating_sub(denied_before);
+        // The probe arrives from the forwarded tuple, which this permit does not declare as an
+        // endpoint, so the per-datagram permit denial is the arrival proof; a reply is impossible.
         if forward_error.is_some()
             || external_hits < 1
             || !forward_sources.contains(&observer_source)
-            || unknown == 0
+            || denied == 0
         {
             return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
         }
         eprintln!(
-            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} unknown_endpoint={unknown} arrived_and_rejected=true"
+            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} undeclared_source={denied} arrived_and_rejected=true"
         );
         node.submit_config(
             ops[4].clone(),
