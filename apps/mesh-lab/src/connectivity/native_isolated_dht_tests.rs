@@ -1102,6 +1102,21 @@ fn owned_native_chain_announce() -> Result<()> {
             thread::sleep(Duration::from_millis(50));
         }
         if !published {
+            let (hints, announce_error, lookup_error) = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map_or((0, "none", "none"), |(_, snapshot)| {
+                    (
+                        snapshot.hints.len(),
+                        snapshot.announce_error.unwrap_or("none"),
+                        snapshot.error.unwrap_or("none"),
+                    )
+                });
+            eprintln!(
+                "native_isolated_chain stage=put-miss hints={hints} announce_error={announce_error} lookup_error={lookup_error} responder_hits={}",
+                hits.load(Ordering::Relaxed)
+            );
             return Err(Error::Invalid("NATIVE_CHAIN_PUT_MISSING"));
         }
         if hits.load(Ordering::Relaxed) == 0 {
