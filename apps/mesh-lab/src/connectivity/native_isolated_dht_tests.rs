@@ -1612,12 +1612,22 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let second = Gateway::start(MappingProtocol::NatPmp, wall + 40, CHAIN_EXTERNAL_B, 4)?;
             let forward_b = Forwarder::start(CHAIN_EXTERNAL_B, MESH, wall + 40)?;
             let change_deadline = Instant::now() + Duration::from_secs(25);
+            let mut last_cycle = Instant::now() - Duration::from_millis(500);
             let walked = super::native_mapping_tests::drive(
                 &runtime,
                 &mut node,
                 started,
                 change_deadline,
                 |node| {
+                    // The worker's next scheduled cycle is a minute away, so ask for one whenever a
+                    // fresh approval exists; the request is bounded and retried, never trusted.
+                    if let Some(worker) = node.discovery.as_ref()
+                        && worker.test_approval().is_some()
+                        && last_cycle.elapsed() >= Duration::from_millis(200)
+                    {
+                        worker.test_cycle();
+                        last_cycle = Instant::now();
+                    }
                     node.port_mapping_observation()
                         .is_some_and(|observed| observed.external == CHAIN_EXTERNAL_B)
                         && stored.lock().unwrap().contains(&CHAIN_EXTERNAL_B)
