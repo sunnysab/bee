@@ -973,7 +973,7 @@ const CHAIN_EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1
 
 /// One protected mapping role plus one isolated DHT role in the same permit.
 #[cfg(feature = "connectivity-mapping")]
-fn chain_permit(ids: &[Identity; 3]) -> Result<HostPermit> {
+fn chain_permit(ids: &[Identity; 3], mesh: SocketAddrV4, source: SocketAddrV4) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
     let network = network_id(&ids[0].public());
     let mapping = build
@@ -1020,8 +1020,8 @@ fn chain_permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             ],
         }],
         allowed_endpoints: vec![
-            endpoint(Host::Local, MESH),
-            endpoint(Host::Local, SOURCE),
+            endpoint(Host::Local, mesh),
+            endpoint(Host::Local, source),
             // The storage node and the only bootstrap are the declared DHT targets.
             endpoint(Host::Work, HOLDER),
             endpoint(Host::Archlinux30, BOOTSTRAP),
@@ -1029,12 +1029,12 @@ fn chain_permit(ids: &[Identity; 3]) -> Result<HostPermit> {
         listeners: vec![
             Listener {
                 protocol: Protocol::Udp,
-                address: MESH.into(),
+                address: mesh.into(),
                 sources: sources(),
             },
             Listener {
                 protocol: Protocol::Udp,
-                address: SOURCE.into(),
+                address: source.into(),
                 sources: sources(),
             },
         ],
@@ -1080,7 +1080,7 @@ fn owned_native_chain_announce() -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids)?;
+    let permit = chain_permit(&ids, MESH, SOURCE)?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
