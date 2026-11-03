@@ -73,7 +73,7 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    required = common | (dht if args.case == 'dht' else mapping)
+    required = common | (dht if manifest.get('case') == 'dht' else mapping)
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])
@@ -321,6 +321,8 @@ def run(args):
             and stat.S_IMODE(directory.stat().st_mode) == 0o700, 'private directory protection')
     manifest_raw = private_bytes(directory / 'source-manifest.json')
     manifest = json.loads(manifest_raw)
+    require(manifest.get('case') in (None, args.case), 'source manifest case')
+    manifest.setdefault('case', args.case)
     source_check(manifest)
     grant_raw = private_bytes(directory / 'authorization.json')
     grant = json.loads(grant_raw)
@@ -446,7 +448,11 @@ nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 5351 ip daddr 11
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883 }} counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
 nft add rule inet meshfixture input counter drop
-nft list ruleset > /proc/self/fd/3
+test -z "$(ip route show default)" || exit 91
+test -z "$(ip -6 route show default)" || exit 92
+nft list ruleset > /proc/self/fd/{ruleset}
+read -r rules_ok <&{verify_read}
+test "$rules_ok" = go
 exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
 '''
         command = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
