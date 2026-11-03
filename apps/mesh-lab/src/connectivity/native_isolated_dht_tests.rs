@@ -1456,6 +1456,15 @@ fn chain_body(degraded: bool) -> Result<()> {
         let mut last_cycle = Instant::now() - Duration::from_millis(500);
         let _ =
             super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                if degraded {
+                    // The storage target never answers, so the first stable refusal is the result.
+                    return node
+                        .discovery
+                        .as_ref()
+                        .and_then(|worker| worker.test_snapshot())
+                        .and_then(|(_, snapshot)| snapshot.announce_error)
+                        .is_some_and(|code| code.starts_with("DHT_PUT_"));
+                }
                 // The worker's first cycle starts before this Node can approve anything and the next
                 // one is sixty seconds away, so ask for extra cycles while an approval exists. The
                 // control channel is bounded, so a refused request is retried instead of trusted.
@@ -1493,6 +1502,9 @@ fn chain_body(degraded: bool) -> Result<()> {
             if !stored.lock().unwrap().is_empty() {
                 return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_STORED"));
             }
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
             degraded_code = Some(announce_error.to_string());
             summary = Some((
                 observation.external,
