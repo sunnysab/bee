@@ -496,6 +496,7 @@ fn store_responder(
     stop: Arc<AtomicBool>,
     hits: &Arc<AtomicUsize>,
     announces: &Arc<AtomicUsize>,
+    online: &Arc<AtomicBool>,
     store: Arc<std::sync::Mutex<Vec<SocketAddrV4>>>,
 ) -> Result<()> {
     const ID: [u8; 20] = [0x5a; 20];
@@ -509,6 +510,10 @@ fn store_responder(
             }
             Err(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_STORE")),
         };
+        if !online.load(Ordering::Relaxed) {
+            // The fault: the node exists but answers nothing until the flag clears.
+            continue;
+        }
         hits.fetch_add(1, Ordering::Relaxed);
         let request = &buffer[..length];
         let Some(tid) = transaction(request) else {
@@ -1163,6 +1168,15 @@ fn owned_native_chain_gateway_change() -> Result<()> {
     chain_body(ChainMode::GatewayChange)
 }
 
+/// Fixed ten-round fault and recovery: the storage target goes silent, then answers again, and every
+/// round has to show the fault and the recovery in the worker's own snapshot.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_recovery() -> Result<()> {
+    chain_body(ChainMode::Recovery)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1170,6 +1184,7 @@ enum ChainMode {
     DhtUnreachable,
     MappingExpiry,
     GatewayChange,
+    Recovery,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1247,13 +1262,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let store_stop = Arc::new(AtomicBool::new(false));
     let store_hits = Arc::new(AtomicUsize::new(0));
     let announces = Arc::new(AtomicUsize::new(0));
+    let store_online = Arc::new(AtomicBool::new(true));
     let store_guard = Responder {
         stop: Arc::clone(&store_stop),
         worker: Some({
-            let (stop, hits, announces, store) = (
+            let (stop, hits, announces, online, store) = (
                 Arc::clone(&store_stop),
                 Arc::clone(&store_hits),
                 Arc::clone(&announces),
+                Arc::clone(&store_online),
                 Arc::clone(&stored),
             );
             thread::spawn(move || {
@@ -1264,7 +1281,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     }
                     return Ok(());
                 }
-                store_responder(store_socket, stop, &hits, &announces, store)
+                store_responder(store_socket, stop, &hits, &announces, &online, store)
             })
         }),
     };
@@ -1361,6 +1378,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut degraded_code: Option<(String, bool)> = None;
     let mut expiry_record: Option<(bool, bool, bool, usize)> = None;
     let mut change_record: Option<(u64, usize, bool)> = None;
+    let mut recovery_record: Option<(usize, usize)> = None;
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1603,6 +1621,82 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::Recovery {
+            let (mut rounds, mut recovered) = (0usize, 0usize);
+            for round in 1..=10 {
+                rounds = round;
+                store_online.store(false, Ordering::Relaxed);
+                let mut cycle_at = Instant::now() - Duration::from_millis(500);
+                let faulted = super::native_mapping_tests::drive(
+                    &runtime,
+                    &mut node,
+                    started,
+                    Instant::now() + Duration::from_secs(3),
+                    |node| {
+                        if let Some(worker) = node.discovery.as_ref()
+                            && worker.test_approval().is_some()
+                            && cycle_at.elapsed() >= Duration::from_millis(150)
+                        {
+                            worker.test_cycle();
+                            cycle_at = Instant::now();
+                        }
+                        node.discovery
+                            .as_ref()
+                            .and_then(|worker| worker.test_snapshot())
+                            .is_some_and(|(_, snapshot)| {
+                                snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY")
+                                    && !snapshot.hints.contains(&observation.external)
+                            })
+                    },
+                );
+                store_online.store(true, Ordering::Relaxed);
+                let mut heal_at = Instant::now() - Duration::from_millis(500);
+                let healed = super::native_mapping_tests::drive(
+                    &runtime,
+                    &mut node,
+                    started,
+                    Instant::now() + Duration::from_secs(4),
+                    |node| {
+                        if let Some(worker) = node.discovery.as_ref()
+                            && worker.test_approval().is_some()
+                            && heal_at.elapsed() >= Duration::from_millis(150)
+                        {
+                            worker.test_cycle();
+                            heal_at = Instant::now();
+                        }
+                        node.discovery
+                            .as_ref()
+                            .and_then(|worker| worker.test_snapshot())
+                            .is_some_and(|(_, snapshot)| {
+                                snapshot.error.is_none()
+                                    && snapshot.hints.contains(&observation.external)
+                            })
+                    },
+                );
+                let ok = faulted.is_ok() && healed.is_ok();
+                eprintln!(
+                    "native_isolated_chain stage=recovery round={round} fault={} recovered={ok}",
+                    faulted.is_ok()
+                );
+                if ok {
+                    recovered += 1;
+                } else {
+                    return Err(Error::Invalid("NATIVE_CHAIN_RECOVERY_ROUND"));
+                }
+            }
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            recovery_record = Some((rounds, recovered));
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::GatewayChange {
             let announces_before = announces.load(Ordering::Relaxed);
@@ -2012,6 +2106,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((rounds, recovered)) = recovery_record {
+        eprintln!(
+            "native_isolated_chain_recovery rounds={rounds} recovered={recovered} \
+             endpoint={external} stored=true rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some((generation, new_announces, old_stored)) = change_record {
         eprintln!(
             "native_isolated_chain_degraded mapping=changed announced_before={CHAIN_EXTERNAL} \
