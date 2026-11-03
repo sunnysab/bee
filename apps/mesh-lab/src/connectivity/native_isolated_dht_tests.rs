@@ -185,10 +185,12 @@ fn responder(
         response.extend_from_slice(b"d1:rd2:id20:");
         // A responder id distinct from every advertised node, so no id/address pair collides.
         response.extend_from_slice(&[0x59; 20]);
+        response.extend_from_slice(format!("5:nodes{}:", nodes.len()).as_bytes());
+        response.extend_from_slice(&nodes);
+        response.extend_from_slice(b"e");
         if vote {
-            // BEP 42 address report: a real node tells the requester how it sees it. The announce
-            // gate refuses an unknown WAN, so the fixture votes the observed source like the
-            // storage node does.
+            // BEP 42 address report: `ip` is a top-level message field, not part of `r`. A real
+            // node tells the requester how it sees it, and the announce gate refuses an unknown WAN.
             response.extend_from_slice(b"2:ip6:");
             if let SocketAddr::V4(source) = peer {
                 response.extend_from_slice(&source.ip().octets());
@@ -197,9 +199,7 @@ fn responder(
                 response.extend_from_slice(&[0; 6]);
             }
         }
-        response.extend_from_slice(format!("5:nodes{}:", nodes.len()).as_bytes());
-        response.extend_from_slice(&nodes);
-        response.extend_from_slice(b"e1:t");
+        response.extend_from_slice(b"1:t");
         response.extend_from_slice(format!("{}:", tid.len()).as_bytes());
         response.extend_from_slice(&tid);
         response.extend_from_slice(b"1:y1:re");
@@ -369,9 +369,6 @@ fn store_responder(
         let mut response = Vec::new();
         response.extend_from_slice(b"d1:rd2:id20:");
         response.extend_from_slice(&ID);
-        response.extend_from_slice(b"2:ip6:");
-        response.extend_from_slice(&source.ip().octets());
-        response.extend_from_slice(&source.port().to_be_bytes());
         response.extend_from_slice(b"5:token4:tokk");
         if kind == "get_peers" {
             let compact: Vec<u8> = values
@@ -386,7 +383,10 @@ fn store_responder(
             response.extend_from_slice(format!("5:values{}:", compact.len()).as_bytes());
             response.extend_from_slice(&compact);
         }
-        response.extend_from_slice(b"5:nodes0:e1:t");
+        response.extend_from_slice(b"5:nodes0:e2:ip6:");
+        response.extend_from_slice(&source.ip().octets());
+        response.extend_from_slice(&source.port().to_be_bytes());
+        response.extend_from_slice(b"1:t");
         response.extend_from_slice(format!("{}:", tid.len()).as_bytes());
         response.extend_from_slice(&tid);
         response.extend_from_slice(b"1:y1:re");
