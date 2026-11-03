@@ -1013,6 +1013,8 @@ fn fixture(seed: bool) -> Result<()> {
 /// The mapped external tuple the chain case announces: same IP as the DHT-observed WAN (the product
 /// requires that match) on a mesh port the ruleset allows.
 const CHAIN_EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47900);
+/// The second external tuple a changed gateway answer hands out.
+const CHAIN_EXTERNAL_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47901);
 /// The querying peer: its own mesh listener and DHT source on the second alias.
 const MESH_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 47819);
 const SOURCE_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6883);
@@ -1152,12 +1154,22 @@ fn owned_native_chain_mapping_expiry() -> Result<()> {
     chain_body(ChainMode::MappingExpiry)
 }
 
+/// Degradation record: the gateway starts answering with a different external port, so the node has
+/// to announce the new tuple instead of keeping the old one.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_gateway_change() -> Result<()> {
+    chain_body(ChainMode::GatewayChange)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
     Full,
     DhtUnreachable,
     MappingExpiry,
+    GatewayChange,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1272,10 +1284,12 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     // gate before it ever runs, so this fixture grants a full minute.
     // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
     // only an unreachable one lets the granted four seconds actually run out.
-    let (service, granted) = if mode == ChainMode::MappingExpiry {
-        (wall + 6, 4)
-    } else {
-        (wall + 60, 60)
+    let (service, granted) = match mode {
+        // A live gateway renews the lease, so only an unreachable one lets it run out.
+        ChainMode::MappingExpiry => (wall + 6, 4),
+        // A short lease makes the client ask again soon enough to see the changed answer.
+        ChainMode::GatewayChange => (wall + 60, 4),
+        _ => (wall + 60, 60),
     };
     let mut gateway = Gateway::start(MappingProtocol::NatPmp, service, CHAIN_EXTERNAL, granted)?;
     let forwarder = Forwarder::start(CHAIN_EXTERNAL, MESH, wall + 60)?;
@@ -1346,6 +1360,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
     let mut degraded_code: Option<(String, bool)> = None;
     let mut expiry_record: Option<(bool, bool, bool, usize)> = None;
+    let mut change_record: Option<(u64, usize, bool)> = None;
+    let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1587,6 +1603,58 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::GatewayChange {
+            let announces_before = announces.load(Ordering::Relaxed);
+            // The first gateway stops; a second one answers with a different external port, and its
+            // own forwarder proves that tuple reaches the same Node socket.
+            gateway.join()?;
+            let second = Gateway::start(MappingProtocol::NatPmp, wall + 40, CHAIN_EXTERNAL_B, 4)?;
+            let forward_b = Forwarder::start(CHAIN_EXTERNAL_B, MESH, wall + 40)?;
+            let change_deadline = Instant::now() + Duration::from_secs(25);
+            let walked = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                change_deadline,
+                |node| {
+                    node.port_mapping_observation()
+                        .is_some_and(|observed| observed.external == CHAIN_EXTERNAL_B)
+                        && stored.lock().unwrap().contains(&CHAIN_EXTERNAL_B)
+                },
+            );
+            let observed = node.port_mapping_observation();
+            let announces_after = announces
+                .load(Ordering::Relaxed)
+                .saturating_sub(announces_before);
+            let switched = observed
+                .as_ref()
+                .is_some_and(|value| value.external == CHAIN_EXTERNAL_B);
+            let generation = observed.as_ref().map_or(0, |value| value.generation);
+            eprintln!(
+                "native_isolated_chain stage=mapping-changed switched={switched} \
+                 generation={generation} new_announces={announces_after}"
+            );
+            if walked.is_err() || !switched || announces_after == 0 {
+                return Err(Error::Invalid("NATIVE_CHAIN_GATEWAY_NOT_CHANGED"));
+            }
+            changed_gateway = Some((second, forward_b));
+            change_record = Some((
+                generation,
+                announces_after,
+                stored.lock().unwrap().contains(&CHAIN_EXTERNAL),
+            ));
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::MappingExpiry {
             let announces_before = announces.load(Ordering::Relaxed);
@@ -1934,6 +2002,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((generation, new_announces, old_stored)) = change_record {
+        eprintln!(
+            "native_isolated_chain_degraded mapping=changed announced_before={CHAIN_EXTERNAL} \
+             announced_after={CHAIN_EXTERNAL_B} generation={generation} \
+             new_announces={new_announces} old_stored={old_stored} rebound=true source={SOURCE}"
+        );
+        drop(changed_gateway);
+        return Ok(());
+    }
     if let Some((observation_gone, approval_gone, stored_before, announces_after)) = expiry_record {
         eprintln!(
             "native_isolated_chain_degraded mapping=expired expired={observation_gone} \
