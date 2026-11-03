@@ -241,7 +241,7 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             os.close(gate)
             gate = None
             if verify is not None:
-                path, handle, ready = verify
+                path, handle, ready, _ = verify
                 # The child pre-creates nothing; wait for its explicit readiness byte so the
                 # ruleset is never read while it is still being written.
                 if not select.select([ready], [], [], 15)[0]:
