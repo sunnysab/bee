@@ -148,6 +148,7 @@ fn responder(
     hits: &Arc<AtomicUsize>,
     holder_id: [u8; 20],
     advertise_undeclared: bool,
+    vote: bool,
 ) -> Result<()> {
     let mut buffer = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
@@ -184,6 +185,18 @@ fn responder(
         response.extend_from_slice(b"d1:rd2:id20:");
         // A responder id distinct from every advertised node, so no id/address pair collides.
         response.extend_from_slice(&[0x59; 20]);
+        if vote {
+            // BEP 42 address report: a real node tells the requester how it sees it. The announce
+            // gate refuses an unknown WAN, so the fixture votes the observed source like the
+            // storage node does.
+            response.extend_from_slice(b"2:ip6:");
+            if let SocketAddr::V4(source) = peer {
+                response.extend_from_slice(&source.ip().octets());
+                response.extend_from_slice(&source.port().to_be_bytes());
+            } else {
+                response.extend_from_slice(&[0; 6]);
+            }
+        }
         response.extend_from_slice(format!("5:nodes{}:", nodes.len()).as_bytes());
         response.extend_from_slice(&nodes);
         response.extend_from_slice(b"e1:t");
@@ -485,7 +498,7 @@ fn fixture(seed: bool) -> Result<()> {
         stop: Arc::clone(&stop),
         worker: Some({
             let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id, true))
+            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id, true, false))
         }),
     };
     // Nothing in this permit declares this address, so it must never receive a datagram.
@@ -896,7 +909,7 @@ fn owned_native_chain_announce() -> Result<()> {
         stop: Arc::clone(&stop),
         worker: Some({
             let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits, store_id, false))
+            thread::spawn(move || responder(responder_socket, stop, &hits, store_id, false, true))
         }),
     };
     let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL)?;
@@ -1104,7 +1117,7 @@ fn owned_native_chain_announce() -> Result<()> {
     eprintln!(
         "native_isolated_chain put=true endpoint_from_observation=true announced={external} \
          forwarded={forwarded} responder_hits={responder_hits} dht_source={SOURCE} \
-         mapping_generation={generation} rebound=true"
+         mapping_generation={generation} rebound=true source={SOURCE}"
     );
     Ok(())
 }
