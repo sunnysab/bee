@@ -387,7 +387,7 @@ fn fixture_reply(
     if kind == "get_peers" {
         response.extend_from_slice(b"5:token4:tokk");
     }
-    if kind == "get_peers" {
+    if kind == "get_peers" && !values.is_empty() {
         let compact: Vec<u8> = values
             .iter()
             .flat_map(|peer| {
@@ -412,7 +412,9 @@ fn fixture_reply(
         response.extend_from_slice(id);
         response.extend_from_slice(&self_addr.ip().octets());
         response.extend_from_slice(&self_addr.port().to_be_bytes());
-    } else if kind == "get_peers" {
+    } else if kind == "get_peers" && values.is_empty() {
+        // BEP 5 answer either peers or nodes, never both: a client that sees `values` expects the
+        // lookup result there and drops a reply that also carries an empty node list.
         response.extend_from_slice(b"5:nodes0:");
     }
     response.extend_from_slice(b"e2:ip6:");
@@ -431,6 +433,18 @@ fn fixture_reply_uses_real_key_lengths() {
     let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
     let reply = fixture_reply(&[0x5a; 20], b"ab", "get_peers", &[peer], ip, ip);
     let find = fixture_reply(&[0x5a; 20], b"cd", "find_node", &[], ip, peer);
+    let empty = fixture_reply(&[0x5a; 20], b"ef", "get_peers", &[], ip, ip);
+    assert!(
+        !reply.windows(7).any(|window| window == b"5:nodes"),
+        "a lookup answer with peers must not also carry a node list"
+    );
+    assert!(
+        empty.windows(7).any(|window| window == b"5:nodes")
+    );
+    assert!(
+        !empty.windows(7).any(|window| window == b"6:values"),
+        "an answer with no peers must not carry an empty value list"
+    );
     assert!(
         find.windows(9).any(|w| w == b"5:nodes26"),
         "find_node must name a node so a client can bootstrap"
@@ -440,7 +454,6 @@ fn fixture_reply_uses_real_key_lengths() {
         b"2:id",
         b"5:token",
         b"6:values",
-        b"5:nodes",
         b"2:ip",
         b"1:t",
         b"1:y",
