@@ -268,8 +268,9 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     let key = protected_key(&scratch, network)?;
     let announced = SocketAddrV4::new(*HOLDER.ip(), 47819);
     // Seed through a client that bootstraps the holder directly: the lab backend scope does not
-    // permit 11.0.0.x, and the record only has to exist for the lookup under test.
-    let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 47_901), &[HOLDER])?;
+    // permit 11.0.0.x, and the record only has to exist for the lookup under test. The source port
+    // must stay in the declared DHT set, otherwise the installed egress rules drop the seed leg.
+    let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
     let mut seeded = false;
     for _ in 0..60 {
         #[allow(deprecated)]
