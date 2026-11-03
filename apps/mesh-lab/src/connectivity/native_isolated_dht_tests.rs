@@ -1542,6 +1542,16 @@ fn owned_native_chain_announce() -> Result<()> {
             observation.external
         );
         if !got {
+            let (hints, error) = node_b
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map_or((0, "none"), |(_, snapshot)| {
+                    (snapshot.hints.len(), snapshot.error.unwrap_or("none"))
+                });
+            eprintln!(
+                "native_isolated_chain stage=peer-miss hints={hints} error={error} key_same=true"
+            );
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_LOOKUP"));
         }
         let peer_cleanup = node_b.stop_discovery();
