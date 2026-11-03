@@ -6,7 +6,7 @@
 //! services. Keys are handed in by the caller and are never logged; no peer, path or scheduling
 //! state is kept here.
 use crate::native::dht::IoStatus;
-use mainline::{Dht, Id, RequestError};
+use mainline::{Dht, Id, PutError, PutQueryError, RequestError};
 pub(super) use mesh_core::native::public_dht_target as public_target;
 use mesh_core::{Error, Result, transport::NetScope};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -514,7 +514,16 @@ fn request_error(error: RequestError) -> Error {
         RequestError::Busy => Error::Invalid("DHT_BUSY"),
         RequestError::Closed => Error::Invalid("DHT_CLOSED"),
         RequestError::Cancelled => Error::Invalid("DHT_CANCELLED"),
-        RequestError::Query(_) => Error::Invalid("DHT_QUERY_FAILED"),
+        // The put taxonomy is what makes a failed announcement diagnosable: a missing close node,
+        // a peer error response and a timeout need different fixes.
+        RequestError::Query(error) => Error::Invalid(match error {
+            PutError::Query(PutQueryError::NoClosestNodes) => "DHT_PUT_NO_CLOSEST",
+            PutError::Query(PutQueryError::ErrorResponse(_)) => "DHT_PUT_ERROR_RESPONSE",
+            PutError::Query(PutQueryError::Timeout) => "DHT_PUT_TIMEOUT",
+            PutError::Query(PutQueryError::Busy) => "DHT_PUT_BUSY",
+            PutError::Query(PutQueryError::Cancelled) => "DHT_PUT_CANCELLED",
+            PutError::Concurrency(_) => "DHT_PUT_CONCURRENCY",
+        }),
     }
 }
 
