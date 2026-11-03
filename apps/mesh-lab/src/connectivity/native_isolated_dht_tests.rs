@@ -1315,7 +1315,7 @@ fn chain_body(degraded: bool) -> Result<()> {
     )?;
 
     let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
-    let mut degraded_code: Option<String> = None;
+    let mut degraded_code: Option<(String, bool)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1496,16 +1496,24 @@ fn chain_body(degraded: bool) -> Result<()> {
             eprintln!(
                 "native_isolated_chain stage=degraded announce_error={announce_error} lookup_error={lookup_error} stored=false"
             );
-            if !announce_error.starts_with("DHT_PUT_") {
+            // Two honest shapes: either the lookup finds nothing and no announce is even
+            // attempted, or the guarded PUT itself refuses with its own stable code. Anything else
+            // (a silent success, a generic folding) is a failure of this case.
+            let code = if announce_error.starts_with("DHT_PUT_") {
+                announce_error
+            } else if announce_error == "none" && lookup_error == "DISCOVERY_LOOKUP_EMPTY" {
+                lookup_error
+            } else {
                 return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_CODE"));
-            }
+            };
             if !stored.lock().unwrap().is_empty() {
                 return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_STORED"));
             }
+            let announced = announce_error.starts_with("DHT_PUT_");
             let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
             let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
             let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
-            degraded_code = Some(announce_error.to_string());
+            degraded_code = Some((code.to_string(), announced));
             summary = Some((
                 observation.external,
                 0,
@@ -1830,11 +1838,11 @@ fn chain_body(degraded: bool) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
-    if let Some(code) = degraded_code {
+    if let Some((code, announced)) = degraded_code {
         eprintln!(
-            "native_isolated_chain_degraded dht=unreachable code={code} announced={external} \
-             forwarded={forwarded} responder_hits={responder_hits} stored=false rebound=true \
-             source={SOURCE}"
+            "native_isolated_chain_degraded dht=unreachable code={code} announced={announced} \
+             endpoint={external} forwarded={forwarded} responder_hits={responder_hits} \
+             stored=false rebound=true source={SOURCE}"
         );
         return Ok(());
     }

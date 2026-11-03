@@ -39,8 +39,9 @@ SUMMARIES = {
         re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(
-        r'^native_isolated_chain_degraded dht=unreachable code=DHT_PUT_[A-Z0-9_]+ .*stored=false '
-        r'.*rebound=true ',
+        r'^native_isolated_chain_degraded dht=unreachable '
+        r'code=(?:DHT_PUT_[A-Z0-9_]+|DISCOVERY_LOOKUP_EMPTY) announced=(?:true|false) '
+        r'.*stored=false .*rebound=true ',
         re.MULTILINE),
 }
 DEFAULT_SUMMARY = re.compile(
