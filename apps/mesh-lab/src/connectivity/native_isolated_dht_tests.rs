@@ -329,6 +329,7 @@ fn fixture_reply(
     kind: &str,
     values: &[SocketAddrV4],
     ip: SocketAddrV4,
+    self_addr: SocketAddrV4,
 ) -> Vec<u8> {
     let mut response = Vec::new();
     response.extend_from_slice(b"d1:rd2:id20:");
@@ -351,7 +352,14 @@ fn fixture_reply(
         response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
         response.extend_from_slice(&compact);
     }
-    if kind == "find_node" || kind == "get_peers" {
+    if kind == "find_node" {
+        // A real node answers with nodes it knows; the client only bootstraps when it learns one,
+        // so this fixture server names itself.
+        response.extend_from_slice(b"5:nodes26:");
+        response.extend_from_slice(id);
+        response.extend_from_slice(&self_addr.ip().octets());
+        response.extend_from_slice(&self_addr.port().to_be_bytes());
+    } else if kind == "get_peers" {
         response.extend_from_slice(b"5:nodes0:");
     }
     response.extend_from_slice(b"e2:ip6:");
@@ -368,7 +376,12 @@ fn fixture_reply(
 fn fixture_reply_uses_real_key_lengths() {
     let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
     let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
-    let reply = fixture_reply(&[0x5a; 20], b"ab", "get_peers", &[peer], ip);
+    let reply = fixture_reply(&[0x5a; 20], b"ab", "get_peers", &[peer], ip, ip);
+    let find = fixture_reply(&[0x5a; 20], b"cd", "find_node", &[], ip, peer);
+    assert!(
+        find.windows(9).any(|w| w == b"5:nodes26"),
+        "find_node must name a node so a client can bootstrap"
+    );
     for key in [
         b"1:r".as_slice(),
         b"2:id",
@@ -435,7 +448,11 @@ fn store_responder(
             }
         }
         let values = store.lock().unwrap().clone();
-        let response = fixture_reply(&ID, &tid, kind, &values, source);
+        let self_addr = match socket.local_addr()? {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_STORE")),
+        };
+        let response = fixture_reply(&ID, &tid, kind, &values, source, self_addr);
         socket
             .send_to(&response, peer)
             .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_STORE"))?;
@@ -1275,14 +1292,13 @@ fn owned_native_chain_announce() -> Result<()> {
                 found
             });
         eprintln!("native_isolated_chain stage=put-forced forced={forced}");
-        // The fixture store's own record is the PUT proof: it only holds what a real announce_peer
-        // told it. The separate client read-back is logged, not required, because this fixture's
-        // bootstrap reply does not satisfy mainline's client bootstrap yet.
+        // Both proofs must hold: the store's own record (what a real announce_peer told it) and an
+        // independent client that reads the same tuple back over the same fixture server.
         let stored_ok = stored.lock().unwrap().contains(&observation.external);
         eprintln!(
             "native_isolated_chain stage=put-check stored={stored_ok} client_read={published}"
         );
-        if !stored_ok {
+        if !stored_ok || !published {
             let (hints, announce_error, lookup_error) = node
                 .discovery
                 .as_ref()
