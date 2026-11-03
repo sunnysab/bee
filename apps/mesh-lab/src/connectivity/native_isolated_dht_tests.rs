@@ -380,7 +380,7 @@ fn store_responder(
                         .chain(peer.port().to_be_bytes())
                 })
                 .collect();
-            response.extend_from_slice(format!("5:values{}:", compact.len()).as_bytes());
+            response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
             response.extend_from_slice(&compact);
         }
         response.extend_from_slice(b"5:nodes0:e2:ip6:");
