@@ -3,7 +3,9 @@
 //! The caller must independently establish the protected provenance of `authority`.
 //! Metadata is not a capability, and this module does not grant Mesh membership.
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+#[cfg(feature = "isolated-kernel-fixture")]
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -611,19 +613,29 @@ impl NativePermit {
         fixture: Fixture,
         isolated_dht: Vec<SocketAddrV4>,
     ) -> Result<Self> {
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
-        let topology = Topology::isolated_for(&spec, !isolated_dht.is_empty());
-        Self::mint(
-            spec,
-            authority,
-            topology,
-            Some(fixture),
-            wall,
-            Instant::now(),
-            isolated_dht,
-        )
+        // The isolated topologies only exist with the fixture feature, and a build without it must
+        // still compile: an isolated authorization is unsupported rather than a compile error.
+        #[cfg(not(feature = "isolated-kernel-fixture"))]
+        {
+            let _ = (spec, authority, fixture, isolated_dht);
+            Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"))
+        }
+        #[cfg(feature = "isolated-kernel-fixture")]
+        {
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+            let topology = Topology::isolated_for(&spec, !isolated_dht.is_empty());
+            Self::mint(
+                spec,
+                authority,
+                topology,
+                Some(fixture),
+                wall,
+                Instant::now(),
+                isolated_dht,
+            )
+        }
     }
     fn authorize_at(spec: Spec, authority: &Spec, wall: Duration, tick: Instant) -> Result<Self> {
         Self::mint(
