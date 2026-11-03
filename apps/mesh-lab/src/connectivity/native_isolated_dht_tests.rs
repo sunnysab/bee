@@ -323,6 +323,35 @@ fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
 /// instead of waiting out a real network query.
 /// One KRPC reply from a fixture DHT server. Key names carry their real byte lengths, and the
 /// self-check below reads them back so a typo like `5:values` cannot ship again.
+/// Ask the fixture store for the key over one KRPC exchange and return the peers it serves. This
+/// reads what the fixture actually stored, so a client library's bootstrap details cannot hide it.
+fn store_read(store: SocketAddrV4, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(*store.ip(), 6_883))?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut request = Vec::new();
+    request.extend_from_slice(b"d1:ad2:id20:");
+    request.extend_from_slice(&[0x59; 20]);
+    request.extend_from_slice(b"9:info_hash20:");
+    request.extend_from_slice(&key);
+    request.extend_from_slice(b"e1:q9:get_peers1:t2:zz1:y1:qe");
+    socket.send_to(&request, SocketAddr::V4(store))?;
+    let mut buffer = [0u8; 2048];
+    let (length, _) = socket.recv_from(&mut buffer)?;
+    let reply = &buffer[..length];
+    let start = reply
+        .windows(9)
+        .position(|w| w == b"6:values6:")
+        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?
+        + 9;
+    let Some(compact) = reply.get(start..start + 6) else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![SocketAddrV4::new(
+        Ipv4Addr::new(compact[0], compact[1], compact[2], compact[3]),
+        u16::from_be_bytes([compact[4], compact[5]]),
+    )])
+}
+
 fn fixture_reply(
     id: &[u8; 20],
     tid: &[u8],
@@ -1265,8 +1294,9 @@ fn owned_native_chain_announce() -> Result<()> {
             runtime.handle(),
         )?;
         eprintln!("native_isolated_chain stage=put");
-        // Read the record back from the storage node with a separate client: this is the PUT proof.
-        let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
+        // Read the record back from the store itself; the native GET path is covered by the lookup
+        // cases and by stage 3, not by a second client library bootstrap here.
+        let read_key = key;
         let mut published = false;
         let mut forced = 0usize;
         let mut last_cycle = Instant::now() - Duration::from_millis(500);
@@ -1283,11 +1313,8 @@ fn owned_native_chain_announce() -> Result<()> {
                     last_cycle = Instant::now();
                     forced += 1;
                 }
-                #[allow(deprecated)]
-                let answer = reader.try_get_peers(mainline::Id::from(key));
-                let found = answer.is_ok_and(|(batches, _)| {
-                    batches.flatten().any(|peer| peer == observation.external)
-                });
+                let found = store_read(HOLDER, read_key)
+                    .is_ok_and(|peers| peers.contains(&observation.external));
                 published |= found;
                 found
             });
