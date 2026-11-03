@@ -2126,11 +2126,17 @@ pub(crate) mod tests {
             bad["gateway_mapping"][field] = replacement;
             assert!(decode(&bad).is_err(), "build {field}");
         }
-        for role in ["public_dht", "discovery_peers"] {
-            let mut bad = document.clone();
-            bad[role] = json!(true);
-            assert!(decode(&bad).is_err());
-        }
+        // The grant may carry the dynamic-peer role next to a mapping (a fixture needs both, in
+        // different specs), but it may never carry the public role.
+        let mut peers = document.clone();
+        peers["discovery_peers"] = json!(true);
+        assert!(
+            decode(&peers).is_ok(),
+            "a grant may pair a mapping with the peer role"
+        );
+        let mut public = document.clone();
+        public["public_dht"] = json!(true);
+        assert!(decode(&public).is_err());
         let changes: &[fn(&mut Spec)] = &[
             |s| s.gateway_mapping.as_mut().unwrap().protocols.clear(),
             |s| {
