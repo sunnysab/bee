@@ -420,7 +420,9 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         eprintln!("native_isolated_dht stage=discovery");
         node.enable_discovery(
             crate::connectivity::discovery::Config {
-                secret: scratch.0.join("discovery-secret"),
+                // The same protected record `protected_key` created holds the key the seeded
+                // record was stored under; a second path would derive a different key.
+                secret: scratch.record(),
                 seeds: vec![],
                 // Only the responder: reaching the record proves one iterative hop.
                 bootstrap: vec![BOOTSTRAP],
@@ -452,6 +454,18 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
             thread::sleep(Duration::from_millis(5));
         }
         if !found {
+            let (hints, error) = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map_or((0, "none"), |(_, snapshot)| {
+                    (snapshot.hints.len(), snapshot.error.unwrap_or("none"))
+                });
+            eprintln!(
+                "native_isolated_dht stage=miss responder_hits={} hints={} error={error}",
+                hits.load(Ordering::Relaxed),
+                hints
+            );
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_NO_RECORD"));
         }
         // The holder is not a bootstrap, so the responder must have been queried first.
