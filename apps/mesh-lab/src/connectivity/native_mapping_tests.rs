@@ -70,20 +70,24 @@ fn socket_cookie(socket: &UdpSocket) -> Result<u64> {
 }
 
 #[derive(Default)]
-struct WireFacts {
-    maps: usize,
-    deletes: usize,
-    map_queries: usize,
-    sources: BTreeSet<SocketAddr>,
-    error: Option<&'static str>,
+pub(super) struct WireFacts {
+    pub(super) maps: usize,
+    pub(super) deletes: usize,
+    pub(super) map_queries: usize,
+    pub(super) sources: BTreeSet<SocketAddr>,
+    pub(super) error: Option<&'static str>,
 }
-struct Gateway {
+pub(super) struct Gateway {
     stop: Arc<AtomicBool>,
-    facts: Arc<Mutex<WireFacts>>,
+    pub(super) facts: Arc<Mutex<WireFacts>>,
     task: Option<JoinHandle<()>>,
 }
 impl Gateway {
-    fn start(protocol: MappingProtocol, expires: u64) -> Result<Self> {
+    pub(super) fn start(
+        protocol: MappingProtocol,
+        expires: u64,
+        external: SocketAddrV4,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(GATEWAY)?;
         socket.set_read_timeout(Some(Duration::from_millis(20)))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -122,7 +126,7 @@ impl Gateway {
                             let mut bytes = vec![0u8; 12];
                             bytes[1] = 128;
                             bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
-                            bytes[8..12].copy_from_slice(&EXTERNAL.ip().octets());
+                            bytes[8..12].copy_from_slice(&external.ip().octets());
                             if mapped.contains(&peer) {
                                 recorded.lock().unwrap().map_queries += 1;
                             }
@@ -147,7 +151,7 @@ impl Gateway {
                                 bytes[1] = 129;
                                 bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
                                 bytes[8..10].copy_from_slice(&MESH.port().to_be_bytes());
-                                bytes[10..12].copy_from_slice(&EXTERNAL.port().to_be_bytes());
+                                bytes[10..12].copy_from_slice(&external.port().to_be_bytes());
                                 bytes[12..16].copy_from_slice(&lifetime.min(6).to_be_bytes());
                                 Some(bytes)
                             }
@@ -191,9 +195,9 @@ impl Gateway {
                                 bytes[4..8].copy_from_slice(&lifetime.min(6).to_be_bytes());
                                 bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
                                 bytes[24..44].copy_from_slice(&buffer[24..44]);
-                                bytes[42..44].copy_from_slice(&EXTERNAL.port().to_be_bytes());
+                                bytes[42..44].copy_from_slice(&external.port().to_be_bytes());
                                 bytes[54..56].copy_from_slice(&[255, 255]);
-                                bytes[56..60].copy_from_slice(&EXTERNAL.ip().octets());
+                                bytes[56..60].copy_from_slice(&external.ip().octets());
                                 Some(bytes)
                             }
                         }
@@ -222,7 +226,7 @@ impl Gateway {
             task: Some(task),
         })
     }
-    fn join(&mut self) -> Result<()> {
+    pub(super) fn join(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(task) = self.task.take() {
             task.join()
@@ -610,7 +614,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         at,
         0,
     )?;
-    let mut gateway = Gateway::start(protocol, expires)?;
+    let mut gateway = Gateway::start(protocol, expires, EXTERNAL)?;
     let scenario = (|| -> Result<(u64, u64, u64)> {
         node.enable_management(
             crate::management::Config {

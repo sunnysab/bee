@@ -23,12 +23,17 @@ CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
 CASES['dht-empty'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                       'owned_native_isolated_dht_empty')
-ISOLATED = {'dht', 'dht-empty'}
+CASES['chain'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                  'owned_native_chain_announce')
+ISOLATED = {'dht', 'dht-empty', 'chain'}
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
     'dht-empty': re.compile(r'^native_isolated_dht empty=true .*undeclared_hits=0 .*rebound=true ',
                             re.MULTILINE),
+    'chain': re.compile(
+        r'^native_isolated_chain put=true endpoint_from_observation=true .*rebound=true ',
+        re.MULTILINE),
 }
 DEFAULT_SUMMARY = re.compile(
     r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', re.MULTILINE)
@@ -85,7 +90,12 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    required = common | (dht if manifest.get('case') in ISOLATED else mapping)
+    if manifest.get('case') == 'chain':
+        required = common | mapping | dht
+    elif manifest.get('case') in ISOLATED:
+        required = common | dht
+    else:
+        required = common | mapping
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])
@@ -399,7 +409,15 @@ def run(args):
     require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
-    if args.case in ISOLATED:
+    if args.case == 'chain':
+        # One grant enables both roles: the mapping legs and the isolated DHT targets.
+        require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
+                and grant['gateway_mapping'] == {'gateway': '11.0.0.3',
+                                                 'mesh': '11.0.0.1:47817',
+                                                 'protocols': ['nat-pmp'],
+                                                 'upnp_http_ports': []}
+                and not grant['public_dht'] and not grant['discovery_peers'], 'chain grant')
+    elif args.case in ISOLATED:
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] is None
                 and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
@@ -585,7 +603,7 @@ exit "$payload_status"
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty'}, 'cases')
+    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')

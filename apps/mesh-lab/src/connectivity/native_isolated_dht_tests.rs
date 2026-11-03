@@ -25,7 +25,8 @@ use mesh_core::{
     management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy},
     membership::{Ticket, TicketClaims},
     native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Protocol, Source, Spec,
+        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
+        Source, Spec,
     },
 };
 use std::{
@@ -146,6 +147,7 @@ fn responder(
     stop: Arc<AtomicBool>,
     hits: &Arc<AtomicUsize>,
     holder_id: [u8; 20],
+    advertise_undeclared: bool,
 ) -> Result<()> {
     let mut buffer = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
@@ -169,7 +171,11 @@ fn responder(
         let mut nodes = Vec::new();
         // The holder is advertised with the id it really uses, so its own replies match the node
         // the client learned here; the undeclared node is never contacted.
-        for (id, address) in [(holder_id, HOLDER), ([0x5b; 20], UNDECLARED)] {
+        let mut advertised = vec![(holder_id, HOLDER)];
+        if advertise_undeclared {
+            advertised.push(([0x5b; 20], UNDECLARED));
+        }
+        for (id, address) in advertised {
             nodes.extend_from_slice(&id);
             nodes.extend_from_slice(&address.ip().octets());
             nodes.extend_from_slice(&address.port().to_be_bytes());
@@ -479,7 +485,7 @@ fn fixture(seed: bool) -> Result<()> {
         stop: Arc::clone(&stop),
         worker: Some({
             let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id))
+            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id, true))
         }),
     };
     // Nothing in this permit declares this address, so it must never receive a datagram.
@@ -741,5 +747,364 @@ fn fixture(seed: bool) -> Result<()> {
     UdpSocket::bind(SocketAddr::V4(SOURCE))
         .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))
         .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_REBIND"))?;
+    Ok(())
+}
+
+/// The mapped external tuple the chain case announces: same IP as the DHT-observed WAN (the product
+/// requires that match) on a mesh port the ruleset allows.
+const CHAIN_EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47900);
+
+/// One protected mapping role plus one isolated DHT role in the same permit.
+#[cfg(feature = "connectivity-mapping")]
+fn chain_permit(ids: &[Identity; 3]) -> Result<HostPermit> {
+    let build = fixture_build_authority()?;
+    let network = network_id(&ids[0].public());
+    let mapping = build
+        .gateway_mapping
+        .clone()
+        .ok_or(Error::Invalid("NATIVE_CHAIN_ROLE"))?;
+    let host = |host, key: [u8; 32]| HostBinding {
+        host,
+        public_key: key,
+        group: Group::Local,
+    };
+    let endpoint = |host, address: SocketAddrV4| Endpoint {
+        host,
+        protocol: Protocol::Udp,
+        address: address.into(),
+    };
+    let sources = || {
+        ["11.0.0.1", "11.0.0.2", "11.0.0.3"]
+            .into_iter()
+            .map(|network| Source {
+                network: network.parse().unwrap(),
+                prefix: 32,
+            })
+            .collect::<Vec<_>>()
+    };
+    let spec = Spec {
+        network_id: network,
+        local_node_id: ids[0].id(),
+        pins: build.pins.clone(),
+        created_at: build.created_at,
+        expires_at: build.expires_at,
+        hosts: vec![
+            host(Host::Local, ids[0].public()),
+            host(Host::Work, ids[1].public()),
+            host(Host::Archlinux30, ids[2].public()),
+        ],
+        interfaces: vec![Interface {
+            name: "lo".into(),
+            index: 1,
+            addresses: vec![
+                "11.0.0.1".parse().unwrap(),
+                "11.0.0.2".parse().unwrap(),
+                "11.0.0.3".parse().unwrap(),
+            ],
+        }],
+        allowed_endpoints: vec![
+            endpoint(Host::Local, MESH),
+            endpoint(Host::Local, SOURCE),
+            // The storage node and the only bootstrap are the declared DHT targets.
+            endpoint(Host::Work, HOLDER),
+            endpoint(Host::Archlinux30, BOOTSTRAP),
+        ],
+        listeners: vec![
+            Listener {
+                protocol: Protocol::Udp,
+                address: MESH.into(),
+                sources: sources(),
+            },
+            Listener {
+                protocol: Protocol::Udp,
+                address: SOURCE.into(),
+                sources: sources(),
+            },
+        ],
+        limits: Limits {
+            max_connections: 8,
+            max_bytes_per_second: 1_048_576,
+            control_objects_per_second: 32,
+        },
+        cleanup_id: build.cleanup_id,
+        public_dht: false,
+        discovery_peers: false,
+        gateway_mapping: Some(mapping),
+    };
+    HostPermit::isolated_fixture(
+        spec.clone(),
+        &spec,
+        anchor("BEE_NATIVE_HOST_USERNS")?,
+        anchor("BEE_NATIVE_HOST_NETNS")?,
+    )
+}
+
+/// Gate C stage 2: the announced endpoint comes from a real mapping observation and really reaches
+/// the isolated DHT, without the case ever choosing the address itself.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_announce() -> Result<()> {
+    use super::native_mapping_tests::{Forwarder, Gateway};
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(14);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let ids = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let network = network_id(&ids[0].public());
+    let local = ids[0].id();
+    let subject = ids[0].public();
+    let permit = chain_permit(&ids)?;
+    let [identity, _second, _third] = ids;
+    let authority = Identity::generate()?;
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("NATIVE_CHAIN_CLOCK"))?
+        .as_secs();
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network,
+            subject,
+            revision: 1,
+            not_before: wall - 1,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+    // The protected record holds the key the Node announces and the read-back queries.
+    let key = protected_key(&scratch, network)?;
+
+    // A real DHT node stores the record; the bootstrap only points at it.
+    let store = actor(HOLDER, &[])?;
+    #[allow(deprecated)]
+    let store_id = *store.info().id().as_bytes();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
+    responder_socket.set_nonblocking(true)?;
+    let guard = Responder {
+        stop: Arc::clone(&stop),
+        worker: Some({
+            let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
+            thread::spawn(move || responder(responder_socket, stop, &hits, store_id, false))
+        }),
+    };
+    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL)?;
+    let forwarder = Forwarder::start(CHAIN_EXTERNAL, MESH, wall + 60)?;
+    let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
+    let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
+
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let actions = [
+        Action::AddMember(AddMember {
+            node: local,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: local,
+            mapping_allow: true,
+            dht_allow: DhtMode::Announce,
+        }),
+    ];
+    let ops = actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| {
+            Op::signed(
+                &root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: index as u64 + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut node = Node::bind_native_member(
+        identity,
+        crate::enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("sequence"),
+        },
+        &[SocketAddr::V4(MESH)],
+        crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+            ..Default::default()
+        },
+        permit.clone(),
+        wall,
+        0,
+    )?;
+
+    let mut summary: Option<(SocketAddrV4, usize, usize, u64)> = None;
+    let result = (|| -> Result<()> {
+        node.enable_management(
+            crate::management::Config {
+                state_file: scratch.0.join("management"),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            Some(root),
+            wall,
+            0,
+        )?;
+        for (index, op) in ops.into_iter().enumerate() {
+            node.submit_config(op, wall, 0)?;
+            let commit = Instant::now() + Duration::from_secs(3);
+            while !node.management_ready()
+                || node
+                    .management_state()
+                    .is_none_or(|state| state.head().0 != index as u64 + 1)
+            {
+                if Instant::now() > commit {
+                    return Err(Error::Invalid("NATIVE_CHAIN_COMMIT"));
+                }
+                node.poll(wall, started.elapsed().as_millis() as u64)?;
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        node.enable_port_mapping(
+            portmapper::GatewayBinding {
+                local_addr: *MESH.ip(),
+                gateway_addr: *BOOTSTRAP.ip(),
+                interface: "lo".into(),
+            },
+            runtime.handle(),
+        )?;
+        let mut observation = None;
+        let mapping_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < mapping_deadline {
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            if let Some(observed) = node.port_mapping_observation() {
+                observation = Some(observed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let observation = observation.ok_or(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"))?;
+        // The endpoint is taken from the observation, never chosen by the case.
+        if observation.external != CHAIN_EXTERNAL || observation.local != MESH {
+            return Err(Error::Invalid("NATIVE_CHAIN_OBSERVATION"));
+        }
+        // An independent observer confirms the mapped tuple forwards to this Node's own socket.
+        let denied_before = node
+            .stats
+            .drop_reasons
+            .get("NATIVE_ENDPOINT_DENIED")
+            .copied()
+            .unwrap_or(0);
+        observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
+        let probe_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < probe_deadline {
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            let denied = node
+                .stats
+                .drop_reasons
+                .get("NATIVE_ENDPOINT_DENIED")
+                .copied()
+                .unwrap_or(0);
+            if denied > denied_before && forwarder.facts().0 >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (forwarded, _returned, sources, forward_error) = forwarder.facts();
+        let denied = node
+            .stats
+            .drop_reasons
+            .get("NATIVE_ENDPOINT_DENIED")
+            .copied()
+            .unwrap_or(0);
+        if forward_error.is_some() || forwarded < 1 || !sources.contains(&observer_source) {
+            return Err(Error::Invalid("NATIVE_CHAIN_FORWARD"));
+        }
+        if denied <= denied_before {
+            return Err(Error::Invalid("NATIVE_CHAIN_PROBE_NOT_DELIVERED"));
+        }
+        node.enable_discovery(
+            crate::connectivity::discovery::Config {
+                secret: scratch.record(),
+                seeds: vec![],
+                bootstrap: vec![BOOTSTRAP],
+                bootstrap_names: vec![],
+                announce: true,
+                // A mapping answer is not a reachability proof; the announcement is explicitly
+                // unverified while the observer above proves the tuple forwards.
+                allow_unverified_announce: true,
+            },
+            runtime.handle(),
+        )?;
+        // Read the record back from the storage node with a separate client: this is the PUT proof.
+        let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
+        let mut published = false;
+        while Instant::now() < deadline {
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            #[allow(deprecated)]
+            let answer = reader.try_get_peers(mainline::Id::from(key));
+            if let Ok((batches, _)) = answer
+                && batches.flatten().any(|peer| peer == observation.external)
+            {
+                published = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !published {
+            return Err(Error::Invalid("NATIVE_CHAIN_PUT_MISSING"));
+        }
+        if hits.load(Ordering::Relaxed) == 0 {
+            return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        summary = Some((
+            observation.external,
+            forwarded,
+            hits.load(Ordering::Relaxed),
+            observation.generation,
+        ));
+        Ok(())
+    })();
+    let cleanup = node.disable_port_mapping();
+    let stopped = runtime.block_on(cleanup);
+    let discovery_cleanup = node.stop_discovery();
+    let discovery_stopped = runtime.block_on(discovery_cleanup.wait());
+    drop(node);
+    drop(observer);
+    drop(forwarder);
+    drop(guard);
+    drop(store);
+    result?;
+    stopped?;
+    discovery_stopped?;
+    UdpSocket::bind(SocketAddr::V4(SOURCE))
+        .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))
+        .map_err(|_| Error::Invalid("NATIVE_CHAIN_REBIND"))?;
+    let (external, forwarded, responder_hits, generation) =
+        summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
+    gateway.join()?;
+    eprintln!(
+        "native_isolated_chain put=true endpoint_from_observation=true announced={external} \
+         forwarded={forwarded} responder_hits={responder_hits} dht_source={SOURCE} \
+         mapping_generation={generation} rebound=true"
+    );
     Ok(())
 }
