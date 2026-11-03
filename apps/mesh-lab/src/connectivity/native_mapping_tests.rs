@@ -237,6 +237,152 @@ impl Drop for Gateway {
     }
 }
 
+/// Facts the chain fixture reads after the observer and the querying node used the mapped tuple.
+#[derive(Default)]
+pub(super) struct ForwardFacts {
+    /// Datagrams that arrived on the external tuple from a peer.
+    pub(super) external: usize,
+    /// Datagrams the internal tuple sent back through the mapping.
+    pub(super) internal: usize,
+    /// External peers that used the mapping, in arrival order.
+    pub(super) sources: BTreeSet<SocketAddr>,
+    pub(super) error: Option<&'static str>,
+}
+
+/// A one-peer-at-a-time NAT relay so a mapped external tuple really reaches the internal socket.
+///
+/// This is fixture plumbing, not a reachability proof: it only shows that the announced tuple the
+/// mapping granted forwards to the Node's own bound mesh socket. The chain case talks to it from an
+/// observer first and from the querying node second, so one remembered peer is enough.
+pub(super) struct Forwarder {
+    stop: Arc<AtomicBool>,
+    facts: Arc<Mutex<ForwardFacts>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Forwarder {
+    pub(super) fn start(
+        external: SocketAddrV4,
+        internal: SocketAddrV4,
+        deadline: u64,
+    ) -> Result<Self> {
+        let socket = UdpSocket::bind(external)?;
+        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let facts = Arc::new(Mutex::new(ForwardFacts::default()));
+        let (done, recorded) = (Arc::clone(&stop), Arc::clone(&facts));
+        let task = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let mut client: Option<SocketAddr> = None;
+            while !done.load(Ordering::Acquire) {
+                if !wall().is_ok_and(|now| now < deadline) {
+                    break;
+                }
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, peer)) => {
+                        let from_internal =
+                            peer.ip() == *internal.ip() && peer.port() == internal.port();
+                        if from_internal {
+                            let Some(client) = client else { continue };
+                            let mut facts = recorded.lock().unwrap();
+                            facts.internal += 1;
+                            if socket.send_to(&buffer[..length], client).is_err() {
+                                facts.error = Some("forward reply");
+                                break;
+                            }
+                        } else {
+                            let mut facts = recorded.lock().unwrap();
+                            facts.external += 1;
+                            facts.sources.insert(peer);
+                            client = Some(peer);
+                            if socket
+                                .send_to(&buffer[..length], SocketAddr::V4(internal))
+                                .is_err()
+                            {
+                                facts.error = Some("forward");
+                                break;
+                            }
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        recorded.lock().unwrap().error = Some("forward receive");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            facts,
+            task: Some(task),
+        })
+    }
+
+    /// `(external, internal, sources, error)` seen so far; counters only.
+    pub(super) fn facts(&self) -> (usize, usize, BTreeSet<SocketAddr>, Option<&'static str>) {
+        let facts = self.facts.lock().unwrap();
+        (
+            facts.external,
+            facts.internal,
+            facts.sources.clone(),
+            facts.error,
+        )
+    }
+
+    fn join(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(task) = self.task.take() {
+            task.join()
+                .map_err(|_| Error::Invalid("MAPPING_FORWARDER_JOIN"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+#[test]
+fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
+    let internal = UdpSocket::bind("127.0.0.1:0")?;
+    internal.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let internal_addr = internal.local_addr()?;
+    let probe = UdpSocket::bind("127.0.0.1:0")?;
+    let external: SocketAddrV4 = probe.local_addr()?.to_string().parse().unwrap();
+    drop(probe);
+    let forwarder = Forwarder::start(
+        external,
+        internal_addr.to_string().parse().unwrap(),
+        wall()? + 30,
+    )?;
+    let client = UdpSocket::bind("127.0.0.1:0")?;
+    client.set_read_timeout(Some(Duration::from_secs(2)))?;
+    client.send_to(b"probe", SocketAddr::V4(external))?;
+    let mut buffer = [0u8; 16];
+    let (length, peer) = internal.recv_from(&mut buffer)?;
+    assert_eq!(&buffer[..length], b"probe");
+    assert_eq!(peer, SocketAddr::V4(external));
+    internal.send_to(b"reply", peer)?;
+    let (length, from) = client.recv_from(&mut buffer)?;
+    assert_eq!(&buffer[..length], b"reply");
+    assert_eq!(from, SocketAddr::V4(external));
+    let (external_hits, internal_hits, sources, error) = forwarder.facts();
+    assert_eq!((external_hits, internal_hits, error), (1, 1, None));
+    assert_eq!(sources.len(), 1);
+    Ok(())
+}
+
 fn fixture_limits() -> Limits {
     Limits {
         max_connections: 8,
