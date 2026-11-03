@@ -160,10 +160,12 @@ EXPECTED_RULES = {
         'ip saddr 11.0.0.1-11.0.0.3 udp sport { 47817, 47819, 47821, 47900-47915 } '
         'ip daddr 11.0.0.1-11.0.0.3 udp dport { 47817, 47819, 47821, 47900-47915 } counter accept',
         'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept',
+        'ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept',
         'counter drop',
     ],
     'input': [
         'ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+        'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept',
         'ip saddr 11.0.0.1-11.0.0.3 udp sport { 6881, 6882, 6883 } ip daddr 11.0.0.1-11.0.0.3 '
         'udp dport { 6881, 6882, 6883 } counter accept',
         'ip saddr 11.0.0.1-11.0.0.3 udp sport { 47817, 47819, 47821, 47900-47915 } '
@@ -174,43 +176,44 @@ EXPECTED_RULES = {
 }
 
 
-def chain_block(text, name):
-    """Return one nft chain body, matching braces so rulesets with port sets still parse."""
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip() == f'chain {name} {{':
-            block, depth = [], 0
-            for candidate in lines[index:]:
-                block.append(candidate)
-                depth += candidate.count('{') - candidate.count('}')
-                if depth == 0:
-                    return '\n'.join(block)
-            return '\n'.join(block)
-    return None
+TABLES = re.compile(r'table\s+inet\s+(\w+)\s*\{')
+CHAINS = re.compile(r'chain\s+(\w+)\s*\{')
+
+
+def blocks(text, pattern):
+    """Every `name { ... }` block of one kind, matched by brace depth."""
+    found = {}
+    for match in pattern.finditer(text):
+        depth, body = 0, []
+        for chunk in text[match.start():].splitlines():
+            body.append(chunk)
+            depth += chunk.count('{') - chunk.count('}')
+            if depth == 0:
+                break
+        found.setdefault(match.group(1), []).append('\n'.join(body))
+    return found
 
 
 def check_ruleset(path):
-    """Every hook, policy and rule of the fixture ruleset must read back exactly as installed."""
+    """The read-back must be exactly one fixture table with the three expected chains."""
     text = path.read_text()
-    require('table inet meshfixture' in text, 'nftables table missing')
-    for chain in ('output', 'input', 'forward'):
-        block = chain_block(text, chain)
-        require(block is not None, f'nftables {chain} chain missing')
-        require(f'type filter hook {chain} priority 0; policy drop;' in block,
-                f'nftables {chain} policy')
+    tables = blocks(text, TABLES)
+    require(set(tables) == {'meshfixture'} and len(tables['meshfixture']) == 1,
+            'nftables table set')
+    table = tables['meshfixture'][0]
+    chains = blocks(table, CHAINS)
+    require(set(chains) == set(EXPECTED_RULES) and all(len(v) == 1 for v in chains.values()),
+            'nftables chain set')
+    for name, expected in EXPECTED_RULES.items():
+        block = chains[name][0]
+        require(f'type filter hook {name} priority 0; policy drop;' in block,
+                f'nftables {name} policy')
         rules = [line.strip() for line in block.splitlines()
                  if line.strip() and line.strip() not in ('{', '}')
                  and not line.strip().startswith(('chain ', 'type '))]
-        require(all('counter' in rule for rule in rules), f'nftables {chain} counters')
-        expected = EXPECTED_RULES[chain]
-        require(sorted(rules) == sorted(expected), f'nftables {chain} rules')
-    for expected in (
-        'udp sport { 6881, 6882, 6883 }',
-        'udp sport { 47817, 47819, 47821, 47900-47915 }',
-        'ip daddr 11.0.0.3 udp dport 5351',
-        'counter drop',
-    ):
-        require(expected in text, f'nftables rule missing: {expected}')
+        require(sorted(rules) == sorted(expected), f'nftables {name} rules')
+    # Nothing outside the single table may exist either.
+    require(text.count('table inet ') == 1, 'nftables extra table')
 
 
 def stop_owned(process):
@@ -242,13 +245,22 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             gate = None
             if verify is not None:
                 path, handle, ready, _ = verify
-                # The child pre-creates nothing; wait for its explicit readiness byte so the
-                # ruleset is never read while it is still being written.
-                if not select.select([ready], [], [], verify_timeout)[0]:
-                    raise RuntimeError('nftables dump not signalled')
+                # The child writes the ruleset and only then signals readiness. The wait itself
+                # is watched, so an expired window cannot be spent here.
+                wait_until = time.monotonic() + verify_timeout
+                while True:
+                    if watchdog is not None:
+                        watchdog()
+                    if select.select([ready], [], [], 0.05)[0]:
+                        break
+                    if time.monotonic() >= wait_until:
+                        raise RuntimeError('nftables dump not signalled')
                 require(os.read(ready, 6) == b'ready\n', 'nftables dump not signalled')
                 os.close(ready)
                 check_ruleset(path)
+                # Re-check the window after verification, immediately before the payload starts.
+                if before_gate is not None:
+                    before_gate()
                 os.write(handle, b'go\n')
                 os.close(handle)
                 verify = None
@@ -455,8 +467,10 @@ nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 688
 nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
 # The mapping client uses an ephemeral source port, so only the gateway leg is unconstrained there.
 nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
+nft add rule inet meshfixture output ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept
 nft add rule inet meshfixture output counter drop
 nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883 }} counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
 nft add rule inet meshfixture input counter drop
@@ -643,10 +657,15 @@ def selfcheck():
                  'if mode=="timeout": time.sleep(3)\n'
                  'data=open(sys.argv[2],"rb").read()\n'
                  'if mode=="invalid": data=b"not a ruleset"\n'
+                 'if mode=="foreign": data=b"table inet other { " + data\n'
+                 'if mode=="wider": data=data.replace(b"counter drop", '
+                 'b"counter accept\\nip saddr 11.0.0.1 ip daddr 8.8.8.8 counter accept\\n'
+                 'counter drop", 1)\n'
                  'os.write(int(sys.argv[1]),data);os.write(int(sys.argv[3]),b"ready\\n");'
                  'os.read(int(sys.argv[4]),3)')
         for mode, expected in (('ok', None), ('missing', 'nftables dump not signalled'),
-                               ('timeout', 'nftables dump not signalled'), ('invalid', 'nftables')):
+                               ('timeout', 'nftables dump not signalled'), ('invalid', 'nftables'),
+                               ('foreign', 'nftables'), ('wider', 'nftables')):
             ruleset = base / f'{mode}.ruleset'
             ruleset_fd = os.open(ruleset, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
             sandbox = base / f'{mode}.txt'
