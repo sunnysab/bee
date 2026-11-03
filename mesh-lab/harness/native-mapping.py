@@ -225,8 +225,9 @@ def check_ruleset(path):
             'nftables chain set')
     for name, expected in EXPECTED_RULES.items():
         block = chains[name][0]
-        require(f'type filter hook {name} priority 0; policy drop;' in block,
-                f'nftables {name} policy')
+        # nft prints the symbolic name for priority 0, so accept both spellings.
+        header = re.search(rf'type filter hook {name} priority (0|filter); policy drop;', block)
+        require(header is not None, f'nftables {name} policy')
         rules = [line.strip() for line in block.splitlines()
                  if line.strip() and line.strip() not in ('{', '}')
                  and not line.strip().startswith(('chain ', 'type '))]
@@ -693,7 +694,7 @@ def selfcheck():
         sample += 'policy drop;\n\t\t' + '\n\t\t'.join(EXPECTED_RULES['output'])
         sample += '\n\t}\n\tchain input {\n\t\ttype filter hook input priority 0; policy drop;\n\t\t'
         sample += '\n\t\t'.join(EXPECTED_RULES['input'])
-        sample += '\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n\t}\n}\n'
+        sample += '\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n'
         child = ('import os,sys,time;mode=sys.argv[6];os.read(int(sys.argv[5]),3)\n'
                  'if mode=="missing": sys.exit(0)\n'
                  'if mode=="timeout": time.sleep(3)\n'
