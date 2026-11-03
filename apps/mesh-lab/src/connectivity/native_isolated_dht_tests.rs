@@ -201,6 +201,18 @@ impl Drop for Responder {
     }
 }
 
+fn client(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
+    let mut builder = Dht::builder();
+    builder.client_only();
+    builder
+        .bind_address(*address.ip())
+        .port(address.port())
+        .bootstrap(bootstrap);
+    builder
+        .build()
+        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_ACTOR"))
+}
+
 fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
     let mut builder = Dht::builder();
     builder.server_mode();
@@ -255,10 +267,11 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     let holder = actor(HOLDER, &[])?;
     let key = protected_key(&scratch, network)?;
     let announced = SocketAddrV4::new(*HOLDER.ip(), 47819);
-    // Seed directly on the holder's actor: the lab backend scope does not permit 11.0.0.x,
-    // and the record only has to exist, not be produced by production code here.
+    // Seed through a client that bootstraps the holder directly: the lab backend scope does not
+    // permit 11.0.0.x, and the record only has to exist for the lookup under test.
+    let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 47_901), &[HOLDER])?;
     #[allow(deprecated)]
-    holder
+    seeder
         .try_announce_peer(mainline::Id::from(key), Some(announced.port()))
         .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_SEED"))?;
     thread::sleep(Duration::from_millis(500));
