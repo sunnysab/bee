@@ -270,10 +270,24 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     // Seed through a client that bootstraps the holder directly: the lab backend scope does not
     // permit 11.0.0.x, and the record only has to exist for the lookup under test.
     let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 47_901), &[HOLDER])?;
-    #[allow(deprecated)]
-    seeder
-        .try_announce_peer(mainline::Id::from(key), Some(announced.port()))
-        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_SEED"))?;
+    let mut seeded = false;
+    for _ in 0..60 {
+        #[allow(deprecated)]
+        let ready = seeder.bootstrapped();
+        #[allow(deprecated)]
+        if ready
+            && seeder
+                .try_announce_peer(mainline::Id::from(key), Some(announced.port()))
+                .is_ok()
+        {
+            seeded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !seeded {
+        return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED"));
+    }
     thread::sleep(Duration::from_millis(500));
 
     let stop = Arc::new(AtomicBool::new(false));
