@@ -383,12 +383,13 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
-/// Drops this Node attributed to an unparseable datagram. A forwarded probe is exactly one, and
-/// no mapping or policy failure uses this code, so the count is attributable to the probe.
-fn bad_data_drops(node: &Node) -> u64 {
+/// Drops this Node attributed to a datagram from a source it never validated. The forwarded probe
+/// is the only mesh-socket datagram in this fixture, and no mapping or policy failure uses this
+/// code, so the count is attributable to the probe.
+fn unknown_endpoint_drops(node: &Node) -> u64 {
     node.stats
         .drop_reasons
-        .get("BAD_DATA")
+        .get("UNKNOWN_ENDPOINT")
         .copied()
         .unwrap_or(0)
 }
@@ -678,33 +679,32 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
         );
         let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
-        let bad_data_before = bad_data_drops(&node);
+        let unknown_before = unknown_endpoint_drops(&node);
         observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
         let mut facts = (0usize, 0usize, BTreeSet::new(), None);
         let probe_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < probe_deadline {
             node.poll(wall()?, started.elapsed().as_millis() as u64)?;
             facts = forwarder.facts();
-            if facts.0 >= 1 && bad_data_drops(&node) > bad_data_before {
+            if facts.0 >= 1 && unknown_endpoint_drops(&node) > unknown_before {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         let (external_hits, internal_hits, forward_sources, forward_error) = facts;
         drop(forwarder);
-        let bad_data = bad_data_drops(&node).saturating_sub(bad_data_before);
-        // The probe is an unparseable datagram: it must reach the Node's own socket and be counted
-        // there as BAD_DATA. No mapping, policy or peer failure uses that code, so this is the
-        // arrival proof; a reply is neither expected nor possible.
+        let unknown = unknown_endpoint_drops(&node).saturating_sub(unknown_before);
+        // The probe comes from a source this Node never validated, so reaching the socket and being
+        // counted as UNKNOWN_ENDPOINT is the arrival proof; a reply is neither expected nor possible.
         if forward_error.is_some()
             || external_hits < 1
             || !forward_sources.contains(&observer_source)
-            || bad_data == 0
+            || unknown == 0
         {
             return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
         }
         eprintln!(
-            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} bad_data={bad_data} arrived_and_rejected=true"
+            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} unknown_endpoint={unknown} arrived_and_rejected=true"
         );
         node.submit_config(
             ops[4].clone(),
