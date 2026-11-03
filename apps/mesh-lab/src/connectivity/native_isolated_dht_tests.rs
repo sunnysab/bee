@@ -46,6 +46,10 @@ const BOOTSTRAP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 68
 const HOLDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6881);
 /// Legal for the isolated topology, absent from this permit's declared targets.
 const UNDECLARED: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 6883);
+/// The real DHT node that stores the record; only the fixture relay talks to it.
+const HOLDER_BEHIND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 6881);
+/// The relay's own socket towards the holder, inside the same declared DHT port set.
+const RELAY_DOWNSTREAM: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6882);
 
 fn anchor(name: &str) -> Result<u64> {
     std::env::var(name)
@@ -217,6 +221,70 @@ fn request_kind(request: &[u8]) -> &'static str {
     }
 }
 
+/// Relays the advertised holder address to the real DHT node and logs every KRPC request, so the
+/// fixture can prove what the node under test actually asked the holder for.
+struct Relay {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn relay(
+    front: UdpSocket,
+    behind: SocketAddrV4,
+    downstream: SocketAddrV4,
+    stop: Arc<AtomicBool>,
+    hits: &Arc<AtomicUsize>,
+) -> Result<()> {
+    let back = UdpSocket::bind(SocketAddr::V4(downstream))?;
+    back.set_nonblocking(true)?;
+    front.set_nonblocking(true)?;
+    let mut buffer = [0u8; 2048];
+    // Only one actor queries the holder at a time: the seeding client, the read-back and the node
+    // lookup never overlap, so the last requester owns the replies.
+    let mut client: Option<SocketAddr> = None;
+    while !stop.load(Ordering::Relaxed) {
+        loop {
+            match front.recv_from(&mut buffer) {
+                Ok((length, from)) => {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "native_isolated_dht holder request={} from={from}",
+                        request_kind(&buffer[..length])
+                    );
+                    back.send_to(&buffer[..length], SocketAddr::V4(behind))
+                        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_RELAY"))?;
+                    client = Some(from);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_RELAY")),
+            }
+        }
+        loop {
+            match back.recv_from(&mut buffer) {
+                Ok((length, _)) => {
+                    let Some(to) = client else { continue };
+                    front
+                        .send_to(&buffer[..length], to)
+                        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_RELAY"))?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_RELAY")),
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
 fn require_zero(hits: usize) -> Result<()> {
     if hits == 0 {
         Ok(())
@@ -325,10 +393,22 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         &authority,
     )?;
 
-    // The record lives on a node the bootstrap never names; only iteration can reach it.
-    let holder = actor(HOLDER, &[])?;
+    // The record lives on a node the bootstrap never names; only iteration can reach it. The node
+    // only ever sees the relay's address, while the record itself stays in a real DHT actor one
+    // hop behind it, so the fixture can log every KRPC the node addresses to the holder.
+    let holder = actor(HOLDER_BEHIND, &[])?;
     #[allow(deprecated)]
     let holder_id = *holder.info().id().as_bytes();
+    let holder_stop = Arc::new(AtomicBool::new(false));
+    let holder_hits = Arc::new(AtomicUsize::new(0));
+    let holder_relay = Relay {
+        stop: Arc::clone(&holder_stop),
+        worker: Some({
+            let front = UdpSocket::bind(SocketAddr::V4(HOLDER))?;
+            let (stop, hits) = (Arc::clone(&holder_stop), Arc::clone(&holder_hits));
+            thread::spawn(move || relay(front, HOLDER_BEHIND, RELAY_DOWNSTREAM, stop, &hits))
+        }),
+    };
     let key = protected_key(&scratch, network)?;
     let announced = SocketAddrV4::new(*HOLDER.ip(), 47819);
     // Seed through a client that bootstraps the holder directly: the lab backend scope does not
@@ -530,8 +610,9 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
                     (snapshot.hints.len(), snapshot.error.unwrap_or("none"))
                 });
             eprintln!(
-                "native_isolated_dht stage=miss responder_hits={} hints={} error={error}",
+                "native_isolated_dht stage=miss responder_hits={} holder_hits={} hints={} error={error}",
                 hits.load(Ordering::Relaxed),
+                holder_hits.load(Ordering::Relaxed),
                 hints
             );
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_NO_RECORD"));
@@ -578,6 +659,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         undeclared_hits_after += 1;
     }
     drop(guard);
+    drop(holder_relay);
     drop(holder);
     result?;
     stopped?;
