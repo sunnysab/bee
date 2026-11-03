@@ -1046,20 +1046,23 @@ fn owned_native_chain_announce() -> Result<()> {
             .copied()
             .unwrap_or(0);
         observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
-        let probe_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < probe_deadline {
-            node.poll(wall, started.elapsed().as_millis() as u64)?;
-            let denied = node
-                .stats
-                .drop_reasons
-                .get("NATIVE_ENDPOINT_DENIED")
-                .copied()
-                .unwrap_or(0);
-            if denied > denied_before && forwarder.facts().0 >= 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
+        // expired answer would silently close the announce gate.
+        let _ = super::native_mapping_tests::drive(
+            &runtime,
+            &mut node,
+            started,
+            Instant::now() + Duration::from_secs(2),
+            |node| {
+                node.stats
+                    .drop_reasons
+                    .get("NATIVE_ENDPOINT_DENIED")
+                    .copied()
+                    .unwrap_or(0)
+                    > denied_before
+                    && forwarder.facts().0 >= 1
+            },
+        );
         let (forwarded, _returned, sources, forward_error) = forwarder.facts();
         let denied = node
             .stats
@@ -1091,18 +1094,16 @@ fn owned_native_chain_announce() -> Result<()> {
         // Read the record back from the storage node with a separate client: this is the PUT proof.
         let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
         let mut published = false;
-        while Instant::now() < deadline {
-            node.poll(wall, started.elapsed().as_millis() as u64)?;
-            #[allow(deprecated)]
-            let answer = reader.try_get_peers(mainline::Id::from(key));
-            if let Ok((batches, _)) = answer
-                && batches.flatten().any(|peer| peer == observation.external)
-            {
-                published = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        let _ =
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |_node| {
+                #[allow(deprecated)]
+                let answer = reader.try_get_peers(mainline::Id::from(key));
+                let found = answer.is_ok_and(|(batches, _)| {
+                    batches.flatten().any(|peer| peer == observation.external)
+                });
+                published |= found;
+                found
+            });
         if !published {
             let (hints, announce_error, lookup_error) = node
                 .discovery
