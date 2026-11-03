@@ -3,7 +3,7 @@
 //! The caller must independently establish the protected provenance of `authority`.
 //! Metadata is not a capability, and this module does not grant Mesh membership.
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -168,6 +168,39 @@ fn mesh_port(port: u16) -> bool {
     matches!(port, 47817 | 47819 | 47821 | 47900..=47915)
 }
 
+/// The isolated DHT remote candidates declared by one layer: UDP endpoints on the isolated testnet
+/// DHT ports that belong to a host other than this layer's own node.
+///
+/// `Endpoint` de-duplicates on the host label too, so the same address may be declared twice under
+/// different hosts. That ambiguity is rejected rather than resolved, because otherwise a local
+/// source could be re-labelled into a remote target.
+#[cfg(feature = "isolated-kernel-fixture")]
+fn isolated_remote_candidates(spec: &Spec, topology: Topology) -> Result<Vec<SocketAddrV4>> {
+    let mut by_address: BTreeMap<SocketAddrV4, Host> = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
+    for endpoint in &spec.allowed_endpoints {
+        let SocketAddr::V4(address) = endpoint.address else {
+            continue;
+        };
+        if endpoint.protocol != Protocol::Udp || !topology.dht_target(address) {
+            continue;
+        }
+        if by_address.insert(address, endpoint.host).is_some() {
+            return Err(Error::Invalid("NATIVE_ISOLATED_DHT_AMBIGUOUS"));
+        }
+        let local = spec.hosts.iter().any(|host| {
+            host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
+        });
+        if !local {
+            candidates.insert(address);
+        }
+    }
+    Ok(candidates.into_iter().collect())
+}
+#[cfg(not(feature = "isolated-kernel-fixture"))]
+fn isolated_remote_candidates(_spec: &Spec, _topology: Topology) -> Result<Vec<SocketAddrV4>> {
+    Ok(Vec::new())
+}
 /// Where declared facts may live: `Normal` is the production policy; `Isolated` exists only in a
 /// test build and no production constructor can select it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,12 +253,13 @@ impl Topology {
         }
     }
     #[cfg(feature = "isolated-kernel-fixture")]
-    fn isolated_for(spec: &Spec) -> Self {
+    /// The isolated DHT role is an explicit build-authorized capability, never inferred from the
+    /// shape of the endpoints a caller happens to declare.
+    fn isolated_for(spec: &Spec, isolated_dht: bool) -> Self {
+        let discovery = spec.public_dht || spec.discovery_peers || isolated_dht;
         if spec.gateway_mapping.is_some() {
-            Self::IsolatedMapping {
-                discovery: spec.public_dht || spec.discovery_peers,
-            }
-        } else if spec.public_dht || spec.discovery_peers {
+            Self::IsolatedMapping { discovery }
+        } else if discovery {
             Self::IsolatedDiscovery
         } else {
             Self::Isolated
@@ -518,6 +552,9 @@ pub struct NativePermit {
 }
 struct Inner {
     spec: Spec,
+    /// Effective isolated DHT targets: `R(spec)` once the build authorization enables the role,
+    /// otherwise empty. Presence of this list *is* the isolated role.
+    isolated_dht: Vec<SocketAddrV4>,
     /// Bounded original reservations survive a subject narrowing its endpoint subset.
     authority_endpoints: Vec<Endpoint>,
     topology: Topology,
@@ -559,15 +596,25 @@ impl NativePermit {
     }
     /// Test-only isolated-loopback admission; the production `authorize` path never reaches it.
     #[cfg(feature = "isolated-kernel-fixture")]
+    /// Isolated fixture without the isolated DHT role; the common case.
     pub fn authorize_isolated_fixture(
         spec: Spec,
         authority: &Spec,
         fixture: Fixture,
     ) -> Result<Self> {
+        Self::authorize_isolated_dht_fixture(spec, authority, fixture, Vec::new())
+    }
+    /// Isolated fixture whose build authorization enabled the isolated DHT role.
+    pub fn authorize_isolated_dht_fixture(
+        spec: Spec,
+        authority: &Spec,
+        fixture: Fixture,
+        isolated_dht: Vec<SocketAddrV4>,
+    ) -> Result<Self> {
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
-        let topology = Topology::isolated_for(&spec);
+        let topology = Topology::isolated_for(&spec, !isolated_dht.is_empty());
         Self::mint(
             spec,
             authority,
@@ -575,10 +622,19 @@ impl NativePermit {
             Some(fixture),
             wall,
             Instant::now(),
+            isolated_dht,
         )
     }
     fn authorize_at(spec: Spec, authority: &Spec, wall: Duration, tick: Instant) -> Result<Self> {
-        Self::mint(spec, authority, Topology::Normal, None, wall, tick)
+        Self::mint(
+            spec,
+            authority,
+            Topology::Normal,
+            None,
+            wall,
+            tick,
+            Vec::new(),
+        )
     }
     fn mint(
         spec: Spec,
@@ -587,6 +643,7 @@ impl NativePermit {
         fixture: Option<Fixture>,
         wall: Duration,
         tick: Instant,
+        isolated_dht: Vec<SocketAddrV4>,
     ) -> Result<Self> {
         require(
             topology.is_isolated() == fixture.is_some(),
@@ -600,10 +657,10 @@ impl NativePermit {
         #[cfg(feature = "isolated-kernel-fixture")]
         let authority_topology = if topology.is_isolated() {
             require(
-                topology == Topology::isolated_for(&spec),
+                topology == Topology::isolated_for(&spec, !isolated_dht.is_empty()),
                 "NATIVE_FIXTURE_ROLE_DENIED",
             )?;
-            Topology::isolated_for(authority)
+            Topology::isolated_for(authority, !isolated_dht.is_empty())
         } else {
             topology
         };
@@ -612,6 +669,30 @@ impl NativePermit {
         validate(authority, authority_topology)?;
         validate(&spec, topology)?;
         subset(&spec, authority)?;
+        // The isolated DHT role is a build-level capability with a strict three-level subset:
+        // declared targets, authorization targets, and the build list.
+        require(
+            !(spec.public_dht && !isolated_dht.is_empty()),
+            "NATIVE_ISOLATED_DHT_CONFLICT",
+        )?;
+        require(
+            !(authority.public_dht && !isolated_dht.is_empty()),
+            "NATIVE_ISOLATED_DHT_CONFLICT",
+        )?;
+        if !isolated_dht.is_empty() {
+            let declared = isolated_remote_candidates(&spec, topology)?;
+            let allowed = isolated_remote_candidates(authority, authority_topology)?;
+            let build = isolated_dht.iter().copied().collect::<BTreeSet<_>>();
+            require(
+                build.len() == isolated_dht.len()
+                    && build.iter().all(|address| topology.dht_target(*address))
+                    && declared.iter().all(|address| allowed.contains(address))
+                    && allowed.iter().all(|address| build.contains(address))
+                    && declared.iter().all(|address| build.contains(address)),
+                "NATIVE_ISOLATED_DHT_SUBSET",
+            )?;
+            require(!declared.is_empty(), "NATIVE_ISOLATED_DHT_SUBSET")?;
+        }
         require(
             wall >= Duration::from_secs(spec.created_at)
                 && wall < Duration::from_secs(spec.expires_at),
@@ -630,6 +711,11 @@ impl NativePermit {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                isolated_dht: if isolated_dht.is_empty() {
+                    Vec::new()
+                } else {
+                    isolated_remote_candidates(&spec, topology)?
+                },
                 spec,
                 authority_endpoints: authority.allowed_endpoints.clone(),
                 topology,
@@ -711,6 +797,32 @@ impl NativePermit {
         self.inner.spec.discovery_peers
     }
     /// Check public DHT target metadata against the live lease, without spending I/O credit.
+    /// Whether the build authorization enabled the isolated DHT role for this permit.
+    pub fn isolated_dht_role(&self) -> bool {
+        !self.inner.isolated_dht.is_empty()
+    }
+    /// Effective isolated DHT targets: `R(spec)`, not the wider build list.
+    pub fn isolated_dht_targets(&self) -> &[SocketAddrV4] {
+        &self.inner.isolated_dht
+    }
+    /// One isolated DHT target, including every node an iterative query returns.
+    /// Dispatch by mode: the public rules stay untouched, and the isolated role never widens them.
+    pub fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+        if self.isolated_dht_role() {
+            self.check_isolated_dht_endpoint(remote)
+        } else {
+            self.check_public_dht_endpoint(remote)
+        }
+    }
+    pub fn check_isolated_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
+        self.check()?;
+        require(
+            self.isolated_dht_role()
+                && self.inner.topology.dht_target(remote)
+                && self.inner.isolated_dht.contains(&remote),
+            "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED",
+        )
+    }
     pub fn check_public_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
         self.check()?;
         require(
@@ -773,7 +885,10 @@ impl NativePermit {
     /// Select one declared DHT source for an actual IPv4 Mesh socket; metadata only.
     pub fn dht_source_for_mesh(&self, mesh: SocketAddrV4) -> Result<SocketAddrV4> {
         self.check()?;
-        require(self.inner.spec.public_dht, "NATIVE_DHT_ROLE_DENIED")?;
+        require(
+            self.inner.spec.public_dht || !self.inner.isolated_dht.is_empty(),
+            "NATIVE_DHT_ROLE_DENIED",
+        )?;
         require(mesh.port() != 0, "NATIVE_DHT_SOURCE_MISSING")?;
         let spec = &self.inner.spec;
         let mut candidates = spec.allowed_endpoints.iter().filter_map(|endpoint| {
@@ -2105,7 +2220,7 @@ mod tests {
             .addresses
             .push("11.0.0.1".parse().unwrap());
         assert!(
-            NativePermit::authorize_isolated_fixture(base.clone(), &parent, fixture_facts())
+            NativePermit::authorize_isolated_fixture(base.clone(), &parent, fixture_facts(),)
                 .is_ok()
         );
         let mut child = base.clone();
@@ -2132,6 +2247,7 @@ mod tests {
             Some(fixture_facts()),
             Duration::from_secs(expired_spec.created_at),
             tick,
+            Vec::new(),
         )
         .unwrap();
         assert!(
@@ -2388,6 +2504,139 @@ mod tests {
             gateway_mapping: None,
         }
     }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn dht_spec(base: &Spec, addresses: &[(&str, Host)]) -> Spec {
+        let mut spec = base.clone();
+        for (address, host) in addresses {
+            spec.allowed_endpoints.push(Endpoint {
+                host: *host,
+                protocol: Protocol::Udp,
+                address: address.parse().unwrap(),
+            });
+        }
+        spec
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_dht_role_needs_an_explicit_build_list() {
+        let base = live(&isolated());
+        // Old grants carry no role, so nothing changes for them.
+        let plain = mint_live_with(base.clone(), Vec::new()).unwrap();
+        assert!(!plain.isolated_dht_role());
+        assert!(
+            plain
+                .check_isolated_dht_endpoint("11.0.0.2:6881".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            plain
+                .check_public_dht_endpoint("11.0.0.2:6881".parse().unwrap())
+                .is_err()
+        );
+        // Declaring an isolated DHT endpoint without the build role fails closed.
+        let spec = dht_spec(&base, &[("11.0.0.2:6881", Host::Work)]);
+        assert_eq!(
+            mint_live_with(spec.clone(), Vec::new())
+                .err()
+                .unwrap()
+                .to_string(),
+            "NATIVE_ENDPOINT"
+        );
+
+        let enabled = mint_live_with(spec, vec!["11.0.0.2:6881".parse().unwrap()]).unwrap();
+        assert!(enabled.isolated_dht_role());
+        assert_eq!(
+            enabled.isolated_dht_targets(),
+            ["11.0.0.2:6881".parse().unwrap()]
+        );
+        assert!(
+            enabled
+                .check_isolated_dht_endpoint("11.0.0.2:6881".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            enabled
+                .check_isolated_dht_endpoint("11.0.0.3:6882".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            enabled
+                .check_isolated_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+        // The public path is untouched: no public target becomes reachable through the role.
+        assert!(
+            enabled
+                .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            enabled
+                .check_dht_endpoint("8.8.8.8:6881".parse().unwrap())
+                .is_err()
+        );
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_dht_rejects_conflicting_and_widening_cases() {
+        let base = live(&isolated());
+        let spec = dht_spec(&base, &[("11.0.0.2:6881", Host::Work)]);
+        let build = vec!["11.0.0.2:6881".parse().unwrap()];
+        // Public and isolated at once is a conflict, never a merge.
+        let mut public = spec.clone();
+        public.public_dht = true;
+        assert_eq!(
+            mint_live_with(public, build.clone())
+                .err()
+                .unwrap()
+                .to_string(),
+            "NATIVE_ISOLATED_DHT_CONFLICT"
+        );
+        // The build list must stay inside the isolated testnet shape.
+        for bad in ["11.0.0.4:6881", "11.0.0.2:6884", "8.8.8.8:6881"] {
+            assert_eq!(
+                mint_live_with(spec.clone(), vec![bad.parse().unwrap()])
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "NATIVE_ISOLATED_DHT_SUBSET"
+            );
+        }
+        // A build list entry the request never declares is not a target.
+        assert_eq!(
+            mint_live_with(spec.clone(), vec!["11.0.0.3:6882".parse().unwrap()])
+                .err()
+                .unwrap()
+                .to_string(),
+            "NATIVE_ISOLATED_DHT_SUBSET"
+        );
+        // Declaring an address under two host labels is ambiguous and rejected outright.
+        let mut ambiguous = spec.clone();
+        ambiguous.allowed_endpoints.push(Endpoint {
+            host: Host::Archlinux30,
+            protocol: Protocol::Udp,
+            address: "11.0.0.2:6881".parse().unwrap(),
+        });
+        assert_eq!(
+            mint_live_with(ambiguous, build).err().unwrap().to_string(),
+            "NATIVE_ISOLATED_DHT_AMBIGUOUS"
+        );
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn isolated_dht_local_source_is_never_a_remote_target() {
+        let base = live(&isolated());
+        // 11.0.0.1 is this node's own host, so it cannot become a DHT target even when declared.
+        let spec = dht_spec(&base, &[("11.0.0.1:6881", Host::Local)]);
+        assert_eq!(
+            mint_live_with(spec, vec!["11.0.0.1:6881".parse().unwrap()])
+                .err()
+                .unwrap()
+                .to_string(),
+            "NATIVE_ISOLATED_DHT_SUBSET"
+        );
+    }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn fixture_facts() -> Fixture {
         Fixture {
@@ -2413,7 +2662,16 @@ mod tests {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn mint_live(spec: Spec) -> Result<NativePermit> {
-        NativePermit::authorize_isolated_fixture(spec.clone(), &spec, fixture_facts())
+        mint_live_with(spec, Vec::new())
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    fn mint_live_with(spec: Spec, isolated_dht: Vec<SocketAddrV4>) -> Result<NativePermit> {
+        NativePermit::authorize_isolated_dht_fixture(
+            spec.clone(),
+            &spec,
+            fixture_facts(),
+            isolated_dht,
+        )
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
@@ -2442,6 +2700,7 @@ mod tests {
                 fixture,
                 wall,
                 Instant::now(),
+                Vec::new(),
             )
             .is_err()
         };
@@ -2455,6 +2714,7 @@ mod tests {
                 facts,
                 wall,
                 Instant::now(),
+                Vec::new(),
             )
             .is_err()
         };
@@ -2579,6 +2839,7 @@ mod tests {
             Some(fixture_facts()),
             wall,
             t,
+            Vec::new(),
         )
         .unwrap();
         let c = p.clone();

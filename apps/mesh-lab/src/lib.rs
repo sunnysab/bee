@@ -861,6 +861,15 @@ impl Node {
     fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
+            // The isolated DHT role admits discovered peers only through the declared endpoint
+            // list; it never implies the dynamic `discovery_peers` capability.
+            if permit.core().isolated_dht_role() {
+                return address.is_ipv4()
+                    && permit
+                        .core()
+                        .check_peer(mesh_core::native::Protocol::Udp, peer, address)
+                        .is_ok();
+            }
             return permit.core().discovery_peers()
                 && address.is_ipv4()
                 && permit

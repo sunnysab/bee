@@ -485,7 +485,7 @@ mod tests {
             NativePermit::authorize_isolated_fixture(child.clone(), parent, facts)
         };
         assert!(matches!(
-            Topology::isolated_for(&s),
+            Topology::isolated_for(&s, false),
             Topology::IsolatedMapping { discovery: false }
         ));
         assert!(NativePermit::authorize(s.clone(), &s).is_err());
@@ -514,7 +514,7 @@ mod tests {
         both.public_dht = true;
         both.discovery_peers = true;
         assert!(matches!(
-            Topology::isolated_for(&both),
+            Topology::isolated_for(&both, false),
             Topology::IsolatedMapping { discovery: true }
         ));
         let p = mint(&both, &both).unwrap();
@@ -545,7 +545,7 @@ mod tests {
         let mut no_mapping = both.clone();
         no_mapping.gateway_mapping = None;
         assert!(matches!(
-            Topology::isolated_for(&no_mapping),
+            Topology::isolated_for(&no_mapping, false),
             Topology::IsolatedDiscovery
         ));
         assert!(mint(&no_mapping, &both).is_ok());
@@ -553,7 +553,7 @@ mod tests {
         no_mapping.public_dht = false;
         no_mapping.discovery_peers = false;
         assert!(matches!(
-            Topology::isolated_for(&no_mapping),
+            Topology::isolated_for(&no_mapping, false),
             Topology::Isolated
         ));
         assert!(mint(&no_mapping, &both).is_err());

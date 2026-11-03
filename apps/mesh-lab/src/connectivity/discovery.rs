@@ -2495,7 +2495,7 @@ impl Node {
             if self.scope != NetScope::ControlledPublic
                 || permit.network_id() != trust.network
                 || permit.local_node_id() != self.id()
-                || !permit.core().public_dht()
+                || !(permit.core().public_dht() || permit.core().isolated_dht_role())
                 || !config.bootstrap_names.is_empty()
                 || !(1..=MAX_BOOTSTRAP).contains(&config.bootstrap.len())
             {
@@ -2513,7 +2513,7 @@ impl Node {
                 return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
             };
             for target in &config.bootstrap {
-                permit.core().check_public_dht_endpoint(*target)?;
+                permit.core().check_dht_endpoint(*target)?;
             }
             let source = permit.core().dht_source_for_mesh(mesh)?;
             let now = self.native_member_now(0);

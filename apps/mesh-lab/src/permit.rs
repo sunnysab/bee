@@ -479,6 +479,9 @@ struct RawFixtureAuthorization {
     discovery_peers: bool,
     #[serde(default)]
     gateway_mapping: Option<RawGatewayMapping>,
+    /// Build-level isolated DHT role and allowlist. Absent or empty leaves the role disabled.
+    #[serde(default)]
+    isolated_dht: Vec<SocketAddrV4>,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -490,6 +493,7 @@ pub(crate) struct FixtureAuthorization {
     pub(crate) public_dht: bool,
     pub(crate) discovery_peers: bool,
     pub(crate) gateway_mapping: Option<GatewayMapping>,
+    pub(crate) isolated_dht: Vec<SocketAddrV4>,
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -538,6 +542,22 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
     if let Some(mapping) = &gateway_mapping {
         strict_fixture_mapping(mapping, raw.public_dht, raw.discovery_peers)?;
     }
+    require(
+        !(raw.public_dht && !raw.isolated_dht.is_empty())
+            && raw.isolated_dht.len() <= 3
+            && raw.isolated_dht.iter().all(|address| {
+                matches!(address.ip().octets(), [11, 0, 0, 1..=3])
+                    && (6881..=6883).contains(&address.port())
+            }),
+        "FIXTURE_ISOLATED_DHT_DENIED",
+    )?;
+    let mut unique = BTreeSet::new();
+    require(
+        raw.isolated_dht
+            .iter()
+            .all(|address| unique.insert(*address)),
+        "FIXTURE_ISOLATED_DHT_DENIED",
+    )?;
     Ok(FixtureAuthorization {
         pins: expected.pins,
         created_at: raw.created_at,
@@ -546,6 +566,7 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         public_dht: raw.public_dht,
         discovery_peers: raw.discovery_peers,
         gateway_mapping,
+        isolated_dht: raw.isolated_dht,
     })
 }
 
@@ -853,15 +874,30 @@ impl HostPermit {
         host_userns_inode: u64,
         host_netns_inode: u64,
     ) -> Result<Self> {
+        let declares_isolated_dht = [&spec, authority].iter().any(|candidate| {
+            candidate.allowed_endpoints.iter().any(|endpoint| {
+                endpoint.protocol == mesh_core::native::Protocol::Udp
+                    && match endpoint.address {
+                        std::net::SocketAddr::V4(address) => {
+                            matches!(address.ip().octets(), [11, 0, 0, 1..=3])
+                                && (6881..=6883).contains(&address.port())
+                        }
+                        std::net::SocketAddr::V6(_) => false,
+                    }
+            })
+        });
+        let mut isolated_dht = Vec::new();
         let fixture = if spec.public_dht
             || spec.discovery_peers
             || authority.public_dht
             || authority.discovery_peers
             || spec.gateway_mapping.is_some()
             || authority.gateway_mapping.is_some()
+            || declares_isolated_dht
         {
             let build = fixture_build_authority()?;
             fixture_mapping_ready(&spec, authority, &build)?;
+            isolated_dht = build.isolated_dht.clone();
             let fixture = isolated::facts(host_userns_inode, host_netns_inode)?;
             discovery::routes::check()?;
             fixture
@@ -869,7 +905,12 @@ impl HostPermit {
             isolated::facts(host_userns_inode, host_netns_inode)?
         };
         let permit = Self {
-            native: NativePermit::authorize_isolated_fixture(spec, authority, fixture)?,
+            native: NativePermit::authorize_isolated_dht_fixture(
+                spec,
+                authority,
+                fixture,
+                isolated_dht,
+            )?,
         };
         permit.check()?;
         Ok(permit)
@@ -1871,6 +1912,53 @@ pub(crate) mod tests {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
+    fn fixture_isolated_dht_role_is_explicit_and_bounded() {
+        let source = "31".repeat(32);
+        let build = |body: &str| {
+            let document = format!(
+                "{{\"version\":1, \"purpose\":\"isolated_kernel_fixture_authorization\",\
+                 \"source_manifest_sha256\":\"{source}\", \"created_at\":10, \"expires_at\":90,\
+                 \"cleanup_id\":\"{}\", {body}}}",
+                "34".repeat(16)
+            );
+            let hash = encode(&Sha256::digest(document.as_bytes()));
+            fixture_authority(
+                Expected::from_build_values(
+                    Some(&source),
+                    Some(&"32".repeat(32)),
+                    Some(&hash),
+                    Some(&document),
+                )
+                .unwrap(),
+                20,
+            )
+        };
+        // Absent field leaves the role disabled, so older grants behave exactly as before.
+        assert!(
+            build("\"public_dht\":false")
+                .unwrap()
+                .isolated_dht
+                .is_empty()
+        );
+        let enabled = build("\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6881\"]").unwrap();
+        assert_eq!(enabled.isolated_dht, ["11.0.0.2:6881".parse().unwrap()]);
+        // The role and the public role never merge, and only testnet tuples are accepted.
+        for bad in [
+            "\"public_dht\":true, \"isolated_dht\":[\"11.0.0.2:6881\"]",
+            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.4:6881\"]",
+            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6884\"]",
+            "\"public_dht\":false, \"isolated_dht\":[\"8.8.8.8:6881\"]",
+            "\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6881\",\"11.0.0.2:6881\"]",
+        ] {
+            assert_eq!(
+                build(bad).err().unwrap().to_string(),
+                "FIXTURE_ISOLATED_DHT_DENIED",
+                "{bad}"
+            );
+        }
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
     fn fixture_discovery_precheck_binds_both_specs_to_fixed_authority() {
         let source = "31".repeat(32);
         let document = json!({"version":1, "purpose":"isolated_kernel_fixture_authorization",
@@ -1924,6 +2012,7 @@ pub(crate) mod tests {
                 public_dht: true,
                 discovery_peers: true,
                 gateway_mapping: None,
+                isolated_dht: Vec::new(),
             };
             if role == 0 {
                 denied.public_dht = false;

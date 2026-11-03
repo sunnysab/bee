@@ -120,7 +120,10 @@ impl NativeDhtIo {
         status: Arc<IoStatus>,
     ) -> Result<Self> {
         permit.check()?;
-        if !permit.core().public_dht() || local.port() == 0 || local.ip().is_unspecified() {
+        if !(permit.core().public_dht() || permit.core().isolated_dht_role())
+            || local.port() == 0
+            || local.ip().is_unspecified()
+        {
             return Err(Error::Invalid("NATIVE_DHT_SOURCE_DENIED"));
         }
         permit
@@ -194,16 +197,13 @@ impl mainline::DatagramIo for NativeDhtIo {
 
     fn check_target(&self, target: SocketAddrV4) -> io::Result<()> {
         self.check_local()?;
-        self.permit
-            .core()
-            .check_public_dht_endpoint(target)
-            .map_err(|e| {
-                if classify_core(&e) == FailureKind::Target {
-                    denied(e)
-                } else {
-                    self.fatal(e)
-                }
-            })
+        self.permit.core().check_dht_endpoint(target).map_err(|e| {
+            if classify_core(&e) == FailureKind::Target {
+                denied(e)
+            } else {
+                self.fatal(e)
+            }
+        })
     }
 
     fn send_to(&mut self, bytes: &[u8], target: SocketAddrV4) -> io::Result<usize> {
@@ -270,16 +270,13 @@ impl mainline::DatagramIo for NativeDhtIo {
                     self.fatal(e)
                 }
             })?;
-        self.permit
-            .core()
-            .check_public_dht_endpoint(remote)
-            .map_err(|e| {
-                if classify_core(&e) == FailureKind::Target {
-                    denied(e)
-                } else {
-                    self.fatal(e)
-                }
-            })?;
+        self.permit.core().check_dht_endpoint(remote).map_err(|e| {
+            if classify_core(&e) == FailureKind::Target {
+                denied(e)
+            } else {
+                self.fatal(e)
+            }
+        })?;
         Ok((received, remote.into()))
     }
 }
