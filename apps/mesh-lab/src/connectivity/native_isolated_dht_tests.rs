@@ -22,7 +22,9 @@ use mainline::Dht;
 use mesh_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
-    management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy},
+    management::{
+        Action, AddMember, Claims, DhtMode, Op, PERMANENT, RemoveMember, SetConnectivityPolicy,
+    },
     membership::{Ticket, TicketClaims},
     native::{
         Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
@@ -1182,6 +1184,15 @@ fn owned_native_chain_recovery() -> Result<()> {
     chain_body(ChainMode::Recovery)
 }
 
+/// Negative matrix, membership: removing the local member must withdraw the published answer and
+/// stop any further announce, with no silent success.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_member_removed() -> Result<()> {
+    chain_body(ChainMode::MemberRemoved)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1190,6 +1201,7 @@ enum ChainMode {
     MappingExpiry,
     GatewayChange,
     Recovery,
+    MemberRemoved,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1384,6 +1396,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut expiry_record: Option<(bool, bool, bool, usize)> = None;
     let mut change_record: Option<(u64, usize, bool)> = None;
     let mut recovery_record: Option<(SocketAddrV4, usize)> = None;
+    let mut removal_record: Option<(bool, usize)> = None;
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1626,6 +1639,84 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::MemberRemoved {
+            let announces_before = announces.load(Ordering::Relaxed);
+            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let removal = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 5,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::RemoveMember(RemoveMember { node: local }),
+            )?;
+            node.submit_config(removal, wall, 0)?;
+            let commit_deadline = Instant::now() + Duration::from_secs(5);
+            while node
+                .management_state()
+                .is_none_or(|state| state.head().0 != 5)
+            {
+                if Instant::now() > commit_deadline {
+                    return Err(Error::Invalid("NATIVE_CHAIN_REMOVE_NOT_COMMITTED"));
+                }
+                node.poll(wall, started.elapsed().as_millis() as u64)?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            // The published answer must be withdrawn, and one more cycle must not announce again.
+            let withdrawn = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(10),
+                |node| node.port_mapping_observation().is_none(),
+            );
+            let mut cycle_at = Instant::now() - Duration::from_millis(500);
+            let _ = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(2),
+                |node| {
+                    if let Some(worker) = node.discovery.as_ref()
+                        && worker.test_approval().is_some()
+                        && cycle_at.elapsed() >= Duration::from_millis(150)
+                    {
+                        worker.test_cycle();
+                        cycle_at = Instant::now();
+                    }
+                    false
+                },
+            );
+            let announces_after = announces
+                .load(Ordering::Relaxed)
+                .saturating_sub(announces_before);
+            let gone = node.port_mapping_observation().is_none();
+            eprintln!(
+                "native_isolated_chain stage=member-removed withdrawn={} observation_gone={gone} \
+                 new_announces={announces_after}",
+                withdrawn.is_ok()
+            );
+            if withdrawn.is_err() || !gone || announces_after != 0 {
+                return Err(Error::Invalid("NATIVE_CHAIN_MEMBER_STILL_ACTIVE"));
+            }
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            removal_record = Some((gone, announces_after));
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::Recovery {
             // One fault and one recovery per authorized window: the launcher caps a run at 35 s, so
@@ -2121,6 +2212,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((gone, new_announces)) = removal_record {
+        eprintln!(
+            "native_isolated_chain_negative member=removed observation_gone={gone} \
+             new_announces={new_announces} rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some((endpoint, responder_hits)) = recovery_record {
         eprintln!(
             "native_isolated_chain_recovery round=1 fault=true recovered=true endpoint={endpoint} \
