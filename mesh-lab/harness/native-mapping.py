@@ -32,7 +32,8 @@ SUMMARIES = {
     'dht-empty': re.compile(r'^native_isolated_dht empty=true .*undeclared_hits=0 .*rebound=true ',
                             re.MULTILINE),
     'chain': re.compile(
-        r'^native_isolated_chain put=true endpoint_from_observation=true .*rebound=true ',
+        r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
+        r'.*rebound=true ',
         re.MULTILINE),
 }
 DEFAULT_SUMMARY = re.compile(
