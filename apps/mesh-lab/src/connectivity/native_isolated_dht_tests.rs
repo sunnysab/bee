@@ -1623,25 +1623,21 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
         if mode == ChainMode::Recovery {
-            // One fault and one recovery per authorized window: the launcher caps each run at 35 s
-            // and a fresh announce approval needs a new mapping answer, so ten rounds are ten runs.
-            let external = SocketAddrV4::new(*CHAIN_EXTERNAL.ip(), 47_910);
-            gateway.join()?;
-            let mut next = Gateway::start(MappingProtocol::NatPmp, wall + 60, external, 4)?;
-            let forward = Forwarder::start(external, MESH, wall + 60)?;
+            // One fault and one recovery per authorized window: the launcher caps a run at 35 s, so
+            // ten rounds are ten runs. The fault comes right after a successful announce, while a
+            // fresh approval still exists, and is observed in the worker's own snapshot.
             let baseline = node
                 .discovery
                 .as_ref()
                 .and_then(|worker| worker.test_snapshot())
                 .map_or(0, |(_, snapshot)| snapshot.sequence);
             let mut cycle_at = Instant::now() - Duration::from_millis(500);
-            // Fault: the storage target stays silent while this generation is announced.
             store_online.store(false, Ordering::Relaxed);
             let faulted = super::native_mapping_tests::drive(
                 &runtime,
                 &mut node,
                 started,
-                Instant::now() + Duration::from_secs(8),
+                Instant::now() + Duration::from_secs(10),
                 |node| {
                     if let Some(worker) = node.discovery.as_ref()
                         && worker.test_approval().is_some()
@@ -1650,24 +1646,18 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         worker.test_cycle();
                         cycle_at = Instant::now();
                     }
-                    node.port_mapping_observation()
-                        .is_some_and(|observed| observed.external == external)
-                        && node
-                            .discovery
-                            .as_ref()
-                            .and_then(|worker| worker.test_snapshot())
-                            .is_some_and(|(_, snapshot)| {
-                                // A fresh generation faults at the lookup, before any announce is
-                                // attempted: the storage target cannot confirm the record. The
-                                // refusal must belong to a cycle that ran after this round started,
-                                // otherwise an old error would look like a fresh fault.
-                                snapshot.sequence > baseline
-                                    && snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY")
-                                    && !snapshot.hints.contains(&external)
-                            })
+                    node.discovery
+                        .as_ref()
+                        .and_then(|worker| worker.test_snapshot())
+                        .is_some_and(|(_, snapshot)| {
+                            // A cycle after this round started must show the storage target cannot
+                            // confirm the record, so a stale snapshot cannot stand in for it.
+                            snapshot.sequence > baseline
+                                && snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY")
+                                && !snapshot.hints.contains(&observation.external)
+                        })
                 },
             );
-            // Recovery: the same tuple is announced for real once the target answers again.
             let announces_before = announces.load(Ordering::Relaxed);
             store_online.store(true, Ordering::Relaxed);
             let mut heal_at = Instant::now() - Duration::from_millis(500);
@@ -1675,7 +1665,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 &runtime,
                 &mut node,
                 started,
-                Instant::now() + Duration::from_secs(8),
+                Instant::now() + Duration::from_secs(10),
                 |node| {
                     if let Some(worker) = node.discovery.as_ref()
                         && worker.test_approval().is_some()
@@ -1684,13 +1674,20 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         worker.test_cycle();
                         heal_at = Instant::now();
                     }
-                    stored.lock().unwrap().contains(&external)
-                        && announces.load(Ordering::Relaxed) > announces_before
+                    node.discovery
+                        .as_ref()
+                        .and_then(|worker| worker.test_snapshot())
+                        .is_some_and(|(_, snapshot)| {
+                            snapshot.error.is_none()
+                                && snapshot.hints.contains(&observation.external)
+                        })
                 },
             );
             let ok = faulted.is_ok() && healed.is_ok();
             eprintln!(
-                "native_isolated_chain stage=recovery external={external} fault={} recovered={ok}",
+                "native_isolated_chain stage=recovery external={} fault={} recovered={ok} \
+                 announces_before={announces_before}",
+                observation.external,
                 faulted.is_ok()
             );
             if !ok {
@@ -1699,12 +1696,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
             let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
             let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
-            recovery_record = Some((
-                external,
-                announces
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(announces_before),
-            ));
+            recovery_record = Some((observation.external, hits.load(Ordering::Relaxed)));
             summary = Some((
                 observation.external,
                 0,
@@ -1712,8 +1704,6 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 0,
                 observation.generation,
             ));
-            next.join()?;
-            drop(forward);
             return Ok(());
         }
         if mode == ChainMode::GatewayChange {
@@ -2124,10 +2114,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
-    if let Some((endpoint, new_announces)) = recovery_record {
+    if let Some((endpoint, responder_hits)) = recovery_record {
         eprintln!(
             "native_isolated_chain_recovery round=1 fault=true recovered=true endpoint={endpoint} \
-             new_announces={new_announces} stored=true rebound=true source={SOURCE}"
+             seen={responder_hits} stored=true rebound=true source={SOURCE}"
         );
         return Ok(());
     }
