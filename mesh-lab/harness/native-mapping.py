@@ -236,11 +236,11 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             os.close(gate)
             gate = None
             if verify is not None:
-                path, handle = verify
-                if not path.exists():
-                    deadline = time.monotonic() + 10
-                    while not path.exists() and time.monotonic() < deadline:
-                        time.sleep(0.02)
+                path, handle, ready = verify
+                # The child pre-creates nothing; wait for its explicit readiness byte so the
+                # ruleset is never read while it is still being written.
+                require(os.read(ready, 6) == b'ready\n', 'nftables dump not signalled')
+                os.close(ready)
                 check_ruleset(path)
                 os.write(handle, b'go\n')
                 os.close(handle)
@@ -261,10 +261,11 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
                 continue
     finally:
         if verify is not None:
-            try:
-                os.close(verify[1])
-            except OSError:
-                pass
+            for fd in verify[1:]:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if gate is not None:
             os.close(gate)
         if process is not None:
@@ -425,6 +426,7 @@ def run(args):
         launch_env.update(BEE_NATIVE_HOST_USERNS=str(user), BEE_NATIVE_HOST_NETNS=str(net))
         gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
         verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
+        ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
         ruleset_path = directory / 'nftables.ruleset'
         ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         setup = f'''set -euo pipefail
@@ -451,6 +453,7 @@ nft add rule inet meshfixture input counter drop
 test -z "$(ip route show default)" || exit 91
 test -z "$(ip -6 route show default)" || exit 92
 nft list ruleset > /proc/self/fd/{ruleset}
+printf 'ready\n' >&{ready_write}
 read -r rules_ok <&{verify_read}
 test "$rules_ok" = go
 exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
@@ -466,11 +469,11 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
             allowance = min(35, clock_check(grant, clock) - 5)
             owned_gate, gate_write = gate_write, None
             code = bounded_process(command, launch_env, out, err, allowance,
-                                   pass_fds=(executable, gate_read, ruleset, verify_read),
+                                   pass_fds=(executable, gate_read, ruleset, verify_read, ready_write),
                                    gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40),
-                                   verify=(ruleset_path, verify_write))
+                                   verify=(ruleset_path, verify_write, ready_read))
         clock_check(grant, clock, 5)
         check_ruleset(directory / 'nftables.ruleset')
         output = (directory / 'run.stderr').read_text(errors='replace')
