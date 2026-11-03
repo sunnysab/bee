@@ -493,6 +493,27 @@ pub(crate) struct FixtureAuthorization {
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
+fn strict_fixture_mapping(
+    mapping: &GatewayMapping,
+    public_dht: bool,
+    discovery_peers: bool,
+) -> Result<()> {
+    mapping.validate_declaration()?;
+    require(
+        !public_dht
+            && !discovery_peers
+            && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
+            && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
+            && mapping.upnp_http_ports.is_empty()
+            && mapping
+                .protocols
+                .iter()
+                .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp)),
+        "FIXTURE_MAPPING_DENIED",
+    )
+}
+
+#[cfg(feature = "isolated-kernel-fixture")]
 fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthorization> {
     let raw: RawFixtureAuthorization = parse(expected.authorization.as_bytes())?;
     require(
@@ -515,15 +536,7 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         .map(RawGatewayMapping::into_mapping)
         .transpose()?;
     if let Some(mapping) = &gateway_mapping {
-        require(
-            mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
-                && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
-                && mapping
-                    .upnp_http_ports
-                    .iter()
-                    .all(|port| (49000..=49003).contains(port)),
-            "FIXTURE_MAPPING_DENIED",
-        )?;
+        strict_fixture_mapping(mapping, raw.public_dht, raw.discovery_peers)?;
     }
     Ok(FixtureAuthorization {
         pins: expected.pins,
@@ -554,7 +567,7 @@ fn check_fixture_discovery_authority(
 ) -> Result<()> {
     for candidate in [spec, authority] {
         if let Some(mapping) = &candidate.gateway_mapping {
-            mapping.validate_declaration()?;
+            strict_fixture_mapping(mapping, candidate.public_dht, candidate.discovery_peers)?;
             require(
                 build
                     .gateway_mapping
@@ -598,10 +611,19 @@ fn fixture_mapping_ready(
     build: &FixtureAuthorization,
 ) -> Result<()> {
     check_fixture_discovery_authority(spec, authority, build)?;
-    require(
-        spec.gateway_mapping.is_none() && authority.gateway_mapping.is_none(),
-        "NATIVE_FIXTURE_MAPPING_NOT_READY",
-    )
+    for candidate in [spec, authority] {
+        if let Some(mapping) = &candidate.gateway_mapping {
+            require(
+                mapping
+                    .protocols
+                    .iter()
+                    .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp))
+                    && mapping.upnp_http_ports.is_empty(),
+                "NATIVE_FIXTURE_MAPPING_NOT_READY",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn check_file_metadata(metadata: &std::fs::Metadata, euid: u32) -> Result<()> {
@@ -864,6 +886,24 @@ impl HostPermit {
     pub(crate) fn shares_state(&self, other: &Self) -> bool {
         self.native.shares_state(&other.native)
     }
+    #[cfg(all(
+        feature = "isolated-kernel-fixture",
+        feature = "connectivity-mapping",
+        target_os = "linux"
+    ))]
+    pub(crate) fn check_mapping_fixture(&self, socket: &std::net::UdpSocket) -> Result<()> {
+        let mesh = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+        if self.native.fixture().is_none() || self.native.mapping_for_mesh(mesh).is_err() {
+            return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
+        }
+        self.check_socket_namespace(socket)?;
+        require(
+            crate::native::check_udp_socket(self, socket)? == SocketAddr::V4(mesh),
+            "NATIVE_MAPPING_MESH_CHANGED",
+        )?;
+        self.native.mapping_for_mesh(mesh)?;
+        Ok(())
+    }
     /// Only trusted in-crate consumers may borrow the shared metadata/budget capability.
     pub(crate) fn core(&self) -> &NativePermit {
         &self.native
@@ -979,15 +1019,15 @@ mod isolated {
         // SAFETY: geteuid has no arguments and does not modify process state.
         require(unsafe { libc::geteuid() } == 0, "NATIVE_FIXTURE_ACTOR")
     }
-    fn allowed_address(ip: IpAddr, discovery: bool) -> bool {
+    fn allowed_address(ip: IpAddr, discovery: bool, mapping: bool) -> bool {
         ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
             || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
-            || (discovery
-                && matches!(ip, IpAddr::V4(v) if matches!(v.octets(),
-                [11, 0, 0, 1..=3] | [10, 231, 0, 2])))
+            || ((discovery || mapping)
+                && matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3])))
+            || (discovery && ip == IpAddr::V4(Ipv4Addr::new(10, 231, 0, 2)))
     }
     /// Only `lo` as the kernel reports it; the loopback flag and addresses are real facts.
-    fn check_interface(declared: &Interface, discovery: bool) -> Result<()> {
+    fn check_interface(declared: &Interface, discovery: bool, mapping: bool) -> Result<()> {
         require(declared.name == "lo", "NATIVE_FIXTURE_INTERFACE")?;
         let actual = kernel(declared)?;
         require(
@@ -995,7 +1035,7 @@ mod isolated {
                 && actual
                     .addresses
                     .iter()
-                    .all(|ip| allowed_address(*ip, discovery))
+                    .all(|ip| allowed_address(*ip, discovery, mapping))
                 && actual.index == declared.index
                 && declared
                     .addresses
@@ -1059,10 +1099,12 @@ mod isolated {
             "NATIVE_FIXTURE_NAMESPACE",
         )?;
         let discovery = native.public_dht() || native.discovery_peers();
+        let mesh = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+        let mapping = native.mapping_for_mesh(mesh).is_ok();
         for declared in native.interfaces() {
-            check_interface(declared, discovery)?;
+            check_interface(declared, discovery, mapping)?;
         }
-        if discovery {
+        if discovery || mapping {
             super::discovery::routes::check()?;
         }
         Ok(())
@@ -1070,20 +1112,23 @@ mod isolated {
     #[cfg(test)]
     #[test]
     fn observed_fixture_addresses_are_role_specific() {
-        for ip in ["127.0.0.1", "::1"] {
-            let ip = ip.parse().unwrap();
-            assert!(allowed_address(ip, false));
-            assert!(allowed_address(ip, true));
-        }
-        for ip in ["11.0.0.1", "11.0.0.2", "11.0.0.3", "10.231.0.2"] {
-            let ip = ip.parse().unwrap();
-            assert!(!allowed_address(ip, false));
-            assert!(allowed_address(ip, true));
-        }
-        for ip in ["127.0.0.2", "11.0.0.4", "10.231.0.3", "8.8.8.8", "::2"] {
-            let ip = ip.parse().unwrap();
-            assert!(!allowed_address(ip, false));
-            assert!(!allowed_address(ip, true));
+        for (value, plain, mapping, discovery) in [
+            ("127.0.0.1", true, true, true),
+            ("::1", true, true, true),
+            ("11.0.0.1", false, true, true),
+            ("11.0.0.2", false, true, true),
+            ("11.0.0.3", false, true, true),
+            ("10.231.0.2", false, false, true),
+            ("127.0.0.2", false, false, false),
+            ("11.0.0.4", false, false, false),
+            ("10.231.0.3", false, false, false),
+            ("8.8.8.8", false, false, false),
+            ("::2", false, false, false),
+        ] {
+            let ip = value.parse().unwrap();
+            assert_eq!(allowed_address(ip, false, false), plain);
+            assert_eq!(allowed_address(ip, false, true), mapping);
+            assert_eq!(allowed_address(ip, true, false), discovery);
         }
     }
     #[cfg(test)]
@@ -1911,6 +1956,82 @@ pub(crate) mod tests {
             .is_err()
         );
         assert!(Expected::from_build_values(None, None, None, None).is_err());
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn mapping_fixture_metadata_requires_strict_independent_layers() {
+        let source = "31".repeat(32);
+        let mapping = json!({"gateway":"11.0.0.3", "mesh":"11.0.0.1:47817",
+            "protocols":["pcp", "nat-pmp"], "upnp_http_ports":[]});
+        let document = json!({"version":1,"purpose":"isolated_kernel_fixture_authorization",
+            "source_manifest_sha256":source,"created_at":10,"expires_at":90,
+            "cleanup_id":"34".repeat(16),"gateway_mapping":mapping});
+        let decode = |value: &Value| {
+            let text = value.to_string();
+            fixture_authority(expected(&text), 20)
+        };
+        // This helper uses fixed test pins, not HostPermit or socket authority.
+        let mut document = document;
+        document["source_manifest_sha256"] = json!(encode(&[1; 32]));
+        let build = decode(&document).unwrap();
+        let (value, _, _) = fixture();
+        let mut parent = spec(&value).unwrap();
+        parent.pins = build.pins.clone();
+        parent.cleanup_id = build.cleanup_id;
+        parent.created_at = 10;
+        parent.expires_at = 90;
+        parent.gateway_mapping = build.gateway_mapping.clone();
+        let mut child = parent.clone();
+        child.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::Pcp];
+        assert!(fixture_mapping_ready(&child, &parent, &build).is_ok());
+        for (field, replacement) in [
+            ("protocols", json!([])),
+            ("protocols", json!(["pcp", "pcp"])),
+            ("protocols", json!(["upnp"])),
+            ("gateway", json!("11.0.0.2")),
+            ("mesh", json!("11.0.0.2:47817")),
+            ("upnp_http_ports", json!([49000])),
+        ] {
+            let mut bad = document.clone();
+            bad["gateway_mapping"][field] = replacement;
+            assert!(decode(&bad).is_err(), "build {field}");
+        }
+        for role in ["public_dht", "discovery_peers"] {
+            let mut bad = document.clone();
+            bad[role] = json!(true);
+            assert!(decode(&bad).is_err());
+        }
+        let changes: &[fn(&mut Spec)] = &[
+            |s| s.gateway_mapping.as_mut().unwrap().protocols.clear(),
+            |s| {
+                s.gateway_mapping.as_mut().unwrap().protocols =
+                    vec![MappingProtocol::Pcp, MappingProtocol::Pcp]
+            },
+            |s| {
+                let m = s.gateway_mapping.as_mut().unwrap();
+                m.protocols = vec![MappingProtocol::Upnp];
+                m.upnp_http_ports = vec![49000];
+            },
+            |s| s.gateway_mapping.as_mut().unwrap().gateway = Ipv4Addr::new(11, 0, 0, 2),
+            |s| s.gateway_mapping.as_mut().unwrap().mesh.set_port(47819),
+            |s| s.public_dht = true,
+            |s| s.discovery_peers = true,
+            |s| s.pins.review = [9; 32],
+            |s| s.cleanup_id = [9; 16],
+            |s| s.expires_at = 91,
+        ];
+        for change in changes {
+            let mut bad = child.clone();
+            change(&mut bad);
+            assert!(fixture_mapping_ready(&bad, &parent, &build).is_err());
+            let mut bad = parent.clone();
+            change(&mut bad);
+            assert!(fixture_mapping_ready(&child, &bad, &build).is_err());
+        }
+        let mut narrowed = parent.clone();
+        narrowed.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::NatPmp];
+        assert!(fixture_mapping_ready(&child, &narrowed, &build).is_err());
+        assert!(fixture_authority(expected(&document.to_string()), 90).is_err());
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]

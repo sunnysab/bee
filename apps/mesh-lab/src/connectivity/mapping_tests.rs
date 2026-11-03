@@ -252,6 +252,21 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 }
 
 #[test]
+fn controlled_public_without_native_is_not_mapping_eligible() {
+    let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+    node.scope = NetScope::ControlledPublic;
+    assert!(matches!(
+        node.port_mapping_scope(),
+        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
+    ));
+    node.require_hop_auth = false;
+    assert!(matches!(
+        node.port_mapping_scope(),
+        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
+    ));
+}
+
+#[test]
 fn a_tcp_only_or_non_member_node_is_refused() {
     let runtime = test_runtime();
     let handle = runtime.handle().clone();

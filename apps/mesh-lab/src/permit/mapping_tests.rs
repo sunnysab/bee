@@ -142,7 +142,7 @@ fn mapping_json_is_strict_in_permit_and_every_subject() {
 #[cfg(feature = "isolated-kernel-fixture")]
 fn fixed_grant() -> Value {
     json!({"gateway":"11.0.0.3", "mesh":"11.0.0.1:47817",
-        "protocols":["pcp", "nat-pmp", "upnp"], "upnp_http_ports":[49000, 49001]})
+        "protocols":["pcp", "nat-pmp"], "upnp_http_ports":[]})
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -172,6 +172,7 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
         ("protocols", json!(["pcp", "pcp"])),
         ("protocols", json!([])),
         ("protocols", json!(["UPNP"])),
+        ("protocols", json!(["pcp", "nat-pmp", "upnp"])),
         ("upnp_http_ports", json!([49004])),
         ("upnp_http_ports", json!([0])),
         ("upnp_http_ports", json!([49000, 49000])),
@@ -179,7 +180,6 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
             "upnp_http_ports",
             json!([49000, 49001, 49002, 49003, 49004]),
         ),
-        ("upnp_http_ports", json!([])),
         ("extra", json!(true)),
     ] {
         let mut bad = doc.clone();
@@ -196,6 +196,15 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
             .is_err()
         );
     }
+    for role in ["public_dht", "discovery_peers"] {
+        let mut bad = doc.clone();
+        bad[role] = json!(true);
+        assert!(fixed(&bad).is_err());
+    }
+    let mut upnp = doc.clone();
+    upnp["gateway_mapping"]["protocols"] = json!(["pcp", "nat-pmp", "upnp"]);
+    upnp["gateway_mapping"]["upnp_http_ports"] = json!([49000]);
+    assert!(fixed(&upnp).is_err());
     let duplicate = fixed_grant()
         .to_string()
         .replacen('{', "{\"mesh\":\"11.0.0.1:47817\",", 1);
@@ -210,7 +219,7 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
 
 #[cfg(feature = "isolated-kernel-fixture")]
 #[test]
-fn fixture_checks_both_full_grants_then_refuses_mapping_without_os_facts() {
+fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     let build = fixed(&fixed_document()).unwrap();
     let (value, _, _) = fixture();
     let mut parent = spec(&value).unwrap();
@@ -226,22 +235,10 @@ fn fixture_checks_both_full_grants_then_refuses_mapping_without_os_facts() {
         .unwrap()
         .protocols
         .retain(|p| *p != MappingProtocol::NatPmp);
-    child
-        .gateway_mapping
-        .as_mut()
-        .unwrap()
-        .upnp_http_ports
-        .pop();
     assert!(check_fixture_discovery_authority(&child, &parent, &build).is_ok());
-    assert!(matches!(
-        fixture_mapping_ready(&child, &parent, &build),
-        Err(Error::Invalid("NATIVE_FIXTURE_MAPPING_NOT_READY"))
-    ));
+    assert!(fixture_mapping_ready(&child, &parent, &build).is_ok());
     child.gateway_mapping = None;
-    assert!(matches!(
-        fixture_mapping_ready(&child, &parent, &build),
-        Err(Error::Invalid("NATIVE_FIXTURE_MAPPING_NOT_READY"))
-    ));
+    assert!(fixture_mapping_ready(&child, &parent, &build).is_ok());
     assert!(fixture_mapping_ready(&parent, &child, &build).is_err());
     let empty = child.clone();
     assert!(fixture_mapping_ready(&empty, &empty, &build).is_ok());
@@ -254,16 +251,22 @@ fn fixture_checks_both_full_grants_then_refuses_mapping_without_os_facts() {
     no_parent.pins = no_grant.pins.clone();
     assert!(fixture_mapping_ready(&no_child, &no_parent, &no_grant).is_err());
     let mut excessive = parent.clone();
-    excessive
+    let mapping = excessive.gateway_mapping.as_mut().unwrap();
+    mapping.protocols.push(MappingProtocol::Upnp);
+    mapping.upnp_http_ports.push(49000);
+    assert!(check_fixture_discovery_authority(&empty, &excessive, &build).is_err());
+    assert!(check_fixture_discovery_authority(&excessive, &parent, &build).is_err());
+    let mut extra_port = parent.clone();
+    extra_port
         .gateway_mapping
         .as_mut()
         .unwrap()
         .upnp_http_ports
         .push(49002);
-    assert!(check_fixture_discovery_authority(&empty, &excessive, &build).is_err());
-    assert!(check_fixture_discovery_authority(&excessive, &parent, &build).is_err());
+    assert!(check_fixture_discovery_authority(&empty, &extra_port, &build).is_err());
+    assert!(check_fixture_discovery_authority(&extra_port, &parent, &build).is_err());
     let mut restricted_document = fixed_document();
-    restricted_document["gateway_mapping"]["upnp_http_ports"] = json!([49000]);
+    restricted_document["gateway_mapping"]["protocols"] = json!(["pcp"]);
     let restricted = fixed(&restricted_document).unwrap();
     let mut rebound_parent = parent.clone();
     rebound_parent.pins = restricted.pins.clone();
@@ -272,6 +275,21 @@ fn fixture_checks_both_full_grants_then_refuses_mapping_without_os_facts() {
     assert!(
         check_fixture_discovery_authority(&rebound_child, &rebound_parent, &restricted).is_err()
     );
+    let mut only_pcp = parent.clone();
+    only_pcp.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::Pcp];
+    let mut only_pmp = parent.clone();
+    only_pmp.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::NatPmp];
+    assert!(check_fixture_discovery_authority(&only_pmp, &only_pcp, &build).is_err());
+    for role in 0..2 {
+        let mut changed = parent.clone();
+        if role == 0 {
+            changed.public_dht = true;
+        } else {
+            changed.discovery_peers = true;
+        }
+        assert!(fixture_mapping_ready(&empty, &changed, &build).is_err());
+        assert!(fixture_mapping_ready(&changed, &parent, &build).is_err());
+    }
     let mut malformed = parent.clone();
     malformed
         .gateway_mapping
