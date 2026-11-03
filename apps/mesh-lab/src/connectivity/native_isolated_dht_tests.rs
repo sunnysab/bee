@@ -1270,9 +1270,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     };
     // A six second lease would expire during one thirteen second lookup, closing the announce
     // gate before it ever runs, so this fixture grants a full minute.
-    // The expiry mode needs a lease short enough to run out inside the case.
-    let granted = if mode == ChainMode::MappingExpiry { 4 } else { 60 };
-    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL, granted)?;
+    // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
+    // only an unreachable one lets the granted four seconds actually run out.
+    let (service, granted) = if mode == ChainMode::MappingExpiry {
+        (wall + 6, 4)
+    } else {
+        (wall + 60, 60)
+    };
+    let mut gateway = Gateway::start(MappingProtocol::NatPmp, service, CHAIN_EXTERNAL, granted)?;
     let forwarder = Forwarder::start(CHAIN_EXTERNAL, MESH, wall + 60)?;
     let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
