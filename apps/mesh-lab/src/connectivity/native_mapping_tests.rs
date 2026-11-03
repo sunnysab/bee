@@ -515,8 +515,11 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             wall()?,
             started.elapsed().as_millis() as u64,
         )?;
-        let withdrawn = node.port_mapping_observation().is_none();
+        // The new policy head retires the old answer during polling, so latch the
+        // withdrawal instead of sampling it before the loop can run.
+        let mut withdrawn = false;
         drive(&runtime, &mut node, started, deadline, |node| {
+            withdrawn |= node.port_mapping_observation().is_none();
             node.management_ready()
                 && node
                     .management_state()
@@ -534,13 +537,20 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             .native_mapping_snapshot_for_test()
             .and_then(|s| s.mapping_scope)
             .ok_or(Error::Invalid("MAPPING_FIXTURE_SECOND_SCOPE"))?;
-        if !withdrawn
-            || second.external != EXTERNAL
-            || second.generation <= first.generation
-            || second.validation_deadline_ms <= second.observed_ms
-            || socket_cookie(&node.sockets[0])? != cookie
-        {
-            return Err(Error::Invalid("MAPPING_FIXTURE_FRESH_RESUME"));
+        if !withdrawn {
+            return Err(Error::Invalid("MAPPING_FIXTURE_NO_WITHDRAWAL"));
+        }
+        if second.external != EXTERNAL {
+            return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_EXTERNAL"));
+        }
+        if second.generation <= first.generation {
+            return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_GENERATION"));
+        }
+        if second.validation_deadline_ms <= second.observed_ms {
+            return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_DEADLINE"));
+        }
+        if socket_cookie(&node.sockets[0])? != cookie {
+            return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_SOCKET"));
         }
         Ok((a, b, cookie))
     })();
