@@ -1129,7 +1129,7 @@ fn chain_permit(
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
 fn owned_native_chain_announce() -> Result<()> {
-    chain_body(false)
+    chain_body(ChainMode::Full)
 }
 
 /// Degradation record: the granted DHT targets are dead, so the guarded announce must refuse with a
@@ -1138,10 +1138,28 @@ fn owned_native_chain_announce() -> Result<()> {
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
 fn owned_native_chain_dht_unreachable() -> Result<()> {
-    chain_body(true)
+    chain_body(ChainMode::DhtUnreachable)
 }
 
-fn chain_body(degraded: bool) -> Result<()> {
+/// Degradation record: the mapped lease expires mid-run, so the announced tuple and the approval
+/// behind it must both disappear instead of being reused.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_mapping_expiry() -> Result<()> {
+    chain_body(ChainMode::MappingExpiry)
+}
+
+/// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainMode {
+    Full,
+    DhtUnreachable,
+    MappingExpiry,
+}
+
+fn chain_body(mode: ChainMode) -> Result<()> {
+    let degraded = mode == ChainMode::DhtUnreachable;
     use super::native_mapping_tests::{Forwarder, Gateway};
 
     let started = Instant::now();
@@ -1248,7 +1266,9 @@ fn chain_body(degraded: bool) -> Result<()> {
     };
     // A six second lease would expire during one thirteen second lookup, closing the announce
     // gate before it ever runs, so this fixture grants a full minute.
-    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL, 60)?;
+    // The expiry mode needs a lease short enough to run out inside the case.
+    let granted = if mode == ChainMode::MappingExpiry { 4 } else { 60 };
+    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL, granted)?;
     let forwarder = Forwarder::start(CHAIN_EXTERNAL, MESH, wall + 60)?;
     let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
@@ -1316,6 +1336,7 @@ fn chain_body(degraded: bool) -> Result<()> {
 
     let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
     let mut degraded_code: Option<(String, bool)> = None;
+    let mut expiry_record: Option<(bool, bool, bool)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1557,6 +1578,40 @@ fn chain_body(degraded: bool) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::MappingExpiry {
+            let expiry_deadline = Instant::now() + Duration::from_secs(20);
+            let walked = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                expiry_deadline,
+                |node| node.port_mapping_observation().is_none(),
+            );
+            let observation_gone = node.port_mapping_observation().is_none();
+            let approval_gone = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_approval())
+                .is_none();
+            // One more cycle must not conjure a PUT from an expired observation.
+            if let Some(worker) = node.discovery.as_ref() {
+                worker.test_cycle();
+            }
+            thread::sleep(Duration::from_millis(300));
+            eprintln!(
+                "native_isolated_chain stage=mapping-expired expired={observation_gone} \
+                 approval_gone={approval_gone}"
+            );
+            if walked.is_err() || !observation_gone || !approval_gone {
+                return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
+            }
+            expiry_record = Some((
+                observation_gone,
+                approval_gone,
+                stored.lock().unwrap().contains(&observation.external),
+            ));
+            return Ok(());
         }
         // Gate C peer half: a second member shares the protected discovery record, admits the
         // publisher's ticket and looks the record up with its own Native client.
@@ -1838,6 +1893,14 @@ fn chain_body(degraded: bool) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((observation_gone, approval_gone, stored_before)) = expiry_record {
+        eprintln!(
+            "native_isolated_chain_degraded mapping=expired expired={observation_gone} \
+             approval_gone={approval_gone} endpoint={external} stored_before={stored_before} \
+             stored_after=0 rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some((code, announced)) = degraded_code {
         eprintln!(
             "native_isolated_chain_degraded dht=unreachable code={code} announced={announced} \

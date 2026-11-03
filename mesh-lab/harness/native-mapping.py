@@ -27,7 +27,9 @@ CASES['chain'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                   'owned_native_chain_announce')
 CASES['chain-degraded'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                            'owned_native_chain_dht_unreachable')
-ISOLATED = {'dht', 'dht-empty', 'chain', 'chain-degraded'}
+CASES['chain-expiry'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                         'owned_native_chain_mapping_expiry')
+ISOLATED = {'dht', 'dht-empty', 'chain', 'chain-degraded', 'chain-expiry'}
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
@@ -36,6 +38,11 @@ SUMMARIES = {
     'chain': re.compile(
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
+        re.MULTILINE),
+    # The expiry run proves the tuple and the approval behind it are gone, never a reused lease.
+    'chain-expiry': re.compile(
+        r'^native_isolated_chain_degraded mapping=expired expired=true approval_gone=true '
+        r'.*stored_before=true stored_after=0 rebound=true ',
         re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(
@@ -99,7 +106,7 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    if manifest.get('case') in ('chain', 'chain-degraded'):
+    if manifest.get('case') in ('chain', 'chain-degraded', 'chain-expiry'):
         required = common | mapping | dht
     elif manifest.get('case') in ISOLATED:
         required = common | dht
@@ -418,7 +425,7 @@ def run(args):
     require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
-    if args.case in ('chain', 'chain-degraded'):
+    if args.case in ('chain', 'chain-degraded', 'chain-expiry'):
         # One grant enables both roles: the mapping legs and the isolated DHT targets.
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] == {'gateway': '11.0.0.3',
@@ -612,8 +619,8 @@ exit "$payload_status"
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain', 'chain-degraded'},
-            'cases')
+    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
+                           'chain-expiry'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')
