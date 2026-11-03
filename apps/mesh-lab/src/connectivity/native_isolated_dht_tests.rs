@@ -1594,22 +1594,43 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .as_ref()
                 .and_then(|worker| worker.test_approval())
                 .is_none();
-            // One more cycle must not conjure a PUT from an expired observation.
+            // One more cycle must not conjure a PUT from an expired observation; the wait has to
+            // drive the runtime, a plain sleep would never run the worker.
             if let Some(worker) = node.discovery.as_ref() {
                 worker.test_cycle();
             }
-            thread::sleep(Duration::from_millis(300));
+            let revive_deadline = Instant::now() + Duration::from_millis(800);
+            let _ = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                revive_deadline,
+                |_| false,
+            );
+            let still_gone = node.port_mapping_observation().is_none()
+                && node
+                    .discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_approval())
+                    .is_none();
             eprintln!(
                 "native_isolated_chain stage=mapping-expired expired={observation_gone} \
-                 approval_gone={approval_gone}"
+                 approval_gone={approval_gone} still_gone={still_gone}"
             );
-            if walked.is_err() || !observation_gone || !approval_gone {
+            if walked.is_err() || !observation_gone || !approval_gone || !still_gone {
                 return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
             }
             expiry_record = Some((
                 observation_gone,
                 approval_gone,
                 stored.lock().unwrap().contains(&observation.external),
+            ));
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
             ));
             return Ok(());
         }
