@@ -2241,7 +2241,12 @@ impl Worker {
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
             return;
         }
-        let error = outcome.err().map(|_| "DISCOVERY_ANNOUNCE_FAILED");
+        // Keep the stable refusal code instead of collapsing every failure into one label: the
+        // exact reason is what makes an announce diagnosable after the fact.
+        let error = outcome.err().map(|error| match error {
+            Error::Invalid(code) => code,
+            _ => "DISCOVERY_ANNOUNCE_FAILED",
+        });
         self.publish_announce(generation, error);
     }
 
