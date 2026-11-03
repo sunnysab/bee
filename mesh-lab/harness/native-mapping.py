@@ -59,15 +59,21 @@ def source_check(manifest):
                                         cwd=ROOT), 'tracked source changes')
     require(1 <= len(manifest['files']) <= 128, 'source subset size')
     names = [entry['path'] for entry in manifest['files']]
-    required = {'Cargo.toml', 'Cargo.lock', 'apps/mesh-lab/Cargo.toml',
-                'apps/mesh-lab/src/permit.rs', 'apps/mesh-lab/src/connectivity/mapping.rs',
-                'apps/mesh-lab/src/connectivity/join_tests.rs',
-                'apps/mesh-lab/src/connectivity/native_mapping_tests.rs',
-                'apps/mesh-lab/src/native/mapping.rs', 'apps/mesh-lab/src/native/mapping/transport.rs',
-                'crates/mesh-core/src/native.rs', 'crates/mesh-core/src/native/mapping.rs',
-                'vendor/portmapper/Cargo.toml', 'vendor/portmapper/src/lib.rs',
-                'vendor/portmapper/src/mapping.rs', 'vendor/portmapper/src/pcp.rs',
-                'vendor/portmapper/src/nat_pmp.rs', 'mesh-lab/harness/native-mapping.py'}
+    common = {'Cargo.toml', 'Cargo.lock', 'apps/mesh-lab/Cargo.toml',
+              'apps/mesh-lab/src/permit.rs', 'apps/mesh-lab/src/connectivity/join_tests.rs',
+              'crates/mesh-core/src/native.rs', 'mesh-lab/harness/native-mapping.py'}
+    mapping = {'apps/mesh-lab/src/connectivity/mapping.rs',
+               'apps/mesh-lab/src/connectivity/native_mapping_tests.rs',
+               'apps/mesh-lab/src/native/mapping.rs', 'apps/mesh-lab/src/native/mapping/transport.rs',
+               'crates/mesh-core/src/native/mapping.rs', 'vendor/portmapper/Cargo.toml',
+               'vendor/portmapper/src/lib.rs', 'vendor/portmapper/src/mapping.rs',
+               'vendor/portmapper/src/pcp.rs', 'vendor/portmapper/src/nat_pmp.rs'}
+    dht = {'apps/mesh-lab/src/native/dht.rs', 'apps/mesh-lab/src/connectivity/dht.rs',
+           'apps/mesh-lab/src/connectivity/discovery.rs',
+           'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
+           'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
+           'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
+    required = common | (dht if args.case == 'dht' else mapping)
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])
@@ -146,6 +152,27 @@ def sealed_binary(path):
 
 
 
+EXPECTED_RULES = {
+    'output': [
+        'ip saddr 11.0.0.1-11.0.0.3 udp sport { 6881, 6882, 6883 } ip daddr 11.0.0.1-11.0.0.3 '
+        'udp dport { 6881, 6882, 6883 } counter accept',
+        'ip saddr 11.0.0.1-11.0.0.3 udp sport { 47817, 47819, 47821, 47900-47915 } '
+        'ip daddr 11.0.0.1-11.0.0.3 udp dport { 47817, 47819, 47821, 47900-47915 } counter accept',
+        'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept',
+        'counter drop',
+    ],
+    'input': [
+        'ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+        'ip saddr 11.0.0.1-11.0.0.3 udp sport { 6881, 6882, 6883 } ip daddr 11.0.0.1-11.0.0.3 '
+        'udp dport { 6881, 6882, 6883 } counter accept',
+        'ip saddr 11.0.0.1-11.0.0.3 udp sport { 47817, 47819, 47821, 47900-47915 } '
+        'ip daddr 11.0.0.1-11.0.0.3 udp dport { 47817, 47819, 47821, 47900-47915 } counter accept',
+        'counter drop',
+    ],
+    'forward': [],
+}
+
+
 def chain_block(text, name):
     """Return one nft chain body, matching braces so rulesets with port sets still parse."""
     lines = text.splitlines()
@@ -170,8 +197,12 @@ def check_ruleset(path):
         require(block is not None, f'nftables {chain} chain missing')
         require(f'type filter hook {chain} priority 0; policy drop;' in block,
                 f'nftables {chain} policy')
-        if chain != 'forward':
-            require(block.count('counter') >= 3, f'nftables {chain} rules')
+        rules = [line.strip() for line in block.splitlines()
+                 if line.strip() and line.strip() not in ('{', '}')
+                 and not line.strip().startswith(('chain ', 'type '))]
+        require(all('counter' in rule for rule in rules), f'nftables {chain} counters')
+        expected = EXPECTED_RULES[chain]
+        require(sorted(rules) == sorted(expected), f'nftables {chain} rules')
     for expected in (
         'udp sport { 6881, 6882, 6883 }',
         'udp sport { 47817, 47819, 47821, 47900-47915 }',
@@ -190,7 +221,8 @@ def stop_owned(process):
     process.wait(timeout=5)
 
 
-def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None, before_gate=None):
+def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
+                    before_gate=None, verify=None):
     process, pidfd = None, None
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
@@ -203,6 +235,16 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             os.write(gate, b'go\n')
             os.close(gate)
             gate = None
+            if verify is not None:
+                path, handle = verify
+                if not path.exists():
+                    deadline = time.monotonic() + 10
+                    while not path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                check_ruleset(path)
+                os.write(handle, b'go\n')
+                os.close(handle)
+                verify = None
         deadline = time.monotonic() + seconds
         while True:
             if watchdog is not None:
@@ -218,6 +260,11 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             except subprocess.TimeoutExpired:
                 continue
     finally:
+        if verify is not None:
+            try:
+                os.close(verify[1])
+            except OSError:
+                pass
         if gate is not None:
             os.close(gate)
         if process is not None:
@@ -266,7 +313,8 @@ def run(args):
     os.umask(0o077)
     require(args.case in CASES, 'unknown case')
     directory = Path(args.directory).absolute()
-    expected = ROOT / 'target/native-mapping-fixture-qa'
+    expected = ROOT / ('target/native-dht-fixture-qa' if args.case == 'dht'
+                       else 'target/native-mapping-fixture-qa')
     require(directory.resolve().is_relative_to(expected.resolve()) and directory.name == 'private', 'run directory')
     require(directory.is_dir() and not directory.is_symlink()
             and directory.stat().st_uid == os.getuid()
@@ -374,6 +422,7 @@ def run(args):
         launch_env = {k: v for k, v in env.items() if not k.startswith('MESH_NATIVE_')}
         launch_env.update(BEE_NATIVE_HOST_USERNS=str(user), BEE_NATIVE_HOST_NETNS=str(net))
         gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
+        verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
         ruleset_path = directory / 'nftables.ruleset'
         ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         setup = f'''set -euo pipefail
@@ -411,9 +460,11 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
             allowance = min(35, clock_check(grant, clock) - 5)
             owned_gate, gate_write = gate_write, None
             code = bounded_process(command, launch_env, out, err, allowance,
-                                   pass_fds=(executable, gate_read, ruleset), gate=owned_gate,
+                                   pass_fds=(executable, gate_read, ruleset, verify_read),
+                                   gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
-                                   before_gate=lambda: clock_check(grant, clock, 40))
+                                   before_gate=lambda: clock_check(grant, clock, 40),
+                                   verify=(ruleset_path, verify_write))
         clock_check(grant, clock, 5)
         check_ruleset(directory / 'nftables.ruleset')
         output = (directory / 'run.stderr').read_text(errors='replace')
