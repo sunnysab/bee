@@ -229,7 +229,7 @@ fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
 fn owned_native_isolated_dht_lookup() -> Result<()> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(20);
+    let deadline = started + Duration::from_secs(15);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
