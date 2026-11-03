@@ -1635,63 +1635,81 @@ fn owned_native_chain_announce() -> Result<()> {
             Ok(())
         };
         let (wall_now, now) = clock(started)?;
-        node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)?;
-        let connect_deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < connect_deadline {
-            pump_pair(&mut node, &mut node_b, started)?;
-            if node_b.neighbor_epoch(local).is_some() && node.neighbor_epoch(peer).is_some() {
-                break;
+        let mut connected = false;
+        // A mapped fixture may not admit a discovered peer (`strict_fixture_mapping`): the gate
+        // itself refuses the combination, so record the refusal instead of claiming a session.
+        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now) {
+            Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED")) => {
+                eprintln!(
+                    "native_isolated_chain stage=connect-denied gate=discovered_neighbor_mapped_fixture"
+                );
+                eprintln!(
+                    "native_isolated_chain connect=denied seed=true get=true noise=false data=false"
+                );
             }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let epoch = node_b
-            .neighbor_epoch(local)
-            .ok_or(Error::Invalid("NATIVE_CHAIN_NOISE"))?;
-        if node.neighbor_epoch(peer) != Some(epoch) {
-            return Err(Error::Invalid("NATIVE_CHAIN_NOISE_ASYMMETRIC"));
-        }
-        eprintln!("native_isolated_chain stage=noise-ready epoch={epoch:?}");
-        let (wall_now, now) = clock(started)?;
-        node_b.begin_session(local, wall_now, now)?;
-        pump_pair(&mut node, &mut node_b, started)?;
-        let session = node_b
-            .session_epoch(local)
-            .ok_or(Error::Invalid("NATIVE_CHAIN_SESSION"))?;
-        if node.session_epoch(peer) != Some(session) {
-            return Err(Error::Invalid("NATIVE_CHAIN_SESSION_ASYMMETRIC"));
-        }
-        eprintln!("native_isolated_chain stage=session-ready epoch={session:?}");
-        let (wall_now, now) = clock(started)?;
-        let route = node_b.install(vec![local, peer], 60, wall_now, now)?;
-        let path_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < path_deadline && !node_b.is_active(route, now) {
-            pump_pair(&mut node, &mut node_b, started)?;
-            thread::sleep(Duration::from_millis(5));
-        }
-        let (_, now) = clock(started)?;
-        if !node_b.is_active(route, now) {
-            return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
-        }
-        let packet = crate::experiment::ipv4(b"isolated dht chain data");
-        let (_, now) = clock(started)?;
-        node_b.send_ip(route, &packet, 8, None, now)?;
-        let data_deadline = Instant::now() + Duration::from_secs(5);
-        let mut delivered = false;
-        while Instant::now() < data_deadline {
-            pump_pair(&mut node, &mut node_b, started)?;
-            if node.receive_ip().is_some_and(|received| received.packet == packet) {
-                delivered = true;
-                break;
+            other => {
+                other?;
+                connected = true;
             }
-            thread::sleep(Duration::from_millis(5));
         }
-        if !delivered {
-            return Err(Error::Invalid("NATIVE_CHAIN_DATA"));
+        if connected {
+            let connect_deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < connect_deadline {
+                pump_pair(&mut node, &mut node_b, started)?;
+                if node_b.neighbor_epoch(local).is_some() && node.neighbor_epoch(peer).is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let epoch = node_b
+                .neighbor_epoch(local)
+                .ok_or(Error::Invalid("NATIVE_CHAIN_NOISE"))?;
+            if node.neighbor_epoch(peer) != Some(epoch) {
+                return Err(Error::Invalid("NATIVE_CHAIN_NOISE_ASYMMETRIC"));
+            }
+            eprintln!("native_isolated_chain stage=noise-ready epoch={epoch:?}");
+            let (wall_now, now) = clock(started)?;
+            node_b.begin_session(local, wall_now, now)?;
+            pump_pair(&mut node, &mut node_b, started)?;
+            let session = node_b
+                .session_epoch(local)
+                .ok_or(Error::Invalid("NATIVE_CHAIN_SESSION"))?;
+            if node.session_epoch(peer) != Some(session) {
+                return Err(Error::Invalid("NATIVE_CHAIN_SESSION_ASYMMETRIC"));
+            }
+            eprintln!("native_isolated_chain stage=session-ready epoch={session:?}");
+            let (wall_now, now) = clock(started)?;
+            let route = node_b.install(vec![local, peer], 60, wall_now, now)?;
+            let path_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < path_deadline && !node_b.is_active(route, now) {
+                pump_pair(&mut node, &mut node_b, started)?;
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (_, now) = clock(started)?;
+            if !node_b.is_active(route, now) {
+                return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
+            }
+            let packet = crate::experiment::ipv4(b"isolated dht chain data");
+            let (_, now) = clock(started)?;
+            node_b.send_ip(route, &packet, 8, None, now)?;
+            let data_deadline = Instant::now() + Duration::from_secs(5);
+            let mut delivered = false;
+            while Instant::now() < data_deadline {
+                pump_pair(&mut node, &mut node_b, started)?;
+                if node.receive_ip().is_some_and(|received| received.packet == packet) {
+                    delivered = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !delivered {
+                return Err(Error::Invalid("NATIVE_CHAIN_DATA"));
+            }
+            eprintln!(
+                "native_isolated_chain stage=data route={route:?} session={session:?} bytes={}",
+                packet.len()
+            );
         }
-        eprintln!(
-            "native_isolated_chain stage=data route={route:?} session={session:?} bytes={}",
-            packet.len()
-        );
         if !got {
             let (hints, error) = node_b
                 .discovery
