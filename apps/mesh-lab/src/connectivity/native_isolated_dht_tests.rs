@@ -321,6 +321,68 @@ fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
 /// A fixture DHT server that really stores what an `announce_peer` tells it and serves that value
 /// back on `get_peers`. It answers every request immediately, so a lookup finishes in milliseconds
 /// instead of waiting out a real network query.
+/// One KRPC reply from a fixture DHT server. Key names carry their real byte lengths, and the
+/// self-check below reads them back so a typo like `5:values` cannot ship again.
+fn fixture_reply(
+    id: &[u8; 20],
+    tid: &[u8],
+    kind: &str,
+    values: &[SocketAddrV4],
+    ip: SocketAddrV4,
+) -> Vec<u8> {
+    let mut response = Vec::new();
+    response.extend_from_slice(b"d1:rd2:id20:");
+    response.extend_from_slice(id);
+    response.extend_from_slice(b"5:token4:tokk");
+    if kind == "get_peers" {
+        let compact: Vec<u8> = values
+            .iter()
+            .flat_map(|peer| {
+                peer.ip()
+                    .octets()
+                    .into_iter()
+                    .chain(peer.port().to_be_bytes())
+            })
+            .collect();
+        response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
+        response.extend_from_slice(&compact);
+    }
+    response.extend_from_slice(b"5:nodes0:e2:ip6:");
+    response.extend_from_slice(&ip.ip().octets());
+    response.extend_from_slice(&ip.port().to_be_bytes());
+    response.extend_from_slice(b"1:t");
+    response.extend_from_slice(format!("{}:", tid.len()).as_bytes());
+    response.extend_from_slice(tid);
+    response.extend_from_slice(b"1:y1:re");
+    response
+}
+
+#[test]
+fn fixture_reply_uses_real_key_lengths() {
+    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
+    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
+    let reply = fixture_reply(&[0x5a; 20], b"ab", "get_peers", &[peer], ip);
+    for key in [
+        b"1:r".as_slice(),
+        b"2:id",
+        b"5:token",
+        b"6:values",
+        b"5:nodes",
+        b"2:ip",
+        b"1:t",
+        b"1:y",
+    ] {
+        assert!(
+            reply.windows(key.len()).any(|window| window == key),
+            "missing key {key:?}"
+        );
+    }
+    assert_eq!(reply.first(), Some(&b'd'));
+    assert_eq!(reply.last(), Some(&b'e'));
+    // A letter `d` inside a key name is not a dictionary start, so the envelope is checked at the
+    // ends only; the bencode decoder in the next window is the real judge of the rest.
+}
+
 fn store_responder(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
@@ -366,30 +428,7 @@ fn store_responder(
             }
         }
         let values = store.lock().unwrap().clone();
-        let mut response = Vec::new();
-        response.extend_from_slice(b"d1:rd2:id20:");
-        response.extend_from_slice(&ID);
-        response.extend_from_slice(b"5:token4:tokk");
-        if kind == "get_peers" {
-            let compact: Vec<u8> = values
-                .iter()
-                .flat_map(|peer| {
-                    peer.ip()
-                        .octets()
-                        .into_iter()
-                        .chain(peer.port().to_be_bytes())
-                })
-                .collect();
-            response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
-            response.extend_from_slice(&compact);
-        }
-        response.extend_from_slice(b"5:nodes0:e2:ip6:");
-        response.extend_from_slice(&source.ip().octets());
-        response.extend_from_slice(&source.port().to_be_bytes());
-        response.extend_from_slice(b"1:t");
-        response.extend_from_slice(format!("{}:", tid.len()).as_bytes());
-        response.extend_from_slice(&tid);
-        response.extend_from_slice(b"1:y1:re");
+        let response = fixture_reply(&ID, &tid, kind, &values, source);
         socket
             .send_to(&response, peer)
             .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_STORE"))?;
