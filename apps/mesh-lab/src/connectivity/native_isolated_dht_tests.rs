@@ -346,7 +346,7 @@ fn store_responder(
         let SocketAddr::V4(source) = peer else { continue };
         let kind = request_kind(request);
         if kind == "announce_peer" {
-            let implied = bencode_int(request, b"11:implied_porti").unwrap_or(0) == 1;
+            let implied = bencode_int(request, b"12:implied_porti").unwrap_or(0) == 1;
             if let (Some(_key), Some(port)) = (
                 bencode_bytes(request, b"9:info_hash20:", 20),
                 bencode_int(request, b"4:porti"),
@@ -356,6 +356,9 @@ fn store_responder(
                 } else {
                     SocketAddrV4::new(*source.ip(), u16::try_from(port).unwrap_or(0))
                 };
+                eprintln!(
+                    "native_isolated_dht store announce_peer implied={implied} port={port} from={source} entry={entry}"
+                );
                 let mut store = store.lock().unwrap();
                 if !store.contains(&entry) {
                     store.push(entry);
