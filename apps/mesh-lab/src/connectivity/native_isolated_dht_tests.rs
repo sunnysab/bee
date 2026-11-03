@@ -2283,8 +2283,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         };
         let (wall_now, now) = clock(started)?;
         // The peer holds the dynamic-peer role, so the tuple it looked up is a legal dial target;
-        // the identity still comes from the protected seed, never from the address.
-        node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)?;
+        // the identity still comes from the protected seed, never from the address. A busy
+        // handshake code means the worker already dialled the same peer, which is the same attempt.
+        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)
+        {
+            Ok(_) => eprintln!("native_isolated_chain stage=dial started=explicit"),
+            Err(Error::Invalid("HOP_HANDSHAKE_BUSY")) => {
+                eprintln!("native_isolated_chain stage=dial started=worker")
+            }
+            Err(other) => return Err(other),
+        }
         let connect_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < connect_deadline {
             pump_pair(&mut node, &mut node_b, started)?;
