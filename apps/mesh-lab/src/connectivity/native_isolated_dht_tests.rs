@@ -1657,12 +1657,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                             .as_ref()
                             .and_then(|worker| worker.test_snapshot())
                             .is_some_and(|(_, snapshot)| {
-                                // The refusal must belong to a cycle that ran after this round
-                                // started, otherwise an old error would look like a fresh fault.
+                                // A fresh generation faults at the lookup, before any announce is
+                                // attempted: the storage target cannot confirm the record. The
+                                // refusal must belong to a cycle that ran after this round started,
+                                // otherwise an old error would look like a fresh fault.
                                 snapshot.sequence > baseline
-                                    && snapshot
-                                        .announce_error
-                                        .is_some_and(|code| code.starts_with("DHT_PUT_"))
+                                    && snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY")
+                                    && !snapshot.hints.contains(&external)
                             })
                 },
             );
