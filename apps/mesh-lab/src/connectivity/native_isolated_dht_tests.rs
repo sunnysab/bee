@@ -31,6 +31,7 @@ use mesh_core::{
 };
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    os::unix::fs::PermissionsExt,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -970,6 +971,9 @@ fn fixture(seed: bool) -> Result<()> {
 /// The mapped external tuple the chain case announces: same IP as the DHT-observed WAN (the product
 /// requires that match) on a mesh port the ruleset allows.
 const CHAIN_EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47900);
+/// The querying peer: its own mesh listener and DHT source on the second alias.
+const MESH_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 47819);
+const SOURCE_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6883);
 
 /// One protected mapping role plus one isolated DHT role in the same permit.
 #[cfg(feature = "connectivity-mapping")]
@@ -1100,6 +1104,8 @@ fn owned_native_chain_announce() -> Result<()> {
         },
         &authority,
     )?;
+    // The peer admits this ticket, so it must survive the local enrollment below.
+    let ticket_a = ticket.clone();
     // The protected record holds the key the Node announces and the read-back queries.
     let key = protected_key(&scratch, network)?;
 
@@ -1373,6 +1379,158 @@ fn owned_native_chain_announce() -> Result<()> {
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
+        // Gate C peer half: a second member shares the protected discovery record, admits the
+        // publisher's ticket and looks the record up with its own Native client.
+        eprintln!("native_isolated_chain stage=peer");
+        let record_b = scratch.0.join("discovery-peer");
+        std::fs::copy(scratch.record(), &record_b)?;
+        std::fs::set_permissions(&record_b, std::fs::Permissions::from_mode(0o600))?;
+        let ids_b = [
+            Identity::generate()?,
+            Identity::generate()?,
+            Identity::generate()?,
+        ];
+        let permit_b = chain_permit(&ids_b, MESH_B, SOURCE_B)?;
+        let [identity_b, _b1, _b2] = ids_b;
+        let ticket_b = Ticket::sign(
+            TicketClaims {
+                network,
+                subject: identity_b.public(),
+                revision: 1,
+                not_before: wall - 1,
+                expires: wall + 60,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &authority,
+        )?;
+        let mut node_b = Node::bind_native_member(
+            identity_b,
+            crate::enrollment::Config {
+                ticket: ticket_b,
+                authorities: vec![authority.public()],
+                sequence_file: scratch.0.join("sequence-peer"),
+            },
+            &[SocketAddr::V4(MESH_B)],
+            crate::Limits {
+                memory_bytes: crate::Limits::default().memory_bytes
+                    + crate::management::MEMORY_BOUND,
+                ..Default::default()
+            },
+            permit_b,
+            wall,
+            0,
+        )?;
+        let peer = node_b.id();
+        let root_b = crate::identity::load(&scratch.0.join("governance-key"))?;
+        node_b.enable_management(
+            crate::management::Config {
+                state_file: scratch.0.join("management-peer"),
+                governance_public: root_b.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            Some(root_b),
+            wall,
+            0,
+        )?;
+        let actions_b = [
+            Action::AddMember(AddMember {
+                node: local,
+                expires: wall + 60,
+                relay: true,
+                data: true,
+            }),
+            Action::AddMember(AddMember {
+                node: peer,
+                expires: wall + 60,
+                relay: true,
+                data: true,
+            }),
+            Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                node: peer,
+                mapping_allow: false,
+                dht_allow: DhtMode::Lookup,
+            }),
+        ];
+        for (index, action) in actions_b.into_iter().enumerate() {
+            let op = Op::signed(
+                &crate::identity::load(&scratch.0.join("governance-key"))?,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: index as u64 + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )?;
+            node_b.submit_config(op, wall, 0)?;
+            let commit = Instant::now() + Duration::from_secs(3);
+            while !node_b.management_ready()
+                || node_b
+                    .management_state()
+                    .is_none_or(|state| state.head().0 != index as u64 + 1)
+            {
+                if Instant::now() > commit {
+                    return Err(Error::Invalid("NATIVE_CHAIN_PEER_COMMIT"));
+                }
+                node_b.poll(wall, started.elapsed().as_millis() as u64)?;
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let seed_path = scratch.0.join("seeds-peer");
+        drop(crate::connectivity::DiscoverySeeds::create(
+            &seed_path,
+            network,
+            peer,
+            &[ticket_a],
+        )?);
+        let seeds = crate::connectivity::DiscoverySeeds::load(&seed_path, network, peer)?;
+        node_b.enable_discovery_with_seeds(
+            seeds,
+            crate::connectivity::discovery::Config {
+                secret: record_b,
+                seeds: vec![],
+                bootstrap: vec![BOOTSTRAP],
+                bootstrap_names: vec![],
+                announce: false,
+                allow_unverified_announce: false,
+            },
+            runtime.handle(),
+            wall,
+            0,
+        )?;
+        let mut got = false;
+        let _ = super::native_mapping_tests::drive(
+            &runtime,
+            &mut node_b,
+            started,
+            deadline,
+            |node| {
+                got |= node
+                    .discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_snapshot())
+                    .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
+                got
+            },
+        );
+        eprintln!(
+            "native_isolated_chain stage=peer-lookup got={got} expected={}",
+            observation.external
+        );
+        if !got {
+            return Err(Error::Invalid("NATIVE_CHAIN_PEER_LOOKUP"));
+        }
+        let peer_cleanup = node_b.stop_discovery();
+        let peer_stopped = runtime.block_on(peer_cleanup.wait());
+        drop(node_b);
+        peer_stopped?;
         // The storage node must hold exactly the tuple the observation produced.
         if !stored.lock().unwrap().contains(&observation.external) {
             return Err(Error::Invalid("NATIVE_CHAIN_STORE_MISMATCH"));
