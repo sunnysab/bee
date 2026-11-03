@@ -608,13 +608,18 @@ fn fixture(seed: bool) -> Result<()> {
                 .discovery
                 .as_ref()
                 .and_then(|worker| worker.test_snapshot())
-                && snapshot.error.is_none()
+                && snapshot.sequence > 0
             {
-                // The seeded key is only satisfied by the announced address; the empty case needs
-                // a published empty batch, which only a finished lookup can produce.
-                if seed && snapshot.hints.contains(&announced)
-                    || (!seed && snapshot.sequence > 0 && snapshot.hints.is_empty())
-                {
+                // A seeded key is only satisfied by the announced address and no error. An empty
+                // lookup is the product's own `DISCOVERY_LOOKUP_EMPTY` batch with no hints, which
+                // is exactly the "no match" outcome this case has to observe.
+                let satisfied = if seed {
+                    snapshot.error.is_none() && snapshot.hints.contains(&announced)
+                } else {
+                    snapshot.hints.is_empty()
+                        && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+                };
+                if satisfied {
                     found = true;
                     break;
                 }
