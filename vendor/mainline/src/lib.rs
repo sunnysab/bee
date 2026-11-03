@@ -23,7 +23,7 @@ pub use dht::{ActorCounters, Dht, DhtBuilder, PeersStatus, RequestError, Testnet
 #[cfg(feature = "node")]
 pub use rpc::{
     config::Config,
-    messages::{MessageType, PutRequestSpecific, RequestSpecific},
+    messages::{Message, MessageType, PutRequestSpecific, RequestSpecific, ResponseSpecific},
     server::{RequestFilter, ServerSettings, MAX_INFO_HASHES, MAX_PEERS, MAX_VALUES},
     ClosestNodes, DatagramIo, GetMutableOutcome, PutError, PutOutcome, PutQueryError, RequestGuard,
     DEFAULT_BOOTSTRAP_NODES, DEFAULT_REQUEST_TIMEOUT,

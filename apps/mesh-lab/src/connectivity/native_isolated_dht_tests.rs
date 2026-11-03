@@ -402,8 +402,11 @@ fn fixture_reply(
             values.len(),
             compact.len()
         );
-        response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
+        // BEP 5 carries the peers as a bencode list of six-byte compact addresses; one bare
+        // string is read as no peers at all and the reply decodes as an empty answer.
+        response.extend_from_slice(b"6:valuesl6:");
         response.extend_from_slice(&compact);
+        response.extend_from_slice(b"e");
     }
     if kind == "find_node" {
         // A real node answers with nodes it knows; the client only bootstraps when it learns one,
@@ -425,6 +428,21 @@ fn fixture_reply(
     response.extend_from_slice(tid);
     response.extend_from_slice(b"1:y1:re");
     response
+}
+
+#[test]
+fn fixture_reply_decodes_as_the_client_reads_it() {
+    use mainline::{Message, MessageType, ResponseSpecific};
+    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
+    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
+    // The client's transaction id is four bytes wide, so the fixture must answer in kind.
+    let reply = fixture_reply(&[0x5a; 20], b"abcd", "get_peers", &[peer], ip, ip);
+    let message = Message::from_bytes(&reply).expect("the client must decode this reply");
+    let MessageType::Response(ResponseSpecific::GetPeers(values)) = message.message_type else {
+        panic!("expected a get_peers response, got {:?}", message.message_type);
+    };
+    assert_eq!(values.values, vec![peer]);
+    assert_eq!(values.responder_id.as_bytes(), &[0x5a; 20]);
 }
 
 #[test]

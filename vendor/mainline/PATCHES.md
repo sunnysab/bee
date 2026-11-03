@@ -411,3 +411,14 @@ cargo test --locked
 
 不新增解析、不改校验、不改 socket 行为；复用同一解析函数，因此 fuzz 命中即为线上路径的问题。
 该入口仅服务 `fuzz/fuzz_targets/dht_record.rs`，不是稳定 API。
+
+## 增量：KRPC 解码结果的测试可见性
+
+动机：fixture（`apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs`）要离线证明自己造的数据报
+真的会被客户端解码成 `get_peers` 回复，否则只能靠真实窗口一次次试错。既有 `decode_krpc` 只返回
+`Result<(), _>`，看不到解码出的变体。
+
+- `src/common/messages.rs`：`pub(crate) struct Message` → `pub struct Message`（仅可见性，无行为变化）。
+- `src/lib.rs`：`rpc::messages` 的再导出追加 `Message`、`ResponseSpecific`。
+
+不新增解析、不改校验、不改 socket 行为；目的仅是让仓库内测试能断言“字节 → 变体”这一事实。

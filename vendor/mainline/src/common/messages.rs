@@ -14,7 +14,7 @@ use crate::common::{Id, Node, ID_SIZE};
 use super::InvalidIdSize;
 
 #[derive(Debug, PartialEq, Clone)]
-pub(crate) struct Message {
+pub struct Message {
     pub transaction_id: u32,
 
     /// The version of the requester or responder.
