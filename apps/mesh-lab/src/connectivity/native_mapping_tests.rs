@@ -383,6 +383,16 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
+/// Drops recorded by this Node so far; a forwarded probe must make one appear.
+fn dropped_datagrams(node: &Node, started: Instant) -> u64 {
+    let wall = wall().unwrap_or(0);
+    node.telemetry
+        .snapshot(wall, started.elapsed().as_millis() as u64)
+        .drops
+        .iter()
+        .sum()
+}
+
 fn fixture_limits() -> Limits {
     Limits {
         max_connections: 8,
@@ -656,6 +666,45 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         if first.external != EXTERNAL || first.local != MESH {
             return Err(Error::Invalid("MAPPING_FIXTURE_FIRST_TUPLE"));
         }
+        // Gate C stage 1: the tuple the mapping just granted must really reach this Node's own
+        // mesh socket. The observer talks from a declared mesh port, the forwarder stands in for
+        // the NAT, and the Node's own HopAuth failure counter proves the datagram arrived.
+        let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
+        let observer_source = SocketAddr::V4(
+            observer
+                .local_addr()?
+                .to_string()
+                .parse::<SocketAddrV4>()
+                .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
+        );
+        let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
+        let drops_before = dropped_datagrams(&node, started);
+        observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
+        let mut facts = (0usize, 0usize, BTreeSet::new(), None);
+        let probe_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < probe_deadline {
+            node.poll(wall()?, started.elapsed().as_millis() as u64)?;
+            facts = forwarder.facts();
+            if facts.0 >= 1 && dropped_datagrams(&node, started) > drops_before {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (external_hits, internal_hits, forward_sources, forward_error) = facts;
+        drop(forwarder);
+        if forward_error.is_some()
+            || external_hits < 1
+            || internal_hits < 1
+            || !forward_sources.contains(&observer_source)
+        {
+            return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
+        }
+        if dropped_datagrams(&node, started) <= drops_before {
+            return Err(Error::Invalid("MAPPING_FIXTURE_PROBE_NOT_DELIVERED"));
+        }
+        eprintln!(
+            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} arrived_and_rejected=true"
+        );
         node.submit_config(
             ops[4].clone(),
             wall()?,
