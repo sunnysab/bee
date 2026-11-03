@@ -484,7 +484,7 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol) -> Result<HostPermit> 
     )
 }
 
-fn drive(
+pub(super) fn drive(
     runtime: &tokio::runtime::Runtime,
     node: &mut Node,
     started: Instant,

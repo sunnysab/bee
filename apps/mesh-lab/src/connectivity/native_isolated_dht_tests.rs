@@ -1005,28 +1005,32 @@ fn owned_native_chain_announce() -> Result<()> {
             },
             runtime.handle(),
         )?;
-        let mut observation = None;
-        let mapping_deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < mapping_deadline {
-            node.poll(wall, started.elapsed().as_millis() as u64)?;
-            if let Some(observed) = node.port_mapping_observation() {
-                observation = Some(observed);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let Some(observation) = observation else {
-            let telemetry = node
-                .telemetry
-                .snapshot(wall, started.elapsed().as_millis() as u64);
-            eprintln!(
-                "native_isolated_chain stage=miss attempts={} successes={} snapshot={}",
-                telemetry.counters[crate::telemetry::Counter::PortMappingAttempts as usize],
-                telemetry.counters[crate::telemetry::Counter::PortMappingSuccess as usize],
-                node.native_mapping_snapshot_for_test().is_some()
+        // The mapping client is an async task on this runtime, so the wait has to drive it; a plain
+        // thread sleep would never run its first attempt.
+        let observation = {
+            let mapping_deadline = Instant::now() + Duration::from_secs(10);
+            let driven = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                mapping_deadline,
+                |node| node.port_mapping_observation().is_some(),
             );
-            return Err(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"));
+            if driven.is_err() {
+                let telemetry = node
+                    .telemetry
+                    .snapshot(wall, started.elapsed().as_millis() as u64);
+                eprintln!(
+                    "native_isolated_chain stage=miss attempts={} successes={} snapshot={}",
+                    telemetry.counters[crate::telemetry::Counter::PortMappingAttempts as usize],
+                    telemetry.counters[crate::telemetry::Counter::PortMappingSuccess as usize],
+                    node.native_mapping_snapshot_for_test().is_some()
+                );
+                return Err(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"));
+            }
+            node.port_mapping_observation()
         };
+        let observation = observation.ok_or(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"))?;
         eprintln!("native_isolated_chain stage=observed");
         // The endpoint is taken from the observation, never chosen by the case.
         if observation.external != CHAIN_EXTERNAL || observation.local != MESH {
