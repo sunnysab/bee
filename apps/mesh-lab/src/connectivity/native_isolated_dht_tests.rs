@@ -1377,6 +1377,11 @@ fn owned_native_chain_announce() -> Result<()> {
         if !stored.lock().unwrap().contains(&observation.external) {
             return Err(Error::Invalid("NATIVE_CHAIN_STORE_MISMATCH"));
         }
+        // One datagram to a legal alias on a port no rule allows: the launcher requires the
+        // namespace to have dropped it, which is what makes the rule counters attributable.
+        let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+        let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+        let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
         summary = Some((
             observation.external,
             forwarded,
