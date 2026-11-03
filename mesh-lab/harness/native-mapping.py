@@ -21,6 +21,12 @@ CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{n
          for name in ('pmp', 'pcp')}
 CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
+SUMMARIES = {
+    'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
+                      re.MULTILINE),
+}
+DEFAULT_SUMMARY = re.compile(
+    r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', re.MULTILINE)
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
@@ -193,6 +199,14 @@ def blocks(text, pattern):
                 break
         found.setdefault(match.group(1), []).append('\n'.join(body))
     return found
+
+
+def drop_packets(path, chain="output"):
+    """Packets the given chain dropped, from a real counter line."""
+    text = path.read_text()
+    block = chain_block(text, chain) or ""
+    match = re.search(r"counter packets (\d+) bytes \d+ drop", block)
+    return int(match.group(1)) if match else 0
 
 
 def check_ruleset(path):
@@ -516,13 +530,21 @@ exit "$payload_status"
         check_ruleset(post_path)
         counters = [line.strip() for line in post_path.read_text().splitlines()
                     if 'counter' in line and ' drop' in line]
+        dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
+        if args.case == "dht":
+            # The fixture sends one datagram the rules must drop; a zero here means the
+            # OS-level evidence is missing, so the run cannot claim B-08.
+            require(dropped["output"] >= 1, "nftables output did not drop the probe")
         output = ((directory / 'run.stdout').read_text(errors='replace') + '\n'
                   + (directory / 'run.stderr').read_text(errors='replace'))
-        observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
+        summary = SUMMARIES.get(args.case, DEFAULT_SUMMARY)
+        observed = code == 0 and bool(summary.search(output))
+        require(observed, 'case success summary missing')
         write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
                    'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
                    'nftables_after_sha256': sha(post_path.read_bytes()),
                    'nftables_drop_counters': counters,
+                   'nftables_dropped': dropped,
                    'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
                    'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                    'remote_nat_delete_proven': False,

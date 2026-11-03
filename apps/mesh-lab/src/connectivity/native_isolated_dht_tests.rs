@@ -411,9 +411,16 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PEER_ADMITTED"));
         }
+        // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
+        // which is what makes the rule counters attributable to this run.
+        let probe = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(*MESH.ip(), 0)))?;
+        let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+        if probe.send_to(b"probe", SocketAddr::V4(probed)).is_err() {
+            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"));
+        }
         eprintln!(
             "native_isolated_dht record=true responder_hits={} undeclared_hits={} \
-             undeclared_denied=true empty_query_clean=true peer_denied=permit_only source={SOURCE}",
+             undeclared_denied=true empty_query_clean=true peer_denied=permit_only probe=1 rebound=true source={SOURCE}",
             hits.load(Ordering::Relaxed),
             undeclared_hits
         );
