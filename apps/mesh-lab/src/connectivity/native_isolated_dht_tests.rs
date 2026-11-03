@@ -581,20 +581,31 @@ fn fixture(seed: bool) -> Result<()> {
             thread::sleep(Duration::from_millis(2));
         }
         eprintln!("native_isolated_dht stage=discovery");
-        node.enable_discovery(
+        // The same protected record `protected_key` created holds the key the seeded record was
+        // stored under; a second path would derive a different key.
+        let config = |bootstrap: Vec<SocketAddrV4>, names: Vec<String>| {
             crate::connectivity::discovery::Config {
-                // The same protected record `protected_key` created holds the key the seeded
-                // record was stored under; a second path would derive a different key.
                 secret: scratch.record(),
                 seeds: vec![],
-                // Only the responder: reaching the record proves one iterative hop.
-                bootstrap: vec![BOOTSTRAP],
-                bootstrap_names: vec![],
+                bootstrap,
+                bootstrap_names: names,
                 announce: false,
                 allow_unverified_announce: false,
-            },
-            runtime.handle(),
-        )?;
+            }
+        };
+        // B-07: neither a host name nor a missing literal bootstrap may let the library fall back
+        // to its own default public nodes; both starts are refused before any actor exists.
+        for refused in [
+            config(vec![BOOTSTRAP], vec!["dht.transmissionbt.com".into()]),
+            config(vec![], vec![]),
+        ] {
+            match node.enable_discovery(refused, runtime.handle()) {
+                Err(Error::Invalid("DISCOVERY_UNSUPPORTED")) => {}
+                _ => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_DEFAULT_BOOTSTRAP")),
+            }
+        }
+        // Only the responder: reaching the record proves one iterative hop.
+        node.enable_discovery(config(vec![BOOTSTRAP], vec![]), runtime.handle())?;
         eprintln!("native_isolated_dht stage=lookup");
         let mut found = false;
         let mut undeclared_hits = 0;
@@ -699,8 +710,8 @@ fn fixture(seed: bool) -> Result<()> {
         };
         eprintln!(
             "native_isolated_dht {} responder_hits={} holder_hits={} undeclared_hits={} \
-             undeclared_denied=true peer_denied=permit_only probe=1 probe_from={probe} \
-             probe_errno={probe_errno} rebound=true source={SOURCE}",
+             undeclared_denied=true default_bootstrap=denied peer_denied=permit_only \
+             probe=1 probe_from={probe} probe_errno={probe_errno} rebound=true source={SOURCE}",
             if seed {
                 "record=true empty_query_clean=not_covered"
             } else {
