@@ -637,8 +637,6 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         }
         // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
         // which is what makes the rule counters attributable to this run.
-        // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
-        // which is what makes the rule counters attributable to this run.
         let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
         let mut probe = None;
         let mut probe_error = None;
@@ -651,13 +649,19 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
             let socket = UdpSocket::bind(SocketAddrV4::new(alias, 0))?;
             match socket.send_to(b"probe", SocketAddr::V4(probed)) {
                 Ok(_) => {
-                    probe = Some(alias);
+                    probe = Some((alias, 0));
+                    break;
+                }
+                // A datagram the ruleset drops comes back as EPERM even though it reached the
+                // output hook and was counted; the launcher's counter read is the authority.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    probe = Some((alias, error.raw_os_error().unwrap_or(1)));
                     break;
                 }
                 Err(error) => probe_error = Some(format!("{alias}: {error:?}")),
             }
         }
-        let Some(probe) = probe else {
+        let Some((probe, probe_errno)) = probe else {
             eprintln!(
                 "native_isolated_dht stage=probe error={}",
                 probe_error.unwrap_or_default()
@@ -667,7 +671,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         eprintln!(
             "native_isolated_dht record=true responder_hits={} holder_hits={} undeclared_hits={} \
              undeclared_denied=true empty_query_clean=not_covered peer_denied=permit_only \
-             probe=1 probe_from={probe} rebound=true source={SOURCE}",
+             probe=1 probe_from={probe} probe_errno={probe_errno} rebound=true source={SOURCE}",
             hits.load(Ordering::Relaxed),
             holder_hits.load(Ordering::Relaxed),
             undeclared_hits
