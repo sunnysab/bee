@@ -861,7 +861,9 @@ fn owned_native_chain_announce() -> Result<()> {
     use super::native_mapping_tests::{Forwarder, Gateway};
 
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(14);
+    // One discovery cycle is one full lookup (about 13 s) and the announce follows it, so the case
+    // needs more than a single query; the launcher's 35 s payload allowance still bounds it.
+    let deadline = started + Duration::from_secs(26);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
