@@ -3,9 +3,9 @@
 //! The caller must independently establish the protected provenance of `authority`.
 //! Metadata is not a capability, and this module does not grant Mesh membership.
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id};
-use std::collections::BTreeSet;
 #[cfg(feature = "isolated-kernel-fixture")]
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

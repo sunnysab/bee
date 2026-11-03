@@ -305,7 +305,6 @@ fn relay(
     Ok(())
 }
 
-
 /// A bencoded byte value that follows `marker` (for example `9:info_hash20:`).
 fn bencode_bytes<'a>(request: &'a [u8], marker: &[u8], length: usize) -> Option<&'a [u8]> {
     let start = request.windows(marker.len()).position(|w| w == marker)? + marker.len();
@@ -316,7 +315,10 @@ fn bencode_bytes<'a>(request: &'a [u8], marker: &[u8], length: usize) -> Option<
 fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
     let start = request.windows(marker.len()).position(|w| w == marker)? + marker.len();
     let end = start + request.get(start..)?.iter().position(|b| *b == b'e')?;
-    std::str::from_utf8(request.get(start..end)?).ok()?.parse().ok()
+    std::str::from_utf8(request.get(start..end)?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// A fixture DHT server that really stores what an `announce_peer` tells it and serves that value
@@ -443,7 +445,10 @@ fn fixture_reply_decodes_as_the_client_reads_it() {
     let reply = fixture_reply(&[0x5a; 20], b"abcd", "get_peers", &[peer], ip, ip);
     let message = Message::from_bytes(&reply).expect("the client must decode this reply");
     let MessageType::Response(ResponseSpecific::GetPeers(values)) = message.message_type else {
-        panic!("expected a get_peers response, got {:?}", message.message_type);
+        panic!(
+            "expected a get_peers response, got {:?}",
+            message.message_type
+        );
     };
     assert_eq!(values.values, vec![peer]);
     assert_eq!(values.responder_id.as_bytes(), &[0x5a; 20]);
@@ -460,9 +465,7 @@ fn fixture_reply_uses_real_key_lengths() {
         !reply.windows(7).any(|window| window == b"5:nodes"),
         "a lookup answer with peers must not also carry a node list"
     );
-    assert!(
-        empty.windows(7).any(|window| window == b"5:nodes")
-    );
+    assert!(empty.windows(7).any(|window| window == b"5:nodes"));
     assert!(
         !empty.windows(7).any(|window| window == b"6:values"),
         "an answer with no peers must not carry an empty value list"
@@ -519,7 +522,9 @@ fn store_responder(
         let Some(tid) = transaction(request) else {
             continue;
         };
-        let SocketAddr::V4(source) = peer else { continue };
+        let SocketAddr::V4(source) = peer else {
+            continue;
+        };
         let kind = request_kind(request);
         eprintln!("native_isolated_dht store request={kind} from={source}");
         if kind == "announce_peer" {
@@ -1810,7 +1815,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 "native_isolated_chain stage=mapping-expired expired={observation_gone} \
                  approval_gone={approval_gone} still_gone={still_gone}"
             );
-            if walked.is_err() || !observation_gone || !approval_gone || !still_gone
+            if walked.is_err()
+                || !observation_gone
+                || !approval_gone
+                || !still_gone
                 || announces_after != 0
             {
                 return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
@@ -1947,20 +1955,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_SEED"));
         }
         let mut got = false;
-        let _ = super::native_mapping_tests::drive(
-            &runtime,
-            &mut node_b,
-            started,
-            deadline,
-            |node| {
+        let _ =
+            super::native_mapping_tests::drive(&runtime, &mut node_b, started, deadline, |node| {
                 got |= node
                     .discovery
                     .as_ref()
                     .and_then(|worker| worker.test_snapshot())
                     .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
                 got
-            },
-        );
+            });
         eprintln!(
             "native_isolated_chain stage=peer-lookup got={got} expected={}",
             observation.external
@@ -1986,7 +1989,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let (wall_now, now) = clock(started)?;
         // A mapped fixture may not admit a discovered peer (`strict_fixture_mapping`): the gate
         // itself refuses the combination, so record the refusal instead of claiming a session.
-        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now) {
+        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)
+        {
             Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED")) => {
                 eprintln!(
                     "native_isolated_chain stage=connect-denied gate=discovered_neighbor_mapped_fixture"
@@ -2048,7 +2052,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let mut delivered = false;
         while Instant::now() < data_deadline {
             pump_pair(&mut node, &mut node_b, started)?;
-            if node.receive_ip().is_some_and(|received| received.packet == packet) {
+            if node
+                .receive_ip()
+                .is_some_and(|received| received.packet == packet)
+            {
                 delivered = true;
                 break;
             }
