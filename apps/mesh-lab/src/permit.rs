@@ -540,7 +540,21 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         .map(RawGatewayMapping::into_mapping)
         .transpose()?;
     if let Some(mapping) = &gateway_mapping {
-        strict_fixture_mapping(mapping, raw.public_dht, raw.discovery_peers)?;
+        // The grant hands out roles, not one node's shape: it may pair a gateway mapping with the
+        // dynamic-peer role so a fixture can run a publisher and a dialer. No single node spec may
+        // hold both, and that rule stays in `strict_fixture_mapping` for every spec that maps.
+        mapping.validate_declaration()?;
+        require(
+            !raw.public_dht
+                && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
+                && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
+                && mapping.upnp_http_ports.is_empty()
+                && mapping
+                    .protocols
+                    .iter()
+                    .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp)),
+            "FIXTURE_MAPPING_DENIED",
+        )?;
     }
     require(
         !(raw.public_dht && !raw.isolated_dht.is_empty())
@@ -1940,6 +1954,32 @@ pub(crate) mod tests {
                 .unwrap()
                 .isolated_dht
                 .is_empty()
+        );
+        // The grant is a role container: it may hand out a mapping and the dynamic-peer role, so a
+        // fixture can run a publisher and a dialer in different specs.
+        assert!(
+            build(
+                "\"public_dht\":false, \"discovery_peers\":true, \"gateway_mapping\":{\
+                 \"gateway\":\"11.0.0.3\", \"mesh\":\"11.0.0.1:47817\", \
+                 \"protocols\":[\"nat-pmp\"], \"upnp_http_ports\":[]}"
+            )
+            .is_ok(),
+            "a grant may pair a mapping with the dynamic-peer role"
+        );
+        // A single mapping spec still may not carry the role; that gate is unchanged.
+        let mapping = GatewayMapping {
+            gateway: Ipv4Addr::new(11, 0, 0, 3),
+            mesh: SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817),
+            protocols: vec![MappingProtocol::NatPmp],
+            upnp_http_ports: Vec::new(),
+        };
+        assert!(strict_fixture_mapping(&mapping, false, false).is_ok());
+        assert_eq!(
+            strict_fixture_mapping(&mapping, false, true)
+                .err()
+                .unwrap()
+                .to_string(),
+            "FIXTURE_MAPPING_DENIED"
         );
         let enabled = build("\"public_dht\":false, \"isolated_dht\":[\"11.0.0.2:6881\"]").unwrap();
         assert_eq!(enabled.isolated_dht, ["11.0.0.2:6881".parse().unwrap()]);
