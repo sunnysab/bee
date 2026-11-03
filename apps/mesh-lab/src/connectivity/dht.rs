@@ -174,6 +174,8 @@ impl DhtBackend {
             .map_err(|_| Error::Invalid("DHT_BUILD_FAILED"))?;
         let actual = client.try_info().map_err(request_error)?.local_addr();
         if actual != local {
+            #[cfg(feature = "isolated-kernel-fixture")]
+            eprintln!("dht_local_mismatch requested={local} actual={actual}");
             return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
         }
         status.finish(initial)?;

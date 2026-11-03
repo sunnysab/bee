@@ -201,6 +201,18 @@ def blocks(text, pattern):
     return found
 
 
+def chain_block(text, name):
+    """One chain body, matched by brace depth so port sets do not end it early."""
+    for match in re.finditer(rf'chain\s+{name}\s*\{{', text):
+        depth, body = 0, []
+        for line in text[match.start():].splitlines():
+            body.append(line)
+            depth += line.count('{') - line.count('}')
+            if depth == 0:
+                return '\n'.join(body)
+    return None
+
+
 def drop_packets(path, chain="output"):
     """Packets the given chain dropped, from a real counter line."""
     text = path.read_text()
