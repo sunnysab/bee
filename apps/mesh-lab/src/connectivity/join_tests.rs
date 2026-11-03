@@ -10,10 +10,17 @@ use super::{DiscoverySecret, dht::DhtBackend};
 #[cfg(all(test, feature = "connectivity-mapping"))]
 #[path = "automatic_join_tests.rs"]
 mod automatic_join_tests;
+#[cfg(all(feature = "isolated-kernel-fixture", feature = "connectivity-mapping"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "isolated-kernel-fixture",
+    feature = "connectivity-dht"
+))]
+#[path = "native_isolated_dht_tests.rs"]
+mod native_isolated_dht_tests;
 #[cfg(feature = "isolated-kernel-fixture")]
 #[path = "native_lookup_tests.rs"]
 mod native_lookup_tests;
-#[cfg(all(feature = "isolated-kernel-fixture", feature = "connectivity-mapping"))]
 #[path = "native_mapping_tests.rs"]
 mod native_mapping_tests;
 #[cfg(feature = "isolated-kernel-fixture")]

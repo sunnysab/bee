@@ -18,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{name}_mapping_lifecycle'
          for name in ('pmp', 'pcp')}
+CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                'owned_native_isolated_dht_lookup')
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
@@ -239,7 +241,8 @@ def run(args):
     grant_raw = private_bytes(directory / 'authorization.json')
     grant = json.loads(grant_raw)
     require(set(grant) == {'version', 'purpose', 'source_manifest_sha256', 'created_at', 'expires_at',
-                           'cleanup_id', 'public_dht', 'discovery_peers', 'gateway_mapping'}, 'grant schema')
+                           'cleanup_id', 'public_dht', 'discovery_peers', 'gateway_mapping',
+                           'isolated_dht'}, 'grant schema')
     require(type(grant['version']) is int and type(grant['created_at']) is int
             and type(grant['expires_at']) is int and grant['version'] == 1
             and grant['purpose'] == 'isolated_kernel_fixture_authorization'
@@ -247,8 +250,18 @@ def run(args):
             and grant['expires_at'] - grant['created_at'] == 90
             and grant['public_dht'] is False and grant['discovery_peers'] is False
             and re.fullmatch('[0-9a-f]{32}', grant['cleanup_id']), 'grant identity')
-    require(grant['gateway_mapping'] == {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
-            'protocols': ['pcp' if args.case == 'pcp' else 'nat-pmp'], 'upnp_http_ports': []}, 'mapping grant')
+    isolated = grant['isolated_dht']
+    require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
+            and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
+            'isolated dht grant')
+    if args.case == 'dht':
+        require(len(isolated) >= 1 and grant['gateway_mapping'] is None
+                and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
+    else:
+        require(not isolated
+                and grant['gateway_mapping'] == {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
+                    'protocols': ['pcp' if args.case == 'pcp' else 'nat-pmp'], 'upnp_http_ports': []},
+                'mapping grant')
     clock = json.loads(private_bytes(directory / 'clock.json'))
     require(type(clock.get('wall')) in (int, float) and type(clock.get('monotonic')) in (int, float),
             'clock schema')
@@ -310,7 +323,7 @@ def run(args):
     binary = Path(artifacts[0]['executable'])
     require(binary.resolve().is_relative_to(build_dir.resolve()), 'artifact outside private target')
     executable, digest = sealed_binary(binary)
-    anchors, gate_read, gate_write = [], None, None
+    anchors, gate_read, gate_write, ruleset = [], None, None, None
     try:
         listed = subprocess.check_output([f'/proc/self/fd/{executable}', '--list'], pass_fds=(executable,),
                                          timeout=5, env=env, close_fds=True)
@@ -325,6 +338,8 @@ def run(args):
         launch_env = {k: v for k, v in env.items() if not k.startswith('MESH_NATIVE_')}
         launch_env.update(BEE_NATIVE_HOST_USERNS=str(user), BEE_NATIVE_HOST_NETNS=str(net))
         gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
+        ruleset_path = directory / 'nftables.ruleset'
+        ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         setup = f'''set -euo pipefail
 read -r permission <&{gate_read}
 test "$permission" = go
@@ -332,6 +347,20 @@ ip link set lo up
 ip addr add 11.0.0.1/32 dev lo
 ip addr add 11.0.0.2/32 dev lo
 ip addr add 11.0.0.3/32 dev lo
+nft add table inet meshfixture
+nft 'add chain inet meshfixture output {{ type filter hook output priority 0; policy drop; }}'
+nft 'add chain inet meshfixture input {{ type filter hook input priority 0; policy drop; }}'
+nft 'add chain inet meshfixture forward {{ type filter drop priority 0; policy drop; }}'
+nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
+nft add rule inet meshfixture output counter drop
+nft add rule inet meshfixture input ip saddr 11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport 5351 counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft add rule inet meshfixture input counter drop
+test "$(nft list ruleset | grep -c 'counter')" -ge 8
+nft list ruleset > /proc/self/fd/3
 exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
 '''
         command = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
@@ -345,13 +374,14 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
             allowance = min(35, clock_check(grant, clock) - 5)
             owned_gate, gate_write = gate_write, None
             code = bounded_process(command, launch_env, out, err, allowance,
-                                   pass_fds=(executable, gate_read), gate=owned_gate,
+                                   pass_fds=(executable, gate_read, ruleset), gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40))
         clock_check(grant, clock, 5)
         output = (directory / 'run.stderr').read_text(errors='replace')
         observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
         write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
+                   'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
                    'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
                    'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                    'remote_nat_delete_proven': False,
@@ -360,6 +390,8 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
     finally:
         for fd in anchors:
             os.close(fd)
+        if ruleset is not None:
+            os.close(ruleset)
         if gate_read is not None:
             os.close(gate_read)
         if gate_write is not None:
@@ -371,7 +403,7 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp'}, 'cases')
+    require(set(CASES) == {'pmp', 'pcp', 'dht'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')
