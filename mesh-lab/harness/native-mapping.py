@@ -42,7 +42,7 @@ SUMMARIES = {
     # The expiry run proves the tuple and the approval behind it are gone, never a reused lease.
     'chain-expiry': re.compile(
         r'^native_isolated_chain_degraded mapping=expired expired=true approval_gone=true '
-        r'.*stored_before=true stored_after=0 rebound=true ',
+        r'.*stored_before=true new_announces=0 rebound=true ',
         re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(

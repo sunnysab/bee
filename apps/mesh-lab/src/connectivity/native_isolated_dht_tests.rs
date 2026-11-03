@@ -495,6 +495,7 @@ fn store_responder(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
     hits: &Arc<AtomicUsize>,
+    announces: &Arc<AtomicUsize>,
     store: Arc<std::sync::Mutex<Vec<SocketAddrV4>>>,
 ) -> Result<()> {
     const ID: [u8; 20] = [0x5a; 20];
@@ -517,6 +518,7 @@ fn store_responder(
         let kind = request_kind(request);
         eprintln!("native_isolated_dht store request={kind} from={source}");
         if kind == "announce_peer" {
+            announces.fetch_add(1, Ordering::Relaxed);
             let implied = bencode_int(request, b"12:implied_porti").unwrap_or(0) == 1;
             if let (Some(_key), Some(port)) = (
                 bencode_bytes(request, b"9:info_hash20:", 20),
@@ -1232,12 +1234,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     store_socket.set_nonblocking(true)?;
     let store_stop = Arc::new(AtomicBool::new(false));
     let store_hits = Arc::new(AtomicUsize::new(0));
+    let announces = Arc::new(AtomicUsize::new(0));
     let store_guard = Responder {
         stop: Arc::clone(&store_stop),
         worker: Some({
-            let (stop, hits, store) = (
+            let (stop, hits, announces, store) = (
                 Arc::clone(&store_stop),
                 Arc::clone(&store_hits),
+                Arc::clone(&announces),
                 Arc::clone(&stored),
             );
             thread::spawn(move || {
@@ -1248,7 +1252,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     }
                     return Ok(());
                 }
-                store_responder(store_socket, stop, &hits, store)
+                store_responder(store_socket, stop, &hits, &announces, store)
             })
         }),
     };
@@ -1336,7 +1340,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
 
     let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
     let mut degraded_code: Option<(String, bool)> = None;
-    let mut expiry_record: Option<(bool, bool, bool)> = None;
+    let mut expiry_record: Option<(bool, bool, bool, usize)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1580,6 +1584,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
         if mode == ChainMode::MappingExpiry {
+            let announces_before = announces.load(Ordering::Relaxed);
             let expiry_deadline = Instant::now() + Duration::from_secs(20);
             let walked = super::native_mapping_tests::drive(
                 &runtime,
@@ -1607,6 +1612,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 revive_deadline,
                 |_| false,
             );
+            let announces_after = announces
+                .load(Ordering::Relaxed)
+                .saturating_sub(announces_before);
             let still_gone = node.port_mapping_observation().is_none()
                 && node
                     .discovery
@@ -1617,13 +1625,20 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 "native_isolated_chain stage=mapping-expired expired={observation_gone} \
                  approval_gone={approval_gone} still_gone={still_gone}"
             );
-            if walked.is_err() || !observation_gone || !approval_gone || !still_gone {
+            if walked.is_err() || !observation_gone || !approval_gone || !still_gone
+                || announces_after != 0
+            {
                 return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
             }
+            // The launcher attributes rule counters to one out-of-set datagram; the case owes it.
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
             expiry_record = Some((
                 observation_gone,
                 approval_gone,
                 stored.lock().unwrap().contains(&observation.external),
+                announces_after,
             ));
             summary = Some((
                 observation.external,
@@ -1914,11 +1929,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
-    if let Some((observation_gone, approval_gone, stored_before)) = expiry_record {
+    if let Some((observation_gone, approval_gone, stored_before, announces_after)) = expiry_record {
         eprintln!(
             "native_isolated_chain_degraded mapping=expired expired={observation_gone} \
              approval_gone={approval_gone} endpoint={external} stored_before={stored_before} \
-             stored_after=0 rebound=true source={SOURCE}"
+             new_announces={announces_after} rebound=true source={SOURCE}"
         );
         return Ok(());
     }
