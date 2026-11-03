@@ -39,8 +39,10 @@ CASES['chain-expired'] = ('connectivity::join_tests::native_isolated_dht_tests::
                           'owned_native_chain_member_expired')
 CASES['chain-replay'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_replay_rejected')
+CASES['chain-foreign'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                          'owned_native_chain_foreign_interface')
 ISOLATED = {'dht', 'dht-empty', 'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-            'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay'}
+            'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay', 'chain-foreign'}
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
@@ -49,6 +51,11 @@ SUMMARIES = {
     'chain': re.compile(
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
+        re.MULTILINE),
+    # A socket the permit does not declare must be refused inside the same namespace.
+    'chain-foreign': re.compile(
+        r'^native_isolated_chain_negative interface=foreign code=[A-Z0-9_]+ denied=true '
+        r'rebound=true ',
         re.MULTILINE),
     # A replayed operation must be refused and must not move the committed head.
     'chain-replay': re.compile(
@@ -143,7 +150,7 @@ def source_check(manifest):
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
     if manifest.get('case') in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
                                'chain-recovery', 'chain-removed', 'chain-expired',
-                               'chain-replay'):
+                               'chain-replay', 'chain-foreign'):
         required = common | mapping | dht
     elif manifest.get('case') in ISOLATED:
         required = common | dht
@@ -463,7 +470,8 @@ def run(args):
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
     if args.case in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-                     'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay'):
+                     'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
+                     'chain-foreign'):
         # One grant enables both roles: the mapping legs and the isolated DHT targets.
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] == {'gateway': '11.0.0.3',
@@ -659,7 +667,7 @@ exit "$payload_status"
 def selfcheck():
     require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
                            'chain-expiry', 'chain-change', 'chain-recovery', 'chain-removed',
-                           'chain-expired', 'chain-replay'}, 'cases')
+                           'chain-expired', 'chain-replay', 'chain-foreign'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')

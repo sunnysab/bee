@@ -1211,6 +1211,15 @@ fn owned_native_chain_replay_rejected() -> Result<()> {
     chain_body(ChainMode::ReplayRejected)
 }
 
+/// Negative matrix, interface: a socket the permit does not declare must be refused even though it
+/// sits in the same fixture namespace.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_foreign_interface() -> Result<()> {
+    chain_body(ChainMode::ForeignInterface)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1222,6 +1231,7 @@ enum ChainMode {
     MemberRemoved,
     MemberExpired,
     ReplayRejected,
+    ForeignInterface,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1424,6 +1434,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut removal_record: Option<(bool, usize)> = None;
     let mut expiry_member_record: Option<(bool, usize)> = None;
     let mut replay_record: Option<String> = None;
+    let mut interface_record: Option<String> = None;
+    let probe_permit = permit.clone();
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1666,6 +1678,29 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::ForeignInterface {
+            // The peer's declared listener, not this node's: same namespace, undeclared socket.
+            let foreign = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 47819))?;
+            let code = match crate::native::check_udp_socket(&probe_permit, &foreign) {
+                Err(Error::Invalid(code)) => code,
+                Err(_) => "OTHER",
+                Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_ALLOWED")),
+            };
+            eprintln!("native_isolated_chain stage=interface code={code} denied=true");
+            drop(foreign);
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            interface_record = Some(code.to_string());
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::ReplayRejected {
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
@@ -2340,6 +2375,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some(code) = interface_record {
+        eprintln!(
+            "native_isolated_chain_negative interface=foreign code={code} denied=true \
+             rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some(code) = replay_record {
         eprintln!(
             "native_isolated_chain_negative replay=refused code={code} head_unchanged=true \
