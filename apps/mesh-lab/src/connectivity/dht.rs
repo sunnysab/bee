@@ -291,6 +291,10 @@ impl DhtBackend {
         }
         #[cfg(test)]
         {
+            eprintln!(
+                "dht lookup raw={raw} zero={zero} private={private} found={}",
+                found.len()
+            );
             *lock(&self.lookup_observation) = Some((raw, zero, private, found.len()));
         }
 
