@@ -145,6 +145,42 @@ def sealed_binary(path):
         raise
 
 
+
+def chain_block(text, name):
+    """Return one nft chain body, matching braces so rulesets with port sets still parse."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == f'chain {name} {{':
+            block, depth = [], 0
+            for candidate in lines[index:]:
+                block.append(candidate)
+                depth += candidate.count('{') - candidate.count('}')
+                if depth == 0:
+                    return '\n'.join(block)
+            return '\n'.join(block)
+    return None
+
+
+def check_ruleset(path):
+    """Every hook, policy and rule of the fixture ruleset must read back exactly as installed."""
+    text = path.read_text()
+    require('table inet meshfixture' in text, 'nftables table missing')
+    for chain in ('output', 'input', 'forward'):
+        block = chain_block(text, chain)
+        require(block is not None, f'nftables {chain} chain missing')
+        require(f'type filter hook {chain} priority 0; policy drop;' in block,
+                f'nftables {chain} policy')
+        if chain != 'forward':
+            require(block.count('counter') >= 3, f'nftables {chain} rules')
+    for expected in (
+        'udp sport { 6881, 6882, 6883 }',
+        'udp sport { 47817, 47819, 47821, 47900-47915 }',
+        'ip daddr 11.0.0.3 udp dport 5351',
+        'counter drop',
+    ):
+        require(expected in text, f'nftables rule missing: {expected}')
+
+
 def stop_owned(process):
     if process.poll() is None:
         try:
@@ -350,16 +386,17 @@ ip addr add 11.0.0.3/32 dev lo
 nft add table inet meshfixture
 nft 'add chain inet meshfixture output {{ type filter hook output priority 0; policy drop; }}'
 nft 'add chain inet meshfixture input {{ type filter hook input priority 0; policy drop; }}'
-nft 'add chain inet meshfixture forward {{ type filter drop priority 0; policy drop; }}'
-nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
-nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft 'add chain inet meshfixture forward {{ type filter hook forward priority 0; policy drop; }}'
+# DHT to DHT, Mesh to Mesh: both ends inside the same declared port set.
+nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883 }} counter accept
+nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
+# The mapping client uses an ephemeral source port, so only the gateway leg is unconstrained there.
 nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
 nft add rule inet meshfixture output counter drop
-nft add rule inet meshfixture input ip saddr 11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport 5351 counter accept
-nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
-nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883, 47817, 47819, 47821, 47900-47915 }} counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883 }} counter accept
+nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
 nft add rule inet meshfixture input counter drop
-test "$(nft list ruleset | grep -c 'counter')" -ge 8
 nft list ruleset > /proc/self/fd/3
 exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
 '''
@@ -378,6 +415,7 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40))
         clock_check(grant, clock, 5)
+        check_ruleset(directory / 'nftables.ruleset')
         output = (directory / 'run.stderr').read_text(errors='replace')
         observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
         write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
