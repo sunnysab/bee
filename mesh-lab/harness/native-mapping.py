@@ -627,8 +627,32 @@ def selfcheck():
         def synthetic_wall_jump():
             if marker.exists():
                 raise RuntimeError('selfcheck clock jump')
-        child = 'import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("selfcheck");time.sleep(5)'
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
+        # Exercise the real verify barrier: ruleset dump, readiness byte, then release.
+        ruleset = base / 'sample.ruleset'
+        ruleset_fd = os.open(ruleset, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
+        gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
+        verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
+        sample = 'table inet meshfixture {\n\tchain output {\n\t\ttype filter hook output priority 0; '
+        sample += 'policy drop;\n\t\t' + '\n\t\t'.join(EXPECTED_RULES['output'])
+        sample += '\n\t}\n\tchain input {\n\t\ttype filter hook input priority 0; policy drop;\n\t\t'
+        sample += '\n\t\t'.join(EXPECTED_RULES['input'])
+        sample += '\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n\t}\n}\n'
+        sample_path = base / 'sample.txt'
+        sample_path.write_text(sample)
+        child = ('import os,sys;os.read(int(sys.argv[5]),3);os.write(int(sys.argv[1]),open(sys.argv[2],\'rb\').read());'
+                 'os.write(int(sys.argv[3]),b\'ready\\n\');os.read(int(sys.argv[4]),3)')
+        with open(os.devnull, 'wb') as output:
+            code = bounded_process(
+                [sys.executable, '-c', child, str(ruleset_fd), str(sample_path),
+                 str(ready_write), str(verify_read), str(gate_read)],
+                clean_env, output, output, 10,
+                pass_fds=(ruleset_fd, ready_write, verify_read, gate_read),
+                gate=gate_write,
+                verify=(ruleset, verify_write, ready_read, ready_write))
+        require(code == 0, 'verify barrier did not release the payload')
+        child = 'import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("selfcheck");time.sleep(5)'
         clean_env['TMPDIR'] = str(scratch)
         with open(os.devnull, 'wb') as output:
             try:
