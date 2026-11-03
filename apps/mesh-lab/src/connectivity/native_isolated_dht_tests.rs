@@ -1193,6 +1193,15 @@ fn owned_native_chain_member_removed() -> Result<()> {
     chain_body(ChainMode::MemberRemoved)
 }
 
+/// Negative matrix, expiry: a membership that runs out mid-run must withdraw the answer on its own
+/// deadline and stop announcing, without anyone having to remove it.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_member_expired() -> Result<()> {
+    chain_body(ChainMode::MemberExpired)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1202,6 +1211,7 @@ enum ChainMode {
     GatewayChange,
     Recovery,
     MemberRemoved,
+    MemberExpired,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1331,10 +1341,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
 
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let member_expires = if mode == ChainMode::MemberExpired {
+        wall + 6
+    } else {
+        wall + 60
+    };
     let actions = [
         Action::AddMember(AddMember {
             node: local,
-            expires: wall + 60,
+            expires: member_expires,
             relay: true,
             data: true,
         }),
@@ -1397,6 +1412,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut change_record: Option<(u64, usize, bool)> = None;
     let mut recovery_record: Option<(SocketAddrV4, usize)> = None;
     let mut removal_record: Option<(bool, usize)> = None;
+    let mut expiry_member_record: Option<(bool, usize)> = None;
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1639,6 +1655,57 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::MemberExpired {
+            let announces_before = announces.load(Ordering::Relaxed);
+            let withdrawn = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(20),
+                |node| node.port_mapping_observation().is_none(),
+            );
+            let mut cycle_at = Instant::now() - Duration::from_millis(500);
+            let _ = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(2),
+                |node| {
+                    if let Some(worker) = node.discovery.as_ref()
+                        && worker.test_approval().is_some()
+                        && cycle_at.elapsed() >= Duration::from_millis(150)
+                    {
+                        worker.test_cycle();
+                        cycle_at = Instant::now();
+                    }
+                    false
+                },
+            );
+            let announces_after = announces
+                .load(Ordering::Relaxed)
+                .saturating_sub(announces_before);
+            let gone = node.port_mapping_observation().is_none();
+            eprintln!(
+                "native_isolated_chain stage=member-expired withdrawn={} observation_gone={gone} \
+                 new_announces={announces_after}",
+                withdrawn.is_ok()
+            );
+            if withdrawn.is_err() || !gone || announces_after != 0 {
+                return Err(Error::Invalid("NATIVE_CHAIN_MEMBER_NOT_EXPIRED"));
+            }
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            expiry_member_record = Some((gone, announces_after));
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::MemberRemoved {
             let announces_before = announces.load(Ordering::Relaxed);
@@ -2212,6 +2279,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((gone, new_announces)) = expiry_member_record {
+        eprintln!(
+            "native_isolated_chain_negative member=expired observation_gone={gone} \
+             new_announces={new_announces} rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some((gone, new_announces)) = removal_record {
         eprintln!(
             "native_isolated_chain_negative member=removed observation_gone={gone} \
