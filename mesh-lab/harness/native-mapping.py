@@ -75,14 +75,37 @@ def source_check(manifest):
         require(sha(path.read_bytes()) == entry['sha256'], 'source input changed')
 
 
+def lead_seconds(grant, clock):
+    # created_at is the effective window start; clock.json is the mint anchor.
+    return grant['created_at'] - clock['wall']
+
+
 def sampled_clock_check(grant, clock, now, steady, minimum=0):
     require(steady >= clock.get('last_monotonic', clock['monotonic'])
             and now >= clock.get('last_wall', clock['wall']), 'clock rollback')
     clock['last_monotonic'], clock['last_wall'] = steady, now
+    start = clock['monotonic'] + lead_seconds(grant, clock)
+    require(steady >= start and now >= grant['created_at'], 'authorization not yet effective')
     # A forward wall jump may reduce the grant, never extend the monotonic window.
-    left = min(grant['expires_at'] - now, 90 - (steady - clock['monotonic']))
+    left = min(grant['expires_at'] - now, start + 90 - steady)
     require(left > minimum and left > 0, 'authorization window exhausted')
     return left
+
+
+def receipt_order(report_mtime, receipt):
+    # The operator writes the receipt after receiving the report; the reverse order is a
+    # contradiction. Still only anomaly detection inside one UID trust boundary.
+    require(report_mtime <= receipt['wall'], 'review receipt predates report')
+
+
+def receipt_timing(receipt, grant, clock):
+    require(set(receipt) == {'case', 'review_sha256', 'grant_sha256', 'source_sha256',
+                             'wall', 'monotonic'}
+            and type(receipt['wall']) in (int, float)
+            and type(receipt['monotonic']) in (int, float), 'review receipt schema')
+    require(clock['wall'] <= receipt['wall'] < grant['created_at']
+            and clock['monotonic'] <= receipt['monotonic']
+            < clock['monotonic'] + lead_seconds(grant, clock), 'review receipt timing')
 
 
 def clock_check(grant, clock, minimum=0):
@@ -227,14 +250,27 @@ def run(args):
     require(grant['gateway_mapping'] == {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
             'protocols': ['pcp' if args.case == 'pcp' else 'nat-pmp'], 'upnp_http_ports': []}, 'mapping grant')
     clock = json.loads(private_bytes(directory / 'clock.json'))
-    require(abs(clock['wall'] - grant['created_at']) < 1, 'clock anchor mismatch')
-    review_raw = Path(args.review).read_bytes()
+    require(type(clock.get('wall')) in (int, float) and type(clock.get('monotonic')) in (int, float),
+            'clock schema')
+    require(0 < lead_seconds(grant, clock) <= 1800, 'clock anchor mismatch')
+    review_path = Path(args.review)
+    review_raw = review_path.read_bytes()
     require(sha(review_raw) == args.review_sha256, 'review digest')
     review = json.loads(review_raw)
     require(review['decision'] == 'ACCEPT' and review['case'] == args.case
             and review['source_sha256'] == sha(manifest_raw)
             and review['grant_sha256'] == sha(grant_raw), 'independent review binding')
-    require(time.time() <= grant['created_at'] + 25, 'grant review missed build deadline')
+    # Review must be written after minting and before the window opens. This ordering
+    # is attested by the reviewer's receipt, not proven by the runner: the reviewer and
+    # operator share one UID, so no same-host check can be cryptographic.
+    require(clock['wall'] <= review_path.stat().st_mtime <= grant['created_at'],
+            'grant review not completed before window')
+    receipt = json.loads(private_bytes(directory / 'review-receipt.json'))
+    receipt_order(review_path.stat().st_mtime, receipt)
+    require(receipt['case'] == args.case and receipt['review_sha256'] == sha(review_raw)
+            and receipt['grant_sha256'] == sha(grant_raw)
+            and receipt['source_sha256'] == sha(manifest_raw), 'review receipt binding')
+    receipt_timing(receipt, grant, clock)
     clock_check(grant, clock)
     consume_grant(grant_registry(), sha(grant_raw))
     build_dir = directory / 'build'
@@ -252,12 +288,13 @@ def run(args):
     argv = ['cargo', 'test', '-p', 'mesh-lab', '--lib', '--all-features', '--locked', '--offline',
             '--no-run', '--message-format=json']
     remaining = min(grant['created_at'] + 45 - time.time(),
-                    45 - (time.monotonic() - clock['monotonic']))
+                    clock['monotonic'] + lead_seconds(grant, clock) + 45 - time.monotonic())
     require(remaining > 0, 'build deadline')
     def build_watchdog():
         clock_check(grant, clock)
         require(time.time() < grant['created_at'] + 45
-                and time.monotonic() < clock['monotonic'] + 45, 'build deadline')
+                and time.monotonic() < clock['monotonic'] + lead_seconds(grant, clock) + 45,
+                'build deadline')
     with (directory / 'build.jsonl').open('xb') as out, (directory / 'build.stderr').open('xb') as err:
         code = bounded_process(argv, env, out, err, remaining, watchdog=build_watchdog)
     require(code == 0, 'fixture build failed')
@@ -348,21 +385,71 @@ def selfcheck():
     finally:
         os.close(fd)
     now, steady = time.time(), time.monotonic()
-    require(clock_check({'expires_at': now + 90}, {'wall': now, 'monotonic': steady}, 40) > 40,
-            'valid clock window rejected')
+    require(clock_check({'created_at': now, 'expires_at': now + 90},
+                        {'wall': now, 'monotonic': steady}, 40) > 40, 'valid clock window rejected')
     try:
-        clock_check({'expires_at': now + 90}, {'wall': now, 'monotonic': steady, 'last_wall': now + 10})
+        clock_check({'created_at': now, 'expires_at': now + 90},
+                    {'wall': now, 'monotonic': steady, 'last_wall': now + 10})
     except RuntimeError:
         pass
     else:
         raise AssertionError('wall rollback accepted')
     for observed in (188, 185):
         try:
-            sampled_clock_check({'expires_at': 190}, {'wall': 100, 'monotonic': 50}, observed, 70, 5)
+            sampled_clock_check({'created_at': 100, 'expires_at': 190},
+                                {'wall': 100, 'monotonic': 50}, observed, 70, 5)
         except RuntimeError:
             pass
         else:
             raise AssertionError('forward jump/completion boundary accepted')
+    # A pre-approved future window must refuse to build before it opens, and the
+    # lead may never outlive the same 90 second authorization span.
+    try:
+        sampled_clock_check({'created_at': 160, 'expires_at': 250},
+                            {'wall': 100, 'monotonic': 50}, 130, 60)
+    except RuntimeError as error:
+        require(str(error) == 'authorization not yet effective', 'early window error')
+    else:
+        raise AssertionError('authorization used before its window')
+    # A lagging wall clock must not open the window on monotonic time alone.
+    try:
+        sampled_clock_check({'created_at': 160, 'expires_at': 250},
+                            {'wall': 100, 'monotonic': 50}, 130, 180)
+    except RuntimeError as error:
+        require(str(error) == 'authorization not yet effective', 'lagging wall error')
+    else:
+        raise AssertionError('window opened on a lagging wall clock')
+    grant_window = {'created_at': 200, 'expires_at': 290}
+    mint = {'wall': 100, 'monotonic': 50}
+    binding = {'case': 'pmp', 'review_sha256': 'a' * 64, 'grant_sha256': 'b' * 64,
+               'source_sha256': 'c' * 64}
+    receipt_timing({**binding, 'wall': 150, 'monotonic': 120}, grant_window, mint)
+    for late in ({'wall': 200, 'monotonic': 150}, {'wall': 150, 'monotonic': 150},
+                 {'wall': 99, 'monotonic': 120}):
+        try:
+            receipt_timing({**binding, **late}, grant_window, mint)
+        except RuntimeError as error:
+            require(str(error) == 'review receipt timing', 'receipt timing error')
+        else:
+            raise AssertionError('review receipt accepted outside its window')
+    receipt_order(150, {**binding, 'wall': 150})
+    try:
+        receipt_order(190, {**binding, 'wall': 150})
+    except RuntimeError as error:
+        require(str(error) == 'review receipt predates report', 'receipt order error')
+    else:
+        raise AssertionError('report later than its receipt was accepted')
+    try:
+        receipt_timing({**binding, 'wall': 150}, grant_window, mint)
+    except RuntimeError as error:
+        require(str(error) == 'review receipt schema', 'receipt schema error')
+    else:
+        raise AssertionError('incomplete review receipt accepted')
+    require(abs(lead_seconds({'created_at': 220, 'expires_at': 310},
+                             {'wall': 100, 'monotonic': 50}) - 120) < 1e-6, 'lead arithmetic')
+    require(abs(sampled_clock_check({'created_at': 220, 'expires_at': 310},
+                                    {'wall': 100, 'monotonic': 50}, 221, 171) - 89) < 1e-6,
+            'future window bound')
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
         digest = sha(b'non-authorizing selfcheck fixture')
