@@ -20,7 +20,7 @@ use crate::{
 };
 use mainline::Dht;
 use mesh_core::{
-    Error, Result,
+    Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy},
     membership::{Ticket, TicketClaims},
@@ -977,9 +977,13 @@ const SOURCE_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 688
 
 /// One protected mapping role plus one isolated DHT role in the same permit.
 #[cfg(feature = "connectivity-mapping")]
-fn chain_permit(ids: &[Identity; 3], mesh: SocketAddrV4, source: SocketAddrV4) -> Result<HostPermit> {
+fn chain_permit(
+    ids: &[Identity; 3],
+    network: NetworkId,
+    mesh: SocketAddrV4,
+    source: SocketAddrV4,
+) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
-    let network = network_id(&ids[0].public());
     let mapping = build
         .gateway_mapping
         .clone()
@@ -1084,7 +1088,7 @@ fn owned_native_chain_announce() -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids, MESH, SOURCE)?;
+    let permit = chain_permit(&ids, network, MESH, SOURCE)?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
@@ -1390,7 +1394,7 @@ fn owned_native_chain_announce() -> Result<()> {
             Identity::generate()?,
             Identity::generate()?,
         ];
-        let permit_b = chain_permit(&ids_b, MESH_B, SOURCE_B)?;
+        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B)?;
         let [identity_b, _b1, _b2] = ids_b;
         let ticket_b = Ticket::sign(
             TicketClaims {
@@ -1505,6 +1509,11 @@ fn owned_native_chain_announce() -> Result<()> {
             wall,
             0,
         )?;
+        // The hint batch itself does not depend on trust; what the protected seed must prove is
+        // that the publisher's ticket was really admitted into this peer's trust set.
+        if node_b.trust.member(&local).is_err() {
+            return Err(Error::Invalid("NATIVE_CHAIN_PEER_SEED"));
+        }
         let mut got = false;
         let _ = super::native_mapping_tests::drive(
             &runtime,
