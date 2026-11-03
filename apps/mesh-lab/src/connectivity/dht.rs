@@ -141,6 +141,13 @@ impl DhtBackend {
         })
     }
 
+    /// Requests the isolated build may even consider; `check_dht_endpoint` still narrows them.
+    fn fixture_target(address: SocketAddrV4) -> bool {
+        public_target(address)
+            || (matches!(address.ip().octets(), [11, 0, 0, 1..=3])
+                && (6881..=6883).contains(&address.port()))
+    }
+
     pub(super) fn open_native_guarded(
         permit: crate::permit::HostPermit,
         local: SocketAddrV4,
@@ -151,11 +158,12 @@ impl DhtBackend {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
         permit.check()?;
+        let isolated = permit.core().isolated_dht_role();
         for target in bootstrap {
-            if !public_target(*target) {
+            if !isolated && !public_target(*target) {
                 return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
             }
-            permit.core().check_public_dht_endpoint(*target)?;
+            permit.core().check_dht_endpoint(*target)?;
         }
         let status = Arc::new(IoStatus::default());
         let initial = status.sample()?;
@@ -166,7 +174,11 @@ impl DhtBackend {
             .bind_address(*local.ip())
             .port(local.port())
             .bootstrap(bootstrap)
-            .request_filter(public_target)
+            .request_filter(if isolated {
+                Self::fixture_target
+            } else {
+                public_target
+            })
             .request_guard(guard)
             .request_timeout(REQUEST_TIMEOUT);
         let client = builder
