@@ -1096,22 +1096,20 @@ fn owned_native_chain_announce() -> Result<()> {
         // Read the record back from the storage node with a separate client: this is the PUT proof.
         let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
         let mut published = false;
-        let mut forced = false;
+        let mut forced = 0usize;
+        let mut last_cycle = Instant::now() - Duration::from_millis(500);
         let _ =
             super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
                 // The worker's first cycle starts before this Node can approve anything and the next
-                // one is sixty seconds away, so ask for exactly one extra cycle once an approval exists
-                // instead of waiting past the payload allowance.
-                if !forced
-                    && node
-                        .discovery
-                        .as_ref()
-                        .is_some_and(|worker| worker.test_approval().is_some())
+                // one is sixty seconds away, so ask for extra cycles while an approval exists. The
+                // control channel is bounded, so a refused request is retried instead of trusted.
+                if let Some(worker) = node.discovery.as_ref()
+                    && worker.test_approval().is_some()
+                    && last_cycle.elapsed() >= Duration::from_millis(200)
                 {
-                    if let Some(worker) = node.discovery.as_ref() {
-                        worker.test_cycle();
-                    }
-                    forced = true;
+                    worker.test_cycle();
+                    last_cycle = Instant::now();
+                    forced += 1;
                 }
                 #[allow(deprecated)]
                 let answer = reader.try_get_peers(mainline::Id::from(key));
@@ -1135,8 +1133,16 @@ fn owned_native_chain_announce() -> Result<()> {
                     )
                 });
             eprintln!(
-                "native_isolated_chain stage=put-miss hints={hints} announce_error={announce_error} lookup_error={lookup_error} responder_hits={}",
-                hits.load(Ordering::Relaxed)
+                "native_isolated_chain stage=put-miss hints={hints} announce_error={announce_error} lookup_error={lookup_error} responder_hits={} forced={forced} approval={:?} mapping={:?}",
+                hits.load(Ordering::Relaxed),
+                node.discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_approval()),
+                node.port_mapping_observation().map(|observed| (
+                    observed.generation,
+                    observed.observed_ms,
+                    observed.validation_deadline_ms,
+                ))
             );
             return Err(Error::Invalid("NATIVE_CHAIN_PUT_MISSING"));
         }
