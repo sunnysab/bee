@@ -373,6 +373,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         0,
     )?;
     let mut undeclared_hits_after = 0usize;
+    eprintln!("native_isolated_dht stage=bind");
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -386,10 +387,37 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
             wall,
             0,
         )?;
-        for op in ops {
+        eprintln!("native_isolated_dht stage=config");
+        for (index, op) in ops.into_iter().enumerate() {
             node.submit_config(op, wall, 0)?;
-            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            // A single poll is not a commit: the member fence and the policy gate read the applied
+            // view, so wait until this op's head is really there instead of racing it.
+            let commit = Instant::now() + Duration::from_secs(3);
+            while !node.management_ready()
+                || node
+                    .management_state()
+                    .is_none_or(|state| state.head().0 != index as u64 + 1)
+            {
+                if Instant::now() > commit {
+                    return Err(Error::Invalid("NATIVE_DHT_FIXTURE_COMMIT"));
+                }
+                node.poll(wall, started.elapsed().as_millis() as u64)?;
+                thread::sleep(Duration::from_millis(2));
+            }
         }
+        let applied = Instant::now() + Duration::from_secs(3);
+        while !node
+            .management_view
+            .as_ref()
+            .is_some_and(|view| view.state.member(&local, wall).is_some())
+        {
+            if Instant::now() > applied {
+                return Err(Error::Invalid("NATIVE_DHT_FIXTURE_MEMBER_VIEW"));
+            }
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            thread::sleep(Duration::from_millis(2));
+        }
+        eprintln!("native_isolated_dht stage=discovery");
         node.enable_discovery(
             crate::connectivity::discovery::Config {
                 secret: scratch.0.join("discovery-secret"),
@@ -402,6 +430,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
             },
             runtime.handle(),
         )?;
+        eprintln!("native_isolated_dht stage=lookup");
         let mut found = false;
         let mut undeclared_hits = 0;
         let mut buffer = [0u8; 512];
