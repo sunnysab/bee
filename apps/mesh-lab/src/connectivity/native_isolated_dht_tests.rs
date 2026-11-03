@@ -1039,6 +1039,7 @@ fn chain_permit(
     mesh: SocketAddrV4,
     source: SocketAddrV4,
     mapping_role: bool,
+    discovery: bool,
     extra: &[SocketAddrV4],
 ) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
@@ -1128,7 +1129,7 @@ fn chain_permit(
         },
         cleanup_id: build.cleanup_id,
         public_dht: false,
-        discovery_peers: false,
+        discovery_peers: discovery,
         gateway_mapping: mapping,
     };
     HostPermit::isolated_fixture(
@@ -1254,7 +1255,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids, network, MESH, SOURCE, true, &[MESH_B])?;
+    let permit = chain_permit(&ids, network, MESH, SOURCE, true, false, &[MESH_B])?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
@@ -2105,7 +2106,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let record_b = scratch.0.join("discovery-peer");
         std::fs::copy(scratch.record(), &record_b)?;
         std::fs::set_permissions(&record_b, std::fs::Permissions::from_mode(0o600))?;
-        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false, &[CHAIN_EXTERNAL])?;
+        // The peer carries the dynamic-peer role: it may dial the address the DHT handed it.
+        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false, true, &[CHAIN_EXTERNAL])?;
         let [identity_b, _b1, _b2] = ids_b;
         let mut node_b = Node::bind_native_member(
             identity_b,

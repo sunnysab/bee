@@ -463,7 +463,11 @@ def run(args):
             and grant['purpose'] == 'isolated_kernel_fixture_authorization'
             and grant['source_manifest_sha256'] == sha(manifest_raw)
             and grant['expires_at'] - grant['created_at'] == 90
-            and grant['public_dht'] is False and grant['discovery_peers'] is False
+            and grant['public_dht'] is False
+            # Only the chain case pairs a mapping with the dynamic-peer role; every other isolated
+            # case keeps that role off.
+            and (grant['discovery_peers'] is False
+                 or (args.case == 'chain' and grant['discovery_peers'] is True))
             and re.fullmatch('[0-9a-f]{32}', grant['cleanup_id']), 'grant identity')
     isolated = grant['isolated_dht']
     require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
