@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import select
 import subprocess
 import sys
 import time
@@ -223,10 +224,14 @@ def stop_owned(process):
 
 def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
                     before_gate=None, verify=None):
-    process, pidfd = None, None
+    process, pidfd, verify_write_extra = None, None, verify and verify[3]
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
                                    start_new_session=True, close_fds=True, pass_fds=pass_fds)
+        if verify is not None:
+            # The child owns the write end now; keeping a copy open would hide EOF forever.
+            os.close(verify_write_extra)
+            verify_write_extra = None
         # A runtime child waits on gate until this ownership check succeeds.
         pidfd = os.pidfd_open(process.pid)
         if gate is not None:
@@ -239,6 +244,8 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
                 path, handle, ready = verify
                 # The child pre-creates nothing; wait for its explicit readiness byte so the
                 # ruleset is never read while it is still being written.
+                if not select.select([ready], [], [], 15)[0]:
+                    raise RuntimeError('nftables dump not signalled')
                 require(os.read(ready, 6) == b'ready\n', 'nftables dump not signalled')
                 os.close(ready)
                 check_ruleset(path)
@@ -473,7 +480,7 @@ exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-pr
                                    gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40),
-                                   verify=(ruleset_path, verify_write, ready_read))
+                                   verify=(ruleset_path, verify_write, ready_read, ready_write))
         clock_check(grant, clock, 5)
         check_ruleset(directory / 'nftables.ruleset')
         output = (directory / 'run.stderr').read_text(errors='replace')
