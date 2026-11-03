@@ -637,15 +637,39 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         }
         // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
         // which is what makes the rule counters attributable to this run.
-        let probe = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(*MESH.ip(), 0)))?;
+        // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
+        // which is what makes the rule counters attributable to this run.
         let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-        if probe.send_to(b"probe", SocketAddr::V4(probed)).is_err() {
-            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"));
+        let mut probe = None;
+        let mut probe_error = None;
+        for alias in [
+            *MESH.ip(),
+            *HOLDER.ip(),
+            *BOOTSTRAP.ip(),
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            let socket = UdpSocket::bind(SocketAddrV4::new(alias, 0))?;
+            match socket.send_to(b"probe", SocketAddr::V4(probed)) {
+                Ok(_) => {
+                    probe = Some(alias);
+                    break;
+                }
+                Err(error) => probe_error = Some(format!("{alias}: {error:?}")),
+            }
         }
+        let Some(probe) = probe else {
+            eprintln!(
+                "native_isolated_dht stage=probe error={}",
+                probe_error.unwrap_or_default()
+            );
+            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"));
+        };
         eprintln!(
-            "native_isolated_dht record=true responder_hits={} undeclared_hits={} \
-             undeclared_denied=true empty_query_clean=not_covered peer_denied=permit_only probe=1 rebound=true source={SOURCE}",
+            "native_isolated_dht record=true responder_hits={} holder_hits={} undeclared_hits={} \
+             undeclared_denied=true empty_query_clean=not_covered peer_denied=permit_only \
+             probe=1 probe_from={probe} rebound=true source={SOURCE}",
             hits.load(Ordering::Relaxed),
+            holder_hits.load(Ordering::Relaxed),
             undeclared_hits
         );
         Ok(())
