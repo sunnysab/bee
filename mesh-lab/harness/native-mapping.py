@@ -767,6 +767,9 @@ if __name__ == '__main__':
     except Exception as error:
         # Never print authorization payloads or arbitrary JSON/parser exceptions.
         print(f'fixture runner failed closed: {type(error).__name__}', file=sys.stderr)
+        if os.environ.get('MESH_RUNNER_DEBUG'):
+            import traceback
+            traceback.print_exc()
         # Private diagnostics never turn an unsuccessful launch into an I/O result.
         try:
             if '--directory' in sys.argv:

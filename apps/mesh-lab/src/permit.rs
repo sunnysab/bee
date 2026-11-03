@@ -1139,7 +1139,8 @@ mod isolated {
             facts(fixture.host_userns, fixture.host_netns)? == *fixture,
             "NATIVE_FIXTURE_NAMESPACE",
         )?;
-        let discovery = native.public_dht() || native.discovery_peers();
+        let discovery =
+            native.public_dht() || native.discovery_peers() || native.isolated_dht_role();
         let mesh = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
         let mapping = native.mapping_for_mesh(mesh).is_ok();
         for declared in native.interfaces() {
