@@ -73,9 +73,11 @@ enum FailureKind {
 
 fn classify_core(error: &Error) -> FailureKind {
     match error {
-        Error::Invalid("NATIVE_DHT_ENDPOINT_DENIED" | "NATIVE_ACCEPT_DENIED") => {
-            FailureKind::Target
-        }
+        Error::Invalid(
+            "NATIVE_DHT_ENDPOINT_DENIED"
+            | "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED"
+            | "NATIVE_ACCEPT_DENIED",
+        ) => FailureKind::Target,
         Error::Invalid("NATIVE_RATE_LIMIT") => FailureKind::Retry,
         _ => FailureKind::Fatal,
     }
@@ -317,7 +319,11 @@ mod tests {
 
     #[test]
     fn target_refusals_and_backpressure_do_not_become_fatal() {
-        for code in ["NATIVE_DHT_ENDPOINT_DENIED", "NATIVE_ACCEPT_DENIED"] {
+        for code in [
+            "NATIVE_DHT_ENDPOINT_DENIED",
+            "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED",
+            "NATIVE_ACCEPT_DENIED",
+        ] {
             assert_eq!(classify_core(&Error::Invalid(code)), FailureKind::Target);
         }
         assert_eq!(
