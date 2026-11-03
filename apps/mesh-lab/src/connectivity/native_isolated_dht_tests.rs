@@ -982,12 +982,20 @@ fn chain_permit(
     network: NetworkId,
     mesh: SocketAddrV4,
     source: SocketAddrV4,
+    mapping_role: bool,
 ) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
-    let mapping = build
-        .gateway_mapping
-        .clone()
-        .ok_or(Error::Invalid("NATIVE_CHAIN_ROLE"))?;
+    // Only the publisher carries the mapping role: the granted gateway mapping pins one mesh
+    // tuple, so a second node cannot own it. The peer needs the isolated DHT role alone.
+    let mapping = match mapping_role {
+        true => Some(
+            build
+                .gateway_mapping
+                .clone()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_ROLE"))?,
+        ),
+        false => None,
+    };
     let host = |host, key: [u8; 32]| HostBinding {
         host,
         public_key: key,
@@ -1054,7 +1062,7 @@ fn chain_permit(
         cleanup_id: build.cleanup_id,
         public_dht: false,
         discovery_peers: false,
-        gateway_mapping: Some(mapping),
+        gateway_mapping: mapping,
     };
     HostPermit::isolated_fixture(
         spec.clone(),
@@ -1088,7 +1096,7 @@ fn owned_native_chain_announce() -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids, network, MESH, SOURCE)?;
+    let permit = chain_permit(&ids, network, MESH, SOURCE, true)?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
@@ -1394,7 +1402,7 @@ fn owned_native_chain_announce() -> Result<()> {
             Identity::generate()?,
             Identity::generate()?,
         ];
-        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B)?;
+        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false)?;
         let [identity_b, _b1, _b2] = ids_b;
         let ticket_b = Ticket::sign(
             TicketClaims {
