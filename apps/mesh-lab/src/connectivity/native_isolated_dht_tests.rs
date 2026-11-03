@@ -93,14 +93,25 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             endpoint(Host::Local, SOURCE),
             endpoint(Host::Work, MESH),
         ],
-        listeners: vec![Listener {
-            protocol: Protocol::Udp,
-            address: SOURCE.into(),
-            sources: vec![Source {
-                network: "11.0.0.1".parse().unwrap(),
-                prefix: 32,
-            }],
-        }],
+        listeners: vec![
+            // The node binds its Mesh socket, and the DHT source is bound on the same alias.
+            Listener {
+                protocol: Protocol::Udp,
+                address: MESH.into(),
+                sources: vec![Source {
+                    network: "11.0.0.1".parse().unwrap(),
+                    prefix: 32,
+                }],
+            },
+            Listener {
+                protocol: Protocol::Udp,
+                address: SOURCE.into(),
+                sources: vec![Source {
+                    network: "11.0.0.1".parse().unwrap(),
+                    prefix: 32,
+                }],
+            },
+        ],
         limits: Limits {
             max_connections: 8,
             max_bytes_per_second: 1_048_576,
