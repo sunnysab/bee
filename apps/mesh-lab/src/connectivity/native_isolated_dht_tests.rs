@@ -1378,7 +1378,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut degraded_code: Option<(String, bool)> = None;
     let mut expiry_record: Option<(bool, bool, bool, usize)> = None;
     let mut change_record: Option<(u64, usize, bool)> = None;
-    let mut recovery_record: Option<(usize, usize)> = None;
+    let mut recovery_record: Option<(SocketAddrV4, usize)> = None;
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1623,94 +1623,87 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
         if mode == ChainMode::Recovery {
-            // Each round needs a fresh announce approval, and the product only issues one when the
-            // mapping observation changes, so every round rotates the gateway answer as well.
-            let (mut rounds, mut recovered) = (0usize, 0usize);
-            let mut current: Option<(Gateway, Forwarder)> = None;
-            for round in 1..=10u16 {
-                rounds = round as usize;
-                let external = SocketAddrV4::new(*CHAIN_EXTERNAL.ip(), 47_900 + round);
-                gateway.join()?;
-                if let Some((previous, _)) = current.take() {
-                    let mut previous = previous;
-                    previous.join()?;
-                }
-                let next = Gateway::start(
-                    MappingProtocol::NatPmp,
-                    wall + 60,
-                    external,
-                    4,
-                )?;
-                let forward = Forwarder::start(external, MESH, wall + 60)?;
-                let mut cycle_at = Instant::now() - Duration::from_millis(500);
-                // Fault: the storage target stays silent while this round's tuple is announced.
-                store_online.store(false, Ordering::Relaxed);
-                let faulted = super::native_mapping_tests::drive(
-                    &runtime,
-                    &mut node,
-                    started,
-                    Instant::now() + Duration::from_secs(6),
-                    |node| {
-                        if let Some(worker) = node.discovery.as_ref()
-                            && worker.test_approval().is_some()
-                            && cycle_at.elapsed() >= Duration::from_millis(150)
-                        {
-                            worker.test_cycle();
-                            cycle_at = Instant::now();
-                        }
-                        node.port_mapping_observation()
-                            .is_some_and(|observed| observed.external == external)
-                            && node
-                                .discovery
-                                .as_ref()
-                                .and_then(|worker| worker.test_snapshot())
-                                .is_some_and(|(_, snapshot)| {
-                                    snapshot
+            // One fault and one recovery per authorized window: the launcher caps each run at 35 s
+            // and a fresh announce approval needs a new mapping answer, so ten rounds are ten runs.
+            let external = SocketAddrV4::new(*CHAIN_EXTERNAL.ip(), 47_910);
+            gateway.join()?;
+            let mut next = Gateway::start(MappingProtocol::NatPmp, wall + 60, external, 4)?;
+            let forward = Forwarder::start(external, MESH, wall + 60)?;
+            let baseline = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map_or(0, |(_, snapshot)| snapshot.sequence);
+            let mut cycle_at = Instant::now() - Duration::from_millis(500);
+            // Fault: the storage target stays silent while this generation is announced.
+            store_online.store(false, Ordering::Relaxed);
+            let faulted = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(8),
+                |node| {
+                    if let Some(worker) = node.discovery.as_ref()
+                        && worker.test_approval().is_some()
+                        && cycle_at.elapsed() >= Duration::from_millis(150)
+                    {
+                        worker.test_cycle();
+                        cycle_at = Instant::now();
+                    }
+                    node.port_mapping_observation()
+                        .is_some_and(|observed| observed.external == external)
+                        && node
+                            .discovery
+                            .as_ref()
+                            .and_then(|worker| worker.test_snapshot())
+                            .is_some_and(|(_, snapshot)| {
+                                // The refusal must belong to a cycle that ran after this round
+                                // started, otherwise an old error would look like a fresh fault.
+                                snapshot.sequence > baseline
+                                    && snapshot
                                         .announce_error
                                         .is_some_and(|code| code.starts_with("DHT_PUT_"))
-                                })
-                    },
-                );
-                // Recovery: the same tuple is announced for real once the target answers again.
-                let announces_before = announces.load(Ordering::Relaxed);
-                store_online.store(true, Ordering::Relaxed);
-                let mut heal_at = Instant::now() - Duration::from_millis(500);
-                let healed = super::native_mapping_tests::drive(
-                    &runtime,
-                    &mut node,
-                    started,
-                    Instant::now() + Duration::from_secs(6),
-                    |node| {
-                        if let Some(worker) = node.discovery.as_ref()
-                            && worker.test_approval().is_some()
-                            && heal_at.elapsed() >= Duration::from_millis(150)
-                        {
-                            worker.test_cycle();
-                            heal_at = Instant::now();
-                        }
-                        stored.lock().unwrap().contains(&external)
-                            && announces.load(Ordering::Relaxed) > announces_before
-                    },
-                );
-                let ok = faulted.is_ok() && healed.is_ok();
-                eprintln!(
-                    "native_isolated_chain stage=recovery round={round} external={external} \
-                     fault={} recovered={ok}",
-                    faulted.is_ok()
-                );
-                if !ok {
-                    return Err(Error::Invalid("NATIVE_CHAIN_RECOVERY_ROUND"));
-                }
-                recovered += 1;
-                current = Some((next, forward));
-            }
-            if let Some((mut last, _)) = current.take() {
-                last.join()?;
+                            })
+                },
+            );
+            // Recovery: the same tuple is announced for real once the target answers again.
+            let announces_before = announces.load(Ordering::Relaxed);
+            store_online.store(true, Ordering::Relaxed);
+            let mut heal_at = Instant::now() - Duration::from_millis(500);
+            let healed = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                Instant::now() + Duration::from_secs(8),
+                |node| {
+                    if let Some(worker) = node.discovery.as_ref()
+                        && worker.test_approval().is_some()
+                        && heal_at.elapsed() >= Duration::from_millis(150)
+                    {
+                        worker.test_cycle();
+                        heal_at = Instant::now();
+                    }
+                    stored.lock().unwrap().contains(&external)
+                        && announces.load(Ordering::Relaxed) > announces_before
+                },
+            );
+            let ok = faulted.is_ok() && healed.is_ok();
+            eprintln!(
+                "native_isolated_chain stage=recovery external={external} fault={} recovered={ok}",
+                faulted.is_ok()
+            );
+            if !ok {
+                return Err(Error::Invalid("NATIVE_CHAIN_RECOVERY_ROUND"));
             }
             let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
             let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
             let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
-            recovery_record = Some((rounds, recovered));
+            recovery_record = Some((
+                external,
+                announces
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(announces_before),
+            ));
             summary = Some((
                 observation.external,
                 0,
@@ -1718,6 +1711,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 0,
                 observation.generation,
             ));
+            next.join()?;
+            drop(forward);
             return Ok(());
         }
         if mode == ChainMode::GatewayChange {
@@ -2128,10 +2123,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
-    if let Some((rounds, recovered)) = recovery_record {
+    if let Some((endpoint, new_announces)) = recovery_record {
         eprintln!(
-            "native_isolated_chain_recovery rounds={rounds} recovered={recovered} \
-             endpoint={external} stored=true rebound=true source={SOURCE}"
+            "native_isolated_chain_recovery round=1 fault=true recovered=true endpoint={endpoint} \
+             new_announces={new_announces} stored=true rebound=true source={SOURCE}"
         );
         return Ok(());
     }

@@ -44,9 +44,10 @@ SUMMARIES = {
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
         re.MULTILINE),
-    # Ten rounds of fault and recovery, each shown in the worker's own snapshot.
+    # One fault and one recovery per window; ten archived runs make up the ten rounds.
     'chain-recovery': re.compile(
-        r'^native_isolated_chain_recovery rounds=10 recovered=10 .*rebound=true ',
+        r'^native_isolated_chain_recovery round=1 fault=true recovered=true '
+        r'.*new_announces=[1-9][0-9]* .*rebound=true ',
         re.MULTILINE),
     # The change run proves the node announced the tuple the gateway started handing out.
     'chain-change': re.compile(
