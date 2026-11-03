@@ -37,8 +37,10 @@ CASES['chain-removed'] = ('connectivity::join_tests::native_isolated_dht_tests::
                           'owned_native_chain_member_removed')
 CASES['chain-expired'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                           'owned_native_chain_member_expired')
+CASES['chain-replay'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                         'owned_native_chain_replay_rejected')
 ISOLATED = {'dht', 'dht-empty', 'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-            'chain-recovery', 'chain-removed', 'chain-expired'}
+            'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay'}
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
@@ -47,6 +49,11 @@ SUMMARIES = {
     'chain': re.compile(
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
+        re.MULTILINE),
+    # A replayed operation must be refused and must not move the committed head.
+    'chain-replay': re.compile(
+        r'^native_isolated_chain_negative replay=refused code=[A-Z0-9_]+ head_unchanged=true '
+        r'rebound=true ',
         re.MULTILINE),
     # An expired membership must withdraw the answer on its own deadline.
     'chain-expired': re.compile(
@@ -135,7 +142,8 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
     if manifest.get('case') in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-                               'chain-recovery', 'chain-removed', 'chain-expired'):
+                               'chain-recovery', 'chain-removed', 'chain-expired',
+                               'chain-replay'):
         required = common | mapping | dht
     elif manifest.get('case') in ISOLATED:
         required = common | dht
@@ -455,7 +463,7 @@ def run(args):
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
     if args.case in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-                     'chain-recovery', 'chain-removed', 'chain-expired'):
+                     'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay'):
         # One grant enables both roles: the mapping legs and the isolated DHT targets.
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] == {'gateway': '11.0.0.3',
@@ -651,7 +659,7 @@ exit "$payload_status"
 def selfcheck():
     require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
                            'chain-expiry', 'chain-change', 'chain-recovery', 'chain-removed',
-                           'chain-expired'}, 'cases')
+                           'chain-expired', 'chain-replay'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')

@@ -1202,6 +1202,15 @@ fn owned_native_chain_member_expired() -> Result<()> {
     chain_body(ChainMode::MemberExpired)
 }
 
+/// Negative matrix, management plane: re-submitting an already committed operation must be refused
+/// and must not move the committed head.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_replay_rejected() -> Result<()> {
+    chain_body(ChainMode::ReplayRejected)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1212,6 +1221,7 @@ enum ChainMode {
     Recovery,
     MemberRemoved,
     MemberExpired,
+    ReplayRejected,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1413,6 +1423,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut recovery_record: Option<(SocketAddrV4, usize)> = None;
     let mut removal_record: Option<(bool, usize)> = None;
     let mut expiry_member_record: Option<(bool, usize)> = None;
+    let mut replay_record: Option<String> = None;
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
@@ -1655,6 +1666,56 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::ReplayRejected {
+            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            // The very first committed op, rebuilt: Ed25519 signing is deterministic, so this is the
+            // same bytes the node already committed.
+            let replay = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::AddMember(AddMember {
+                    node: local,
+                    expires: wall + 60,
+                    relay: true,
+                    data: true,
+                }),
+            )?;
+            let head_before = node.management_state().map_or(0, |state| state.head().0);
+            let code = match node.submit_config(replay, wall, 0) {
+                Err(Error::Invalid(code)) => code,
+                Err(_) => "OTHER",
+                Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_ACCEPTED")),
+            };
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            let head_after = node.management_state().map_or(0, |state| state.head().0);
+            eprintln!(
+                "native_isolated_chain stage=replay code={code} head_before={head_before} \
+                 head_after={head_after}"
+            );
+            if head_before != head_after {
+                return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_MOVED_HEAD"));
+            }
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            replay_record = Some(code.to_string());
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::MemberExpired {
             let announces_before = announces.load(Ordering::Relaxed);
@@ -2279,6 +2340,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some(code) = replay_record {
+        eprintln!(
+            "native_isolated_chain_negative replay=refused code={code} head_unchanged=true \
+             rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some((gone, new_announces)) = expiry_member_record {
         eprintln!(
             "native_isolated_chain_negative member=expired observation_gone={gone} \
