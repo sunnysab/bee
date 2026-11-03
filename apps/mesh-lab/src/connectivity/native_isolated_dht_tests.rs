@@ -1033,15 +1033,24 @@ const SOURCE_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 688
 
 /// One protected mapping role plus one isolated DHT role in the same permit.
 #[cfg(feature = "connectivity-mapping")]
-fn chain_permit(
-    ids: &[Identity; 3],
-    network: NetworkId,
+struct ChainRole {
     mesh: SocketAddrV4,
     source: SocketAddrV4,
-    mapping_role: bool,
+    mapping: bool,
     discovery: bool,
-    extra: &[SocketAddrV4],
-) -> Result<HostPermit> {
+    extra: Vec<(Host, SocketAddrV4)>,
+    peer: Option<[u8; 32]>,
+}
+
+fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Result<HostPermit> {
+    let ChainRole {
+        mesh,
+        source,
+        mapping: mapping_role,
+        discovery,
+        extra,
+        peer,
+    } = role;
     let build = fixture_build_authority()?;
     // Only the publisher carries the mapping role: the granted gateway mapping pins one mesh
     // tuple, so a second node cannot own it. The peer needs the isolated DHT role alone.
@@ -1081,7 +1090,9 @@ fn chain_permit(
         expires_at: build.expires_at,
         hosts: vec![
             host(Host::Local, ids[0].public()),
-            host(Host::Work, ids[1].public()),
+            // The other node takes the second host label: a discovered tuple is only attributable
+            // to a peer the permit already knows.
+            host(Host::Work, peer.unwrap_or_else(|| ids[1].public())),
             host(Host::Archlinux30, ids[2].public()),
         ],
         interfaces: vec![Interface {
@@ -1101,14 +1112,11 @@ fn chain_permit(
             endpoint(Host::Archlinux30, BOOTSTRAP),
         ]
         .into_iter()
-        .chain(extra.iter().map(|address| {
-            let host = match address.ip().octets()[3] {
-                2 => Host::Work,
-                3 => Host::Archlinux30,
-                _ => Host::Local,
-            };
-            endpoint(host, *address)
-        }))
+        .chain(
+            extra
+                .into_iter()
+                .map(|(host, address)| endpoint(host, address)),
+        )
         .collect(),
         listeners: vec![
             Listener {
@@ -1255,7 +1263,26 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids, network, MESH, SOURCE, true, false, &[MESH_B])?;
+    let publisher_public = subject;
+    // Both sides' identities exist before either permit: each side's host list names the other.
+    let ids_b = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let peer = ids_b[0].id();
+    let permit = chain_permit(
+        &ids,
+        network,
+        ChainRole {
+            mesh: MESH,
+            source: SOURCE,
+            mapping: true,
+            discovery: false,
+            extra: vec![(Host::Work, MESH_B)],
+            peer: Some(ids_b[0].public()),
+        },
+    )?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
@@ -1279,12 +1306,6 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let ticket_a = ticket.clone();
     // Both tickets exist before either node enrolls: each side's protected seed carries the other
     // side's ticket, and the publisher's policy needs the peer id.
-    let ids_b = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
-    let peer = ids_b[0].id();
     let ticket_b = Ticket::sign(
         TicketClaims {
             network,
@@ -1688,7 +1709,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let code = match crate::native::check_udp_socket(&probe_permit, &foreign) {
                 Err(Error::Invalid("NATIVE_BIND_DENIED")) => "NATIVE_BIND_DENIED",
                 // Any other refusal or an acceptance means this case did not observe the bind rule.
-                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_UNATTRIBUTED")),
+                Err(_) => {
+                    return Err(Error::Invalid(
+                        "NATIVE_CHAIN_FOREIGN_INTERFACE_UNATTRIBUTED",
+                    ));
+                }
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_ALLOWED")),
             };
             eprintln!("native_isolated_chain stage=interface code={code} denied=true");
@@ -2107,7 +2132,18 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         std::fs::copy(scratch.record(), &record_b)?;
         std::fs::set_permissions(&record_b, std::fs::Permissions::from_mode(0o600))?;
         // The peer carries the dynamic-peer role: it may dial the address the DHT handed it.
-        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false, true, &[CHAIN_EXTERNAL])?;
+        let permit_b = chain_permit(
+            &ids_b,
+            network,
+            ChainRole {
+                mesh: MESH_B,
+                source: SOURCE_B,
+                mapping: false,
+                discovery: true,
+                extra: vec![(Host::Work, CHAIN_EXTERNAL)],
+                peer: Some(publisher_public),
+            },
+        )?;
         let [identity_b, _b1, _b2] = ids_b;
         let mut node_b = Node::bind_native_member(
             identity_b,
