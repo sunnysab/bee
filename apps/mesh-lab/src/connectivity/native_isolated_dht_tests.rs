@@ -106,10 +106,16 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             Listener {
                 protocol: Protocol::Udp,
                 address: SOURCE.into(),
-                sources: vec![Source {
-                    network: "11.0.0.1".parse().unwrap(),
-                    prefix: 32,
-                }],
+                // Replies come back from both responders, so their aliases must be accepted here
+                // as well; the per-datagram DHT target check still restricts them to the two
+                // declared announce/get_peers endpoints.
+                sources: ["11.0.0.1", "11.0.0.2", "11.0.0.3"]
+                    .into_iter()
+                    .map(|network| Source {
+                        network: network.parse().unwrap(),
+                        prefix: 32,
+                    })
+                    .collect(),
             },
         ],
         limits: Limits {
