@@ -137,7 +137,12 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
 }
 
 /// Answers `get_peers` with two distinct closer nodes: the record holder and one undeclared node.
-fn responder(socket: UdpSocket, stop: Arc<AtomicBool>, hits: &Arc<AtomicUsize>) -> Result<()> {
+fn responder(
+    socket: UdpSocket,
+    stop: Arc<AtomicBool>,
+    hits: &Arc<AtomicUsize>,
+    holder_id: [u8; 20],
+) -> Result<()> {
     let mut buffer = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
         let (length, peer) = match socket.recv_from(&mut buffer) {
@@ -152,15 +157,23 @@ fn responder(socket: UdpSocket, stop: Arc<AtomicBool>, hits: &Arc<AtomicUsize>) 
         let Some(tid) = transaction(&buffer[..length]) else {
             continue;
         };
+        eprintln!(
+            "native_isolated_dht responder request={} from={peer} tid={}",
+            request_kind(&buffer[..length]),
+            tid.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let mut nodes = Vec::new();
-        for (id, address) in [(0x5a, HOLDER), (0x5b, UNDECLARED)] {
-            nodes.extend_from_slice(&[id; 20]);
+        // The holder is advertised with the id it really uses, so its own replies match the node
+        // the client learned here; the undeclared node is never contacted.
+        for (id, address) in [(holder_id, HOLDER), ([0x5b; 20], UNDECLARED)] {
+            nodes.extend_from_slice(&id);
             nodes.extend_from_slice(&address.ip().octets());
             nodes.extend_from_slice(&address.port().to_be_bytes());
         }
         let mut response = Vec::new();
         response.extend_from_slice(b"d1:rd2:id20:");
-        response.extend_from_slice(&[0x5a; 20]);
+        // A responder id distinct from every advertised node, so no id/address pair collides.
+        response.extend_from_slice(&[0x59; 20]);
         response.extend_from_slice(format!("5:nodes{}:", nodes.len()).as_bytes());
         response.extend_from_slice(&nodes);
         response.extend_from_slice(b"e1:t");
@@ -174,6 +187,36 @@ fn responder(socket: UdpSocket, stop: Arc<AtomicBool>, hits: &Arc<AtomicUsize>) 
     Ok(())
 }
 
+/// The KRPC method of a bencoded request, for fixture diagnostics only.
+fn request_kind(request: &[u8]) -> &'static str {
+    let start = request
+        .windows(3)
+        .position(|window| window == b"1:q")
+        .map(|at| at + 3);
+    let Some(start) = start else {
+        return "unknown";
+    };
+    let mut index = start;
+    while request.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    let Some(name) = request
+        .get(start..index)
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .and_then(|length| request.get(index + 1..index + 1 + length))
+    else {
+        return "unknown";
+    };
+    match name {
+        b"get_peers" => "get_peers",
+        b"find_node" => "find_node",
+        b"announce_peer" => "announce_peer",
+        b"ping" => "ping",
+        _ => "unknown",
+    }
+}
+
 fn require_zero(hits: usize) -> Result<()> {
     if hits == 0 {
         Ok(())
@@ -184,7 +227,9 @@ fn require_zero(hits: usize) -> Result<()> {
 
 /// Read the transaction id of a bencoded KRPC request without decoding the whole message.
 fn transaction(request: &[u8]) -> Option<Vec<u8>> {
-    let start = request.windows(3).position(|window| window == b"1:t")? + 3;
+    // The transaction key is the last `1:t` of a request; the id, target and info hash bytes are
+    // arbitrary and an earlier match inside them would answer with the wrong id.
+    let start = request.windows(3).rposition(|window| window == b"1:t")? + 3;
     let mut index = start;
     while request.get(index).is_some_and(u8::is_ascii_digit) {
         index += 1;
@@ -282,6 +327,8 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
 
     // The record lives on a node the bootstrap never names; only iteration can reach it.
     let holder = actor(HOLDER, &[])?;
+    #[allow(deprecated)]
+    let holder_id = *holder.info().id().as_bytes();
     let key = protected_key(&scratch, network)?;
     let announced = SocketAddrV4::new(*HOLDER.ip(), 47819);
     // Seed through a client that bootstraps the holder directly: the lab backend scope does not
@@ -306,7 +353,28 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     if !seeded {
         return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED"));
     }
-    thread::sleep(Duration::from_millis(500));
+    // A seed that no client can read back proves nothing: confirm the holder now answers this key
+    // with the announced address before the node under test depends on it.
+    let mut readable = false;
+    for _ in 0..40 {
+        #[allow(deprecated)]
+        let answer = seeder.try_get_peers(mainline::Id::from(key));
+        if let Ok((batches, _)) = answer
+            && batches.flatten().any(|peer| peer == announced)
+        {
+            readable = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!(
+        "native_isolated_dht stage=seed readable={readable} announced={announced} key={}",
+        key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    if !readable {
+        return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED_UNREADABLE"));
+    }
+    thread::sleep(Duration::from_millis(200));
 
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
@@ -316,7 +384,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         stop: Arc::clone(&stop),
         worker: Some({
             let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits))
+            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id))
         }),
     };
     // Nothing in this permit declares this address, so it must never receive a datagram.
