@@ -1,0 +1,594 @@
+//! Authorized isolated Native mapping cases. These are never ordinary test-suite passes.
+use super::Scratch;
+use crate::{
+    Node,
+    permit::{HostPermit, fixture_build_authority},
+};
+use mesh_core::{
+    Error, Result,
+    identity::{Identity, network_id},
+    management::{
+        Action, AddMember, ClaimKind, Claims, DhtMode, Op, PERMANENT, PoolKind, ReserveAddress,
+        SetConnectivityPolicy, SetIpPool,
+    },
+    membership::{Ticket, TicketClaims},
+    native::{
+        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
+        Source, Spec,
+    },
+};
+use portmapper::controlled::{self, NatPmpRequestView, PcpRequestView};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    os::fd::AsRawFd,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MESH: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+const EXTERNAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 47817);
+const GATEWAY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 5351);
+
+fn wall() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?
+        .as_secs())
+}
+fn anchor(name: &str) -> Result<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v != 0)
+        .ok_or(Error::Invalid("MAPPING_FIXTURE_ANCHOR"))
+}
+fn socket_cookie(socket: &UdpSocket) -> Result<u64> {
+    let mut value = 0u64;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: value and len are correctly sized writable objects for this live socket.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NETNS_COOKIE,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if len as usize != std::mem::size_of::<u64>() || value == 0 {
+        return Err(Error::Invalid("MAPPING_FIXTURE_COOKIE"));
+    }
+    Ok(value)
+}
+
+#[derive(Default)]
+struct WireFacts {
+    maps: usize,
+    deletes: usize,
+    map_queries: usize,
+    sources: BTreeSet<SocketAddr>,
+    error: Option<&'static str>,
+}
+struct Gateway {
+    stop: Arc<AtomicBool>,
+    facts: Arc<Mutex<WireFacts>>,
+    task: Option<JoinHandle<()>>,
+}
+impl Gateway {
+    fn start(protocol: MappingProtocol, expires: u64) -> Result<Self> {
+        let socket = UdpSocket::bind(GATEWAY)?;
+        socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let facts = Arc::new(Mutex::new(WireFacts::default()));
+        let (done, recorded) = (stop.clone(), facts.clone());
+        let task = thread::spawn(move || {
+            let mut buffer = [0u8; 256];
+            let mut mapped = BTreeSet::new();
+            while !done.load(Ordering::Acquire) {
+                if !wall().is_ok_and(|now| now < expires) {
+                    break;
+                }
+                let (n, peer) = match socket.recv_from(&mut buffer) {
+                    Ok(value) => value,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        recorded.lock().unwrap().error = Some("gateway receive");
+                        break;
+                    }
+                };
+                if peer.ip() != *MESH.ip() || peer.port() == 0 || peer.port() == MESH.port() {
+                    recorded.lock().unwrap().error = Some("control source tuple");
+                    break;
+                }
+                recorded.lock().unwrap().sources.insert(peer);
+                let response = match protocol {
+                    MappingProtocol::NatPmp => match controlled::nat_pmp_request(&buffer[..n]) {
+                        Ok(NatPmpRequestView::ExternalAddress) => {
+                            let mut bytes = vec![0u8; 12];
+                            bytes[1] = 128;
+                            bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
+                            bytes[8..12].copy_from_slice(&EXTERNAL.ip().octets());
+                            if mapped.contains(&peer) {
+                                recorded.lock().unwrap().map_queries += 1;
+                            }
+                            Some(bytes)
+                        }
+                        Ok(NatPmpRequestView::Map {
+                            internal_port,
+                            suggested_external_port,
+                            lifetime,
+                        }) if internal_port == MESH.port() => {
+                            if lifetime == 0 {
+                                if suggested_external_port != 0 {
+                                    recorded.lock().unwrap().error = Some("PMP cleanup tuple");
+                                    break;
+                                }
+                                recorded.lock().unwrap().deletes += 1;
+                                None
+                            } else {
+                                mapped.insert(peer);
+                                recorded.lock().unwrap().maps += 1;
+                                let mut bytes = vec![0u8; 16];
+                                bytes[1] = 129;
+                                bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
+                                bytes[8..10].copy_from_slice(&MESH.port().to_be_bytes());
+                                bytes[10..12].copy_from_slice(&EXTERNAL.port().to_be_bytes());
+                                bytes[12..16].copy_from_slice(&lifetime.min(6).to_be_bytes());
+                                Some(bytes)
+                            }
+                        }
+                        _ => {
+                            recorded.lock().unwrap().error = Some("PMP request");
+                            break;
+                        }
+                    },
+                    MappingProtocol::Pcp => match controlled::pcp_request(&buffer[..n]) {
+                        Ok(PcpRequestView::Announce { client_ip }) if client_ip == *MESH.ip() => {
+                            let mut bytes = vec![0u8; 24];
+                            bytes[0] = 2;
+                            bytes[1] = 128;
+                            bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+                            Some(bytes)
+                        }
+                        Ok(PcpRequestView::Map {
+                            client_ip,
+                            internal_port,
+                            lifetime,
+                            suggested_external_port,
+                            suggested_external_ip,
+                            ..
+                        }) if client_ip == *MESH.ip() && internal_port == MESH.port() => {
+                            if lifetime == 0 {
+                                if suggested_external_port != 0
+                                    || !suggested_external_ip.is_unspecified()
+                                {
+                                    recorded.lock().unwrap().error = Some("PCP cleanup tuple");
+                                    break;
+                                }
+                                recorded.lock().unwrap().deletes += 1;
+                                None
+                            } else {
+                                mapped.insert(peer);
+                                recorded.lock().unwrap().maps += 1;
+                                let mut bytes = vec![0u8; 60];
+                                bytes[0] = 2;
+                                bytes[1] = 129;
+                                bytes[4..8].copy_from_slice(&lifetime.min(6).to_be_bytes());
+                                bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
+                                bytes[24..44].copy_from_slice(&buffer[24..44]);
+                                bytes[42..44].copy_from_slice(&EXTERNAL.port().to_be_bytes());
+                                bytes[54..56].copy_from_slice(&[255, 255]);
+                                bytes[56..60].copy_from_slice(&EXTERNAL.ip().octets());
+                                Some(bytes)
+                            }
+                        }
+                        _ => {
+                            recorded.lock().unwrap().error = Some("PCP request");
+                            break;
+                        }
+                    },
+                    MappingProtocol::Upnp => unreachable!(),
+                };
+                // Never echo a nonce, Ticket or authorization into retained diagnostics.
+                if let Some(bytes) = response {
+                    if !wall().is_ok_and(|now| now < expires) {
+                        break;
+                    }
+                    if socket.send_to(&bytes, peer).is_err() {
+                        recorded.lock().unwrap().error = Some("gateway send");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            facts,
+            task: Some(task),
+        })
+    }
+    fn join(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(task) = self.task.take() {
+            task.join()
+                .map_err(|_| Error::Invalid("MAPPING_GATEWAY_JOIN"))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+fn fixture_limits() -> Limits {
+    Limits {
+        max_connections: 8,
+        max_bytes_per_second: 1_048_576,
+        control_objects_per_second: 32,
+    }
+}
+
+#[test]
+fn mapping_fixture_limits_stay_within_core_bounds() {
+    let limits = fixture_limits();
+    assert!(limits.max_connections > 0 && limits.max_connections <= 8);
+    assert!(limits.max_bytes_per_second > 0 && limits.max_bytes_per_second <= 1_048_576);
+    assert!(limits.control_objects_per_second > 0 && limits.control_objects_per_second <= 32);
+}
+
+fn permit(ids: &[Identity; 3], protocol: MappingProtocol) -> Result<HostPermit> {
+    let build = fixture_build_authority()?;
+    let mapping = build
+        .gateway_mapping
+        .clone()
+        .ok_or(Error::Invalid("MAPPING_FIXTURE_ROLE"))?;
+    if build.public_dht
+        || build.discovery_peers
+        || mapping.protocols != [protocol]
+        || mapping.mesh != MESH
+        || mapping.gateway != *GATEWAY.ip()
+        || !mapping.upnp_http_ports.is_empty()
+    {
+        return Err(Error::Invalid("MAPPING_FIXTURE_ROLE"));
+    }
+    // SAFETY: the static interface name is NUL terminated.
+    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    if index == 0 {
+        return Err(Error::Invalid("MAPPING_FIXTURE_INTERFACE"));
+    }
+    let spec = Spec {
+        network_id: network_id(&ids[0].public()),
+        local_node_id: ids[0].id(),
+        pins: build.pins,
+        created_at: build.created_at,
+        expires_at: build.expires_at,
+        hosts: ids
+            .iter()
+            .zip([Host::Local, Host::Work, Host::Archlinux30])
+            .map(|(id, host)| HostBinding {
+                host,
+                public_key: id.public(),
+                group: Group::Local,
+            })
+            .collect(),
+        interfaces: vec![Interface {
+            name: "lo".into(),
+            index,
+            addresses: vec![(*MESH.ip()).into()],
+        }],
+        allowed_endpoints: vec![Endpoint {
+            host: Host::Local,
+            protocol: Protocol::Udp,
+            address: MESH.into(),
+        }],
+        listeners: vec![Listener {
+            protocol: Protocol::Udp,
+            address: MESH.into(),
+            sources: [*MESH.ip(), *EXTERNAL.ip(), *GATEWAY.ip()]
+                .into_iter()
+                .map(|network| Source {
+                    network: network.into(),
+                    prefix: 32,
+                })
+                .collect(),
+        }],
+        limits: fixture_limits(),
+        cleanup_id: build.cleanup_id,
+        public_dht: false,
+        discovery_peers: false,
+        gateway_mapping: Some(mapping),
+    };
+    HostPermit::isolated_fixture(
+        spec.clone(),
+        &spec,
+        anchor("BEE_NATIVE_HOST_USERNS")?,
+        anchor("BEE_NATIVE_HOST_NETNS")?,
+    )
+}
+
+fn drive(
+    runtime: &tokio::runtime::Runtime,
+    node: &mut Node,
+    started: Instant,
+    deadline: Instant,
+    mut ready: impl FnMut(&Node) -> bool,
+) -> Result<()> {
+    runtime.block_on(async {
+        loop {
+            let now = u64::try_from(started.elapsed().as_millis())
+                .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?;
+            node.poll(wall()?, now)?;
+            if ready(node) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+}
+
+fn run(protocol: MappingProtocol) -> Result<()> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    let build = fixture_build_authority()?;
+    let expires = build.expires_at;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let ids = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let network = network_id(&ids[0].public());
+    let capability = permit(&ids, protocol)?;
+    let authority = Identity::generate()?;
+    let at = wall()?;
+    let member_expires = (at + 60).min(expires);
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network,
+            subject: ids[0].public(),
+            revision: 1,
+            not_before: at,
+            expires: member_expires,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root_public = root.public();
+    let node_id = ids[0].id();
+    let actions = [
+        Action::AddMember(AddMember {
+            node: node_id,
+            expires: member_expires,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: node_id,
+            mapping_allow: true,
+            dht_allow: DhtMode::Off,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: [41; 16],
+            realm: [1; 16],
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 60,
+        }),
+        Action::ReserveAddress(ReserveAddress {
+            claim: [1; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: node_id,
+            address: "10.0.0.1".parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: member_expires,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: node_id,
+            mapping_allow: true,
+            dht_allow: DhtMode::Off,
+        }),
+    ];
+    let ops = actions
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| {
+            Op::signed(
+                &root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: i as u64 + 1,
+                    issued: at,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let [identity, _second, _third] = ids;
+    let mut node = Node::bind_native_member(
+        identity,
+        crate::enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("member-sequence"),
+        },
+        &[MESH.into()],
+        crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+            ..Default::default()
+        },
+        capability.clone(),
+        at,
+        0,
+    )?;
+    let mut gateway = Gateway::start(protocol, expires)?;
+    let scenario = (|| -> Result<(u64, u64, u64)> {
+        node.enable_management(
+            crate::management::Config {
+                state_file: scratch.0.join("management"),
+                governance_public: root_public,
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            Some(root),
+            at,
+            0,
+        )?;
+        for (i, op) in ops[..4].iter().enumerate() {
+            node.submit_config(op.clone(), wall()?, started.elapsed().as_millis() as u64)?;
+            drive(&runtime, &mut node, started, deadline, |node| {
+                node.management_ready()
+                    && node
+                        .management_state()
+                        .is_some_and(|state| state.head().0 == i as u64 + 1)
+            })?;
+        }
+        drive(&runtime, &mut node, started, deadline, |node| {
+            node.management_view
+                .as_ref()
+                .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
+        })?;
+        capability.check_socket_namespace(&node.sockets[0])?;
+        if crate::native::check_udp_socket(&capability, &node.sockets[0])? != SocketAddr::V4(MESH) {
+            return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
+        }
+        let cookie = socket_cookie(&node.sockets[0])?;
+        node.enable_port_mapping(
+            portmapper::GatewayBinding {
+                local_addr: *MESH.ip(),
+                gateway_addr: *GATEWAY.ip(),
+                interface: "lo".into(),
+            },
+            runtime.handle(),
+        )?;
+        drive(&runtime, &mut node, started, deadline, |node| {
+            node.port_mapping_observation().is_some()
+                && node
+                    .native_mapping_snapshot_for_test()
+                    .is_some_and(|s| s.mapping_scope.is_some())
+        })?;
+        let a = node
+            .native_mapping_snapshot_for_test()
+            .and_then(|s| s.mapping_scope)
+            .ok_or(Error::Invalid("MAPPING_FIXTURE_FIRST_SCOPE"))?;
+        let first = node
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("MAPPING_FIXTURE_FIRST_OBSERVATION"))?;
+        if first.external != EXTERNAL || first.local != MESH {
+            return Err(Error::Invalid("MAPPING_FIXTURE_FIRST_TUPLE"));
+        }
+        node.submit_config(
+            ops[4].clone(),
+            wall()?,
+            started.elapsed().as_millis() as u64,
+        )?;
+        let withdrawn = node.port_mapping_observation().is_none();
+        drive(&runtime, &mut node, started, deadline, |node| {
+            node.management_ready()
+                && node
+                    .management_state()
+                    .is_some_and(|state| state.head().0 == 5)
+                && node.port_mapping_observation().is_some()
+                && node
+                    .native_mapping_snapshot_for_test()
+                    .and_then(|s| s.mapping_scope)
+                    .is_some_and(|b| b != a)
+        })?;
+        let second = node
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("MAPPING_FIXTURE_SECOND_OBSERVATION"))?;
+        let b = node
+            .native_mapping_snapshot_for_test()
+            .and_then(|s| s.mapping_scope)
+            .ok_or(Error::Invalid("MAPPING_FIXTURE_SECOND_SCOPE"))?;
+        if !withdrawn
+            || second.external != EXTERNAL
+            || second.generation <= first.generation
+            || second.validation_deadline_ms <= second.observed_ms
+            || socket_cookie(&node.sockets[0])? != cookie
+        {
+            return Err(Error::Invalid("MAPPING_FIXTURE_FRESH_RESUME"));
+        }
+        Ok((a, b, cookie))
+    })();
+    let cleanup = runtime.block_on(node.disable_port_mapping());
+    drop(node);
+    let joined = gateway.join();
+    let facts = gateway.facts.lock().unwrap();
+    let gateway_error = facts.error;
+    let (maps, deletes, queries, sources) = (
+        facts.maps,
+        facts.deletes,
+        facts.map_queries,
+        facts.sources.len(),
+    );
+    drop(facts);
+    drop(gateway);
+    drop(runtime);
+    let mesh_rebound = UdpSocket::bind(MESH);
+    let gateway_rebound = UdpSocket::bind(GATEWAY);
+    cleanup?;
+    joined?;
+    let (a, b, cookie) = scenario?;
+    assert!(
+        gateway_error.is_none(),
+        "gateway protocol failure: {gateway_error:?}"
+    );
+    assert!(maps >= 2 && deletes >= 1);
+    if protocol == MappingProtocol::NatPmp {
+        assert!(queries >= 2);
+    }
+    assert!(
+        mesh_rebound.is_ok() && gateway_rebound.is_ok(),
+        "owned Mesh and gateway sockets must be released"
+    );
+    eprintln!(
+        "native_mapping protocol={protocol:?} maps={maps} cleanup_attempts={deletes} control_sources={sources} scope_a={a} scope_b={b} mesh_cookie={cookie} resources_rebound=true remote_nat_delete_proven=false control_cookie_separately_measured=false"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires fixed current mapping authorization and owned namespace"]
+fn owned_native_pmp_mapping_lifecycle() -> Result<()> {
+    run(MappingProtocol::NatPmp)
+}
+
+#[test]
+#[ignore = "requires fixed current mapping authorization and owned namespace"]
+fn owned_native_pcp_mapping_lifecycle() -> Result<()> {
+    run(MappingProtocol::Pcp)
+}

@@ -525,6 +525,26 @@ impl PortMapping {
 }
 
 impl Node {
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        feature = "isolated-kernel-fixture",
+        feature = "connectivity-dht"
+    ))]
+    pub(crate) fn native_mapping_snapshot_for_test(&self) -> Option<MappingSnapshot> {
+        self.native.as_ref()?;
+        let state = self.port_mapping.as_ref()?;
+        state.native.as_ref()?;
+        Some(
+            state
+                .client
+                .as_ref()?
+                .watch_mapping_snapshot()
+                .borrow()
+                .clone(),
+        )
+    }
+
     /// Requests UDP port mapping for this Node's single actual IPv4 socket.
     ///
     /// The port is never a caller argument: exactly one already bound IPv4 socket must exist, and

@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Launch one independently approved, private Native mapping fixture. Never mint grants."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{name}_mapping_lifecycle'
+         for name in ('pmp', 'pcp')}
+SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def private_bytes(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600, 'private file protection')
+        require(info.st_size <= 4_194_304, 'private metadata size')
+        with os.fdopen(os.dup(fd), 'rb') as reader:
+            return reader.read()
+    finally:
+        os.close(fd)
+
+
+def write_json(path, data):
+    with path.open('x', encoding='utf-8') as output:
+        json.dump(data, output, indent=2)
+        output.write('\n')
+    path.chmod(0o600)
+
+
+def source_check(manifest):
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    require(head == manifest['base_head'], 'source HEAD changed')
+    require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
+                                        cwd=ROOT), 'tracked source changes')
+    require(1 <= len(manifest['files']) <= 128, 'source subset size')
+    names = [entry['path'] for entry in manifest['files']]
+    required = {'Cargo.toml', 'Cargo.lock', 'apps/mesh-lab/Cargo.toml',
+                'apps/mesh-lab/src/permit.rs', 'apps/mesh-lab/src/connectivity/mapping.rs',
+                'apps/mesh-lab/src/connectivity/join_tests.rs',
+                'apps/mesh-lab/src/connectivity/native_mapping_tests.rs',
+                'apps/mesh-lab/src/native/mapping.rs', 'apps/mesh-lab/src/native/mapping/transport.rs',
+                'crates/mesh-core/src/native.rs', 'crates/mesh-core/src/native/mapping.rs',
+                'vendor/portmapper/Cargo.toml', 'vendor/portmapper/src/lib.rs',
+                'vendor/portmapper/src/mapping.rs', 'vendor/portmapper/src/pcp.rs',
+                'vendor/portmapper/src/nat_pmp.rs', 'mesh-lab/harness/native-mapping.py'}
+    require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
+    for entry in manifest['files']:
+        relative = Path(entry['path'])
+        require(not relative.is_absolute() and '..' not in relative.parts, 'source path escape')
+        path = ROOT / relative
+        require(path.resolve().is_relative_to(ROOT) and not path.is_symlink(), 'source symlink escape')
+        require(sha(path.read_bytes()) == entry['sha256'], 'source input changed')
+
+
+def sampled_clock_check(grant, clock, now, steady, minimum=0):
+    require(steady >= clock.get('last_monotonic', clock['monotonic'])
+            and now >= clock.get('last_wall', clock['wall']), 'clock rollback')
+    clock['last_monotonic'], clock['last_wall'] = steady, now
+    # A forward wall jump may reduce the grant, never extend the monotonic window.
+    left = min(grant['expires_at'] - now, 90 - (steady - clock['monotonic']))
+    require(left > minimum and left > 0, 'authorization window exhausted')
+    return left
+
+
+def clock_check(grant, clock, minimum=0):
+    return sampled_clock_check(grant, clock, time.time(), time.monotonic(), minimum)
+
+
+def sealed_binary(path):
+    require(hasattr(os, 'memfd_create') and os.execve in os.supports_fd, 'sealed fd execution unsupported')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(), 'artifact identity')
+        with os.fdopen(os.dup(fd), 'rb') as reader:
+            data = reader.read()
+    finally:
+        os.close(fd)
+    require(data.startswith(b'\x7fELF'), 'artifact is not ELF')
+    sealed = os.memfd_create('native-mapping-fixture', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(sealed, view)
+            require(n > 0, 'short artifact write')
+            view = view[n:]
+        os.fchmod(sealed, 0o700)
+        fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, SEALS)
+        require(fcntl.fcntl(sealed, fcntl.F_GET_SEALS) & SEALS == SEALS, 'artifact not sealed')
+        os.lseek(sealed, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(sealed), 'rb') as reader:
+            require(sha(reader.read()) == sha(data), 'sealed artifact mismatch')
+        os.lseek(sealed, 0, os.SEEK_SET)
+        return sealed, sha(data)
+    except BaseException:
+        os.close(sealed)
+        raise
+
+
+def stop_owned(process):
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait(timeout=5)
+
+
+def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None, before_gate=None):
+    process, pidfd = None, None
+    try:
+        process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
+                                   start_new_session=True, close_fds=True, pass_fds=pass_fds)
+        # A runtime child waits on gate until this ownership check succeeds.
+        pidfd = os.pidfd_open(process.pid)
+        if gate is not None:
+            if before_gate is not None:
+                before_gate()
+            os.write(gate, b'go\n')
+            os.close(gate)
+            gate = None
+        deadline = time.monotonic() + seconds
+        while True:
+            if watchdog is not None:
+                watchdog()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(argv, seconds)
+            try:
+                result = process.wait(timeout=min(left, 0.1))
+                if watchdog is not None:
+                    watchdog()
+                return result
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if gate is not None:
+            os.close(gate)
+        if process is not None:
+            stop_owned(process)
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def consume_grant(directory, digest):
+    require(bool(re.fullmatch('[0-9a-f]{64}', digest)), 'grant digest format')
+    require(not directory.is_symlink() and directory.stat().st_uid == os.getuid()
+            and stat.S_IMODE(directory.stat().st_mode) == 0o700, 'grant registry protection')
+    fd = os.open(directory / digest, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, b'consumed before build; never automatically remove\n')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    sync_directory(directory)
+
+
+def grant_registry():
+    common = subprocess.check_output(['git', 'rev-parse', '--git-common-dir'], cwd=ROOT, text=True).strip()
+    path = Path(common)
+    if not path.is_absolute():
+        path = ROOT / path
+    directory = path.resolve() / 'native-mapping-consumed'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require(not directory.is_symlink() and directory.stat().st_uid == os.getuid()
+            and stat.S_IMODE(directory.stat().st_mode) == 0o700, 'grant registry protection')
+    # Always sync the parent, including when another process just created the registry.
+    sync_directory(directory.parent)
+    return directory
+
+
+def run(args):
+    os.umask(0o077)
+    require(args.case in CASES, 'unknown case')
+    directory = Path(args.directory).absolute()
+    expected = ROOT / 'target/native-mapping-fixture-qa'
+    require(directory.resolve().is_relative_to(expected.resolve()) and directory.name == 'private', 'run directory')
+    require(directory.is_dir() and not directory.is_symlink()
+            and directory.stat().st_uid == os.getuid()
+            and stat.S_IMODE(directory.stat().st_mode) == 0o700, 'private directory protection')
+    manifest_raw = private_bytes(directory / 'source-manifest.json')
+    manifest = json.loads(manifest_raw)
+    source_check(manifest)
+    grant_raw = private_bytes(directory / 'authorization.json')
+    grant = json.loads(grant_raw)
+    require(set(grant) == {'version', 'purpose', 'source_manifest_sha256', 'created_at', 'expires_at',
+                           'cleanup_id', 'public_dht', 'discovery_peers', 'gateway_mapping'}, 'grant schema')
+    require(type(grant['version']) is int and type(grant['created_at']) is int
+            and type(grant['expires_at']) is int and grant['version'] == 1
+            and grant['purpose'] == 'isolated_kernel_fixture_authorization'
+            and grant['source_manifest_sha256'] == sha(manifest_raw)
+            and grant['expires_at'] - grant['created_at'] == 90
+            and grant['public_dht'] is False and grant['discovery_peers'] is False
+            and re.fullmatch('[0-9a-f]{32}', grant['cleanup_id']), 'grant identity')
+    require(grant['gateway_mapping'] == {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
+            'protocols': ['pcp' if args.case == 'pcp' else 'nat-pmp'], 'upnp_http_ports': []}, 'mapping grant')
+    clock = json.loads(private_bytes(directory / 'clock.json'))
+    require(abs(clock['wall'] - grant['created_at']) < 1, 'clock anchor mismatch')
+    review_raw = Path(args.review).read_bytes()
+    require(sha(review_raw) == args.review_sha256, 'review digest')
+    review = json.loads(review_raw)
+    require(review['decision'] == 'ACCEPT' and review['case'] == args.case
+            and review['source_sha256'] == sha(manifest_raw)
+            and review['grant_sha256'] == sha(grant_raw), 'independent review binding')
+    require(time.time() <= grant['created_at'] + 25, 'grant review missed build deadline')
+    clock_check(grant, clock)
+    consume_grant(grant_registry(), sha(grant_raw))
+    build_dir = directory / 'build'
+    build_dir.mkdir(mode=0o700, exist_ok=True)
+    require(not build_dir.is_symlink() and build_dir.stat().st_uid == os.getuid()
+            and stat.S_IMODE(build_dir.stat().st_mode) == 0o700, 'private build target protection')
+    scratch = directory / 'scratch'
+    scratch.mkdir(mode=0o700)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
+    env['TMPDIR'] = str(scratch)
+    env.update(CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0',
+               CARGO_TARGET_DIR=str(build_dir), MESH_NATIVE_SOURCE_SHA256=sha(manifest_raw),
+               MESH_NATIVE_REVIEW_SHA256=sha(review_raw), MESH_NATIVE_AUTHORIZATION_SHA256=sha(grant_raw),
+               MESH_NATIVE_AUTHORIZATION_JSON=grant_raw.decode())
+    argv = ['cargo', 'test', '-p', 'mesh-lab', '--lib', '--all-features', '--locked', '--offline',
+            '--no-run', '--message-format=json']
+    remaining = min(grant['created_at'] + 45 - time.time(),
+                    45 - (time.monotonic() - clock['monotonic']))
+    require(remaining > 0, 'build deadline')
+    def build_watchdog():
+        clock_check(grant, clock)
+        require(time.time() < grant['created_at'] + 45
+                and time.monotonic() < clock['monotonic'] + 45, 'build deadline')
+    with (directory / 'build.jsonl').open('xb') as out, (directory / 'build.stderr').open('xb') as err:
+        code = bounded_process(argv, env, out, err, remaining, watchdog=build_watchdog)
+    require(code == 0, 'fixture build failed')
+    clock_check(grant, clock, 40)
+    source_check(manifest)
+    artifacts = []
+    for line in (directory / 'build.jsonl').read_text().splitlines():
+        item = json.loads(line)
+        if (item.get('reason') == 'compiler-artifact' and item.get('executable')
+                and item.get('target', {}).get('name') == 'mesh_lab' and item.get('profile', {}).get('test')):
+            artifacts.append(item)
+    require(len(artifacts) == 1, 'fixture artifact ambiguity')
+    binary = Path(artifacts[0]['executable'])
+    require(binary.resolve().is_relative_to(build_dir.resolve()), 'artifact outside private target')
+    executable, digest = sealed_binary(binary)
+    anchors, gate_read, gate_write = [], None, None
+    try:
+        listed = subprocess.check_output([f'/proc/self/fd/{executable}', '--list'], pass_fds=(executable,),
+                                         timeout=5, env=env, close_fds=True)
+        expected_case = CASES[args.case]
+        require(f'{expected_case}: test' in listed.decode(), 'exact fixture case absent')
+        (directory / 'test-list.txt').write_bytes(listed)
+        clock_check(grant, clock, 40)
+        source_check(manifest)
+        anchors = [os.open('/proc/thread-self/ns/' + n, os.O_RDONLY | os.O_CLOEXEC) for n in ('user', 'net')]
+        user, net = [os.fstat(fd).st_ino for fd in anchors]
+        require(user > 0 and net > 0, 'namespace anchors')
+        launch_env = {k: v for k, v in env.items() if not k.startswith('MESH_NATIVE_')}
+        launch_env.update(BEE_NATIVE_HOST_USERNS=str(user), BEE_NATIVE_HOST_NETNS=str(net))
+        gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
+        setup = f'''set -euo pipefail
+read -r permission <&{gate_read}
+test "$permission" = go
+ip link set lo up
+ip addr add 11.0.0.1/32 dev lo
+ip addr add 11.0.0.2/32 dev lo
+ip addr add 11.0.0.3/32 dev lo
+exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
+'''
+        command = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
+                   '--mount-proc', '--kill-child=KILL', 'bash', '-c', setup]
+        write_json(directory / 'launch.json', {'case': args.case, 'source_sha256': sha(manifest_raw),
+                   'grant_sha256': sha(grant_raw), 'review_sha256': sha(review_raw), 'artifact_sha256': digest,
+                   'userns_anchor': user, 'netns_anchor': net, 'remaining': clock_check(grant, clock, 40),
+                   'receipt_kind': 'operator machine launch checks, not independent security review',
+                   'artifact_kind': 'same sealed memfd checked and executed'})
+        with (directory / 'run.stdout').open('xb') as out, (directory / 'run.stderr').open('xb') as err:
+            allowance = min(35, clock_check(grant, clock) - 5)
+            owned_gate, gate_write = gate_write, None
+            code = bounded_process(command, launch_env, out, err, allowance,
+                                   pass_fds=(executable, gate_read), gate=owned_gate,
+                                   watchdog=lambda: clock_check(grant, clock, 5),
+                                   before_gate=lambda: clock_check(grant, clock, 40))
+        clock_check(grant, clock, 5)
+        output = (directory / 'run.stderr').read_text(errors='replace')
+        observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
+        write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
+                   'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
+                   'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
+                   'remote_nat_delete_proven': False,
+                   'private_scratch_retained': any(scratch.iterdir())})
+        return code
+    finally:
+        for fd in anchors:
+            os.close(fd)
+        if gate_read is not None:
+            os.close(gate_read)
+        if gate_write is not None:
+            try:
+                os.close(gate_write)
+            except OSError:
+                pass
+        os.close(executable)
+
+
+def selfcheck():
+    require(set(CASES) == {'pmp', 'pcp'}, 'cases')
+    fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
+    try:
+        os.write(fd, b'not an authorization')
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
+        try:
+            os.write(fd, b'forbidden')
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('sealed inode remained writable')
+    finally:
+        os.close(fd)
+    now, steady = time.time(), time.monotonic()
+    require(clock_check({'expires_at': now + 90}, {'wall': now, 'monotonic': steady}, 40) > 40,
+            'valid clock window rejected')
+    try:
+        clock_check({'expires_at': now + 90}, {'wall': now, 'monotonic': steady, 'last_wall': now + 10})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('wall rollback accepted')
+    for observed in (188, 185):
+        try:
+            sampled_clock_check({'expires_at': 190}, {'wall': 100, 'monotonic': 50}, observed, 70, 5)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('forward jump/completion boundary accepted')
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        digest = sha(b'non-authorizing selfcheck fixture')
+        consume_grant(base, digest)
+        try:
+            consume_grant(base, digest)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError('copied-directory grant replay was accepted')
+        def competing_claim(_):
+            try:
+                consume_grant(base, sha(b'concurrent non-authorizing check'))
+                return True
+            except FileExistsError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            require(sorted(pool.map(competing_claim, range(2))) == [False, True], 'concurrent replay')
+        from unittest.mock import patch
+        failed_digest = sha(b'non-authorizing directory sync failure')
+        with patch(__name__ + '.sync_directory', side_effect=OSError('injected directory sync failure')):
+            try:
+                consume_grant(base, failed_digest)
+            except OSError:
+                pass
+            else:
+                raise AssertionError('directory sync failure ignored')
+        require((base / failed_digest).is_file(), 'failed sync marker discarded')
+        try:
+            consume_grant(base, failed_digest)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError('failed sync grant reused')
+        scratch = base / 'scratch'
+        scratch.mkdir(mode=0o700)
+        marker = scratch / 'retained'
+        def synthetic_wall_jump():
+            if marker.exists():
+                raise RuntimeError('selfcheck clock jump')
+        child = 'import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("selfcheck");time.sleep(5)'
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
+        clean_env['TMPDIR'] = str(scratch)
+        with open(os.devnull, 'wb') as output:
+            try:
+                bounded_process([sys.executable, '-c', child, str(marker)], clean_env,
+                                output, output, 2, watchdog=synthetic_wall_jump)
+            except RuntimeError as error:
+                require(str(error) == 'selfcheck clock jump', 'unexpected watchdog failure')
+            else:
+                raise AssertionError('runtime watchdog ignored')
+        require(marker.is_file(), 'owned private scratch evidence missing')
+    print('selfcheck passed; no grant minted, no fixture or network executed')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--selfcheck', action='store_true')
+    parser.add_argument('--case', choices=sorted(CASES))
+    parser.add_argument('--directory')
+    parser.add_argument('--review')
+    parser.add_argument('--review-sha256')
+    args = parser.parse_args()
+    if args.selfcheck:
+        selfcheck()
+        return 0
+    require(all((args.case, args.directory, args.review, args.review_sha256)), 'explicit grant review required')
+    return run(args)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as error:
+        # Never print authorization payloads or arbitrary JSON/parser exceptions.
+        print(f'fixture runner failed closed: {type(error).__name__}', file=sys.stderr)
+        # Private diagnostics never turn an unsuccessful launch into an I/O result.
+        try:
+            if '--directory' in sys.argv:
+                path = Path(sys.argv[sys.argv.index('--directory') + 1]).absolute()
+                if (path.resolve().is_relative_to((ROOT / 'target/native-mapping-fixture-qa').resolve())
+                        and path.name == 'private' and not path.is_symlink()
+                        and path.stat().st_uid == os.getuid()
+                        and stat.S_IMODE(path.stat().st_mode) == 0o700):
+                    write_json(path / 'failure.json', {'status': 'NOT_COMPLETE',
+                        'failure_type': type(error).__name__, 'native_io_result': 'not inferred',
+                        'private_scratch_retained': (path / 'scratch').exists()})
+        except Exception:
+            pass
+        sys.exit(125)

@@ -642,6 +642,36 @@ impl controlled::Factory for Factory {
             return Err(io::Error::last_os_error());
         }
         self.inner.socket(&socket, protocol, false)?;
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        {
+            let mut cookie = 0u64;
+            let mut length = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: both output objects are correctly sized and the owned socket is live.
+            if unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NETNS_COOKIE,
+                    std::ptr::from_mut(&mut cookie).cast(),
+                    &mut length,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if length as usize != std::mem::size_of::<u64>() || cookie == 0 {
+                return Err(deny("NATIVE_MAPPING_SOCKET_COOKIE"));
+            }
+            // Metadata only: the preceding production checks validate device/index and namespace.
+            eprintln!(
+                "native_mapping_control scope={} origin={scope:?} protocol={protocol:?} live={} local={} gateway={} checked_device_index={} namespace_cookie={cookie}",
+                context.socket,
+                purpose == Purpose::Live,
+                socket.local_addr()?,
+                self.inner.target(),
+                self.inner.interface
+            );
+        }
         // SAFETY: the owned UdpSocket stays in AsyncFd until drop; its FD is never swapped.
         let socket = unsafe { AsyncFd::register(socket) }?;
         Ok(Box::new(Datagram {
