@@ -333,7 +333,11 @@ fn fixture_reply(
     let mut response = Vec::new();
     response.extend_from_slice(b"d1:rd2:id20:");
     response.extend_from_slice(id);
-    response.extend_from_slice(b"5:token4:tokk");
+    // Each method gets only the keys its response type carries: an unexpected field makes the
+    // client drop the reply and report a timeout even though the request arrived.
+    if kind == "get_peers" {
+        response.extend_from_slice(b"5:token4:tokk");
+    }
     if kind == "get_peers" {
         let compact: Vec<u8> = values
             .iter()
@@ -347,7 +351,10 @@ fn fixture_reply(
         response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
         response.extend_from_slice(&compact);
     }
-    response.extend_from_slice(b"5:nodes0:e2:ip6:");
+    if kind == "find_node" || kind == "get_peers" {
+        response.extend_from_slice(b"5:nodes0:");
+    }
+    response.extend_from_slice(b"e2:ip6:");
     response.extend_from_slice(&ip.ip().octets());
     response.extend_from_slice(&ip.port().to_be_bytes());
     response.extend_from_slice(b"1:t");
