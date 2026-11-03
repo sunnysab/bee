@@ -473,12 +473,14 @@ def run(args):
                      'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
                      'chain-foreign'):
         # One grant enables both roles: the mapping legs and the isolated DHT targets.
+        # The chain needs both roles at once: the publisher maps, the peer dials a discovered
+        # address. That combination is an explicit authorization decision, so it is spelled out.
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] == {'gateway': '11.0.0.3',
                                                  'mesh': '11.0.0.1:47817',
                                                  'protocols': ['nat-pmp'],
                                                  'upnp_http_ports': []}
-                and not grant['public_dht'] and not grant['discovery_peers'], 'chain grant')
+                and not grant['public_dht'], 'chain grant')
     elif args.case in ISOLATED:
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] is None

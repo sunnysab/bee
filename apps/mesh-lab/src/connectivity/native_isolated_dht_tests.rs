@@ -2244,28 +2244,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             Ok(())
         };
         let (wall_now, now) = clock(started)?;
-        // A mapped fixture may not admit a discovered peer (`strict_fixture_mapping`): the gate
-        // itself refuses the combination, so record the refusal instead of claiming a session.
-        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)
-        {
-            Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED")) => {
-                eprintln!(
-                    "native_isolated_chain stage=connect-denied gate=discovered_neighbor_mapped_fixture"
-                );
-                eprintln!(
-                    "native_isolated_chain connect=denied seed=true get=true noise=false data=false"
-                );
-                // Fail closed: a skipped half must never be reported as a chain success.
-                let peer_cleanup = node_b.stop_discovery();
-                let peer_stopped = runtime.block_on(peer_cleanup.wait());
-                drop(node_b);
-                peer_stopped?;
-                return Err(Error::Invalid("NATIVE_CHAIN_CONNECT_DENIED"));
-            }
-            other => {
-                other?;
-            }
-        }
+        // The peer holds the dynamic-peer role, so the tuple it looked up is a legal dial target;
+        // the identity still comes from the protected seed, never from the address.
+        node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)?;
         let connect_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < connect_deadline {
             pump_pair(&mut node, &mut node_b, started)?;
