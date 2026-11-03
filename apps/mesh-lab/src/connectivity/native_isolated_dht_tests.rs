@@ -914,7 +914,9 @@ fn owned_native_chain_announce() -> Result<()> {
             thread::spawn(move || responder(responder_socket, stop, &hits, store_id, false, true))
         }),
     };
-    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL)?;
+    // A six second lease would expire during one thirteen second lookup, closing the announce
+    // gate before it ever runs, so this fixture grants a full minute.
+    let mut gateway = Gateway::start(MappingProtocol::NatPmp, wall + 60, CHAIN_EXTERNAL, 60)?;
     let forwarder = Forwarder::start(CHAIN_EXTERNAL, MESH, wall + 60)?;
     let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());

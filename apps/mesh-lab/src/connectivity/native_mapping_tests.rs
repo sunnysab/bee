@@ -87,6 +87,7 @@ impl Gateway {
         protocol: MappingProtocol,
         expires: u64,
         external: SocketAddrV4,
+        granted: u32,
     ) -> Result<Self> {
         let socket = UdpSocket::bind(GATEWAY)?;
         socket.set_read_timeout(Some(Duration::from_millis(20)))?;
@@ -152,7 +153,8 @@ impl Gateway {
                                 bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
                                 bytes[8..10].copy_from_slice(&MESH.port().to_be_bytes());
                                 bytes[10..12].copy_from_slice(&external.port().to_be_bytes());
-                                bytes[12..16].copy_from_slice(&lifetime.min(6).to_be_bytes());
+                                bytes[12..16]
+                                    .copy_from_slice(&lifetime.min(lifetime).to_be_bytes());
                                 Some(bytes)
                             }
                         }
@@ -192,7 +194,7 @@ impl Gateway {
                                 let mut bytes = vec![0u8; 60];
                                 bytes[0] = 2;
                                 bytes[1] = 129;
-                                bytes[4..8].copy_from_slice(&lifetime.min(6).to_be_bytes());
+                                bytes[4..8].copy_from_slice(&lifetime.min(granted).to_be_bytes());
                                 bytes[8..12].copy_from_slice(&1u32.to_be_bytes());
                                 bytes[24..44].copy_from_slice(&buffer[24..44]);
                                 bytes[42..44].copy_from_slice(&external.port().to_be_bytes());
@@ -614,7 +616,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         at,
         0,
     )?;
-    let mut gateway = Gateway::start(protocol, expires, EXTERNAL)?;
+    let mut gateway = Gateway::start(protocol, expires, EXTERNAL, 6)?;
     let scenario = (|| -> Result<(u64, u64, u64)> {
         node.enable_management(
             crate::management::Config {
