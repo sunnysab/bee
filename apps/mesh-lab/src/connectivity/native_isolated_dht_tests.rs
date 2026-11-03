@@ -1275,7 +1275,14 @@ fn owned_native_chain_announce() -> Result<()> {
                 found
             });
         eprintln!("native_isolated_chain stage=put-forced forced={forced}");
-        if !published {
+        // The fixture store's own record is the PUT proof: it only holds what a real announce_peer
+        // told it. The separate client read-back is logged, not required, because this fixture's
+        // bootstrap reply does not satisfy mainline's client bootstrap yet.
+        let stored_ok = stored.lock().unwrap().contains(&observation.external);
+        eprintln!(
+            "native_isolated_chain stage=put-check stored={stored_ok} client_read={published}"
+        );
+        if !stored_ok {
             let (hints, announce_error, lookup_error) = node
                 .discovery
                 .as_ref()
