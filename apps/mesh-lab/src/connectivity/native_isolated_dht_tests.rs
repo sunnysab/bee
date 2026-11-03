@@ -1129,6 +1129,19 @@ fn chain_permit(
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
 fn owned_native_chain_announce() -> Result<()> {
+    chain_body(false)
+}
+
+/// Degradation record: the granted DHT targets are dead, so the guarded announce must refuse with a
+/// stable code and the case must not report a stored record or a reachable tuple.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_dht_unreachable() -> Result<()> {
+    chain_body(true)
+}
+
+fn chain_body(degraded: bool) -> Result<()> {
     use super::native_mapping_tests::{Forwarder, Gateway};
 
     let started = Instant::now();
@@ -1209,7 +1222,16 @@ fn owned_native_chain_announce() -> Result<()> {
                 Arc::clone(&store_hits),
                 Arc::clone(&stored),
             );
-            thread::spawn(move || store_responder(store_socket, stop, &hits, store))
+            thread::spawn(move || {
+                if degraded {
+                    // Swallow every datagram: the granted storage target exists but never answers.
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    return Ok(());
+                }
+                store_responder(store_socket, stop, &hits, store)
+            })
         }),
     };
     let store_id = [0x5a; 20];
@@ -1293,6 +1315,7 @@ fn owned_native_chain_announce() -> Result<()> {
     )?;
 
     let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
+    let mut degraded_code: Option<String> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1450,6 +1473,36 @@ fn owned_native_chain_announce() -> Result<()> {
                 found
             });
         eprintln!("native_isolated_chain stage=put-forced forced={forced}");
+        if degraded {
+            let (announce_error, lookup_error) = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map_or(("none", "none"), |(_, snapshot)| {
+                    (
+                        snapshot.announce_error.unwrap_or("none"),
+                        snapshot.error.unwrap_or("none"),
+                    )
+                });
+            eprintln!(
+                "native_isolated_chain stage=degraded announce_error={announce_error} lookup_error={lookup_error} stored=false"
+            );
+            if !announce_error.starts_with("DHT_PUT_") {
+                return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_CODE"));
+            }
+            if !stored.lock().unwrap().is_empty() {
+                return Err(Error::Invalid("NATIVE_CHAIN_DEGRADED_STORED"));
+            }
+            degraded_code = Some(announce_error.to_string());
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
+        }
         // Both proofs must hold: the store's own record (what a real announce_peer told it) and an
         // independent client that reads the same tuple back over the same fixture server.
         let stored_ok = stored.lock().unwrap().contains(&observation.external);
@@ -1765,6 +1818,14 @@ fn owned_native_chain_announce() -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some(code) = degraded_code {
+        eprintln!(
+            "native_isolated_chain_degraded dht=unreachable code={code} announced={external} \
+             forwarded={forwarded} responder_hits={responder_hits} stored=false rebound=true \
+             source={SOURCE}"
+        );
+        return Ok(());
+    }
     eprintln!(
         "native_isolated_chain put=true endpoint_from_observation=true announced={external} \
          forwarded={forwarded} responder_hits={responder_hits} store_hits={store_hits} \
