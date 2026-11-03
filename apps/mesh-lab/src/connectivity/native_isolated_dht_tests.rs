@@ -397,6 +397,11 @@ fn fixture_reply(
                     .chain(peer.port().to_be_bytes())
             })
             .collect();
+        eprintln!(
+            "native_isolated_dht store reply get_peers values={} bytes={}",
+            values.len(),
+            compact.len()
+        );
         response.extend_from_slice(format!("6:values{}:", compact.len()).as_bytes());
         response.extend_from_slice(&compact);
     }
