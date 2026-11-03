@@ -358,6 +358,19 @@ fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
 fn owned_native_isolated_dht_lookup() -> Result<()> {
+    fixture(true)
+}
+
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_isolated_dht_empty() -> Result<()> {
+    fixture(false)
+}
+
+/// One isolated fixture run. `seed` decides whether the record exists: the lookup case proves it is
+/// retrieved through iteration, the empty case proves a real query with no match is reported as an
+/// empty batch instead of a record or an error.
+fn fixture(seed: bool) -> Result<()> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(15);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -414,47 +427,49 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     // Seed through a client that bootstraps the holder directly: the lab backend scope does not
     // permit 11.0.0.x, and the record only has to exist for the lookup under test. The source port
     // must stay in the declared DHT set, otherwise the installed egress rules drop the seed leg.
-    let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
-    let mut seeded = false;
-    for _ in 0..60 {
-        #[allow(deprecated)]
-        let ready = seeder.bootstrapped();
-        #[allow(deprecated)]
-        if ready
-            && seeder
-                .try_announce_peer(mainline::Id::from(key), Some(announced.port()))
-                .is_ok()
-        {
-            seeded = true;
-            break;
+    if seed {
+        let seeder = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
+        let mut seeded = false;
+        for _ in 0..60 {
+            #[allow(deprecated)]
+            let ready = seeder.bootstrapped();
+            #[allow(deprecated)]
+            if ready
+                && seeder
+                    .try_announce_peer(mainline::Id::from(key), Some(announced.port()))
+                    .is_ok()
+            {
+                seeded = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        thread::sleep(Duration::from_millis(50));
-    }
-    if !seeded {
-        return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED"));
-    }
-    // A seed that no client can read back proves nothing: confirm the holder now answers this key
-    // with the announced address before the node under test depends on it.
-    let mut readable = false;
-    for _ in 0..40 {
-        #[allow(deprecated)]
-        let answer = seeder.try_get_peers(mainline::Id::from(key));
-        if let Ok((batches, _)) = answer
-            && batches.flatten().any(|peer| peer == announced)
-        {
-            readable = true;
-            break;
+        if !seeded {
+            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED"));
         }
-        thread::sleep(Duration::from_millis(50));
+        // A seed that no client can read back proves nothing: confirm the holder now answers this key
+        // with the announced address before the node under test depends on it.
+        let mut readable = false;
+        for _ in 0..40 {
+            #[allow(deprecated)]
+            let answer = seeder.try_get_peers(mainline::Id::from(key));
+            if let Ok((batches, _)) = answer
+                && batches.flatten().any(|peer| peer == announced)
+            {
+                readable = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!(
+            "native_isolated_dht stage=seed readable={readable} announced={announced} key={}",
+            key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        if !readable {
+            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED_UNREADABLE"));
+        }
+        thread::sleep(Duration::from_millis(200));
     }
-    eprintln!(
-        "native_isolated_dht stage=seed readable={readable} announced={announced} key={}",
-        key.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    );
-    if !readable {
-        return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED_UNREADABLE"));
-    }
-    thread::sleep(Duration::from_millis(200));
 
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
@@ -594,10 +609,15 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
                 .as_ref()
                 .and_then(|worker| worker.test_snapshot())
                 && snapshot.error.is_none()
-                && snapshot.hints.contains(&announced)
             {
-                found = true;
-                break;
+                // The seeded key is only satisfied by the announced address; the empty case needs
+                // a published empty batch, which only a finished lookup can produce.
+                if seed && snapshot.hints.contains(&announced)
+                    || (!seed && snapshot.sequence > 0 && snapshot.hints.is_empty())
+                {
+                    found = true;
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -615,7 +635,11 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
                 holder_hits.load(Ordering::Relaxed),
                 hints
             );
-            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_NO_RECORD"));
+            return Err(Error::Invalid(if seed {
+                "NATIVE_DHT_FIXTURE_NO_RECORD"
+            } else {
+                "NATIVE_DHT_FIXTURE_EMPTY_MISSING"
+            }));
         }
         // The holder is not a bootstrap, so the responder must have been queried first.
         if hits.load(Ordering::Relaxed) == 0 {
@@ -669,9 +693,14 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"));
         };
         eprintln!(
-            "native_isolated_dht record=true responder_hits={} holder_hits={} undeclared_hits={} \
-             undeclared_denied=true empty_query_clean=not_covered peer_denied=permit_only \
-             probe=1 probe_from={probe} probe_errno={probe_errno} rebound=true source={SOURCE}",
+            "native_isolated_dht {} responder_hits={} holder_hits={} undeclared_hits={} \
+             undeclared_denied=true peer_denied=permit_only probe=1 probe_from={probe} \
+             probe_errno={probe_errno} rebound=true source={SOURCE}",
+            if seed {
+                "record=true empty_query_clean=not_covered"
+            } else {
+                "empty=true record_absent=true"
+            },
             hits.load(Ordering::Relaxed),
             holder_hits.load(Ordering::Relaxed),
             undeclared_hits

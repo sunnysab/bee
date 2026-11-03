@@ -21,9 +21,14 @@ CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{n
          for name in ('pmp', 'pcp')}
 CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
+CASES['dht-empty'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                      'owned_native_isolated_dht_empty')
+ISOLATED = {'dht', 'dht-empty'}
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
+    'dht-empty': re.compile(r'^native_isolated_dht empty=true .*undeclared_hits=0 .*rebound=true ',
+                            re.MULTILINE),
 }
 DEFAULT_SUMMARY = re.compile(
     r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', re.MULTILINE)
@@ -80,7 +85,7 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    required = common | (dht if manifest.get('case') == 'dht' else mapping)
+    required = common | (dht if manifest.get('case') in ISOLATED else mapping)
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])
@@ -367,7 +372,7 @@ def run(args):
     os.umask(0o077)
     require(args.case in CASES, 'unknown case')
     directory = Path(args.directory).absolute()
-    expected = ROOT / ('target/native-dht-fixture-qa' if args.case == 'dht'
+    expected = ROOT / ('target/native-dht-fixture-qa' if args.case in ISOLATED
                        else 'target/native-mapping-fixture-qa')
     require(directory.resolve().is_relative_to(expected.resolve()) and directory.name == 'private', 'run directory')
     require(directory.is_dir() and not directory.is_symlink()
@@ -394,7 +399,7 @@ def run(args):
     require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
-    if args.case == 'dht':
+    if args.case in ISOLATED:
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] is None
                 and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
@@ -544,7 +549,7 @@ exit "$payload_status"
         counters = [line.strip() for line in post_path.read_text().splitlines()
                     if 'counter' in line and ' drop' in line]
         dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
-        if args.case == "dht":
+        if args.case in ISOLATED:
             # The fixture sends one datagram the rules must drop; a zero here means the
             # OS-level evidence is missing, so the run cannot claim B-08.
             require(dropped["output"] >= 1, "nftables output did not drop the probe")
@@ -580,7 +585,7 @@ exit "$payload_status"
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'dht'}, 'cases')
+    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')
