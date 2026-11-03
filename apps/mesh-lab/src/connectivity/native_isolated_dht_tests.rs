@@ -456,6 +456,7 @@ fn store_responder(
         };
         let SocketAddr::V4(source) = peer else { continue };
         let kind = request_kind(request);
+        eprintln!("native_isolated_dht store request={kind} from={source}");
         if kind == "announce_peer" {
             let implied = bencode_int(request, b"12:implied_porti").unwrap_or(0) == 1;
             if let (Some(_key), Some(port)) = (
