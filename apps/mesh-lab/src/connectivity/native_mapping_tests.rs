@@ -383,14 +383,13 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
-/// Drops recorded by this Node so far; a forwarded probe must make one appear.
-fn dropped_datagrams(node: &Node, started: Instant) -> u64 {
-    let wall = wall().unwrap_or(0);
-    node.telemetry
-        .snapshot(wall, started.elapsed().as_millis() as u64)
-        .drops
-        .iter()
-        .sum()
+/// Why this Node dropped datagrams so far, by stable code; a forwarded probe adds one.
+fn drop_reasons(node: &Node) -> std::collections::BTreeMap<&'static str, u64> {
+    node.stats.drop_reasons.clone()
+}
+
+fn drop_total(reasons: &std::collections::BTreeMap<&'static str, u64>) -> u64 {
+    reasons.values().sum()
 }
 
 fn fixture_limits() -> Limits {
@@ -678,32 +677,37 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
         );
         let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
-        let drops_before = dropped_datagrams(&node, started);
+        let drops_before = drop_reasons(&node);
         observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
         let mut facts = (0usize, 0usize, BTreeSet::new(), None);
         let probe_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < probe_deadline {
             node.poll(wall()?, started.elapsed().as_millis() as u64)?;
             facts = forwarder.facts();
-            if facts.0 >= 1 && dropped_datagrams(&node, started) > drops_before {
+            if facts.0 >= 1 && drop_total(&drop_reasons(&node)) > drop_total(&drops_before) {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         let (external_hits, internal_hits, forward_sources, forward_error) = facts;
         drop(forwarder);
+        let after = drop_reasons(&node);
+        // The probe is an unauthenticated datagram: it must reach the Node's own socket and be
+        // rejected there, so the proof is the delivery plus a new drop, never a reply.
         if forward_error.is_some()
             || external_hits < 1
-            || internal_hits < 1
             || !forward_sources.contains(&observer_source)
+            || drop_total(&after) <= drop_total(&drops_before)
         {
             return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
         }
-        if dropped_datagrams(&node, started) <= drops_before {
-            return Err(Error::Invalid("MAPPING_FIXTURE_PROBE_NOT_DELIVERED"));
-        }
+        let new_drops: Vec<(&'static str, u64)> = after
+            .iter()
+            .filter(|(code, count)| drops_before.get(*code).copied().unwrap_or(0) < **count)
+            .map(|(code, count)| (*code, *count))
+            .collect();
         eprintln!(
-            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} arrived_and_rejected=true"
+            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} dropped={new_drops:?}"
         );
         node.submit_config(
             ops[4].clone(),
