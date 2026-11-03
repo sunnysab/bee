@@ -304,6 +304,96 @@ fn relay(
     Ok(())
 }
 
+
+/// A bencoded byte value that follows `marker` (for example `9:info_hash20:`).
+fn bencode_bytes<'a>(request: &'a [u8], marker: &[u8], length: usize) -> Option<&'a [u8]> {
+    let start = request.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    request.get(start..start + length)
+}
+
+/// A bencoded integer value that follows `marker` (for example `4:porti`).
+fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
+    let start = request.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    let end = start + request.get(start..)?.iter().position(|b| *b == b'e')?;
+    std::str::from_utf8(request.get(start..end)?).ok()?.parse().ok()
+}
+
+/// A fixture DHT server that really stores what an `announce_peer` tells it and serves that value
+/// back on `get_peers`. It answers every request immediately, so a lookup finishes in milliseconds
+/// instead of waiting out a real network query.
+fn store_responder(
+    socket: UdpSocket,
+    stop: Arc<AtomicBool>,
+    hits: &Arc<AtomicUsize>,
+    store: Arc<std::sync::Mutex<Vec<SocketAddrV4>>>,
+) -> Result<()> {
+    const ID: [u8; 20] = [0x5a; 20];
+    let mut buffer = [0u8; 2048];
+    while !stop.load(Ordering::Relaxed) {
+        let (length, peer) = match socket.recv_from(&mut buffer) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            Err(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_STORE")),
+        };
+        hits.fetch_add(1, Ordering::Relaxed);
+        let request = &buffer[..length];
+        let Some(tid) = transaction(request) else {
+            continue;
+        };
+        let SocketAddr::V4(source) = peer else { continue };
+        let kind = request_kind(request);
+        if kind == "announce_peer" {
+            let implied = bencode_int(request, b"11:implied_porti").unwrap_or(0) == 1;
+            if let (Some(_key), Some(port)) = (
+                bencode_bytes(request, b"9:info_hash20:", 20),
+                bencode_int(request, b"4:porti"),
+            ) {
+                let entry = if implied {
+                    source
+                } else {
+                    SocketAddrV4::new(*source.ip(), u16::try_from(port).unwrap_or(0))
+                };
+                let mut store = store.lock().unwrap();
+                if !store.contains(&entry) {
+                    store.push(entry);
+                }
+            }
+        }
+        let values = store.lock().unwrap().clone();
+        let mut response = Vec::new();
+        response.extend_from_slice(b"d1:rd2:id20:");
+        response.extend_from_slice(&ID);
+        response.extend_from_slice(b"2:ip6:");
+        response.extend_from_slice(&source.ip().octets());
+        response.extend_from_slice(&source.port().to_be_bytes());
+        response.extend_from_slice(b"5:token4:tokk");
+        if kind == "get_peers" {
+            let compact: Vec<u8> = values
+                .iter()
+                .flat_map(|peer| {
+                    peer.ip()
+                        .octets()
+                        .into_iter()
+                        .chain(peer.port().to_be_bytes())
+                })
+                .collect();
+            response.extend_from_slice(format!("5:values{}:", compact.len()).as_bytes());
+            response.extend_from_slice(&compact);
+        }
+        response.extend_from_slice(b"5:nodes0:e1:t");
+        response.extend_from_slice(format!("{}:", tid.len()).as_bytes());
+        response.extend_from_slice(&tid);
+        response.extend_from_slice(b"1:y1:re");
+        socket
+            .send_to(&response, peer)
+            .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_STORE"))?;
+    }
+    Ok(())
+}
+
 fn require_zero(hits: usize) -> Result<()> {
     if hits == 0 {
         Ok(())
@@ -900,9 +990,25 @@ fn owned_native_chain_announce() -> Result<()> {
     let key = protected_key(&scratch, network)?;
 
     // A real DHT node stores the record; the bootstrap only points at it.
-    let store = actor(HOLDER, &[])?;
-    #[allow(deprecated)]
-    let store_id = *store.info().id().as_bytes();
+    // The storage node is a fixture DHT server: it answers immediately and really keeps whatever an
+    // announce_peer tells it, so the announcement is a real guarded KRPC PUT into fixture storage.
+    let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store_socket = UdpSocket::bind(SocketAddr::V4(HOLDER))?;
+    store_socket.set_nonblocking(true)?;
+    let store_stop = Arc::new(AtomicBool::new(false));
+    let store_hits = Arc::new(AtomicUsize::new(0));
+    let store_guard = Responder {
+        stop: Arc::clone(&store_stop),
+        worker: Some({
+            let (stop, hits, store) = (
+                Arc::clone(&store_stop),
+                Arc::clone(&store_hits),
+                Arc::clone(&stored),
+            );
+            thread::spawn(move || store_responder(store_socket, stop, &hits, store))
+        }),
+    };
+    let store_id = [0x5a; 20];
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
     let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
@@ -971,7 +1077,7 @@ fn owned_native_chain_announce() -> Result<()> {
         0,
     )?;
 
-    let mut summary: Option<(SocketAddrV4, usize, usize, u64)> = None;
+    let mut summary: Option<(SocketAddrV4, usize, usize, usize, u64)> = None;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -1149,10 +1255,15 @@ fn owned_native_chain_announce() -> Result<()> {
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
+        // The storage node must hold exactly the tuple the observation produced.
+        if !stored.lock().unwrap().contains(&observation.external) {
+            return Err(Error::Invalid("NATIVE_CHAIN_STORE_MISMATCH"));
+        }
         summary = Some((
             observation.external,
             forwarded,
             hits.load(Ordering::Relaxed),
+            store_hits.load(Ordering::Relaxed),
             observation.generation,
         ));
         Ok(())
@@ -1165,20 +1276,20 @@ fn owned_native_chain_announce() -> Result<()> {
     drop(observer);
     drop(forwarder);
     drop(guard);
-    drop(store);
+    drop(store_guard);
     result?;
     stopped?;
     discovery_stopped?;
     UdpSocket::bind(SocketAddr::V4(SOURCE))
         .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))
         .map_err(|_| Error::Invalid("NATIVE_CHAIN_REBIND"))?;
-    let (external, forwarded, responder_hits, generation) =
+    let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
     eprintln!(
         "native_isolated_chain put=true endpoint_from_observation=true announced={external} \
-         forwarded={forwarded} responder_hits={responder_hits} dht_source={SOURCE} \
-         mapping_generation={generation} rebound=true source={SOURCE}"
+         forwarded={forwarded} responder_hits={responder_hits} store_hits={store_hits} \
+         dht_source={SOURCE} mapping_generation={generation} rebound=true source={SOURCE}"
     );
     Ok(())
 }
