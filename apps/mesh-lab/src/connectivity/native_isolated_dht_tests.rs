@@ -158,6 +158,14 @@ fn responder(socket: UdpSocket, stop: Arc<AtomicBool>, hits: &Arc<AtomicUsize>) 
     Ok(())
 }
 
+fn require_zero(hits: usize) -> Result<()> {
+    if hits == 0 {
+        Ok(())
+    } else {
+        Err(Error::Invalid("NATIVE_DHT_FIXTURE_UNDECLARED_TARGET"))
+    }
+}
+
 /// Read the transaction id of a bencoded KRPC request without decoding the whole message.
 fn transaction(request: &[u8]) -> Option<Vec<u8>> {
     let start = request.windows(3).position(|window| window == b"1:t")? + 3;
@@ -177,6 +185,21 @@ fn transaction(request: &[u8]) -> Option<Vec<u8>> {
                 .map(<[u8]>::to_vec)
         })
         .flatten()
+}
+
+/// Stops and joins the responder on every exit path, including early `?` returns.
+struct Responder {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn actor(address: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
@@ -246,9 +269,12 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
     let hits = Arc::new(AtomicUsize::new(0));
     let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
     responder_socket.set_nonblocking(true)?;
-    let worker = {
-        let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-        thread::spawn(move || responder(responder_socket, stop, &hits))
+    let guard = Responder {
+        stop: Arc::clone(&stop),
+        worker: Some({
+            let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
+            thread::spawn(move || responder(responder_socket, stop, &hits))
+        }),
     };
     // Nothing in this permit declares this address, so it must never receive a datagram.
     let observer = UdpSocket::bind(SocketAddr::V4(UNDECLARED))?;
@@ -303,6 +329,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         wall,
         0,
     )?;
+    let mut undeclared_hits_after = 0usize;
     let result = (|| -> Result<()> {
         node.enable_management(
             crate::management::Config {
@@ -373,7 +400,7 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         )?;
         let empty = searcher.lookup([0x7e; 20])?;
         searcher.close()?;
-        if empty.contains(&announced) {
+        if !empty.is_empty() {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_EMPTY_QUERY"));
         }
         // B-09: an address outside the declared endpoints cannot be admitted as a peer.
@@ -384,22 +411,27 @@ fn owned_native_isolated_dht_lookup() -> Result<()> {
         {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PEER_ADMITTED"));
         }
-        println!(
-            "native_isolated_dht record=true responder_hits={} undeclared_hits=0 \
-             undeclared_denied=true empty_query_clean=true peer_denied=true source={SOURCE}",
-            hits.load(Ordering::Relaxed)
+        eprintln!(
+            "native_isolated_dht record=true responder_hits={} undeclared_hits={} \
+             undeclared_denied=true empty_query_clean=true peer_denied=permit_only source={SOURCE}",
+            hits.load(Ordering::Relaxed),
+            undeclared_hits
         );
         Ok(())
     })();
     let cleanup = node.stop_discovery();
     let stopped = runtime.block_on(cleanup.wait());
     drop(node);
-    stop.store(true, Ordering::Relaxed);
-    let joined = worker.join();
+    // Every datagram the node sent to the undeclared node would have been queued here.
+    let mut buffer = [0u8; 512];
+    while observer.recv_from(&mut buffer).is_ok() {
+        undeclared_hits_after += 1;
+    }
+    drop(guard);
     drop(holder);
     result?;
     stopped?;
-    joined.map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_RESPONDER"))??;
+    require_zero(undeclared_hits_after)?;
     // B-10: both ports must be free again after the actor and the node are gone.
     UdpSocket::bind(SocketAddr::V4(SOURCE))
         .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))

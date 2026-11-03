@@ -176,7 +176,8 @@ EXPECTED_RULES = {
 }
 
 
-TABLES = re.compile(r'table\s+inet\s+(\w+)\s*\{')
+TABLES = re.compile(r'table\s+(\w+)\s+(\w+)\s*\{')
+COUNTERS = re.compile(r'counter packets \d+ bytes \d+')
 CHAINS = re.compile(r'chain\s+(\w+)\s*\{')
 
 
@@ -196,11 +197,15 @@ def blocks(text, pattern):
 
 def check_ruleset(path):
     """The read-back must be exactly one fixture table with the three expected chains."""
-    text = path.read_text()
+    # A real dump prints `counter packets N bytes M`; compare rule semantics, not the values.
+    text = COUNTERS.sub('counter', path.read_text())
     tables = blocks(text, TABLES)
-    require(set(tables) == {'meshfixture'} and len(tables['meshfixture']) == 1,
+    require(all(len(v) == 1 for v in tables.values()) and sum(len(v) for v in tables.values()) == 1,
             'nftables table set')
-    table = tables['meshfixture'][0]
+    require(list(tables) == ['inet'], 'nftables table family')
+    header = re.search(r'table\s+inet\s+(\w+)\s*\{', text)
+    require(header is not None and header.group(1) == 'meshfixture', 'nftables table name')
+    table = blocks(text, TABLES)['inet'][0]
     chains = blocks(table, CHAINS)
     require(set(chains) == set(EXPECTED_RULES) and all(len(v) == 1 for v in chains.values()),
             'nftables chain set')
@@ -211,9 +216,8 @@ def check_ruleset(path):
         rules = [line.strip() for line in block.splitlines()
                  if line.strip() and line.strip() not in ('{', '}')
                  and not line.strip().startswith(('chain ', 'type '))]
-        require(sorted(rules) == sorted(expected), f'nftables {name} rules')
-    # Nothing outside the single table may exist either.
-    require(text.count('table inet ') == 1, 'nftables extra table')
+        require(rules == list(expected), f'nftables {name} rules')
+
 
 
 def stop_owned(process):
@@ -364,7 +368,8 @@ def run(args):
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
     if args.case == 'dht':
-        require(len(isolated) >= 1 and grant['gateway_mapping'] is None
+        require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
+                and grant['gateway_mapping'] is None
                 and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
     else:
         require(not isolated
@@ -511,7 +516,8 @@ exit "$payload_status"
         check_ruleset(post_path)
         counters = [line.strip() for line in post_path.read_text().splitlines()
                     if 'counter' in line and ' drop' in line]
-        output = (directory / 'run.stderr').read_text(errors='replace')
+        output = ((directory / 'run.stdout').read_text(errors='replace') + '\n'
+                  + (directory / 'run.stderr').read_text(errors='replace'))
         observed = code == 0 and bool(re.search(r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', output, re.MULTILINE))
         write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
                    'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
@@ -742,7 +748,9 @@ if __name__ == '__main__':
         try:
             if '--directory' in sys.argv:
                 path = Path(sys.argv[sys.argv.index('--directory') + 1]).absolute()
-                if (path.resolve().is_relative_to((ROOT / 'target/native-mapping-fixture-qa').resolve())
+                roots = [ROOT / 'target/native-mapping-fixture-qa',
+                         ROOT / 'target/native-dht-fixture-qa']
+                if (any(path.resolve().is_relative_to(r.resolve()) for r in roots)
                         and path.name == 'private' and not path.is_symlink()
                         and path.stat().st_uid == os.getuid()
                         and stat.S_IMODE(path.stat().st_mode) == 0o700):
