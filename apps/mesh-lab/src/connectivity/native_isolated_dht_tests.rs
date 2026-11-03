@@ -338,18 +338,36 @@ fn store_read(store: SocketAddrV4, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
     let mut buffer = [0u8; 2048];
     let (length, _) = socket.recv_from(&mut buffer)?;
     let reply = &buffer[..length];
-    let start = reply
-        .windows(9)
-        .position(|w| w == b"6:values6:")
-        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?
-        + 9;
-    let Some(compact) = reply.get(start..start + 6) else {
-        return Ok(Vec::new());
+    let Some(marker) = reply.windows(8).position(|w| w == b"6:values") else {
+        eprintln!(
+            "native_isolated_dht store_read missing values reply={}",
+            String::from_utf8_lossy(&reply[..length.min(96)])
+        );
+        return Err(Error::Invalid("NATIVE_CHAIN_STORE_READ"));
     };
-    Ok(vec![SocketAddrV4::new(
-        Ipv4Addr::new(compact[0], compact[1], compact[2], compact[3]),
-        u16::from_be_bytes([compact[4], compact[5]]),
-    )])
+    let digits = &reply[marker + 8..];
+    let end = digits
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
+    let size: usize = std::str::from_utf8(&digits[..end])
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
+    let values = digits
+        .get(end + 1..end + 1 + size)
+        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
+    Ok(values
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(|chunk| {
+            SocketAddrV4::new(
+                Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]),
+                u16::from_be_bytes([chunk[4], chunk[5]]),
+            )
+        })
+        .collect())
 }
 
 fn fixture_reply(
