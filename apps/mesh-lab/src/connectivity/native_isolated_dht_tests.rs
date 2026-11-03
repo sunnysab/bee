@@ -339,36 +339,30 @@ fn store_read(store: SocketAddrV4, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
     let mut buffer = [0u8; 2048];
     let (length, _) = socket.recv_from(&mut buffer)?;
     let reply = &buffer[..length];
-    let Some(marker) = reply.windows(8).position(|w| w == b"6:values") else {
+    parse_values_list(reply).ok_or_else(|| {
         eprintln!(
-            "native_isolated_dht store_read missing values reply={}",
+            "native_isolated_dht store_read unparsable reply={}",
             String::from_utf8_lossy(&reply[..length.min(96)])
         );
-        return Err(Error::Invalid("NATIVE_CHAIN_STORE_READ"));
-    };
-    let digits = &reply[marker + 8..];
-    let end = digits
-        .iter()
-        .position(|b| !b.is_ascii_digit())
-        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
-    let size: usize = std::str::from_utf8(&digits[..end])
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
-    let values = digits
-        .get(end + 1..end + 1 + size)
-        .ok_or(Error::Invalid("NATIVE_CHAIN_STORE_READ"))?;
-    Ok(values
-        .as_chunks::<6>()
-        .0
-        .iter()
-        .map(|chunk| {
-            SocketAddrV4::new(
-                Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]),
-                u16::from_be_bytes([chunk[4], chunk[5]]),
-            )
-        })
-        .collect())
+        Error::Invalid("NATIVE_CHAIN_STORE_READ")
+    })
+}
+
+/// Reads the `values` key of a KRPC answer: a bencode list of six-byte compact addresses.
+fn parse_values_list(reply: &[u8]) -> Option<Vec<SocketAddrV4>> {
+    let at = reply.windows(9).position(|w| w == b"6:valuesl")?;
+    let mut rest = reply.get(at + 9..)?;
+    let mut peers = Vec::new();
+    while rest.first() != Some(&b'e') {
+        rest = rest.strip_prefix(b"6:")?;
+        let (chunk, after) = rest.split_at_checked(6)?;
+        peers.push(SocketAddrV4::new(
+            Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]),
+            u16::from_be_bytes([chunk[4], chunk[5]]),
+        ));
+        rest = after;
+    }
+    Some(peers)
 }
 
 fn fixture_reply(
@@ -428,6 +422,16 @@ fn fixture_reply(
     response.extend_from_slice(tid);
     response.extend_from_slice(b"1:y1:re");
     response
+}
+
+#[test]
+fn store_read_parses_what_the_fixture_answers() {
+    let peer: SocketAddrV4 = "11.0.0.1:47900".parse().unwrap();
+    let ip: SocketAddrV4 = "11.0.0.1:6883".parse().unwrap();
+    let reply = fixture_reply(&[0x5a; 20], b"zz", "get_peers", &[peer], ip, ip);
+    assert_eq!(parse_values_list(&reply), Some(vec![peer]));
+    let empty = fixture_reply(&[0x5a; 20], b"zz", "get_peers", &[], ip, ip);
+    assert_eq!(parse_values_list(&empty), None);
 }
 
 #[test]
