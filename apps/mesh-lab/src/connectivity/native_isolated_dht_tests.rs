@@ -1680,11 +1680,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
         if mode == ChainMode::ForeignInterface {
-            // The peer's declared listener, not this node's: same namespace, undeclared socket.
-            let foreign = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 47819))?;
+            // An address that is neither this node's listener nor any declared endpoint, inside the
+            // same namespace. Non-blocking is set first so the refusal can only be the bind rule.
+            let foreign = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47999))?;
+            foreign.set_nonblocking(true)?;
             let code = match crate::native::check_udp_socket(&probe_permit, &foreign) {
-                Err(Error::Invalid(code)) => code,
-                Err(_) => "OTHER",
+                Err(Error::Invalid("NATIVE_BIND_DENIED")) => "NATIVE_BIND_DENIED",
+                // Any other refusal or an acceptance means this case did not observe the bind rule.
+                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_UNATTRIBUTED")),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_ALLOWED")),
             };
             eprintln!("native_isolated_chain stage=interface code={code} denied=true");
