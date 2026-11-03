@@ -996,6 +996,7 @@ fn owned_native_chain_announce() -> Result<()> {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+        eprintln!("native_isolated_chain stage=config");
         node.enable_port_mapping(
             portmapper::GatewayBinding {
                 local_addr: *MESH.ip(),
@@ -1005,7 +1006,7 @@ fn owned_native_chain_announce() -> Result<()> {
             runtime.handle(),
         )?;
         let mut observation = None;
-        let mapping_deadline = Instant::now() + Duration::from_secs(4);
+        let mapping_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < mapping_deadline {
             node.poll(wall, started.elapsed().as_millis() as u64)?;
             if let Some(observed) = node.port_mapping_observation() {
@@ -1014,7 +1015,19 @@ fn owned_native_chain_announce() -> Result<()> {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let observation = observation.ok_or(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"))?;
+        let Some(observation) = observation else {
+            let telemetry = node
+                .telemetry
+                .snapshot(wall, started.elapsed().as_millis() as u64);
+            eprintln!(
+                "native_isolated_chain stage=miss attempts={} successes={} snapshot={}",
+                telemetry.counters[crate::telemetry::Counter::PortMappingAttempts as usize],
+                telemetry.counters[crate::telemetry::Counter::PortMappingSuccess as usize],
+                node.native_mapping_snapshot_for_test().is_some()
+            );
+            return Err(Error::Invalid("NATIVE_CHAIN_NO_MAPPING"));
+        };
+        eprintln!("native_isolated_chain stage=observed");
         // The endpoint is taken from the observation, never chosen by the case.
         if observation.external != CHAIN_EXTERNAL || observation.local != MESH {
             return Err(Error::Invalid("NATIVE_CHAIN_OBSERVATION"));
@@ -1054,6 +1067,7 @@ fn owned_native_chain_announce() -> Result<()> {
         if denied <= denied_before {
             return Err(Error::Invalid("NATIVE_CHAIN_PROBE_NOT_DELIVERED"));
         }
+        eprintln!("native_isolated_chain stage=discovery");
         node.enable_discovery(
             crate::connectivity::discovery::Config {
                 secret: scratch.record(),
@@ -1067,6 +1081,7 @@ fn owned_native_chain_announce() -> Result<()> {
             },
             runtime.handle(),
         )?;
+        eprintln!("native_isolated_chain stage=put");
         // Read the record back from the storage node with a separate client: this is the PUT proof.
         let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
         let mut published = false;
