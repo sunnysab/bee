@@ -1023,6 +1023,7 @@ fn chain_permit(
     mesh: SocketAddrV4,
     source: SocketAddrV4,
     mapping_role: bool,
+    extra: &[SocketAddrV4],
 ) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
     // Only the publisher carries the mapping role: the granted gateway mapping pins one mesh
@@ -1081,7 +1082,17 @@ fn chain_permit(
             // The storage node and the only bootstrap are the declared DHT targets.
             endpoint(Host::Work, HOLDER),
             endpoint(Host::Archlinux30, BOOTSTRAP),
-        ],
+        ]
+        .into_iter()
+        .chain(extra.iter().map(|address| {
+            let host = match address.ip().octets()[3] {
+                2 => Host::Work,
+                3 => Host::Archlinux30,
+                _ => Host::Local,
+            };
+            endpoint(host, *address)
+        }))
+        .collect(),
         listeners: vec![
             Listener {
                 protocol: Protocol::Udp,
@@ -1136,7 +1147,7 @@ fn owned_native_chain_announce() -> Result<()> {
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
-    let permit = chain_permit(&ids, network, MESH, SOURCE, true)?;
+    let permit = chain_permit(&ids, network, MESH, SOURCE, true, &[MESH_B])?;
     let [identity, _second, _third] = ids;
     let authority = Identity::generate()?;
     let wall = SystemTime::now()
@@ -1158,6 +1169,27 @@ fn owned_native_chain_announce() -> Result<()> {
     )?;
     // The peer admits this ticket, so it must survive the local enrollment below.
     let ticket_a = ticket.clone();
+    // Both tickets exist before either node enrolls: each side's protected seed carries the other
+    // side's ticket, and the publisher's policy needs the peer id.
+    let ids_b = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let peer = ids_b[0].id();
+    let ticket_b = Ticket::sign(
+        TicketClaims {
+            network,
+            subject: ids_b[0].public(),
+            revision: 1,
+            not_before: wall - 1,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
     // The protected record holds the key the Node announces and the read-back queries.
     let key = protected_key(&scratch, network)?;
 
@@ -1211,6 +1243,17 @@ fn owned_native_chain_announce() -> Result<()> {
             node: local,
             mapping_allow: true,
             dht_allow: DhtMode::Announce,
+        }),
+        Action::AddMember(AddMember {
+            node: peer,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: peer,
+            mapping_allow: false,
+            dht_allow: DhtMode::Lookup,
         }),
     ];
     let ops = actions
@@ -1357,7 +1400,16 @@ fn owned_native_chain_announce() -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_PROBE_NOT_DELIVERED"));
         }
         eprintln!("native_isolated_chain stage=discovery");
-        node.enable_discovery(
+        let seed_path_a = scratch.0.join("seeds-publisher");
+        drop(crate::connectivity::DiscoverySeeds::create(
+            &seed_path_a,
+            network,
+            local,
+            std::slice::from_ref(&ticket_b),
+        )?);
+        let seeds_a = crate::connectivity::DiscoverySeeds::load(&seed_path_a, network, local)?;
+        node.enable_discovery_with_seeds(
+            seeds_a,
             crate::connectivity::discovery::Config {
                 secret: scratch.record(),
                 seeds: vec![],
@@ -1369,6 +1421,8 @@ fn owned_native_chain_announce() -> Result<()> {
                 allow_unverified_announce: true,
             },
             runtime.handle(),
+            wall,
+            0,
         )?;
         eprintln!("native_isolated_chain stage=put");
         // Read the record back from the store itself; the native GET path is covered by the lookup
@@ -1437,26 +1491,8 @@ fn owned_native_chain_announce() -> Result<()> {
         let record_b = scratch.0.join("discovery-peer");
         std::fs::copy(scratch.record(), &record_b)?;
         std::fs::set_permissions(&record_b, std::fs::Permissions::from_mode(0o600))?;
-        let ids_b = [
-            Identity::generate()?,
-            Identity::generate()?,
-            Identity::generate()?,
-        ];
-        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false)?;
+        let permit_b = chain_permit(&ids_b, network, MESH_B, SOURCE_B, false, &[CHAIN_EXTERNAL])?;
         let [identity_b, _b1, _b2] = ids_b;
-        let ticket_b = Ticket::sign(
-            TicketClaims {
-                network,
-                subject: identity_b.public(),
-                revision: 1,
-                not_before: wall - 1,
-                expires: wall + 60,
-                relay: true,
-                data: true,
-                revoked: false,
-            },
-            &authority,
-        )?;
         let mut node_b = Node::bind_native_member(
             identity_b,
             crate::enrollment::Config {
@@ -1474,7 +1510,6 @@ fn owned_native_chain_announce() -> Result<()> {
             wall,
             0,
         )?;
-        let peer = node_b.id();
         let root_b = crate::identity::load(&scratch.0.join("governance-key"))?;
         node_b.enable_management(
             crate::management::Config {
@@ -1580,6 +1615,82 @@ fn owned_native_chain_announce() -> Result<()> {
         eprintln!(
             "native_isolated_chain stage=peer-lookup got={got} expected={}",
             observation.external
+        );
+        // Stage 3b: the discovered tuple becomes a real session on the original path, and data is
+        // delivered end to end. Nothing here bypasses NeighborAuth, the ACL or the PathManager.
+        eprintln!("native_isolated_chain stage=peer-connect");
+        let clock = |started: Instant| -> Result<(u64, u64)> {
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Invalid("NATIVE_CHAIN_CLOCK"))?
+                .as_secs();
+            Ok((wall, started.elapsed().as_millis() as u64))
+        };
+        let pump_pair = |a: &mut Node, b: &mut Node, started: Instant| -> Result<()> {
+            for _ in 0..32 {
+                let (wall, now) = clock(started)?;
+                a.poll(wall, now)?;
+                b.poll(wall, now)?;
+            }
+            Ok(())
+        };
+        let (wall_now, now) = clock(started)?;
+        node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)?;
+        let connect_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < connect_deadline {
+            pump_pair(&mut node, &mut node_b, started)?;
+            if node_b.neighbor_epoch(local).is_some() && node.neighbor_epoch(peer).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let epoch = node_b
+            .neighbor_epoch(local)
+            .ok_or(Error::Invalid("NATIVE_CHAIN_NOISE"))?;
+        if node.neighbor_epoch(peer) != Some(epoch) {
+            return Err(Error::Invalid("NATIVE_CHAIN_NOISE_ASYMMETRIC"));
+        }
+        eprintln!("native_isolated_chain stage=noise-ready epoch={epoch:?}");
+        let (wall_now, now) = clock(started)?;
+        node_b.begin_session(local, wall_now, now)?;
+        pump_pair(&mut node, &mut node_b, started)?;
+        let session = node_b
+            .session_epoch(local)
+            .ok_or(Error::Invalid("NATIVE_CHAIN_SESSION"))?;
+        if node.session_epoch(peer) != Some(session) {
+            return Err(Error::Invalid("NATIVE_CHAIN_SESSION_ASYMMETRIC"));
+        }
+        eprintln!("native_isolated_chain stage=session-ready epoch={session:?}");
+        let (wall_now, now) = clock(started)?;
+        let route = node_b.install(vec![local, peer], 60, wall_now, now)?;
+        let path_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < path_deadline && !node_b.is_active(route, now) {
+            pump_pair(&mut node, &mut node_b, started)?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (_, now) = clock(started)?;
+        if !node_b.is_active(route, now) {
+            return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
+        }
+        let packet = crate::experiment::ipv4(b"isolated dht chain data");
+        let (_, now) = clock(started)?;
+        node_b.send_ip(route, &packet, 8, None, now)?;
+        let data_deadline = Instant::now() + Duration::from_secs(5);
+        let mut delivered = false;
+        while Instant::now() < data_deadline {
+            pump_pair(&mut node, &mut node_b, started)?;
+            if node.receive_ip().is_some_and(|received| received.packet == packet) {
+                delivered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !delivered {
+            return Err(Error::Invalid("NATIVE_CHAIN_DATA"));
+        }
+        eprintln!(
+            "native_isolated_chain stage=data route={route:?} session={session:?} bytes={}",
+            packet.len()
         );
         if !got {
             let (hints, error) = node_b
