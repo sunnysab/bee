@@ -863,7 +863,7 @@ fn owned_native_chain_announce() -> Result<()> {
     let started = Instant::now();
     // One discovery cycle is one full lookup (about 13 s) and the announce follows it, so the case
     // needs more than a single query; the launcher's 35 s payload allowance still bounds it.
-    let deadline = started + Duration::from_secs(26);
+    let deadline = started + Duration::from_secs(32);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1052,7 +1052,7 @@ fn owned_native_chain_announce() -> Result<()> {
             &runtime,
             &mut node,
             started,
-            Instant::now() + Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(1),
             |node| {
                 node.stats
                     .drop_reasons
@@ -1094,8 +1094,23 @@ fn owned_native_chain_announce() -> Result<()> {
         // Read the record back from the storage node with a separate client: this is the PUT proof.
         let reader = client(SocketAddrV4::new(*HOLDER.ip(), 6_883), &[HOLDER])?;
         let mut published = false;
+        let mut forced = false;
         let _ =
-            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |_node| {
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                // The worker's first cycle starts before this Node can approve anything and the next
+                // one is sixty seconds away, so ask for exactly one extra cycle once an approval exists
+                // instead of waiting past the payload allowance.
+                if !forced
+                    && node
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|worker| worker.test_approval().is_some())
+                {
+                    if let Some(worker) = node.discovery.as_ref() {
+                        worker.test_cycle();
+                    }
+                    forced = true;
+                }
                 #[allow(deprecated)]
                 let answer = reader.try_get_peers(mainline::Id::from(key));
                 let found = answer.is_ok_and(|(batches, _)| {
@@ -1104,6 +1119,7 @@ fn owned_native_chain_announce() -> Result<()> {
                 published |= found;
                 found
             });
+        eprintln!("native_isolated_chain stage=put-forced forced={forced}");
         if !published {
             let (hints, announce_error, lookup_error) = node
                 .discovery
