@@ -19,9 +19,9 @@ use mesh_core::{
 };
 use portmapper::controlled::{self, NatPmpRequestView, PcpRequestView};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    os::fd::{AsRawFd, FromRawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -525,12 +525,13 @@ fn wire_counts(gateway: &Gateway) -> (usize, usize, usize, usize, Option<&'stati
     )
 }
 
-/// What the IGD fixture saw, in the same shape. `sources` counts SSDP searches.
+/// What the IGD fixture saw, in the same shape. `sources` counts SSDP searches, and `maps`/
+/// `deletes` are the table's own install/removal log rather than a placeholder counter.
 fn igd_counts(igd: &Igd) -> (usize, usize, usize, usize, Option<&'static str>) {
     let facts = igd.facts.lock().unwrap();
     (
-        facts.maps,
-        facts.deletes,
+        facts.ledger.installed.len(),
+        facts.ledger.removed.len(),
         facts.queries,
         facts.searches,
         facts.error,
@@ -649,9 +650,9 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         .then(|| Gateway::start(protocol, expires, EXTERNAL, 6))
         .transpose()?;
     let mut igd = (protocol == MappingProtocol::Upnp)
-        .then(|| Igd::start(*GATEWAY.ip(), 49_152))
+        .then(|| Igd::start(*GATEWAY.ip(), GATEWAY_HTTP_PORT, Schema::AddAny))
         .transpose()?;
-    let scenario = (|| -> Result<(u64, u64, u64)> {
+    let scenario = (|| -> Result<(u64, u64, u64, SocketAddrV4)> {
         node.enable_management(
             crate::management::Config {
                 state_file: scratch.0.join("management"),
@@ -702,16 +703,16 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             let facts = fixture.facts.lock().unwrap();
             eprintln!(
                 "upnp diagnostic searches={} replies={} descriptions={} schemas={} actions={:?} \
-                 mappings={} maps={} deletes={} queries={} fixture_error={:?} node_observation={} \
+                 entries={} maps={} deletes={} queries={} fixture_error={:?} node_observation={} \
                  node_scope={} error={error:?}",
                 facts.searches,
                 facts.replies,
                 facts.descriptions,
                 facts.schemas,
                 facts.actions,
-                facts.mappings.len(),
-                facts.maps,
-                facts.deletes,
+                facts.ledger.entries.len(),
+                facts.ledger.installed.len(),
+                facts.ledger.removed.len(),
                 facts.queries,
                 facts.error,
                 node.port_mapping_observation().is_some(),
@@ -827,7 +828,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         if socket_cookie(&node.sockets[0])? != cookie {
             return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_SOCKET"));
         }
-        Ok((a, b, cookie))
+        Ok((a, b, cookie, second.external))
     })();
     let cleanup = runtime.block_on(node.disable_port_mapping());
     drop(node);
@@ -841,15 +842,32 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         joined = igd.join();
         seen = igd_counts(igd);
     }
+    // Read before the fixture is dropped: the cleanup above already ran, so a real deletion shows
+    // up here. Only this run's own tuple is asked about, because an IGD may keep a superseded
+    // entry of an earlier attempt until its own lease ends.
+    let ledgers = igd.as_ref().map(|igd| {
+        let facts = igd.facts.lock().unwrap();
+        (
+            facts.ledger.removed.clone(),
+            facts.ledger.entries.keys().cloned().collect::<Vec<_>>(),
+        )
+    });
+    let http = igd.as_ref().map_or(0, |igd| igd.http);
     let (maps, deletes, queries, sources, gateway_error) = seen;
     drop(wire);
     drop(igd);
     drop(runtime);
+    // Rebinding evidence is per protocol: the wire protocols own the declared 5351 control socket,
+    // while the IGD owns SSDP on 1900 and its own HTTP control surface. 5351 is never counted as
+    // UPnP evidence, because an IGD fixture never binds it.
     let mesh_rebound = UdpSocket::bind(MESH);
-    let gateway_rebound = UdpSocket::bind(GATEWAY);
+    let control_rebound = match protocol {
+        MappingProtocol::Pcp | MappingProtocol::NatPmp => UdpSocket::bind(GATEWAY).is_ok(),
+        MappingProtocol::Upnp => igd_released(*GATEWAY.ip(), http),
+    };
     cleanup?;
     joined?;
-    let (a, b, cookie) = scenario?;
+    let (a, b, cookie, published) = scenario?;
     assert!(
         gateway_error.is_none(),
         "gateway protocol failure: {gateway_error:?}"
@@ -859,9 +877,33 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         assert!(queries >= 2);
     }
     assert!(
-        mesh_rebound.is_ok() && gateway_rebound.is_ok(),
-        "owned Mesh and gateway sockets must be released"
+        mesh_rebound.is_ok(),
+        "the owned Mesh socket must be released"
     );
+    assert!(
+        control_rebound,
+        "the mapping control socket or the IGD resources must be released"
+    );
+    if protocol == MappingProtocol::Upnp {
+        let (removed, entries) = ledgers.ok_or(Error::Invalid("MAPPING_FIXTURE_IGD_LEDGER"))?;
+        // The cleanup must have deleted the tuple this run published, and that entry must be gone.
+        assert!(
+            removed
+                .iter()
+                .any(|tuple| tuple.external == published.port()
+                    && tuple.protocol == "UDP"
+                    && tuple.remote_host.is_empty()
+                    && tuple.internal_client == *MESH.ip()
+                    && tuple.internal_port == MESH.port()),
+            "cleanup must delete the published mapping: {removed:?}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, external, protocol)| *external == published.port() && protocol == "UDP"),
+            "the published entry must be gone after cleanup: {entries:?}"
+        );
+    }
     eprintln!(
         "native_mapping protocol={protocol:?} maps={maps} cleanup_attempts={deletes} control_sources={sources} scope_a={a} scope_b={b} mesh_cookie={cookie} resources_rebound=true remote_nat_delete_proven=false control_cookie_separately_measured=false"
     );
@@ -890,6 +932,9 @@ fn owned_native_upnp_mapping_lifecycle() -> Result<()> {
 
 const SSDP_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 
+/// The HTTP control surface the permit declares for this IGD fixture.
+const GATEWAY_HTTP_PORT: u16 = 49_152;
+
 const IGD_DESCRIPTOR: &str = r#"<?xml version="1.0"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
 <specVersion><major>1</major><minor>0</minor></specVersion>
@@ -911,10 +956,8 @@ const IGD_DESCRIPTOR: &str = r#"<?xml version="1.0"?>
 </device>
 </root>"#;
 
-const IGD_SCHEMA: &str = r#"<?xml version="1.0"?>
-<scpd xmlns="urn:schemas-upnp-org:service-1-0">
-<specVersion><major>1</major><minor>0</minor></specVersion>
-<actionList>
+/// Actions every profile serves; the `AddAny` profile advertises one more.
+const IGD_ACTIONS: &str = r#"
 <action><name>GetExternalIPAddress</name><argumentList>
 <argument><name>NewExternalIPAddress</name><direction>out</direction></argument>
 </argumentList></action>
@@ -937,8 +980,198 @@ const IGD_SCHEMA: &str = r#"<?xml version="1.0"?>
 <argument><name>NewPortMappingIndex</name><direction>in</direction></argument>
 <argument><name>NewRemoteHost</name><direction>out</direction></argument>
 </argumentList></action>
-</actionList>
-</scpd>"#;
+"#;
+
+/// The extra action an `AddAny` profile advertises; a `Basic` fixture makes the client fall back
+/// to `AddPortMapping`. It is still served under the `WANIPConnection:1` type, so this is an action
+/// subset and not IGDv2 compatibility evidence.
+const ADD_ANY_ACTION: &str = r#"
+<action><name>AddAnyPortMapping</name><argumentList>
+<argument><name>NewRemoteHost</name><direction>in</direction></argument>
+<argument><name>NewExternalPort</name><direction>in</direction></argument>
+<argument><name>NewProtocol</name><direction>in</direction></argument>
+<argument><name>NewInternalPort</name><direction>in</direction></argument>
+<argument><name>NewInternalClient</name><direction>in</direction></argument>
+<argument><name>NewEnabled</name><direction>in</direction></argument>
+<argument><name>NewPortMappingDescription</name><direction>in</direction></argument>
+<argument><name>NewLeaseDuration</name><direction>in</direction></argument>
+<argument><name>NewReservedPort</name><direction>out</direction></argument>
+</argumentList></action>
+"#;
+
+/// The SCPD of one profile: a `Basic` fixture has no `AddAnyPortMapping`.
+fn schema(profile: Schema) -> String {
+    let mut actions = IGD_ACTIONS.to_owned();
+    if profile == Schema::AddAny {
+        actions.push_str(ADD_ANY_ACTION);
+    }
+    format!(
+        "<?xml version=\"1.0\"?>\n<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">\
+         <specVersion><major>1</major><minor>0</minor></specVersion><actionList>{actions}\
+         </actionList></scpd>"
+    )
+}
+
+/// Which actions a fixture advertises.
+///
+/// Both profiles stay `InternetGatewayDevice:1` with `WANIPConnection:1`; only the extra action
+/// differs, so neither claims IGDv2 conformance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Schema {
+    /// `AddPortMapping` only, so the client has to fall back to it.
+    Basic,
+    /// Also `AddAnyPortMapping`, so the gateway chooses the port it reserves.
+    AddAny,
+}
+
+/// One entry the fixture's IGD really holds for a `(remote host, external port, protocol)`.
+struct Entry {
+    remote_host: String,
+    protocol: String,
+    external: u16,
+    internal_client: Ipv4Addr,
+    internal_port: u16,
+    enabled: bool,
+    description: String,
+    /// Lease the entry was registered with, echoed back by a scan.
+    lease: u32,
+    /// Wall-clock second the gateway drops the entry at; `None` is permanent.
+    expires: Option<u64>,
+}
+
+impl Entry {
+    fn key(&self) -> (String, u16, String) {
+        (
+            self.remote_host.clone(),
+            self.external,
+            self.protocol.clone(),
+        )
+    }
+
+    fn tuple(&self) -> Tuple {
+        Tuple {
+            external: self.external,
+            protocol: self.protocol.clone(),
+            remote_host: self.remote_host.clone(),
+            internal_client: self.internal_client,
+            internal_port: self.internal_port,
+        }
+    }
+}
+
+/// The tuple one table write or removal really used, so a cleanup can be matched exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tuple {
+    external: u16,
+    protocol: String,
+    remote_host: String,
+    internal_client: Ipv4Addr,
+    internal_port: u16,
+}
+
+/// The first external port this fixture's own allocator offers when a request suggests none.
+const FIRST_RESERVED_PORT: u16 = 40_000;
+
+/// Bound of the table: a full one refuses a new tuple with 728 and never evicts a live entry.
+const TABLE_CAP: usize = 32;
+
+/// A port another fixture role uses; the allocator never hands it out.
+const SKIPPED_PORT: u16 = 47_818;
+
+/// A zero lease is permanent; any other lease ends at the second it was registered plus its value.
+fn lease_expiry(now: u64, lease: u32) -> Option<u64> {
+    (lease != 0).then(|| now.saturating_add(u64::from(lease)))
+}
+
+/// The fixture's bounded port mapping table.
+///
+/// A scan, a delete and every count the run reads come from entries that really exist here, so the
+/// post-Add enumeration the Native path depends on cannot be answered by a placeholder.
+#[derive(Default)]
+struct Ledger {
+    entries: BTreeMap<(String, u16, String), Entry>,
+    /// Tuples this table really accepted, in order; the run's `maps` comes from here.
+    installed: Vec<Tuple>,
+    /// Tuples a `DeletePortMapping` really removed; the run's `deletes` comes from here.
+    removed: Vec<Tuple>,
+}
+
+impl Ledger {
+    /// Drops every entry whose finite lease ran out; an expiry is a drop, not a delete.
+    fn expire(&mut self, now: u64) {
+        self.entries
+            .retain(|_, entry| entry.expires.is_none_or(|end| now < end));
+    }
+
+    /// Records one Add of exactly the named tuple: the same tuple is a renewal, another is a 718.
+    fn add(&mut self, entry: Entry) -> std::result::Result<(), (u16, &'static str)> {
+        if entry.external == 0 {
+            return Err((402, "InvalidArgs"));
+        }
+        if entry.external == SKIPPED_PORT {
+            // Another fixture role owns this port, so it is never mapped even when asked for.
+            return Err((718, "ConflictInMappingEntry"));
+        }
+        // A full table refuses a new tuple; a held one is only renewed and takes no new slot.
+        if !self.entries.contains_key(&entry.key()) && self.entries.len() >= TABLE_CAP {
+            return Err((728, "NoPortMapsAvailable"));
+        }
+        if let Some(existing) = self.entries.get(&entry.key())
+            && (existing.internal_client != entry.internal_client
+                || existing.internal_port != entry.internal_port
+                || existing.description != entry.description)
+        {
+            return Err((718, "ConflictInMappingEntry"));
+        }
+        self.installed.push(entry.tuple());
+        self.entries.insert(entry.key(), entry);
+        Ok(())
+    }
+
+    /// Reserves the first free port above the suggestion and records it: the port the gateway
+    /// really mapped, never the one the request asked for.
+    fn add_any(
+        &mut self,
+        mut entry: Entry,
+        suggested: Option<u16>,
+    ) -> std::result::Result<u16, (u16, &'static str)> {
+        if self.entries.len() >= TABLE_CAP {
+            return Err((728, "NoPortMapsAvailable"));
+        }
+        let mut port = suggested
+            .and_then(|port| port.checked_add(1))
+            .unwrap_or(FIRST_RESERVED_PORT);
+        while port == SKIPPED_PORT
+            || self
+                .entries
+                .contains_key(&(entry.remote_host.clone(), port, entry.protocol.clone()))
+        {
+            port = port.checked_add(1).ok_or((728, "NoPortMapsAvailable"))?;
+        }
+        entry.external = port;
+        self.add(entry)?;
+        Ok(port)
+    }
+
+    /// The entry at `index` in the table's own order; anything past the end is out of range.
+    fn entry(&self, index: u32) -> Option<&Entry> {
+        self.entries.values().nth(usize::try_from(index).ok()?)
+    }
+
+    /// Removes exactly the tuple a Delete names; anything else stays where it is.
+    fn delete(&mut self, remote_host: &str, external: u16, protocol: &str) -> bool {
+        match self
+            .entries
+            .remove(&(remote_host.to_owned(), external, protocol.to_owned()))
+        {
+            Some(entry) => {
+                self.removed.push(entry.tuple());
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct IgdFacts {
@@ -948,26 +1181,28 @@ pub(super) struct IgdFacts {
     pub(super) descriptions: usize,
     pub(super) schemas: usize,
     pub(super) actions: Vec<String>,
-    pub(super) mappings: std::collections::BTreeMap<u16, (u16, String)>,
-    pub(super) maps: usize,
-    pub(super) deletes: usize,
+    /// The real table; `installed`/`removed` are what the run reports as `maps`/`deletes`.
+    ledger: Ledger,
     pub(super) error: Option<&'static str>,
 }
 
-/// One SSDP socket with the options a responder needs before bind.
-fn ssdp_socket(address: SocketAddrV4) -> Result<UdpSocket> {
-    // SAFETY: a fresh datagram fd is created and immediately owned by the UdpSocket below.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+/// One IPv4 socket bound to exactly this tuple with `SO_REUSEADDR`.
+///
+/// Reuse here only skips a `TIME_WAIT` socket of our own: a live socket of either kind on the same
+/// tuple still fails the bind, and `SO_REUSEPORT` is deliberately never set.
+fn reuse_socket(address: SocketAddrV4, socket_type: libc::c_int) -> Result<OwnedFd> {
+    // SAFETY: a fresh descriptor is created here and immediately owned by the value returned.
+    let fd = unsafe { libc::socket(libc::AF_INET, socket_type | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     // SAFETY: the fd was just created above and is not owned anywhere else.
-    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let one: libc::c_int = 1;
     // SAFETY: the fd is owned and the option value is a live int of the stated size.
     if unsafe {
         libc::setsockopt(
-            fd,
+            fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_REUSEADDR,
             std::ptr::from_ref(&one).cast(),
@@ -988,7 +1223,7 @@ fn ssdp_socket(address: SocketAddrV4) -> Result<UdpSocket> {
     // SAFETY: the owned fd and a fully initialized sockaddr of the stated size.
     if unsafe {
         libc::bind(
-            fd,
+            fd.as_raw_fd(),
             std::ptr::from_ref(&raw).cast(),
             std::mem::size_of_val(&raw) as libc::socklen_t,
         )
@@ -996,12 +1231,34 @@ fn ssdp_socket(address: SocketAddrV4) -> Result<UdpSocket> {
     {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(socket)
+    Ok(fd)
+}
+
+/// One SSDP socket with the options a responder needs before bind.
+fn ssdp_socket(address: SocketAddrV4) -> Result<UdpSocket> {
+    Ok(UdpSocket::from(reuse_socket(address, libc::SOCK_DGRAM)?))
+}
+
+/// Rebinding evidence that an IGD fixture released the resources it really owned.
+fn igd_released(host: Ipv4Addr, http: u16) -> bool {
+    // Both SSDP sockets are probed with a plain bind: reuse on them would let a live one hide. The
+    // probes are separate statements so the first socket is closed before the second binds.
+    let wildcard = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1900)).is_ok();
+    let address = UdpSocket::bind(SocketAddrV4::new(host, 1900)).is_ok();
+    // `SO_REUSEADDR` only skips a `TIME_WAIT` socket of a served connection, so an active listener
+    // still fails the bind; `listen` proves the port can serve again.
+    let http = reuse_socket(SocketAddrV4::new(host, http), libc::SOCK_STREAM).is_ok_and(|fd| {
+        // SAFETY: fd is owned here and listen takes no pointer argument.
+        (unsafe { libc::listen(fd.as_raw_fd(), 1) }) == 0
+    });
+    wildcard && address && http
 }
 
 pub(super) struct Igd {
     stop: Arc<AtomicBool>,
     pub(super) facts: Arc<Mutex<IgdFacts>>,
+    /// The port the HTTP control surface really listens on.
+    http: u16,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -1030,7 +1287,7 @@ impl Drop for Igd {
 
 impl Igd {
     /// Serves SSDP on the well known multicast group and the IGD control surface on TCP.
-    pub(super) fn start(host: Ipv4Addr, http: u16) -> Result<Self> {
+    pub(super) fn start(host: Ipv4Addr, http: u16, profile: Schema) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(IgdFacts::default()));
         // Two sockets: one wildcard socket receives the group, and a reply socket bound to the
@@ -1045,6 +1302,7 @@ impl Igd {
         let http = listener.local_addr()?.port();
         // A blocking accept would keep the fixture thread alive after the test is done.
         listener.set_nonblocking(true)?;
+        let schema = schema(profile);
 
         let (seen, recorded) = (stop.clone(), facts.clone());
         let ssdp_task = thread::spawn(move || {
@@ -1089,7 +1347,7 @@ impl Igd {
             while !seen.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if let Err(_error) = serve_igd(stream, &recorded, host) {
+                        if let Err(_error) = serve_igd(stream, &recorded, host, &schema) {
                             recorded.lock().unwrap().error = Some("igd http");
                             break;
                         }
@@ -1108,27 +1366,82 @@ impl Igd {
         Ok(Self {
             stop,
             facts,
+            http,
             tasks: vec![ssdp_task, http_task],
         })
     }
+}
+
+/// Hard bounds on one fixture request; the SDK's own requests are far smaller.
+const MAX_REQUEST_HEAD: usize = 8 * 1024;
+const MAX_REQUEST_BODY: usize = 8 * 1024;
+const OVERSIZED_HEAD: &str = "431 Request Header Fields Too Large";
+
+/// Reads one request line inside `budget`, which it decrements.
+///
+/// `Ok(None)` is a closed connection; `Err` is a line that would exceed the budget, which the
+/// caller refuses instead of parsing.
+fn limited_line(
+    reader: &mut impl std::io::BufRead,
+    budget: &mut usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let read = reader.take(*budget as u64).read_line(&mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if read >= *budget || !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line",
+        ));
+    }
+    *budget -= read;
+    Ok(Some(line))
+}
+
+/// Writes one HTTP response; the fixture never keeps a connection alive.
+fn respond(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    payload: &str,
+    content_type: &str,
+) -> Result<()> {
+    use std::io::Write;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=\"utf-8\"\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    Ok(())
 }
 
 fn serve_igd(
     mut stream: std::net::TcpStream,
     facts: &Mutex<IgdFacts>,
     host: Ipv4Addr,
+    schema: &str,
 ) -> Result<()> {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufReader, Read};
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let mut target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+    let mut budget = MAX_REQUEST_HEAD;
+    let request = match limited_line(&mut reader, &mut budget) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(_) => return respond(&mut stream, OVERSIZED_HEAD, "", "text/plain"),
+    };
+    let mut target = request.split_whitespace().nth(1).unwrap_or("").to_string();
     let mut length = 0usize;
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
+        let line = match limited_line(&mut reader, &mut budget) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(_) => return respond(&mut stream, OVERSIZED_HEAD, "", "text/plain"),
+        };
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
@@ -1136,6 +1449,10 @@ fn serve_igd(
         if let Some(value) = trimmed.to_ascii_lowercase().strip_prefix("content-length:") {
             length = value.trim().parse().unwrap_or(0);
         }
+    }
+    // Refused before the body is read into the fixture, so a declared length cannot allocate it.
+    if length > MAX_REQUEST_BODY {
+        return respond(&mut stream, "413 Payload Too Large", "", "text/plain");
     }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
@@ -1150,10 +1467,10 @@ fn serve_igd(
         }
         "/IPConn.xml" => {
             facts.lock().unwrap().schemas += 1;
-            ("200 OK", IGD_SCHEMA.to_string(), "text/xml")
+            ("200 OK", schema.to_owned(), "text/xml")
         }
         "/ctl/IPConn" => {
-            let (code, payload) = soap(&body, facts, host);
+            let (code, payload) = soap(body.as_bytes(), facts, host);
             (
                 if code == 200 {
                     "200 OK"
@@ -1166,23 +1483,7 @@ fn serve_igd(
         }
         _ => ("404 Not Found", String::new(), "text/plain"),
     };
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=\"utf-8\"\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn tag_text(body: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = body.find(&open)? + open.len();
-    let end = body[start..].find(&close)? + start;
-    Some(body[start..end].trim().to_string())
+    respond(&mut stream, status, &payload, content_type)
 }
 
 fn soap_envelope(inner: &str) -> String {
@@ -1193,72 +1494,145 @@ fn soap_envelope(inner: &str) -> String {
     )
 }
 
-/// Answers one SOAP action and records what the fixture itself saw.
-fn soap(body: &str, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
+/// XML text escaping, so a value from the request cannot change the reply's shape.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn service_response(action: &str, inner: &str) -> String {
+    soap_envelope(&format!(
+        "<u:{action}Response xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{inner}\
+         </u:{action}Response>"
+    ))
+}
+
+/// One decoded argument; a repeated one is unusable, so it reads as absent.
+fn arg<'a>(message: &'a controlled::SoapMessage, name: &str) -> Option<&'a str> {
+    message.field(name).ok().flatten().map(str::trim)
+}
+
+fn number(message: &controlled::SoapMessage, name: &str) -> Option<u16> {
+    arg(message, name)?.parse().ok()
+}
+
+/// The Add tuple one request names; the fixture records exactly these values.
+fn add_entry(message: &controlled::SoapMessage, now: u64) -> Option<Entry> {
+    let lease = arg(message, "NewLeaseDuration")?.parse::<u32>().ok()?;
+    Some(Entry {
+        remote_host: arg(message, "NewRemoteHost").unwrap_or_default().to_owned(),
+        protocol: arg(message, "NewProtocol")?.to_owned(),
+        external: number(message, "NewExternalPort").unwrap_or(0),
+        internal_client: arg(message, "NewInternalClient")?.parse().ok()?,
+        internal_port: number(message, "NewInternalPort")?,
+        // An IGD treats an absent `NewEnabled` as an enabled entry.
+        enabled: arg(message, "NewEnabled") != Some("0"),
+        description: arg(message, "NewPortMappingDescription")
+            .unwrap_or_default()
+            .to_owned(),
+        lease,
+        expires: lease_expiry(now, lease),
+    })
+}
+
+/// Every field of one stored entry, so a scan cannot report a tuple the table does not hold.
+fn entry_fields(entry: &Entry) -> String {
+    format!(
+        "<NewRemoteHost>{}</NewRemoteHost><NewExternalPort>{}</NewExternalPort>\
+         <NewProtocol>{}</NewProtocol><NewInternalPort>{}</NewInternalPort>\
+         <NewInternalClient>{}</NewInternalClient><NewEnabled>{}</NewEnabled>\
+         <NewPortMappingDescription>{}</NewPortMappingDescription>\
+         <NewLeaseDuration>{}</NewLeaseDuration>",
+        escape(&entry.remote_host),
+        entry.external,
+        escape(&entry.protocol),
+        entry.internal_port,
+        entry.internal_client,
+        u8::from(entry.enabled),
+        escape(&entry.description),
+        entry.lease,
+    )
+}
+
+/// Answers one SOAP action from the fixture's own table and records what it really did.
+fn soap(body: &[u8], facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
     let mut state = facts.lock().unwrap();
-    let action = if body.contains("AddPortMapping") {
-        "AddPortMapping"
-    } else if body.contains("DeletePortMapping") {
-        "DeletePortMapping"
-    } else if body.contains("GetGenericPortMappingEntry") {
-        "GetGenericPortMappingEntry"
-    } else if body.contains("GetExternalIPAddress") {
-        "GetExternalIPAddress"
-    } else {
-        state.error = Some("unknown soap action");
+    let Ok(message) = controlled::inspect_soap_request(body) else {
+        state.error = Some("soap request");
         return (500, soap_envelope("<s:Fault/>"));
     };
-    state.actions.push(action.to_string());
-    if action == "GetExternalIPAddress" {
-        state.queries += 1;
-    }
-    match action {
-        "GetExternalIPAddress" => (
-            200,
-            soap_envelope(&format!(
-                "<u:GetExternalIPAddressResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
-                 <NewExternalIPAddress>{host}</NewExternalIPAddress>\
-                 </u:GetExternalIPAddressResponse>"
-            )),
-        ),
-        "AddPortMapping" => {
-            let (Some(external), Some(internal)) = (
-                tag_text(body, "NewExternalPort").and_then(|v| v.parse().ok()),
-                tag_text(body, "NewInternalPort").and_then(|v| v.parse().ok()),
-            ) else {
-                state.error = Some("add without ports");
-                return (500, soap_envelope("<s:Fault/>"));
+    let action = message.action().to_owned();
+    state.actions.push(action.clone());
+    let Ok(now) = wall() else {
+        state.error = Some("soap clock");
+        return (500, soap_envelope("<s:Fault/>"));
+    };
+    match action.as_str() {
+        "GetExternalIPAddress" => {
+            state.queries += 1;
+            let address = format!("<NewExternalIPAddress>{host}</NewExternalIPAddress>");
+            (200, service_response("GetExternalIPAddress", &address))
+        }
+        "AddPortMapping" | "AddAnyPortMapping" => {
+            let Some(entry) = add_entry(&message, now) else {
+                // A malformed Add is a refusal, not a fixture failure.
+                return (500, upnp_fault(402, "InvalidArgs"));
             };
-            let description = tag_text(body, "NewPortMappingDescription").unwrap_or_default();
-            state.mappings.insert(external, (internal, description));
-            state.maps += 1;
-            (
-                200,
-                soap_envelope(
-                    "<u:AddPortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>",
-                ),
-            )
+            let result = if action == "AddAnyPortMapping" {
+                // The reserved port is the one the table now holds, never the request value.
+                state
+                    .ledger
+                    .add_any(entry, number(&message, "NewExternalPort"))
+                    .map(|port| format!("<NewReservedPort>{port}</NewReservedPort>"))
+            } else {
+                state.ledger.add(entry).map(|()| String::new())
+            };
+            match result {
+                Ok(inner) => (200, service_response(&action, &inner)),
+                Err((code, description)) => (500, upnp_fault(code, description)),
+            }
         }
         "DeletePortMapping" => {
-            let Some(external) = tag_text(body, "NewExternalPort").and_then(|v| v.parse().ok())
-            else {
-                state.error = Some("delete without port");
-                return (500, soap_envelope("<s:Fault/>"));
+            let (Some(external), Some(protocol)) = (
+                number(&message, "NewExternalPort"),
+                arg(&message, "NewProtocol"),
+            ) else {
+                return (500, upnp_fault(402, "InvalidArgs"));
             };
-            if state.mappings.remove(&external).is_some() {
-                state.deletes += 1;
-                (
-                    200,
-                    soap_envelope(
-                        "<u:DeletePortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>",
-                    ),
-                )
+            let remote_host = arg(&message, "NewRemoteHost").unwrap_or_default();
+            if state.ledger.delete(remote_host, external, protocol) {
+                (200, service_response(&action, ""))
             } else {
                 (500, upnp_fault(714, "NoSuchEntryInArray"))
             }
         }
-        // The fixture keeps an empty table, so the first index is already out of range.
-        _ => (500, upnp_fault(713, "SpecifiedArrayIndexInvalid")),
+        "GetGenericPortMappingEntry" => {
+            state.ledger.expire(now);
+            let Some(index) =
+                arg(&message, "NewPortMappingIndex").and_then(|index| index.parse::<u32>().ok())
+            else {
+                return (500, upnp_fault(402, "InvalidArgs"));
+            };
+            match state.ledger.entry(index) {
+                Some(entry) => (200, service_response(&action, &entry_fields(entry))),
+                // An index past the last entry is the protocol's own "no such entry".
+                None => (500, upnp_fault(713, "SpecifiedArrayIndexInvalid")),
+            }
+        }
+        _ => {
+            state.error = Some("unknown soap action");
+            (500, soap_envelope("<s:Fault/>"))
+        }
     }
 }
 
@@ -1270,45 +1644,294 @@ fn upnp_fault(code: u16, description: &str) -> String {
     ))
 }
 
-/// Drives the fixture with the same IGD client the native mapping uses.
+/// Drives the fixture with the same IGD client the native mapping uses, for both profiles, and
+/// checks that a malformed or oversized request is refused by the gateway itself.
 #[test]
 fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
-    let igd = Igd::start(Ipv4Addr::LOCALHOST, 0)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Error::Invalid("IGD_FIXTURE_RUNTIME"))?;
-    let mut options = igd_next::SearchOptions::default();
-    options.timeout = Some(Duration::from_secs(2));
-    // Bind the search to the loopback so the multicast leaves through the fixture's interface,
-    // and name that loopback as the trusted gateway: the client refuses an implicit one.
-    options.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    options.allowed_gateway_ips = vec![Ipv4Addr::LOCALHOST.into()];
-    let discovered = runtime.block_on(igd_next::aio::tokio::search_gateway(options));
-    let gateway = discovered.map_err(|_| Error::Invalid("IGD_FIXTURE_DISCOVERY"))?;
-    let external = runtime
-        .block_on(gateway.get_external_ip())
-        .map_err(|_| Error::Invalid("IGD_FIXTURE_EXTERNAL_IP"))?;
-    assert_eq!(external, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47817));
-    let mapped = runtime
-        .block_on(gateway.add_any_port(
-            igd_next::PortMappingProtocol::UDP,
-            local,
-            3600,
-            "bee-fixture",
-        ))
-        .map_err(|_| Error::Invalid("IGD_FIXTURE_MAP"))?;
-    assert_ne!(mapped, 0);
-    runtime
-        .block_on(gateway.remove_port(igd_next::PortMappingProtocol::UDP, mapped))
-        .map_err(|_| Error::Invalid("IGD_FIXTURE_UNMAP"))?;
-    let facts = igd.facts.lock().unwrap();
-    assert!(facts.error.is_none(), "fixture error {:?}", facts.error);
-    assert!(facts.searches >= 1, "no SSDP search arrived");
-    assert!(facts.descriptions >= 1, "device description was not read");
-    assert!(facts.schemas >= 1, "service description was not read");
-    assert!(facts.mappings.is_empty(), "mapping was not deleted");
-    assert_eq!(facts.deletes, 1, "delete was not observed");
+    for profile in [Schema::Basic, Schema::AddAny] {
+        let igd = Igd::start(Ipv4Addr::LOCALHOST, 0, profile)?;
+        let mut options = igd_next::SearchOptions::default();
+        options.timeout = Some(Duration::from_secs(2));
+        // Bind the search to the loopback so the multicast leaves through the fixture's interface,
+        // and name that loopback as the trusted gateway: the client refuses an implicit one.
+        options.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        options.allowed_gateway_ips = vec![Ipv4Addr::LOCALHOST.into()];
+        let discovered = runtime.block_on(igd_next::aio::tokio::search_gateway(options));
+        let gateway = discovered.map_err(|_| Error::Invalid("IGD_FIXTURE_DISCOVERY"))?;
+        let external = runtime
+            .block_on(gateway.get_external_ip())
+            .map_err(|_| Error::Invalid("IGD_FIXTURE_EXTERNAL_IP"))?;
+        assert_eq!(external, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47817));
+        let mapped = runtime
+            .block_on(gateway.add_any_port(
+                igd_next::PortMappingProtocol::UDP,
+                local,
+                60,
+                "bee-fixture",
+            ))
+            .map_err(|_| Error::Invalid("IGD_FIXTURE_MAP"))?;
+        assert_ne!(mapped, 0);
+        // The post-Add enumeration the Native path needs now reads the entry the table holds.
+        let entry = runtime
+            .block_on(gateway.get_generic_port_mapping_entry(0))
+            .map_err(|_| Error::Invalid("IGD_FIXTURE_ENTRY"))?;
+        assert_eq!(
+            (
+                entry.external_port,
+                entry.protocol,
+                entry.internal_port,
+                entry.internal_client.as_str(),
+                entry.enabled,
+                entry.port_mapping_description.as_str(),
+                entry.lease_duration,
+            ),
+            (
+                mapped,
+                igd_next::PortMappingProtocol::UDP,
+                47817,
+                "127.0.0.1",
+                true,
+                "bee-fixture",
+                60,
+            ),
+            "{profile:?} must report the entry it really holds"
+        );
+        runtime
+            .block_on(gateway.remove_port(igd_next::PortMappingProtocol::UDP, mapped))
+            .map_err(|_| Error::Invalid("IGD_FIXTURE_UNMAP"))?;
+        assert!(
+            runtime
+                .block_on(gateway.get_generic_port_mapping_entry(0))
+                .is_err(),
+            "a deleted entry is out of range"
+        );
+        assert!(
+            runtime
+                .block_on(gateway.remove_port(igd_next::PortMappingProtocol::UDP, mapped))
+                .is_err(),
+            "a second delete of the same tuple must be refused"
+        );
+        // A malformed Add and an oversized body are answers of the gateway, not fixture failures;
+        // neither may install an entry. The probe talks to the same fixture on purpose: a second
+        // fixture in this process would answer the SSDP search of the client test as well.
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, igd.http);
+        let incomplete = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\
+                          <u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+                          <NewExternalPort>49152</NewExternalPort></u:AddPortMapping></s:Body>\
+                          </s:Envelope>";
+        let refused = raw_request(address, incomplete)?;
+        assert!(
+            refused.starts_with("HTTP/1.1 500") && refused.contains("<errorCode>402</errorCode>"),
+            "a malformed Add is refused with 402: {refused}"
+        );
+        let oversized = "x".repeat(MAX_REQUEST_BODY + 1);
+        let refused = raw_request(address, &oversized)?;
+        assert!(
+            refused.starts_with("HTTP/1.1 413"),
+            "an oversized body is refused before it is read: {refused}"
+        );
+        let facts = igd.facts.lock().unwrap();
+        assert!(facts.error.is_none(), "fixture error {:?}", facts.error);
+        assert!(facts.searches >= 1, "no SSDP search arrived");
+        assert!(facts.descriptions >= 1, "device description was not read");
+        assert!(facts.schemas >= 1, "service description was not read");
+        assert!(
+            facts.ledger.entries.is_empty(),
+            "the deleted mapping left the table"
+        );
+        assert_eq!(facts.ledger.installed.len(), 1, "one Add reached the table");
+        assert_eq!(facts.ledger.removed.len(), 1, "one Delete removed it");
+    }
     Ok(())
+}
+
+/// One raw HTTP request the SDK would never build, so a refusal can be exercised directly.
+///
+/// A refused oversized body may be followed by a reset, so the reply is read until it stops
+/// arriving instead of until EOF.
+fn raw_request(address: SocketAddrV4, body: &str) -> Result<String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let request = format!(
+        "POST /ctl/IPConn HTTP/1.1\r\nHost: {}\r\nSOAPAction: \
+         \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"\r\nContent-Type: \
+         text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        address.ip(),
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 512];
+    while let Ok(read) = stream.read(&mut chunk) {
+        if read == 0 || response.len() >= 4096 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+    }
+    Ok(String::from_utf8_lossy(&response).to_string())
+}
+
+/// One entry this fixture's own client would register.
+fn ours(external: u16, lease: u32, now: u64) -> Entry {
+    Entry {
+        remote_host: String::new(),
+        protocol: "UDP".into(),
+        external,
+        internal_client: Ipv4Addr::new(11, 0, 0, 1),
+        internal_port: 47_817,
+        enabled: true,
+        description: "pm-fixture".into(),
+        lease,
+        expires: lease_expiry(now, lease),
+    }
+}
+
+/// An Add is only visible, deletable or counted when it really is in the table.
+#[test]
+fn igd_table_reports_and_deletes_only_entries_it_holds() {
+    let now = 1_000;
+    let mut ledger = Ledger::default();
+    assert_eq!(ledger.add(ours(49_152, 60, now)), Ok(()));
+    // The same tuple is a renewal of the same entry, not a second one.
+    assert_eq!(ledger.add(ours(49_152, 60, now)), Ok(()));
+    let entry = ledger.entry(0).expect("the installed tuple is enumerable");
+    assert_eq!(
+        (
+            entry.external,
+            entry.internal_port,
+            entry.internal_client,
+            entry.lease
+        ),
+        (49_152, 47_817, Ipv4Addr::new(11, 0, 0, 1), 60)
+    );
+    assert!(entry.enabled && entry.description == "pm-fixture");
+    // An index past the table is the protocol's 713, so it can never be read as ownership.
+    assert!(ledger.entry(1).is_none());
+    assert!(ledger.delete("", 49_152, "UDP"));
+    assert!(ledger.entry(0).is_none());
+    // The tuple is gone, so a second delete is refused rather than counted twice.
+    assert!(!ledger.delete("", 49_152, "UDP"));
+    assert_eq!((ledger.installed.len(), ledger.removed.len()), (2, 1));
+}
+
+#[test]
+fn igd_table_grants_a_reserved_port_and_keeps_foreign_entries() {
+    let now = 2_000;
+    let mut ledger = Ledger::default();
+    let mut foreign = ours(49_152, 60, now);
+    foreign.internal_client = Ipv4Addr::new(11, 0, 0, 9);
+    foreign.description = "foreign".into();
+    assert_eq!(ledger.add(foreign), Ok(()));
+    // A suggestion the gateway cannot use is a hint: the port it reserves is its own.
+    let granted = ledger
+        .add_any(ours(0, 60, now), Some(49_152))
+        .expect("the gateway finds another free port");
+    assert_ne!(granted, 49_152);
+    assert_eq!(
+        ledger
+            .entry(1)
+            .map(|entry| (entry.external, entry.internal_port)),
+        Some((granted, 47_817))
+    );
+    // The same port held by another client is a conflict, and the foreign entry stays.
+    assert_eq!(
+        ledger.add(ours(49_152, 60, now)),
+        Err((718, "ConflictInMappingEntry"))
+    );
+    assert_eq!(
+        ledger.entry(0).map(|entry| entry.description.as_str()),
+        Some("foreign")
+    );
+    // A delete that names another protocol is not the entry that is there.
+    assert!(!ledger.delete("", granted, "TCP"));
+    assert_eq!(ledger.entry(1).map(|entry| entry.external), Some(granted));
+    // Ports are per protocol: UDP and TCP may name the same external port.
+    let mut tcp = ours(49_152, 60, now);
+    tcp.protocol = "TCP".into();
+    assert_eq!(ledger.add(tcp), Ok(()));
+    // The remote host is part of the key, so the same external port may be held per remote host
+    // and a delete that names another one does not match.
+    let mut routed = ours(49_152, 60, now);
+    routed.remote_host = "11.0.0.7".into();
+    routed.description = "routed".into();
+    assert_eq!(ledger.add(routed), Ok(()));
+    assert!(!ledger.delete("11.0.0.8", 49_152, "UDP"));
+    assert!(ledger.delete("11.0.0.7", 49_152, "UDP"));
+    // The allocator steps over the port another fixture role owns, without ever handing it out.
+    let skipped = ledger
+        .add_any(ours(0, 60, now), Some(SKIPPED_PORT - 1))
+        .expect("the gateway steps over the port another role owns");
+    assert_eq!(skipped, SKIPPED_PORT + 1);
+    assert!(
+        !ledger
+            .entries
+            .contains_key(&(String::new(), SKIPPED_PORT, "UDP".to_owned())),
+        "the skipped port is never recorded"
+    );
+    // An explicit request for it is refused instead of being mapped.
+    assert_eq!(
+        ledger.add(ours(SKIPPED_PORT, 60, now)),
+        Err((718, "ConflictInMappingEntry"))
+    );
+}
+
+#[test]
+fn igd_table_drops_mappings_when_their_lease_ends() {
+    let now = 3_000;
+    let mut ledger = Ledger::default();
+    assert_eq!(ledger.add(ours(51_000, 60, now)), Ok(()));
+    assert_eq!(ledger.add(ours(51_001, 5, now)), Ok(()));
+    // A zero lease is permanent, so no expiry ever drops it.
+    assert_eq!(ledger.add(ours(51_002, 0, now)), Ok(()));
+    // Identity, not position: dropping one entry shifts every later index.
+    let held = |ledger: &Ledger, external: u16| {
+        ledger
+            .entries
+            .values()
+            .any(|entry| entry.external == external)
+    };
+    ledger.expire(now + 5);
+    assert!(!held(&ledger, 51_001), "the 5s lease is really gone");
+    assert!(held(&ledger, 51_000), "the 60s lease still holds");
+    assert!(held(&ledger, 51_002), "a zero lease never expires");
+    ledger.expire(now + 60);
+    assert!(!held(&ledger, 51_000), "the 60s lease is gone at its end");
+    assert!(held(&ledger, 51_002), "the permanent entry is still there");
+    let permanent = ledger
+        .entries
+        .values()
+        .find(|entry| entry.external == 51_002)
+        .expect("the permanent entry remains");
+    assert_eq!(permanent.lease, 0, "a zero lease stays zero");
+    assert!(ledger.removed.is_empty(), "expiry is not a delete");
+}
+
+/// A full table refuses a new tuple with 728 and still renews the ones it holds.
+#[test]
+fn igd_table_refuses_new_entries_past_its_bound() {
+    let now = 4_000;
+    let mut ledger = Ledger::default();
+    for port in 0..TABLE_CAP as u16 {
+        assert_eq!(ledger.add(ours(50_000 + port, 60, now)), Ok(()));
+    }
+    assert_eq!(
+        ledger.add(ours(51_000, 60, now)),
+        Err((728, "NoPortMapsAvailable"))
+    );
+    assert_eq!(
+        ledger.add_any(ours(0, 60, now), None),
+        Err((728, "NoPortMapsAvailable"))
+    );
+    // A renewal of a held tuple takes no new slot, so a full table still accepts it.
+    assert_eq!(ledger.add(ours(50_001, 60, now)), Ok(()));
+    assert_eq!(
+        ledger.entry(TABLE_CAP as u32).map(|entry| entry.external),
+        None
+    );
 }
