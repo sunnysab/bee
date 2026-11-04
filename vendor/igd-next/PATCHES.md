@@ -187,7 +187,6 @@ skip 逻辑。
 Tokio 受控发现将 SSDP 目标与实际回复源分开，校验 binding、实际 local 地址/端口和网关来源；描述、schema 与 SOAP 使用同一 factory。HTTP 结构约束 origin-form、限额和 framing，SOAP fault body 保留给原 parser。Cleanup 只允许 generic 索引枚举与删除，不允许创建或续租；宿主仍须核验真实 owner、FD、设备、目标、实际字节及 deadline。索引枚举可读到其他 owner，扫描与删除非原子。
 
 本增量已完成 owned namespace 的 IGD 55/0、文档 3/0 和受控 loopback 全链测试；默认路径、错误、取消和无 fallback 断言一并通过。源码独立审查已限定接受 SDK plumbing；IGD 与 portmapper 的 x86_64-pc-windows-gnu all-target/all-feature check 也通过，但未运行 Windows 测试；历史记录保留原源码归属。没有接入 Native HostPermit 或证明真实 NAT 转发。
-
 ## 历史增量：受控数据报接口与 Tokio 入口拒绝默认回退（已被上节取代）
 
 `aio::controlled` 提供独占 `Datagram`、`Factory`、协议及 Live/Cleanup purpose，供 portmapper 复用；`RequestGuard::with_io` 保存可选 factory，`io()` 只读访问。接口不授予宿主权限，也不保证网关实际删除租约；实际 socket、截断、目标、字节、期限及 cleanup 所有权仍由宿主实现核验。
@@ -195,3 +194,25 @@ Tokio 受控发现将 SSDP 目标与实际回复源分开，校验 binding、实
 当时尚未实现受控 SSDP/HTTP。带 factory 的 Tokio gateway search、发现、SSDP send、设备描述/SCPD GET 及 SOAP 在创建 socket 或发送请求前返回 `ErrorKind::Unsupported`，不能悄悄回退默认传输。没有 factory 的原 guard 和普通调用不因本增量改变。IPv6 firewall 的原 guarded 拒绝规则保留。
 
 新增直接入口拒绝及正常绑定发现对照的测试源码。首次放行仅做编译和 Clippy，按用户要求豁免追加运行验证；之后用户允许 sudo 自建 Docker 环境，相同产品源码的 all-feature 库测试实际执行 46/0。portmapper 默认多协议恢复也在私有 Docker 网络内验证，新的运行契约验收为 SDK UDP 的 SCOPED_PASS；历史三轮 BLOCK 与首次豁免记录保留，不冒称第四轮实现审查。完整证据见 `docs/evidence/connectivity/controlled-mapping-io/002-docker/`。未新增依赖，未实现 Native HostPermit mapping adapter 或受控 UPnP HTTP，也未开放公网部署。
+
+## 增量：受限 SOAP 解码供 host 复用
+
+动机：host 必须自己从实际请求/响应文本重建 UPnP 事实（action 名、外部端口、Fault `errorCode`），
+不能用子串或正则从 wire 上取端口，也不应再造一份 XML 解析器。
+
+- `src/common/parsing.rs`：`parse_limited_xml` 由私有改为 `pub(crate)`，供同 crate 的 `aio::controlled`
+  复用。长度上限（`MAX_RESPONSE_BYTES`）、深度上限（`MAX_XML_DEPTH`）与错误类型完全不变，
+  没有放宽任何限制。
+- `src/aio/controlled.rs`：新增 `SoapError`（`Invalid` / `Fault(u16)`）、`SoapMessage`
+  （`action()` / `field()`）与 `inspect_soap_request` / `inspect_soap_response`。只接受单一
+  Envelope → 单个 Body → 单个 action 的消息；参数文本取解码后的值，同一参数出现两次由
+  `field()` 返回 `Invalid`；`Fault` 取 `detail/UPnPError/errorCode`。
+- `RequestGuard`、`Factory`、`http_with_io`、Cleanup action 白名单与既有解析函数的行为均未改。
+
+边界：这些类型和函数只是解码结果，不授权、不证明归属。host 仍须自行比较外部端口、内网客户端、
+内网端口、`description`、`NewRemoteHost` 与 `NewEnabled`。嵌套参数、非 Envelope 根、两个 Body、
+两个 action、超长或超深消息一律 `Invalid`；参数不使用 CDATA，遇到即拒绝。XML 实体在解码后比较
+（`&amp;` 已还原），比较对象是解析结果，不是转义后的 wire 形式。
+
+测试：`src/aio/controlled.rs` 的 `soap_tests` 覆盖实体解码、重复参数、Fault code、非单一 action、
+未命名 action、超长与超深消息。本次未执行任何命令，运行验证由父代理负责；不能据本段声称已跑通。

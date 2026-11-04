@@ -20,7 +20,7 @@ use crate::PortMappingProtocol;
 
 const MAX_XML_DEPTH: usize = 64;
 
-fn parse_limited_xml<R: io::Read>(resp: R) -> Result<Element, SearchError> {
+pub(crate) fn parse_limited_xml<R: io::Read>(resp: R) -> Result<Element, SearchError> {
     let mut body = Vec::new();
     resp.take(MAX_RESPONSE_BYTES as u64 + 1).read_to_end(&mut body)?;
     if body.len() > MAX_RESPONSE_BYTES || !xml_depth_ok(&body) {

@@ -1,26 +1,41 @@
 //! Prepared Native UDP transport. The Node scope and fixture gates remain closed.
-use super::{MemberFence, Policy, Request, Response, Token, UpnpRequestView};
+use super::{
+    MAX_DESCRIPTION, MemberFence, Policy, Request, Response, Token, UPNP_LEASE_SECS,
+    UpnpRequestView,
+};
 use crate::permit::HostPermit;
 use mesh_core::native::{ConnectionLease, MappingProtocol, Protocol as Transport};
 use portmapper::controlled::{
-    self, HttpRequest, InspectError, IoFuture, NatPmpRequestView, NatPmpResponseView,
-    PcpRequestView, PcpResponseView, Protocol, Purpose, http_with_io,
+    self, HttpRequest, InspectError, IoFuture, Method, NatPmpRequestView, NatPmpResponseView,
+    PcpRequestView, PcpResponseView, Protocol, Purpose, SoapMessage, http_with_io,
 };
 use portmapper::{BindingState, Config, GatewayBinding};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 /// One IGD HTTP exchange must finish inside the same order of magnitude as a mapping attempt.
 const HTTP_TIMEOUT_SECS: u64 = 5;
+/// One cleanup request stays inside the SDK's whole-release budget.
+const UPNP_CLEANUP_SECS: u64 = 2;
+/// Same-scope ownership proof freshness: a gate for grant and delete, not the ownership window.
+const UPNP_PROOF_TTL: Duration = Duration::from_secs(5);
+/// Minted-attempt registry capacity; exhaustion delays minting and heals on every prune.
+const HTTP_SCOPE_CAP: usize = 32;
+/// Parsed SOAP faults that refuse this attempt instead of leaving its result unknown.
+const SOAP_REFUSALS: [u16; 6] = [605, 606, 718, 724, 725, 728];
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 fn deny(message: &'static str) -> io::Error {
@@ -119,15 +134,253 @@ fn ssdp_multicast(socket: &UdpSocket, source: Ipv4Addr) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads one SOAP argument out of an IGD request body. The factory only needs the two ports that
-/// name the mapping; everything else about the action is the client library's business.
-fn soap_port(body: &[u8], tag: &str) -> Option<u16> {
-    let text = std::str::from_utf8(body).ok()?;
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = text.find(&open)? + open.len();
-    let end = text[start..].find(&close)? + start;
-    text[start..end].trim().parse().ok()
+/// One attempt's own Add facts; the proof target of a first creation.
+#[derive(Clone, Debug)]
+struct MapFacts {
+    internal_port: u16,
+    requested: Option<u16>,
+    description: String,
+}
+
+/// The gateway entry a scan must reproduce before this host grants or deletes a mapping.
+#[derive(Clone, Debug)]
+struct Expect {
+    description: String,
+    internal_port: u16,
+    internal_client: Ipv4Addr,
+    external: u16,
+}
+
+/// Wire facts of one host-minted mapping scope. A tombstone before the Add carries no record.
+#[derive(Clone, Debug)]
+struct HttpAttempt {
+    minted: Instant,
+    expect: Option<Expect>,
+    external_ip: Option<Ipv4Addr>,
+    map: Option<MapFacts>,
+    /// Granted port and the moment its Add response was processed.
+    granted: Option<(u16, Instant)>,
+    /// A same-scope scan proved this external port at this instant.
+    proof: Option<(u16, Instant)>,
+}
+
+/// The tuple a scan has to reproduce, decoded from the host's own facts.
+struct Owned<'a> {
+    description: &'a str,
+    internal_port: u16,
+    internal_client: Ipv4Addr,
+    external: u16,
+}
+
+/// The decoded fields of one `GetGenericPortMappingEntry` reply.
+struct Entry {
+    remote_host: String,
+    external: u16,
+    protocol: String,
+    internal_port: u16,
+    internal_client: String,
+    enabled: bool,
+    description: String,
+}
+
+/// The Add tuple this host accepts; anything else is a refusal, not a mapping request.
+struct AddFacts {
+    internal_port: u16,
+    requested: Option<u16>,
+    description: String,
+}
+
+impl HttpAttempt {
+    fn expected_external(&self) -> Option<u16> {
+        self.granted
+            .map(|(port, _)| port)
+            .or_else(|| self.expect.as_ref().map(|expect| expect.external))
+    }
+
+    /// The facts a scan must reproduce: the copied anchor, or this attempt's own Add body.
+    fn ownership(&self, mesh: Ipv4Addr) -> Option<Owned<'_>> {
+        let external = self.expected_external()?;
+        if let Some(expect) = self.expect.as_ref() {
+            return Some(Owned {
+                description: &expect.description,
+                internal_port: expect.internal_port,
+                internal_client: expect.internal_client,
+                external,
+            });
+        }
+        let map = self.map.as_ref()?;
+        Some(Owned {
+            description: &map.description,
+            internal_port: map.internal_port,
+            internal_client: mesh,
+            external,
+        })
+    }
+
+    /// Whether a same-scope scan of exactly this port is fresh enough for a grant or delete gate.
+    fn fresh_proof(&self, external: u16, now: Instant) -> bool {
+        self.proof.is_some_and(|(port, at)| {
+            port == external
+                && now
+                    .checked_duration_since(at)
+                    .is_some_and(|age| age <= UPNP_PROOF_TTL)
+        })
+    }
+
+    /// Writes a proof only when the scanned entry is exactly the owned tuple.
+    fn observe(&mut self, entry: &Entry, mesh: Ipv4Addr, now: Instant) {
+        let Some(owned) = self.ownership(mesh) else {
+            return;
+        };
+        if entry.protocol != "UDP"
+            || entry.internal_port != owned.internal_port
+            || entry.internal_client != owned.internal_client.to_string()
+            || !entry.enabled
+            || !entry.remote_host.is_empty()
+            || entry.description != owned.description
+            || entry.external != owned.external
+        {
+            return;
+        }
+        self.proof = Some((entry.external, now));
+    }
+}
+
+fn text<'a>(message: &'a SoapMessage, name: &str) -> Option<&'a str> {
+    message.field(name).ok().flatten()
+}
+
+// Every field below comes from decoded XML text; a repeated argument makes the value unusable.
+fn entry(message: &SoapMessage) -> Option<Entry> {
+    let number = |name: &str| text(message, name)?.trim().parse::<u16>().ok();
+    let enabled = match text(message, "NewEnabled")?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    Some(Entry {
+        remote_host: text(message, "NewRemoteHost")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        external: number("NewExternalPort")?,
+        protocol: text(message, "NewProtocol")?.trim().to_owned(),
+        internal_port: number("NewInternalPort")?,
+        internal_client: text(message, "NewInternalClient")?.trim().to_owned(),
+        enabled,
+        description: text(message, "NewPortMappingDescription")
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+fn add_facts(message: &SoapMessage, mesh: SocketAddrV4) -> Option<AddFacts> {
+    let field = |name: &str| text(message, name).map(str::trim);
+    let internal_port = field("NewInternalPort")?.parse::<u16>().ok()?;
+    let internal_client = field("NewInternalClient")?.parse::<Ipv4Addr>().ok()?;
+    let lease = field("NewLeaseDuration")?.parse::<u32>().ok()?;
+    let description = field("NewPortMappingDescription")?;
+    let requested = match text(message, "NewExternalPort") {
+        Some(value) => Some(value.trim().parse::<u16>().ok()?),
+        None => None,
+    };
+    if internal_port != mesh.port()
+        || internal_client != *mesh.ip()
+        || field("NewProtocol")? != "UDP"
+        // The controlled profile requests one fixed lease; a shorter one would let the host claim
+        // ownership after the gateway's own entry is gone, so anything but 60s is refused.
+        || lease != UPNP_LEASE_SECS
+        || description.is_empty()
+        || description.len() > MAX_DESCRIPTION
+        || requested == Some(0)
+    {
+        return None;
+    }
+    Some(AddFacts {
+        internal_port,
+        requested,
+        description: description.to_owned(),
+    })
+}
+
+/// One scan request names exactly one entry index.
+fn scan_index(message: &SoapMessage) -> bool {
+    text(message, "NewPortMappingIndex").is_some_and(|value| value.trim().parse::<u16>().is_ok())
+}
+
+/// The checked delete tuple: UDP, a nonzero port, and an empty remote host when one appears.
+fn delete_tuple(message: &SoapMessage) -> Option<u16> {
+    if text(message, "NewProtocol")?.trim() != "UDP"
+        || text(message, "NewRemoteHost").is_some_and(|host| !host.trim().is_empty())
+    {
+        return None;
+    }
+    text(message, "NewExternalPort")?
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+}
+
+/// The action name after the `#` of the `Soapaction` header, as the SDK writes it.
+fn action_header(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|header| header.0.eq_ignore_ascii_case("soapaction"))
+        .map(|(_, value)| {
+            value
+                .trim()
+                .trim_matches('"')
+                .rsplit('#')
+                .next()
+                .unwrap_or("")
+        })
+}
+
+/// A tombstone may be minted only while the registry has room; prune restores room over time.
+fn scope_room(minted: usize) -> bool {
+    minted < HTTP_SCOPE_CAP
+}
+
+/// One absolute deadline covering the connect and every byte of one exchange.
+fn http_deadline(
+    now: Instant,
+    purpose: Purpose,
+    budget: Duration,
+    fence: Option<MemberFence>,
+) -> Option<Instant> {
+    let limit = match purpose {
+        Purpose::Live => Duration::from_secs(HTTP_TIMEOUT_SECS),
+        Purpose::Cleanup { .. } => Duration::from_secs(UPNP_CLEANUP_SECS),
+    };
+    let mut deadline = now.checked_add(limit.min(budget))?;
+    if purpose == Purpose::Live {
+        let fence = fence?;
+        deadline = deadline.min(fence.deadline);
+        if let Some(m8) = fence.m8_deadline {
+            deadline = deadline.min(m8);
+        }
+    }
+    Some(deadline)
+}
+
+/// What one checked request may change once its response arrives.
+#[derive(Clone, Copy)]
+enum HttpPlan {
+    /// Device description or SCPD: no scope, no record, no action.
+    Discovery,
+    Address {
+        scope: u64,
+    },
+    Scan {
+        scope: u64,
+    },
+    Add {
+        scope: u64,
+    },
+    Delete {
+        scope: u64,
+    },
 }
 
 fn check_scope(purpose: Purpose, scope: Option<u64>) -> io::Result<()> {
@@ -231,8 +484,11 @@ struct State {
     member: MemberFence,
     allowed: bool,
     binding: Option<watch::Receiver<BindingState>>,
+    /// One allocator for datagram sockets and HTTP mapping scopes: a shared number would put two
+    /// protocols' records on one `Record.token.socket` key.
     socket_serial: u64,
     operation_serial: u64,
+    http_scopes: BTreeMap<u64, HttpAttempt>,
 }
 impl State {
     fn owns_fact(&self, fact: Visible, now: Instant) -> bool {
@@ -258,7 +514,9 @@ impl State {
                     && record.external == Some(fact.external.port())
                     && matches!(
                         (record.request, fact.protocol),
-                        (Request::Pcp(_), Protocol::Pcp) | (Request::Pmp(_), Protocol::NatPmp)
+                        (Request::Pcp(_), Protocol::Pcp)
+                            | (Request::Pmp(_), Protocol::NatPmp)
+                            | (Request::Upnp(_), Protocol::UpnpSsdp)
                     )
             })
     }
@@ -299,6 +557,111 @@ impl State {
                 Err(deny("NATIVE_MAPPING_SERIAL_EXHAUSTED"))
             }
         }
+    }
+    /// Mints the private label of one mapping attempt from the same allocator the datagram
+    /// sockets use, so an HTTP scope and a UDP socket number can never collide.
+    fn mint(&mut self) -> io::Result<u64> {
+        self.serial(true)
+    }
+
+    /// Drops expired attempt facts and their records; a minted tombstone lives one lease window.
+    fn prune(&mut self, now: Instant) {
+        let window = Duration::from_secs(u64::from(UPNP_LEASE_SECS));
+        let expired = self
+            .http_scopes
+            .iter()
+            .filter_map(|(scope, attempt)| {
+                // Only this attempt's own UPnP record can extend its window; another protocol's
+                // record on the same number says nothing about this attempt.
+                let record = self.policy.records.iter().find(|record| {
+                    matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope
+                });
+                let deadline = match record {
+                    Some(record) => record.expires.max(attempt.minted + window),
+                    None => attempt.minted + window,
+                };
+                (now >= deadline).then_some(*scope)
+            })
+            .collect::<Vec<_>>();
+        for scope in expired {
+            self.http_scopes.remove(&scope);
+            // Only this attempt's UPnP record goes with it; another protocol never shared the
+            // number and must never lose its cleanup right to an HTTP scope expiry.
+            self.policy.records.retain(|record| {
+                !(matches!(record.request, Request::Upnp(_)) && record.token.socket == scope)
+            });
+        }
+        self.policy.prune(now);
+    }
+
+    /// A confirmed record on `external` plus the attempt facts a scan must reproduce.
+    ///
+    /// The search deliberately ignores `Policy::epoch`: every re-authorization advances it while
+    /// the records stay, so requiring the current epoch would leave a renewal without an anchor.
+    /// An anchor grants no publication, cleanup, Observation or deadline.
+    fn anchor(&self, external: u16, now: Instant) -> Option<Expect> {
+        let binding = self.policy.binding?;
+        let record = self.policy.records.iter().find(|record| {
+            record.token.binding == binding
+                && record.external == Some(external)
+                && !record.superseded
+                && !record.publication_withdrawn
+                && now < record.expires
+                && matches!(
+                    record.request,
+                    Request::Upnp(UpnpRequestView::Map { internal_port, .. })
+                        if internal_port == self.policy.mesh_port
+                )
+        })?;
+        let map = self.http_scopes.get(&record.token.socket)?.map.as_ref()?;
+        Some(Expect {
+            description: map.description.clone(),
+            internal_port: map.internal_port,
+            internal_client: self.policy.mesh_ip,
+            external,
+        })
+    }
+    /// Publishes a granted UPnP fact only after a fresh same-scope proof and the live revalidation.
+    ///
+    /// The 5s proof is a gate for this decision, not a condition that has to hold for the whole
+    /// ownership window: the published fact lives until `record.expires`.
+    fn publish(&mut self, scope: u64, purpose: Purpose, now: Instant) {
+        if purpose != Purpose::Live {
+            return;
+        }
+        let Some(attempt) = self.http_scopes.get(&scope) else {
+            return;
+        };
+        let Some((granted, recorded)) = attempt.granted else {
+            return;
+        };
+        let (Some(external_ip), Some(proof)) = (attempt.external_ip, attempt.proof) else {
+            return;
+        };
+        // The proof must be fresh and later than the Add response it now confirms.
+        if !attempt.fresh_proof(granted, now) || proof.1 < recorded {
+            return;
+        }
+        if !self.policy.upnp_grant(scope, granted, now) {
+            return;
+        }
+        let Some(token) = self
+            .policy
+            .records
+            .iter()
+            .find(|record| record.token.socket == scope && record.external == Some(granted))
+            .map(|record| record.token)
+        else {
+            return;
+        };
+        self.show(
+            Visible {
+                token,
+                protocol: Protocol::UpnpSsdp,
+                external: SocketAddrV4::new(external_ip, granted),
+            },
+            now,
+        );
     }
 }
 
@@ -402,6 +765,59 @@ impl Inner {
         }
         Ok(())
     }
+
+    /// Establishes the descriptor flags this attempt is verified against before it is used, so the
+    /// later readback checks the host's own invariant instead of a library default.
+    fn describe(&self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: F_GETFL/F_SETFL/F_SETFD take no pointer arguments and fd is owned.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Revalidates the TCP attempt boundary: permit, namespace, exact target, device, descriptor
+    /// flags and the declared mesh address. The observer carries the `HostPermit` namespace
+    /// verdict, and the actual TCP descriptor is compared against it by kernel cookie.
+    fn http_boundary(&self, fd: RawFd, local: SocketAddr, target: SocketAddr) -> io::Result<()> {
+        self.observed_mesh()?;
+        // `observed_mesh` just proved this observer socket's namespace through `HostPermit`. The
+        // actual TCP descriptor is compared with it and with a fresh socket, so a foreign or
+        // unobservable descriptor cannot inherit that verdict.
+        // SAFETY: fd is the live descriptor owned by the caller's socket for this call.
+        if let Err(error) = super::super::check_socket_namespace_fd(&self.observer, unsafe {
+            BorrowedFd::borrow_raw(fd)
+        }) {
+            self.permit.close();
+            return Err(core_error(error));
+        }
+        self.permit
+            .core()
+            .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
+            .map_err(core_error)?;
+        // SAFETY: F_GETFL/F_GETFD inspect the live owned FD and have no pointer arguments.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let descriptor = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if local.ip() != std::net::IpAddr::V4(*self.mesh.ip())
+            || local.port() == 0
+            || flags < 0
+            || flags & libc::O_NONBLOCK == 0
+            || descriptor < 0
+            || descriptor & libc::FD_CLOEXEC == 0
+        {
+            self.permit.close();
+            return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
+        }
+        if let Err(error) = super::super::check_device(fd, &self.device, self.interface) {
+            self.permit.close();
+            return Err(core_error(error));
+        }
+        Ok(())
+    }
 }
 
 /// Non-owning reader of one exact, already confirmed mapping fact.
@@ -452,6 +868,136 @@ impl fmt::Debug for MappingFence {
     }
 }
 
+/// One bounded, budgeted HTTP/1 stream. Every read and write revalidates the same attempt
+/// boundary the connect used, so a swapped descriptor, device or peer ends the exchange.
+struct HttpStream {
+    inner: Arc<Inner>,
+    stream: tokio::net::TcpStream,
+    target: SocketAddr,
+}
+
+impl HttpStream {
+    fn check(&self) -> io::Result<()> {
+        self.inner.http_boundary(
+            self.stream.as_raw_fd(),
+            self.stream.local_addr()?,
+            self.target,
+        )?;
+        if self.stream.peer_addr()? != self.target {
+            self.inner.permit.close();
+            return Err(deny("NATIVE_MAPPING_PEER_CHANGED"));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncRead for HttpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            std::task::ready!(this.stream.poll_read_ready(cx))?;
+            this.check()?;
+            match this.stream.try_read(buffer.initialize_unfilled()) {
+                Ok(read) => {
+                    if let Err(error) = this.inner.permit.core().charge_bytes(read) {
+                        // The bytes are already consumed; terminate instead of retrying uncharged.
+                        this.inner.permit.close();
+                        return Poll::Ready(Err(core_error(error)));
+                    }
+                    buffer.advance(read);
+                    return Poll::Ready(Ok(()));
+                }
+                // tokio's `try_read` goes through `registration().try_io`, which clears every
+                // readiness bit it observed when the syscall returns `WouldBlock`; the next
+                // `poll_read_ready` therefore waits instead of spinning. (`AsyncFd::try_io` needs a
+                // manual `clear_ready`; this type never uses `AsyncFd`.)
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for HttpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        loop {
+            std::task::ready!(this.stream.poll_write_ready(cx))?;
+            this.check()?;
+            // Reserve the whole attempt before the single nonblocking syscall; the shared lock is
+            // held across it, so nothing inside this closure may re-enter the permit.
+            let result = this
+                .inner
+                .permit
+                .core()
+                .with_write_budget(bytes.len(), || this.stream.try_write(bytes));
+            match result {
+                Ok(Ok(written)) => return Poll::Ready(Ok(written)),
+                // Same contract as the read side: `try_write` clears the observed readiness on
+                // `WouldBlock`, so re-polling readiness is a real wait, not a busy loop.
+                Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Ok(Err(error)) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    this.inner.permit.close();
+                    return Poll::Ready(Err(core_error(error)));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check()?;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
+    }
+}
+
+/// A post-connect attempt that has not produced a decisive response yet. Dropping it (timeout,
+/// IO error, cancelled future) keeps the record as `Attempted`, or removes it before any send.
+struct AttemptGuard<'a> {
+    inner: &'a Inner,
+    scope: Option<u64>,
+    settled: bool,
+}
+
+impl<'a> AttemptGuard<'a> {
+    fn new(inner: &'a Inner, scope: Option<u64>) -> Self {
+        Self {
+            inner,
+            scope,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        // A cancelled or failed exchange keeps the record as `Attempted`, or removes it before any
+        // send; `settled` marks the paths that already decided the record's fate.
+        if let (Some(scope), false) = (self.scope, self.settled)
+            && let Ok(mut state) = self.inner.state()
+        {
+            state.policy.upnp_abandon(scope, Instant::now());
+        }
+    }
+}
+
 /// Private prepared adapter, not an independent permission or a public construction API.
 pub(crate) struct Factory {
     inner: Arc<Inner>,
@@ -471,7 +1017,8 @@ impl Factory {
         let protocol = match protocol? {
             portmapper::MappingProtocol::Pcp => Protocol::Pcp,
             portmapper::MappingProtocol::NatPmp => Protocol::NatPmp,
-            portmapper::MappingProtocol::Upnp => return None,
+            // UPnP facts borrow the SSDP variant: a search itself never publishes anything.
+            portmapper::MappingProtocol::Upnp => Protocol::UpnpSsdp,
         };
         let mut state = self.inner.state().ok()?;
         let fact = state.visible?;
@@ -546,6 +1093,7 @@ impl Factory {
                     binding: None,
                     socket_serial: 0,
                     operation_serial: 0,
+                    http_scopes: BTreeMap::new(),
                 }),
             }),
         };
@@ -662,7 +1210,11 @@ impl controlled::Factory for Factory {
         self.inner
             .permit
             .core()
-            .check_mapping_target(protocol_grant, Transport::Udp, self.inner.target_for(protocol))
+            .check_mapping_target(
+                protocol_grant,
+                Transport::Udp,
+                self.inner.target_for(protocol),
+            )
             .map_err(core_error)?;
         let now = Instant::now();
         match purpose {
@@ -757,96 +1309,156 @@ impl controlled::Factory for Factory {
             phase: Mutex::new(Phase::Idle),
         }))
     }
-    /// One IGD HTTP exchange. The datagram path records UDP wire bytes; this path has none, so it
-    /// opens its own record from the SOAP tuple and matches cleanup against it.
+    /// Mints the mapping scope of one UPnP attempt and copies the facts a scan must reproduce.
     ///
-    /// `_scope` is only accepted here: this slice keeps the existing HTTP behavior, so the mapping
-    /// scope is not checked, charged or recorded yet. The full controlled HTTP path (per-action
-    /// checks, budgets, device/namespace pinning, deadline and ownership proof) is the next slice,
-    /// and until then NativeUPnP must not be reported as available.
+    /// `expected_external` is `None` for a first creation and `Some(port)` for a renewal or a
+    /// rebuild on that port. The three results stay distinct: `Ok(Some)` is the only usable scope,
+    /// `Ok(None)` says this factory found no confirmed anchor, and `Err` is a refusal that must
+    /// never be read as "no anchor".
+    fn http_mapping_scope(
+        &self,
+        binding: &GatewayBinding,
+        expected_external: Option<u16>,
+    ) -> io::Result<Option<u64>> {
+        if binding != &self.inner.binding {
+            return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
+        }
+        let now = Instant::now();
+        self.inner.observed_mesh()?;
+        let mut state = self.inner.state()?;
+        state.prune(now);
+        let Some((revision, valid)) = state.binding() else {
+            return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
+        };
+        let member = state.member;
+        // Minting re-checks the current authorization; an anchor never authorizes anything.
+        if !state.allowed
+            || !state.policy.refresh(member, revision, valid, now)
+            || !self.inner.management_current(&mut state)
+        {
+            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+        }
+        if !scope_room(state.http_scopes.len()) {
+            return Err(deny("NATIVE_MAPPING_SCOPE_CAPACITY"));
+        }
+        // Unknown isolation is judged before minting, so a retry storm cannot fill the registry.
+        if expected_external.is_none() && state.policy.upnp_isolated(now) {
+            return Err(deny("NATIVE_MAPPING_UNKNOWN_ISOLATED"));
+        }
+        let expect = match expected_external {
+            None => None,
+            Some(external) => {
+                if external == 0 {
+                    return Err(deny("NATIVE_MAPPING_ANCHOR_DENIED"));
+                }
+                match state.anchor(external, now) {
+                    Some(expect) => Some(expect),
+                    None => return Ok(None),
+                }
+            }
+        };
+        let scope = state.mint()?;
+        state.http_scopes.insert(
+            scope,
+            HttpAttempt {
+                minted: now,
+                expect,
+                external_ip: None,
+                map: None,
+                granted: None,
+                proof: None,
+            },
+        );
+        Ok(Some(scope))
+    }
+
+    /// One IGD HTTP exchange: per-action checks, one control object, one absolute deadline, and an
+    /// ownership proof rebuilt from the actual reply. Dropping the future cancels its I/O, and the
+    /// attempt guard keeps or removes the ledger record.
     fn http<'a>(
         &'a self,
         binding: &'a GatewayBinding,
         purpose: Purpose,
         request: HttpRequest,
-        _scope: Option<u64>,
+        scope: Option<u64>,
     ) -> IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
             if binding != &self.inner.binding {
                 return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
             }
-            self.inner.observed_mesh()?;
+            let target = request.target;
+            let now = Instant::now();
+            let (plan, deadline) = {
+                // The ledger guard must not live across the HTTP await.
+                let mut state = self.inner.state()?;
+                state.prune(now);
+                let scope = match request.method {
+                    // Discovery never belongs to a mapping attempt.
+                    Method::Get => {
+                        if scope.is_some()
+                            || !request.body.is_empty()
+                            || !request.headers.is_empty()
+                        {
+                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                        }
+                        None
+                    }
+                    Method::Post => {
+                        let scope = scope.filter(|scope| *scope != 0 && *scope != u64::MAX);
+                        let Some(scope) = scope else {
+                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                        };
+                        if !state.http_scopes.contains_key(&scope) {
+                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                        }
+                        Some(scope)
+                    }
+                };
+                self.inner.observed_mesh()?;
+                self.inner
+                    .permit
+                    .core()
+                    .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
+                    .map_err(core_error)?;
+                // A live mapping request must still be authorized when it starts; cleanup only
+                // revalidates the transport facts below, because membership may be gone.
+                if purpose == Purpose::Live && scope.is_some() {
+                    let Some((revision, valid)) = state.binding() else {
+                        return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
+                    };
+                    let member = state.member;
+                    if !state.allowed
+                        || !state.policy.refresh(member, revision, valid, now)
+                        || !self.inner.management_current(&mut state)
+                    {
+                        return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                    }
+                }
+                let plan = match scope {
+                    None => HttpPlan::Discovery,
+                    Some(scope) => {
+                        let binding_state = state.binding();
+                        self.plan_http(&mut state, purpose, scope, binding_state, &request, now)?
+                    }
+                };
+                let budget = self.inner.permit.core().remaining().map_err(core_error)?;
+                let deadline = http_deadline(now, purpose, budget, state.policy.fence)
+                    .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
+                (plan, deadline)
+            };
+            // A connect or exchange that never settles must not leave a claimed mapping.
+            let mut attempt = AttemptGuard::new(
+                &self.inner,
+                match plan {
+                    HttpPlan::Add { scope } => Some(scope),
+                    _ => None,
+                },
+            );
             self.inner
                 .permit
                 .core()
-                .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, request.target)
+                .charge_control(1)
                 .map_err(core_error)?;
-            let now = Instant::now();
-            // The guard must not live across the HTTP await.
-            {
-                let mut state = self.inner.state()?;
-                match purpose {
-                    Purpose::Live => {
-                        let Some((revision, valid)) = state.binding() else {
-                            return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
-                        };
-                        let member = state.member;
-                        if !state.allowed
-                            || !state.policy.refresh(member, revision, valid, now)
-                            || !self.inner.management_current(&mut state)
-                        {
-                            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
-                        }
-                        // Only an action that asks for a mapping owns a record; a bare address query
-                        // stays a discovery read.
-                        if let (Some(internal_port), Some(external_port)) = (
-                            soap_port(&request.body, "NewInternalPort"),
-                            soap_port(&request.body, "NewExternalPort"),
-                        ) {
-                            let socket = state.serial(true)?;
-                            let operation = state.serial(true)?;
-                            let current = state.binding();
-                            if state
-                                .policy
-                                .begin(
-                                    socket,
-                                    operation,
-                                    Request::Upnp(UpnpRequestView::Map {
-                                        internal_port,
-                                        external_port,
-                                    }),
-                                    current,
-                                    now,
-                                )
-                                .is_none()
-                            {
-                                return Err(deny("NATIVE_MAPPING_HTTP_DENIED"));
-                            }
-                        }
-                    }
-                    Purpose::Cleanup { .. } => {
-                        let Purpose::Cleanup {
-                            internal_port,
-                            external_port,
-                            ..
-                        } = purpose
-                        else {
-                            unreachable!("matched above");
-                        };
-                        if !state.policy.cleanup_with_scope(
-                            purpose,
-                            Request::Upnp(UpnpRequestView::Map {
-                                internal_port,
-                                external_port,
-                            }),
-                            now,
-                            None,
-                        ) {
-                            return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
-                        }
-                    }
-                }
-            }
             let _connection = self
                 .inner
                 .permit
@@ -854,15 +1466,302 @@ impl controlled::Factory for Factory {
                 .acquire_connection()
                 .map_err(core_error)?;
             let socket = tokio::net::TcpSocket::new_v4()?;
+            self.inner.describe(socket.as_raw_fd())?;
+            super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
+                .map_err(core_error)?;
             socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
-            let stream = socket.connect(request.target).await?;
-            http_with_io(
-                stream,
-                request,
-                tokio::time::Instant::now() + Duration::from_secs(HTTP_TIMEOUT_SECS),
+            let local = socket.local_addr()?;
+            self.inner
+                .http_boundary(socket.as_raw_fd(), local, target)?;
+            // The connect shares the same absolute deadline as every later byte.
+            let stream = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                socket.connect(target),
             )
             .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            if let HttpPlan::Add { scope } = plan {
+                // The mapping may already be written from here on, so its window starts now.
+                let mut state = self.inner.state()?;
+                if !state.policy.upnp_sent(scope, Instant::now()) {
+                    return Err(deny("NATIVE_MAPPING_EXCHANGE_MISSING"));
+                }
+            }
+            let mut stream = HttpStream {
+                inner: self.inner.clone(),
+                stream,
+                target,
+            };
+            let bytes = http_with_io(
+                &mut stream,
+                request,
+                tokio::time::Instant::from_std(deadline),
+            )
+            .await?;
+            // A reply is only a claim until the same socket boundary still holds.
+            stream.check()?;
+            drop(stream);
+            let now = Instant::now();
+            let mut state = self.inner.state()?;
+            state.prune(now);
+            if purpose == Purpose::Live {
+                if !state.allowed || !self.inner.management_current(&mut state) {
+                    return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                }
+                // An Add is only confirmable while its own token is still current.
+                let token = match plan {
+                    HttpPlan::Add { scope } => state
+                        .policy
+                        .records
+                        .iter()
+                        .find(|record| record.token.socket == scope)
+                        .map(|record| record.token),
+                    _ => None,
+                };
+                if let Some(token) = token {
+                    let binding_state = state.binding();
+                    if !state.policy.current(token, binding_state, now) {
+                        return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                    }
+                }
+            } else {
+                // Cleanup revalidates the transport facts only; membership may already be gone.
+                self.inner.observed_mesh()?;
+                self.inner
+                    .permit
+                    .core()
+                    .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
+                    .map_err(core_error)?;
+            }
+            match plan {
+                HttpPlan::Discovery => {}
+                HttpPlan::Address { scope } => {
+                    if let Ok(message) =
+                        controlled::inspect_soap_response(&bytes, "GetExternalIPAddressResponse")
+                    {
+                        let address = message
+                            .field("NewExternalIPAddress")
+                            .ok()
+                            .flatten()
+                            .and_then(|value| value.trim().parse::<Ipv4Addr>().ok())
+                            .filter(|address| unicast(*address));
+                        if let (Some(address), Some(attempt)) =
+                            (address, state.http_scopes.get_mut(&scope))
+                        {
+                            // Only this scope learns the address; the vendor never supplies it.
+                            attempt.external_ip = Some(address);
+                        }
+                    }
+                }
+                HttpPlan::Scan { scope } => {
+                    if let Ok(message) = controlled::inspect_soap_response(
+                        &bytes,
+                        "GetGenericPortMappingEntryResponse",
+                    ) && let Some(seen) = entry(&message)
+                    {
+                        if let Some(attempt) = state.http_scopes.get_mut(&scope) {
+                            attempt.observe(&seen, *self.inner.mesh.ip(), now);
+                        }
+                        state.publish(scope, purpose, now);
+                    }
+                    // 713 (no entry), any other fault, a timeout or an over-budget index stay
+                    // Unknown: nothing is published, deleted or proven.
+                }
+                HttpPlan::Add { scope } => {
+                    let requested = state
+                        .http_scopes
+                        .get(&scope)
+                        .and_then(|attempt| attempt.map.as_ref())
+                        .and_then(|map| map.requested);
+                    let action = match requested {
+                        Some(_) => "AddPortMappingResponse",
+                        None => "AddAnyPortMappingResponse",
+                    };
+                    match controlled::inspect_soap_response(&bytes, action) {
+                        Ok(message) => {
+                            let granted = match requested {
+                                // AddPortMapping maps the port the body named.
+                                Some(port) => Some(port),
+                                // AddAnyPortMapping only grants what it reserved.
+                                None => message
+                                    .field("NewReservedPort")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|value| value.trim().parse::<u16>().ok())
+                                    .filter(|port| *port != 0),
+                            };
+                            if let (Some(port), Some(attempt)) =
+                                (granted, state.http_scopes.get_mut(&scope))
+                            {
+                                // The post-Add scan still has to prove this exact port.
+                                attempt.granted = Some((port, now));
+                            }
+                        }
+                        Err(controlled::SoapError::Fault(code))
+                            if SOAP_REFUSALS.contains(&code) =>
+                        {
+                            // A parsed refusal releases the pending record for a retry.
+                            state.policy.upnp_refuse(scope);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                HttpPlan::Delete { scope } => {
+                    match controlled::inspect_soap_response(&bytes, "DeletePortMappingResponse") {
+                        // 714 is the race where the entry vanished after our own scan proved it.
+                        Ok(_) | Err(controlled::SoapError::Fault(714)) => {
+                            state.policy.upnp_deleted(scope);
+                            state.withdraw_owner(scope);
+                            state.http_scopes.remove(&scope);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            attempt.settle();
+            Ok(bytes)
         })
+    }
+}
+
+impl Factory {
+    /// Checks one SOAP action against the ledger before any byte is charged or sent.
+    fn plan_http(
+        &self,
+        state: &mut State,
+        purpose: Purpose,
+        scope: u64,
+        binding: Option<(u64, bool)>,
+        request: &HttpRequest,
+        now: Instant,
+    ) -> io::Result<HttpPlan> {
+        // The controlled request carries exactly the action header and content type it was built
+        // with; anything else is not the SOAP exchange this host authorized.
+        if request.headers.len() != 2
+            || request
+                .headers
+                .iter()
+                .filter(|header| header.0.eq_ignore_ascii_case("soapaction"))
+                .count()
+                != 1
+            || !request.headers.iter().any(|header| {
+                header.0.eq_ignore_ascii_case("content-type")
+                    && header.1.eq_ignore_ascii_case("text/xml")
+            })
+        {
+            return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
+        }
+        let action =
+            action_header(&request.headers).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+        // The decoded body decides the action; the header cannot name a different one.
+        let body = controlled::inspect_soap_request(&request.body)
+            .map_err(|_| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+        if body.action() != action {
+            return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
+        }
+        let mesh = self.inner.mesh;
+        match purpose {
+            Purpose::Live => match action {
+                "GetExternalIPAddress" => Ok(HttpPlan::Address { scope }),
+                "GetGenericPortMappingEntry" => {
+                    // Every scan entry is one charged request; the index names which entry.
+                    if !scan_index(&body) {
+                        return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
+                    }
+                    Ok(HttpPlan::Scan { scope })
+                }
+                "AddPortMapping" | "AddAnyPortMapping" => {
+                    let facts =
+                        add_facts(&body, mesh).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+                    let requested = match action {
+                        // AddPortMapping must name the port it maps; AddAnyPortMapping may not.
+                        "AddPortMapping" => Some(
+                            facts
+                                .requested
+                                .ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?,
+                        ),
+                        _ => None,
+                    };
+                    let Some(binding_state) = binding else {
+                        return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
+                    };
+                    let operation = state.serial(false)?;
+                    // The Add record reuses the attempt's own token and request view; the live
+                    // policy and the observed binding are re-checked inside `upnp_begin`.
+                    let token = Token {
+                        epoch: state.policy.epoch,
+                        binding: binding_state.0,
+                        socket: scope,
+                        operation,
+                    };
+                    if !state.policy.upnp_begin(
+                        token,
+                        UpnpRequestView::Map {
+                            internal_port: facts.internal_port,
+                            requested,
+                        },
+                        &facts.description,
+                        binding,
+                        now,
+                    ) {
+                        return Err(deny("NATIVE_MAPPING_HTTP_DENIED"));
+                    }
+                    let Some(attempt) = state.http_scopes.get_mut(&scope) else {
+                        return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                    };
+                    attempt.map = Some(MapFacts {
+                        internal_port: facts.internal_port,
+                        requested,
+                        description: facts.description,
+                    });
+                    attempt.granted = None;
+                    // An Add invalidates every proof this scope had: only a later scan may grant.
+                    attempt.proof = None;
+                    Ok(HttpPlan::Add { scope })
+                }
+                _ => Err(deny("NATIVE_MAPPING_ACTION_DENIED")),
+            },
+            Purpose::Cleanup {
+                internal_port,
+                external_port,
+                nonce,
+            } => match action {
+                "GetGenericPortMappingEntry" => {
+                    if !scan_index(&body) {
+                        return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
+                    }
+                    // A cleanup scan proves the owned tuple; it never publishes or grants.
+                    if internal_port != mesh.port()
+                        || nonce.is_some()
+                        || !state.policy.upnp_cleanable(scope, external_port, now)
+                    {
+                        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                    }
+                    Ok(HttpPlan::Scan { scope })
+                }
+                // `Purpose` is only an upper bound of the record; the body names the tuple.
+                "DeletePortMapping" => {
+                    let external =
+                        delete_tuple(&body).ok_or_else(|| deny("NATIVE_MAPPING_CLEANUP_DENIED"))?;
+                    if external != external_port || internal_port != mesh.port() || nonce.is_some()
+                    {
+                        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                    }
+                    if !state.policy.upnp_cleanable(scope, external, now) {
+                        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                    }
+                    // No fresh same-scope proof, no DeletePortMapping.
+                    let Some(attempt) = state.http_scopes.get(&scope) else {
+                        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                    };
+                    if !attempt.fresh_proof(external, now) {
+                        return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                    }
+                    Ok(HttpPlan::Delete { scope })
+                }
+                _ => Err(deny("NATIVE_MAPPING_ACTION_DENIED")),
+            },
+        }
     }
 }
 impl Datagram {
@@ -1523,6 +2422,7 @@ mod tests {
             binding: None,
             socket_serial: u64::MAX - 2,
             operation_serial: 0,
+            http_scopes: std::collections::BTreeMap::new(),
         };
         assert_eq!(state.serial(true).unwrap(), u64::MAX - 1);
         assert!(state.serial(true).is_err());
@@ -1580,6 +2480,7 @@ mod tests {
             binding: Some(reader),
             socket_serial: 0,
             operation_serial: 0,
+            http_scopes: std::collections::BTreeMap::new(),
         };
         let mut request = [0u8; 12];
         request[1] = 1;
@@ -1649,5 +2550,593 @@ mod tests {
             "same tuple with a new scope is not the old fingerprint"
         );
         assert_eq!(gone, gone.clone());
+    }
+
+    fn fence_at(now: Instant) -> MemberFence {
+        MemberFence {
+            revision: 1,
+            deadline: now + Duration::from_secs(60),
+            m8_head: (1, [1; 32]),
+            m8_deadline: Some(now + Duration::from_secs(30)),
+            wall: 1,
+            sampled: now,
+        }
+    }
+
+    fn state_at(now: Instant) -> (State, watch::Sender<BindingState>) {
+        let member = fence_at(now);
+        let (sender, reader) = watch::channel(BindingState {
+            revision: 1,
+            valid: true,
+        });
+        let mut policy = Policy::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+        assert!(policy.refresh(member, 1, true, now));
+        (
+            State {
+                policy,
+                visible: None,
+                member,
+                management_version: 1,
+                management_high_water: 1,
+                allowed: true,
+                binding: Some(reader),
+                socket_serial: 0,
+                operation_serial: 0,
+                http_scopes: std::collections::BTreeMap::new(),
+            },
+            sender,
+        )
+    }
+
+    fn soap(action: &str, fields: &[(&str, &str)]) -> SoapMessage {
+        let arguments = fields
+            .iter()
+            .map(|(name, value)| format!("<{name}>{value}</{name}>"))
+            .collect::<String>();
+        let body = format!(
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:{action} xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{arguments}</u:{action}></s:Body></s:Envelope>"
+        );
+        controlled::inspect_soap_request(body.as_bytes()).unwrap()
+    }
+
+    fn scanned(description: &str) -> Entry {
+        Entry {
+            remote_host: String::new(),
+            external: 49_152,
+            protocol: "UDP".into(),
+            internal_port: 47817,
+            internal_client: "11.0.0.1".into(),
+            enabled: true,
+            description: description.into(),
+        }
+    }
+
+    fn add_attempt(now: Instant) -> HttpAttempt {
+        HttpAttempt {
+            minted: now,
+            expect: None,
+            external_ip: Some(Ipv4Addr::new(203, 0, 113, 7)),
+            map: Some(MapFacts {
+                internal_port: 47817,
+                requested: Some(49_152),
+                description: "pm-0123456789abcdef".into(),
+            }),
+            granted: None,
+            proof: None,
+        }
+    }
+
+    // The attempt's own private token: scope, epoch, observed binding and the Add's operation.
+    fn upnp_token(state: &State, scope: u64, operation: u64) -> Token {
+        Token {
+            epoch: state.policy.epoch,
+            binding: 1,
+            socket: scope,
+            operation,
+        }
+    }
+
+    // One UPnP attempt on the mesh tuple through the binding every case here observes.
+    fn upnp_begin(state: &mut State, scope: u64, requested: Option<u16>, now: Instant) -> bool {
+        let operation = state.serial(false).unwrap();
+        let token = upnp_token(state, scope, operation);
+        state.policy.upnp_begin(
+            token,
+            UpnpRequestView::Map {
+                internal_port: 47817,
+                requested,
+            },
+            "pm-0123456789abcdef",
+            Some((1, true)),
+            now,
+        )
+    }
+
+    // Pure ledger metadata: no HostPermit, Native FD or fixture authorization is constructed.
+    #[test]
+    fn upnp_anchor_ignores_the_epoch_but_requires_the_attempt_facts() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        let scope = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, scope, Some(49_152), now));
+        assert!(state.policy.upnp_sent(scope, now));
+        assert!(state.policy.upnp_grant(scope, 49_152, now));
+        let mut attempt = add_attempt(now);
+        attempt.granted = Some((49_152, now));
+        state.http_scopes.insert(scope, attempt);
+        // A re-authorization advances the epoch; the record and its facts still anchor a renewal.
+        state.policy.revoke();
+        assert!(state.policy.refresh(fence_at(now), 1, true, now));
+        let expect = state
+            .anchor(49_152, now)
+            .expect("a confirmed record anchors");
+        assert_eq!(expect.description, "pm-0123456789abcdef");
+        assert_eq!(expect.internal_port, 47817);
+        assert_eq!(expect.internal_client, Ipv4Addr::new(11, 0, 0, 1));
+        assert_eq!(expect.external, 49_152);
+        assert!(state.anchor(49_153, now).is_none());
+        assert!(
+            state
+                .anchor(
+                    49_152,
+                    now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS))
+                )
+                .is_none(),
+            "an expired record is not an anchor"
+        );
+        // A record without attempt facts cannot be an anchor: no blind preferred port either.
+        state.http_scopes.clear();
+        assert!(state.anchor(49_152, now).is_none());
+        // A superseded record is not an anchor; the tuple now belongs to the newer scope.
+        let (mut state, _sender) = state_at(now);
+        let first = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, first, Some(49_152), now));
+        assert!(state.policy.upnp_sent(first, now));
+        assert!(state.policy.upnp_grant(first, 49_152, now));
+        state.http_scopes.insert(first, add_attempt(now));
+        let second = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, second, Some(49_153), now));
+        assert!(state.policy.upnp_sent(second, now));
+        assert!(state.policy.upnp_grant(second, 49_153, now));
+        assert!(
+            state.anchor(49_152, now).is_none(),
+            "a superseded owner is not an anchor"
+        );
+        assert!(
+            state.anchor(49_153, now).is_none(),
+            "the newer scope has no facts yet"
+        );
+    }
+
+    #[test]
+    fn expired_tombstones_are_reclaimed_and_capacity_heals() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        for _ in 0..HTTP_SCOPE_CAP {
+            let scope = state.mint().unwrap();
+            assert!(
+                scope_room(state.http_scopes.len()),
+                "the registry still has room"
+            );
+            state.http_scopes.insert(scope, add_attempt(now));
+        }
+        assert!(!scope_room(state.http_scopes.len()), "the registry is full");
+        // Nothing is evicted early; the first window reopening is what restores room.
+        state.prune(
+            now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS))
+                - Duration::from_millis(1),
+        );
+        assert!(!scope_room(state.http_scopes.len()));
+        state.prune(now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS)));
+        assert!(state.http_scopes.is_empty() && scope_room(state.http_scopes.len()));
+    }
+
+    #[test]
+    fn http_scopes_and_datagram_sockets_share_one_number_space() {
+        // One allocator for both ID uses, so no interleaving can hand out the same number twice.
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        assert_eq!(state.mint().unwrap(), 1);
+        assert_eq!(state.serial(true).unwrap(), 2);
+        assert_eq!(state.mint().unwrap(), 3);
+        assert_eq!(state.serial(true).unwrap(), 4);
+    }
+
+    // Pure wire views: no HostPermit, Native FD or socket is involved.
+    fn granted_pcp(policy: &mut Policy, now: Instant) -> Token {
+        let mut request = [0u8; 60];
+        request[0] = 2;
+        request[1] = 1;
+        request[4..8].copy_from_slice(&120u32.to_be_bytes());
+        request[18..20].copy_from_slice(&[255, 255]);
+        request[20..24].copy_from_slice(&[11, 0, 0, 1]);
+        request[24..36].fill(7);
+        request[36] = 17;
+        request[40..42].copy_from_slice(&47817u16.to_be_bytes());
+        request[54..56].copy_from_slice(&[255, 255]);
+        let request = Request::Pcp(controlled::pcp_request(&request).unwrap());
+        let binding = Some((1, true));
+        let token = policy.begin(1, 1, request, binding, now).unwrap();
+        assert!(policy.full_sent(token, binding, now));
+        let mut reply = [0u8; 60];
+        reply[0] = 2;
+        reply[1] = 129;
+        reply[4..8].copy_from_slice(&120u32.to_be_bytes());
+        reply[24..36].fill(7);
+        reply[36] = 17;
+        reply[40..42].copy_from_slice(&47817u16.to_be_bytes());
+        reply[42..44].copy_from_slice(&4242u16.to_be_bytes());
+        reply[54..56].copy_from_slice(&[255, 255]);
+        reply[56..60].copy_from_slice(&[203, 0, 113, 7]);
+        let reply = Response::Pcp(controlled::pcp_response(&reply).unwrap());
+        assert!(policy.confirm(token, reply, binding, now));
+        token
+    }
+
+    #[test]
+    fn an_expired_http_scope_never_takes_another_protocol_record() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        let token = granted_pcp(&mut state.policy, now);
+        // The same number holds a minted HTTP tombstone with no UPnP record behind it.
+        state.http_scopes.insert(token.socket, add_attempt(now));
+        let later = now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS));
+        state.prune(later);
+        assert!(state.http_scopes.is_empty(), "the tombstone expired");
+        // The PCP owner keeps its cleanup right across that expiry.
+        assert!(state.policy.cleanup_with_scope(
+            Purpose::Cleanup {
+                internal_port: 47817,
+                external_port: 4242,
+                nonce: Some([7; 12]),
+            },
+            Request::Pcp(PcpRequestView::Map {
+                client_ip: Ipv4Addr::new(11, 0, 0, 1),
+                nonce: [7; 12],
+                internal_port: 47817,
+                suggested_external_port: 0,
+                suggested_external_ip: Ipv4Addr::UNSPECIFIED,
+                lifetime: 0,
+            }),
+            later,
+            Some(token.socket),
+        ));
+    }
+
+    #[test]
+    fn only_a_fresh_post_add_proof_grants_and_publishes() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        let mesh = Ipv4Addr::new(11, 0, 0, 1);
+        let scope = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, scope, Some(49_152), now));
+        assert!(state.policy.upnp_sent(scope, now));
+        // A renewal carries the confirmed anchor copied into `expect`, so its own prescan can
+        // prove the old tuple before this Add goes out.
+        let mut attempt = add_attempt(now);
+        attempt.expect = Some(Expect {
+            description: "pm-0123456789abcdef".into(),
+            internal_port: 47817,
+            internal_client: mesh,
+            external: 49_152,
+        });
+        attempt.observe(&scanned("pm-0123456789abcdef"), mesh, now);
+        assert!(
+            attempt.proof.is_some(),
+            "an anchored prescan proves the old tuple"
+        );
+        state.http_scopes.insert(scope, attempt);
+        // That proof predates the Add response, so it cannot grant.
+        state.publish(scope, Purpose::Live, now);
+        assert!(state.visible.is_none(), "a prescan proof cannot grant");
+        let granted_at = now + Duration::from_secs(1);
+        state.http_scopes.get_mut(&scope).unwrap().granted = Some((49_152, granted_at));
+        state.publish(scope, Purpose::Live, granted_at);
+        assert!(
+            state.visible.is_none(),
+            "the prescan proof predates the Add response"
+        );
+        // The post-Add scan proves it again; now the fact may be published.
+        let proven = granted_at + Duration::from_secs(1);
+        state.http_scopes.get_mut(&scope).unwrap().observe(
+            &scanned("pm-0123456789abcdef"),
+            mesh,
+            proven,
+        );
+        state.publish(scope, Purpose::Live, proven);
+        let fact = state.visible.expect("a proven grant publishes");
+        assert_eq!(fact.token.socket, scope);
+        assert_eq!(fact.protocol, Protocol::UpnpSsdp);
+        assert_eq!(
+            fact.external,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 49_152)
+        );
+        assert!(state.owns_fact(fact, proven));
+        assert!(fact.matches_origin(Some(scope), Protocol::UpnpSsdp, fact.external));
+        // A mismatching scan never becomes a proof.
+        let mut other = add_attempt(now);
+        other.observe(&scanned("someone-else"), mesh, proven);
+        assert!(other.proof.is_none());
+        let mut wrong_tuple = add_attempt(now);
+        let mut foreign = scanned("pm-0123456789abcdef");
+        foreign.remote_host = "198.51.100.1".into();
+        wrong_tuple.observe(&foreign, mesh, proven);
+        assert!(wrong_tuple.proof.is_none());
+        // 5s is a gate, not the ownership window: the record itself lasts one lease.
+        let record = state
+            .policy
+            .records
+            .iter()
+            .find(|record| record.token.socket == scope)
+            .expect("the granted record is still here");
+        assert_eq!(
+            record.expires,
+            now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS))
+        );
+    }
+
+    #[test]
+    fn a_first_creation_grants_only_after_its_own_post_add_scan() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        let mesh = Ipv4Addr::new(11, 0, 0, 1);
+        let scope = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, scope, Some(49_152), now));
+        assert!(state.policy.upnp_sent(scope, now));
+        // With no anchor and no grant the requested port is not an owned tuple, so a scan cannot
+        // turn it into one before the Add response names the reserved port.
+        let mut attempt = add_attempt(now);
+        attempt.observe(&scanned("pm-0123456789abcdef"), mesh, now);
+        assert!(
+            attempt.proof.is_none(),
+            "the requested port cannot stand in for ownership"
+        );
+        state.http_scopes.insert(scope, attempt);
+        state.publish(scope, Purpose::Live, now);
+        assert!(state.visible.is_none());
+        // The Add response names the reserved port; only then may the postscan prove it.
+        let granted_at = now + Duration::from_secs(1);
+        state.http_scopes.get_mut(&scope).unwrap().granted = Some((49_152, granted_at));
+        let proven = granted_at + Duration::from_secs(1);
+        state.http_scopes.get_mut(&scope).unwrap().observe(
+            &scanned("pm-0123456789abcdef"),
+            mesh,
+            proven,
+        );
+        state.publish(scope, Purpose::Live, proven);
+        assert!(
+            state.visible.is_some(),
+            "the post-Add scan grants a proven entry"
+        );
+    }
+
+    #[test]
+    fn a_proof_older_than_five_seconds_grants_nothing() {
+        let now = Instant::now();
+        let (mut state, _sender) = state_at(now);
+        let mesh = Ipv4Addr::new(11, 0, 0, 1);
+        let scope = state.mint().unwrap();
+        assert!(upnp_begin(&mut state, scope, Some(49_152), now));
+        assert!(state.policy.upnp_sent(scope, now));
+        let mut attempt = add_attempt(now);
+        attempt.granted = Some((49_152, now));
+        attempt.observe(&scanned("pm-0123456789abcdef"), mesh, now);
+        state.http_scopes.insert(scope, attempt);
+        // Five seconds is the furthest a proof may travel into the future decision.
+        state.publish(scope, Purpose::Live, now + Duration::from_secs(5));
+        assert!(state.visible.is_some());
+        let (mut state, _sender) = state_at(now);
+        assert!(upnp_begin(&mut state, scope, Some(49_152), now));
+        assert!(state.policy.upnp_sent(scope, now));
+        let mut attempt = add_attempt(now);
+        attempt.granted = Some((49_152, now));
+        attempt.observe(&scanned("pm-0123456789abcdef"), mesh, now);
+        state.http_scopes.insert(scope, attempt);
+        state.publish(scope, Purpose::Live, now + Duration::from_secs(6));
+        assert!(state.visible.is_none(), "a stale proof may not grant");
+        assert!(
+            !state
+                .policy
+                .upnp_cleanable(scope, 49_152, now + Duration::from_secs(6))
+        );
+    }
+
+    #[test]
+    fn add_and_delete_arguments_come_from_decoded_xml_only() {
+        let mesh = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
+        let add = [
+            ("NewProtocol", "UDP"),
+            ("NewInternalClient", "11.0.0.1"),
+            ("NewInternalPort", "47817"),
+            ("NewExternalPort", "49152"),
+            ("NewLeaseDuration", "60"),
+            ("NewPortMappingDescription", "pm-a&amp;b"),
+        ];
+        let facts =
+            add_facts(&soap("AddPortMapping", &add), mesh).expect("the mesh tuple is accepted");
+        assert_eq!(facts.internal_port, 47817);
+        assert_eq!(facts.requested, Some(49_152));
+        assert_eq!(facts.description, "pm-a&b");
+        // The description is compared as decoded text, never as escaped wire bytes.
+        assert_ne!(facts.description, "pm-a&amp;b");
+        let mutate = |name: &str, value: &str| {
+            let mut fields = add.to_vec();
+            fields.iter_mut().find(|entry| entry.0 == name).unwrap().1 = value;
+            soap("AddPortMapping", &fields)
+        };
+        for (name, value) in [
+            ("NewProtocol", "TCP"),
+            ("NewInternalClient", "11.0.0.2"),
+            ("NewInternalPort", "47818"),
+            ("NewExternalPort", "0"),
+            // The controlled profile accepts exactly the 60s lease it accounts for.
+            ("NewLeaseDuration", "0"),
+            ("NewLeaseDuration", "5"),
+            ("NewLeaseDuration", "59"),
+            ("NewLeaseDuration", "61"),
+            ("NewPortMappingDescription", ""),
+        ] {
+            assert!(
+                add_facts(&mutate(name, value), mesh).is_none(),
+                "{name}={value} must be refused"
+            );
+        }
+        let long = "x".repeat(65);
+        assert!(add_facts(&mutate("NewPortMappingDescription", &long), mesh).is_none());
+        let missing = add
+            .iter()
+            .copied()
+            .filter(|entry| entry.0 != "NewPortMappingDescription")
+            .collect::<Vec<_>>();
+        assert!(add_facts(&soap("AddPortMapping", &missing), mesh).is_none());
+        // A repeated argument is ambiguous, so the whole request is refused.
+        let repeated = soap(
+            "AddPortMapping",
+            &[("NewProtocol", "UDP"), ("NewProtocol", "UDP")],
+        );
+        assert!(add_facts(&repeated, mesh).is_none());
+
+        // Deletion reads only the body tuple and never requires the Add-only arguments.
+        let delete = [
+            ("NewExternalPort", "49152"),
+            ("NewProtocol", "UDP"),
+            ("NewRemoteHost", ""),
+        ];
+        assert_eq!(
+            delete_tuple(&soap("DeletePortMapping", &delete)),
+            Some(49_152)
+        );
+        let minimal = [("NewExternalPort", "49152"), ("NewProtocol", "UDP")];
+        assert_eq!(
+            delete_tuple(&soap("DeletePortMapping", &minimal)),
+            Some(49_152)
+        );
+        let remote = [
+            ("NewExternalPort", "49152"),
+            ("NewProtocol", "UDP"),
+            ("NewRemoteHost", "198.51.100.1"),
+        ];
+        assert_eq!(delete_tuple(&soap("DeletePortMapping", &remote)), None);
+        let tcp = [("NewExternalPort", "49152"), ("NewProtocol", "TCP")];
+        assert_eq!(delete_tuple(&soap("DeletePortMapping", &tcp)), None);
+        let zero = [("NewExternalPort", "0"), ("NewProtocol", "UDP")];
+        assert_eq!(delete_tuple(&soap("DeletePortMapping", &zero)), None);
+
+        // A scan names exactly one index; the header action is extracted from the Soapaction form.
+        assert!(scan_index(&soap(
+            "GetGenericPortMappingEntry",
+            &[("NewPortMappingIndex", "0")]
+        )));
+        assert!(!scan_index(&soap("GetGenericPortMappingEntry", &[])));
+        assert!(!scan_index(&soap(
+            "GetGenericPortMappingEntry",
+            &[("NewPortMappingIndex", "many")]
+        )));
+        let headers = [
+            (
+                "Soapaction".to_string(),
+                "\"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"".to_string(),
+            ),
+            ("Content-Type".to_string(), "text/xml".to_string()),
+        ];
+        assert_eq!(action_header(&headers), Some("AddPortMapping"));
+    }
+
+    #[test]
+    fn soap_replies_report_faults_and_refuse_ambiguous_or_oversized_bodies() {
+        let fault = br#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>Invalid Args</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        assert_eq!(
+            controlled::inspect_soap_response(fault, "AddAnyPortMappingResponse"),
+            Err(controlled::SoapError::Fault(718))
+        );
+        let reply = br#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddAnyPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewReservedPort>49152</NewReservedPort></u:AddAnyPortMappingResponse></s:Body></s:Envelope>"#;
+        let message = controlled::inspect_soap_response(reply, "AddAnyPortMappingResponse")
+            .expect("the named action is decoded");
+        assert_eq!(message.action(), "AddAnyPortMappingResponse");
+        assert_eq!(message.field("NewReservedPort").unwrap(), Some("49152"));
+        // Two Body actions, or an action the caller did not name, are refusals.
+        let two = br#"<Envelope><Body><A/><B/></Body></Envelope>"#;
+        assert_eq!(
+            controlled::inspect_soap_request(two),
+            Err(controlled::SoapError::Invalid)
+        );
+        assert_eq!(
+            controlled::inspect_soap_response(reply, "AddPortMappingResponse"),
+            Err(controlled::SoapError::Invalid)
+        );
+        // The shared bounded parser keeps its size limit.
+        let oversized = format!(
+            "<Envelope><Body><A>{}</A></Body></Envelope>",
+            "x".repeat(1024 * 1024)
+        );
+        assert_eq!(
+            controlled::inspect_soap_request(oversized.as_bytes()),
+            Err(controlled::SoapError::Invalid)
+        );
+    }
+
+    #[test]
+    fn http_deadline_is_one_absolute_budget_for_connect_and_every_byte() {
+        let now = Instant::now();
+        let cleanup = Purpose::Cleanup {
+            internal_port: 47817,
+            external_port: 49_152,
+            nonce: None,
+        };
+        // Cleanup ignores both member deadlines and never exceeds its own 2s budget.
+        assert_eq!(
+            http_deadline(now, cleanup, Duration::from_secs(10), None),
+            Some(now + Duration::from_secs(2))
+        );
+        // The permit's remaining lease wins when it is shorter.
+        assert_eq!(
+            http_deadline(now, cleanup, Duration::from_millis(500), None),
+            Some(now + Duration::from_millis(500))
+        );
+        // Live is bounded by 5s, the permit and both member deadlines.
+        assert_eq!(
+            http_deadline(
+                now,
+                Purpose::Live,
+                Duration::from_secs(10),
+                Some(fence_at(now))
+            ),
+            Some(now + Duration::from_secs(5))
+        );
+        let tight = MemberFence {
+            deadline: now + Duration::from_secs(3),
+            m8_deadline: Some(now + Duration::from_secs(2)),
+            ..fence_at(now)
+        };
+        assert_eq!(
+            http_deadline(now, Purpose::Live, Duration::from_secs(10), Some(tight)),
+            Some(now + Duration::from_secs(2))
+        );
+        // Live without a verified member floor has no deadline to offer.
+        assert_eq!(
+            http_deadline(now, Purpose::Live, Duration::from_secs(10), None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_over_budget_exchange_reservation_never_reaches_the_syscall() {
+        let budget = metadata_budget(32, 2);
+        let mut attempted = false;
+        let error = budget
+            .with_write_budget(33, || {
+                attempted = true;
+                Ok(0)
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            mesh_core::Error::Invalid("NATIVE_RATE_LIMIT")
+        ));
+        assert!(!attempted, "the syscall must not run without a reservation");
+        // A read that exceeds the shared budget closes the capability, as the adapter does.
+        assert!(budget.charge_bytes(33).is_err());
+        budget.close();
+        assert!(budget.check().is_err());
     }
 }

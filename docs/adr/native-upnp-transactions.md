@@ -80,8 +80,10 @@ namespace 检查。
 
 - host 独占铸造：
   `Factory::http_mapping_scope(&self, binding: &GatewayBinding, expected_external: Option<u16>) -> io::Result<Option<u64>>`。
-  它校验 binding 一致与 `permit.check()`，按 §4.2 取号并登记进 `State.http_scopes`；不做 I/O、
-  不计字节、不计控制对象。`expected_external` 决定这个 scope 的期望事实从哪里来：
+  它校验 binding 一致与 `permit.check()`，用与 datagram socket 相同的分配器（`serial(true)`）取号并
+  登记进 `State.http_scopes`；不做 I/O、不计字节、不计控制对象。scope 与 UDP socket 号共用一个
+  号段，因此任何协议都不会共用同一个 `Record.token.socket`（§4.2）。`expected_external` 决定这个
+  scope 的期望事实从哪里来：
   - `None`：首次创建。本 scope 没有前置事实，Add 之前不要求扫描命中。
   - `Some(port)`：续期，以及"带 preferred 端口的重建"。host 在**本 `Factory`、同一
     `GatewayBinding`（同网关）、同一 mesh tuple、未 `superseded`、未过期**的已确认记录里找
@@ -109,6 +111,11 @@ namespace 检查。
   fail closed，不降级成无锚点创建。
 - 记录里的 scope 与快照里的 scope 必须相等：`Mapping::mapping_scope()` 返回保存的
   `http_scope`，`Visible::matches_origin(scope == Some(token.socket))` 的比较式不变。
+- 同一个号在两种用途下都不可重复：`serial(true)` 是唯一分配器，`Policy::begin`（datagram）对
+  "已有任意记录占用该号"即拒绝，`upnp_begin` 同样；UPnP 专用的 `upnp_refuse`/`upnp_deleted`/
+  `upnp_cleanable` 与 `State::prune` 在按号查记录时只看 `Request::Upnp(_)`，不会拆走或误删
+  同号的 PCP/NAT-PMP 记录。`State::withdraw_owner` 保留按号撤回全部协议语义，因为它是
+  PCP/PMP 清理路径与 UPnP 删除共用的发布撤回，不因本次收窄而改写 PCP/PMP 行为。
 
 #### 3.2.1 `Ok(None)`、`Err` 与 vendor 的错误映射
 
@@ -215,7 +222,7 @@ Delete { external_port: u16 }
 
 | 入口 | 语义 |
 |---|---|
-| `upnp_begin(scope, operation, internal_port, requested, description, binding, now)` | 建 `Reserved` 记录（`sent_at = None`、`external = None`、`expires = now + UPNP_LEASE_SECS`）；`scope` 必须在本 `Factory` 铸过且当前没有记录；`operation` 必须大于 `last_operation` 且不是 `u64::MAX`，并与 `description`/`requested` 一起留在记录上；`internal_port == mesh_port`；记录的 `epoch` 取此刻的 `policy.epoch`，锚点来自哪一代都不影响。同 tuple 的 `Unknown` 隔离在铸号时已经判过（见下），这里不重复也不新增记录 |
+| `upnp_begin(token, request: UpnpRequestView, description, binding, now)` | 建 `Reserved` 记录（`sent_at = None`、`external = None`、`expires = now + UPNP_LEASE_SECS`）；`token` 由调用方按已观测的 binding 铸造，携带 `socket`（= scope）、`epoch`（= 当前 `policy.epoch`）、`binding` 与 Add 的 `operation`；`request` 携带 `internal_port`/`requested`。入口仍重验 `policy.current`（epoch/live/binding/valid/fence）、`scope` 非 0/非 `u64::MAX` 且当前无记录、`operation` 大于 `last_operation` 且不是 `u64::MAX`，`description` 非空且 ≤ 64 字节、`internal_port == mesh_port`、`requested != Some(0)`。锚点来自哪一代都不影响。同 tuple 的 `Unknown` 隔离在铸号时已经判过（见下），这里不重复也不新增记录 |
 | `upnp_sent(scope, now)` | `connect` 成功之后、写出之前调用：置 `sent_at`，`expires = now + UPNP_LEASE_SECS`（从**最早可能的发送时刻**起算）。已置则不延后、也不重写 |
 | `upnp_refuse(scope)` | 明确拒绝（`718`/`724`/`725`/`728`/`605`/`606` 这类可解析 fault）：移除该 scope 的 `external == None` 记录，保留 `HttpAttempt` 的 `expect`/`proof`/`minted`，允许同 scope 重试（换端口或换 action 形状）；不新增记录、不延长旧记录的期限 |
 | `upnp_grant(scope, external, now)` | 只在同 scope 新鲜证明命中、且该证明晚于 Add 响应被处理之后调用：写 `external`；`expires` **不重新起算**（沿用 `upnp_sent` 的 `sent_at + 租期`，postscan/grant 不得把它延长成"确认时刻 + 60s"）；把同一 internal tuple 的其它记录置 `superseded` |
@@ -301,7 +308,7 @@ host 在 `Factory::http` 里自行解析实际请求/响应，形成**同 scope 
 | 描述、SCPD | `Get`、无 scope、无 body | 无 | 无：不建 scope、不建记录（仍按 §6.1 计 1 个控制对象） | 只解析 URL/SCPD；失败就是失败，不改账本 |
 | `GetExternalIPAddress` | `Post`、scope 必须已铸造 | 无参数 | 只写同 scope 的 `external_ip`；不 `upnp_begin` | 响应必须解析出单播 IPv4，否则不写；`606` 视为未取得地址，记录与 `expect` 不变 |
 | `GetGenericPortMappingEntry` | `Post`、同 scope | `NewPortMappingIndex` | 按 §4.3 与期望事实比对，命中才写 `proof`；不 `upnp_begin`、不改写 Add operation | 713 ⇒ `Free`；其他 fault/超时/索引过预算 ⇒ `Unknown`；两者都不构成证明 |
-| `AddPortMapping` / `AddAnyPortMapping` | `Post`、同 scope | `NewProtocol`=UDP、`NewInternalClient`=mesh ip、`NewInternalPort`=mesh port、`NewLeaseDuration`∈`1..=60`、`NewPortMappingDescription` 存在；`AddPortMapping` 还必须有 `NewExternalPort`，`AddAnyPortMapping` 不要求 | `upnp_begin(scope, 本次 Add 的 operation, …)`；`connect` 成功后 `upnp_sent(scope, now)` | 200：按 §4.1 定授予端口，等 postscan；`718`/`724`/`725`/`728`/`605`/`606`：明确拒绝 ⇒ `upnp_refuse(scope)` 释放 pending，同一 scope 允许换端口/换形状重试；其他 fault、IO 失败、超时、取消：`upnp_abandon` |
+| `AddPortMapping` / `AddAnyPortMapping` | `Post`、同 scope | `NewProtocol`=UDP、`NewInternalClient`=mesh ip、`NewInternalPort`=mesh port、`NewLeaseDuration`=60（exact60，见下条）、`NewPortMappingDescription` 存在；`AddPortMapping` 还必须有 `NewExternalPort`，`AddAnyPortMapping` 不要求 | `upnp_begin(scope, 本次 Add 的 operation, …)`；`connect` 成功后 `upnp_sent(scope, now)` | 200：按 §4.1 定授予端口，等 postscan；`718`/`724`/`725`/`728`/`605`/`606`：明确拒绝 ⇒ `upnp_refuse(scope)` 释放 pending，同一 scope 允许换端口/换形状重试；其他 fault、IO 失败、超时、取消：`upnp_abandon` |
 | `DeletePortMapping` | `Post`、同 scope | body 的 `NewExternalPort`/`NewProtocol`；`NewRemoteHost` **若出现必须为空**（SCPD 未声明时缺失不算失败）；**不**要求 `NewInternalClient`/`NewLeaseDuration` | 先核 `upnp_cleanable(scope, external, now)` 与 5s 内同 scope 证明（§4.3），再发请求 | 200 ⇒ `upnp_deleted`；`714` ⇒ 同（仅限“扫描到 `Ours` 后条目消失”的竞态防御）；其他 fault ⇒ 不移除记录、不派生清理权 |
 
 其余共同规则：
@@ -318,6 +325,10 @@ host 在 `Factory::http` 里自行解析实际请求/响应，形成**同 scope 
   `internal_port` 等于记录的内网端口，`external_port` 等于实际 `NewExternalPort`，`nonce` 为
   `None`，`NewRemoteHost` 若出现必须为空（未声明时不得因缺失判失败）。
 - 每个 `Add*` 与每个扫描请求各计 1 个控制对象（§6.1）；一次请求就是一个控制决策。
+- **exact60 租期 profile**：受控 host 只接受 `NewLeaseDuration` = 60（`UPNP_LEASE_SECS`）。归属
+  窗口固定由最早发送时刻起算 60s（§5、§7），不按请求缩短也不延长；若接受更短的请求租期，
+  host 会在网关条目已被回收后仍声称拥有该端口，因此 59/5/0/61 等一律拒绝该 Add（fail closed，
+  不降级成"按更短窗口记账"）。本 profile 不提供任意租期支持，也不扩大 Core 配额。
 
 ## 5 状态与转移
 
@@ -335,8 +346,8 @@ host 在 `Factory::http` 里自行解析实际请求/响应，形成**同 scope 
   不留任何所有权（`drop` guard 在未 `upnp_sent` 时直接移除）。
 - **可能已写出**：`connect` 成功后不论后续如何，一旦调用 `upnp_sent` 就按"可能已写出"处理——
   超时、IO 错误、future 被 drop、响应不可解析都停在 `Attempted`。期限从**最早可能的发送时刻**
-  起算：`expires = sent_at + 请求租期`（≤60s）；grant、postscan 与响应重验都不得用确认时刻
-  重新延长成"确认 + 60s"。`Attempted` 不发布、不可清理，并在**同 epoch/binding** 内隔离同一
+  起算：`expires = sent_at + 请求租期`（本 profile 恰为 60s，§4.4）；grant、postscan 与响应重验
+  都不得用确认时刻重新延长成"确认 + 60s"。`Attempted` 不发布、不可清理，并在**同 epoch/binding** 内隔离同一
   mesh tuple 的新建（铸号前就已拒绝，§4.2），直到这个有界期限到期。这样服务沿 250ms→2s 的
   重试不会造成重复映射；代价是一次丢响应可能让新映射最长 60s 不可用（fail closed，接受）。
   不设"证明出现即恢复"：隔离期内同 tuple 的新 Add 被拒，新 scope 永远拿不到 map 事实，那个
@@ -440,7 +451,9 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 
 1. `TcpSocket::new_v4()`，`bind(mesh.ip():0)`；
 2. `set_device(fd, device, interface)`，再 `check_device`（名字与 index 都核）；
-3. `check_socket_namespace`、`observed_mesh()`、`mapping_for_mesh(mesh)`；
+3. `observed_mesh()`（`permit.check_socket_namespace` + `mapping_for_mesh`），随后用
+   `native::check_socket_namespace_fd` 把**实际 TCP fd** 的 `SO_NETNS_COOKIE` 与刚证明的
+   observer、以及新建 socket 的锚点三方比对；cookie 只与 cookie 比，不当 namespace inode 用；
 4. `check_mapping_target(Upnp, Tcp, request.target)`（网关同址 + `upnp_http_ports` 之一）；
 5. `O_NONBLOCK` 与 `FD_CLOEXEC` 复核；
 6. `connect(target)` 后核对 `peer_addr() == target`、`local_addr().ip() == mesh.ip()`；
@@ -505,10 +518,11 @@ observation 撤下，所以 UPnP 的实际可见期是 **min(30s Observation, 20
 建出条目、但扫描拿不到 `Ours` 时，host 既不发布也不删除，条目只能等网关自己的租期（我们请求
 60s，但见 §7.3）——这是接受的行为，不是清理成功。
 
-同一个边界还包括参数缺失：host 要求 Add* 的 `NewLeaseDuration` 在 `1..=60`、
+同一个边界还包括参数缺失：host 要求 Add* 的 `NewLeaseDuration` 恰为 60（exact60，§4.4）且
 `NewPortMappingDescription` 存在，而 vendor 的 `format_add_*` 只输出 SCPD 声明过的参数。SCPD
 不声明这两个参数的网关因此无法证明归属，既不能创建也不能续期——fail closed，不降级成
-"不带 description 也算我们的"。
+"不带 description 也算我们的"。声明了租期参数、但网关只接受其它租期的情形同样被 host 拒绝：
+本 profile 不改请求租期。
 
 ### 7.3 网关残留风险
 
@@ -527,8 +541,9 @@ host 的归属窗口到期只表示"我不再声称拥有它、也不再清理�
 | `vendor/portmapper/src/mapping.rs` | `Mapping::Upnp(m) => m.mapping_scope()` |
 | `vendor/portmapper/src/upnp_tests.rs` | 按 60s 租期、10s 半生命、718/724 后同 scope 重试、714 竞态防御、续期不迁移、缺 scope 失败关闭更新；若现有断言写死 7200/1h，一并修正 |
 | `vendor/portmapper/src/lib.rs` | **两处**（§5）：(1) `binding_changed` 在 binding revision 变化时清 `retry_external = None`；(2) `on_mapping_result` 只在结构化 `mapping::Error::Upnp { source: upnp::Error::NoConfirmedAnchor }` 上做代次恢复：`withdraw_mapping()` + `retry_external = None` + `schedule_retry()`，`current_mapping` 为 `Some`/`None` 两种起点都覆盖；其它错误分支不变。其余不改（`request_guard` 仍只挂检查与 factory；scope 在 `upnp.rs` 内分配；`OPERATION_TIMEOUT`/`RELEASE_TIMEOUT` 不变） |
-| `apps/mesh-lab/src/native/mapping.rs` | `UpnpRequestView` 拆成 `Search`/`Map { internal_port, requested }`/`Delete { external_port }`；`UPNP_LEASE_SECS = 60`；`begin` 不再接受 Upnp，新增 §4.2 的 `upnp_begin`/`upnp_sent`/`upnp_refuse`/`upnp_grant`/`upnp_abandon`/`upnp_cleanable`/`upnp_deleted`（记录 `epoch` 取铸造时刻的 `policy.epoch`；含同 epoch/binding 的 `Attempted` 隔离判定）；记录保留 Add 的 operation；`cleanup_with_scope` 删除 Upnp 分支；测试改用新入口 |
-| `apps/mesh-lab/src/native/mapping/transport.rs` | `State` 增 `http_scopes: BTreeMap<u64, HttpAttempt>`（minted、`expect`、external_ip、map facts、granted、proof），`CAP = 32`，在 `http_mapping_scope` 与 `http` 入口 prune；实现 `http_mapping_scope(binding, expected_external)`：**不看 `epoch`** 的锚点查找（§3.2）、铸造入口的独立授权重验（§3.2.2）、`Ok(Some)`/`Ok(None)`/`Err` 三态区分（§3.2.1）、铸号前隔离；重写 `http`：method/scope 检查、按 §4.4 逐 action 校验与分派、`charge_control(1)`、含 connect 的绝对 deadline、`with_write_budget`/`charge_bytes` 的 `AsyncRead`/`AsyncWrite` 适配器、`connect` 成功后 `upnp_sent`、drop guard 的 `upnp_abandon`、响应后重验、postscan 证明驱动的 `show`；`mapping_fence` 接受 `MappingProtocol::Upnp`；`confirmed_fact` 接受 `(Request::Upnp(_), Protocol::UpnpSsdp)` |
+| `apps/mesh-lab/src/native/mapping.rs` | `UpnpRequestView` 拆成 `Search`/`Map { internal_port, requested: Option<u16> }`（删除不建记录，故无 Delete 变体）；`UPNP_LEASE_SECS = 60`；`begin` 不再接受 Upnp，且对"已有任意记录占用该 socket 号"即拒绝（与 HTTP scope 共号段）；新增 §4.2 的 `upnp_begin`/`upnp_sent`/`upnp_refuse`/`upnp_grant`/`upnp_abandon`/`upnp_cleanable`/`upnp_deleted`（记录 `epoch` 取铸造时刻的 `policy.epoch`；含同 epoch/binding 的 `Attempted` 隔离判定；按号查记录的这四个入口只看 `Request::Upnp(_)`）；记录保留 Add 的 operation；`cleanup_with_scope` 删除 Upnp 分支；测试改用新入口 |
+| `apps/mesh-lab/src/native/mapping/transport.rs` | `State` 增 `http_scopes: BTreeMap<u64, HttpAttempt>`（minted、`expect`、external_ip、map facts、granted、proof），`CAP = 32`，在 `http_mapping_scope` 与 `http` 入口 prune；scope 由与 datagram socket 共用的 `serial(true)` 铸造（不引入独立序号），`State::prune` 按号只回收 `Request::Upnp(_)` 记录；实现 `http_mapping_scope(binding, expected_external)`：**不看 `epoch`** 的锚点查找（§3.2）、铸造入口的独立授权重验（§3.2.2）、`Ok(Some)`/`Ok(None)`/`Err` 三态区分（§3.2.1）、铸号前隔离；重写 `http`：method/scope 检查、按 §4.4 逐 action 校验与分派（`Delete` plan 只带 scope）、`charge_control(1)`、含 connect 的绝对 deadline、`with_write_budget`/`charge_bytes` 的 `AsyncRead`/`AsyncWrite` 适配器、`connect` 成功后 `upnp_sent`、drop guard 的 `upnp_abandon`、响应后重验、postscan 证明驱动的 `show`；`http_boundary` 用 `check_socket_namespace_fd` 比对实际 TCP fd；`mapping_fence` 接受 `MappingProtocol::Upnp`；`confirmed_fact` 接受 `(Request::Upnp(_), Protocol::UpnpSsdp)` |
+| `apps/mesh-lab/src/native.rs` | 新增 `namespace_cookie`/`same_namespace`/`check_socket_namespace_fd`：对**实际 socket fd** 读 `SO_NETNS_COOKIE`，与已证明的 observer 及新建 socket 锚点三方比对；失败按 `NATIVE_SOCKET_NAMESPACE` 回 fail closed。只做 FD 事实观测，不新增授权入口；device/local/peer/flags/预算/deadline 检查不变 |
 | `apps/mesh-lab/src/connectivity/mapping.rs` | 仅在 `UNKNOWN_LEASE_TTL_MS` 旁补注释指向本文；逻辑不改 |
 | `apps/mesh-lab/src/connectivity/native_mapping_tests.rs` | IGD fixture 改成可枚举的真实表（index 0 = 我们的条目，越界 713）；同时提供带/不带 `NewExternalPort` 两种 SCPD，`AddAnyPortMapping` 返回实际 `NewReservedPort`；缺条目返回 714；支持按 action 返回 `718`/`724`/`725`/`606` fault；记录每个 action、每请求计数与授予端口；新增 §10 的断言（含 Expired 重建不发 AddAny、无锚点不换端口、无证明不删、CAP 拒绝、§10 的 26–30 的恢复与不恢复分支） |
 | `crates/mesh-core/src/native.rs`、`crates/mesh-core/src/native/mapping.rs` | 不改 |
@@ -721,6 +736,48 @@ host 的归属窗口到期只表示"我不再声称拥有它、也不再清理�
 §2 始终记录基线 `a8d1e574`，不是对这一切片之后当前状态的描述。宿主 `_scope` 仍是占位，
 尚无完整 HTTP 事务校验与所有权，真实映射对象尚未携带 scope；Native UPnP 仍为 PARTIAL。
 本切片没有运行真实网络或改变 DATA ABI。
+
+### 13.1 host 账本与受控 HTTP（审查修订后）
+
+`Policy` 的 UPnP 转移、`transport.rs` 的 `http_scopes`/锚点/逐 action 校验/预算与 deadline
+适配器、`Factory::http` 重写、`native.rs` 的实际 fd namespace 观测均已落地；SOAP 解码复用
+`common::parsing::parse_limited_xml`（限长限深未变）。host 增量经独立审查为 ACCEPT，并按审查
+修订了四项：
+
+1. **号段统一**：`mint()` 直接复用 `serial(true)`，删除独立 scope 序号；`Policy::begin` 对
+   "已有任意记录占用该 socket 号"一律拒绝（不再对已授予记录放行）；`upnp_refuse`/
+   `upnp_deleted`/`upnp_cleanable` 与 `State::prune` 按号只看 `Request::Upnp(_)` 记录；
+   `State::withdraw_owner` 保留全部协议语义（它是 PCP/PMP 清理与 UPnP 删除共用的发布撤回，
+   不因 UPnP 收窄而改变 PCP/PMP 行为）。
+2. **exact60**：Add 的 `NewLeaseDuration` 必须恰为 60（§4.4），59/5/0/61 一律拒绝该 Add；
+   最早发送起算 60s 与 grant/postscan 不延长不变。不提供任意租期支持。
+3. **`HttpPlan::Delete` 只带 `scope`**：删除的元组已在校验阶段核对，plan 不再携带无用字段。
+4. **实际 fd namespace**：`http_boundary` 用 `check_socket_namespace_fd` 读**实际 TCP fd** 的
+   `SO_NETNS_COOKIE`，与已证明的 observer 及新建 socket 锚点三方比对，不再只靠 observer 间接
+   检查；device/local/peer/`O_NONBLOCK`/`FD_CLOEXEC`/预算/绝对 deadline/Cleanup 门均不变。
+
+Readiness 按本地 tokio 1.54.1 源码核证：`TcpStream::try_read`/`try_write` 经
+`registration().try_io`，遇 `WouldBlock` 会 `clear_readiness`（清该事件观察到的 ready 位，保留
+`READ_CLOSED`/`WRITE_CLOSED`），因此 `poll_*_ready` 后的 `continue` 是真实等待。审查提出的
+"不清位导致忙等"不成立：那是 `AsyncFd::try_io` 需手动 `clear_ready` 的语义，而 host 用的是
+`tokio::net::TcpStream`。代码未改，只补了注释。
+
+未验证：本切片未运行编译、测试、Clippy、格式化或真实网关窗口；`vendor/portmapper` 仍未铸
+scope，端到端 UPnP 不存在可用调用路径，Native UPnP 仍为 PARTIAL，不得标 PASS。
+
+### 13.2 验证后修订（clippy 与证明顺序）
+
+- `Policy::upnp_begin` 改为复用已有类型：`upnp_begin(token: Token, request: UpnpRequestView,
+  description, binding, now)`。token 携带 scope/epoch/binding/Add operation，view 携带
+  `internal_port`/`requested`；入口仍用 `policy.current` 重验 epoch/live/binding/valid/fence，
+  并保留号唯一、operation 单调、description 与 tuple 约束。这样不再需要 8 参数，也没有新增
+  lint 专用包装。
+- `AttemptGuard::drop` 与扫描分支改用 edition 2024 let-chain，消除两条 `collapsible_if`；行为
+  不变（drop 仍只在未 settle 时 `upnp_abandon`，扫描仍只在完整解码且命中条目时记证明）。
+- 归属证明测试改正为真实模型：只有续期/带锚点重建（`expect` 已从已确认记录复制）才有 prescan
+  证明；首次创建在 Add 应答之前没有可证明的 tuple，`requested` 端口不能冒充所有权。两者都要求
+  postscan（`proof` 时刻 ≥ Add 应答处理时刻）才可 `upnp_grant`/`show`。
+
 
 ## 14 参考
 

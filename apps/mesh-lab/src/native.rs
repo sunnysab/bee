@@ -16,7 +16,7 @@ use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -82,6 +82,57 @@ fn udp_fd(ipv6: bool) -> io::Result<OwnedFd> {
     }
     // SAFETY: fd is a newly created, uniquely owned descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Kernel network-namespace cookie of one live socket.
+///
+/// This observes an FD fact and authorizes nothing. The value is only ever compared with another
+/// cookie from the same kernel option; it is not a namespace inode and must not be used as one.
+fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
+    let mut value = 0u64;
+    let mut length = size_of::<u64>() as libc::socklen_t;
+    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
+    // sizes, and getsockopt retains neither pointer.
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NETNS_COOKIE,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    require(
+        length as usize == size_of::<u64>() && value != 0,
+        "NATIVE_SOCKET_NAMESPACE",
+    )?;
+    Ok(value)
+}
+
+fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
+    require(
+        actual != 0 && actual == proven && actual == anchor,
+        "NATIVE_SOCKET_NAMESPACE",
+    )
+}
+
+/// Verifies that one actual socket lives in the observer's network namespace.
+///
+/// `observer` must be the socket the mesh observation just verified through
+/// `HostPermit::check_socket_namespace`. Both values are kernel cookies, and a freshly created
+/// socket anchors the comparison to the namespace this call runs in, so an unobservable or
+/// foreign descriptor cannot pass on a same-thread assumption.
+pub(crate) fn check_socket_namespace_fd(
+    observer: &UdpSocket,
+    socket: BorrowedFd<'_>,
+) -> Result<()> {
+    let actual = namespace_cookie(socket)?;
+    let proven = namespace_cookie(observer.as_fd())?;
+    let anchor = namespace_cookie(udp_fd(false)?.as_fd())?;
+    same_namespace(actual, proven, anchor)
 }
 
 fn interface(permit: &HostPermit, local: SocketAddr) -> Result<&Interface> {
@@ -500,6 +551,47 @@ pub(crate) mod socket_test {
 mod tests {
     use super::*;
     use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn namespace_cookies_compare_the_actual_descriptor_with_the_observer() {
+        // Owned loopback kernel metadata only: no HostPermit or Native authorization is used.
+        let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        check_socket_namespace_fd(&observer, client.as_fd()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        check_socket_namespace_fd(&observer, server.as_fd()).unwrap();
+        // The comparison is cookie equality against both the proven observer and the anchor.
+        let value = namespace_cookie(observer.as_fd()).unwrap();
+        assert!(same_namespace(value, value, value).is_ok());
+        assert!(same_namespace(value, value ^ 1, value).is_err());
+        assert!(same_namespace(value, value, value ^ 1).is_err());
+        assert!(same_namespace(0, 0, 0).is_err());
+        // A non-socket descriptor cannot be observed, so it can never be accepted.
+        let file = std::fs::File::open("/proc/thread-self/status").unwrap();
+        assert!(namespace_cookie(file.as_fd()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an owned user namespace with a single UID mapping and CAP_SYS_ADMIN"]
+    fn descriptor_from_another_network_namespace_is_rejected() {
+        let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = udp_fd(false).unwrap();
+        check_socket_namespace_fd(&observer, local.as_fd()).unwrap();
+        std::thread::spawn(move || {
+            // SAFETY: unshare takes only flags; this dedicated thread exits without restoring ns.
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+            let foreign = udp_fd(false).unwrap();
+            assert!(matches!(
+                check_socket_namespace_fd(&observer, foreign.as_fd()),
+                Err(Error::Invalid("NATIVE_SOCKET_NAMESPACE"))
+            ));
+            // The fresh anchor is the running namespace, so even the observer fails there.
+            assert!(check_socket_namespace_fd(&observer, observer.as_fd()).is_err());
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn dynamic_selection_requires_role_and_physical_udp4() {
