@@ -510,6 +510,7 @@ impl crate::aio::controlled::Factory for HttpFactory {
         _: &'a GatewayBinding,
         _: crate::aio::controlled::Purpose,
         request: crate::aio::controlled::HttpRequest,
+        _: Option<u64>,
     ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let stream = tokio::net::TcpStream::connect(request.target).await?;
@@ -577,7 +578,7 @@ async fn controlled_http_cleanup_and_framing_reject_before_callback() {
     };
     for action in ["AddPortMapping", "AddAnyPortMapping", "GetExternalIPAddress"] {
         assert_eq!(
-            super::controlled_request(Some(&binding), &guard, request(action))
+            super::controlled_request(Some(&binding), &guard, request(action), None)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -586,7 +587,7 @@ async fn controlled_http_cleanup_and_framing_reject_before_callback() {
     }
     for action in ["GetGenericPortMappingEntry", "DeletePortMapping"] {
         assert_eq!(
-            super::controlled_request(Some(&binding), &guard, request(action))
+            super::controlled_request(Some(&binding), &guard, request(action), None)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -596,7 +597,7 @@ async fn controlled_http_cleanup_and_framing_reject_before_callback() {
     let mut bad = request("DeletePortMapping");
     bad.headers.push(("Transfer-Encoding".into(), "chunked".into()));
     assert_eq!(
-        super::controlled_request(Some(&binding), &guard, bad)
+        super::controlled_request(Some(&binding), &guard, bad, None)
             .await
             .unwrap_err()
             .kind(),
@@ -605,7 +606,7 @@ async fn controlled_http_cleanup_and_framing_reject_before_callback() {
     let mut bad = request("DeletePortMapping");
     bad.target = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 9));
     assert_eq!(
-        super::controlled_request(Some(&binding), &guard, bad)
+        super::controlled_request(Some(&binding), &guard, bad, None)
             .await
             .unwrap_err()
             .kind(),
@@ -632,6 +633,7 @@ impl crate::aio::controlled::Factory for OversizeFactory {
         _: &'a GatewayBinding,
         _: crate::aio::controlled::Purpose,
         _: crate::aio::controlled::HttpRequest,
+        _: Option<u64>,
     ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
         Box::pin(async { Ok(vec![0; crate::common::options::MAX_RESPONSE_BYTES + 1]) })
     }
@@ -655,7 +657,7 @@ async fn controlled_http_rejects_oversize_and_invalid_framing() {
         body: vec![],
     };
     assert_eq!(
-        super::controlled_request(Some(&binding), &guard, request.clone())
+        super::controlled_request(Some(&binding), &guard, request.clone(), None)
             .await
             .unwrap_err()
             .kind(),
@@ -665,7 +667,7 @@ async fn controlled_http_rejects_oversize_and_invalid_framing() {
         let mut bad = request.clone();
         bad.path_and_query = path.into();
         assert_eq!(
-            super::controlled_request(Some(&binding), &guard, bad)
+            super::controlled_request(Some(&binding), &guard, bad, None)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -680,7 +682,7 @@ async fn controlled_http_rejects_oversize_and_invalid_framing() {
         let mut bad = request.clone();
         bad.headers = headers;
         assert_eq!(
-            super::controlled_request(Some(&binding), &guard, bad)
+            super::controlled_request(Some(&binding), &guard, bad, None)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -864,6 +866,7 @@ impl crate::aio::controlled::Factory for SsdpFactory {
         binding: &'a GatewayBinding,
         purpose: crate::aio::controlled::Purpose,
         request: crate::aio::controlled::HttpRequest,
+        scope: Option<u64>,
     ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
         let count = self.http.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match self.mode {
@@ -872,11 +875,9 @@ impl crate::aio::controlled::Factory for SsdpFactory {
             }
             SsdpMode::HttpUnsupported => Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) }),
             SsdpMode::HttpDenied => Box::pin(async { Err(std::io::ErrorKind::PermissionDenied.into()) }),
-            _ => {
-                Box::pin(
-                    async move { crate::aio::controlled::Factory::http(&HttpFactory, binding, purpose, request).await },
-                )
-            }
+            _ => Box::pin(async move {
+                crate::aio::controlled::Factory::http(&HttpFactory, binding, purpose, request, scope).await
+            }),
         }
     }
 }
@@ -1720,4 +1721,173 @@ fn gateway_bound_sync_search_is_unsupported_without_io() {
 
     let mut buf = [0u8; 64];
     assert!(listener.recv_from(&mut buf).is_err(), "no M-SEARCH may be sent");
+}
+
+/// Records the mapping scope the tokio layer forwards, without opening any socket.
+#[derive(Debug, Default)]
+struct ScopeRecordingFactory(Mutex<Vec<Option<u64>>>);
+
+impl ScopeRecordingFactory {
+    fn scopes(&self) -> Vec<Option<u64>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl crate::aio::controlled::Factory for ScopeRecordingFactory {
+    fn datagram(
+        &self,
+        _binding: &GatewayBinding,
+        _protocol: crate::aio::controlled::Protocol,
+        _purpose: crate::aio::controlled::Purpose,
+    ) -> std::io::Result<Box<dyn crate::aio::controlled::Datagram>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn http<'a>(
+        &'a self,
+        _binding: &'a GatewayBinding,
+        _purpose: crate::aio::controlled::Purpose,
+        _request: crate::aio::controlled::HttpRequest,
+        scope: Option<u64>,
+    ) -> crate::aio::controlled::IoFuture<'a, Vec<u8>> {
+        self.0.lock().unwrap().push(scope);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// A binding for scope plumbing: no socket is ever opened from these checks.
+#[cfg(target_os = "linux")]
+fn loopback_binding() -> GatewayBinding {
+    GatewayBinding {
+        local_addr: Ipv4Addr::LOCALHOST,
+        gateway_addr: Ipv4Addr::LOCALHOST,
+        interface: "lo".into(),
+    }
+}
+
+#[test]
+fn http_scope_missing_for_a_fresh_guard_and_kept_across_clone() {
+    use crate::aio::controlled::Purpose;
+    use crate::aio::RequestGuard;
+
+    let factory = Arc::new(ScopeRecordingFactory::default());
+    assert_eq!(RequestGuard::new(|| Ok(())).http_scope(), None);
+    assert_eq!(
+        RequestGuard::new(|| Ok(()))
+            .with_http_scope(Some(7))
+            .with_http_scope(None)
+            .http_scope(),
+        None
+    );
+
+    let guard = RequestGuard::new(|| Ok(()))
+        .with_io(factory.clone())
+        .with_purpose(Purpose::Cleanup {
+            internal_port: 4000,
+            external_port: 5000,
+            nonce: None,
+        })
+        .with_http_scope(Some(7));
+    let cloned = guard.clone();
+    assert_eq!(cloned.http_scope(), Some(7), "Clone must keep the mapping scope");
+    assert_eq!(cloned.purpose(), guard.purpose(), "Clone must keep the purpose");
+    assert!(cloned.io().is_some(), "Clone must keep the factory");
+    assert!(cloned.check().is_ok(), "Clone must keep the request check");
+    assert!(
+        factory.scopes().is_empty(),
+        "a guard must not reach the factory by itself"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http_scope_post_forwards_the_guard_scope() {
+    use crate::aio::{Provider, RequestGuard};
+
+    let binding = loopback_binding();
+    let factory = Arc::new(ScopeRecordingFactory::default());
+    let guard = RequestGuard::new(|| Ok(()))
+        .with_io(factory.clone())
+        .with_http_scope(Some(11));
+    let url = format!("http://{}/ctl", SocketAddr::from((Ipv4Addr::LOCALHOST, 9)));
+    super::Tokio::send_async_guarded(
+        &url,
+        "\"urn:test#AddPortMapping\"",
+        "body",
+        Some(&binding),
+        Some(&guard),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        factory.scopes(),
+        vec![Some(11)],
+        "a SOAP POST carries the attempt scope"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http_scope_discovery_gets_carry_no_scope() {
+    use crate::aio::RequestGuard;
+
+    let binding = loopback_binding();
+    let factory = Arc::new(ScopeRecordingFactory::default());
+    let guard = RequestGuard::new(|| Ok(()))
+        .with_io(factory.clone())
+        .with_http_scope(Some(11));
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    // Both discovery reads fail on the empty stub body; only the forwarded scope matters here.
+    let _ = super::get_control_urls(&addr, "/rootDesc.xml", &[], Some(&binding), Some(&guard)).await;
+    let _ = super::get_control_schemas(&addr, "/wan.xml", Some(&binding), Some(&guard)).await;
+    assert_eq!(
+        factory.scopes(),
+        vec![None, None],
+        "a description or schema GET never carries a mapping scope"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http_scope_default_factory_scope_and_http_are_unsupported() {
+    use crate::aio::controlled::{Factory, HttpRequest, Method, Purpose};
+
+    let binding = loopback_binding();
+    let factory = RejectControlledFactory::default();
+    for expected_external in [None, Some(8080)] {
+        let error = factory
+            .http_mapping_scope(&binding, expected_external)
+            .expect_err("the default must refuse to mint a scope");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+    let request = HttpRequest {
+        target: SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+        method: Method::Post,
+        path_and_query: "/ctl".into(),
+        headers: vec![],
+        body: vec![],
+    };
+    let error = factory
+        .http(&binding, Purpose::Live, request, Some(11))
+        .await
+        .expect_err("the default must refuse controlled HTTP");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+}
+
+/// A scope without a factory must fail closed, before the default transport sees the URL.
+#[tokio::test]
+async fn http_scope_without_factory_is_rejected_before_fallback() {
+    use crate::aio::{Provider, RequestGuard};
+
+    // Not a URL at all: the default transport would report a request build error here, never
+    // `Unsupported`, so the error below proves the scope check ran before the fallback.
+    let url = "not a usable upnp control url";
+    let guard = RequestGuard::new(|| Ok(())).with_http_scope(Some(11));
+    match super::Tokio::send_async_guarded(url, "action", "body", None, Some(&guard)).await {
+        Err(crate::RequestError::IoError(error)) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(error.to_string(), "a mapping scope requires a controlled HTTP factory");
+        }
+        other => panic!("a scope without a factory must fail closed, got {other:?}"),
+    }
 }

@@ -100,8 +100,16 @@ impl Provider for Tokio {
                     ],
                     body: body.as_bytes().to_vec(),
                 };
-                let bytes = timeout(DEFAULT_REQUEST_TIMEOUT, controlled_request(binding, guard, request)).await??;
+                let bytes = timeout(
+                    DEFAULT_REQUEST_TIMEOUT,
+                    controlled_request(binding, guard, request, guard.http_scope()),
+                )
+                .await??;
                 return Ok(String::from_utf8(bytes)?);
+            }
+            // A scope marks a controlled attempt, so the default transport must not serve it.
+            if guard.http_scope().is_some() {
+                return Err(unsupported("a mapping scope requires a controlled HTTP factory").into());
             }
         }
         Self::send_async_bound(url, action, body, binding).await
@@ -540,6 +548,8 @@ async fn get_control_urls(
                 headers: vec![],
                 body: vec![],
             },
+            // Discovery never belongs to a mapping attempt: keep a future mapping scope off it.
+            None,
         )
         .await
         .map_err(controlled_http_error)?
@@ -598,6 +608,8 @@ async fn get_control_schemas(
                 headers: vec![],
                 body: vec![],
             },
+            // Discovery never belongs to a mapping attempt: keep a future mapping scope off it.
+            None,
         )
         .await
         .map_err(controlled_http_error)?
@@ -656,6 +668,7 @@ async fn controlled_request(
     binding: Option<&GatewayBinding>,
     guard: &super::RequestGuard,
     request: HttpRequest,
+    scope: Option<u64>,
 ) -> std::io::Result<Vec<u8>> {
     let binding = binding.ok_or_else(|| unsupported("controlled HTTP requires a gateway binding"))?;
     binding.validate().map_err(unsupported)?;
@@ -680,7 +693,7 @@ async fn controlled_request(
     let bytes = guard
         .io()
         .ok_or_else(|| unsupported("controlled HTTP requires a factory"))?
-        .http(binding, guard.purpose(), request)
+        .http(binding, guard.purpose(), request, scope)
         .await?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(std::io::Error::new(

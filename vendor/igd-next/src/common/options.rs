@@ -10,6 +10,8 @@ pub struct RequestGuard {
     io: Option<Arc<dyn crate::aio::controlled::Factory>>,
     #[cfg(feature = "aio_tokio")]
     purpose: crate::aio::controlled::Purpose,
+    #[cfg(feature = "aio_tokio")]
+    http_scope: Option<u64>,
 }
 
 impl RequestGuard {
@@ -21,6 +23,8 @@ impl RequestGuard {
             io: None,
             #[cfg(feature = "aio_tokio")]
             purpose: crate::aio::controlled::Purpose::Live,
+            #[cfg(feature = "aio_tokio")]
+            http_scope: None,
         }
     }
 
@@ -53,6 +57,25 @@ impl RequestGuard {
     #[cfg(feature = "aio_tokio")]
     pub fn io(&self) -> Option<&Arc<dyn crate::aio::controlled::Factory>> {
         self.io.as_ref()
+    }
+
+    /// Attaches the host-minted mapping scope of this attempt to its controlled HTTP requests.
+    ///
+    /// The scope only labels which mapping attempt a request belongs to; it grants nothing. The
+    /// host still authorizes every request through the permit, binding, device, namespace and
+    /// deadline checks, and it independently mints the scope it will accept.
+    #[cfg(feature = "aio_tokio")]
+    pub fn with_http_scope(mut self, http_scope: Option<u64>) -> Self {
+        self.http_scope = http_scope;
+        self
+    }
+
+    /// Returns the host-minted mapping scope of this attempt, if any.
+    ///
+    /// This is a returned label, not an authorization capability.
+    #[cfg(feature = "aio_tokio")]
+    pub fn http_scope(&self) -> Option<u64> {
+        self.http_scope
     }
 }
 

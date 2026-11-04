@@ -759,11 +759,17 @@ impl controlled::Factory for Factory {
     }
     /// One IGD HTTP exchange. The datagram path records UDP wire bytes; this path has none, so it
     /// opens its own record from the SOAP tuple and matches cleanup against it.
+    ///
+    /// `_scope` is only accepted here: this slice keeps the existing HTTP behavior, so the mapping
+    /// scope is not checked, charged or recorded yet. The full controlled HTTP path (per-action
+    /// checks, budgets, device/namespace pinning, deadline and ownership proof) is the next slice,
+    /// and until then NativeUPnP must not be reported as available.
     fn http<'a>(
         &'a self,
         binding: &'a GatewayBinding,
         purpose: Purpose,
         request: HttpRequest,
+        _scope: Option<u64>,
     ) -> IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
             if binding != &self.inner.binding {

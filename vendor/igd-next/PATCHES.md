@@ -8,6 +8,29 @@
 
 本目录是 crates.io 上 `igd-next 0.18.0` 的 vendored 副本，包含下述绑定补丁及后续增量。
 
+## 增量：UPnP mapping scope 接线（第一切片）
+
+`RequestGuard` 新增 `http_scope: Option<u64>` 与 `with_http_scope` / `http_scope()`（均 `cfg(aio_tokio)`），
+默认 `None`，`Clone` 保留；`io`、`purpose`、`check` 行为不变。`Factory` 新增
+`http_mapping_scope(&self, binding, expected_external: Option<u16>) -> io::Result<Option<u64>>`，默认
+`Err(Unsupported)`；`Factory::http` 末尾新增 `scope: Option<u64>` 参数，默认实现仍返回 `Unsupported`，
+不静默回退。`controlled_request` 把 `guard.http_scope()` 透传给 factory；描述与 SCPD 两个发现 GET
+显式传 `None`，不把未来映射 scope 带到发现请求上。`send_async_guarded` 在 guard 设了 scope 却没有
+factory 时直接返回 `RequestError::IoError(Unsupported)`，不回落到默认 HTTP 传输；无 scope 且无
+factory 的旧路径不变。Cleanup action 白名单与 HTTP target/请求形状校验
+不变。
+
+边界：scope 只是“哪一个映射尝试”的回传标签，不是授权，也不代表 host 已接受该请求。三态不可混用——
+`Ok(Some)` 才允许受控 POST，`Ok(None)` 仅表示“实现支持 scope 但指定历史锚点不存在”（`expected_external
+= None` 时不得返回），`Err`（含默认 `Unsupported`）不得被读成“没有锚点”。`Factory::http` 自身仍须核验
+permit、binding、设备、namespace、字节与 deadline，本 SDK 不代做。
+
+本切片只做接口与透传：新增纯内存单测覆盖 guard 的 `Clone`/purpose/io/scope、POST 透传 scope、发现 GET
+传 `None`、默认 scope 与默认 HTTP 均为 `Unsupported`，以及有 scope 无 factory 时用非法 URL 证明默认
+fallback 之前即失败（`http_scope_without_factory_is_rejected_before_fallback`）。
+未接入 Native HostPermit，未实现逐 action 校验、计费、设备/namespace 固定、含 connect 的 deadline 与
+归属证明，因此 NativeUPnP 仍不可标为可用；也未证明真实网关的创建、续租或清理。
+
 ## 来源与许可
 
 - 上游：`igd-next 0.18.0`（作者 Darius C、Simon Bernier St-Pierre），

@@ -1,6 +1,6 @@
 # Native UPnP 事务作用域与受控 I/O
 
-状态：**Accepted（设计已采纳，未实施）**。版本：**恢复规则修订**（锚点不要求当前 `epoch`；
+状态：**Accepted（设计已采纳；scope 接线已实施，事务与运行验收未完成）**。版本：**恢复规则修订**（锚点不要求当前 `epoch`；
 `NoConfirmedAnchor` 是显式可恢复的旧代次结束）。基线：`a8d1e574`，本文涉及的 UPnP 实现与该基线
 一致。独立复审已 ACCEPT；父代理按复审条件明确了默认失败关闭、外部 IP 获取和恢复口径。
 本文只定接口与语义，不是实施记录，也不得据以声称任何运行层已跑通或 PASS。本文无未决结构项。
@@ -710,7 +710,19 @@ host 的归属窗口到期只表示"我不再声称拥有它、也不再清理�
 分支、`State` 尚无 `http_scopes`、`serial`、`mapping_fence`/`confirmed_fact`）。未运行任何
 命令，未核验固定文件的 hash。
 
-## 13 参考
+## 13 实施记录
+
+第一切片已经接通 `RequestGuard` → SOAP POST → `Factory::http` 的可选 scope，发现 GET 明确
+不带 scope。默认 scope 工厂失败关闭，已设置 scope 却没有 factory 的 SOAP POST 也在默认
+传输之前拒绝。父代理运行 5 项纯内存测试、无默认 feature/仅 io_sync 编译、相关 Clippy 与格式
+检查全部通过；独立 change review ACCEPT。证据见
+`docs/evidence/connectivity/native-upnp/016-http-scope/`。
+
+§2 始终记录基线 `a8d1e574`，不是对这一切片之后当前状态的描述。宿主 `_scope` 仍是占位，
+尚无完整 HTTP 事务校验与所有权，真实映射对象尚未携带 scope；Native UPnP 仍为 PARTIAL。
+本切片没有运行真实网络或改变 DATA ABI。
+
+## 14 参考
 
 - `docs/adr/native-upnp-slice.md`（历史背景与已落地部分）
 - `docs/evidence/connectivity/native-upnp/README.md`（隔离窗口记录）

@@ -392,6 +392,7 @@ mod controlled_upnp {
             binding: &'a GatewayBinding,
             purpose: Purpose,
             request: HttpRequest,
+            _scope: Option<u64>,
         ) -> IoFuture<'a, Vec<u8>> {
             Box::pin(async move {
                 assert_eq!(binding, &self.binding);

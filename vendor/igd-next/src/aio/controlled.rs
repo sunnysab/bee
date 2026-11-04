@@ -115,12 +115,40 @@ pub trait Factory: std::fmt::Debug + Send + Sync {
         self.datagram(binding, protocol, purpose)
     }
 
+    /// Mint the mapping scope for one mapping attempt, or report why it cannot be minted.
+    ///
+    /// The scope is a host-owned correlation label, not an authorization capability; the
+    /// implementation re-checks the permit, binding, device, namespace and deadline each time a
+    /// scope is used. `expected_external` selects the kind of attempt: `None` is a first creation,
+    /// `Some(port)` is a renewal or a rebuild on that port.
+    ///
+    /// The three results are distinct and must not be collapsed:
+    /// - `Ok(Some(scope))` is the only result that allows a controlled `Post`;
+    /// - `Ok(None)` means this implementation supports scopes but found no confirmed anchor for
+    ///   `expected_external`; an implementation must never return it for `None`;
+    /// - `Err` is a refusal (the default is `Unsupported`) and must not be read as "no anchor".
+    fn http_mapping_scope(
+        &self,
+        _binding: &GatewayBinding,
+        _expected_external: Option<u16>,
+    ) -> io::Result<Option<u64>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "controlled mapping scopes are not supported",
+        ))
+    }
+
     /// Execute one HTTP request without fallback; dropping the future cancels its I/O.
+    ///
+    /// `scope` is the mapping scope this factory minted for the attempt, or `None` for a
+    /// discovery request that belongs to no attempt. The default refuses every request, so a
+    /// factory that cannot enforce `scope` fails closed instead of silently ignoring it.
     fn http<'a>(
         &'a self,
         _binding: &'a GatewayBinding,
         _purpose: Purpose,
         _request: HttpRequest,
+        _scope: Option<u64>,
     ) -> IoFuture<'a, Vec<u8>> {
         Box::pin(async {
             Err(io::Error::new(
