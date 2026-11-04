@@ -1,7 +1,9 @@
 //! Fixed-build native permit loader. This module performs no network I/O.
+#[cfg(feature = "isolated-kernel-fixture")]
+use mesh_core::native::FIXTURE_UPNP_PORTS;
 use mesh_core::native::{
-    Endpoint, FIXTURE_UPNP_PORTS, GatewayMapping, Group, Host, HostBinding, Interface, Limits,
-    Listener, MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
+    Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener,
+    MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
 };
 use mesh_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;

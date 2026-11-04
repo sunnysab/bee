@@ -16,7 +16,9 @@ use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(any(feature = "connectivity-mapping", test))]
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -88,6 +90,7 @@ fn udp_fd(ipv6: bool) -> io::Result<OwnedFd> {
 ///
 /// This observes an FD fact and authorizes nothing. The value is only ever compared with another
 /// cookie from the same kernel option; it is not a namespace inode and must not be used as one.
+#[cfg(any(feature = "connectivity-mapping", test))]
 fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     let mut value = 0u64;
     let mut length = size_of::<u64>() as libc::socklen_t;
@@ -112,6 +115,7 @@ fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     Ok(value)
 }
 
+#[cfg(any(feature = "connectivity-mapping", test))]
 fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
     require(
         actual != 0 && actual == proven && actual == anchor,
@@ -125,6 +129,7 @@ fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
 /// `HostPermit::check_socket_namespace`. Both values are kernel cookies, and a freshly created
 /// socket anchors the comparison to the namespace this call runs in, so an unobservable or
 /// foreign descriptor cannot pass on a same-thread assumption.
+#[cfg(any(feature = "connectivity-mapping", test))]
 pub(crate) fn check_socket_namespace_fd(
     observer: &UdpSocket,
     socket: BorrowedFd<'_>,
