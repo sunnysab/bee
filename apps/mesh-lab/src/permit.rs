@@ -500,12 +500,14 @@ pub(crate) struct FixtureAuthorization {
 fn strict_fixture_mapping(
     mapping: &GatewayMapping,
     public_dht: bool,
-    discovery_peers: bool,
+    _discovery_peers: bool,
 ) -> Result<()> {
+    // The dynamic-peer role is authorized next to a mapping on purpose: the fixture relays a dial
+    // to the mapped tuple, so the publisher has to admit an address the mapping itself produced.
+    // Everything else about a mapping fixture stays fixed.
     mapping.validate_declaration()?;
     require(
         !public_dht
-            && !discovery_peers
             && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
             && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
             && mapping.upnp_http_ports.is_empty()
@@ -1974,8 +1976,12 @@ pub(crate) mod tests {
             upnp_http_ports: Vec::new(),
         };
         assert!(strict_fixture_mapping(&mapping, false, false).is_ok());
+        // The authorized relaxation: a mapping spec may also hold the dynamic-peer role, because
+        // the fixture relays a dial to the mapped tuple and the publisher must admit it.
+        assert!(strict_fixture_mapping(&mapping, false, true).is_ok());
+        // The public role stays refused for any mapping spec.
         assert_eq!(
-            strict_fixture_mapping(&mapping, false, true)
+            strict_fixture_mapping(&mapping, true, true)
                 .err()
                 .unwrap()
                 .to_string(),

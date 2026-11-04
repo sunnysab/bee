@@ -1278,7 +1278,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             mesh: MESH,
             source: SOURCE,
             mapping: true,
-            discovery: false,
+            // The publisher admits the relayed dial as well, which is what the authorized
+            // relaxation of the mapping fixture allows.
+            discovery: true,
             extra: vec![(Host::Work, MESH_B)],
             peer: Some(ids_b[0].public()),
         },
