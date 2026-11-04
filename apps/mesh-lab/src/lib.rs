@@ -2844,9 +2844,21 @@ impl Node {
             (peer, self.id())
         };
         let wall = view.wall_at(now);
-        if view.addresses.owner_at(source, &view.state, wall) != Some(from)
-            || view.addresses.owner_at(destination, &view.state, wall) != Some(to)
-        {
+        let source_owner = view.addresses.owner_at(source, &view.state, wall);
+        let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
+        #[cfg(test)]
+        eprintln!(
+            "mgmt_packet outgoing={outgoing} source={source}->{source_owner:?} \
+             destination={destination}->{destination_owner:?} from={from:?} to={to:?} wall={wall} \
+             member_from={:?} member_to={:?}",
+            view.state
+                .member(&from, wall)
+                .map(|m| (m.relay, m.data, m.expires)),
+            view.state
+                .member(&to, wall)
+                .map(|m| (m.relay, m.data, m.expires))
+        );
+        if source_owner != Some(from) || destination_owner != Some(to) {
             return Err(Error::Invalid("M8_ADDRESS_DENIED"));
         }
         Ok(())
