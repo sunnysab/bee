@@ -2346,6 +2346,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         let (_, now) = clock(started)?;
         if !node_b.is_active(route, now) {
+            eprintln!(
+                "native_isolated_chain stage=path-miss peer_drops={:?} publisher_drops={:?} \
+                 peer_paths={}",
+                node_b.stats.drop_reasons,
+                node.stats.drop_reasons,
+                node_b.paths.path_count()
+            );
             return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
         }
         let packet = crate::experiment::ipv4(b"isolated dht chain data");
