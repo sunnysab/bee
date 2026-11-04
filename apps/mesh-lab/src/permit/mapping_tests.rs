@@ -196,11 +196,17 @@ fn fixture_grant_is_fixed_strict_and_hash_bound() {
             .is_err()
         );
     }
-    for role in ["public_dht", "discovery_peers"] {
-        let mut bad = doc.clone();
-        bad[role] = json!(true);
-        assert!(fixed(&bad).is_err());
-    }
+    // The grant may hand out the dynamic-peer role next to a mapping, because the fixture relays
+    // the dial from the mapped tuple; the public role stays refused.
+    let mut peers = doc.clone();
+    peers["discovery_peers"] = json!(true);
+    assert!(
+        fixed(&peers).is_ok(),
+        "a grant may pair a mapping with the peer role"
+    );
+    let mut public = doc.clone();
+    public["public_dht"] = json!(true);
+    assert!(fixed(&public).is_err());
     let mut upnp = doc.clone();
     upnp["gateway_mapping"]["protocols"] = json!(["pcp", "nat-pmp", "upnp"]);
     upnp["gateway_mapping"]["upnp_http_ports"] = json!([49000]);
