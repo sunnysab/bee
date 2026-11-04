@@ -1,10 +1,10 @@
 //! Prepared Native UDP transport. The Node scope and fixture gates remain closed.
-use super::{MemberFence, Policy, Request, Response, Token};
+use super::{MemberFence, Policy, Request, Response, Token, UpnpRequestView};
 use crate::permit::HostPermit;
 use mesh_core::native::{ConnectionLease, MappingProtocol, Protocol as Transport};
 use portmapper::controlled::{
-    self, InspectError, IoFuture, NatPmpRequestView, NatPmpResponseView, PcpRequestView,
-    PcpResponseView, Protocol, Purpose,
+    self, HttpRequest, InspectError, IoFuture, NatPmpRequestView, NatPmpResponseView,
+    PcpRequestView, PcpResponseView, Protocol, Purpose, http_with_io,
 };
 use portmapper::{BindingState, Config, GatewayBinding};
 use std::ffi::CString;
@@ -17,6 +17,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+
+/// One IGD HTTP exchange must finish inside the same order of magnitude as a mapping attempt.
+const HTTP_TIMEOUT_SECS: u64 = 5;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
 
@@ -71,10 +74,22 @@ fn checked_request(protocol: Protocol, bytes: &[u8]) -> io::Result<Request> {
     match protocol {
         Protocol::Pcp => controlled::pcp_request(bytes).map(Request::Pcp),
         Protocol::NatPmp => controlled::nat_pmp_request(bytes).map(Request::Pmp),
-        Protocol::UpnpSsdp => return Err(io::ErrorKind::Unsupported.into()),
+        // An SSDP search is discovery only: it owns no mapping, so it carries no record.
+        Protocol::UpnpSsdp => return Ok(Request::Upnp(UpnpRequestView::Search)),
     }
     .map_err(|_| deny("NATIVE_MAPPING_WIRE_DENIED"))
 }
+/// Reads one SOAP argument out of an IGD request body. The factory only needs the two ports that
+/// name the mapping; everything else about the action is the client library's business.
+fn soap_port(body: &[u8], tag: &str) -> Option<u16> {
+    let text = std::str::from_utf8(body).ok()?;
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    text[start..end].trim().parse().ok()
+}
+
 fn check_scope(purpose: Purpose, scope: Option<u64>) -> io::Result<()> {
     match (purpose, scope) {
         (Purpose::Live, None) => Ok(()),
@@ -87,7 +102,8 @@ fn mapping_protocol(protocol: Protocol) -> io::Result<MappingProtocol> {
     match protocol {
         Protocol::Pcp => Ok(MappingProtocol::Pcp),
         Protocol::NatPmp => Ok(MappingProtocol::NatPmp),
-        Protocol::UpnpSsdp => Err(io::ErrorKind::Unsupported.into()),
+        // Discovery speaks for the same authorization as the mapper it discovers.
+        Protocol::UpnpSsdp => Ok(MappingProtocol::Upnp),
     }
 }
 fn cleanup_request(protocol: Protocol, purpose: Purpose, ip: Ipv4Addr) -> io::Result<Request> {
@@ -442,14 +458,15 @@ impl Factory {
             || binding.gateway_addr != grant.gateway
             || binding.interface != interface.name
             || !member.current_at(Instant::now())
-            || grant.protocols.contains(&MappingProtocol::Upnp)
         {
             return Err(deny("NATIVE_MAPPING_CONTEXT_DENIED"));
         }
         let config = Config {
             enable_pcp: grant.protocols.contains(&MappingProtocol::Pcp),
             enable_nat_pmp: grant.protocols.contains(&MappingProtocol::NatPmp),
-            enable_upnp: false,
+            // The mapper is enabled only when the authorization names it, and every SSDP/HTTP
+            // exchange still passes through the controlled factory below.
+            enable_upnp: grant.protocols.contains(&MappingProtocol::Upnp),
             protocol: portmapper::Protocol::Udp,
         };
         let device = super::super::device_name(&interface.name).map_err(core_error)?;
@@ -685,6 +702,107 @@ impl controlled::Factory for Factory {
             phase: Mutex::new(Phase::Idle),
         }))
     }
+    /// One IGD HTTP exchange. The datagram path records UDP wire bytes; this path has none, so it
+    /// opens its own record from the SOAP tuple and matches cleanup against it.
+    fn http<'a>(
+        &'a self,
+        binding: &'a GatewayBinding,
+        purpose: Purpose,
+        request: HttpRequest,
+    ) -> IoFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if binding != &self.inner.binding {
+                return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
+            }
+            self.inner.observed_mesh()?;
+            self.inner
+                .permit
+                .core()
+                .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, request.target)
+                .map_err(core_error)?;
+            let now = Instant::now();
+            // The guard must not live across the HTTP await.
+            {
+                let mut state = self.inner.state()?;
+                match purpose {
+                    Purpose::Live => {
+                        let Some((revision, valid)) = state.binding() else {
+                            return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
+                        };
+                        let member = state.member;
+                        if !state.allowed
+                            || !state.policy.refresh(member, revision, valid, now)
+                            || !self.inner.management_current(&mut state)
+                        {
+                            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                        }
+                        // Only an action that asks for a mapping owns a record; a bare address query
+                        // stays a discovery read.
+                        if let (Some(internal_port), Some(external_port)) = (
+                            soap_port(&request.body, "NewInternalPort"),
+                            soap_port(&request.body, "NewExternalPort"),
+                        ) {
+                            let socket = state.serial(true)?;
+                            let operation = state.serial(true)?;
+                            let current = state.binding();
+                            if state
+                                .policy
+                                .begin(
+                                    socket,
+                                    operation,
+                                    Request::Upnp(UpnpRequestView::Map {
+                                        internal_port,
+                                        external_port,
+                                    }),
+                                    current,
+                                    now,
+                                )
+                                .is_none()
+                            {
+                                return Err(deny("NATIVE_MAPPING_HTTP_DENIED"));
+                            }
+                        }
+                    }
+                    Purpose::Cleanup { .. } => {
+                        let Purpose::Cleanup {
+                            internal_port,
+                            external_port,
+                            ..
+                        } = purpose
+                        else {
+                            unreachable!("matched above");
+                        };
+                        if !state.policy.cleanup_with_scope(
+                            purpose,
+                            Request::Upnp(UpnpRequestView::Map {
+                                internal_port,
+                                external_port,
+                            }),
+                            now,
+                            None,
+                        ) {
+                            return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
+                        }
+                    }
+                }
+            }
+            let _connection = self
+                .inner
+                .permit
+                .core()
+                .acquire_connection()
+                .map_err(core_error)?;
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
+            let stream = socket.connect(request.target).await?;
+            http_with_io(
+                stream,
+                request,
+                tokio::time::Instant::now() + Duration::from_secs(HTTP_TIMEOUT_SECS),
+            )
+            .await
+        })
+    }
 }
 impl Datagram {
     fn current(&self, state: &mut State, connected: bool) -> io::Result<()> {
@@ -751,6 +869,9 @@ impl Datagram {
             *phase
         } else {
             match request {
+                Request::Upnp(UpnpRequestView::Search) if self.protocol == Protocol::UpnpSsdp => {
+                    *phase
+                }
                 Request::Pcp(PcpRequestView::Announce { client_ip })
                     if client_ip == *self.inner.mesh.ip()
                         && matches!(*phase, Phase::Idle | Phase::Announce) =>

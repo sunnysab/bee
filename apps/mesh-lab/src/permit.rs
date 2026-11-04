@@ -510,11 +510,23 @@ fn strict_fixture_mapping(
         !public_dht
             && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
             && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
-            && mapping.upnp_http_ports.is_empty()
+            // The fixture may declare the IGD HTTP ports it actually serves, but only the fixed
+            // range on the fixture gateway; anything else stays refused.
             && mapping
-                .protocols
+                .upnp_http_ports
                 .iter()
-                .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp)),
+                .all(|port| (49_152..=49_155).contains(port))
+            && mapping
+                .upnp_http_ports
+                .iter()
+                .enumerate()
+                .all(|(index, port)| !mapping.upnp_http_ports[..index].contains(port))
+            && mapping.protocols.iter().all(|p| {
+                matches!(
+                    p,
+                    MappingProtocol::Pcp | MappingProtocol::NatPmp | MappingProtocol::Upnp
+                )
+            }),
         "FIXTURE_MAPPING_DENIED",
     )
 }
@@ -651,11 +663,15 @@ fn fixture_mapping_ready(
     for candidate in [spec, authority] {
         if let Some(mapping) = &candidate.gateway_mapping {
             require(
-                mapping
-                    .protocols
+                mapping.protocols.iter().all(|p| {
+                    matches!(
+                        p,
+                        MappingProtocol::Pcp | MappingProtocol::NatPmp | MappingProtocol::Upnp
+                    )
+                }) && mapping
+                    .upnp_http_ports
                     .iter()
-                    .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp))
-                    && mapping.upnp_http_ports.is_empty(),
+                    .all(|port| (49_152..=49_155).contains(port)),
                 "NATIVE_FIXTURE_MAPPING_NOT_READY",
             )?;
         }
@@ -1979,6 +1995,23 @@ pub(crate) mod tests {
         // The authorized relaxation: a mapping spec may also hold the dynamic-peer role, because
         // the fixture relays a dial to the mapped tuple and the publisher must admit it.
         assert!(strict_fixture_mapping(&mapping, false, true).is_ok());
+        // The fixture may serve IGD HTTP on its own fixed range, and nowhere else.
+        let mut served = mapping.clone();
+        served.protocols = vec![MappingProtocol::NatPmp, MappingProtocol::Upnp];
+        served.upnp_http_ports = vec![49_152];
+        assert!(strict_fixture_mapping(&served, false, true).is_ok());
+        for port in [49_151, 49_156, 80] {
+            let mut outside = served.clone();
+            outside.upnp_http_ports = vec![port];
+            assert_eq!(
+                strict_fixture_mapping(&outside, false, true)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "FIXTURE_MAPPING_DENIED",
+                "port {port}"
+            );
+        }
         // The public role stays refused for any mapping spec.
         assert_eq!(
             strict_fixture_mapping(&mapping, true, true)

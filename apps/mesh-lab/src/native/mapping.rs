@@ -11,11 +11,26 @@ pub(crate) use transport::{Factory, MappingFence};
 const CAPACITY: usize = 32;
 const MAX_LEASE: u32 = 7200;
 
+/// One authorized UPnP exchange. A search only discovers; the IGD action that actually maps a port
+/// carries the tuple, so the same record model can own it and match it on cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpnpRequestView {
+    Search,
+    Map {
+        internal_port: u16,
+        external_port: u16,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     Pcp(PcpRequestView),
     Pmp(NatPmpRequestView),
+    Upnp(UpnpRequestView),
 }
+
+/// UPnP has no lease field on the wire we trust; the record lives as long as one mapping window.
+const UPNP_LEASE_SECS: u32 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Token {
@@ -184,6 +199,11 @@ impl Policy {
                 lifetime,
                 ..
             }) if internal_port == self.mesh_port => lifetime,
+            Request::Upnp(UpnpRequestView::Map { internal_port, .. })
+                if internal_port == self.mesh_port =>
+            {
+                UPNP_LEASE_SECS
+            }
             _ => return None,
         };
         if !(1..=MAX_LEASE).contains(&lease) {
@@ -202,6 +222,12 @@ impl Policy {
         }
         let expires = now.checked_add(Duration::from_secs(u64::from(lease)))?;
         self.last_operation = Some(operation);
+        // The IGD action names the external port it asks for, so the record owns it from the start;
+        // the other protocols learn theirs from the reply.
+        let external = match request {
+            Request::Upnp(UpnpRequestView::Map { external_port, .. }) => Some(external_port),
+            _ => None,
+        };
         self.records.push(Record {
             token,
             request,
@@ -209,7 +235,7 @@ impl Policy {
             wire: None,
             superseded: false,
             publication_withdrawn: false,
-            external: None,
+            external,
             expires,
         });
         Some(token)
@@ -228,6 +254,8 @@ impl Policy {
         let checked = match request {
             Request::Pcp(_) => Request::Pcp(portmapper::controlled::pcp_request(wire).ok()?),
             Request::Pmp(_) => Request::Pmp(portmapper::controlled::nat_pmp_request(wire).ok()?),
+            // HTTP has no wire exchange to match; UPnP records are opened by the request itself.
+            Request::Upnp(_) => return None,
         };
         if checked != request {
             return None;
@@ -451,6 +479,16 @@ impl Policy {
                         && suggested_external_port == 0
                         && lifetime == 0
                 }
+                (
+                    Request::Upnp(UpnpRequestView::Map {
+                        internal_port: owned,
+                        external_port: owned_external,
+                    }),
+                    Request::Upnp(UpnpRequestView::Map {
+                        internal_port: port,
+                        external_port: wire_external,
+                    }),
+                ) => nonce.is_none() && owned == port && wire_external == owned_external,
                 _ => false,
             }
         })
@@ -461,7 +499,8 @@ fn same_mapping(a: Request, b: Request) -> bool {
     // Neither wire protocol proves that this gateway keeps independent UDP mapping tables.
     let port = |request| match request {
         Request::Pcp(PcpRequestView::Map { internal_port, .. })
-        | Request::Pmp(NatPmpRequestView::Map { internal_port, .. }) => Some(internal_port),
+        | Request::Pmp(NatPmpRequestView::Map { internal_port, .. })
+        | Request::Upnp(UpnpRequestView::Map { internal_port, .. }) => Some(internal_port),
         _ => None,
     };
     port(a).zip(port(b)).is_some_and(|(a, b)| a == b)
@@ -528,6 +567,57 @@ mod tests {
         assert!(policy.refresh(fence(now), 1, true, now));
         policy
     }
+    #[test]
+    fn upnp_records_own_the_port_they_ask_for_and_match_on_cleanup() {
+        let now = Instant::now();
+        let binding = Some((1, true));
+        let mut policy = setup(now);
+        // A search discovers; it owns nothing.
+        assert!(
+            policy
+                .begin(1, 1, Request::Upnp(UpnpRequestView::Search), binding, now)
+                .is_none()
+        );
+        let map = Request::Upnp(UpnpRequestView::Map {
+            internal_port: 47817,
+            external_port: 49_152,
+        });
+        let token = policy.begin(9, 9, map, binding, now).unwrap();
+        assert_eq!(
+            policy
+                .records
+                .iter()
+                .find(|record| record.token == token)
+                .unwrap()
+                .external,
+            Some(49_152)
+        );
+        // The tuple it asked for is owned; another external port is not.
+        assert!(policy.cleanup_with_scope(
+            Purpose::Cleanup {
+                internal_port: 47817,
+                external_port: 49_152,
+                nonce: None,
+            },
+            map,
+            now,
+            None,
+        ));
+        assert!(!policy.cleanup_with_scope(
+            Purpose::Cleanup {
+                internal_port: 47817,
+                external_port: 49_153,
+                nonce: None,
+            },
+            Request::Upnp(UpnpRequestView::Map {
+                internal_port: 47817,
+                external_port: 49_153,
+            }),
+            now,
+            None,
+        ));
+    }
+
     fn pmp(lifetime: u32, external: u16) -> Request {
         let mut bytes = [0u8; 12];
         bytes[1] = 1;
