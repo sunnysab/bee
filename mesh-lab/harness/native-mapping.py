@@ -257,6 +257,22 @@ EXPECTED_RULES = {
 }
 
 
+def expected_rules(case):
+    """The fixture ruleset for one case. UPnP needs its discovery and IGD HTTP legs; every other
+    case keeps exactly the rules it always had."""
+    rules = {name: list(lines) for name, lines in EXPECTED_RULES.items()}
+    if case == 'upnp':
+        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 1900 '
+                                   'counter accept')
+        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 tcp dport 49152 '
+                                   'counter accept')
+        rules['input'].insert(-1, 'ip saddr 11.0.0.3 udp sport 1900 ip daddr 11.0.0.1-11.0.0.3 '
+                                  'counter accept')
+        rules['input'].insert(-1, 'ip saddr 11.0.0.3 tcp sport 49152 ip daddr 11.0.0.1-11.0.0.3 '
+                                  'counter accept')
+    return rules
+
+
 TABLES = re.compile(r'table\s+(\w+)\s+(\w+)\s*\{')
 COUNTERS = re.compile(r'counter packets \d+ bytes \d+')
 CHAINS = re.compile(r'chain\s+(\w+)\s*\{')
@@ -296,7 +312,7 @@ def drop_packets(path, chain="output"):
     return int(match.group(1)) if match else 0
 
 
-def check_ruleset(path):
+def check_ruleset(path, case='pmp'):
     """The read-back must be exactly one fixture table with the three expected chains."""
     # A real dump prints `counter packets N bytes M`; compare rule semantics, not the values.
     text = COUNTERS.sub('counter', path.read_text())
@@ -308,9 +324,10 @@ def check_ruleset(path):
     require(header is not None and header.group(1) == 'meshfixture', 'nftables table name')
     table = blocks(text, TABLES)['inet'][0]
     chains = blocks(table, CHAINS)
-    require(set(chains) == set(EXPECTED_RULES) and all(len(v) == 1 for v in chains.values()),
+    expected = expected_rules(case)
+    require(set(chains) == set(expected) and all(len(v) == 1 for v in chains.values()),
             'nftables chain set')
-    for name, expected in EXPECTED_RULES.items():
+    for name, wanted in expected.items():
         block = chains[name][0]
         # nft prints the symbolic name for priority 0, so accept both spellings.
         header = re.search(rf'type filter hook {name} priority (0|filter); policy drop;', block)
@@ -318,7 +335,7 @@ def check_ruleset(path):
         rules = [line.strip() for line in block.splitlines()
                  if line.strip() and line.strip() not in ('{', '}')
                  and not line.strip().startswith(('chain ', 'type '))]
-        require(rules == list(expected), f'nftables {name} rules')
+        require(rules == list(wanted), f'nftables {name} rules')
 
 
 
@@ -332,7 +349,7 @@ def stop_owned(process):
 
 
 def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
-                    before_gate=None, verify=None, verify_timeout=15):
+                    before_gate=None, verify=None, verify_timeout=15, case='pmp'):
     process, pidfd, verify_write_extra = None, None, verify and verify[3]
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
@@ -363,7 +380,7 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
                         raise RuntimeError('nftables dump not signalled')
                 require(os.read(ready, 6) == b'ready\n', 'nftables dump not signalled')
                 os.close(ready)
-                check_ruleset(path)
+                check_ruleset(path, case)
                 # Re-check the window after verification, immediately before the payload starts.
                 if before_gate is not None:
                     before_gate()
@@ -627,11 +644,12 @@ exit "$payload_status"
                                    gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40),
-                                   verify=(ruleset_path, verify_write, ready_read, ready_write))
+                                   verify=(ruleset_path, verify_write, ready_read, ready_write),
+                                   case=args.case)
         clock_check(grant, clock, 5)
-        check_ruleset(directory / 'nftables.ruleset')
+        check_ruleset(directory / 'nftables.ruleset', args.case)
         # Counters come from the namespace after the payload, so they describe this run.
-        check_ruleset(post_path)
+        check_ruleset(post_path, args.case)
         counters = [line.strip() for line in post_path.read_text().splitlines()
                     if 'counter' in line and ' drop' in line]
         dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
@@ -796,9 +814,10 @@ def selfcheck():
         # Four offline paths of the verify barrier: release, silent exit, silent timeout, and a
         # ruleset that reads back wrong. No authorization and no network are involved.
         sample = 'table inet meshfixture {\n\tchain output {\n\t\ttype filter hook output priority 0; '
-        sample += 'policy drop;\n\t\t' + '\n\t\t'.join(EXPECTED_RULES['output'])
+        rules = expected_rules('selfcheck')
+        sample += 'policy drop;\n\t\t' + '\n\t\t'.join(rules['output'])
         sample += '\n\t}\n\tchain input {\n\t\ttype filter hook input priority 0; policy drop;\n\t\t'
-        sample += '\n\t\t'.join(EXPECTED_RULES['input'])
+        sample += '\n\t\t'.join(rules['input'])
         sample += '\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n'
         child = ('import os,sys,time;mode=sys.argv[6];os.read(int(sys.argv[5]),3)\n'
                  'if mode=="missing": sys.exit(0)\n'
