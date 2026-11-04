@@ -1,5 +1,89 @@
 # portmapper 补丁说明
 
+## 增量：UPnP vendor 生命周期、scope 携带与锚点丢失恢复
+
+按 `docs/adr/native-upnp-transactions.md`（恢复规则修订）实现 vendor 侧的一半：host 铸造 scope，
+vendor 只搬运。`upnp::Mapping` 新增 `http_scope`，`mapping_scope()` 返回它（`mapping.rs` 的
+`Mapping::Upnp` 一并改为透传）；`MappingInfo.lease` 仍为 `None`。
+
+- 取号时机：网关已到手、`GetExternalIPAddress` 之前。首次创建传 `expected_external = None`，
+  `renew` 与 `new(preferred_port = Some)` 传 `Some(port)`；`Ok(Some(scope))` 才继续，`Ok(None)` 按
+  请求形状分流为 `Error::NoConfirmedAnchor`（`Some`）或 `Error::MissingHttpScope`（`None`），
+  `Err` 原样折成 `Error::Io`，不降级成“无锚点创建”。guard 通过 `RequestGuard::with_http_scope`
+  携带 scope，SSDP/描述/SCPD 的发现请求不带 scope。一次 `new`/`renew` 只取一次号。
+- 时间：`PORT_MAPPING_LEASE_DURATION_SECONDS = 60`，`HALF_LIFETIME = 10s`；`MappingInfo.lease`
+  仍不伪造，`half_lifetime` 只是续期调度。
+- 受控路径（存在 `controlled::Factory`）：`new(preferred)` 与 `renew` 都是本 scope 的
+  `GetExternalIPAddress` → `Ours` 预扫 → 同端口 `AddPortMapping` → 新 `Ours` 后扫才返回成功；
+  `Free`/`Foreign`/`Unknown` 以及 Add 拒绝一律失败，不调 `add_any_port`、不换端口。首次创建
+  `Add*` 成功后同样要 postscan `Ours` 才返回，prescan 结果不作为授予依据。`renew` 不再走
+  `Mapping::new`，因此不会重复取号或重复预扫。
+- 非受控旧路径保持原语义（不强制 scope、bound 时保留原所有权预扫与失败后回落），缺 factory 时
+  不默认任何 I/O。`release` 重建 guard 时带回该 Mapping 的 scope（factory 存在而 scope 缺失即
+  `MissingHttpScope`），仍保持 2s 总期限与 1s 扫描；扫描 `Free` 直接 `Ok` 且不声称远端已删除；
+  `DeletePortMapping` 的 `714` 只作为“扫描到 `Ours` 后条目消失”的竞态防御成功。
+- `mapping::Error::anchor_lost()` 按结构化 `upnp::Error::NoConfirmedAnchor` 分类。
+  `Service::on_mapping_result` 只对这个错误做代次恢复：先 `withdraw_mapping()`（丢弃旧对象，不调
+  release、不声称旧远端条目已删），再把 `retry_external` 置 `None`，然后走既有 250ms→2s 退避；
+  `current_mapping` 为 `Some`（续期失败）与为 `None`（`retry_external` 带 preferred 的创建失败）
+  两种起点都覆盖。其它错误（`Err` 类权限/设备失败、`MissingHttpScope`、超时、`NotOwned`/
+  `OwnershipUnknown`）不撤、不清。聚合仍计入 `MappingFailureKind::Other`，不新增公共枚举。
+- `Service::binding_changed` 现在清 `retry_external`：binding 修订变化后从首次创建开始，不再去锚定
+  上一修订的端口。
+- 与 ADR 上文“`half_lifetime` 仍按请求的 2h 估算”的旧描述冲突处，以本条为准（60s 请求租期、10s
+  续期），`MappingInfo.lease` 仍为 `None`。
+
+测试：`upnp_tests.rs` 的租期断言改为 60s；受控 mock factory 增加 `http_mapping_scope` 与 scope
+记录，新增 `controlled_upnp_creation_needs_a_postscan`、
+`controlled_upnp_missing_anchor_fails_without_migrating`、
+`controlled_upnp_unminted_creation_fails_closed`、
+`controlled_upnp_scope_refusal_propagates_without_io`、
+`controlled_upnp_delete_of_a_vanished_entry_is_success`，并在既有 discover/map/renew/cleanup 用例中
+断言创建与续期 scope 不同、cleanup 保留被释放 mapping 的 scope。`retry_tests.rs` 新增
+`a_lost_upnp_anchor_withdraws_a_current_mapping_and_rebuilds_unanchored`、
+`a_lost_upnp_anchor_without_a_current_mapping_clears_the_preferred_port`、
+`ordinary_upnp_errors_never_end_the_generation`。
+
+本轮未运行任何构建、fmt、clippy 或测试，全部交父代理执行。host 侧（`apps/mesh-lab` 的
+`http_mapping_scope`/`http` 事务校验、`Policy::upnp_*`）不在本次改动内；在此之前受控 UPnP 的铸造
+入口仍是默认 `Unsupported`，vendor 侧按 `Error::Io` fail closed。
+
+## 补充：租期口径、受控范围与删除证据边界（含新增回归）
+
+- **60s 租期 / 10s 续期对所有客户端生效，但“不迁移”只对受控生效。** 非受控（无 `Factory`）的
+  `new(preferred)` 仍是旧语义：预扫不是 `Ours` 就落到 `add_any_port`，外部端口仍可能静默改变；
+  postscan、锚点与“失败即放弃”只在受控路径生效。目前 SDK 自己的生产入口 `Client::new_bound`
+  不带 factory，所以那条路径上 60s/10s 只是把网关残留窗口从 2h 缩到 ≤60s、把重建提前到 20s，
+  **不提供“端口不变”保证**。
+- **“host 没接线”不等于“所有部署都没有 factory”。** Native host 的 `http_mapping_scope` 是另一个
+  切片、未合入；某个部署一旦提供 `Factory`，受控路径（铸造、postscan、不迁移、
+  `NoConfirmedAnchor` 换代）就立即生效；不提供时走旧路径。同理，`release` 里带 2s 期限的 guard
+  只在有 factory 时重建，非受控路径的 2s 上界来自 `Service::release_discarded` 的 `timeout_at`。
+- **`Free` 与 `714` 都不是远端删除证明。** 扫描 `Free`（713）只是本地短路，不发 HTTP，网关条目
+  可能仍然存在；`714` 仅在“扫到 `Ours` 后条目消失”这一竞态分支按已达成处理（非绑定路径无预扫，
+  714 也按已达成，语义无害但同样不构成证据）。网关可以完全忽略请求的 `NewLeaseDuration`。
+- **725 的分类前提已确认，不扩改。** `igd-next` 的 `parsing::convert_add_port_error` 会把
+  `ErrorCode(725)` 翻成 `AddPortError::OnlyPermanentLeasesSupported`，所以 `Error::AddPort` →
+  `Unsupported` 这一臂可达；`AddAnyPortMapping` 的 725 仍保持
+  `AddAnyPortError::RequestError(RequestError::ErrorCode(725))`（既有回归就这样断言），归 `Other`。
+- **新增回归（均在 `upnp_tests.rs::controlled_upnp`，复用同一回环假 IGD/mock factory）：**
+  `controlled_upnp_preferred_rebuild_keeps_the_port_in_order`（含新到的 `Some(port)` 铸造、四步请求
+  顺序 `GetExternalIPAddress → GetGenericPortMappingEntry → AddPortMapping →
+  GetGenericPortMappingEntry`，等价于“不得 AddAny”）、
+  `controlled_upnp_preferred_rebuild_refuses_unproven_ports`（`Foreign`/`Free`/`Unknown` 三种预扫结果
+  都拒绝且不发任何 Add）、`controlled_upnp_renewal_prescan_refusal_sends_no_add`（续期同样不发
+  `AddPortMapping`/`AddAnyPortMapping`）、
+  `controlled_upnp_expired_grant_rebuilds_on_the_same_port`；既有
+  `controlled_upnp_discover_map_renew_and_cleanup_after_revocation` 增加续期四步顺序断言；
+  `retry_tests.rs::ordinary_upnp_errors_never_end_the_generation` 增加 `Error::Io(PermissionDenied)`
+  一例（host 拒铸 scope 属 `Err`，不得换代）。fixture 新增 `unreadable`（扫描回 501 fault）以产生
+  `Ownership::Unknown`，`Fixture::map` 增加 `preferred` 参数。
+- **ADR §10-9 的覆盖方式：**`CurrentMapping::ready_deadline(true)` + `next()` 产生真实
+  `Event::Expired`，随后测试按 `run()` 的两条语句执行 `publish_info(None)` 与
+  `get_mapping(Some(旧 tuple))`，真正走到 `upnp::Mapping::new(preferred = Some)`（真实 HTTP、真实
+  铸造、同端口）。`run()` 的 `select!` 派发本身没有在测试里重放，这是与端到端运行之间的已知差距。
+- 本轮同样没有运行任何命令（构建/fmt/clippy/测试均未执行）。
+
 ## 增量：MappingSnapshot 的实际 MAP 来源
 
 同协议同外部 tuple 的两次成功可由不同 MAP socket 发出；新成功已被网关确认但 Service 尚未发布时，独立 watch 或最新可见 socket 无法与尚未消费的旧成功原子关联。`MappingSnapshot` 新增可选 `mapping_scope`，与 info 和成功序列在同一个 snapshot 发布。PCP/PMP 从实际成功返回的 Mapping 所保存的 MAP socket scope 读取，UPnP 和无来源的旧路径为 `None`；它是来源标签而非授权，`None` 不能作为 Native fallback。发布早于安装 current mapping，故取值来自本次返回的 mapping 而不是旧 current；原发布、计数和安装顺序保持不变。撤回同时清除 scope，序列耗尽仍拒绝成功发布。

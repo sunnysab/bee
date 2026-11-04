@@ -738,3 +738,101 @@ async fn ordinary_client_keeps_its_existing_retry_semantics() {
     assert_eq!(service.snapshot_tx.borrow().failure_counts.timeout, 1);
     service.shutdown().await;
 }
+
+/// The only error that ends a UPnP generation, as the vendor reports it.
+fn anchor_lost() -> mapping::Error {
+    mapping::Error::from(e!(upnp::Error::NoConfirmedAnchor))
+}
+
+#[tokio::test]
+async fn a_lost_upnp_anchor_withdraws_a_current_mapping_and_rebuilds_unanchored() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 130);
+    let server = stub(gateway).await;
+    let mut service = service(Some(bound_lo(Ipv4Addr::new(127, 0, 0, 131), gateway)));
+    granted(&mut service, &server).await;
+    assert!(service.current_mapping.current().is_some());
+    assert!(
+        service.retry_external.is_some(),
+        "a published grant records its external port"
+    );
+    service.mapping_task_port = service.local_port;
+    service.mapping_task_kind = Some(MappingTaskKind::Renew);
+    service.on_mapping_result(Ok(Err(anchor_lost()))).await;
+    assert!(
+        service.current_mapping.current().is_none(),
+        "the old generation is withdrawn, not renewed"
+    );
+    assert!(service.info_tx.borrow().is_none());
+    assert!(
+        service.retry_external.is_none(),
+        "the next attempt no longer prefers the old external port"
+    );
+    assert!(
+        service.retry_at.is_some(),
+        "recovery stays on the existing bounded backoff"
+    );
+    let snapshot = service.snapshot_tx.borrow().clone();
+    assert_eq!(snapshot.failure, Some(MappingFailureKind::Other));
+    assert_eq!(snapshot.failure_counts.other, 1);
+    // The retry selects a creation with no preferred port, never a renewal of the old object.
+    service.retry_mapping();
+    assert!(service.mapping_task.is_none());
+    assert!(
+        service.probing_task.is_some(),
+        "a first creation rediscovers before mapping"
+    );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lost_upnp_anchor_without_a_current_mapping_clears_the_preferred_port() {
+    let mut service = service(Some(bound_lo(
+        Ipv4Addr::new(127, 0, 0, 132),
+        Ipv4Addr::new(127, 0, 0, 133),
+    )));
+    service.retry_external = Some((
+        Ipv4Addr::new(203, 0, 113, 7),
+        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
+    ));
+    service.mapping_task_port = service.local_port;
+    service.mapping_task_kind = Some(MappingTaskKind::Create);
+    service.on_mapping_result(Ok(Err(anchor_lost()))).await;
+    assert!(service.current_mapping.current().is_none());
+    assert!(
+        service.retry_external.is_none(),
+        "a rebuild without an anchor is not tied to the old port"
+    );
+    assert!(service.retry_at.is_some());
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn ordinary_upnp_errors_never_end_the_generation() {
+    let gateway = Ipv4Addr::new(127, 0, 0, 134);
+    let server = stub(gateway).await;
+    let mut service = service(Some(bound_lo(Ipv4Addr::new(127, 0, 0, 135), gateway)));
+    granted(&mut service, &server).await;
+    let external = service.retry_external;
+    assert!(external.is_some());
+    for error in [
+        mapping::Error::from(e!(upnp::Error::NotOwned)),
+        mapping::Error::from(e!(upnp::Error::OwnershipUnknown)),
+        mapping::Error::from(e!(upnp::Error::MissingHttpScope)),
+        // The host refusing to mint a scope is an `Err`, never a lost anchor.
+        mapping::Error::from(e!(upnp::Error::Io {
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        })),
+        e!(mapping::Error::Timeout),
+    ] {
+        service.mapping_task_port = service.local_port;
+        service.mapping_task_kind = Some(MappingTaskKind::Renew);
+        service.retry_at = None;
+        service.on_mapping_result(Ok(Err(error))).await;
+        assert!(
+            service.current_mapping.current().is_some(),
+            "only a lost anchor ends a generation"
+        );
+        assert_eq!(service.retry_external, external);
+    }
+    service.shutdown().await;
+}

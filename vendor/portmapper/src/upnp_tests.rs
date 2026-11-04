@@ -367,13 +367,39 @@ mod controlled_upnp {
         }
     }
 
+    /// One request the controlled factory served: purpose, SOAP action (or path), target and the
+    /// mapping scope it carried.
+    type FactoryEvent = (Purpose, String, SocketAddr, Option<u64>);
+
     #[derive(Debug)]
     struct IoFactory {
         binding: GatewayBinding,
-        events: Mutex<Vec<(Purpose, String, SocketAddr)>>,
+        events: Mutex<Vec<FactoryEvent>>,
         cleanup_mode: AtomicU8,
+        /// 0 mints a scope, 1 reports no anchor, 2 refuses to mint.
+        scope_mode: AtomicU8,
+        /// Every `expected_external` the service asked a scope for.
+        scopes: Mutex<Vec<Option<u16>>>,
+        next_scope: Mutex<u64>,
     }
     impl Factory for IoFactory {
+        fn http_mapping_scope(
+            &self,
+            binding: &GatewayBinding,
+            expected_external: Option<u16>,
+        ) -> io::Result<Option<u64>> {
+            assert_eq!(binding, &self.binding);
+            self.scopes.lock().unwrap().push(expected_external);
+            match self.scope_mode.load(Ordering::SeqCst) {
+                1 => Ok(None),
+                2 => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => {
+                    let mut next = self.next_scope.lock().unwrap();
+                    *next += 1;
+                    Ok(Some(*next))
+                }
+            }
+        }
         fn datagram(
             &self,
             binding: &GatewayBinding,
@@ -392,7 +418,7 @@ mod controlled_upnp {
             binding: &'a GatewayBinding,
             purpose: Purpose,
             request: HttpRequest,
-            _scope: Option<u64>,
+            scope: Option<u64>,
         ) -> IoFuture<'a, Vec<u8>> {
             Box::pin(async move {
                 assert_eq!(binding, &self.binding);
@@ -412,7 +438,7 @@ mod controlled_upnp {
                 self.events
                     .lock()
                     .unwrap()
-                    .push((purpose, action, request.target));
+                    .push((purpose, action, request.target, scope));
                 if matches!(purpose, Purpose::Cleanup { .. }) {
                     match self.cleanup_mode.load(Ordering::SeqCst) {
                         1 => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -443,6 +469,9 @@ mod controlled_upnp {
         factory: Arc<IoFactory>,
         foreign: Arc<AtomicBool>,
         missing: Arc<AtomicBool>,
+        /// Answers an ownership scan with a fault the scanner cannot classify.
+        unreadable: Arc<AtomicBool>,
+        vanished: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<String>>>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
     }
@@ -463,6 +492,8 @@ mod controlled_upnp {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let foreign = Arc::new(AtomicBool::new(false));
             let missing = Arc::new(AtomicBool::new(false));
+            let unreadable = Arc::new(AtomicBool::new(false));
+            let vanished = Arc::new(AtomicBool::new(false));
             let udp_task = tokio::spawn(async move {
                 let mut buf = [0; 2048];
                 while let Ok((_, source)) = udp.recv_from(&mut buf).await {
@@ -475,12 +506,16 @@ mod controlled_upnp {
             let observed = seen.clone();
             let foreign_entry = foreign.clone();
             let missing_entry = missing.clone();
+            let unreadable_entry = unreadable.clone();
+            let vanished_entry = vanished.clone();
             let tcp_task = tokio::spawn(async move {
                 while let Ok((mut stream, peer)) = tcp.accept().await {
                     assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 72));
                     let seen = observed.clone();
                     let foreign = foreign_entry.clone();
                     let missing = missing_entry.clone();
+                    let unreadable = unreadable_entry.clone();
+                    let vanished = vanished_entry.clone();
                     tokio::spawn(async move {
                         let Some(req) = read_request(&mut stream).await else {
                             return;
@@ -532,6 +567,11 @@ mod controlled_upnp {
                                 "GetGenericPortMappingEntry" if missing.load(Ordering::SeqCst) => {
                                     fault(713, "SpecifiedArrayIndexInvalid")
                                 }
+                                "GetGenericPortMappingEntry"
+                                    if unreadable.load(Ordering::SeqCst) =>
+                                {
+                                    fault(501, "ActionFailed")
+                                }
                                 "GetGenericPortMappingEntry" => {
                                     let desc = if foreign.load(Ordering::SeqCst) {
                                         "foreign"
@@ -544,6 +584,9 @@ mod controlled_upnp {
                                             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{EXTERNAL_PORT}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{LOCAL_PORT}</NewInternalPort><NewInternalClient>127.0.0.72</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{desc}</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration>"
                                         ),
                                     )
+                                }
+                                "DeletePortMapping" if vanished.load(Ordering::SeqCst) => {
+                                    fault(714, "NoSuchEntryInArray")
                                 }
                                 "DeletePortMapping" => ok("DeletePortMappingResponse", ""),
                                 _ => fault(401, "Invalid Action"),
@@ -561,6 +604,9 @@ mod controlled_upnp {
                 binding: bound.clone(),
                 events: Mutex::new(Vec::new()),
                 cleanup_mode: AtomicU8::new(0),
+                scope_mode: AtomicU8::new(0),
+                scopes: Mutex::new(Vec::new()),
+                next_scope: Mutex::new(0),
             });
             Self {
                 bound,
@@ -569,6 +615,8 @@ mod controlled_upnp {
                 factory,
                 foreign,
                 missing,
+                unreadable,
+                vanished,
                 seen,
                 tasks: vec![udp_task, tcp_task],
             }
@@ -582,13 +630,18 @@ mod controlled_upnp {
             options.timeout = Some(Duration::from_secs(2));
             igd_next::aio::tokio::search_gateway(options).await.unwrap()
         }
-        async fn map(&self, gateway: upnp::Gateway, guard: &RequestGuard) -> upnp::Mapping {
+        async fn map(
+            &self,
+            gateway: upnp::Gateway,
+            preferred: Option<NonZeroU16>,
+            guard: &RequestGuard,
+        ) -> Result<upnp::Mapping, upnp::Error> {
             upnp::Mapping::new(
                 Protocol::Udp,
                 self.bound.local_addr,
                 NonZeroU16::new(LOCAL_PORT).unwrap(),
                 Some(gateway),
-                None,
+                preferred,
                 RequestContext {
                     binding: Some(&self.bound),
                     guard: Some(guard),
@@ -596,8 +649,37 @@ mod controlled_upnp {
                 "pm-test",
             )
             .await
-            .unwrap()
         }
+    }
+
+    /// Live SOAP actions one attempt sent, in order; discovery requests carry no scope.
+    fn attempt_actions(fixture: &Fixture, scope: u64) -> Vec<String> {
+        fixture
+            .factory
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(purpose, _, _, event_scope)| {
+                *purpose == Purpose::Live && *event_scope == Some(scope)
+            })
+            .map(|(_, action, _, _)| action.clone())
+            .collect()
+    }
+
+    /// Add actions the fake gateway received after `from`, which must stay empty without proof.
+    fn add_actions_since(fixture: &Fixture, from: usize) -> Vec<String> {
+        fixture
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(from)
+            .filter(|action| {
+                action.starts_with("AddPortMapping") || action.starts_with("AddAnyPortMapping")
+            })
+            .cloned()
+            .collect()
     }
 
     #[derive(Debug)]
@@ -667,15 +749,48 @@ mod controlled_upnp {
         })
         .with_io(fixture.factory.clone());
         let gateway = fixture.discover(&guard).await;
-        let mapping = fixture.map(gateway, &guard).await;
-        let mapping = mapping
+        let created = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect("creation is confirmed");
+        let created_scope = created
+            .mapping_scope()
+            .expect("a controlled mapping carries its scope");
+        assert_eq!(*fixture.factory.scopes.lock().unwrap(), vec![None]);
+        let mapping = created
             .renew(Some(&fixture.bound), Some(&guard))
             .await
             .unwrap();
+        let renewed_scope = mapping
+            .mapping_scope()
+            .expect("a controlled renewal carries its scope");
+        assert_ne!(
+            created_scope, renewed_scope,
+            "each attempt mints its own scope"
+        );
+        assert_eq!(
+            attempt_actions(&fixture, renewed_scope),
+            vec![
+                "GetExternalIPAddress",
+                "GetGenericPortMappingEntry",
+                "AddPortMapping",
+                "GetGenericPortMappingEntry",
+            ],
+            "a renewal proves the anchor, keeps the port and confirms it, never asking for another"
+        );
+        assert_eq!(
+            *fixture.factory.scopes.lock().unwrap(),
+            vec![None, Some(EXTERNAL_PORT)],
+            "the creation is unanchored and the renewal anchors its external port"
+        );
         live.store(false, Ordering::SeqCst);
         mapping.release(Some(&fixture.bound)).await.unwrap();
         let events = fixture.factory.events.lock().unwrap();
-        assert!(events.iter().all(|(_, _, target)| *target == fixture.http));
+        assert!(
+            events
+                .iter()
+                .all(|(_, _, target, _)| *target == fixture.http)
+        );
         let cleanup = Purpose::Cleanup {
             internal_port: LOCAL_PORT,
             external_port: EXTERNAL_PORT,
@@ -684,12 +799,24 @@ mod controlled_upnp {
         assert_eq!(
             events
                 .iter()
-                .filter(|(purpose, _, _)| *purpose == cleanup)
-                .map(|(_, action, _)| action.as_str())
+                .filter(|(purpose, _, _, _)| *purpose == cleanup)
+                .map(|(_, action, _, scope)| (action.as_str(), *scope))
                 .collect::<Vec<_>>(),
-            vec!["GetGenericPortMappingEntry", "DeletePortMapping"]
+            vec![
+                ("GetGenericPortMappingEntry", Some(renewed_scope)),
+                ("DeletePortMapping", Some(renewed_scope)),
+            ],
+            "cleanup keeps the scope of the mapping it releases"
         );
-        assert!(events.iter().any(|(purpose, action, _)| *purpose == Purpose::Live && action == "AddPortMapping"));
+        assert!(events.iter().any(|(purpose, action, _, scope)| {
+            *purpose == Purpose::Live && action == "AddPortMapping" && *scope == Some(renewed_scope)
+        }));
+        assert!(
+            events.iter().any(|(_, action, _, scope)| {
+                action == "AddAnyPortMapping" && *scope == Some(created_scope)
+            }),
+            "the creation sends its own scope"
+        );
         assert_eq!(
             fixture.seen.lock().unwrap().last().unwrap(),
             "DeletePortMapping"
@@ -701,11 +828,17 @@ mod controlled_upnp {
         let fixture = Fixture::start().await;
         let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
         let gateway = fixture.discover(&guard).await;
-        let mapping = fixture.map(gateway.clone(), &guard).await;
+        let mapping = fixture
+            .map(gateway.clone(), None, &guard)
+            .await
+            .expect("creation is confirmed");
         let other = Arc::new(IoFactory {
             binding: fixture.bound.clone(),
             events: Mutex::new(Vec::new()),
             cleanup_mode: AtomicU8::new(0),
+            scope_mode: AtomicU8::new(0),
+            scopes: Mutex::new(Vec::new()),
+            next_scope: Mutex::new(0),
         });
         let other_guard = RequestGuard::new(|| Ok(())).with_io(other.clone());
         let no_factory = RequestGuard::new(|| Ok(()));
@@ -769,6 +902,335 @@ mod controlled_upnp {
                 .any(|action| action == "DeletePortMapping")
         );
     }
+
+    /// A creation the gateway accepts but never confirms must not become a mapping.
+    #[tokio::test]
+    async fn controlled_upnp_creation_needs_a_postscan() {
+        for foreign_entry in [true, false] {
+            let fixture = Fixture::start().await;
+            let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+            let gateway = fixture.discover(&guard).await;
+            fixture.foreign.store(foreign_entry, Ordering::SeqCst);
+            fixture.missing.store(!foreign_entry, Ordering::SeqCst);
+            let err = fixture
+                .map(gateway, None, &guard)
+                .await
+                .expect_err("an unconfirmed entry never becomes a mapping");
+            assert!(
+                matches!(err, upnp::Error::NotOwned { .. }),
+                "a free or foreign entry is not ours: {err:?}"
+            );
+            assert!(
+                fixture
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action == "AddAnyPortMapping"),
+                "the Add was sent; only the grant is unproven"
+            );
+        }
+    }
+
+    /// Without an anchor a renewal fails closed instead of moving to another port.
+    #[tokio::test]
+    async fn controlled_upnp_missing_anchor_fails_without_migrating() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let mapping = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect("creation is confirmed");
+        fixture.factory.scope_mode.store(1, Ordering::SeqCst);
+        let seen_before = fixture.seen.lock().unwrap().len();
+        let events_before = fixture.factory.events.lock().unwrap().len();
+        let err = mapping
+            .renew(Some(&fixture.bound), Some(&guard))
+            .await
+            .expect_err("a lost anchor ends the attempt");
+        assert!(
+            matches!(err, upnp::Error::NoConfirmedAnchor { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            fixture.seen.lock().unwrap().len(),
+            seen_before,
+            "no Add and no scan are sent without a scope"
+        );
+        assert_eq!(
+            fixture.factory.events.lock().unwrap().len(),
+            events_before,
+            "the refusal happens before any request"
+        );
+    }
+
+    /// An unanchored creation without a minted scope is a missing scope, not a lost anchor.
+    #[tokio::test]
+    async fn controlled_upnp_unminted_creation_fails_closed() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        fixture.factory.scope_mode.store(1, Ordering::SeqCst);
+        let err = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect_err("an attempt without a scope must not fall back");
+        assert!(
+            matches!(err, upnp::Error::MissingHttpScope { .. }),
+            "{err:?}"
+        );
+        assert!(fixture.seen.lock().unwrap().is_empty());
+    }
+
+    /// A refused scope is a permission failure, not a missing anchor.
+    #[tokio::test]
+    async fn controlled_upnp_scope_refusal_propagates_without_io() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        fixture.factory.scope_mode.store(2, Ordering::SeqCst);
+        let err = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect_err("a refused scope is not read as no anchor");
+        assert!(
+            matches!(err, upnp::Error::Io { ref source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+            "{err:?}"
+        );
+        assert!(fixture.seen.lock().unwrap().is_empty());
+    }
+
+    /// Deleting an entry that vanished between the scan and the delete is the wanted outcome.
+    #[tokio::test]
+    async fn controlled_upnp_delete_of_a_vanished_entry_is_success() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let mapping = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect("creation is confirmed");
+        fixture.vanished.store(true, Ordering::SeqCst);
+        mapping
+            .release(Some(&fixture.bound))
+            .await
+            .expect("a vanished entry is already gone");
+        assert_eq!(
+            fixture.seen.lock().unwrap().last().unwrap(),
+            "DeletePortMapping"
+        );
+    }
+
+    /// A controlled rebuild on its anchored port keeps that port and proves it in order.
+    #[tokio::test]
+    async fn controlled_upnp_preferred_rebuild_keeps_the_port_in_order() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let mapping = fixture
+            .map(
+                gateway,
+                Some(NonZeroU16::new(EXTERNAL_PORT).unwrap()),
+                &guard,
+            )
+            .await
+            .expect("the anchored port is reused");
+        assert_eq!(mapping.external().1.get(), EXTERNAL_PORT);
+        let scope = mapping
+            .mapping_scope()
+            .expect("a controlled mapping carries its scope");
+        assert_eq!(
+            *fixture.factory.scopes.lock().unwrap(),
+            vec![Some(EXTERNAL_PORT)],
+            "the rebuild is minted with its expected external port, not unanchored"
+        );
+        assert_eq!(
+            attempt_actions(&fixture, scope),
+            vec![
+                "GetExternalIPAddress",
+                "GetGenericPortMappingEntry",
+                "AddPortMapping",
+                "GetGenericPortMappingEntry",
+            ],
+            "a rebuild keeps its port instead of falling back to a random one"
+        );
+    }
+
+    /// A controlled rebuild that cannot prove its port fails without asking for another one.
+    #[tokio::test]
+    async fn controlled_upnp_preferred_rebuild_refuses_unproven_ports() {
+        for (foreign_entry, missing_scan, unreadable_scan) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let fixture = Fixture::start().await;
+            let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+            let gateway = fixture.discover(&guard).await;
+            fixture.foreign.store(foreign_entry, Ordering::SeqCst);
+            fixture.missing.store(missing_scan, Ordering::SeqCst);
+            fixture.unreadable.store(unreadable_scan, Ordering::SeqCst);
+            let err = fixture
+                .map(
+                    gateway,
+                    Some(NonZeroU16::new(EXTERNAL_PORT).unwrap()),
+                    &guard,
+                )
+                .await
+                .expect_err("an unproven port is never taken");
+            match (foreign_entry, missing_scan) {
+                (true, _) | (_, true) => assert!(
+                    matches!(err, upnp::Error::NotOwned { .. }),
+                    "a foreign or missing entry is not ours: {err:?}"
+                ),
+                _ => assert!(
+                    matches!(err, upnp::Error::OwnershipUnknown { .. }),
+                    "an unreadable table is not proof either: {err:?}"
+                ),
+            }
+            assert!(
+                add_actions_since(&fixture, 0).is_empty(),
+                "no Add is sent before the port is proven ours"
+            );
+            assert_eq!(
+                *fixture.factory.scopes.lock().unwrap(),
+                vec![Some(EXTERNAL_PORT)],
+                "the refused rebuild is still minted with its expected port"
+            );
+        }
+    }
+
+    /// A renewal whose prescan cannot prove ownership sends no Add at all.
+    #[tokio::test]
+    async fn controlled_upnp_renewal_prescan_refusal_sends_no_add() {
+        for (foreign_entry, missing_scan, unreadable_scan) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let fixture = Fixture::start().await;
+            let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+            let gateway = fixture.discover(&guard).await;
+            let mapping = fixture
+                .map(gateway, None, &guard)
+                .await
+                .expect("creation is confirmed");
+            fixture.foreign.store(foreign_entry, Ordering::SeqCst);
+            fixture.missing.store(missing_scan, Ordering::SeqCst);
+            fixture.unreadable.store(unreadable_scan, Ordering::SeqCst);
+            let seen_before = fixture.seen.lock().unwrap().len();
+            let err = mapping
+                .renew(Some(&fixture.bound), Some(&guard))
+                .await
+                .expect_err("an unproven renewal keeps the port and fails");
+            match (foreign_entry, missing_scan) {
+                (true, _) | (_, true) => assert!(
+                    matches!(err, upnp::Error::NotOwned { .. }),
+                    "a foreign or missing entry is not ours: {err:?}"
+                ),
+                _ => assert!(
+                    matches!(err, upnp::Error::OwnershipUnknown { .. }),
+                    "an unreadable table is not proof either: {err:?}"
+                ),
+            }
+            assert!(
+                add_actions_since(&fixture, seen_before).is_empty(),
+                "a renewal sends no Add when the prescan is not ours"
+            );
+            assert_eq!(
+                fixture.factory.scopes.lock().unwrap().last().copied(),
+                Some(Some(EXTERNAL_PORT)),
+                "the renewal was minted with the port it must keep"
+            );
+        }
+    }
+
+    /// ADR §10-9: an expired grant rebuilds through `Mapping::new(preferred)` on the same port.
+    #[tokio::test]
+    async fn controlled_upnp_expired_grant_rebuilds_on_the_same_port() {
+        let fixture = Fixture::start().await;
+        let guard = RequestGuard::new(|| Ok(())).with_io(fixture.factory.clone());
+        let gateway = fixture.discover(&guard).await;
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _, mut info) = Service::new(
+            Config {
+                enable_upnp: true,
+                enable_pcp: false,
+                enable_nat_pmp: false,
+                protocol: Protocol::Udp,
+            },
+            Some(Arc::new(fixture.bound.clone())),
+            rx,
+            None,
+            None,
+            Default::default(),
+        );
+        service.io_factory = Some(fixture.factory.clone());
+        // The service picks its own tag, while this fake table holds the description used here.
+        service.description = "pm-test".to_string();
+        service.binding_tx.send_modify(|state| state.valid = true);
+        service.local_port = NonZeroU16::new(LOCAL_PORT);
+        service.full_probe.last_upnp_gateway_addr = Some((gateway.clone(), Instant::now()));
+        let first = fixture
+            .map(gateway, None, &guard)
+            .await
+            .expect("the first grant is confirmed");
+        let first_scope = first.mapping_scope().expect("a grant carries its scope");
+        let _ = service
+            .current_mapping
+            .update(Some(mapping::Mapping::Upnp(first)));
+        let (ip, port) = service
+            .current_mapping
+            .external()
+            .expect("the grant is installed");
+        assert_eq!(port.get(), EXTERNAL_PORT);
+
+        // The real `CurrentMapping` deadline reports the expiry; the service then rebuilds with the
+        // old tuple, exactly as `run` does before calling `get_mapping`.
+        service.current_mapping.ready_deadline(true);
+        assert!(matches!(
+            service.current_mapping.next().await,
+            Some(current_mapping::Event::Expired { external_ip, external_port })
+                if external_ip == ip && external_port == port
+        ));
+        service.publish_info(None);
+        service.get_mapping(Some((ip, port)));
+        let task = service.mapping_task.take().expect("a rebuild task starts");
+        service.on_mapping_result(task.await).await;
+
+        let published = info
+            .borrow_and_update()
+            .clone()
+            .expect("the rebuild is published");
+        assert_eq!(
+            published.external,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), EXTERNAL_PORT),
+            "the rebuild keeps the granted external port"
+        );
+        let scope = service
+            .snapshot_tx
+            .borrow()
+            .mapping_scope
+            .expect("the rebuilt mapping carries its scope");
+        assert_ne!(scope, first_scope, "the rebuild is a new attempt");
+        assert_eq!(
+            *fixture.factory.scopes.lock().unwrap(),
+            vec![None, Some(EXTERNAL_PORT)],
+            "the rebuild is minted with the old external port"
+        );
+        assert_eq!(
+            attempt_actions(&fixture, scope),
+            vec![
+                "GetExternalIPAddress",
+                "GetGenericPortMappingEntry",
+                "AddPortMapping",
+                "GetGenericPortMappingEntry",
+            ],
+            "the rebuild proves and keeps the port instead of asking for another"
+        );
+        service.shutdown().await;
+    }
 }
 
 /// A bounded lease that the gateway refuses must stay a failure: no permanent request is made.
@@ -794,7 +1256,7 @@ async fn a_refused_bounded_lease_fails_once() {
         *seen.lock().expect("the record is not poisoned"),
         vec![Seen {
             action: "AddAnyPortMapping".to_string(),
-            lease: Some(7200),
+            lease: Some(60),
             ports: None,
         }],
         "the default attempts the bounded lease exactly once"
@@ -822,12 +1284,12 @@ async fn a_preferred_port_refusal_never_asks_for_a_permanent_lease() {
         vec![
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
             Seen {
                 action: "AddAnyPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
         ]
@@ -862,7 +1324,7 @@ async fn another_refusal_never_asks_for_a_permanent_lease() {
         *seen.lock().expect("the record is not poisoned"),
         vec![Seen {
             action: "AddAnyPortMapping".to_string(),
-            lease: Some(7200),
+            lease: Some(60),
             ports: None,
         }],
         "no request asks for a zero lease"
@@ -882,7 +1344,7 @@ async fn a_lost_mapping_response_never_switches_to_a_permanent_lease() {
         *seen.lock().expect("the record is not poisoned"),
         vec![Seen {
             action: "AddAnyPortMapping".to_string(),
-            lease: Some(7200),
+            lease: Some(60),
             ports: None,
         }]
     );
@@ -904,12 +1366,12 @@ async fn a_successful_mapping_renews_with_a_bounded_lease() {
         vec![
             Seen {
                 action: "AddAnyPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
         ]
@@ -934,12 +1396,12 @@ async fn a_random_port_conflict_retries_with_a_bounded_lease() {
         vec![
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
         ]
@@ -967,12 +1429,12 @@ async fn a_same_port_requirement_retries_with_a_bounded_lease() {
         vec![
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
             Seen {
                 action: "AddPortMapping".to_string(),
-                lease: Some(7200),
+                lease: Some(60),
                 ports: None,
             },
         ]
@@ -1076,7 +1538,7 @@ async fn only_the_selected_action_requires_a_lease_schema() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, "AddPortMapping");
-    assert_eq!(requests[0].lease, Some(7200));
+    assert_eq!(requests[0].lease, Some(60));
     assert_eq!(requests[0].ports, Some((40_600, LOCAL_PORT)));
 }
 
@@ -1096,7 +1558,7 @@ async fn preferred_failure_does_not_bypass_fallback_schema() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, "AddPortMapping");
-    assert_eq!(requests[0].lease, Some(7200));
+    assert_eq!(requests[0].lease, Some(60));
     assert_eq!(requests[0].ports, Some((40_600, LOCAL_PORT)));
 }
 
@@ -1110,7 +1572,7 @@ async fn disconnected_gateway_never_asks_for_a_permanent_lease() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, "AddAnyPortMapping");
-    assert_eq!(requests[0].lease, Some(7200));
+    assert_eq!(requests[0].lease, Some(60));
     assert_eq!(requests[0].ports.unwrap().1, LOCAL_PORT);
 }
 

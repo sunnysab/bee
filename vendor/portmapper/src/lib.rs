@@ -1132,6 +1132,8 @@ impl Service {
             let old_mapping = self.withdraw_mapping();
             self.retry_at = None;
             self.retry_delay = RETRY_MIN;
+            // A new binding starts from a first creation; the old revision's port is no anchor.
+            self.retry_external = None;
             self.full_probe = Probe::empty();
             self.cancel_mapping(deadline).await;
             if let Some((task, waiters)) = self.probing_task.take() {
@@ -1496,6 +1498,18 @@ impl Service {
             Ok(Err(e)) => {
                 debug!("failed to get a port mapping {e}");
                 self.metrics.mapping_failures.inc();
+                // A lost UPnP anchor ends the generation: the next attempt must be an unanchored
+                // creation, because renewing this object can never anchor again.
+                if e.anchor_lost()
+                    && port.is_some()
+                    && port == self.local_port
+                    && self.mapping_task_revision == self.binding_revision
+                {
+                    debug!("the confirmed upnp anchor is gone, withdrawing the old mapping");
+                    // The old gateway entry has no cleanup right and is not claimed as deleted.
+                    let _ = self.withdraw_mapping();
+                    self.retry_external = None;
+                }
                 self.publish_failure(e.failure_kind(), port, self.mapping_task_revision);
                 self.schedule_retry();
             }

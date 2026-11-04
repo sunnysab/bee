@@ -88,6 +88,20 @@ impl Error {
         )
     }
 
+    /// A controlled UPnP attempt found no confirmed anchor for the external port it must keep.
+    ///
+    /// This is the only error that ends a UPnP generation; refusals, timeouts and unowned entries
+    /// must not be read as one.
+    pub(crate) fn anchor_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Upnp {
+                source: upnp::Error::NoConfirmedAnchor { .. },
+                ..
+            }
+        )
+    }
+
     /// Classifies only facts supplied by the structured error chain.
     pub(crate) fn failure_kind(&self) -> crate::MappingFailureKind {
         match self {
@@ -152,6 +166,13 @@ pub(crate) fn upnp_failure_kind(error: &upnp::Error) -> crate::MappingFailureKin
     match error {
         upnp::Error::Io { source, .. } => io_failure_kind(source),
         upnp::Error::MissingLeaseDuration { .. } => Unsupported,
+        // A controlled renewal keeps its port, so an AddPort refusal must keep its own reason.
+        upnp::Error::AddPort { source, .. } => match source {
+            igd_next::AddPortError::ActionNotAuthorized => Refused,
+            igd_next::AddPortError::OnlyPermanentLeasesSupported => Unsupported,
+            igd_next::AddPortError::RequestError(source) => upnp_request_failure_kind(source),
+            _ => Other,
+        },
         upnp::Error::Search { source, .. } => match source {
             igd_next::SearchError::NoResponseWithinTimeout => Timeout,
             igd_next::SearchError::IoError(source) => io_failure_kind(source),
@@ -293,9 +314,10 @@ impl Mapping {
     }
 
     /// The MAP socket label retained by this mapping, when available.
+    /// The mapping scope is available for every protocol, [`None`] only without a factory.
     pub(crate) fn mapping_scope(&self) -> Option<u64> {
         match self {
-            Mapping::Upnp(_) => None,
+            Mapping::Upnp(m) => m.mapping_scope(),
             Mapping::Pcp(m) => m.mapping_scope(),
             Mapping::NatPmp(m) => m.mapping_scope(),
         }

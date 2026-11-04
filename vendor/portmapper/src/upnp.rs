@@ -6,8 +6,9 @@ use std::{
 };
 
 use igd_next::{
-    AddAnyPortError, GetExternalIpError, GetGenericPortMappingEntryError, PortMappingEntry,
-    PortMappingProtocol, RemovePortError, SearchError, SearchOptions, aio as aigd,
+    AddAnyPortError, AddPortError, GetExternalIpError, GetGenericPortMappingEntryError,
+    PortMappingEntry, PortMappingProtocol, RemovePortError, SearchError, SearchOptions,
+    aio as aigd,
 };
 use n0_error::{e, stack_error};
 use rand::Rng;
@@ -23,12 +24,17 @@ use crate::{
 
 pub type Gateway = aigd::Gateway<aigd::tokio::Tokio>;
 
-/// Seconds we ask the router to maintain the port mapping. Use 2 hours for now.
-const PORT_MAPPING_LEASE_DURATION_SECONDS: u32 = 2 * 60 * 60;
+/// Seconds we ask the router to maintain the port mapping.
+///
+/// The lease is bounded so a client that disappears stops owning the port; the gateway may still
+/// ignore it, so this is a request and not a granted lifetime.
+const PORT_MAPPING_LEASE_DURATION_SECONDS: u32 = 60;
 
-/// Tailscale uses the recommended port mapping lifetime for PMP, which is 2 hours. So we assume a
-/// half lifetime of 1h. See <https://datatracker.ietf.org/doc/html/rfc6886#section-3.3>
-const HALF_LIFETIME: Duration = Duration::from_secs(60 * 60);
+/// The mapping is renewed after this much of its requested lease.
+///
+/// It bounds how long a failed renewal keeps claiming an entry the gateway may already have
+/// dropped, and keeps the renewal period well inside the lease.
+const HALF_LIFETIME: Duration = Duration::from_secs(10);
 
 /// Name with which unbound clients register the mapping in the router.
 pub(crate) const PORT_MAPPING_DESCRIPTION: &str = "iroh-portmap";
@@ -74,6 +80,8 @@ pub struct Mapping {
     /// Description this mapping is registered with, used to recognise our own entries.
     #[debug(skip)]
     description: String,
+    /// Host-minted scope of the attempt that created this mapping, [`None`] without a factory.
+    http_scope: Option<u64>,
 }
 
 #[allow(missing_docs)]
@@ -92,6 +100,12 @@ pub enum Error {
     NotOwned {},
     #[error("could not check who owns the port mapping entry")]
     OwnershipUnknown {},
+    #[error("a controlled mapping attempt has no host-minted scope")]
+    MissingHttpScope {},
+    #[error("a controlled mapping attempt has no confirmed anchor for its external port")]
+    NoConfirmedAnchor {},
+    #[error("Add port")]
+    AddPort { source: AddPortError },
     #[error("Remove Port")]
     RemovePort { source: RemovePortError },
     #[error("Search")]
@@ -177,6 +191,17 @@ impl Ownership {
             Ownership::Unknown => Err(e!(Error::OwnershipUnknown)),
         }
     }
+
+    /// Requires a confirmed match; a scan that saw nothing proves no ownership either.
+    ///
+    /// Used where a port must already be ours, not merely unused.
+    fn confirmed(self) -> Result<(), Error> {
+        match self {
+            Ownership::Ours => Ok(()),
+            Ownership::Free | Ownership::Foreign => Err(e!(Error::NotOwned)),
+            Ownership::Unknown => Err(e!(Error::OwnershipUnknown)),
+        }
+    }
 }
 
 impl Mapping {
@@ -204,7 +229,33 @@ impl Mapping {
             None => search(bound, guard).await?,
         };
         let mut gateway = gateway;
-        gateway.request_guard = guard.cloned();
+
+        // The host mints one scope per attempt; a controlled attempt must carry it or fail here.
+        let http_scope = match guard.and_then(crate::RequestGuard::io) {
+            Some(factory) => {
+                let Some(bound) = bound else {
+                    return Err(e!(Error::MissingHttpScope));
+                };
+                let expected = preferred_port.map(NonZeroU16::get);
+                match factory.http_mapping_scope(bound, expected) {
+                    Ok(Some(scope)) => {
+                        gateway.request_guard = guard
+                            .cloned()
+                            .map(|guard| guard.with_http_scope(Some(scope)));
+                        Some(scope)
+                    }
+                    // A missing anchor ends this generation; it never becomes an unanchored try.
+                    Ok(None) if expected.is_some() => return Err(e!(Error::NoConfirmedAnchor)),
+                    Ok(None) => return Err(e!(Error::MissingHttpScope)),
+                    Err(source) => return Err(e!(Error::Io { source })),
+                }
+            }
+            None => {
+                gateway.request_guard = guard.cloned();
+                None
+            }
+        };
+        let controlled = http_scope.is_some();
 
         let std::net::IpAddr::V4(external_ip) = gateway.get_external_ip().await? else {
             return Err(e!(Error::NotIpv4));
@@ -212,11 +263,11 @@ impl Mapping {
 
         let protocol = igd_protocol(protocol);
         let local = SocketAddrV4::new(local_addr, port.into());
-        // A specific external port is only taken when we can see the entry is ours. Anything else
-        // is left alone and a free port is requested instead.
-        if let Some(external_port) = preferred_port
-            && (bound.is_none()
-                || ownership(
+        // A specific external port is only taken when we can see the entry is ours. A controlled
+        // attempt keeps that port or fails; an unbound one may still settle for a free port.
+        if let Some(external_port) = preferred_port {
+            let reusable = if controlled {
+                ownership(
                     &gateway,
                     protocol,
                     external_port,
@@ -225,28 +276,68 @@ impl Mapping {
                     description,
                 )
                 .await
-                    == Ownership::Ours)
-        {
-            require_lease_duration(&gateway, "AddPortMapping")?;
-            let added = gateway
-                .add_port(
-                    protocol,
-                    external_port.into(),
-                    local.into(),
-                    PORT_MAPPING_LEASE_DURATION_SECONDS,
-                    description,
-                )
-                .await;
-            if added.is_ok() {
-                return Ok(Mapping {
-                    protocol,
-                    gateway: Box::new(gateway),
-                    external_ip,
-                    external_port,
-                    local_ip: local_addr,
-                    local_port: port,
-                    description: description.to_string(),
-                });
+                .confirmed()?;
+                true
+            } else {
+                bound.is_none()
+                    || ownership(
+                        &gateway,
+                        protocol,
+                        external_port,
+                        local_addr,
+                        port,
+                        description,
+                    )
+                    .await
+                        == Ownership::Ours
+            };
+            if reusable {
+                require_lease_duration(&gateway, "AddPortMapping")?;
+                let added = gateway
+                    .add_port(
+                        protocol,
+                        external_port.into(),
+                        local.into(),
+                        PORT_MAPPING_LEASE_DURATION_SECONDS,
+                        description,
+                    )
+                    .await;
+                if controlled {
+                    // No migration: the prescan is not the grant, only a scan after the Add is.
+                    added.map_err(|source| e!(Error::AddPort { source }))?;
+                    ownership(
+                        &gateway,
+                        protocol,
+                        external_port,
+                        local_addr,
+                        port,
+                        description,
+                    )
+                    .await
+                    .confirmed()?;
+                    return Ok(Self::granted(
+                        gateway,
+                        protocol,
+                        external_ip,
+                        external_port,
+                        local_addr,
+                        port,
+                        description,
+                        http_scope,
+                    ));
+                }
+                if added.is_ok() {
+                    return Ok(Self::granted(
+                        gateway,
+                        protocol,
+                        external_ip,
+                        external_port,
+                        local_addr,
+                        port,
+                        description,
+                        http_scope,
+                    ));
+                }
             }
         }
 
@@ -266,16 +357,54 @@ impl Mapping {
             .await?;
         let external_port =
             NonZeroU16::try_from(external_port).map_err(|_| e!(Error::ZeroExternalPort))?;
+        // A successful Add is not ownership: a controlled gateway must also show our entry.
+        if controlled {
+            ownership(
+                &gateway,
+                protocol,
+                external_port,
+                local_addr,
+                port,
+                description,
+            )
+            .await
+            .confirmed()?;
+        }
 
-        Ok(Mapping {
+        Ok(Self::granted(
+            gateway,
+            protocol,
+            external_ip,
+            external_port,
+            local_addr,
+            port,
+            description,
+            http_scope,
+        ))
+    }
+
+    /// Builds the mapping of one confirmed attempt.
+    #[allow(clippy::too_many_arguments)]
+    fn granted(
+        gateway: Gateway,
+        protocol: PortMappingProtocol,
+        external_ip: Ipv4Addr,
+        external_port: NonZeroU16,
+        local_ip: Ipv4Addr,
+        local_port: NonZeroU16,
+        description: &str,
+        http_scope: Option<u64>,
+    ) -> Self {
+        Self {
             protocol,
             gateway: Box::new(gateway),
             external_ip,
             external_port,
-            local_ip: local_addr,
-            local_port: port,
+            local_ip,
+            local_port,
             description: description.to_string(),
-        })
+            http_scope,
+        }
     }
 
     /// Renews the mapping before the lease runs out.
@@ -293,33 +422,94 @@ impl Mapping {
         }
         let mut gateway = self.gateway.clone();
         gateway.request_guard = guard.cloned();
-        if bound.is_some() {
-            // a renewal keeps its external port: taking a new one would leave the old lease on the
-            // gateway and silently change the external address
-            ownership(
-                &gateway,
-                self.protocol,
-                self.external_port,
+        let Some(factory) = guard.and_then(crate::RequestGuard::io) else {
+            // No factory: no scope, and the unbound path keeps its original rules.
+            if bound.is_some() {
+                // a renewal keeps its external port: taking a new one would leave the old lease on
+                // the gateway and silently change the external address
+                ownership(
+                    &gateway,
+                    self.protocol,
+                    self.external_port,
+                    self.local_ip,
+                    self.local_port,
+                    &self.description,
+                )
+                .await
+                .allowed()?;
+            }
+            return Self::new(
+                transport(self.protocol),
                 self.local_ip,
                 self.local_port,
+                Some(*gateway),
+                Some(self.external_port),
+                crate::RequestContext {
+                    binding: bound,
+                    guard,
+                },
                 &self.description,
             )
-            .await
-            .allowed()?;
-        }
-        Self::new(
-            transport(self.protocol),
+            .await;
+        };
+        // A controlled renewal mints exactly one scope and never leaves this external port.
+        let Some(bound) = bound else {
+            return Err(e!(Error::MissingHttpScope));
+        };
+        let scope = match factory.http_mapping_scope(bound, Some(self.external_port.get())) {
+            Ok(Some(scope)) => scope,
+            Ok(None) => return Err(e!(Error::NoConfirmedAnchor)),
+            Err(source) => return Err(e!(Error::Io { source })),
+        };
+        gateway.request_guard = guard
+            .cloned()
+            .map(|guard| guard.with_http_scope(Some(scope)));
+        let std::net::IpAddr::V4(external_ip) = gateway.get_external_ip().await? else {
+            return Err(e!(Error::NotIpv4));
+        };
+        let local = SocketAddrV4::new(self.local_ip, self.local_port.into());
+        // Prescan this scope, add on the same port, then confirm; any other scan result fails.
+        ownership(
+            &gateway,
+            self.protocol,
+            self.external_port,
             self.local_ip,
             self.local_port,
-            Some(*gateway),
-            Some(self.external_port),
-            crate::RequestContext {
-                binding: bound,
-                guard,
-            },
             &self.description,
         )
         .await
+        .confirmed()?;
+        require_lease_duration(&gateway, "AddPortMapping")?;
+        gateway
+            .add_port(
+                self.protocol,
+                self.external_port.into(),
+                local.into(),
+                PORT_MAPPING_LEASE_DURATION_SECONDS,
+                &self.description,
+            )
+            .await
+            .map_err(|source| e!(Error::AddPort { source }))?;
+        ownership(
+            &gateway,
+            self.protocol,
+            self.external_port,
+            self.local_ip,
+            self.local_port,
+            &self.description,
+        )
+        .await
+        .confirmed()?;
+        Ok(Self::granted(
+            *gateway,
+            self.protocol,
+            external_ip,
+            self.external_port,
+            self.local_ip,
+            self.local_port,
+            &self.description,
+            Some(scope),
+        ))
     }
 
     pub fn half_lifetime(&self) -> Duration {
@@ -338,6 +528,7 @@ impl Mapping {
             local_ip,
             local_port,
             description,
+            http_scope,
             ..
         } = self;
 
@@ -349,6 +540,10 @@ impl Mapping {
         let controlled = factory.is_some();
         if controlled && (bound.is_none() || gateway.gateway_binding.as_ref() != bound) {
             return Err(e!(Error::BindingMismatch));
+        }
+        if controlled && http_scope.is_none() {
+            // A controlled cleanup must carry the scope of the attempt that registered the entry.
+            return Err(e!(Error::MissingHttpScope));
         }
         let deadline = tokio::time::Instant::now() + crate::RELEASE_TIMEOUT;
         // Cleanup context is not authority; the host must check the actual operation and owner.
@@ -364,6 +559,7 @@ impl Mapping {
                 }
             })
             .with_io(factory)
+            .with_http_scope(http_scope)
             .with_purpose(aigd::controlled::Purpose::Cleanup {
                 internal_port: local_port.get(),
                 external_port: external_port.get(),
@@ -388,8 +584,11 @@ impl Mapping {
                     return Ok(());
                 }
             }
-            gateway.remove_port(protocol, external_port.into()).await?;
-            Ok(())
+            match gateway.remove_port(protocol, external_port.into()).await {
+                // The scan already saw our entry; one that vanished since is what we wanted.
+                Ok(()) | Err(RemovePortError::NoSuchPortMapping) => Ok(()),
+                Err(source) => Err(e!(Error::RemovePort { source })),
+            }
         };
         if controlled {
             tokio::time::timeout_at(deadline, release)
@@ -423,6 +622,13 @@ impl Mapping {
     /// Returns the external gateway ip and port that can be used to contact this node.
     pub fn external(&self) -> (Ipv4Addr, NonZeroU16) {
         (self.external_ip, self.external_port)
+    }
+
+    /// The host-minted scope of the attempt that created this mapping, when it had one.
+    ///
+    /// This is a label, not an authorization capability.
+    pub(crate) fn mapping_scope(&self) -> Option<u64> {
+        self.http_scope
     }
 }
 
