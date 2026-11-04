@@ -1013,7 +1013,9 @@ impl Datagram {
         let response = match self.protocol {
             Protocol::Pcp => controlled::pcp_response(&bytes[..read]).map(Response::Pcp),
             Protocol::NatPmp => controlled::nat_pmp_response(&bytes[..read]).map(Response::Pmp),
-            Protocol::UpnpSsdp => return Err(io::ErrorKind::Unsupported.into()),
+            // The SSDP reply is text the IGD client parses itself; this layer only owns the
+            // socket, the source filter above and the length bound.
+            Protocol::UpnpSsdp => return Ok(read),
         };
         match response {
             // Preserve the SDK's own failure/fallback classification without granting ownership.

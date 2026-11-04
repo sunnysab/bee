@@ -691,12 +691,35 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             },
             runtime.handle(),
         )?;
-        drive(&runtime, &mut node, started, deadline, |node| {
+        let mapped = drive(&runtime, &mut node, started, deadline, |node| {
             node.port_mapping_observation().is_some()
                 && node
                     .native_mapping_snapshot_for_test()
                     .is_some_and(|s| s.mapping_scope.is_some())
-        })?;
+        });
+        if let (Err(error), Some(fixture)) = (&mapped, igd.as_ref()) {
+            // The window is short; report what the fixture and the node actually saw, then fail.
+            let facts = fixture.facts.lock().unwrap();
+            eprintln!(
+                "upnp diagnostic searches={} replies={} descriptions={} schemas={} actions={:?} \
+                 mappings={} maps={} deletes={} queries={} fixture_error={:?} node_observation={} \
+                 node_scope={} error={error:?}",
+                facts.searches,
+                facts.replies,
+                facts.descriptions,
+                facts.schemas,
+                facts.actions,
+                facts.mappings.len(),
+                facts.maps,
+                facts.deletes,
+                facts.queries,
+                facts.error,
+                node.port_mapping_observation().is_some(),
+                node.native_mapping_snapshot_for_test()
+                    .is_some_and(|s| s.mapping_scope.is_some()),
+            );
+        }
+        mapped?;
         let a = node
             .native_mapping_snapshot_for_test()
             .and_then(|s| s.mapping_scope)
