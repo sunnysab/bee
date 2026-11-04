@@ -622,7 +622,7 @@ impl controlled::Factory for Factory {
         self.inner
             .permit
             .core()
-            .check_mapping_target(protocol_grant, Transport::Udp, self.inner.target())
+            .check_mapping_target(protocol_grant, Transport::Udp, self.inner.target_for(protocol))
             .map_err(core_error)?;
         let now = Instant::now();
         match purpose {
