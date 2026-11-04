@@ -1405,7 +1405,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }),
         Action::AddMember(AddMember {
             node: peer,
-            expires: wall + 60,
+            expires: wall + 3600,
             relay: true,
             data: true,
         }),
@@ -1446,7 +1446,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             address: "10.0.0.2".parse().unwrap(),
             kind: ClaimKind::Static,
             generation: 1,
-            valid_until: PERMANENT,
+            valid_until: wall + 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: [2; 32],
@@ -1456,7 +1456,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             address: "10.0.0.1".parse().unwrap(),
             kind: ClaimKind::Static,
             generation: 1,
-            valid_until: PERMANENT,
+            valid_until: wall + 3600,
         }),
     ];
     let ops = actions
@@ -2234,13 +2234,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let actions_b = [
             Action::AddMember(AddMember {
                 node: local,
-                expires: wall + 60,
+                expires: wall + 3600,
                 relay: true,
                 data: true,
             }),
             Action::AddMember(AddMember {
                 node: peer,
-                expires: wall + 60,
+                expires: wall + 3600,
                 relay: true,
                 data: true,
             }),
@@ -2279,7 +2279,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 address: "10.0.0.2".parse().unwrap(),
                 kind: ClaimKind::Static,
                 generation: 1,
-                valid_until: PERMANENT,
+                valid_until: wall + 3600,
             }),
             Action::ReserveAddress(ReserveAddress {
                 claim: [2; 32],
@@ -2289,7 +2289,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 address: "10.0.0.1".parse().unwrap(),
                 kind: ClaimKind::Static,
                 generation: 1,
-                valid_until: PERMANENT,
+                valid_until: wall + 3600,
             }),
         ];
         for (index, action) in actions_b.into_iter().enumerate() {
