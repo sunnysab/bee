@@ -15,7 +15,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, MutexGuard, Weak,
@@ -868,24 +868,106 @@ impl fmt::Debug for MappingFence {
     }
 }
 
+/// The connection one descriptor was when its exchange started: the kernel socket identity, the
+/// local tuple the connect produced, and the declared peer.
+///
+/// Only `capture` builds one, and it reads the facts instead of accepting them: a socket the kernel
+/// does not already report as connected to `target` cannot produce an identity, so there is no bare
+/// constructor and nothing to reuse across a swapped descriptor.
+#[derive(Debug)]
+struct StreamIdentity {
+    cookie: u64,
+    local: SocketAddr,
+    target: SocketAddr,
+}
+
+impl StreamIdentity {
+    /// Reads the identity of one already-connected descriptor.
+    fn capture(stream: &tokio::net::TcpStream, target: SocketAddr) -> io::Result<Self> {
+        if stream.peer_addr()? != target {
+            return Err(deny("NATIVE_MAPPING_PEER_CHANGED"));
+        }
+        Ok(Self {
+            cookie: super::super::socket_cookie(stream.as_fd()).map_err(core_error)?,
+            local: stream.local_addr()?,
+            target,
+        })
+    }
+
+    /// The exact local-tuple rule, kept whole so one really observed tuple can be judged alone.
+    fn local_matches(&self, local: SocketAddr) -> bool {
+        local == self.local
+    }
+
+    /// The descriptor and its local tuple must still be the ones `capture` read.
+    fn unchanged(&self, stream: &tokio::net::TcpStream) -> io::Result<()> {
+        if super::super::socket_cookie(stream.as_fd()).map_err(core_error)? != self.cookie {
+            return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
+        }
+        if !self.local_matches(stream.local_addr()?) {
+            return Err(deny("NATIVE_MAPPING_LOCAL_CHANGED"));
+        }
+        Ok(())
+    }
+
+    /// Live I/O: the peer must still answer, and must still be the declared target.
+    fn live(&self, stream: &tokio::net::TcpStream) -> io::Result<()> {
+        self.unchanged(stream)?;
+        if stream.peer_addr()? != self.target {
+            return Err(deny("NATIVE_MAPPING_PEER_CHANGED"));
+        }
+        Ok(())
+    }
+
+    /// Completion, after the codec returned its whole body: a retired peer is the only extra state
+    /// this accepts, and it never turns the connection back into a live one.
+    fn completed(&self, stream: &tokio::net::TcpStream) -> io::Result<()> {
+        self.unchanged(stream)?;
+        match stream.peer_addr() {
+            Ok(peer) if peer == self.target => Ok(()),
+            // Both FINs settled, so the kernel drops the peer name of this closed connection.
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Ok(_) => Err(deny("NATIVE_MAPPING_PEER_CHANGED")),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// One bounded, budgeted HTTP/1 stream. Every read and write revalidates the same attempt
 /// boundary the connect used, so a swapped descriptor, device or peer ends the exchange.
 struct HttpStream {
     inner: Arc<Inner>,
     stream: tokio::net::TcpStream,
     target: SocketAddr,
+    identity: StreamIdentity,
 }
 
 impl HttpStream {
-    fn check(&self) -> io::Result<()> {
+    fn boundary(&self) -> io::Result<()> {
         self.inner.http_boundary(
             self.stream.as_raw_fd(),
             self.stream.local_addr()?,
             self.target,
-        )?;
-        if self.stream.peer_addr()? != self.target {
+        )
+    }
+
+    fn check(&self) -> io::Result<()> {
+        self.boundary()?;
+        if let Err(error) = self.identity.live(&self.stream) {
             self.inner.permit.close();
-            return Err(deny("NATIVE_MAPPING_PEER_CHANGED"));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The one completion read: the codec already returned the whole body, so the connection may
+    /// be retired by both FINs. Every live boundary check still runs first, and this is never a
+    /// live stream again.
+    fn check_completed(&self) -> io::Result<()> {
+        self.boundary()?;
+        if let Err(error) = self.identity.completed(&self.stream) {
+            self.inner.permit.close();
+            return Err(error);
         }
         Ok(())
     }
@@ -1513,10 +1595,13 @@ impl controlled::Factory for Factory {
                         return Err(deny("NATIVE_MAPPING_EXCHANGE_MISSING"));
                     }
                 }
+                // The connect is the only moment this socket's identity is established.
+                let identity = StreamIdentity::capture(&stream, target)?;
                 let mut stream = HttpStream {
                     inner: self.inner.clone(),
                     stream,
                     target,
+                    identity,
                 };
                 let bytes = http_with_io(
                     &mut stream,
@@ -1524,8 +1609,9 @@ impl controlled::Factory for Factory {
                     tokio::time::Instant::from_std(deadline),
                 )
                 .await?;
-                // A reply is only a claim until the same socket boundary still holds.
-                stream.check()?;
+                // A reply is only a claim until the same socket boundary still holds; a whole body
+                // may leave a retired peer, which only completion may accept.
+                stream.check_completed()?;
                 drop(stream);
                 let now = Instant::now();
                 let mut state = self.inner.state()?;
@@ -2223,6 +2309,7 @@ impl controlled::Datagram for Datagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     // Pure Core metadata, not a HostPermit or Native FD/fixture authorization.
     fn metadata_budget(bytes: u64, control: u16) -> mesh_core::native::NativePermit {
@@ -3185,5 +3272,528 @@ mod tests {
         assert!(budget.charge_bytes(33).is_err());
         budget.close();
         assert!(budget.check().is_err());
+    }
+
+    // ---- stage 0: real loopback TCP and the real codec, no HostPermit and no HttpStream boundary ----
+    //
+    // `HttpStream` owns a `HostPermit`, which this module cannot build, so these cases stop at the
+    // kernel facts a boundary rule would have to read. They are NOT a Host boundary repro and they
+    // do not claim the ENOTCONN defect is fixed.
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    // One real loopback connection plus a duplicate descriptor for the kernel readbacks.
+    fn loopback_client(server: SocketAddr) -> (std::net::TcpStream, std::net::TcpStream) {
+        let client = std::net::TcpStream::connect(server).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let observer = client.try_clone().unwrap();
+        (client, observer)
+    }
+
+    // Serves exactly one request, writes `response`, then closes or waits for `hold` to drop.
+    fn serve_one(
+        listener: std::net::TcpListener,
+        response: Vec<u8>,
+        hold: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0; 1];
+                assert_eq!(io::Read::read(&mut connection, &mut byte).unwrap(), 1);
+                head.push(byte[0]);
+            }
+            io::Write::write_all(&mut connection, &response).unwrap();
+            if let Some(hold) = hold {
+                let _ = hold.recv_timeout(Duration::from_secs(1));
+            }
+        })
+    }
+
+    fn get_request(target: SocketAddr) -> HttpRequest {
+        HttpRequest {
+            target,
+            method: Method::Get,
+            path_and_query: "/rootDesc.xml".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    // A body with its declared length, so the codec ends on the length rather than on EOF.
+    fn reply(body: &str, close: bool) -> Vec<u8> {
+        let connection = if close { "close" } else { "keep-alive" };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    // SO_COOKIE identifies this socket, not its network namespace, and never changes for its life.
+    fn socket_cookie(fd: RawFd) -> u64 {
+        let mut cookie = 0u64;
+        let mut length = std::mem::size_of::<u64>() as libc::socklen_t;
+        // SAFETY: cookie is writable for the advertised length and the fd is owned by the caller.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_COOKIE,
+                std::ptr::from_mut(&mut cookie).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0, "SO_COOKIE: {}", io::Error::last_os_error());
+        assert_eq!(length as usize, std::mem::size_of::<u64>());
+        assert_ne!(cookie, 0);
+        cookie
+    }
+
+    // A: a complete Content-Length reply is a real codec success. The peer readback is taken
+    // where the boundary takes it, right after the codec returns: if the codec already retired the
+    // peer that is recorded and no shutdown is fabricated, otherwise this test performs the real
+    // SHUT_WR. Either way the ENOTCONN below is a fresh, bounded kernel read.
+    #[test]
+    fn stage0_complete_reply_succeeds_and_the_closed_peer_read_is_enotconn() {
+        let body = "<root><specVersion>1</specVersion></root>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = serve_one(listener, reply(body, true), None);
+        let (client, observer) = loopback_client(target);
+        assert_eq!(observer.peer_addr().unwrap(), target);
+        let local_before = observer.local_addr().unwrap();
+        assert_ne!(local_before.port(), 0);
+        // Both duplicates are the same socket, so they must answer with one cookie.
+        let cookie = socket_cookie(observer.as_raw_fd());
+        assert_eq!(socket_cookie(client.as_raw_fd()), cookie);
+        let bytes = block_on(async move {
+            let mut stream = tokio::net::TcpStream::from_std(client).unwrap();
+            http_with_io(
+                &mut stream,
+                get_request(target),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("a complete Content-Length reply is a codec success")
+        });
+        assert_eq!(
+            bytes,
+            body.as_bytes(),
+            "the whole declared body must arrive"
+        );
+        assert_eq!(
+            Sha256::digest(bytes.as_slice()),
+            Sha256::digest(body.as_bytes())
+        );
+        server.join().unwrap();
+        let retired_by_codec = match observer.peer_addr() {
+            Ok(peer) => {
+                assert_eq!(
+                    peer, target,
+                    "an open peer must still be the declared target"
+                );
+                // The codec left the write half open, so this test performs the real SHUT_WR.
+                // SAFETY: the descriptor belongs to `observer` and shutdown takes no pointers.
+                assert_eq!(
+                    unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) },
+                    0
+                );
+                false
+            }
+            // The codec already retired the peer: record it, never fabricate a second shutdown.
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => true,
+            Err(error) => panic!("the peer readback failed before ENOTCONN: {error}"),
+        };
+        // One bounded, read-only wait; nothing here writes the errno, the kernel supplies it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = loop {
+            match observer.peer_addr() {
+                Ok(peer) => assert_eq!(peer, target, "a live peer must still be the target"),
+                Err(error) => break error,
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the peer stayed readable for over one second"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::NotConnected,
+            "codec_already_retired={retired_by_codec}"
+        );
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
+        // Real values for the safety fix. The cookie must survive: a replaced fd would change it.
+        let local_after = observer.local_addr().unwrap();
+        let cookie_after = socket_cookie(observer.as_raw_fd());
+        assert_eq!(
+            cookie_after, cookie,
+            "the same socket must answer: local before {local_before}, after {local_after}"
+        );
+        // Whether the closed socket kept its local port and address is recorded here instead of
+        // asserted: the fix has to decide on that kernel fact, and this test must not assume it.
+        eprintln!(
+            "stage0 peer_close local_before={local_before} local_after={local_after} \
+             cookie_before={cookie} cookie_after={cookie_after} \
+             codec_already_retired={retired_by_codec}"
+        );
+    }
+
+    // B: the same reply on a connection the server keeps open leaves the peer readable, so the
+    // strict comparison still has a peer to compare.
+    #[test]
+    fn stage0_an_open_connection_keeps_the_peer_readable() {
+        let body = "<root><device/></root>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let server = serve_one(listener, reply(body, false), Some(hold));
+        let (client, observer) = loopback_client(target);
+        let cookie = socket_cookie(observer.as_raw_fd());
+        let bytes = block_on(async move {
+            let mut stream = tokio::net::TcpStream::from_std(client).unwrap();
+            http_with_io(
+                &mut stream,
+                get_request(target),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("a complete Content-Length reply is a codec success")
+        });
+        assert_eq!(bytes, body.as_bytes());
+        assert_eq!(
+            observer.peer_addr().unwrap(),
+            target,
+            "an open peer stays readable"
+        );
+        assert_eq!(socket_cookie(observer.as_raw_fd()), cookie);
+        assert_ne!(observer.local_addr().unwrap().port(), 0);
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    // C: a body shorter than its declared length stays a codec error; no boundary rule may turn it
+    // into a success.
+    #[test]
+    fn stage0_a_truncated_body_is_a_codec_error() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial"
+            .to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = serve_one(listener, response, None);
+        let (client, _observer) = loopback_client(target);
+        let error = block_on(async move {
+            let mut stream = tokio::net::TcpStream::from_std(client).unwrap();
+            http_with_io(
+                &mut stream,
+                get_request(target),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect_err("a short body stays a codec error")
+        });
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::Other,
+            "the codec wraps its own short read: {error:?}"
+        );
+        server.join().unwrap();
+    }
+
+    // D: a socket bound to a nonzero port and never connected also reads ENOTCONN, so the errno
+    // alone cannot mean "the peer closed normally"; its identity is a different socket.
+    #[test]
+    fn stage0_a_bound_unconnected_socket_shares_enotconn_without_an_exchange() {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: fd was just created and is not owned anywhere else.
+        let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: address is a live sockaddr_in of this socket's family with its exact length.
+        let bound = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            )
+        };
+        assert_eq!(bound, 0, "bind: {}", io::Error::last_os_error());
+        let local = socket.local_addr().unwrap();
+        assert_ne!(local.port(), 0);
+        assert_eq!(
+            socket.peer_addr().unwrap_err().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+        // A connected socket in the same process is a different socket, so it has its own cookie.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_, connected) = loopback_client(listener.local_addr().unwrap());
+        assert_ne!(
+            socket_cookie(socket.as_raw_fd()),
+            socket_cookie(connected.as_raw_fd())
+        );
+        let error = block_on(async move {
+            let mut stream = tokio::net::TcpStream::from_std(socket).unwrap();
+            http_with_io(
+                &mut stream,
+                get_request(local),
+                tokio::time::Instant::now() + Duration::from_millis(300),
+            )
+            .await
+            .expect_err("an unconnected stream cannot complete an exchange")
+        });
+        assert_ne!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "an unconnected stream must fail instead of hanging: {error:?}"
+        );
+    }
+
+    // E: the peer readback of a connection to another listener is not the declared target, so the
+    // strict comparison takes the refusal branch instead of passing.
+    #[test]
+    fn stage0_a_peer_readback_that_differs_from_the_target_is_not_the_target() {
+        let actual = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let declared = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = declared.local_addr().unwrap();
+        let (_, observer) = loopback_client(actual.local_addr().unwrap());
+        assert_eq!(observer.peer_addr().unwrap(), actual.local_addr().unwrap());
+        assert_ne!(observer.peer_addr().unwrap(), target);
+    }
+
+    // ---- stage 0b: the production connection identity, still without a HostPermit ----
+
+    // One runtime the stream stays registered with across the separate awaited steps.
+    fn current_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // stage 0b A: the whole reply is a codec success, and the production identity decides the
+    // rest: live I/O keeps refusing the retired peer, and only completion accepts it.
+    #[test]
+    fn stage0_completion_accepts_a_retired_peer_that_live_io_still_refuses() {
+        let body = "<root><specVersion>1</specVersion></root>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = serve_one(listener, reply(body, true), None);
+        let (client, observer) = loopback_client(target);
+        let local_before = observer.local_addr().unwrap();
+        let cookie_before = socket_cookie(observer.as_raw_fd());
+        let runtime = current_runtime();
+        let mut stream = runtime
+            .block_on(async move { tokio::net::TcpStream::from_std(client) })
+            .unwrap();
+        let identity = StreamIdentity::capture(&stream, target)
+            .expect("a connected socket produces the identity connect established");
+        assert!(identity.local_matches(local_before));
+        let bytes = runtime
+            .block_on(http_with_io(
+                &mut stream,
+                get_request(target),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ))
+            .expect("a complete Content-Length reply is a codec success");
+        assert_eq!(
+            bytes,
+            body.as_bytes(),
+            "the whole declared body must arrive"
+        );
+        assert_eq!(
+            Sha256::digest(bytes.as_slice()),
+            Sha256::digest(body.as_bytes())
+        );
+        server.join().unwrap();
+        // Read the real peer state first: the codec may already have retired the peer, and only
+        // when it did not does this test write the FIN itself.
+        if stream.peer_addr().is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut reader = &observer;
+            loop {
+                let mut buffer = [0; 8];
+                match io::Read::read(&mut reader, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => panic!("the codec left {read} unread body bytes"),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("{error}"),
+                }
+                assert!(Instant::now() < deadline, "the peer FIN never arrived");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // SAFETY: the descriptor belongs to `observer` and shutdown takes no pointers.
+            assert_eq!(
+                unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) },
+                0
+            );
+        }
+        // Live must keep reporting the retired peer; completion may accept exactly it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = loop {
+            if let Err(error) = identity.live(&stream) {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "live never saw the retired peer");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
+        identity
+            .completed(&stream)
+            .expect("a completed connection may be retired");
+        // Completion accepts the retirement of this socket, not a new identity.
+        assert_eq!(socket_cookie(observer.as_raw_fd()), cookie_before);
+        assert!(identity.local_matches(observer.local_addr().unwrap()));
+    }
+
+    // stage 0b B: an open peer is still readable, so both the live and the completion rule pass.
+    #[test]
+    fn stage0_an_open_peer_passes_both_live_and_completion() {
+        let body = "<root><device/></root>";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let server = serve_one(listener, reply(body, false), Some(hold));
+        let (client, observer) = loopback_client(target);
+        let cookie = socket_cookie(observer.as_raw_fd());
+        let runtime = current_runtime();
+        let mut stream = runtime
+            .block_on(async move { tokio::net::TcpStream::from_std(client) })
+            .unwrap();
+        let identity = StreamIdentity::capture(&stream, target).unwrap();
+        let bytes = runtime
+            .block_on(http_with_io(
+                &mut stream,
+                get_request(target),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ))
+            .expect("a complete Content-Length reply is a codec success");
+        assert_eq!(bytes, body.as_bytes());
+        identity
+            .live(&stream)
+            .expect("a live peer still answers the strict readback");
+        identity
+            .completed(&stream)
+            .expect("an open connection also completed its body");
+        assert_eq!(socket_cookie(observer.as_raw_fd()), cookie);
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    // stage 0b D: a bound but never connected socket has no peer, so it cannot produce an identity.
+    #[test]
+    fn stage0_identity_capture_refuses_a_bound_unconnected_socket() {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: fd was just created and is not owned anywhere else.
+        let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: address is a live sockaddr_in of this socket's family with its exact length.
+        let bound = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                std::ptr::from_ref(&address).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            )
+        };
+        assert_eq!(bound, 0, "bind: {}", io::Error::last_os_error());
+        assert_ne!(socket.local_addr().unwrap().port(), 0);
+        let runtime = current_runtime();
+        let stream = runtime
+            .block_on(async move { tokio::net::TcpStream::from_std(socket) })
+            .unwrap();
+        let error = StreamIdentity::capture(&stream, "127.0.0.1:9".parse().unwrap()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTCONN));
+    }
+
+    // stage 0b E: the capture reads the peer, so a declared target that is not the connected peer
+    // fails.
+    #[test]
+    fn stage0_identity_capture_refuses_another_target() {
+        let actual = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let declared = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (client, _observer) = loopback_client(actual.local_addr().unwrap());
+        let runtime = current_runtime();
+        let stream = runtime
+            .block_on(async move { tokio::net::TcpStream::from_std(client) })
+            .unwrap();
+        let error = StreamIdentity::capture(&stream, declared.local_addr().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "NATIVE_MAPPING_PEER_CHANGED");
+    }
+
+    // stage 0b F: one namespace is not one socket. The identity gate reads SO_COOKIE, and the tuple
+    // rule is judged on the locals the kernel really reports.
+    #[test]
+    fn stage0_a_replaced_socket_is_refused_even_in_the_same_namespace() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let (first, first_observer) = loopback_client(target);
+        let (second, second_observer) = loopback_client(target);
+        let runtime = current_runtime();
+        let (first, second) = runtime.block_on(async move {
+            let first = tokio::net::TcpStream::from_std(first).unwrap();
+            let second = tokio::net::TcpStream::from_std(second).unwrap();
+            (first, second)
+        });
+        let identity = StreamIdentity::capture(&first, target).unwrap();
+        // Real kernel facts: one namespace, two different sockets.
+        let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::native::check_socket_namespace_fd(&observer, first.as_fd()).unwrap();
+        crate::native::check_socket_namespace_fd(&observer, second.as_fd()).unwrap();
+        assert_ne!(
+            crate::native::socket_cookie(first.as_fd()).unwrap(),
+            crate::native::socket_cookie(second.as_fd()).unwrap()
+        );
+        let error = identity.completed(&second).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "NATIVE_MAPPING_SOCKET_CHANGED");
+        // The tuple rule on its own, with really observed locals.
+        assert!(identity.local_matches(first_observer.local_addr().unwrap()));
+        assert!(!identity.local_matches(second_observer.local_addr().unwrap()));
+        identity
+            .live(&first)
+            .expect("the socket that connected to the target is still the identity");
+        // A descriptor that is not a socket is never accepted as one.
+        let file = std::fs::File::open("/proc/thread-self/status").unwrap();
+        assert!(crate::native::socket_cookie(file.as_fd()).is_err());
     }
 }

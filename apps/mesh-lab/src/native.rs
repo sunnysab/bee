@@ -115,6 +115,36 @@ fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     Ok(value)
 }
 
+/// Kernel identity cookie of one live socket.
+///
+/// This observes an FD fact and authorizes nothing. It names the socket that answered, so it is
+/// only ever compared with another `SO_COOKIE` value: it is neither a namespace inode nor the
+/// `SO_NETNS_COOKIE` that two different sockets in one namespace share.
+#[cfg(any(feature = "connectivity-mapping", test))]
+pub(crate) fn socket_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
+    let mut value = 0u64;
+    let mut length = size_of::<u64>() as libc::socklen_t;
+    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
+    // sizes, and getsockopt retains neither pointer.
+    if unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_COOKIE,
+            std::ptr::from_mut(&mut value).cast(),
+            &mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    require(
+        length as usize == size_of::<u64>() && value != 0,
+        "NATIVE_SOCKET_COOKIE",
+    )?;
+    Ok(value)
+}
+
 #[cfg(any(feature = "connectivity-mapping", test))]
 fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
     require(
@@ -575,6 +605,29 @@ mod tests {
         // A non-socket descriptor cannot be observed, so it can never be accepted.
         let file = std::fs::File::open("/proc/thread-self/status").unwrap();
         assert!(namespace_cookie(file.as_fd()).is_err());
+    }
+
+    #[test]
+    fn socket_cookies_identify_one_socket_not_one_namespace() {
+        // Owned loopback kernel metadata only: no HostPermit or Native authorization is used.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let first = std::net::TcpStream::connect(server).unwrap();
+        let second = std::net::TcpStream::connect(server).unwrap();
+        let duplicate = first.try_clone().unwrap();
+        // One socket answers one cookie; a duplicate shares it and another connection does not.
+        let cookie = socket_cookie(first.as_fd()).unwrap();
+        assert_eq!(socket_cookie(duplicate.as_fd()).unwrap(), cookie);
+        assert_ne!(socket_cookie(second.as_fd()).unwrap(), cookie);
+        assert_ne!(cookie, 0);
+        // Both connections live in this one namespace, so the namespace cookie cannot tell them
+        // apart and must never stand in for the socket cookie.
+        let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        check_socket_namespace_fd(&observer, second.as_fd()).unwrap();
+        check_socket_namespace_fd(&observer, first.as_fd()).unwrap();
+        // A descriptor that is not a socket is never accepted.
+        let file = std::fs::File::open("/proc/thread-self/status").unwrap();
+        assert!(socket_cookie(file.as_fd()).is_err());
     }
 
     #[test]

@@ -779,6 +779,54 @@ scope，端到端 UPnP 不存在可用调用路径，Native UPnP 仍为 PARTIAL�
   postscan（`proof` 时刻 ≥ Add 应答处理时刻）才可 `upnp_grant`/`show`。
 
 
+### 13.3 完成态连接退役（014 ENOTCONN 回归）
+
+**原始失败不抹去**：014 的隔离 fixture 中，`HttpStream::check` 在拿到完整 `Content-Length`
+应答后 10/10 次返回裸 `Os { code: 107, kind: NotConnected }`，`discover` 因此直接失败。第一版
+解释假设“服务端先 FIN 后本端仍处 `CLOSE_WAIT`，peer 仍可查”，并据此写了“读 EOF 再显式
+`SHUT_WR`”的 stage0 用例；实测否证该前提（codec 返回时 peer 已被退休），该假设与那版用例
+一并作废，不再作为机制证据。
+
+**落地机制**（`transport.rs` + `native.rs`）：
+
+- `native::socket_cookie(BorrowedFd) -> Result<u64>`（`getsockopt(SOL_SOCKET, SO_COOKIE)`，
+  `cfg(any(feature = "connectivity-mapping", test))`）与 `namespace_cookie` 同形状：只读 FD
+  元数据、校验实际长度与非零、不铸造任何授权，也不新增依赖。
+- `StreamIdentity`：`connect` 成功后由唯一构造函数 `capture(&TcpStream, target)` 读取三件事实
+  ——严格 `peer_addr() == target`、实际 `local_addr()`、`SO_COOKIE`。未连接的 socket 没有 peer，
+  `capture` 必然失败；identity 没有裸构造入口，也不设“已确认”布尔位。
+- 每个 `poll_read`/`poll_write`/`poll_shutdown` 仍走原 `http_boundary`（namespace、device/index、
+  `O_NONBLOCK`/`FD_CLOEXEC`、target、observed mesh、当前 permit、deadline、字节/控制预算），
+  再叠加身份门：`SO_COOKIE` 必须相同、实际 local 必须等于 capture 读到的值、`peer_addr()?`
+  仍必须等于 target。任何 `NotConnected` 在 live 路径照旧向上传播。
+- 只有 `http_with_io(...).await?` 返回完整 `Ok` 之后，私有 `HttpStream::check_completed` 才执行：
+  先跑同一套边界与身份门，再允许 `peer_addr()` 的 `NotConnected` 表示“这条连接已随完整应答
+  退休”；`Ok(peer)` 仍必须等于 target，其余 errno 保持原 kind，错 peer/cookie/local 一律拒绝并
+  照原样 `permit.close()`。completion 不把连接变回 live，也不放宽任何 I/O 路径。
+- 之后所有账本/`management_current`/`policy.current`/证明/清理/60s 租期/deadline/ABI 12B/
+  `BindingState.valid` 语义一字不动。
+
+**两种 cookie 不可互换**：`SO_NETNS_COOKIE` 标识网络命名空间，同一 namespace 里所有 socket 都
+共享它，因此不能识别“还是不是同一个 socket”；`SO_COOKIE` 标识 socket 本身，同一 socket 的
+`dup` 共享、另一个连接不同。本修复用它，并用真实用例证明“同一 namespace、不同 socket”必须被
+拒绝。
+
+**已拒绝的方案**：全局容忍 `NotConnected`（会让未连接/半断开也通过）；删掉 `stream.check()`；
+把首次读到的 peer 缓存下来替代 live 校验（等于取消逐 I/O 复验）；给“local 端口为 0”开豁免
+（实测 local 在退休后并未重置，豁免只会掩盖替换）；按 `SocketEOF` 之类分类把错误体当成功；
+为测试铸造 `HostPermit` 或放宽 OS/device 检查；同时新增 `peer_confirmed` 之类跨 clone 的布尔位。
+
+**残余风险**：`SO_COOKIE` 是 socket 身份、不是连接身份——同一 socket 上再次 `connect()` 到同一
+target 会得到新连接而 cookie 不变；本仓库不存在 `HttpStream` 之外的二次 connect 路径，这条依赖
+“该 fd 由 `HttpStream` 独占”的前提。关闭后的 socket 仍留在进程内，completion 只读不写，不代表
+可以继续 I/O 或已发布任何映射。
+
+**验证边界**：新增用例只覆盖 `StreamIdentity::capture/live/completed` 与
+`native::socket_cookie` 的真实 loopback 行为（完整应答退休、keepalive、截断应答不进 completion、
+已 bind 未 connect 无法 capture、错 target、替换 socket、非 socket fd）。`check_completed` 中的
+`http_boundary` 半段仍需真实 `HostPermit`，因此本修复的单元证据是
+NOT_HOST_FACTORY_REPRO / NOT_NATIVE，不能据此声称 isolated fixture 或端点已 PASS。
+
 ## 14 参考
 
 - `docs/adr/native-upnp-slice.md`（历史背景与已落地部分）
