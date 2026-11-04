@@ -2444,7 +2444,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         let packet = crate::experiment::ipv4(b"isolated dht chain data");
         let (_, now) = clock(started)?;
-        node_b.send_ip(route, &packet, 8, None, now)?;
+        if let Err(error) = node_b.send_ip(route, &packet, 8, None, now) {
+            eprintln!(
+                "native_isolated_chain stage=data-miss error={error} peer_drops={:?} \
+                 publisher_drops={:?}",
+                node_b.stats.drop_reasons, node.stats.drop_reasons
+            );
+            return Err(error);
+        }
         let data_deadline = Instant::now() + Duration::from_secs(5);
         let mut delivered = false;
         while Instant::now() < data_deadline {
