@@ -1414,11 +1414,19 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             mapping_allow: false,
             dht_allow: DhtMode::Lookup,
         }),
-        // DATA from the peer to this node is granted by an explicit rule, not by membership.
+        // DATA needs explicit rules and both sides evaluate one of the directions, so each node
+        // carries both: peer→local and local→peer.
         Action::PutAclRule(PutAclRule {
             rule: [21; 16],
             subject: peer,
             resource: node_resource(&local),
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }),
+        Action::PutAclRule(PutAclRule {
+            rule: [22; 16],
+            subject: local,
+            resource: node_resource(&peer),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
@@ -1860,7 +1868,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Claims {
                     network,
                     epoch: 1,
-                    author_seq: 6,
+                    author_seq: 7,
                     issued: wall,
                     expires: PERMANENT,
                     capability_proof: [0; 32],
@@ -1872,7 +1880,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let commit_deadline = Instant::now() + Duration::from_secs(5);
             while node
                 .management_state()
-                .is_none_or(|state| state.head().0 != 6)
+                .is_none_or(|state| state.head().0 != 7)
             {
                 if Instant::now() > commit_deadline {
                     return Err(Error::Invalid("NATIVE_CHAIN_REMOVE_NOT_COMMITTED"));
@@ -2214,7 +2222,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 dht_allow: DhtMode::Lookup,
             }),
             Action::PutAclRule(PutAclRule {
-                rule: [22; 16],
+                rule: [23; 16],
+                subject: peer,
+                resource: node_resource(&local),
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }),
+            Action::PutAclRule(PutAclRule {
+                rule: [24; 16],
                 subject: local,
                 resource: node_resource(&peer),
                 effect: Effect::Allow,
