@@ -696,7 +696,7 @@ impl controlled::Factory for Factory {
                 context.socket,
                 purpose == Purpose::Live,
                 socket.local_addr()?,
-                self.inner.target(),
+                self.inner.target_for(protocol),
                 self.inner.interface
             );
         }
@@ -880,9 +880,6 @@ impl Datagram {
             *phase
         } else {
             match request {
-                Request::Upnp(UpnpRequestView::Search) if self.protocol == Protocol::UpnpSsdp => {
-                    *phase
-                }
                 Request::Pcp(PcpRequestView::Announce { client_ip })
                     if client_ip == *self.inner.mesh.ip()
                         && matches!(*phase, Phase::Idle | Phase::Announce) =>
@@ -1063,9 +1060,9 @@ impl Datagram {
         let response = match self.protocol {
             Protocol::Pcp => controlled::pcp_response(&bytes[..read]).map(Response::Pcp),
             Protocol::NatPmp => controlled::nat_pmp_response(&bytes[..read]).map(Response::Pmp),
-            // The SSDP reply is text the IGD client parses itself; this layer only owns the
-            // socket, the source filter above and the length bound.
-            Protocol::UpnpSsdp => return Ok(read),
+            // An SSDP reply never arrives on a connected socket; it comes through `recv_from`
+            // as text the IGD client parses itself.
+            Protocol::UpnpSsdp => return Err(io::ErrorKind::Unsupported.into()),
         };
         match response {
             // Preserve the SDK's own failure/fallback classification without granting ownership.
