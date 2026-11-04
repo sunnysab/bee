@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{name}_mapping_lifecycle'
-         for name in ('pmp', 'pcp')}
+         for name in ('pmp', 'pcp', 'upnp')}
 CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
 CASES['dht-empty'] = ('connectivity::join_tests::native_isolated_dht_tests::'
@@ -85,6 +85,12 @@ SUMMARIES = {
     'chain-expiry': re.compile(
         r'^native_isolated_chain_degraded mapping=expired expired=true approval_gone=true '
         r'.*stored_before=true new_announces=0 rebound=true ',
+        re.MULTILINE),
+    # The IGD case must show a real discovery, a real mapping and a real cleanup.
+    'upnp': re.compile(
+        r'^native_mapping protocol=Upnp maps=(?!0\b|1\b)\d+ cleanup_attempts=(?!0\b)\d+ '
+        r'control_sources=(?!0\b)\d+ scope_a=\d+ scope_b=\d+ mesh_cookie=\d+ '
+        r'resources_rebound=true ',
         re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(
@@ -507,9 +513,13 @@ def run(args):
                 and grant['gateway_mapping'] is None
                 and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
     else:
+        # Each wire case names exactly the protocol it exercises; the IGD case also names the one
+        # HTTP port this fixture serves, so a grant cannot open a wider surface.
+        protocol = {'pcp': 'pcp', 'pmp': 'nat-pmp', 'upnp': 'upnp'}[args.case]
+        ports = [49_152] if args.case == 'upnp' else []
         require(not isolated
                 and grant['gateway_mapping'] == {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
-                    'protocols': ['pcp' if args.case == 'pcp' else 'nat-pmp'], 'upnp_http_ports': []},
+                    'protocols': [protocol], 'upnp_http_ports': ports},
                 'mapping grant')
     clock = json.loads(private_bytes(directory / 'clock.json'))
     require(type(clock.get('wall')) in (int, float) and type(clock.get('monotonic')) in (int, float),
@@ -689,7 +699,7 @@ exit "$payload_status"
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
+    require(set(CASES) == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
                            'chain-expiry', 'chain-change', 'chain-recovery', 'chain-removed',
                            'chain-expired', 'chain-replay', 'chain-foreign'}, 'cases')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)

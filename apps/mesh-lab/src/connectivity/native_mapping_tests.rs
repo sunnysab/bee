@@ -421,12 +421,17 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol) -> Result<HostPermit> 
         .gateway_mapping
         .clone()
         .ok_or(Error::Invalid("MAPPING_FIXTURE_ROLE"))?;
+    let ports = if protocol == MappingProtocol::Upnp {
+        vec![49_152]
+    } else {
+        Vec::new()
+    };
     if build.public_dht
         || build.discovery_peers
         || mapping.protocols != [protocol]
         || mapping.mesh != MESH
         || mapping.gateway != *GATEWAY.ip()
-        || !mapping.upnp_http_ports.is_empty()
+        || mapping.upnp_http_ports != ports
     {
         return Err(Error::Invalid("MAPPING_FIXTURE_ROLE"));
     }
@@ -506,6 +511,30 @@ pub(super) fn drive(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
+}
+
+/// What the PCP/PMP fixture saw, in the shape the run assertions read.
+fn wire_counts(gateway: &Gateway) -> (usize, usize, usize, usize, Option<&'static str>) {
+    let facts = gateway.facts.lock().unwrap();
+    (
+        facts.maps,
+        facts.deletes,
+        facts.map_queries,
+        facts.sources.len(),
+        facts.error,
+    )
+}
+
+/// What the IGD fixture saw, in the same shape. `sources` counts SSDP searches.
+fn igd_counts(igd: &Igd) -> (usize, usize, usize, usize, Option<&'static str>) {
+    let facts = igd.facts.lock().unwrap();
+    (
+        facts.maps,
+        facts.deletes,
+        facts.queries,
+        facts.searches,
+        facts.error,
+    )
 }
 
 fn run(protocol: MappingProtocol) -> Result<()> {
@@ -615,7 +644,13 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         at,
         0,
     )?;
-    let mut gateway = Gateway::start(protocol, expires, EXTERNAL, 6)?;
+    // UPnP needs an IGD over SSDP and HTTP; the wire gateway serves PCP and PMP.
+    let mut wire = (protocol != MappingProtocol::Upnp)
+        .then(|| Gateway::start(protocol, expires, EXTERNAL, 6))
+        .transpose()?;
+    let mut igd = (protocol == MappingProtocol::Upnp)
+        .then(|| Igd::start(*GATEWAY.ip(), 49_152))
+        .transpose()?;
     let scenario = (|| -> Result<(u64, u64, u64)> {
         node.enable_management(
             crate::management::Config {
@@ -669,12 +704,22 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         let first = node
             .port_mapping_observation()
             .ok_or(Error::Invalid("MAPPING_FIXTURE_FIRST_OBSERVATION"))?;
-        if first.external != EXTERNAL || first.local != MESH {
+        // An IGD names its own address and picks the external port; the wire protocols answer
+        // with the declared tuple.
+        let external_ok = if protocol == MappingProtocol::Upnp {
+            first.external.ip() == GATEWAY.ip() && first.external.port() != 0
+        } else {
+            first.external == EXTERNAL
+        };
+        if !external_ok || first.local != MESH {
             return Err(Error::Invalid("MAPPING_FIXTURE_FIRST_TUPLE"));
         }
         // Gate C stage 1: the tuple the mapping just granted must really reach this Node's own
         // mesh socket. The observer talks from a declared mesh port, the forwarder stands in for
         // the NAT, and the Node's own HopAuth failure counter proves the datagram arrived.
+        // The IGD fixture records mappings but forwards nothing, so the reachability probe is a
+        // wire-protocol fact only.
+        if protocol != MappingProtocol::Upnp {
         let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
         let observer_source = SocketAddr::V4(
             observer
@@ -711,6 +756,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         eprintln!(
             "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} undeclared_source={denied} arrived_and_rejected=true"
         );
+        }
         node.submit_config(
             ops[4].clone(),
             wall()?,
@@ -741,7 +787,12 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         if !withdrawn {
             return Err(Error::Invalid("MAPPING_FIXTURE_NO_WITHDRAWAL"));
         }
-        if second.external != EXTERNAL {
+        let resumed_ok = if protocol == MappingProtocol::Upnp {
+            second.external.ip() == GATEWAY.ip() && second.external.port() != 0
+        } else {
+            second.external == EXTERNAL
+        };
+        if !resumed_ok {
             return Err(Error::Invalid("MAPPING_FIXTURE_RESUMED_EXTERNAL"));
         }
         if second.generation <= first.generation {
@@ -757,17 +808,19 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     })();
     let cleanup = runtime.block_on(node.disable_port_mapping());
     drop(node);
-    let joined = gateway.join();
-    let facts = gateway.facts.lock().unwrap();
-    let gateway_error = facts.error;
-    let (maps, deletes, queries, sources) = (
-        facts.maps,
-        facts.deletes,
-        facts.map_queries,
-        facts.sources.len(),
-    );
-    drop(facts);
-    drop(gateway);
+    let mut joined = Ok(());
+    let mut seen = (0usize, 0usize, 0usize, 0usize, None);
+    if let Some(gateway) = wire.as_mut() {
+        joined = gateway.join();
+        seen = wire_counts(gateway);
+    }
+    if let Some(igd) = igd.as_mut() {
+        joined = igd.join();
+        seen = igd_counts(igd);
+    }
+    let (maps, deletes, queries, sources, gateway_error) = seen;
+    drop(wire);
+    drop(igd);
     drop(runtime);
     let mesh_rebound = UdpSocket::bind(MESH);
     let gateway_rebound = UdpSocket::bind(GATEWAY);
@@ -802,6 +855,12 @@ fn owned_native_pmp_mapping_lifecycle() -> Result<()> {
 #[ignore = "requires fixed current mapping authorization and owned namespace"]
 fn owned_native_pcp_mapping_lifecycle() -> Result<()> {
     run(MappingProtocol::Pcp)
+}
+
+#[test]
+#[ignore = "requires fixed current mapping authorization and owned namespace"]
+fn owned_native_upnp_mapping_lifecycle() -> Result<()> {
+    run(MappingProtocol::Upnp)
 }
 
 // ---- UPnP: a real SSDP responder and a minimal IGD over HTTP ----
@@ -862,10 +921,12 @@ const IGD_SCHEMA: &str = r#"<?xml version="1.0"?>
 pub(super) struct IgdFacts {
     pub(super) searches: usize,
     pub(super) replies: usize,
+    pub(super) queries: usize,
     pub(super) descriptions: usize,
     pub(super) schemas: usize,
     pub(super) actions: Vec<String>,
     pub(super) mappings: std::collections::BTreeMap<u16, (u16, String)>,
+    pub(super) maps: usize,
     pub(super) deletes: usize,
     pub(super) error: Option<&'static str>,
 }
@@ -874,6 +935,20 @@ pub(super) struct Igd {
     stop: Arc<AtomicBool>,
     pub(super) facts: Arc<Mutex<IgdFacts>>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+impl Igd {
+    /// Stops both fixture threads and reports a fixture-side protocol failure.
+    pub(super) fn join(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        for task in self.tasks.drain(..) {
+            let _ = task.join();
+        }
+        if let Some(error) = self.facts.lock().unwrap().error {
+            return Err(Error::Invalid(error));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Igd {
@@ -1051,6 +1126,9 @@ fn soap(body: &str, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
         return (500, soap_envelope("<s:Fault/>"));
     };
     state.actions.push(action.to_string());
+    if action == "GetExternalIPAddress" {
+        state.queries += 1;
+    }
     match action {
         "GetExternalIPAddress" => (
             200,
@@ -1070,6 +1148,7 @@ fn soap(body: &str, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
             };
             let description = tag_text(body, "NewPortMappingDescription").unwrap_or_default();
             state.mappings.insert(external, (internal, description));
+            state.maps += 1;
             (
                 200,
                 soap_envelope(

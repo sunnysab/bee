@@ -1464,6 +1464,7 @@ name = "mesh-lab"
 version = "0.1.0"
 dependencies = [
  "hmac",
+ "igd-next",
  "libc",
  "mainline",
  "mesh-core",
