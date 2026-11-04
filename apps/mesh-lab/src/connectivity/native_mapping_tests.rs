@@ -803,3 +803,351 @@ fn owned_native_pmp_mapping_lifecycle() -> Result<()> {
 fn owned_native_pcp_mapping_lifecycle() -> Result<()> {
     run(MappingProtocol::Pcp)
 }
+
+// ---- UPnP: a real SSDP responder and a minimal IGD over HTTP ----
+
+const SSDP_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
+
+const IGD_DESCRIPTOR: &str = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<device>
+<deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+<friendlyName>bee native fixture</friendlyName>
+<manufacturer>bee</manufacturer>
+<modelName>isolated fixture</modelName>
+<UDN>uuid:bee-native-fixture</UDN>
+<serviceList>
+<service>
+<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+<serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId>
+<controlURL>/ctl/IPConn</controlURL>
+<eventSubURL>/evt/IPConn</eventSubURL>
+<SCPDURL>/IPConn.xml</SCPDURL>
+</service>
+</serviceList>
+</device>
+</root>"#;
+
+const IGD_SCHEMA: &str = r#"<?xml version="1.0"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<actionList>
+<action><name>GetExternalIPAddress</name><argumentList>
+<argument><name>NewExternalIPAddress</name><direction>out</direction></argument>
+</argumentList></action>
+<action><name>AddPortMapping</name><argumentList>
+<argument><name>NewRemoteHost</name><direction>in</direction></argument>
+<argument><name>NewExternalPort</name><direction>in</direction></argument>
+<argument><name>NewProtocol</name><direction>in</direction></argument>
+<argument><name>NewInternalPort</name><direction>in</direction></argument>
+<argument><name>NewInternalClient</name><direction>in</direction></argument>
+<argument><name>NewEnabled</name><direction>in</direction></argument>
+<argument><name>NewPortMappingDescription</name><direction>in</direction></argument>
+<argument><name>NewLeaseDuration</name><direction>in</direction></argument>
+</argumentList></action>
+<action><name>DeletePortMapping</name><argumentList>
+<argument><name>NewRemoteHost</name><direction>in</direction></argument>
+<argument><name>NewExternalPort</name><direction>in</direction></argument>
+<argument><name>NewProtocol</name><direction>in</direction></argument>
+</argumentList></action>
+<action><name>GetGenericPortMappingEntry</name><argumentList>
+<argument><name>NewPortMappingIndex</name><direction>in</direction></argument>
+<argument><name>NewRemoteHost</name><direction>out</direction></argument>
+</argumentList></action>
+</actionList>
+</scpd>"#;
+
+#[derive(Default)]
+pub(super) struct IgdFacts {
+    pub(super) searches: usize,
+    pub(super) replies: usize,
+    pub(super) descriptions: usize,
+    pub(super) schemas: usize,
+    pub(super) actions: Vec<String>,
+    pub(super) mappings: std::collections::BTreeMap<u16, (u16, String)>,
+    pub(super) deletes: usize,
+    pub(super) error: Option<&'static str>,
+}
+
+pub(super) struct Igd {
+    stop: Arc<AtomicBool>,
+    pub(super) facts: Arc<Mutex<IgdFacts>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Igd {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for task in self.tasks.drain(..) {
+            let _ = task.join();
+        }
+    }
+}
+
+impl Igd {
+    /// Serves SSDP on the well known multicast group and the IGD control surface on TCP.
+    pub(super) fn start(host: Ipv4Addr, http: u16) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let facts = Arc::new(Mutex::new(IgdFacts::default()));
+        let ssdp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 1900))?;
+        // Join on the fixture's own address, so the group is bound to the interface under test.
+        ssdp.join_multicast_v4(&SSDP_MULTICAST, &host)?;
+        ssdp.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let listener = std::net::TcpListener::bind((host, http))?;
+        // The listener may have been asked for any free port; the search reply must name the real one.
+        let http = listener.local_addr()?.port();
+        // A blocking accept would keep the fixture thread alive after the test is done.
+        listener.set_nonblocking(true)?;
+
+        let (seen, recorded) = (stop.clone(), facts.clone());
+        let ssdp_task = thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            while !seen.load(Ordering::Acquire) {
+                let (n, peer) = match ssdp.recv_from(&mut buffer) {
+                    Ok(value) => value,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        recorded.lock().unwrap().error = Some("ssdp receive");
+                        break;
+                    }
+                };
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                if !request.starts_with("M-SEARCH") {
+                    continue;
+                }
+                recorded.lock().unwrap().searches += 1;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: \
+                     urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nUSN: \
+                     uuid:bee-native-fixture::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+                     EXT:\r\nSERVER: Linux/1.0 UPnP/1.1 bee/0.1\r\nLOCATION: \
+                     http://{host}:{http}/rootDesc.xml\r\n\r\n"
+                );
+                match ssdp.send_to(reply.as_bytes(), peer) {
+                    Ok(_) => recorded.lock().unwrap().replies += 1,
+                    Err(_) => recorded.lock().unwrap().error = Some("ssdp reply"),
+                }
+            }
+        });
+
+        let (seen, recorded) = (stop.clone(), facts.clone());
+        let http_task = thread::spawn(move || {
+            while !seen.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(_error) = serve_igd(stream, &recorded, host) {
+                            recorded.lock().unwrap().error = Some("igd http");
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        recorded.lock().unwrap().error = Some("igd accept");
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            stop,
+            facts,
+            tasks: vec![ssdp_task, http_task],
+        })
+    }
+}
+
+fn serve_igd(mut stream: std::net::TcpStream, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+    let mut length = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(value) = trimmed.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body)?;
+    let body = String::from_utf8_lossy(&body).to_string();
+    if let Some(query) = target.find('?') {
+        target.truncate(query);
+    }
+    let (status, payload, content_type) = match target.as_str() {
+        "/rootDesc.xml" => {
+            facts.lock().unwrap().descriptions += 1;
+            ("200 OK", IGD_DESCRIPTOR.to_string(), "text/xml")
+        }
+        "/IPConn.xml" => {
+            facts.lock().unwrap().schemas += 1;
+            ("200 OK", IGD_SCHEMA.to_string(), "text/xml")
+        }
+        "/ctl/IPConn" => {
+            let (code, payload) = soap(&body, facts, host);
+            (if code == 200 { "200 OK" } else { "500 Internal Server Error" }, payload, "text/xml")
+        }
+        _ => ("404 Not Found", String::new(), "text/plain"),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=\"utf-8\"\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn tag_text(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find(&close)? + start;
+    Some(body[start..end].trim().to_string())
+}
+
+fn soap_envelope(inner: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>{inner}</s:Body>\
+         </s:Envelope>"
+    )
+}
+
+/// Answers one SOAP action and records what the fixture itself saw.
+fn soap(body: &str, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
+    let mut state = facts.lock().unwrap();
+    let action = if body.contains("AddPortMapping") {
+        "AddPortMapping"
+    } else if body.contains("DeletePortMapping") {
+        "DeletePortMapping"
+    } else if body.contains("GetGenericPortMappingEntry") {
+        "GetGenericPortMappingEntry"
+    } else if body.contains("GetExternalIPAddress") {
+        "GetExternalIPAddress"
+    } else {
+        state.error = Some("unknown soap action");
+        return (500, soap_envelope("<s:Fault/>"));
+    };
+    state.actions.push(action.to_string());
+    match action {
+        "GetExternalIPAddress" => (
+            200,
+            soap_envelope(&format!(
+                "<u:GetExternalIPAddressResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\
+                 <NewExternalIPAddress>{host}</NewExternalIPAddress>\
+                 </u:GetExternalIPAddressResponse>"
+            )),
+        ),
+        "AddPortMapping" => {
+            let (Some(external), Some(internal)) = (
+                tag_text(body, "NewExternalPort").and_then(|v| v.parse().ok()),
+                tag_text(body, "NewInternalPort").and_then(|v| v.parse().ok()),
+            ) else {
+                state.error = Some("add without ports");
+                return (500, soap_envelope("<s:Fault/>"));
+            };
+            let description = tag_text(body, "NewPortMappingDescription").unwrap_or_default();
+            state.mappings.insert(external, (internal, description));
+            (
+                200,
+                soap_envelope(
+                    "<u:AddPortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>",
+                ),
+            )
+        }
+        "DeletePortMapping" => {
+            let Some(external) = tag_text(body, "NewExternalPort").and_then(|v| v.parse().ok())
+            else {
+                state.error = Some("delete without port");
+                return (500, soap_envelope("<s:Fault/>"));
+            };
+            if state.mappings.remove(&external).is_some() {
+                state.deletes += 1;
+                (
+                    200,
+                    soap_envelope(
+                        "<u:DeletePortMappingResponse xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>",
+                    ),
+                )
+            } else {
+                (500, upnp_fault(714, "NoSuchEntryInArray"))
+            }
+        }
+        // The fixture keeps an empty table, so the first index is already out of range.
+        _ => (500, upnp_fault(713, "SpecifiedArrayIndexInvalid")),
+    }
+}
+
+fn upnp_fault(code: u16, description: &str) -> String {
+    soap_envelope(&format!(
+        "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>\
+         <UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>{code}</errorCode>\
+         <errorDescription>{description}</errorDescription></UPnPError></detail></s:Fault>"
+    ))
+}
+
+/// Drives the fixture with the same IGD client the native mapping uses.
+#[test]
+fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
+    let igd = Igd::start(Ipv4Addr::LOCALHOST, 0)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Invalid("IGD_FIXTURE_RUNTIME"))?;
+    let mut options = igd_next::SearchOptions::default();
+    options.timeout = Some(Duration::from_secs(2));
+    // Bind the search to the loopback so the multicast leaves through the fixture's interface,
+    // and name that loopback as the trusted gateway: the client refuses an implicit one.
+    options.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    options.allowed_gateway_ips = vec![Ipv4Addr::LOCALHOST.into()];
+    let discovered = runtime.block_on(igd_next::aio::tokio::search_gateway(options));
+    let gateway =
+        discovered.map_err(|_| Error::Invalid("IGD_FIXTURE_DISCOVERY"))?;
+    let external = runtime
+        .block_on(gateway.get_external_ip())
+        .map_err(|_| Error::Invalid("IGD_FIXTURE_EXTERNAL_IP"))?;
+    assert_eq!(external, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47817));
+    let mapped = runtime
+        .block_on(gateway.add_any_port(
+            igd_next::PortMappingProtocol::UDP,
+            local,
+            3600,
+            "bee-fixture",
+        ))
+        .map_err(|_| Error::Invalid("IGD_FIXTURE_MAP"))?;
+    assert_ne!(mapped, 0);
+    runtime
+        .block_on(gateway.remove_port(igd_next::PortMappingProtocol::UDP, mapped))
+        .map_err(|_| Error::Invalid("IGD_FIXTURE_UNMAP"))?;
+    let facts = igd.facts.lock().unwrap();
+    assert!(facts.error.is_none(), "fixture error {:?}", facts.error);
+    assert!(facts.searches >= 1, "no SSDP search arrived");
+    assert!(facts.descriptions >= 1, "device description was not read");
+    assert!(facts.schemas >= 1, "service description was not read");
+    assert!(facts.mappings.is_empty(), "mapping was not deleted");
+    assert_eq!(facts.deletes, 1, "delete was not observed");
+    Ok(())
+}
