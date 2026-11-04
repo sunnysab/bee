@@ -477,6 +477,7 @@ mod tests {
         let mapping = s.gateway_mapping.as_mut().unwrap();
         mapping.mesh = "11.0.0.1:47817".parse().unwrap();
         mapping.gateway = "11.0.0.3".parse().unwrap();
+        mapping.upnp_http_ports = vec![49_152];
         let facts = Fixture {
             host_uid: 1000,
             userns: 11,
@@ -564,7 +565,7 @@ mod tests {
         bad.gateway_mapping.as_mut().unwrap().gateway = "11.0.0.2".parse().unwrap();
         assert!(mint(&bad, &bad).is_err());
         bad = s.clone();
-        bad.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![49004];
+        bad.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![49_156];
         assert!(mint(&bad, &bad).is_err());
     }
 }
