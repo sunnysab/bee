@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launch one independently approved, private Native mapping fixture. Never mint grants."""
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -102,11 +103,38 @@ SUMMARIES = {
 DEFAULT_SUMMARY = re.compile(
     r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', re.MULTILINE)
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+# A stop is bounded twice: SIGTERM to the whole group, this much grace, then SIGKILL, then this
+# much time for the group to leave the process table.
+STOP_GRACE = 3.0
+STOP_SETTLE = 1.0
+# Linux PR_SET_CHILD_SUBREAPER / PR_GET_CHILD_SUBREAPER. Only the offline selfcheck turns the
+# flag on, and it puts back whatever value it read there, never an assumed 0.
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
 
 
 def require(value, message):
     if not value:
         raise RuntimeError(message)
+
+
+def child_subreaper(enabled=None):
+    """Read, or set, the reaper flag for orphaned descendants; return the value it replaced.
+
+    Only the offline selfcheck uses this: an orphan that outlives its parent then turns up as our
+    own child, so waitpid on a pid we already know can collect it instead of hoping init is quick.
+    `enabled=None` only reads. The caller puts back the value it read, because the flag was not
+    necessarily 0 when the selfcheck started; a real fixture run never touches it at all.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    previous = ctypes.c_int(0)
+    require(libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(previous), 0, 0, 0) == 0,
+            'child subreaper read')
+    if enabled is None:
+        return previous.value
+    require(libc.prctl(PR_SET_CHILD_SUBREAPER, int(enabled), 0, 0, 0) == 0,
+            'child subreaper control')
+    return previous.value
 
 
 def sha(data):
@@ -359,26 +387,238 @@ def check_ruleset(path, case='pmp'):
 
 
 
-def stop_owned(process):
-    if process.poll() is None:
+def close_if_open(*fds):
+    """Close every descriptor at most once; an already closed one is only a diagnostic."""
+    for fd in fds:
+        if fd is None:
+            continue
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            os.close(fd)
+        except OSError:
             pass
-    process.wait(timeout=5)
+
+
+class OwnedProcesses:
+    """The processes we created, read one known /proc entry at a time.
+
+    Membership never comes from a listing. The only seed is the leader we started, and every
+    other member is a pid a known member reports in its own `children` field, so an unrelated
+    process cannot enter the set. The only files read are /proc/<known pid>/stat and
+    /proc/<known pid>/task/<known pid>/children; no directory is ever enumerated and no cmdline
+    or environ is ever read.
+
+    Identity is the pair (pid, starttime): a different start time proves the number was reused,
+    so the reading is dropped instead of being attributed to our member. Identity is not what
+    authorizes a signal; signals address the group only while the leader is unreaped.
+    """
+
+    # Field 22 of /proc/<pid>/stat, counted after the comm field and its closing paren.
+    STARTTIME = 19
+
+    def __init__(self, leader):
+        self.pids = {leader}
+        self.started = {}
+        self.states = {}
+        self.incomplete = set()
+
+    def observe(self):
+        """Refresh every known pid, then adopt the children of the ones still running."""
+        # Rebuilt each round: a subtree stays unproven only while its owner can still be read,
+        # so a member later proven gone also drops its `incomplete` entry.
+        self.incomplete = set()
+        for pid in sorted(self.pids):
+            self.states[pid] = self.read_state(pid)
+            if self.states[pid] == 'live':
+                self.pids |= self._children(pid)
+        return self.states
+
+    def read_state(self, pid):
+        """One known pid's state, from its own /proc entry and its own start time."""
+        try:
+            with open(f'/proc/{pid}/stat', 'rb') as handle:
+                fields = handle.read().rsplit(b') ', 1)[-1].split()
+        except FileNotFoundError:
+            return 'gone'  # ENOENT: the kernel has no such process
+        except OSError:
+            return 'unknown'  # anything else proves nothing
+        try:
+            state, started = fields[0], int(fields[self.STARTTIME])
+        except (IndexError, ValueError):
+            return 'unknown'
+        if self.started.setdefault(pid, started) != started:
+            return 'gone'  # the number was reused: our member is gone
+        return 'zombie' if state == b'Z' else 'live'
+
+    def _children(self, pid):
+        """The pids one known process reports as its children.
+
+        The field is a kernel option; when it cannot be read the subtree of that process is
+        unproven, so the pid is recorded instead of being treated as childless. A member can
+        exit between the stat read above and this open, so the same pid is read once more
+        first: an explicit gone is a fact, and only a pid still there keeps its subtree
+        unproven.
+        """
+        try:
+            with open(f'/proc/{pid}/task/{pid}/children', 'rb') as handle:
+                return {int(entry) for entry in handle.read().split()}
+        except (OSError, ValueError):
+            self.states[pid] = self.read_state(pid)
+            if self.states[pid] != 'gone':
+                self.incomplete.add(pid)
+            return set()
+
+    def live(self):
+        return {pid for pid, state in self.states.items() if state == 'live'}
+
+    def zombies(self):
+        return {pid for pid, state in self.states.items() if state == 'zombie'}
+
+
+def reap_owned_zombies(zombies):
+    """Collect the group zombies that are our own children.
+
+    waitpid refuses every process that is not our child, so this ownership comes from the kernel
+    rather than from a pid probe that cannot tell a zombie from a survivor.
+    """
+    reaped = []
+    for pid in zombies:
+        try:
+            collected, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue
+        if collected:
+            reaped.append(pid)
+    return reaped
+
+
+def stop_owned(process, record=None, grace=STOP_GRACE, settle=STOP_SETTLE):
+    """Bounded stop of the owned process tree, and the facts it actually produced.
+
+    SIGTERM to the group first, the grace second, SIGKILL only if the grace expires or a member
+    survives. Both signals address the group id and are sent only while the leader is unreaped:
+    the kernel keeps that number allocated to a zombie, and process, group and session ids share
+    one number space, so the group addressed here is provably the one we started. Once the
+    leader is out of the table the id may already be recycled, and this function only observes.
+
+    SIGTERM still goes out when the leader is already a zombie, because known descendants may
+    still sit in the group; `signals` therefore says what was delivered, never why the process
+    stopped or that it shut down gracefully. Observation never leaves the owned tree, and an
+    unproven cleanup is reported as such: a pid whose entry cannot be read is unknown rather
+    than gone, and a subtree whose `children` field cannot be read is incomplete rather than
+    empty. The facts cover the known process tree only (`observation_scope`), so
+    `known_remaining` False means "no member we observed is left", never "the whole group is
+    proven empty": descendants no known pid reports are outside this evidence
+    (`descendant_coverage`), and the group being gone is only shown when the PID namespace is
+    destroyed.
+    """
+    facts = {} if record is None else record
+    pgid = process.pid
+    tree = OwnedProcesses(pgid)
+    facts.update(pgid=pgid, signals=[], escalated=False, reaped=process.returncode is not None,
+                 known_remaining=None, observation_scope='known_process_tree',
+                 descendant_coverage='not_proven', observed_pids=[],
+                 group_zombies=[], reaped_zombies=[], group_unknown=[], group_incomplete=[])
+    # The subtree is read while the leader can still answer for its children: after it exits,
+    # only the pids already learned stay observable. A leader that is already a zombie answers
+    # for nothing, so that path observes the leader alone.
+    tree.observe()
+    # Recorded before any signal: a leader somebody else reaped is gone, and a zombie still
+    # anchors the group id but can no longer report descendants.
+    facts['leader_state_at_entry'] = ('gone' if process.returncode is not None
+                                      else tree.states.get(pgid, 'unknown'))
+
+    def anchor():
+        """Whether the group id is still provably the group we started.
+
+        Only an unreaped leader keeps the number allocated. `gone` means somebody else collected
+        it, and then the same number may already belong to an unrelated group.
+        """
+        return process.returncode is None and tree.states.get(pgid) != 'gone'
+
+    def leader_gone():
+        """Whether the leader exited. It stays unreaped, which is what keeps the anchor valid."""
+        return process.returncode is not None or tree.states.get(pgid) in ('zombie', 'gone')
+
+    def signal_group(number):
+        try:
+            os.killpg(pgid, number)
+        except ProcessLookupError:
+            return False
+        facts['signals'].append(signal.Signals(number).name)
+        return True
+
+    if anchor():
+        # start_new_session=True made the child a session and group leader; verify that instead
+        # of trusting the comment, because a wrong group id would signal our own harness.
+        try:
+            require(os.getpgid(pgid) == pgid, 'stop target is not the child process group')
+        except ProcessLookupError:
+            pass  # exited in between; killpg below finds nothing and says so
+        signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while True:
+            tree.observe()
+            # The grace belongs to the whole tree, not only to the leader: a descendant that
+            # answers TERM gets the same window before the escalation.
+            if (leader_gone() and not tree.live()) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        if anchor() and (not leader_gone() or tree.live()):
+            # Still anchored, so this SIGKILL cannot land in a recycled group.
+            facts['escalated'] = signal_group(signal.SIGKILL)
+        deadline = time.monotonic() + settle
+        while True:
+            tree.observe()
+            if leader_gone() and not tree.live():
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        # Releasing the leader releases the anchor, so the single reap happens after the last
+        # signal and nowhere else. The wait spends what is left of the settle deadline above,
+        # which keeps the whole stop bounded by grace + settle. A leader already out of the
+        # table was collected by somebody else: a wait would prove nothing, so it is not
+        # claimed as our reap.
+        if anchor():
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
+            facts['reaped'] = process.returncode is not None
+    tree.observe()
+    zombies = sorted(pid for pid in tree.zombies() if pid != pgid)
+    facts['reaped_zombies'] = reap_owned_zombies(zombies)
+    facts['group_zombies'] = [pid for pid in zombies if pid not in facts['reaped_zombies']]
+    facts['group_unknown'] = sorted(pid for pid, state in tree.states.items() if state == 'unknown')
+    facts['group_incomplete'] = sorted(tree.incomplete)
+    if tree.live():
+        facts['known_remaining'] = True
+    elif facts['group_unknown'] or facts['group_incomplete'] or facts['group_zombies']:
+        # An unreadable entry and a zombie nobody here may collect are residual, not released.
+        facts['known_remaining'] = None
+    else:
+        facts['known_remaining'] = False
+    # What this evidence actually covers: an empty remainder is a statement about these pids.
+    facts['observed_pids'] = sorted(tree.states)
+    return facts
 
 
 def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
-                    before_gate=None, verify=None, verify_timeout=15, case='pmp'):
+                    before_gate=None, verify=None, verify_timeout=15, case='pmp',
+                    stop_grace=STOP_GRACE, stop=None):
     process, pidfd, verify_write_extra = None, None, verify and verify[3]
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
                                    start_new_session=True, close_fds=True, pass_fds=pass_fds)
         if verify is not None:
-            # The child owns the write end now; keeping a copy open would hide EOF forever.
+            # The child owns the write end now; keeping a copy open would hide EOF forever. Our
+            # copy is closed here and dropped from the record, so no later branch closes it twice.
             os.close(verify_write_extra)
             verify_write_extra = None
-        # A runtime child waits on gate until this ownership check succeeds.
+            verify = (verify[0], verify[1], verify[2], None)
+        # A runtime child waits on gate until this ownership check succeeds. The pidfd is a
+        # handle on that one child: it neither stops the pid number from being reused nor
+        # authorizes a group signal, so the stop below never relies on it.
         pidfd = os.pidfd_open(process.pid)
         if gate is not None:
             if before_gate is not None:
@@ -400,6 +640,8 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
                         raise RuntimeError('nftables dump not signalled')
                 require(os.read(ready, 6) == b'ready\n', 'nftables dump not signalled')
                 os.close(ready)
+                # Closed and no longer ours: a failing ruleset check must not re-close the number.
+                verify = (path, handle, None, None)
                 check_ruleset(path, case)
                 # Re-check the window after verification, immediately before the payload starts.
                 if before_gate is not None:
@@ -414,29 +656,47 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
             left = deadline - time.monotonic()
             if left <= 0:
                 raise subprocess.TimeoutExpired(argv, seconds)
-            try:
-                result = process.wait(timeout=min(left, 0.1))
-                if watchdog is not None:
-                    watchdog()
-                return result
-            except subprocess.TimeoutExpired:
-                continue
+            # Observe the exit without collecting it: an unreaped leader keeps the group id ours,
+            # so the cleanup below can still address the group it started. Nothing in this loop
+            # may reap; the one wait on the leader happens in stop_owned.
+            info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            if info is not None:
+                # Same encoding wait() uses: the exit status, or the negated signal number.
+                return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+            time.sleep(min(left, 0.1))
     finally:
-        if verify is not None:
-            for fd in verify[1:]:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        if gate is not None:
-            os.close(gate)
+        # Every descriptor this function opened is closed on both branches, and each exactly
+        # once: the ownership moves into a local and the tracked name is cleared before the
+        # close, so a close can never land on a number the kernel has already reused. The gate
+        # and verify ends go first so a child blocked on them sees EOF.
+        primary = sys.exc_info()[0]
+        gate_end, gate = gate, None
+        barrier, verify = (verify[1:] if verify is not None else ()), None
+        close_if_open(gate_end, *barrier)
+        facts = {} if stop is None else stop
+        failure = None
+        identity, pidfd = pidfd, None
         if process is not None:
-            stop_owned(process)
-        if pidfd is not None:
             try:
-                os.close(pidfd)
-            except OSError:
-                pass
+                stop_owned(process, record=facts, grace=stop_grace)
+            except BaseException as error:
+                failure = error
+        # The object is stopped before its identity handle is dropped.
+        close_if_open(identity)
+        # An incomplete or unproven cleanup is a failure, not a success with a note: only an
+        # explicit known_remaining=false, with the leader really reaped, can pass. That pass
+        # covers the known process tree; an empty process group is not what it shows.
+        unproven = process is not None and (not facts.get('reaped')
+                                            or facts.get('known_remaining') is not False)
+        if failure is None and unproven:
+            failure = RuntimeError(f'process group cleanup incomplete: {facts}')
+        if failure is not None:
+            if stop is not None:
+                stop['cleanup_error'] = f'{type(failure).__name__}: {failure}'
+            if primary is None:
+                raise failure
+            print(f'process cleanup failed: {type(failure).__name__}: {failure}',
+                  file=sys.stderr)
 
 
 def sync_directory(directory):
@@ -596,7 +856,9 @@ def run(args):
     binary = Path(artifacts[0]['executable'])
     require(binary.resolve().is_relative_to(build_dir.resolve()), 'artifact outside private target')
     executable, digest = sealed_binary(binary)
-    anchors, gate_read, gate_write, ruleset, post = [], None, None, None, None
+    anchors = []
+    gate_read = gate_write = verify_read = verify_write = None
+    ready_read = ready_write = ruleset = post = None
     try:
         listed = subprocess.check_output([f'/proc/self/fd/{executable}', '--list'], pass_fds=(executable,),
                                          timeout=5, env=env, close_fds=True)
@@ -667,16 +929,23 @@ exit "$payload_status"
                    'receipt_kind': 'operator machine launch checks, not independent security review',
                    'artifact_kind': 'same sealed memfd checked and executed'})
         with (directory / 'run.stdout').open('xb') as out, (directory / 'run.stderr').open('xb') as err:
-            allowance = min(35, clock_check(grant, clock) - 5)
+            # A deadline hit spends the stop grace on top of the payload window, so the stop
+            # budget is taken out here instead of overrunning the authorization span.
+            allowance = min(35, clock_check(grant, clock) - 5 - STOP_GRACE - STOP_SETTLE)
+            require(allowance > 0, 'launch deadline')
+            stop = {}
+            # Hand the pipe ends over to bounded_process, which closes them on both branches.
             owned_gate, gate_write = gate_write, None
+            owned_verify = (ruleset_path, verify_write, ready_read, ready_write)
+            verify_write = ready_read = ready_write = None
             code = bounded_process(command, launch_env, out, err, allowance,
                                    pass_fds=(executable, gate_read, ruleset, post, verify_read,
-                                             ready_write),
+                                             owned_verify[3]),
                                    gate=owned_gate,
                                    watchdog=lambda: clock_check(grant, clock, 5),
                                    before_gate=lambda: clock_check(grant, clock, 40),
-                                   verify=(ruleset_path, verify_write, ready_read, ready_write),
-                                   case=args.case)
+                                   verify=owned_verify,
+                                   case=args.case, stop=stop)
         clock_check(grant, clock, 5)
         check_ruleset(directory / 'nftables.ruleset', args.case)
         # Counters come from the namespace after the payload, so they describe this run.
@@ -701,22 +970,13 @@ exit "$payload_status"
                    'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
                    'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                    'remote_nat_delete_proven': False,
+                   'process_stop': stop,
                    'private_scratch_retained': any(scratch.iterdir())})
         return code
     finally:
-        for fd in anchors:
-            os.close(fd)
-        for fd in (ruleset, post):
-            if fd is not None:
-                os.close(fd)
-        if gate_read is not None:
-            os.close(gate_read)
-        if gate_write is not None:
-            try:
-                os.close(gate_write)
-            except OSError:
-                pass
-        os.close(executable)
+        # The parent's copies of every pipe end and file go here, on both branches.
+        close_if_open(*anchors, ruleset, post, gate_read, gate_write, verify_read, verify_write,
+                      ready_read, ready_write, executable)
 
 
 def selfcheck():
@@ -871,22 +1131,33 @@ def selfcheck():
             ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
             gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
             verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
-            with open(os.devnull, 'wb') as output:
-                try:
-                    code = bounded_process(
-                        [sys.executable, '-c', child, str(ruleset_fd), str(sandbox),
-                         str(ready_write), str(verify_read), str(gate_read), mode],
-                        clean_env, output, output, 10,
-                        pass_fds=(ruleset_fd, ready_write, verify_read, gate_read),
-                        gate=gate_write,
-                        verify=(ruleset, verify_write, ready_read, ready_write),
-                        verify_timeout=0.3 if mode == 'timeout' else 15)
-                except RuntimeError as error:
-                    require(expected is not None and str(error).startswith(expected),
-                            f'barrier {mode} rejected unexpectedly: {error}')
-                    continue
-                else:
-                    require(expected is None and code == 0, f'barrier {mode} was accepted')
+            try:
+                with open(os.devnull, 'wb') as output:
+                    try:
+                        code = bounded_process(
+                            [sys.executable, '-c', child, str(ruleset_fd), str(sandbox),
+                             str(ready_write), str(verify_read), str(gate_read), mode],
+                            clean_env, output, output, 10,
+                            pass_fds=(ruleset_fd, ready_write, verify_read, gate_read),
+                            gate=gate_write,
+                            verify=(ruleset, verify_write, ready_read, ready_write),
+                            verify_timeout=0.3 if mode == 'timeout' else 15)
+                    except RuntimeError as error:
+                        require(expected is not None and str(error).startswith(expected),
+                                f'barrier {mode} rejected unexpectedly: {error}')
+                    else:
+                        require(expected is None and code == 0, f'barrier {mode} was accepted')
+                # Neither the gate, nor the verify write end, nor the release reader may survive
+                # the launch: a late payload would block on a writer that is already gone.
+                for name, fd in (('gate', gate_write), ('verify', verify_write),
+                                 ('ready', ready_read)):
+                    try:
+                        os.fstat(fd)
+                    except OSError:
+                        continue
+                    raise AssertionError(f'barrier {mode} kept the {name} descriptor open')
+            finally:
+                close_if_open(ruleset_fd, ready_write, gate_read, verify_read)
         child = 'import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("selfcheck");time.sleep(5)'
         clean_env['TMPDIR'] = str(scratch)
         with open(os.devnull, 'wb') as output:
@@ -898,6 +1169,262 @@ def selfcheck():
             else:
                 raise AssertionError('runtime watchdog ignored')
         require(marker.is_file(), 'owned private scratch evidence missing')
+        real_stop = stop_owned
+        # The stop protocol, offline and bounded: pipes, markers and synthetic children only.
+        # Every mode asserts the facts the stop reports, so a silent fallback to SIGKILL fails.
+        def start_child(code):
+            ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
+            process = subprocess.Popen([sys.executable, '-c', code, str(ready_write)], env=clean_env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       close_fds=True, pass_fds=(ready_write,),
+                                       start_new_session=True)
+            close_if_open(ready_write)
+            try:
+                if not select.select([ready_read], [], [], 5)[0]:
+                    stop_owned(process, grace=0.2, settle=1)
+                    raise AssertionError('stop selfcheck child not ready')
+                return process, os.read(ready_read, 64)
+            finally:
+                close_if_open(ready_read)
+
+        term_marker = base / 'term-marker'
+        process, ready = start_child(
+            'import os,signal,sys,time\n'
+            'def stop(*_):\n'
+            f' fd = os.open({str(term_marker)!r}, os.O_WRONLY | os.O_CREAT)\n'
+            ' os.write(fd, b"term")\n'
+            ' os._exit(143)\n'
+            'signal.signal(signal.SIGTERM, stop)\n'
+            'os.write(int(sys.argv[1]), b"ready")\n'
+            'time.sleep(30)\n')
+        require(ready == b'ready', 'TERM selfcheck child not ready')
+        facts, started = {}, time.monotonic()
+        stop_owned(process, record=facts)
+        require(facts['signals'] == ['SIGTERM'] and facts['escalated'] is False,
+                f'answerable SIGTERM was escalated: {facts}')
+        require(facts['reaped'] is True and facts['known_remaining'] is False,
+                f'answerable child was not reaped: {facts}')
+        require(facts['leader_state_at_entry'] == 'live' and facts['observed_pids'] == [process.pid]
+                and facts['observation_scope'] == 'known_process_tree'
+                and facts['descendant_coverage'] == 'not_proven',
+                f'cleanup evidence scope was overstated: {facts}')
+        require(term_marker.is_file(), 'SIGTERM handler never ran')
+        require(time.monotonic() - started < STOP_GRACE, 'answerable stop was not prompt')
+
+        process, ready = start_child(
+            'import os,signal,sys,time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'os.write(int(sys.argv[1]), b"ready")\n'
+            'time.sleep(30)\n')
+        require(ready == b'ready', 'ignoring selfcheck child not ready')
+        facts, started = {}, time.monotonic()
+        stop_owned(process, record=facts, grace=0.3, settle=3)
+        elapsed = time.monotonic() - started
+        require(facts['signals'] == ['SIGTERM', 'SIGKILL'] and facts['escalated'] is True,
+                f'ignored SIGTERM was not escalated: {facts}')
+        require(facts['reaped'] is True and facts['known_remaining'] is False,
+                f'ignoring child outlived the stop: {facts}')
+        require(0.3 <= elapsed < 5, f'ignoring stop was not bounded: {elapsed}')
+
+        # The leader exits on SIGTERM while a same-group descendant ignores it; the descendant
+        # must still be stopped, and the stop must say it escalated. The grandchild installs its
+        # handler and answers over a pipe before the leader reports ready, so no signal can race
+        # the handler. This check process is briefly the subreaper for that orphan, so its zombie
+        # is collected by waitpid on the pid we already know instead of waiting for init.
+        previous_subreaper = child_subreaper()
+        child_subreaper(True)
+        try:
+            process, ready = start_child(
+                'import os,signal,sys,time\n'
+                'inner_read, inner_write = os.pipe()\n'
+                'grandchild = os.fork()\n'
+                'if grandchild == 0:\n'
+                ' os.close(inner_read)\n'
+                ' os.close(int(sys.argv[1]))\n'
+                ' signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                ' os.write(inner_write, b"armed")\n'
+                ' os.close(inner_write)\n'
+                ' time.sleep(30)\n'
+                ' os._exit(0)\n'
+                'os.close(inner_write)\n'
+                'os.read(inner_read, 5)\n'
+                'os.write(int(sys.argv[1]), str(grandchild).encode())\n'
+                'time.sleep(30)\n')
+            grandchild = int(ready)
+            facts = {}
+            stop_owned(process, record=facts, grace=0.3, settle=3)
+        finally:
+            child_subreaper(previous_subreaper)
+        require(facts['reaped'] is True, f'selfcheck leader was not reaped: {facts}')
+        require(facts['escalated'] is True and facts['signals'] == ['SIGTERM', 'SIGKILL'],
+                f'same-group descendant was not stopped: {facts}')
+        require(facts['known_remaining'] is False, f'same-group descendant survived: {facts}')
+        require(facts['reaped_zombies'] == [grandchild],
+                f'orphan descendant was not collected by its owner: {facts}')
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError('descendant survived the group SIGKILL')
+
+        # The owned tree is read one known entry at a time: a live child is live, a pid the
+        # kernel does not have is gone, and a pid it will not show is unknown rather than gone.
+        probe = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'],
+                                 env=clean_env, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            tree = OwnedProcesses(probe.pid)
+            require(tree.observe()[probe.pid] == 'live' and tree.live() == {probe.pid},
+                    'live child not observed')
+            require(not tree.incomplete, 'live child reported no children field')
+            absent = 1 << 30  # beyond PID_MAX_LIMIT, so this kernel cannot have it
+            tree.pids.add(absent)
+            require(tree.observe()[absent] == 'gone', 'absent pid was not reported as gone')
+            real_open = open
+
+            def unreadable(path, *args, **kwargs):
+                if str(path).startswith(f'/proc/{probe.pid}/'):
+                    raise PermissionError(13, 'injected denial')
+                return real_open(path, *args, **kwargs)
+            with patch(__name__ + '.open', unreadable, create=True):
+                require(tree.observe()[probe.pid] == 'unknown',
+                        'unreadable pid was reported as gone')
+
+            def children_denied(path, *args, **kwargs):
+                if str(path).endswith('/children'):
+                    raise PermissionError(13, 'injected denial')
+                return real_open(path, *args, **kwargs)
+            with patch(__name__ + '.open', children_denied, create=True):
+                tree.observe()
+                require(tree.states[probe.pid] == 'live' and tree.incomplete == {probe.pid},
+                        'unreadable children field was treated as childless')
+            # A stale mark must not outlive the condition that caused it.
+            tree.observe()
+            require(not tree.incomplete, 'readable children field left a stale incomplete mark')
+            # A member that exits between its stat read and its children read is proven gone by
+            # re-reading its own entry, so it leaves no permanent incomplete mark.
+            require(tree._children(absent) == set() and not tree.incomplete,
+                    'children race on an absent pid was recorded as unproven')
+        finally:
+            stop_owned(probe, grace=0.3, settle=2)
+
+        # After the leader is reaped its group id may be recycled, so the stop may only observe:
+        # an already reaped leader produces no signal at all.
+        process, ready = start_child('import os,sys;os.write(int(sys.argv[1]), b"ready")')
+        require(ready == b'ready', 'exiting selfcheck child not ready')
+        process.wait()
+        facts = {}
+        stop_owned(process, record=facts, grace=0.2, settle=1)
+        require(facts['signals'] == [] and facts['escalated'] is False
+                and facts['known_remaining'] is False, f'reaped leader was signalled: {facts}')
+        # A pass only ever covers the pids it observed: a reaped leader leaves one pid of
+        # evidence, so this false says nothing about the rest of the group.
+        require(facts['leader_state_at_entry'] == 'gone' and facts['observed_pids'] == [process.pid]
+                and facts['descendant_coverage'] == 'not_proven',
+                f'reaped-leader evidence scope was overstated: {facts}')
+
+        # A payload deadline keeps its own exception even when the stop had to escalate.
+        facts = {}
+        with open(os.devnull, 'wb') as output:
+            started = time.monotonic()
+            try:
+                bounded_process([sys.executable, '-c', 'import signal,time;'
+                                 'signal.signal(signal.SIGTERM, signal.SIG_IGN);time.sleep(30)'],
+                                clean_env, output, output, 0.3, stop_grace=0.3, stop=facts)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise AssertionError('expiry was not reported')
+            require(time.monotonic() - started < 5, 'expiry stop was not bounded')
+        require(facts['escalated'] is True and facts['reaped'] is True,
+                f'expiry stop facts: {facts}')
+        require(facts['known_remaining'] is False, f'expiry left the group behind: {facts}')
+
+        # A child that only waits for EOF must get it: the harness may not keep a copy of the
+        # write end, or a wedged payload would leave the verify barrier blocked forever.
+        read_end, write_end = os.pipe2(os.O_CLOEXEC)
+        ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
+        verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
+        with open(os.devnull, 'wb') as output:
+            started = time.monotonic()
+            code = bounded_process(
+                [sys.executable, '-c', 'import os,sys;os.read(int(sys.argv[1]),1)', str(read_end)],
+                clean_env, output, output, 5, pass_fds=(read_end,),
+                verify=(base / 'eof.ruleset', verify_write, ready_read, write_end))
+            require(code == 0, 'EOF selfcheck child did not finish')
+            require(time.monotonic() - started < 2, 'harness held the verify write end open')
+        close_if_open(read_end, ready_write, verify_read)
+
+        # An incomplete cleanup must fail closed instead of returning success, and it must not
+        # replace the primary exception that is already in flight. Only an explicit false may
+        # pass: an unproven cleanup (None) is not a success either.
+        def stop_reporting(remaining):
+            def injected(process, record=None, **kwargs):
+                real_stop(process, record=record, **kwargs)
+                if record is not None:
+                    record['known_remaining'] = remaining
+            return injected
+
+        for remaining in (True, None):
+            with patch(__name__ + '.stop_owned', stop_reporting(remaining)):
+                facts = {}
+                with open(os.devnull, 'wb') as output:
+                    try:
+                        bounded_process([sys.executable, '-c', 'pass'], clean_env, output,
+                                        output, 5, stop_grace=0.2, stop=facts)
+                    except RuntimeError as error:
+                        require(str(error).startswith('process group cleanup incomplete'),
+                                'incomplete cleanup was rewritten')
+                    else:
+                        raise AssertionError('incomplete cleanup was reported as success')
+                require(facts.get('cleanup_error', '').startswith('RuntimeError'),
+                        'incomplete cleanup left no diagnostic')
+                facts = {}
+                with open(os.devnull, 'wb') as output:
+                    try:
+                        bounded_process([sys.executable, '-c', 'import signal,time;'
+                                         'signal.signal(signal.SIGTERM, signal.SIG_IGN);'
+                                         'time.sleep(30)'], clean_env, output, output, 0.2,
+                                        stop_grace=0.2, stop=facts)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except Exception as error:
+                        raise AssertionError(
+                            f'incomplete cleanup replaced the expiry: {error!r}') from None
+                    else:
+                        raise AssertionError('expiry was swallowed by an incomplete cleanup')
+                require(facts.get('cleanup_error', '').startswith('RuntimeError'),
+                        'incomplete cleanup left no diagnostic on the timeout path')
+
+        # A failing stop keeps the outcome in flight and leaves its own trace; on a successful
+        # run the same failure may not be reported as success.
+        def failing_stop(process, record=None, **kwargs):
+            real_stop(process, record=record, **kwargs)
+            raise OSError('injected stop failure')
+
+        with patch(__name__ + '.stop_owned', failing_stop):
+            facts = {}
+            with open(os.devnull, 'wb') as output:
+                try:
+                    bounded_process([sys.executable, '-c', 'import time;time.sleep(30)'], clean_env,
+                                    output, output, 0.2, stop_grace=0.2, stop=facts)
+                except subprocess.TimeoutExpired:
+                    pass
+                except Exception as error:
+                    raise AssertionError(f'stop failure replaced the expiry: {error!r}') from None
+                else:
+                    raise AssertionError('expiry was swallowed by a failed stop')
+            require(facts.get('cleanup_error', '').startswith('OSError'),
+                    'failed stop left no diagnostic')
+            with open(os.devnull, 'wb') as output:
+                try:
+                    bounded_process([sys.executable, '-c', 'pass'], clean_env, output, output, 5,
+                                    stop_grace=0.2)
+                except OSError as error:
+                    require(str(error) == 'injected stop failure', 'stop failure was rewritten')
+                else:
+                    raise AssertionError('failed stop was reported as success')
     print('selfcheck passed; no grant minted, no fixture or network executed')
 
 
