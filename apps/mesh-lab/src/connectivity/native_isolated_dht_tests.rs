@@ -23,7 +23,8 @@ use mesh_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, Claims, DhtMode, Op, PERMANENT, RemoveMember, SetConnectivityPolicy,
+        Action, AddMember, Claims, DhtMode, Effect, Op, PERMANENT, PutAclRule, RemoveMember,
+        SetConnectivityPolicy, node_resource,
     },
     membership::{Ticket, TicketClaims},
     native::{
@@ -1413,6 +1414,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             mapping_allow: false,
             dht_allow: DhtMode::Lookup,
         }),
+        // DATA from the peer to this node is granted by an explicit rule, not by membership.
+        Action::PutAclRule(PutAclRule {
+            rule: [21; 16],
+            subject: peer,
+            resource: node_resource(&local),
+            effect: Effect::Allow,
+            valid_until: PERMANENT,
+        }),
     ];
     let ops = actions
         .into_iter()
@@ -1851,7 +1860,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Claims {
                     network,
                     epoch: 1,
-                    author_seq: 5,
+                    author_seq: 6,
                     issued: wall,
                     expires: PERMANENT,
                     capability_proof: [0; 32],
@@ -1863,7 +1872,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let commit_deadline = Instant::now() + Duration::from_secs(5);
             while node
                 .management_state()
-                .is_none_or(|state| state.head().0 != 5)
+                .is_none_or(|state| state.head().0 != 6)
             {
                 if Instant::now() > commit_deadline {
                     return Err(Error::Invalid("NATIVE_CHAIN_REMOVE_NOT_COMMITTED"));
@@ -2203,6 +2212,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 node: peer,
                 mapping_allow: false,
                 dht_allow: DhtMode::Lookup,
+            }),
+            Action::PutAclRule(PutAclRule {
+                rule: [22; 16],
+                subject: local,
+                resource: node_resource(&peer),
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
             }),
         ];
         for (index, action) in actions_b.into_iter().enumerate() {
