@@ -603,6 +603,19 @@ def run(args):
         ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         post_path = directory / 'nftables-after.ruleset'
         post = os.open(post_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        # The IGD legs exist only for the case that really serves an IGD.
+        upnp_output = upnp_input = ''
+        if args.case == 'upnp':
+            upnp_output = (
+                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
+                'ip daddr 11.0.0.3 udp dport 1900 counter accept\n'
+                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
+                'ip daddr 11.0.0.3 tcp dport 49152 counter accept\n')
+            upnp_input = (
+                'nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 1900 '
+                'ip daddr 11.0.0.1-11.0.0.3 counter accept\n'
+                'nft add rule inet meshfixture input ip saddr 11.0.0.3 tcp sport 49152 '
+                'ip daddr 11.0.0.1-11.0.0.3 counter accept\n')
         setup = f'''set -euo pipefail
 read -r permission <&{gate_read}
 test "$permission" = go
@@ -620,12 +633,12 @@ nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 478
 # The mapping client uses an ephemeral source port, so only the gateway leg is unconstrained there.
 nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
 nft add rule inet meshfixture output ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept
-nft add rule inet meshfixture output counter drop
+{upnp_output}nft add rule inet meshfixture output counter drop
 nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 5351 ip daddr 11.0.0.1-11.0.0.3 counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 5351 counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 6881, 6882, 6883 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 6881, 6882, 6883 }} counter accept
 nft add rule inet meshfixture input ip saddr 11.0.0.1-11.0.0.3 udp sport {{ 47817, 47819, 47821, 47900-47915 }} ip daddr 11.0.0.1-11.0.0.3 udp dport {{ 47817, 47819, 47821, 47900-47915 }} counter accept
-nft add rule inet meshfixture input counter drop
+{upnp_input}nft add rule inet meshfixture input counter drop
 test -z "$(ip route show default)" || exit 91
 test -z "$(ip -6 route show default)" || exit 92
 nft list ruleset > /proc/self/fd/{ruleset}

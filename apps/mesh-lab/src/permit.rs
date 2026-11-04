@@ -557,18 +557,9 @@ fn fixture_authority(expected: Expected<'_>, wall: u64) -> Result<FixtureAuthori
         // The grant hands out roles, not one node's shape: it may pair a gateway mapping with the
         // dynamic-peer role so a fixture can run a publisher and a dialer. No single node spec may
         // hold both, and that rule stays in `strict_fixture_mapping` for every spec that maps.
-        mapping.validate_declaration()?;
-        require(
-            !raw.public_dht
-                && mapping.gateway == Ipv4Addr::new(11, 0, 0, 3)
-                && mapping.mesh == SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817)
-                && mapping.upnp_http_ports.is_empty()
-                && mapping
-                    .protocols
-                    .iter()
-                    .all(|p| matches!(p, MappingProtocol::Pcp | MappingProtocol::NatPmp)),
-            "FIXTURE_MAPPING_DENIED",
-        )?;
+        // One gate, one place: the spec-level rule below already fixes the gateway, the mesh
+        // tuple, the protocol set and the IGD ports, so this level can never drift from it.
+        strict_fixture_mapping(mapping, raw.public_dht, raw.discovery_peers)?;
     }
     require(
         !(raw.public_dht && !raw.isolated_dht.is_empty())
