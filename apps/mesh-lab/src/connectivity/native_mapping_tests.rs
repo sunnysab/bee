@@ -743,42 +743,42 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         // The IGD fixture records mappings but forwards nothing, so the reachability probe is a
         // wire-protocol fact only.
         if protocol != MappingProtocol::Upnp {
-        let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
-        let observer_source = SocketAddr::V4(
-            observer
-                .local_addr()?
-                .to_string()
-                .parse::<SocketAddrV4>()
-                .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
-        );
-        let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
-        let denied_before = undeclared_source_drops(&node);
-        observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
-        let mut facts = (0usize, 0usize, BTreeSet::new(), None);
-        let probe_deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < probe_deadline {
-            node.poll(wall()?, started.elapsed().as_millis() as u64)?;
-            facts = forwarder.facts();
-            if facts.0 >= 1 && undeclared_source_drops(&node) > denied_before {
-                break;
+            let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
+            let observer_source = SocketAddr::V4(
+                observer
+                    .local_addr()?
+                    .to_string()
+                    .parse::<SocketAddrV4>()
+                    .map_err(|_| Error::Invalid("MAPPING_FIXTURE_OBSERVER"))?,
+            );
+            let forwarder = Forwarder::start(EXTERNAL, MESH, wall()? + 60)?;
+            let denied_before = undeclared_source_drops(&node);
+            observer.send_to(b"chain-probe", SocketAddr::V4(EXTERNAL))?;
+            let mut facts = (0usize, 0usize, BTreeSet::new(), None);
+            let probe_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < probe_deadline {
+                node.poll(wall()?, started.elapsed().as_millis() as u64)?;
+                facts = forwarder.facts();
+                if facts.0 >= 1 && undeclared_source_drops(&node) > denied_before {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let (external_hits, internal_hits, forward_sources, forward_error) = facts;
-        drop(forwarder);
-        let denied = undeclared_source_drops(&node).saturating_sub(denied_before);
-        // The probe arrives from the forwarded tuple, which this permit does not declare as an
-        // endpoint, so the per-datagram permit denial is the arrival proof; a reply is impossible.
-        if forward_error.is_some()
-            || external_hits < 1
-            || !forward_sources.contains(&observer_source)
-            || denied == 0
-        {
-            return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
-        }
-        eprintln!(
-            "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} undeclared_source={denied} arrived_and_rejected=true"
-        );
+            let (external_hits, internal_hits, forward_sources, forward_error) = facts;
+            drop(forwarder);
+            let denied = undeclared_source_drops(&node).saturating_sub(denied_before);
+            // The probe arrives from the forwarded tuple, which this permit does not declare as an
+            // endpoint, so the per-datagram permit denial is the arrival proof; a reply is impossible.
+            if forward_error.is_some()
+                || external_hits < 1
+                || !forward_sources.contains(&observer_source)
+                || denied == 0
+            {
+                return Err(Error::Invalid("MAPPING_FIXTURE_MAPPING_NOT_REACHABLE"));
+            }
+            eprintln!(
+                "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} undeclared_source={denied} arrived_and_rejected=true"
+            );
         }
         node.submit_config(
             ops[4].clone(),
@@ -1113,7 +1113,11 @@ impl Igd {
     }
 }
 
-fn serve_igd(mut stream: std::net::TcpStream, facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> Result<()> {
+fn serve_igd(
+    mut stream: std::net::TcpStream,
+    facts: &Mutex<IgdFacts>,
+    host: Ipv4Addr,
+) -> Result<()> {
     use std::io::{BufRead, BufReader, Read, Write};
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -1150,7 +1154,15 @@ fn serve_igd(mut stream: std::net::TcpStream, facts: &Mutex<IgdFacts>, host: Ipv
         }
         "/ctl/IPConn" => {
             let (code, payload) = soap(&body, facts, host);
-            (if code == 200 { "200 OK" } else { "500 Internal Server Error" }, payload, "text/xml")
+            (
+                if code == 200 {
+                    "200 OK"
+                } else {
+                    "500 Internal Server Error"
+                },
+                payload,
+                "text/xml",
+            )
         }
         _ => ("404 Not Found", String::new(), "text/plain"),
     };
@@ -1273,8 +1285,7 @@ fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
     options.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     options.allowed_gateway_ips = vec![Ipv4Addr::LOCALHOST.into()];
     let discovered = runtime.block_on(igd_next::aio::tokio::search_gateway(options));
-    let gateway =
-        discovered.map_err(|_| Error::Invalid("IGD_FIXTURE_DISCOVERY"))?;
+    let gateway = discovered.map_err(|_| Error::Invalid("IGD_FIXTURE_DISCOVERY"))?;
     let external = runtime
         .block_on(gateway.get_external_ip())
         .map_err(|_| Error::Invalid("IGD_FIXTURE_EXTERNAL_IP"))?;
