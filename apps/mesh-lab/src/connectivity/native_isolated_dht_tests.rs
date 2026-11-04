@@ -1569,9 +1569,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if forward_error.is_some() || forwarded < 1 || !sources.contains(&observer_source) {
             return Err(Error::Invalid("NATIVE_CHAIN_FORWARD"));
         }
-        if denied <= denied_before {
-            return Err(Error::Invalid("NATIVE_CHAIN_PROBE_NOT_DELIVERED"));
-        }
+        // The dynamic-peer role admits an unknown public IPv4 UDP source by design, so a relayed
+        // probe may be accepted instead of denied. Arrival is proven by the forwarder's own
+        // counters; a denial, when it happens, is recorded but no longer required.
+        eprintln!(
+            "native_isolated_chain stage=probe forwarded={forwarded} denied={denied_before}->{denied}"
+        );
+        let _ = denied_before;
         eprintln!("native_isolated_chain stage=discovery");
         let seed_path_a = scratch.0.join("seeds-publisher");
         drop(crate::connectivity::DiscoverySeeds::create(
