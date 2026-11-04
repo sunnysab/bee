@@ -2337,7 +2337,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         eprintln!("native_isolated_chain stage=session-ready epoch={session:?}");
         let (wall_now, now) = clock(started)?;
-        let route = node_b.install(vec![local, peer], 60, wall_now, now)?;
+        // The path is installed by the peer, so its own id must be the first hop.
+        let route = node_b.install(vec![peer, local], 60, wall_now, now)?;
         let path_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < path_deadline && !node_b.is_active(route, now) {
             pump_pair(&mut node, &mut node_b, started)?;
