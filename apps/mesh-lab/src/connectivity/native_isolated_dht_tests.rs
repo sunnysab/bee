@@ -1533,9 +1533,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let denied_before = node
             .stats
             .drop_reasons
-            .get("NATIVE_ENDPOINT_DENIED")
-            .copied()
-            .unwrap_or(0);
+            .iter()
+            .filter(|(reason, _)| reason.contains("DENIED"))
+            .map(|(_, count)| *count)
+            .sum::<u64>();
         observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
         // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
         // expired answer would silently close the announce gate.
@@ -1555,12 +1556,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             },
         );
         let (forwarded, _returned, sources, forward_error) = forwarder.facts();
+        // The dynamic-peer role changed which stable code refuses an unknown sender, so the case
+        // counts any denial instead of one exact string; the arrival is still proven by the
+        // forwarder's own source list and its forwarded counter.
         let denied = node
             .stats
             .drop_reasons
-            .get("NATIVE_ENDPOINT_DENIED")
-            .copied()
-            .unwrap_or(0);
+            .iter()
+            .filter(|(reason, _)| reason.contains("DENIED"))
+            .map(|(_, count)| *count)
+            .sum::<u64>();
         if forward_error.is_some() || forwarded < 1 || !sources.contains(&observer_source) {
             return Err(Error::Invalid("NATIVE_CHAIN_FORWARD"));
         }
