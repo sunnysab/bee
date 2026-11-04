@@ -1,7 +1,7 @@
 //! Fixed-build native permit loader. This module performs no network I/O.
 use mesh_core::native::{
-    Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener,
-    MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
+    Endpoint, FIXTURE_UPNP_PORTS, GatewayMapping, Group, Host, HostBinding, Interface, Limits,
+    Listener, MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
 };
 use mesh_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;
@@ -515,7 +515,7 @@ fn strict_fixture_mapping(
             && mapping
                 .upnp_http_ports
                 .iter()
-                .all(|port| (49_152..=49_155).contains(port))
+                .all(|port| FIXTURE_UPNP_PORTS.contains(port))
             && mapping
                 .upnp_http_ports
                 .iter()
@@ -662,7 +662,7 @@ fn fixture_mapping_ready(
                 }) && mapping
                     .upnp_http_ports
                     .iter()
-                    .all(|port| (49_152..=49_155).contains(port)),
+                    .all(|port| FIXTURE_UPNP_PORTS.contains(port)),
                 "NATIVE_FIXTURE_MAPPING_NOT_READY",
             )?;
         }

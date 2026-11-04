@@ -2,6 +2,9 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+/// The only IGD HTTP ports an isolated fixture may serve.
+pub const FIXTURE_UPNP_PORTS: std::ops::RangeInclusive<u16> = 49_152..=49_155;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MappingProtocol {
     Pcp,
@@ -100,7 +103,7 @@ pub(super) fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                 && mapping
                     .upnp_http_ports
                     .iter()
-                    .all(|port| (49000..=49003).contains(port)),
+                    .all(|port| FIXTURE_UPNP_PORTS.contains(port)),
             "NATIVE_MAPPING_FIXTURE_DENIED",
         )?;
     }

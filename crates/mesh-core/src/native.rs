@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod mapping;
-pub use mapping::{GatewayMapping, MappingProtocol};
+pub use mapping::{FIXTURE_UPNP_PORTS, GatewayMapping, MappingProtocol};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pins {
