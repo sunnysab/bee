@@ -2443,6 +2443,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_PATH"));
         }
         let packet = crate::experiment::ipv4(b"isolated dht chain data");
+        // A static claim reaches Active only after two ticks and a two second observation window,
+        // so the send waits that window out instead of racing it.
+        let settle = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < settle {
+            pump_pair(&mut node, &mut node_b, started)?;
+            thread::sleep(Duration::from_millis(20));
+        }
         let (_, now) = clock(started)?;
         if let Err(error) = node_b.send_ip(route, &packet, 8, None, now) {
             eprintln!(
