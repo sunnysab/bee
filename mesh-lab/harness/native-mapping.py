@@ -263,21 +263,33 @@ EXPECTED_RULES = {
 }
 
 
+
+# The IGD legs, in one place: the expected ruleset and the installed ruleset both read these, so a
+# later change can never widen one without the other. Every leg is bidirectional because the node
+# and the fixture live in the same namespace: each direction crosses both output and input.
+UPNP_OUTPUT = [
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 239.255.255.250 udp dport 1900 counter accept',
+    'ip saddr 11.0.0.3 udp sport 1900 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 1900 counter accept',
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 tcp dport 49152 counter accept',
+    'ip saddr 11.0.0.3 tcp sport 49152 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+]
+UPNP_INPUT = [
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 239.255.255.250 udp dport 1900 counter accept',
+    'ip saddr 11.0.0.3 udp sport 1900 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 1900 counter accept',
+    'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 tcp dport 49152 counter accept',
+    'ip saddr 11.0.0.3 tcp sport 49152 ip daddr 11.0.0.1-11.0.0.3 counter accept',
+]
+
+
 def expected_rules(case):
     """The fixture ruleset for one case. UPnP needs its discovery and IGD HTTP legs; every other
     case keeps exactly the rules it always had."""
     rules = {name: list(lines) for name, lines in EXPECTED_RULES.items()}
     if case == 'upnp':
-        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 239.255.255.250 '
-                                   'udp dport 1900 counter accept')
-        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 1900 '
-                                   'counter accept')
-        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 tcp dport 49152 '
-                                   'counter accept')
-        rules['input'].insert(-1, 'ip saddr 11.0.0.3 udp sport 1900 ip daddr 11.0.0.1-11.0.0.3 '
-                                  'counter accept')
-        rules['input'].insert(-1, 'ip saddr 11.0.0.3 tcp sport 49152 ip daddr 11.0.0.1-11.0.0.3 '
-                                  'counter accept')
+        rules['output'][-1:-1] = UPNP_OUTPUT
+        rules['input'][-1:-1] = UPNP_INPUT
     return rules
 
 
@@ -608,18 +620,10 @@ def run(args):
         # The IGD legs exist only for the case that really serves an IGD.
         upnp_output = upnp_input = ''
         if args.case == 'upnp':
-            upnp_output = (
-                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
-                'ip daddr 239.255.255.250 udp dport 1900 counter accept\n'
-                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
-                'ip daddr 11.0.0.3 udp dport 1900 counter accept\n'
-                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
-                'ip daddr 11.0.0.3 tcp dport 49152 counter accept\n')
-            upnp_input = (
-                'nft add rule inet meshfixture input ip saddr 11.0.0.3 udp sport 1900 '
-                'ip daddr 11.0.0.1-11.0.0.3 counter accept\n'
-                'nft add rule inet meshfixture input ip saddr 11.0.0.3 tcp sport 49152 '
-                'ip daddr 11.0.0.1-11.0.0.3 counter accept\n')
+            upnp_output = ''.join(f'nft add rule inet meshfixture output {rule}\n'
+                                  for rule in UPNP_OUTPUT)
+            upnp_input = ''.join(f'nft add rule inet meshfixture input {rule}\n'
+                                 for rule in UPNP_INPUT)
         setup = f'''set -euo pipefail
 read -r permission <&{gate_read}
 test "$permission" = go

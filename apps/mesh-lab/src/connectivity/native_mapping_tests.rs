@@ -21,7 +21,7 @@ use portmapper::controlled::{self, NatPmpRequestView, PcpRequestView};
 use std::{
     collections::BTreeSet,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -954,6 +954,51 @@ pub(super) struct IgdFacts {
     pub(super) error: Option<&'static str>,
 }
 
+/// One SSDP socket with the options a responder needs before bind.
+fn ssdp_socket(address: SocketAddrV4) -> Result<UdpSocket> {
+    // SAFETY: a fresh datagram fd is created and immediately owned by the UdpSocket below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the fd was just created above and is not owned anywhere else.
+    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+    let one: libc::c_int = 1;
+    // SAFETY: the fd is owned and the option value is a live int of the stated size.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            std::ptr::from_ref(&one).cast(),
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let raw = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: address.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(address.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: the owned fd and a fully initialized sockaddr of the stated size.
+    if unsafe {
+        libc::bind(
+            fd,
+            std::ptr::from_ref(&raw).cast(),
+            std::mem::size_of_val(&raw) as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(socket)
+}
+
 pub(super) struct Igd {
     stop: Arc<AtomicBool>,
     pub(super) facts: Arc<Mutex<IgdFacts>>,
@@ -988,10 +1033,13 @@ impl Igd {
     pub(super) fn start(host: Ipv4Addr, http: u16) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(IgdFacts::default()));
-        let ssdp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 1900))?;
+        // Two sockets: one wildcard socket receives the group, and a reply socket bound to the
+        // gateway address answers, so the reply really carries the gateway as its source.
+        let ssdp = ssdp_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1900))?;
         // Join on the fixture's own address, so the group is bound to the interface under test.
         ssdp.join_multicast_v4(&SSDP_MULTICAST, &host)?;
         ssdp.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let replier = ssdp_socket(SocketAddrV4::new(host, 1900))?;
         let listener = std::net::TcpListener::bind((host, http))?;
         // The listener may have been asked for any free port; the search reply must name the real one.
         let http = listener.local_addr()?.port();
@@ -1029,7 +1077,7 @@ impl Igd {
                      EXT:\r\nSERVER: Linux/1.0 UPnP/1.1 bee/0.1\r\nLOCATION: \
                      http://{host}:{http}/rootDesc.xml\r\n\r\n"
                 );
-                match ssdp.send_to(reply.as_bytes(), peer) {
+                match replier.send_to(reply.as_bytes(), peer) {
                     Ok(_) => recorded.lock().unwrap().replies += 1,
                     Err(_) => recorded.lock().unwrap().error = Some("ssdp reply"),
                 }
