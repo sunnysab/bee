@@ -1383,243 +1383,290 @@ impl controlled::Factory for Factory {
         scope: Option<u64>,
     ) -> IoFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            if binding != &self.inner.binding {
-                return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
-            }
-            let target = request.target;
-            let now = Instant::now();
-            let (plan, deadline) = {
-                // The ledger guard must not live across the HTTP await.
+            // One thin layer observes this exchange: the method, the destination and the outcome the
+            // body itself produced. Every early return and `?` keeps its exact meaning, so nothing
+            // is retried, reclassified or rewritten, and the future is still cancelled by dropping.
+            #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+            let (method, destination, live) =
+                (request.method, request.target, purpose == Purpose::Live);
+            #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+            eprintln!(
+                "native_mapping_http begin live={live} method={method:?} \
+                 target={destination}"
+            );
+            // The binding exists to report the outcome; without the test feature the layer is a
+            // plain pass-through, so the tail could otherwise be inlined.
+            #[allow(clippy::let_and_return)]
+            let result = async {
+                if binding != &self.inner.binding {
+                    return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
+                }
+                let target = request.target;
+                let now = Instant::now();
+                let (plan, deadline) = {
+                    // The ledger guard must not live across the HTTP await.
+                    let mut state = self.inner.state()?;
+                    state.prune(now);
+                    let scope = match request.method {
+                        // Discovery never belongs to a mapping attempt.
+                        Method::Get => {
+                            if scope.is_some()
+                                || !request.body.is_empty()
+                                || !request.headers.is_empty()
+                            {
+                                return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                            }
+                            None
+                        }
+                        Method::Post => {
+                            let scope = scope.filter(|scope| *scope != 0 && *scope != u64::MAX);
+                            let Some(scope) = scope else {
+                                return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                            };
+                            if !state.http_scopes.contains_key(&scope) {
+                                return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
+                            }
+                            Some(scope)
+                        }
+                    };
+                    self.inner.observed_mesh()?;
+                    self.inner
+                        .permit
+                        .core()
+                        .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
+                        .map_err(core_error)?;
+                    // A live mapping request must still be authorized when it starts; cleanup only
+                    // revalidates the transport facts below, because membership may be gone.
+                    if purpose == Purpose::Live && scope.is_some() {
+                        let Some((revision, valid)) = state.binding() else {
+                            return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
+                        };
+                        let member = state.member;
+                        if !state.allowed
+                            || !state.policy.refresh(member, revision, valid, now)
+                            || !self.inner.management_current(&mut state)
+                        {
+                            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                        }
+                    }
+                    let plan = match scope {
+                        None => HttpPlan::Discovery,
+                        Some(scope) => {
+                            let binding_state = state.binding();
+                            self.plan_http(
+                                &mut state,
+                                purpose,
+                                scope,
+                                binding_state,
+                                &request,
+                                now,
+                            )?
+                        }
+                    };
+                    let budget = self.inner.permit.core().remaining().map_err(core_error)?;
+                    let deadline = http_deadline(now, purpose, budget, state.policy.fence)
+                        .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
+                    (plan, deadline)
+                };
+                // A connect or exchange that never settles must not leave a claimed mapping.
+                let mut attempt = AttemptGuard::new(
+                    &self.inner,
+                    match plan {
+                        HttpPlan::Add { scope } => Some(scope),
+                        _ => None,
+                    },
+                );
+                self.inner
+                    .permit
+                    .core()
+                    .charge_control(1)
+                    .map_err(core_error)?;
+                let _connection = self
+                    .inner
+                    .permit
+                    .core()
+                    .acquire_connection()
+                    .map_err(core_error)?;
+                let socket = tokio::net::TcpSocket::new_v4()?;
+                self.inner.describe(socket.as_raw_fd())?;
+                super::super::set_device(
+                    socket.as_raw_fd(),
+                    &self.inner.device,
+                    self.inner.interface,
+                )
+                .map_err(core_error)?;
+                socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
+                let local = socket.local_addr()?;
+                self.inner
+                    .http_boundary(socket.as_raw_fd(), local, target)?;
+                // The connect shares the same absolute deadline as every later byte.
+                let stream = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    socket.connect(target),
+                )
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if let HttpPlan::Add { scope } = plan {
+                    // The mapping may already be written from here on, so its window starts now.
+                    let mut state = self.inner.state()?;
+                    if !state.policy.upnp_sent(scope, Instant::now()) {
+                        return Err(deny("NATIVE_MAPPING_EXCHANGE_MISSING"));
+                    }
+                }
+                let mut stream = HttpStream {
+                    inner: self.inner.clone(),
+                    stream,
+                    target,
+                };
+                let bytes = http_with_io(
+                    &mut stream,
+                    request,
+                    tokio::time::Instant::from_std(deadline),
+                )
+                .await?;
+                // A reply is only a claim until the same socket boundary still holds.
+                stream.check()?;
+                drop(stream);
+                let now = Instant::now();
                 let mut state = self.inner.state()?;
                 state.prune(now);
-                let scope = match request.method {
-                    // Discovery never belongs to a mapping attempt.
-                    Method::Get => {
-                        if scope.is_some()
-                            || !request.body.is_empty()
-                            || !request.headers.is_empty()
-                        {
-                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
-                        }
-                        None
-                    }
-                    Method::Post => {
-                        let scope = scope.filter(|scope| *scope != 0 && *scope != u64::MAX);
-                        let Some(scope) = scope else {
-                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
-                        };
-                        if !state.http_scopes.contains_key(&scope) {
-                            return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
-                        }
-                        Some(scope)
-                    }
-                };
-                self.inner.observed_mesh()?;
-                self.inner
-                    .permit
-                    .core()
-                    .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
-                    .map_err(core_error)?;
-                // A live mapping request must still be authorized when it starts; cleanup only
-                // revalidates the transport facts below, because membership may be gone.
-                if purpose == Purpose::Live && scope.is_some() {
-                    let Some((revision, valid)) = state.binding() else {
-                        return Err(deny("NATIVE_MAPPING_BINDING_UNAVAILABLE"));
-                    };
-                    let member = state.member;
-                    if !state.allowed
-                        || !state.policy.refresh(member, revision, valid, now)
-                        || !self.inner.management_current(&mut state)
-                    {
+                if purpose == Purpose::Live {
+                    if !state.allowed || !self.inner.management_current(&mut state) {
                         return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
                     }
-                }
-                let plan = match scope {
-                    None => HttpPlan::Discovery,
-                    Some(scope) => {
+                    // An Add is only confirmable while its own token is still current.
+                    let token = match plan {
+                        HttpPlan::Add { scope } => state
+                            .policy
+                            .records
+                            .iter()
+                            .find(|record| record.token.socket == scope)
+                            .map(|record| record.token),
+                        _ => None,
+                    };
+                    if let Some(token) = token {
                         let binding_state = state.binding();
-                        self.plan_http(&mut state, purpose, scope, binding_state, &request, now)?
+                        if !state.policy.current(token, binding_state, now) {
+                            return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
+                        }
                     }
-                };
-                let budget = self.inner.permit.core().remaining().map_err(core_error)?;
-                let deadline = http_deadline(now, purpose, budget, state.policy.fence)
-                    .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
-                (plan, deadline)
-            };
-            // A connect or exchange that never settles must not leave a claimed mapping.
-            let mut attempt = AttemptGuard::new(
-                &self.inner,
+                } else {
+                    // Cleanup revalidates the transport facts only; membership may already be gone.
+                    self.inner.observed_mesh()?;
+                    self.inner
+                        .permit
+                        .core()
+                        .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
+                        .map_err(core_error)?;
+                }
                 match plan {
-                    HttpPlan::Add { scope } => Some(scope),
-                    _ => None,
-                },
-            );
-            self.inner
-                .permit
-                .core()
-                .charge_control(1)
-                .map_err(core_error)?;
-            let _connection = self
-                .inner
-                .permit
-                .core()
-                .acquire_connection()
-                .map_err(core_error)?;
-            let socket = tokio::net::TcpSocket::new_v4()?;
-            self.inner.describe(socket.as_raw_fd())?;
-            super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
-                .map_err(core_error)?;
-            socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
-            let local = socket.local_addr()?;
-            self.inner
-                .http_boundary(socket.as_raw_fd(), local, target)?;
-            // The connect shares the same absolute deadline as every later byte.
-            let stream = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                socket.connect(target),
-            )
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-            if let HttpPlan::Add { scope } = plan {
-                // The mapping may already be written from here on, so its window starts now.
-                let mut state = self.inner.state()?;
-                if !state.policy.upnp_sent(scope, Instant::now()) {
-                    return Err(deny("NATIVE_MAPPING_EXCHANGE_MISSING"));
-                }
-            }
-            let mut stream = HttpStream {
-                inner: self.inner.clone(),
-                stream,
-                target,
-            };
-            let bytes = http_with_io(
-                &mut stream,
-                request,
-                tokio::time::Instant::from_std(deadline),
-            )
-            .await?;
-            // A reply is only a claim until the same socket boundary still holds.
-            stream.check()?;
-            drop(stream);
-            let now = Instant::now();
-            let mut state = self.inner.state()?;
-            state.prune(now);
-            if purpose == Purpose::Live {
-                if !state.allowed || !self.inner.management_current(&mut state) {
-                    return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
-                }
-                // An Add is only confirmable while its own token is still current.
-                let token = match plan {
-                    HttpPlan::Add { scope } => state
-                        .policy
-                        .records
-                        .iter()
-                        .find(|record| record.token.socket == scope)
-                        .map(|record| record.token),
-                    _ => None,
-                };
-                if let Some(token) = token {
-                    let binding_state = state.binding();
-                    if !state.policy.current(token, binding_state, now) {
-                        return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
-                    }
-                }
-            } else {
-                // Cleanup revalidates the transport facts only; membership may already be gone.
-                self.inner.observed_mesh()?;
-                self.inner
-                    .permit
-                    .core()
-                    .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
-                    .map_err(core_error)?;
-            }
-            match plan {
-                HttpPlan::Discovery => {}
-                HttpPlan::Address { scope } => {
-                    if let Ok(message) =
-                        controlled::inspect_soap_response(&bytes, "GetExternalIPAddressResponse")
-                    {
-                        let address = message
-                            .field("NewExternalIPAddress")
-                            .ok()
-                            .flatten()
-                            .and_then(|value| value.trim().parse::<Ipv4Addr>().ok())
-                            .filter(|address| unicast(*address));
-                        if let (Some(address), Some(attempt)) =
-                            (address, state.http_scopes.get_mut(&scope))
-                        {
-                            // Only this scope learns the address; the vendor never supplies it.
-                            attempt.external_ip = Some(address);
-                        }
-                    }
-                }
-                HttpPlan::Scan { scope } => {
-                    if let Ok(message) = controlled::inspect_soap_response(
-                        &bytes,
-                        "GetGenericPortMappingEntryResponse",
-                    ) && let Some(seen) = entry(&message)
-                    {
-                        if let Some(attempt) = state.http_scopes.get_mut(&scope) {
-                            attempt.observe(&seen, *self.inner.mesh.ip(), now);
-                        }
-                        state.publish(scope, purpose, now);
-                    }
-                    // 713 (no entry), any other fault, a timeout or an over-budget index stay
-                    // Unknown: nothing is published, deleted or proven.
-                }
-                HttpPlan::Add { scope } => {
-                    let requested = state
-                        .http_scopes
-                        .get(&scope)
-                        .and_then(|attempt| attempt.map.as_ref())
-                        .and_then(|map| map.requested);
-                    let action = match requested {
-                        Some(_) => "AddPortMappingResponse",
-                        None => "AddAnyPortMappingResponse",
-                    };
-                    match controlled::inspect_soap_response(&bytes, action) {
-                        Ok(message) => {
-                            let granted = match requested {
-                                // AddPortMapping maps the port the body named.
-                                Some(port) => Some(port),
-                                // AddAnyPortMapping only grants what it reserved.
-                                None => message
-                                    .field("NewReservedPort")
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|value| value.trim().parse::<u16>().ok())
-                                    .filter(|port| *port != 0),
-                            };
-                            if let (Some(port), Some(attempt)) =
-                                (granted, state.http_scopes.get_mut(&scope))
+                    HttpPlan::Discovery => {}
+                    HttpPlan::Address { scope } => {
+                        if let Ok(message) = controlled::inspect_soap_response(
+                            &bytes,
+                            "GetExternalIPAddressResponse",
+                        ) {
+                            let address = message
+                                .field("NewExternalIPAddress")
+                                .ok()
+                                .flatten()
+                                .and_then(|value| value.trim().parse::<Ipv4Addr>().ok())
+                                .filter(|address| unicast(*address));
+                            if let (Some(address), Some(attempt)) =
+                                (address, state.http_scopes.get_mut(&scope))
                             {
-                                // The post-Add scan still has to prove this exact port.
-                                attempt.granted = Some((port, now));
+                                // Only this scope learns the address; the vendor never supplies it.
+                                attempt.external_ip = Some(address);
                             }
                         }
-                        Err(controlled::SoapError::Fault(code))
-                            if SOAP_REFUSALS.contains(&code) =>
+                    }
+                    HttpPlan::Scan { scope } => {
+                        if let Ok(message) = controlled::inspect_soap_response(
+                            &bytes,
+                            "GetGenericPortMappingEntryResponse",
+                        ) && let Some(seen) = entry(&message)
                         {
-                            // A parsed refusal releases the pending record for a retry.
-                            state.policy.upnp_refuse(scope);
+                            if let Some(attempt) = state.http_scopes.get_mut(&scope) {
+                                attempt.observe(&seen, *self.inner.mesh.ip(), now);
+                            }
+                            state.publish(scope, purpose, now);
                         }
-                        Err(_) => {}
+                        // 713 (no entry), any other fault, a timeout or an over-budget index stay
+                        // Unknown: nothing is published, deleted or proven.
+                    }
+                    HttpPlan::Add { scope } => {
+                        let requested = state
+                            .http_scopes
+                            .get(&scope)
+                            .and_then(|attempt| attempt.map.as_ref())
+                            .and_then(|map| map.requested);
+                        let action = match requested {
+                            Some(_) => "AddPortMappingResponse",
+                            None => "AddAnyPortMappingResponse",
+                        };
+                        match controlled::inspect_soap_response(&bytes, action) {
+                            Ok(message) => {
+                                let granted = match requested {
+                                    // AddPortMapping maps the port the body named.
+                                    Some(port) => Some(port),
+                                    // AddAnyPortMapping only grants what it reserved.
+                                    None => message
+                                        .field("NewReservedPort")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|value| value.trim().parse::<u16>().ok())
+                                        .filter(|port| *port != 0),
+                                };
+                                if let (Some(port), Some(attempt)) =
+                                    (granted, state.http_scopes.get_mut(&scope))
+                                {
+                                    // The post-Add scan still has to prove this exact port.
+                                    attempt.granted = Some((port, now));
+                                }
+                            }
+                            Err(controlled::SoapError::Fault(code))
+                                if SOAP_REFUSALS.contains(&code) =>
+                            {
+                                // A parsed refusal releases the pending record for a retry.
+                                state.policy.upnp_refuse(scope);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    HttpPlan::Delete { scope } => {
+                        match controlled::inspect_soap_response(&bytes, "DeletePortMappingResponse")
+                        {
+                            // 714 is the race where the entry vanished after our own scan proved it.
+                            Ok(_) | Err(controlled::SoapError::Fault(714)) => {
+                                state.policy.upnp_deleted(scope);
+                                state.withdraw_owner(scope);
+                                state.http_scopes.remove(&scope);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
-                HttpPlan::Delete { scope } => {
-                    match controlled::inspect_soap_response(&bytes, "DeletePortMappingResponse") {
-                        // 714 is the race where the entry vanished after our own scan proved it.
-                        Ok(_) | Err(controlled::SoapError::Fault(714)) => {
-                            state.policy.upnp_deleted(scope);
-                            state.withdraw_owner(scope);
-                            state.http_scopes.remove(&scope);
-                        }
-                        Err(_) => {}
-                    }
+                attempt.settle();
+                Ok(bytes)
+            }
+            .await;
+            #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+            {
+                // The outcome of this whole exchange, including the refusals and boundary failures
+                // that never reached the codec. Only the code is printed: no header, body or nonce.
+                match &result {
+                    Ok(bytes) => eprintln!(
+                        "native_mapping_http end live={live} method={method:?} \
+                         target={destination} ok_bytes={}",
+                        bytes.len()
+                    ),
+                    Err(error) => eprintln!(
+                        "native_mapping_http end live={live} method={method:?} \
+                         target={destination} error={error:?}"
+                    ),
                 }
             }
-            attempt.settle();
-            Ok(bytes)
+            result
         })
     }
 }

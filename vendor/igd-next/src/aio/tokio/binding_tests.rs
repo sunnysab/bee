@@ -120,6 +120,24 @@ impl Fixture {
 
     /// Start the stub on `ip` with a custom device description.
     async fn start_with_device(ip: Ipv4Addr, answer_ssdp: bool, description: String) -> Fixture {
+        Fixture::start_full(ip, answer_ssdp, description, None).await
+    }
+
+    /// Start a stub that stops mid-body on every answer under `truncate`.
+    ///
+    /// The answer declares the full body length, writes only part of it and closes, so the peer has
+    /// to report a real body-read failure instead of a well-formed response.
+    #[cfg(target_os = "linux")]
+    async fn start_with_truncated_body(ip: Ipv4Addr, truncate: &'static str) -> Fixture {
+        Fixture::start_full(ip, true, device_description("/ctl"), Some(truncate)).await
+    }
+
+    async fn start_full(
+        ip: Ipv4Addr,
+        answer_ssdp: bool,
+        description: String,
+        truncate: Option<&'static str>,
+    ) -> Fixture {
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let http_addr = listener.local_addr().unwrap();
         let socket = UdpSocket::bind((ip, 0)).await.unwrap();
@@ -128,7 +146,7 @@ impl Fixture {
         let hits = Arc::new(Mutex::new(Vec::new()));
         let ssdp_sources = Arc::new(Mutex::new(Vec::new()));
 
-        let mut tasks = vec![tokio::spawn(http_server(listener, hits.clone(), description))];
+        let mut tasks = vec![tokio::spawn(http_server(listener, hits.clone(), description, truncate))];
         if answer_ssdp {
             tasks.push(tokio::spawn(ssdp_responder(
                 socket.clone(),
@@ -198,7 +216,12 @@ async fn ssdp_responder(socket: Arc<UdpSocket>, reply: String, sources: Arc<Mute
     }
 }
 
-async fn http_server(listener: TcpListener, hits: Arc<Mutex<Vec<HttpHit>>>, description: String) {
+async fn http_server(
+    listener: TcpListener,
+    hits: Arc<Mutex<Vec<HttpHit>>>,
+    description: String,
+    truncate: Option<&'static str>,
+) {
     while let Ok((mut stream, peer)) = listener.accept().await {
         let hits = hits.clone();
         let description = description.clone();
@@ -221,11 +244,16 @@ async fn http_server(listener: TcpListener, hits: Arc<Mutex<Vec<HttpHit>>>, desc
             } else {
                 String::new()
             };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+            let truncated = truncate.is_some_and(|prefix| path.starts_with(prefix));
+            // A truncated answer declares what it never writes, then closes the connection.
+            let declared = if truncated { body.len() + 16 } else { body.len() };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
             );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(head.as_bytes()).await;
+            let body = body.as_bytes();
+            let written = if truncated { body.len() / 2 } else { body.len() };
+            let _ = stream.write_all(&body[..written]).await;
             let _ = stream.flush().await;
         });
     }
@@ -280,6 +308,20 @@ fn assert_unsupported<T: std::fmt::Debug>(case: &str, result: Result<T, SearchEr
         Err(SearchError::IoError(io)) if io.kind() == std::io::ErrorKind::Unsupported => {}
         other => panic!("{case}: expected an unsupported binding, got {other:?}"),
     }
+}
+
+/// Display text of one controlled HTTP error and of every cause the wrapper kept beneath it.
+///
+/// The vendor re-wraps the transport error, so the leaf is only visible by walking the chain.
+fn cause_chain(error: &std::io::Error) -> String {
+    let mut chain = error.to_string();
+    let mut cause = error.get_ref().and_then(|inner| inner.source());
+    while let Some(link) = cause {
+        chain.push_str(": ");
+        chain.push_str(&link.to_string());
+        cause = link.source();
+    }
+    chain
 }
 
 /// Search options for a bound search that sends the `M-SEARCH` to `destination`.
@@ -873,8 +915,20 @@ impl crate::aio::controlled::Factory for SsdpFactory {
             SsdpMode::HttpSchemaUnsupported if count > 0 => {
                 Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
             }
-            SsdpMode::HttpUnsupported => Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) }),
-            SsdpMode::HttpDenied => Box::pin(async { Err(std::io::ErrorKind::PermissionDenied.into()) }),
+            // The two HTTP refusals carry their own text, so a caller can tell the actual cause
+            // apart from the bare `ErrorKind` the vendor classification reports.
+            SsdpMode::HttpUnsupported => Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "controlled HTTP leaf unsupported",
+                ))
+            }),
+            SsdpMode::HttpDenied => Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "controlled HTTP leaf denied",
+                ))
+            }),
             _ => Box::pin(async move {
                 crate::aio::controlled::Factory::http(&HttpFactory, binding, purpose, request, scope).await
             }),
@@ -950,6 +1004,22 @@ async fn controlled_ssdp_errors_are_fatal_and_bounded() {
             matches!(result, Err(SearchError::IoError(ref e)) if e.kind() == kind),
             "{mode:?}: {result:?}"
         );
+        if matches!(mode, SsdpMode::HttpUnsupported | SsdpMode::HttpDenied) {
+            // The kind alone is not the cause: the wrapper must keep the codec's own leaf text.
+            let Err(SearchError::IoError(error)) = &result else {
+                panic!("{mode:?}: expected a controlled HTTP io error, got {result:?}");
+            };
+            let leaf = if mode == SsdpMode::HttpUnsupported {
+                "controlled HTTP leaf unsupported"
+            } else {
+                "controlled HTTP leaf denied"
+            };
+            let chain = cause_chain(error);
+            assert!(
+                chain.contains(leaf),
+                "{mode:?}: the leaf cause was flattened away: {chain:?}"
+            );
+        }
         if mode == SsdpMode::Partial {
             assert_eq!(factory.sends.load(Ordering::SeqCst), 1);
         }
@@ -963,6 +1033,46 @@ async fn controlled_ssdp_errors_are_fatal_and_bounded() {
         }
     }
     assert!(stub.paths().is_empty());
+}
+
+/// A real loopback answer that declares more body than it writes and then closes.
+///
+/// The description is served in full and the SCPD answer is cut, so this separates a codec failure
+/// from a host decision: the failure must be fatal instead of silently retried, and the requests
+/// must appear in the order the chain really uses.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn controlled_http_truncated_body_keeps_the_codec_cause_and_stays_fatal() {
+    use std::sync::atomic::Ordering;
+    let stub = Fixture::start_with_truncated_body(Ipv4Addr::LOCALHOST, "/wan.xml").await;
+    let factory = Arc::new(SsdpFactory::new(SsdpMode::Real));
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        search_gateway(controlled_options(&stub, factory.clone())),
+    )
+    .await
+    .expect("a truncated answer must fail before the search deadline");
+    let Err(SearchError::IoError(error)) = &result else {
+        panic!("a truncated SCPD body must be fatal instead of retried: {result:?}");
+    };
+    // A codec failure, not a timeout nor a host permission decision.
+    assert_eq!(error.kind(), std::io::ErrorKind::Other, "{result:?}");
+    // The cause is kept, not reduced to the kind: the codec error is the wrapper's source and it
+    // names what actually failed.
+    let codec = error
+        .get_ref()
+        .expect("the controlled wrapper keeps the codec error as its cause");
+    let leaf = codec
+        .source()
+        .expect("the codec error is kept below the wrapper")
+        .to_string();
+    assert!(
+        !leaf.trim().is_empty(),
+        "the codec cause must name what failed: {leaf:?}"
+    );
+    // Description first, SCPD second, and no third request: nothing fell back or retried.
+    assert_eq!(factory.http.load(Ordering::SeqCst), 2);
+    assert_eq!(stub.paths(), vec!["/rootDesc.xml", "/wan.xml"]);
 }
 
 #[cfg(target_os = "linux")]

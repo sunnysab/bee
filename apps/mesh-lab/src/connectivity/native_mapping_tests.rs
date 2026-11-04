@@ -388,15 +388,16 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
+/// Drops this Node attributed to one reason code.
+fn drops(node: &Node, code: &'static str) -> u64 {
+    node.stats.drop_reasons.get(code).copied().unwrap_or(0)
+}
+
 /// Drops this Node attributed to a mesh datagram from an endpoint its permit does not declare.
 /// The forwarded probe is the only mesh-socket datagram in this fixture and its source is exactly
 /// that undeclared endpoint, so the count is attributable to the probe.
 fn undeclared_source_drops(node: &Node) -> u64 {
-    node.stats
-        .drop_reasons
-        .get("NATIVE_ENDPOINT_DENIED")
-        .copied()
-        .unwrap_or(0)
+    drops(node, "NATIVE_ENDPOINT_DENIED")
 }
 
 fn fixture_limits() -> Limits {
@@ -700,7 +701,10 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         });
         if let (Err(error), Some(fixture)) = (&mapped, igd.as_ref()) {
             // The window is short; report what the fixture and the node actually saw, then fail.
+            // The backend projection is read once: a second read could already describe a later
+            // attempt, so the two lines below would disagree.
             let facts = fixture.facts.lock().unwrap();
+            let snapshot = node.native_mapping_snapshot_for_test();
             eprintln!(
                 "upnp diagnostic searches={} replies={} descriptions={} schemas={} actions={:?} \
                  entries={} maps={} deletes={} queries={} fixture_error={:?} node_observation={} \
@@ -716,8 +720,30 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 facts.queries,
                 facts.error,
                 node.port_mapping_observation().is_some(),
-                node.native_mapping_snapshot_for_test()
-                    .is_some_and(|s| s.mapping_scope.is_some()),
+                snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.mapping_scope.is_some()),
+            );
+            // The backend's own classification of the last failure, then the counters this Node
+            // recorded for it: a timeout, a refusal and a codec failure stay distinguishable.
+            let counts = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.failure_counts)
+                .unwrap_or_default();
+            eprintln!(
+                "upnp diagnostic failure={:?} failures(timeout={} refused={} unsupported={} \
+                 other={}) drops(timeout={} refused={} unsupported={} failed={} \
+                 endpoint_denied={})",
+                snapshot.as_ref().and_then(|snapshot| snapshot.failure),
+                counts.timeout,
+                counts.refused,
+                counts.unsupported,
+                counts.other,
+                drops(&node, "PORT_MAPPING_TIMEOUT"),
+                drops(&node, "PORT_MAPPING_REFUSED"),
+                drops(&node, "PORT_MAPPING_UNSUPPORTED"),
+                drops(&node, "PORT_MAPPING_FAILED"),
+                drops(&node, "NATIVE_ENDPOINT_DENIED"),
             );
         }
         mapped?;
