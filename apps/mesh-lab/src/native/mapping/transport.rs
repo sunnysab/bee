@@ -79,6 +79,46 @@ fn checked_request(protocol: Protocol, bytes: &[u8]) -> io::Result<Request> {
     }
     .map_err(|_| deny("NATIVE_MAPPING_WIRE_DENIED"))
 }
+/// Points the SSDP socket at the mapping interface and keeps the search on this host.
+///
+/// A search leaves from the declared mesh address toward the ssdp group. Without these options
+/// the kernel picks an unrelated interface, or refuses the multicast send outright.
+fn ssdp_multicast(socket: &UdpSocket, source: Ipv4Addr) -> io::Result<()> {
+    let option = |name: libc::c_int, value: libc::c_int| {
+        // SAFETY: the fd is owned and the option value has the size passed alongside it.
+        unsafe {
+            let value = value as libc::c_int;
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(socket),
+                libc::IPPROTO_IP,
+                name,
+                std::ptr::from_ref(&value).cast(),
+                std::mem::size_of_val(&value) as libc::socklen_t,
+            )
+        }
+    };
+    let interface = u32::from_ne_bytes(source.octets());
+    // SAFETY: the fd is owned and the address buffer is a live in_addr-sized value.
+    if unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(socket),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            std::ptr::from_ref(&interface).cast(),
+            std::mem::size_of_val(&interface) as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    for (name, value) in [(libc::IP_MULTICAST_LOOP, 1), (libc::IP_MULTICAST_TTL, 1)] {
+        if option(name, value) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Reads one SOAP argument out of an IGD request body. The factory only needs the two ports that
 /// name the mapping; everything else about the action is the client library's business.
 fn soap_port(body: &[u8], tag: &str) -> Option<u16> {
@@ -670,6 +710,10 @@ impl controlled::Factory for Factory {
             return Err(io::Error::last_os_error());
         }
         self.inner.socket(&socket, protocol, false)?;
+        if protocol == Protocol::UpnpSsdp {
+            // A search is multicast: pin it to the declared interface before it leaves.
+            ssdp_multicast(&socket, *self.inner.mesh.ip())?;
+        }
         #[cfg(all(test, feature = "isolated-kernel-fixture"))]
         {
             let mut cookie = 0u64;

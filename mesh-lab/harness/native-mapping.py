@@ -268,6 +268,8 @@ def expected_rules(case):
     case keeps exactly the rules it always had."""
     rules = {name: list(lines) for name, lines in EXPECTED_RULES.items()}
     if case == 'upnp':
+        rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 239.255.255.250 '
+                                   'udp dport 1900 counter accept')
         rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 udp dport 1900 '
                                    'counter accept')
         rules['output'].insert(-1, 'ip saddr 11.0.0.1-11.0.0.3 ip daddr 11.0.0.3 tcp dport 49152 '
@@ -607,6 +609,8 @@ def run(args):
         upnp_output = upnp_input = ''
         if args.case == 'upnp':
             upnp_output = (
+                'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
+                'ip daddr 239.255.255.250 udp dport 1900 counter accept\n'
                 'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
                 'ip daddr 11.0.0.3 udp dport 1900 counter accept\n'
                 'nft add rule inet meshfixture output ip saddr 11.0.0.1-11.0.0.3 '
