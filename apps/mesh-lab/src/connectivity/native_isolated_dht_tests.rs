@@ -2301,9 +2301,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let epoch = node_b
-            .neighbor_epoch(local)
-            .ok_or(Error::Invalid("NATIVE_CHAIN_NOISE"))?;
+        let Some(epoch) = node_b.neighbor_epoch(local) else {
+            let (peer_side, publisher_side) =
+                (node_b.neighbor_epoch(local), node.neighbor_epoch(peer));
+            eprintln!(
+                "native_isolated_chain stage=noise-miss peer={peer_side:?} publisher={publisher_side:?} \
+                 peer_drops={:?} publisher_drops={:?}",
+                node_b.stats.drop_reasons, node.stats.drop_reasons
+            );
+            return Err(Error::Invalid("NATIVE_CHAIN_NOISE"));
+        };
         if node.neighbor_epoch(peer) != Some(epoch) {
             return Err(Error::Invalid("NATIVE_CHAIN_NOISE_ASYMMETRIC"));
         }
