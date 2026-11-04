@@ -303,6 +303,14 @@ impl Inner {
     fn target(&self) -> SocketAddr {
         SocketAddrV4::new(self.binding.gateway_addr, 5351).into()
     }
+    /// The control destination for one protocol. The mapping protocols share the PCP/PMP port;
+    /// an SSDP search goes to the discovery port on the same gateway.
+    fn target_for(&self, protocol: Protocol) -> SocketAddr {
+        match protocol {
+            Protocol::UpnpSsdp => SocketAddrV4::new(self.binding.gateway_addr, 1900).into(),
+            Protocol::Pcp | Protocol::NatPmp => self.target(),
+        }
+    }
     fn observed_mesh(&self) -> io::Result<()> {
         self.permit
             .check_socket_namespace(&self.observer)
@@ -324,9 +332,10 @@ impl Inner {
         self.permit
             .check_socket_namespace(socket)
             .map_err(core_error)?;
+        let target = self.target_for(protocol);
         self.permit
             .core()
-            .check_mapping_target(mapping_protocol(protocol)?, Transport::Udp, self.target())
+            .check_mapping_target(mapping_protocol(protocol)?, Transport::Udp, target)
             .map_err(core_error)?;
         let local = socket.local_addr()?;
         // SAFETY: F_GETFL/F_GETFD inspect the live owned FD and have no pointer arguments.
@@ -338,7 +347,9 @@ impl Inner {
             || flags & libc::O_NONBLOCK == 0
             || descriptor < 0
             || descriptor & libc::FD_CLOEXEC == 0
-            || connected && socket.peer_addr()? != self.target()
+            // An SSDP search is sent to the group address from an unconnected socket, so the
+            // connected-peer rule is a mapping-protocol fact only.
+            || connected && protocol != Protocol::UpnpSsdp && socket.peer_addr()? != target
         {
             self.permit.close();
             return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
@@ -821,7 +832,7 @@ impl Datagram {
     }
     fn deadline(&self) -> io::Result<tokio::time::Instant> {
         let mut state = self.inner.state()?;
-        self.current(&mut state, true)?;
+        self.current(&mut state, self.protocol != Protocol::UpnpSsdp)?;
         let now = Instant::now();
         let duration = if self.purpose == Purpose::Live {
             Duration::from_secs(10)
@@ -990,6 +1001,45 @@ impl Datagram {
         }
         Ok(sent)
     }
+    /// One SSDP search datagram, sent from the declared mesh socket to a declared discovery
+    /// destination. A search owns no mapping record, so this path keeps no exchange state.
+    fn try_send_to(&self, bytes: &[u8], target: SocketAddr) -> io::Result<usize> {
+        if self.protocol != Protocol::UpnpSsdp || self.purpose != Purpose::Live {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        self.inner
+            .permit
+            .core()
+            .check_mapping_target(MappingProtocol::Upnp, Transport::Udp, target)
+            .map_err(core_error)?;
+        let mut state = self.inner.state()?;
+        self.current(&mut state, false)?;
+        let sent = self
+            .inner
+            .permit
+            .core()
+            .charge_datagram(bytes.len())
+            .map_err(core_error)
+            .and_then(|()| self.socket.get_ref().send_to(bytes, target))?;
+        if sent != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(sent)
+    }
+    /// One SSDP reply and its real source. Only the declared gateway may answer.
+    fn try_recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        if self.protocol != Protocol::UpnpSsdp || self.purpose != Purpose::Live {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let mut state = self.inner.state()?;
+        self.current(&mut state, false)?;
+        let (read, source) = receive(self.inner.permit.core(), self.socket.get_ref(), bytes)?;
+        let source = source.ok_or_else(|| deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"))?;
+        if read > bytes.len() || *source.ip() != self.inner.binding.gateway_addr {
+            return Err(deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"));
+        }
+        Ok((read, SocketAddr::V4(source)))
+    }
     fn try_recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
         let mut state = self.inner.state()?;
         self.current(&mut state, true)?;
@@ -1107,6 +1157,15 @@ impl controlled::Datagram for Datagram {
     }
     fn connect(&self, target: SocketAddr) -> io::Result<()> {
         let mut state = self.inner.state()?;
+        if self.protocol == Protocol::UpnpSsdp {
+            // The search must stay unconnected: the group address is not the reply source.
+            self.inner
+                .permit
+                .core()
+                .check_mapping_target(MappingProtocol::Upnp, Transport::Udp, target)
+                .map_err(core_error)?;
+            return self.current(&mut state, false);
+        }
         if target != self.inner.target() {
             return Err(deny("NATIVE_MAPPING_TARGET_DENIED"));
         }
@@ -1135,6 +1194,32 @@ impl controlled::Datagram for Datagram {
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                 if let Ok(result) = ready.try_io(|_| self.try_recv(bytes)) {
+                    return result;
+                }
+            }
+        })
+    }
+    fn send_to<'a>(&'a self, bytes: &'a [u8], target: SocketAddr) -> IoFuture<'a, usize> {
+        Box::pin(async move {
+            let deadline = self.deadline()?;
+            loop {
+                let mut ready = tokio::time::timeout_at(deadline, self.socket.writable())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if let Ok(result) = ready.try_io(|_| self.try_send_to(bytes, target)) {
+                    return result;
+                }
+            }
+        })
+    }
+    fn recv_from<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, (usize, SocketAddr)> {
+        Box::pin(async move {
+            let deadline = self.deadline()?;
+            loop {
+                let mut ready = tokio::time::timeout_at(deadline, self.socket.readable())
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                if let Ok(result) = ready.try_io(|_| self.try_recv_from(bytes)) {
                     return result;
                 }
             }
