@@ -1284,8 +1284,15 @@ mod tests {
             Request::Pmp(NatPmpRequestView::ExternalAddress)
         );
         assert!(checked_request(Protocol::Pcp, &[0, 0]).is_err());
-        assert!(checked_request(Protocol::UpnpSsdp, &[0, 0]).is_err());
-        assert!(mapping_protocol(Protocol::UpnpSsdp).is_err());
+        // An SSDP search is discovery only: it carries no wire record but speaks for upnp.
+        assert_eq!(
+            checked_request(Protocol::UpnpSsdp, &[0, 0]).unwrap(),
+            Request::Upnp(UpnpRequestView::Search)
+        );
+        assert_eq!(
+            mapping_protocol(Protocol::UpnpSsdp).unwrap(),
+            MappingProtocol::Upnp
+        );
         let ip = Ipv4Addr::new(11, 0, 0, 1);
         assert!(cleanup_request(Protocol::NatPmp, Purpose::Live, ip).is_err());
         let pcp = Purpose::Cleanup {
