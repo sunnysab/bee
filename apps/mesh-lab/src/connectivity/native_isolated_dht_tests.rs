@@ -23,8 +23,8 @@ use mesh_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, Claims, DhtMode, Effect, Op, PERMANENT, PutAclRule, RemoveMember,
-        SetConnectivityPolicy, node_resource,
+        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, Op, PERMANENT, PoolKind, PutAclRule,
+        RemoveMember, ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
     },
     membership::{Ticket, TicketClaims},
     native::{
@@ -1430,6 +1430,34 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
+        Action::SetIpPool(SetIpPool {
+            pool: [41; 16],
+            realm: [1; 16],
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 3600,
+        }),
+        Action::ReserveAddress(ReserveAddress {
+            claim: [1; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: local,
+            address: "10.0.0.1".parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }),
+        Action::ReserveAddress(ReserveAddress {
+            claim: [2; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: peer,
+            address: "10.0.0.2".parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: PERMANENT,
+        }),
     ];
     let ops = actions
         .into_iter()
@@ -1868,7 +1896,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Claims {
                     network,
                     epoch: 1,
-                    author_seq: 7,
+                    author_seq: 10,
                     issued: wall,
                     expires: PERMANENT,
                     capability_proof: [0; 32],
@@ -1880,7 +1908,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let commit_deadline = Instant::now() + Duration::from_secs(5);
             while node
                 .management_state()
-                .is_none_or(|state| state.head().0 != 7)
+                .is_none_or(|state| state.head().0 != 10)
             {
                 if Instant::now() > commit_deadline {
                     return Err(Error::Invalid("NATIVE_CHAIN_REMOVE_NOT_COMMITTED"));
@@ -2233,6 +2261,34 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 subject: local,
                 resource: node_resource(&peer),
                 effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }),
+            Action::SetIpPool(SetIpPool {
+                pool: [41; 16],
+                realm: [1; 16],
+                address: "10.0.0.0".parse().unwrap(),
+                prefix_len: 24,
+                kind: PoolKind::Member,
+                lease_secs: 3600,
+            }),
+            Action::ReserveAddress(ReserveAddress {
+                claim: [1; 32],
+                realm: [1; 16],
+                pool: [41; 16],
+                node: local,
+                address: "10.0.0.1".parse().unwrap(),
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }),
+            Action::ReserveAddress(ReserveAddress {
+                claim: [2; 32],
+                realm: [1; 16],
+                pool: [41; 16],
+                node: peer,
+                address: "10.0.0.2".parse().unwrap(),
+                kind: ClaimKind::Static,
+                generation: 1,
                 valid_until: PERMANENT,
             }),
         ];
