@@ -2591,8 +2591,7 @@ fn assert_payload_actor() -> Result<()> {
 #[ignore = "requires fixed build authorization and a parent-owned isolated namespace"]
 fn owned_native_peer_interface_flip() -> Result<()> {
     // 20 bytes of IPv4 header plus these 23 bytes: the 43-byte packet this case sends.
-    const PAYLOAD: &[u8] = b"native flip 43B DATA";
-    assert_eq!(PAYLOAD.len(), 23);
+    const PAYLOAD: &[u8; 23] = b"native interface packet";
     // The payload's own actor facts, before it asks the supervisor for anything.
     assert_payload_actor()?;
     let scratch = Scratch::new()?;
