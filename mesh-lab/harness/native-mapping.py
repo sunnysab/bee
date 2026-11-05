@@ -58,6 +58,14 @@ CASES['peer-version'] = ('connectivity::join_tests::native_peer_tests::'
                          'owned_native_peer_control_version_is_exact')
 CASES['peer-restart'] = ('connectivity::join_tests::native_peer_tests::'
                          'owned_native_peer_asymmetric_restart_exact')
+# The Native load ladder: the same two permitted peers, one Session and one Path, and the only
+# variable is the offered packets per second.
+CASES['peer-perf'] = ('connectivity::join_tests::native_peer_tests::'
+                      'owned_native_peer_rate_ladder_exact')
+# The declared interface really changes under a live Native pair: one `lo` down/up and one alias
+# removal/restoration, both driven by the namespace init.
+CASES['peer-flip'] = ('connectivity::join_tests::native_peer_tests::'
+                      'owned_native_peer_interface_flip')
 # Cases that run the chain fixture: one grant shape carries the mapping legs, the isolated DHT
 # legs and the dynamic-peer role, so a new chain case reuses that shape instead of widening it.
 CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
@@ -66,8 +74,10 @@ CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-chang
 # The CONTROL version case runs two permitted peers and nothing else: no mapping legs, no isolated
 # DHT targets and no public DHT. Its only role is the dynamic-peer one, which the isolated 11.0.0.x
 # interface addresses need before any socket may bind them. The restart case runs the same two
-# peers, so it reuses that shape instead of widening any chain role.
-PEER_CASES = frozenset({'peer-version', 'peer-restart'})
+# peers, the rate ladder runs them once more with a fixed offered-load ladder, and the flip case
+# changes exactly one of their declared interface facts, so all four reuse that shape instead of
+# widening any chain role.
+PEER_CASES = frozenset({'peer-version', 'peer-restart', 'peer-perf', 'peer-flip'})
 # Cases that also restart one peer from its durable files, so their manifest must cover every file
 # that writer owns: the sequence journal, the authorization store, the M8 store/binding/address
 # store, the governance state and its checkpoint, plus the experiment helper and this module tree.
@@ -86,9 +96,25 @@ PEER_SOURCES = frozenset({
     'apps/mesh-lab/src/native.rs', 'crates/mesh-core/src/control.rs',
     'crates/mesh-core/src/identity.rs', 'crates/mesh-wire/src/control.rs',
     'crates/mesh-wire/src/envelope.rs'})
+# Files a case reads through shared helpers but does not own. The ladder and the flip both build
+# their packet, their Session and their Path through `experiment`, so a manifest that omitted it
+# would not bind the Source that produced the measured numbers. Case-specific extras only: no old
+# case's required set is widened here.
+CASE_SOURCES = {'peer-perf': frozenset({'apps/mesh-lab/src/experiment.rs'}),
+                'peer-flip': frozenset({'apps/mesh-lab/src/experiment.rs'})}
 # The three lifecycle cases and the one stop each of them drives.
 LIFECYCLE = frozenset({'dht-sigterm', 'dht-cancel', 'dht-timeout'})
 LIFECYCLE_STOPS = {'dht-sigterm': 'sigterm', 'dht-cancel': 'cancel', 'dht-timeout': 'timeout'}
+# Payloads that run under the namespace supervisor. The three B-10 cases keep exactly their own
+# stops and probes; only the flip case asks for no stop at all, so `none` is legal for it alone.
+SUPERVISED_CASES = LIFECYCLE | {'peer-flip'}
+SUPERVISED_STOPS = {**LIFECYCLE_STOPS, 'peer-flip': 'none'}
+# The ports each supervised payload binds, in the order the supervisor witnesses them. The flip
+# case witnesses the two mesh tuples it used; the three B-10 cases keep their original two.
+PROBE_PORTS = {'dht-sigterm': ('11.0.0.1:6883', '11.0.0.1:47817'),
+               'dht-cancel': ('11.0.0.1:6883', '11.0.0.1:47817'),
+               'dht-timeout': ('11.0.0.1:6883', '11.0.0.1:47817'),
+               'peer-flip': ('11.0.0.1:47817', '11.0.0.2:47819')}
 ISOLATED = {'dht', 'dht-empty'} | CHAIN_CASES | LIFECYCLE
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
@@ -184,6 +210,28 @@ SUMMARIES = {
         r'redelivered=true sessions_after_restart=0 paths_after_restart=0 '
         r'same_fd=code_object_only a_still_bound=true released=true store_intact=true '
         r'reset=false', re.MULTILINE),
+    # The ladder proves one load comparison, not a threshold: six segments at two fixed offered
+    # rates on one Session and one Path, with the real send and delivery counts and an unmeasured
+    # RSS. A different segment count, any send error, a zero delivery, a different payload size or
+    # a claimed RSS is not this case.
+    'peer-perf': re.compile(
+        r'^native_peer_perf_summary segments=6 arms=A,B,B,A,A,B '
+        r'rates=512,4096,4096,512,512,4096 send_errors=0 output_limited=0 '
+        r'attempted=[1-9][0-9]* sent_ok=[1-9][0-9]* received=[1-9][0-9]* '
+        r'in_flight_or_loss=[0-9]+ missed_slots=[0-9]+ payload_bytes=23 inner_ip_bytes=43 '
+        r'wire_bytes=87 delivered_wire_bytes=[1-9][0-9]* measured_ms=[1-9][0-9]* '
+        r'rss_bytes=null rss=not_measured ',
+        re.MULTILINE),
+    # The flip case proves the interface facts the payload really saw: one ENETUNREACH send while the
+    # link is down, a full recovery on the same Session and Path, and one declared alias whose removal
+    # closes the peer permanently. The backreference pins head_before == head_after.
+    'peer-flip': re.compile(
+        r'^native_peer_flip baseline=1 down=ENETUNREACH errno=101 permit_after_send=valid '
+        r'up=recovered wire=87 counter_advanced=true '
+        r'alias=NATIVE_FIXTURE_INTERFACE closed=NATIVE_CLOSED revived=false '
+        r'head_before=(\d+) head_after=\1 rebind_candidates=0 noise_unchanged=true '
+        r'payload_caps=zero nnp=1',
+        re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(
         r'^native_isolated_chain_degraded dht=unreachable '
@@ -293,10 +341,11 @@ def private_bytes(path):
 
 
 def write_json(path, data):
-    with path.open('x', encoding='utf-8') as output:
+    """New run receipts are created once, 0600 by umask 077 and O_EXCL, and never chmod'ed later."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as output:
         json.dump(data, output, indent=2)
         output.write('\n')
-    path.chmod(0o600)
 
 
 def reserved_guard(proc_path, leaf_path):
@@ -362,15 +411,15 @@ def source_check(manifest):
     if manifest.get('case') in CHAIN_CASES:
         required = common | mapping | dht
     elif manifest.get('case') in PEER_CASES:
-        required = common | PEER_SOURCES
+        required = common | PEER_SOURCES | CASE_SOURCES.get(manifest.get('case'), frozenset())
         if manifest.get('case') in RESTART_CASES:
             required |= RESTART_SOURCES
     elif manifest.get('case') in ISOLATED:
         required = common | dht
     else:
         required = common | mapping
-    if manifest.get('case') in LIFECYCLE:
-        # The namespace supervisor belongs to these three cases and to no other case's subset.
+    if manifest.get('case') in SUPERVISED_CASES:
+        # The namespace supervisor belongs to the supervised payloads and to no other case's subset.
         required = required | {'mesh-lab/harness/lifecycle.py'}
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
@@ -942,19 +991,45 @@ def check_lifecycle(facts, case):
     Everything here is read back from the process that really ran as namespace init: it is not
     inferred from the payload's stdout, and a missing or stale fact fails instead of passing.
     """
+    require(case in SUPERVISED_CASES, 'lifecycle case dispatch')
     require(facts.get('supervisor') == 'lifecycle', 'lifecycle facts identity')
     require(facts.get('pid') == 1, 'namespace supervisor was not pid 1')
-    require(facts.get('stop') == LIFECYCLE_STOPS[case], 'lifecycle stop mode')
+    require(facts.get('stop') == SUPERVISED_STOPS[case], 'lifecycle stop mode')
     require(facts.get('armed') is True, 'actor never armed')
     # The external stop is signalled only in the case that asks for it, and only to our own child.
     require(facts.get('signal_sent') is (case == 'dht-sigterm'), 'lifecycle signal delivery')
     require(type(facts.get('child_exit')) is int and facts['child_exit'] == 0,
             'payload child did not exit cleanly')
-    require(facts.get('probes') == {'11.0.0.1:6883': True, '11.0.0.1:47817': True},
-            'payload ports still bound after exit')
+    expected = {address: True for address in PROBE_PORTS[case]}
+    require(facts.get('probes') == expected, 'payload ports still bound after exit')
     # The payload is stopped by the group signal only in the deadline case.
     require(case != 'dht-timeout' or facts.get('term_seen') is True,
             'timeout stop never reached the namespace')
+    # The supervisor proves it is namespace init and inside its own namespaces before it acts; the
+    # anchors are the kernel's numbers, compared with the launch's measurements, never its own text.
+    identity = facts.get('identity') or {}
+    require(identity.get('pid') == 1 and identity.get('only_lo') is True
+            and type(identity.get('own_user')) is int and type(identity.get('own_net')) is int
+            and type(identity.get('host_user')) is int and type(identity.get('host_net')) is int
+            and identity.get('own_user') not in (0, identity.get('host_user'))
+            and identity.get('own_net') not in (0, identity.get('host_net'))
+            and set(identity.get('caps') or {}) == {'CapInh', 'CapPrm', 'CapEff', 'CapBnd',
+                                                   'CapAmb'}
+            and identity.get('no_new_privs') in ('0', '1'),
+            'supervisor identity')
+    if case == 'peer-flip':
+        flip = facts.get('flip') or {}
+        steps = flip.get('steps') or []
+        require(flip.get('protocol') == 'complete' and flip.get('completed') == 4
+                and flip.get('timed_out') is False and flip.get('eof') is False
+                and len(steps) == 4
+                and [step.get('step') for step in steps] == [1, 2, 3, 4]
+                and all(step.get('returncode') == 0 for step in steps)
+                and all(step.get('readback_returncode') == [0, 0] for step in steps)
+                and all(step.get('link') and step.get('addr') for step in steps),
+                'flip controller facts')
+    else:
+        require('flip' not in facts, 'flip facts on a case that never flips')
 
 
 def payload_exit(facts):
@@ -1164,13 +1239,16 @@ def run(args):
                                   for rule in UPNP_OUTPUT)
             upnp_input = ''.join(f'nft add rule inet meshfixture input {rule}\n'
                                  for rule in UPNP_INPUT)
-        if args.case in LIFECYCLE:
+        if args.case in SUPERVISED_CASES:
             # The supervisor replaces this shell as namespace init: it catches the group SIGTERM
-            # and outlives the payload's bounded join, and it owns the post-run witness.
+            # and outlives the payload's bounded join, and it owns the post-run witness. For the
+            # flip case it also drives the four fixed controller steps inside this namespace.
+            flip = ' --flip' if args.case == 'peer-flip' else ''
             payload = (f'exec python3 {ROOT / "mesh-lab/harness/lifecycle.py"}'
-                       f' --case {expected_case} --stop {LIFECYCLE_STOPS[args.case]}'
+                       f' --case {expected_case} --probes {args.case}'
+                       f' --stop {SUPERVISED_STOPS[args.case]}'
                        f' --executable {executable} --size {artifact_size} --post {post}'
-                       f' --facts {facts_path}\n')
+                       f' --facts {facts_path}{flip}\n')
         else:
             payload = f'''set +e
 setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1", "--format=terse"], os.environ)' {executable} {expected_case}
@@ -1216,12 +1294,12 @@ test "$rules_ok" = go
                    'userns_anchor': user, 'netns_anchor': net, 'remaining': clock_check(grant, clock, 40),
                    'receipt_kind': 'operator machine launch checks, not independent security review',
                    'artifact_kind': 'same sealed memfd checked and executed'})
-        lifecycle = args.case in LIFECYCLE
-        graceful = LIFECYCLE_GRACE if lifecycle else STOP_GRACE
+        supervised = args.case in SUPERVISED_CASES
+        graceful = LIFECYCLE_GRACE if supervised else STOP_GRACE
         # The settle actually used by this launch is the one the budget takes out; old paths keep
         # the default so their timing is unchanged.
-        settle = LIFECYCLE_SETTLE if lifecycle else STOP_SETTLE
-        payload_seconds = LIFECYCLE_PAYLOAD if lifecycle else 35
+        settle = LIFECYCLE_SETTLE if supervised else STOP_SETTLE
+        payload_seconds = LIFECYCLE_PAYLOAD if supervised else 35
         try:
             with (directory / 'run.stdout').open('xb') as out, (directory / 'run.stderr').open('xb') as err:
                 # A deadline hit spends the stop grace on top of the payload window, so the stop
@@ -1261,7 +1339,7 @@ test "$rules_ok" = go
                 # The fixture sends one datagram the rules must drop; a zero here means the
                 # OS-level evidence is missing, so the run cannot claim B-08.
                 require(dropped["output"] >= 1, "nftables output did not drop the probe")
-            if args.case in LIFECYCLE:
+            if args.case in SUPERVISED_CASES:
                 facts = json.loads(private_bytes(facts_path))
                 # The supervisor's own record, then the payload's exit from it; the listener's
                 # leader encoding stays only in process_stop.
@@ -1313,7 +1391,7 @@ def selfcheck():
                            'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
                            'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
                            'chain-replay', 'chain-foreign', 'chain-revoke',
-                           'peer-version', 'peer-restart'},
+                           'peer-version', 'peer-restart', 'peer-perf', 'peer-flip'},
             'cases')
     # The three lifecycle cases share the isolated grant, the isolated source subset and the
     # isolated run directory, and each may only ever match its own summary.
@@ -1331,7 +1409,8 @@ def selfcheck():
         require(peer_role_allowed(case, False) is True, f'peer role false changed {case}')
         require(peer_role_allowed(case, True) is (case == 'chain' or case in PEER_CASES),
                 f'peer role true widened {case}')
-    for case in ('chain', 'chain-revoke', 'chain-degraded', 'dht', 'pmp', 'peer-version'):
+    for case in ('chain', 'chain-revoke', 'chain-degraded', 'dht', 'pmp', 'peer-version',
+                 'peer-perf', 'peer-flip'):
         for value in (0, 1, None, 'true', 'false', [], {}):
             require(peer_role_allowed(case, value) is False,
                     f'peer role accepted a non-bool for {case}')
@@ -1383,6 +1462,65 @@ def selfcheck():
                     accepted.replace('redelivered=true', 'redelivered=false')):
         require(restart_summary.search(refused) is None,
                 'peer restart summary accepted a mismatch')
+    # The rate ladder runs the same two permitted peers and the same narrow grant shape; only its
+    # own summary may pass it, and a different segment count, a send error, a zero delivery, a
+    # different payload size or a claimed RSS all stay red.
+    require('peer-perf' in PEER_CASES and 'peer-perf' not in ISOLATED
+            and 'peer-perf' not in CHAIN_CASES and 'peer-perf' not in RESTART_CASES,
+            'peer perf dispatch')
+    require(CASES['peer-perf'] == ('connectivity::join_tests::native_peer_tests::'
+                                   'owned_native_peer_rate_ladder_exact'),
+            'peer perf exact case')
+    ladder_summary = SUMMARIES['peer-perf']
+    accepted = ('native_peer_perf_summary segments=6 arms=A,B,B,A,A,B '
+                'rates=512,4096,4096,512,512,4096 send_errors=0 output_limited=0 '
+                'attempted=5000 sent_ok=5000 received=4000 in_flight_or_loss=1000 '
+                'missed_slots=12 payload_bytes=23 inner_ip_bytes=43 wire_bytes=87 '
+                'delivered_wire_bytes=348000 measured_ms=6000 rss_bytes=null '
+                'rss=not_measured warmup_late=0\n')
+    require(ladder_summary.search(accepted) is not None, 'peer perf summary shape')
+    for refused in (accepted.replace('segments=6', 'segments=5'),
+                    accepted.replace('send_errors=0', 'send_errors=1'),
+                    accepted.replace('received=4000', 'received=0'),
+                    accepted.replace('wire_bytes=87', 'wire_bytes=86'),
+                    accepted.replace('rss_bytes=null', 'rss_bytes=0'),
+                    accepted.replace('payload_bytes=23', 'payload_bytes=1136')):
+        require(ladder_summary.search(refused) is None,
+                'peer perf summary accepted a mismatch')
+    # The interface flip reuses the same peer grant shape and the supervisor, so it needs no new
+    # role: it never joins the isolated DHT family and never becomes one of the three B-10 cases.
+    require('peer-flip' in PEER_CASES and 'peer-flip' in SUPERVISED_CASES
+            and 'peer-flip' not in ISOLATED and 'peer-flip' not in CHAIN_CASES
+            and 'peer-flip' not in LIFECYCLE, 'peer flip dispatch')
+    require(SUPERVISED_STOPS['peer-flip'] == 'none'
+            and all(SUPERVISED_STOPS[case] != 'none' for case in LIFECYCLE),
+            'flip stop mode')
+    require(CASES['peer-flip'] == ('connectivity::join_tests::native_peer_tests::'
+                                   'owned_native_peer_interface_flip'),
+            'peer flip exact case')
+    # The source extras are case-specific and checked against the real tree: the ladder and the flip
+    # both read `experiment`, and neither widens an old case's required set.
+    require(CASE_SOURCES.keys() == {'peer-perf', 'peer-flip'}
+            and CASE_SOURCES['peer-perf'] == {'apps/mesh-lab/src/experiment.rs'}
+            and CASE_SOURCES['peer-flip'] == {'apps/mesh-lab/src/experiment.rs'}
+            and all((ROOT / path).is_file()
+                    for paths in CASE_SOURCES.values() for path in paths),
+            'case source extras')
+    flip_summary = SUMMARIES['peer-flip']
+    accepted = ('native_peer_flip baseline=1 down=ENETUNREACH errno=101 permit_after_send=valid '
+                'up=recovered wire=87 counter_advanced=true '
+                'alias=NATIVE_FIXTURE_INTERFACE closed=NATIVE_CLOSED revived=false '
+                'head_before=9 head_after=9 rebind_candidates=0 noise_unchanged=true '
+                'payload_caps=zero nnp=1\n')
+    require(flip_summary.search(accepted) is not None, 'peer flip summary shape')
+    for refused in (accepted.replace('wire=87', 'wire=86'),
+                    accepted.replace('down=ENETUNREACH', 'down=EACCES'),
+                    accepted.replace('revived=false', 'revived=true'),
+                    accepted.replace('head_after=9', 'head_after=10'),
+                    accepted.replace('noise_unchanged=true', 'noise_unchanged=false'),
+                    accepted.replace('payload_caps=zero', 'payload_caps=full')):
+        require(flip_summary.search(refused) is None,
+                'peer flip summary accepted a mismatch')
     # This offline check covers only the metadata: the revocation case reuses the chain grant, the
     # chain source subset and the isolated directory, and it may only ever match its own summary.
     require('chain-revoke' in ISOLATED and 'chain-revoke' in CHAIN_CASES
@@ -1446,7 +1584,8 @@ def selfcheck():
     require(supervisor.signal_owner(FakeChild(), True, 'sigterm', send) is True
             and sent == [(4242, signal.SIGTERM)], 'armed supervisor did not signal its child')
     for armed, stop, returncode in ((False, 'sigterm', None), (True, 'cancel', None),
-                                    (True, 'timeout', None), (True, 'sigterm', 0)):
+                                    (True, 'timeout', None), (True, 'none', None),
+                                    (True, 'sigterm', 0)):
         sent.clear()
         require(supervisor.signal_owner(FakeChild(returncode), armed, stop, send) is False
                 and not sent, 'supervisor signalled without an armed, live child')
@@ -1488,8 +1627,15 @@ def selfcheck():
             and not expected_timeout('dht-timeout', 'guard')
             and not expected_timeout('dht-sigterm', 'payload')
             and not expected_timeout('dht-cancel', 'payload'), 'expected timeout dispatch')
+    # The supervisor's kernel identity is part of every supervised fact file, so the B-10
+    # expectations below carry one too; no capability is required to be zero here, because this is
+    # the process that still holds the namespace's capabilities.
+    supervised_identity = {'pid': 1, 'own_user': 7, 'own_net': 9, 'host_user': 3, 'host_net': 5,
+                           'caps': {key: '0000000000000000' for key in supervisor.CAP_KEYS},
+                           'no_new_privs': '1', 'only_lo': True}
     facts = {'supervisor': 'lifecycle', 'pid': 1, 'stop': 'timeout', 'armed': True,
              'term_seen': True, 'signal_sent': False, 'child_exit': 0,
+             'identity': supervised_identity,
              'probes': {'11.0.0.1:6883': True, '11.0.0.1:47817': True}}
     check_lifecycle(facts, 'dht-timeout')
     check_lifecycle({**facts, 'stop': 'sigterm', 'term_seen': False, 'signal_sent': True},
@@ -1521,6 +1667,161 @@ def selfcheck():
             require(str(error) == message, f'lifecycle fact error changed: {message}')
         else:
             raise AssertionError(f'lifecycle fact accepted: {message}')
+    # The flip case's own facts: four acknowledged steps with their read-backs, and nothing else.
+    flip_steps = [{'step': number, 'argv': list(argv), 'returncode': 0,
+                   'readback_returncode': [0, 0],
+                   'link': '1: lo: <LOOPBACK> mtu 65536\n',
+                   'addr': '1: lo    inet 11.0.0.1/32 scope global lo\n'}
+                  for number, argv in enumerate(supervisor.FLIP_STEPS, start=1)]
+    flip_facts = {**facts, 'stop': 'none', 'term_seen': False,
+                  'probes': {'11.0.0.1:47817': True, '11.0.0.2:47819': True},
+                  'flip': {'steps': flip_steps, 'completed': 4, 'protocol': 'complete',
+                           'timed_out': False, 'eof': False}}
+    check_lifecycle(flip_facts, 'peer-flip')
+    for broken, case, message in (
+            ({**flip_facts, 'flip': {**flip_facts['flip'], 'completed': 3}},
+             'peer-flip', 'flip controller facts'),
+            ({**flip_facts, 'flip': {**flip_facts['flip'], 'protocol': 'eof'}},
+             'peer-flip', 'flip controller facts'),
+            ({**flip_facts, 'flip': {**flip_facts['flip'], 'steps': flip_steps[:3]}},
+             'peer-flip', 'flip controller facts'),
+            ({**flip_facts, 'flip': {**flip_facts['flip'],
+                                     'steps': [{**flip_steps[0], 'returncode': 1},
+                                               *flip_steps[1:]]}},
+             'peer-flip', 'flip controller facts'),
+            ({**flip_facts, 'flip': {**flip_facts['flip'],
+                                     'steps': [{**flip_steps[0], 'readback_returncode': [0, 1]},
+                                               *flip_steps[1:]]}},
+             'peer-flip', 'flip controller facts'),
+            ({**facts, 'flip': {'completed': 4}}, 'dht-timeout',
+             'flip facts on a case that never flips'),
+            ({**flip_facts, 'stop': 'timeout'}, 'peer-flip', 'lifecycle stop mode')):
+        try:
+            check_lifecycle(broken, case)
+        except RuntimeError as error:
+            require(str(error) == message, f'flip fact error changed: {message}')
+        else:
+            raise AssertionError(f'flip fact accepted: {message}')
+    # The controller, offline: one fixed table, four round trips inside one phase budget, and a
+    # first red that stops without running any later step or acknowledging anything. Only injected
+    # reader/ready/writer callables and a fixed clock are used; no `ip`, no socket, no namespace.
+    require([list(argv) for argv in supervisor.FLIP_STEPS] == [
+        ['ip', 'link', 'set', 'dev', 'lo', 'down'],
+        ['ip', 'link', 'set', 'dev', 'lo', 'up'],
+        ['ip', 'addr', 'del', '11.0.0.2/32', 'dev', 'lo'],
+        ['ip', 'addr', 'add', '11.0.0.2/32', 'dev', 'lo']], 'flip command list')
+    require(set(supervisor.SUPERVISED) == {CASES[case] for case in SUPERVISED_CASES}
+            and all(supervisor.SUPERVISED[CASES[case]]
+                    == (case, SUPERVISED_STOPS[case], case == 'peer-flip')
+                    for case in SUPERVISED_CASES), 'supervised case table')
+    for case, ports in PROBE_PORTS.items():
+        require(tuple(ports) == supervisor.PROBES_BY_CASE[case],
+                f'{case} probe list changed')
+    require(set(supervisor.PROBES_BY_CASE) == SUPERVISED_CASES, 'supervised probe set')
+
+    class FakeRun:
+        def __init__(self, returncode):
+            self.returncode = returncode
+            self.stdout = b'1: lo: <LOOPBACK,UP> mtu 65536\n'
+            self.stderr = b''
+
+    def flip_offline(requests, fail=(), expire=()):
+        """One controller run with no namespace: the ack bytes and recorded argv are the evidence."""
+        pending = list(requests)
+        calls = []
+        acks = []
+
+        def read(_fd, _size):
+            return pending.pop(0) if pending else b''
+
+        def ready(_read, _write, _error, _timeout):
+            return (True, [], []) if pending else ([], [], [])
+
+        def run(argv, capture_output=True, timeout=None):
+            require(capture_output and isinstance(timeout, float), 'flip runner lost its bounds')
+            calls.append(list(argv))
+            if argv in [list(step) for step in expire]:
+                raise subprocess.TimeoutExpired(list(argv), timeout)
+            return FakeRun(1 if argv in [list(step) for step in fail] else 0)
+
+        def write(_fd, data):
+            acks.append(data)
+
+        record = {}
+        supervisor.flip(0, 1, record, read=read, ready=ready, run=run, write=write,
+                        clock=lambda: 0.0)
+        return record['flip'], calls, acks
+
+    state, calls, acks = flip_offline([b'1\n', b'2\n', b'3\n', b'4\n'])
+    require(state['completed'] == 4 and state['protocol'] == 'complete'
+            and acks == [b'1 0\n', b'2 0\n', b'3 0\n', b'4 0\n'],
+            'flip complete round trips')
+    require(calls == [list(supervisor.FLIP_STEPS[0]), list(supervisor.FLIP_LINK),
+                      list(supervisor.FLIP_ADDR), list(supervisor.FLIP_STEPS[1]),
+                      list(supervisor.FLIP_LINK), list(supervisor.FLIP_ADDR),
+                      list(supervisor.FLIP_STEPS[2]), list(supervisor.FLIP_LINK),
+                      list(supervisor.FLIP_ADDR), list(supervisor.FLIP_STEPS[3]),
+                      list(supervisor.FLIP_LINK), list(supervisor.FLIP_ADDR)],
+            'flip command order')
+    # A failed action runs no read-back at all and writes no acknowledgement.
+    state, calls, acks = flip_offline([b'1\n', b'2\n', b'3\n', b'4\n'],
+                                      fail=[supervisor.FLIP_STEPS[1]])
+    require(state['protocol'] == 'command' and state['completed'] == 1
+            and acks == [b'1 0\n']
+            and calls[3:] == [list(supervisor.FLIP_STEPS[1])]
+            and list(supervisor.FLIP_STEPS[2]) not in calls
+            and list(supervisor.FLIP_STEPS[3]) not in calls,
+            'flip queried after a failed action')
+    # A failed link read-back runs no address query and acknowledges nothing.
+    state, calls, acks = flip_offline([b'1\n', b'2\n'], fail=[supervisor.FLIP_LINK])
+    require(state['protocol'] == 'command' and not acks and state['completed'] == 0
+            and list(supervisor.FLIP_ADDR) not in calls,
+            'flip addressed after a failed link query')
+    # A failed address read-back is never acknowledged.
+    state, calls, acks = flip_offline([b'1\n', b'2\n'], fail=[supervisor.FLIP_ADDR])
+    require(state['protocol'] == 'command' and not acks
+            and list(supervisor.FLIP_STEPS[1]) not in calls,
+            'flip acknowledged a failed address query')
+    # A half line with nothing more to read ends on the phase deadline, never on a blocking read.
+    state, calls, acks = flip_offline([b'1'])
+    require(state['protocol'] == 'timeout' and state['timed_out'] is True
+            and not calls and not acks, 'flip half line did not end on its phase deadline')
+    # An expiring command stops the sequence where it is.
+    state, calls, acks = flip_offline([b'1\n', b'2\n'], expire=[supervisor.FLIP_STEPS[0]])
+    require(state['protocol'] == 'timeout' and state['timed_out'] is True and not acks
+            and list(supervisor.FLIP_STEPS[1]) not in calls,
+            'flip ran past an expired command')
+    state, calls, acks = flip_offline([b'1\n', b''])
+    require(state['protocol'] == 'eof' and state['eof'] is True and state['completed'] == 1
+            and list(supervisor.FLIP_STEPS[1]) not in calls, 'flip ran past an EOF')
+    state, calls, acks = flip_offline([])
+    require(state['protocol'] == 'timeout' and state['timed_out'] is True
+            and not calls and not acks, 'flip timeout ran a step')
+    state, calls, acks = flip_offline([b'2\n'])
+    require(state['protocol'] == 'protocol' and not calls and not acks,
+            'flip accepted a wrong step number')
+    # Run receipts and facts are created once with 0600 and never chmod'ed afterwards; both refuse
+    # to overwrite an existing file. Own temporary directory only.
+    with tempfile.TemporaryDirectory() as own:
+        base = Path(own)
+        receipt = base / 'receipt.json'
+        write_json(receipt, {'case': 'selfcheck'})
+        require(stat.S_IMODE(receipt.stat().st_mode) == 0o600, 'write_json mode')
+        try:
+            write_json(receipt, {'case': 'selfcheck'})
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError('write_json overwrote an existing receipt')
+        fact_file = base / 'facts.json'
+        supervisor.write_facts(fact_file, {'flip': {'completed': 0}})
+        require(stat.S_IMODE(fact_file.stat().st_mode) == 0o600, 'write_facts mode')
+        try:
+            supervisor.write_facts(fact_file, {})
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError('write_facts overwrote an existing fact file')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')
