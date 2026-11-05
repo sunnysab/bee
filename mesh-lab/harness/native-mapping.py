@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,14 @@ CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
 CASES['dht-empty'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                       'owned_native_isolated_dht_empty')
+# B-10: the same lookup fixture, stopped three different ways. Only the stop differs, so these
+# cases add no role, no endpoint and no grant shape.
+CASES['dht-sigterm'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                        'owned_native_isolated_dht_sigterm')
+CASES['dht-cancel'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                       'owned_native_isolated_dht_cancel')
+CASES['dht-timeout'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                        'owned_native_isolated_dht_timeout')
 CASES['chain'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                   'owned_native_chain_announce')
 CASES['chain-degraded'] = ('connectivity::join_tests::native_isolated_dht_tests::'
@@ -42,13 +51,69 @@ CASES['chain-replay'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_replay_rejected')
 CASES['chain-foreign'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                           'owned_native_chain_foreign_interface')
-ISOLATED = {'dht', 'dht-empty', 'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-            'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay', 'chain-foreign'}
+CASES['chain-revoke'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                         'owned_native_chain_capability_revoked')
+CASES['peer-version'] = ('connectivity::join_tests::native_peer_tests::'
+                         'owned_native_peer_control_version_is_exact')
+CASES['peer-restart'] = ('connectivity::join_tests::native_peer_tests::'
+                         'owned_native_peer_asymmetric_restart_exact')
+# Cases that run the chain fixture: one grant shape carries the mapping legs, the isolated DHT
+# legs and the dynamic-peer role, so a new chain case reuses that shape instead of widening it.
+CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
+                         'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
+                         'chain-foreign', 'chain-revoke'})
+# The CONTROL version case runs two permitted peers and nothing else: no mapping legs, no isolated
+# DHT targets and no public DHT. Its only role is the dynamic-peer one, which the isolated 11.0.0.x
+# interface addresses need before any socket may bind them. The restart case runs the same two
+# peers, so it reuses that shape instead of widening any chain role.
+PEER_CASES = frozenset({'peer-version', 'peer-restart'})
+# Cases that also restart one peer from its durable files, so their manifest must cover every file
+# that writer owns: the sequence journal, the authorization store, the M8 store/binding/address
+# store, the governance state and its checkpoint, plus the experiment helper and this module tree.
+RESTART_CASES = frozenset({'peer-restart'})
+RESTART_SOURCES = frozenset({
+    'apps/mesh-lab/src/journal.rs', 'apps/mesh-lab/src/authorization.rs',
+    'apps/mesh-lab/src/management/store.rs', 'apps/mesh-lab/src/management/mode.rs',
+    'apps/mesh-lab/src/management/ipam_store.rs',
+    'crates/mesh-core/src/management/state.rs',
+    'crates/mesh-core/src/management/state/checkpoint.rs',
+    'apps/mesh-lab/src/experiment.rs', 'apps/mesh-lab/src/connectivity.rs'})
+PEER_SOURCES = frozenset({
+    'apps/mesh-lab/src/connectivity/native_peer_tests.rs',
+    'apps/mesh-lab/src/enrollment.rs', 'apps/mesh-lab/src/identity.rs',
+    'apps/mesh-lab/src/lib.rs', 'apps/mesh-lab/src/management.rs',
+    'apps/mesh-lab/src/native.rs', 'crates/mesh-core/src/control.rs',
+    'crates/mesh-core/src/identity.rs', 'crates/mesh-wire/src/control.rs',
+    'crates/mesh-wire/src/envelope.rs'})
+# The three lifecycle cases and the one stop each of them drives.
+LIFECYCLE = frozenset({'dht-sigterm', 'dht-cancel', 'dht-timeout'})
+LIFECYCLE_STOPS = {'dht-sigterm': 'sigterm', 'dht-cancel': 'cancel', 'dht-timeout': 'timeout'}
+ISOLATED = {'dht', 'dht-empty'} | CHAIN_CASES | LIFECYCLE
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
                       re.MULTILINE),
     'dht-empty': re.compile(r'^native_isolated_dht empty=true .*undeclared_hits=0 .*rebound=true ',
                             re.MULTILINE),
+    # One stop per case, and every downstream fact the shutdown has to produce: a joined worker, a
+    # cleared cleanup slot, the released eighth connection slot and both rebound ports.
+    'dht-sigterm': re.compile(
+        r'^native_isolated_dht_lifecycle stop=sigterm inflight=true '
+        r'get_peers_hits=[1-9][0-9]* .*joined=true '
+        r'join_ms=[0-9]+ .*cleanup_cleared=true .*quota_after=true source_rebound=true '
+        r'mesh_rebound=true .*probe=1 ',
+        re.MULTILINE),
+    'dht-cancel': re.compile(
+        r'^native_isolated_dht_lifecycle stop=cancel inflight=true '
+        r'get_peers_hits=[1-9][0-9]* .*joined=true '
+        r'join_ms=[0-9]+ .*cleanup_cleared=true .*quota_after=true source_rebound=true '
+        r'mesh_rebound=true .*probe=1 ',
+        re.MULTILINE),
+    'dht-timeout': re.compile(
+        r'^native_isolated_dht_lifecycle stop=timeout inflight=true '
+        r'get_peers_hits=[1-9][0-9]* .*joined=true '
+        r'join_ms=[0-9]+ .*cleanup_cleared=true .*quota_after=true source_rebound=true '
+        r'mesh_rebound=true .*probe=1 ',
+        re.MULTILINE),
     'chain': re.compile(
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
@@ -62,6 +127,11 @@ SUMMARIES = {
     'chain-replay': re.compile(
         r'^native_isolated_chain_negative replay=refused code=[A-Z0-9_]+ head_unchanged=true '
         r'rebound=true ',
+        re.MULTILINE),
+    # A revoked capability must refuse the next peer op by name and must not move the head.
+    'chain-revoke': re.compile(
+        r'^native_isolated_chain_negative capability=revoked code=M8_REVOKED_CAPABILITY '
+        r'granted=true accepted=true head_before=(\d+) head_after=\1 rebound=true ',
         re.MULTILINE),
     # An expired membership must withdraw the answer on its own deadline.
     'chain-expired': re.compile(
@@ -93,6 +163,26 @@ SUMMARIES = {
         r'control_sources=(?!0\b)\d+ scope_a=\d+ scope_b=\d+ mesh_cookie=\d+ '
         r'resources_rebound=true ',
         re.MULTILINE),
+    # A genuine frame of the same shape is only unsolicited, each version-two one is refused as a bad
+    # CONTROL payload, and nothing behind the decoder moves. Every number below is a measured
+    # counter, and the head backreference requires the committed head to be unchanged.
+    'peer-version': re.compile(
+        r'^native_peer_version legal=v1 drop=UNSOLICITED_SESSION_READY unsolicited=1 '
+        r'data=v2 code=BAD_CONTROL_PAYLOAD control=v2 code=BAD_CONTROL_PAYLOAD bad_control=2 '
+        r'sent_frames=3 signature_checks=3 delivered=0 sessions=0 paths=0 '
+        r'head_before=(\d+) head_after=\1 rebound=true', re.MULTILINE),
+    # The restart case proves the state it restored and the one refusal the old frame earns: the
+    # committed head and the identity file are unchanged, the journal continues, the replay is
+    # refused exactly once by the label lookup, and the same packet is then delivered again. Every
+    # number is a measured counter, and the backreference pins head_before == head_after.
+    'peer-restart': re.compile(
+        r'^native_peer_restart identity=loaded loaded_bytes=132 same_file=true '
+        r'head_before=(\d+) head_after=\1 journal_next=\d+ op=resubmitted '
+        r'code=M8_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=\d+ '
+        r'old_label=\d+ labels_cleared=true invalid_label=1 replay_delivered=0 '
+        r'redelivered=true sessions_after_restart=0 paths_after_restart=0 '
+        r'same_fd=code_object_only a_still_bound=true released=true store_intact=true '
+        r'reset=false', re.MULTILINE),
     # The degraded run proves a stable refusal and no stored record, never a chain success.
     'chain-degraded': re.compile(
         r'^native_isolated_chain_degraded dht=unreachable '
@@ -107,6 +197,13 @@ SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_S
 # much time for the group to leave the process table.
 STOP_GRACE = 3.0
 STOP_SETTLE = 1.0
+# Budget only for the three lifecycle cases: their namespace supervisor has to outlast a bounded SDK
+# join, so the stop grace is larger and the payload window smaller than the lookup case's.
+LIFECYCLE_GRACE = 8.0
+LIFECYCLE_PAYLOAD = 20
+# The lifecycle stop also waits longer for the group to leave: the supervisor has to reap its payload
+# and write its facts after the join. Old paths keep STOP_SETTLE and never pass this.
+LIFECYCLE_SETTLE = 5.0
 # Linux PR_SET_CHILD_SUBREAPER / PR_GET_CHILD_SUBREAPER. Only the offline selfcheck turns the
 # flag on, and it puts back whatever value it read there, never an assumed 0.
 PR_SET_CHILD_SUBREAPER = 36
@@ -116,6 +213,19 @@ PR_GET_CHILD_SUBREAPER = 37
 def require(value, message):
     if not value:
         raise RuntimeError(message)
+
+
+def peer_role_allowed(case, discovery_peers):
+    """Whether this case's grant may declare the dynamic-peer role.
+
+    The role stays a per-case decision: `false` is accepted for every case exactly as before,
+    `true` is only allowed for the `chain` case that already had it and for the two permitted-peer
+    cases (version and restart), and a flag that is not a bool is refused instead of being coerced.
+    Copying a chain grant therefore cannot widen `chain-revoke` or any other chain case.
+    """
+    if discovery_peers is not True and discovery_peers is not False:
+        return False
+    return not discovery_peers or case == 'chain' or case in PEER_CASES
 
 
 def child_subreaper(enabled=None):
@@ -182,14 +292,19 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity/native_isolated_dht_tests.rs',
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    if manifest.get('case') in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-                               'chain-recovery', 'chain-removed', 'chain-expired',
-                               'chain-replay', 'chain-foreign'):
+    if manifest.get('case') in CHAIN_CASES:
         required = common | mapping | dht
+    elif manifest.get('case') in PEER_CASES:
+        required = common | PEER_SOURCES
+        if manifest.get('case') in RESTART_CASES:
+            required |= RESTART_SOURCES
     elif manifest.get('case') in ISOLATED:
         required = common | dht
     else:
         required = common | mapping
+    if manifest.get('case') in LIFECYCLE:
+        # The namespace supervisor belongs to these three cases and to no other case's subset.
+        required = required | {'mesh-lab/harness/lifecycle.py'}
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])
@@ -515,6 +630,7 @@ def stop_owned(process, record=None, grace=STOP_GRACE, settle=STOP_SETTLE):
     pgid = process.pid
     tree = OwnedProcesses(pgid)
     facts.update(pgid=pgid, signals=[], escalated=False, reaped=process.returncode is not None,
+                 leader_exit=process.returncode,
                  known_remaining=None, observation_scope='known_process_tree',
                  descendant_coverage='not_proven', observed_pids=[],
                  group_zombies=[], reaped_zombies=[], group_unknown=[], group_incomplete=[])
@@ -585,6 +701,8 @@ def stop_owned(process, record=None, grace=STOP_GRACE, settle=STOP_SETTLE):
             except subprocess.TimeoutExpired:
                 pass
             facts['reaped'] = process.returncode is not None
+    # The raw wait encoding, never clamped: a signalled leader stays negative.
+    facts['leader_exit'] = process.returncode
     tree.observe()
     zombies = sorted(pid for pid in tree.zombies() if pid != pgid)
     facts['reaped_zombies'] = reap_owned_zombies(zombies)
@@ -605,7 +723,7 @@ def stop_owned(process, record=None, grace=STOP_GRACE, settle=STOP_SETTLE):
 
 def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
                     before_gate=None, verify=None, verify_timeout=15, case='pmp',
-                    stop_grace=STOP_GRACE, stop=None):
+                    stop_grace=STOP_GRACE, stop_settle=STOP_SETTLE, stop=None):
     process, pidfd, verify_write_extra = None, None, verify and verify[3]
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
@@ -678,7 +796,7 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
         identity, pidfd = pidfd, None
         if process is not None:
             try:
-                stop_owned(process, record=facts, grace=stop_grace)
+                stop_owned(process, record=facts, grace=stop_grace, settle=stop_settle)
             except BaseException as error:
                 failure = error
         # The object is stopped before its identity handle is dropped.
@@ -735,6 +853,48 @@ def grant_registry():
     return directory
 
 
+def expected_timeout(case, phase):
+    """Whether an expired deadline belongs to the case that expects it.
+
+    Only the payload phase of the timeout case has an expected deadline. The build, the clock guard
+    and the verify barrier raise outside the payload launch, so no other expiry may pass as this
+    case's outcome.
+    """
+    return case == 'dht-timeout' and phase == 'payload'
+
+
+def check_lifecycle(facts, case):
+    """The namespace supervisor's own facts, one assertion per claim.
+
+    Everything here is read back from the process that really ran as namespace init: it is not
+    inferred from the payload's stdout, and a missing or stale fact fails instead of passing.
+    """
+    require(facts.get('supervisor') == 'lifecycle', 'lifecycle facts identity')
+    require(facts.get('pid') == 1, 'namespace supervisor was not pid 1')
+    require(facts.get('stop') == LIFECYCLE_STOPS[case], 'lifecycle stop mode')
+    require(facts.get('armed') is True, 'actor never armed')
+    # The external stop is signalled only in the case that asks for it, and only to our own child.
+    require(facts.get('signal_sent') is (case == 'dht-sigterm'), 'lifecycle signal delivery')
+    require(type(facts.get('child_exit')) is int and facts['child_exit'] == 0,
+            'payload child did not exit cleanly')
+    require(facts.get('probes') == {'11.0.0.1:6883': True, '11.0.0.1:47817': True},
+            'payload ports still bound after exit')
+    # The payload is stopped by the group signal only in the deadline case.
+    require(case != 'dht-timeout' or facts.get('term_seen') is True,
+            'timeout stop never reached the namespace')
+
+
+def payload_exit(facts):
+    """The payload's own exit status, taken from the namespace supervisor's record.
+
+    The group leader's raw wait encoding (the unshare process, `-15` or `0`) is archived in
+    `process_stop` and never used here: only the supervised child proves the payload exited.
+    """
+    require(facts is not None, 'lifecycle facts missing')
+    require(type(facts.get('child_exit')) is int, 'payload exit missing')
+    return facts['child_exit']
+
+
 def run(args):
     os.umask(0o077)
     require(args.case in CASES, 'unknown case')
@@ -761,18 +921,15 @@ def run(args):
             and grant['source_manifest_sha256'] == sha(manifest_raw)
             and grant['expires_at'] - grant['created_at'] == 90
             and grant['public_dht'] is False
-            # Only the chain case pairs a mapping with the dynamic-peer role; every other isolated
-            # case keeps that role off.
-            and (grant['discovery_peers'] is False
-                 or (args.case == 'chain' and grant['discovery_peers'] is True))
+            # The dynamic-peer role stays per-case: `false` everywhere as before, `true` only for
+            # `chain` and the CONTROL version profile, never for the other chain cases.
+            and peer_role_allowed(args.case, grant['discovery_peers'])
             and re.fullmatch('[0-9a-f]{32}', grant['cleanup_id']), 'grant identity')
     isolated = grant['isolated_dht']
     require(isinstance(isolated, list) and len(isolated) <= 3 and len(set(isolated)) == len(isolated)
             and all(re.fullmatch(r'11\.0\.0\.[1-3]:688[1-3]', address) for address in isolated),
             'isolated dht grant')
-    if args.case in ('chain', 'chain-degraded', 'chain-expiry', 'chain-change',
-                     'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
-                     'chain-foreign'):
+    if args.case in CHAIN_CASES:
         # One grant enables both roles: the mapping legs and the isolated DHT targets.
         # The chain needs both roles at once: the publisher maps, the peer dials a discovered
         # address. That combination is an explicit authorization decision, so it is spelled out.
@@ -782,6 +939,12 @@ def run(args):
                                                  'protocols': ['nat-pmp'],
                                                  'upnp_http_ports': []}
                 and not grant['public_dht'], 'chain grant')
+    elif args.case in PEER_CASES:
+        # The narrowest role that can bind the fixture's 11.0.0.x interface addresses: the
+        # dynamic-peer role alone. No mapping, no isolated DHT target and no public DHT.
+        require(not isolated and grant['discovery_peers'] is True
+                and grant['gateway_mapping'] is None and not grant['public_dht'],
+                'peer grant')
     elif args.case in ISOLATED:
         require({'11.0.0.2:6881', '11.0.0.3:6882'} <= set(isolated)
                 and grant['gateway_mapping'] is None
@@ -859,7 +1022,15 @@ def run(args):
     anchors = []
     gate_read = gate_write = verify_read = verify_write = None
     ready_read = ready_write = ruleset = post = None
+    # Bound before the try: the except path reads both, so an early failure (fstat, the --list probe)
+    # reports its own error instead of an UnboundLocalError from the handler.
+    stop = {}
+    expected = None
     try:
+        # The size the helper must bind to is measured on this very descriptor, i.e. the copy that
+        # was just hashed and sealed; inside the existing try, so an fstat failure still unwinds
+        # through the same descriptor cleanup. It is not a cap and nobody can configure it.
+        artifact_size = os.fstat(executable).st_size
         listed = subprocess.check_output([f'/proc/self/fd/{executable}', '--list'], pass_fds=(executable,),
                                          timeout=5, env=env, close_fds=True)
         expected_case = CASES[args.case]
@@ -879,6 +1050,8 @@ def run(args):
         ruleset = os.open(ruleset_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         post_path = directory / 'nftables-after.ruleset'
         post = os.open(post_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        # Written by the namespace supervisor alone, and only for the lifecycle cases.
+        facts_path = directory / 'lifecycle.json'
         # The IGD legs exist only for the case that really serves an IGD.
         upnp_output = upnp_input = ''
         if args.case == 'upnp':
@@ -886,6 +1059,20 @@ def run(args):
                                   for rule in UPNP_OUTPUT)
             upnp_input = ''.join(f'nft add rule inet meshfixture input {rule}\n'
                                  for rule in UPNP_INPUT)
+        if args.case in LIFECYCLE:
+            # The supervisor replaces this shell as namespace init: it catches the group SIGTERM
+            # and outlives the payload's bounded join, and it owns the post-run witness.
+            payload = (f'exec python3 {ROOT / "mesh-lab/harness/lifecycle.py"}'
+                       f' --case {expected_case} --stop {LIFECYCLE_STOPS[args.case]}'
+                       f' --executable {executable} --size {artifact_size} --post {post}'
+                       f' --facts {facts_path}\n')
+        else:
+            payload = f'''set +e
+setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1", "--format=terse"], os.environ)' {executable} {expected_case}
+payload_status=$?
+nft list ruleset > /proc/self/fd/{post}
+exit "$payload_status"
+'''
         setup = f'''set -euo pipefail
 read -r permission <&{gate_read}
 test "$permission" = go
@@ -915,64 +1102,101 @@ nft list ruleset > /proc/self/fd/{ruleset}
 printf 'ready\n' >&{ready_write}
 read -r rules_ok <&{verify_read}
 test "$rules_ok" = go
-set +e
-setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs python3 -c 'import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", "--exact", sys.argv[2], "--nocapture", "--test-threads=1"], os.environ)' {executable} {expected_case}
-payload_status=$?
-nft list ruleset > /proc/self/fd/{post}
-exit "$payload_status"
-'''
+# libtest's default pretty format prints "test <name> ... " before the body runs, so the case's
+# own summary line arrives prefixed and the anchored launcher regexes miss it. Terse prints no
+# per-test prefix; this is a display format only, the protocol and the printed line are unchanged.
+{payload}'''
         command = ['unshare', '--user', '--map-root-user', '--net', '--mount', '--pid', '--fork',
                    '--mount-proc', '--kill-child=KILL', 'bash', '-c', setup]
         write_json(directory / 'launch.json', {'case': args.case, 'source_sha256': sha(manifest_raw),
                    'grant_sha256': sha(grant_raw), 'review_sha256': sha(review_raw), 'artifact_sha256': digest,
+                   'artifact_size': artifact_size,
                    'userns_anchor': user, 'netns_anchor': net, 'remaining': clock_check(grant, clock, 40),
                    'receipt_kind': 'operator machine launch checks, not independent security review',
                    'artifact_kind': 'same sealed memfd checked and executed'})
-        with (directory / 'run.stdout').open('xb') as out, (directory / 'run.stderr').open('xb') as err:
-            # A deadline hit spends the stop grace on top of the payload window, so the stop
-            # budget is taken out here instead of overrunning the authorization span.
-            allowance = min(35, clock_check(grant, clock) - 5 - STOP_GRACE - STOP_SETTLE)
-            require(allowance > 0, 'launch deadline')
-            stop = {}
-            # Hand the pipe ends over to bounded_process, which closes them on both branches.
-            owned_gate, gate_write = gate_write, None
-            owned_verify = (ruleset_path, verify_write, ready_read, ready_write)
-            verify_write = ready_read = ready_write = None
-            code = bounded_process(command, launch_env, out, err, allowance,
-                                   pass_fds=(executable, gate_read, ruleset, post, verify_read,
-                                             owned_verify[3]),
-                                   gate=owned_gate,
-                                   watchdog=lambda: clock_check(grant, clock, 5),
-                                   before_gate=lambda: clock_check(grant, clock, 40),
-                                   verify=owned_verify,
-                                   case=args.case, stop=stop)
-        clock_check(grant, clock, 5)
-        check_ruleset(directory / 'nftables.ruleset', args.case)
-        # Counters come from the namespace after the payload, so they describe this run.
-        check_ruleset(post_path, args.case)
-        counters = [line.strip() for line in post_path.read_text().splitlines()
-                    if 'counter' in line and ' drop' in line]
-        dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
-        if args.case in ISOLATED:
-            # The fixture sends one datagram the rules must drop; a zero here means the
-            # OS-level evidence is missing, so the run cannot claim B-08.
-            require(dropped["output"] >= 1, "nftables output did not drop the probe")
-        output = ((directory / 'run.stdout').read_text(errors='replace') + '\n'
-                  + (directory / 'run.stderr').read_text(errors='replace'))
-        summary = SUMMARIES.get(args.case, DEFAULT_SUMMARY)
-        observed = code == 0 and bool(summary.search(output))
-        require(observed, 'case success summary missing')
-        write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
-                   'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
-                   'nftables_after_sha256': sha(post_path.read_bytes()),
-                   'nftables_drop_counters': counters,
-                   'nftables_dropped': dropped,
-                   'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
-                   'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
-                   'remote_nat_delete_proven': False,
-                   'process_stop': stop,
-                   'private_scratch_retained': any(scratch.iterdir())})
-        return code
+        lifecycle = args.case in LIFECYCLE
+        graceful = LIFECYCLE_GRACE if lifecycle else STOP_GRACE
+        # The settle actually used by this launch is the one the budget takes out; old paths keep
+        # the default so their timing is unchanged.
+        settle = LIFECYCLE_SETTLE if lifecycle else STOP_SETTLE
+        payload_seconds = LIFECYCLE_PAYLOAD if lifecycle else 35
+        try:
+            with (directory / 'run.stdout').open('xb') as out, (directory / 'run.stderr').open('xb') as err:
+                # A deadline hit spends the stop grace on top of the payload window, so the stop
+                # budget is taken out here instead of overrunning the authorization span.
+                allowance = min(payload_seconds,
+                                clock_check(grant, clock) - 5 - graceful - settle)
+                require(allowance > 0, 'launch deadline')
+                # Hand the pipe ends over to bounded_process, which closes them on both branches.
+                owned_gate, gate_write = gate_write, None
+                owned_verify = (ruleset_path, verify_write, ready_read, ready_write)
+                verify_write = ready_read = ready_write = None
+                try:
+                    code = bounded_process(command, launch_env, out, err, allowance,
+                                           pass_fds=(executable, gate_read, ruleset, post,
+                                                     verify_read, owned_verify[3]),
+                                           gate=owned_gate,
+                                           watchdog=lambda: clock_check(grant, clock, 5),
+                                           before_gate=lambda: clock_check(grant, clock, 40),
+                                           verify=owned_verify,
+                                           case=args.case, stop=stop, stop_grace=graceful,
+                                           stop_settle=settle)
+                except subprocess.TimeoutExpired as error:
+                    # Only a payload-phase deadline of the timeout case may be read as expected;
+                    # every other expiry is raised outside this block and stays a failure.
+                    require(expected_timeout(args.case, 'payload'),
+                            'payload deadline outside the timeout case')
+                    expected = type(error).__name__
+            clock_check(grant, clock, 5)
+            check_ruleset(directory / 'nftables.ruleset', args.case)
+            # Counters come from the namespace after the payload, so they describe this run.
+            check_ruleset(post_path, args.case)
+            counters = [line.strip() for line in post_path.read_text().splitlines()
+                        if 'counter' in line and ' drop' in line]
+            dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
+            if args.case in ISOLATED:
+                # The fixture sends one datagram the rules must drop; a zero here means the
+                # OS-level evidence is missing, so the run cannot claim B-08.
+                require(dropped["output"] >= 1, "nftables output did not drop the probe")
+            if args.case in LIFECYCLE:
+                facts = json.loads(private_bytes(facts_path))
+                # The supervisor's own record, then the payload's exit from it; the listener's
+                # leader encoding stays only in process_stop.
+                check_lifecycle(facts, args.case)
+                code = payload_exit(facts)
+                require(stop.get('escalated') is False, 'lifecycle stop escalated')
+                require(args.case != 'dht-timeout' or expected == 'TimeoutExpired',
+                        'timeout case did not end on the payload deadline')
+            else:
+                require(code is not None, 'stopped payload left no status')
+            output = ((directory / 'run.stdout').read_text(errors='replace') + '\n'
+                      + (directory / 'run.stderr').read_text(errors='replace'))
+            summary = SUMMARIES.get(args.case, DEFAULT_SUMMARY)
+            exit_kind = 'exited' if code >= 0 else 'signalled'
+            observed = code == 0 and bool(summary.search(output))
+            require(observed, 'case success summary missing')
+            write_json(directory / 'result.json', {'case': args.case, 'exit_code': code,
+                       'exit_kind': exit_kind, 'expected_error': expected,
+                       'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
+                       'nftables_after_sha256': sha(post_path.read_bytes()),
+                       'nftables_drop_counters': counters,
+                       'nftables_dropped': dropped,
+                       'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
+                       'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
+                       'remote_nat_delete_proven': False,
+                       'process_stop': stop,
+                       'private_scratch_retained': any(scratch.iterdir())})
+            return code
+        except BaseException as error:
+            # The stop facts are the evidence a failed run is missing otherwise; the exit status
+            # keeps its raw encoding, so a signalled leader is never read as a clean exit.
+            if stop:
+                write_json(directory / 'failure.json', {
+                    'status': 'NOT_COMPLETE', 'failure_type': type(error).__name__,
+                    'expected_error': expected, 'process_stop': stop,
+                    'native_io_result': 'not inferred',
+                    'private_scratch_retained': any(scratch.iterdir())})
+            raise
     finally:
         # The parent's copies of every pipe end and file go here, on both branches.
         close_if_open(*anchors, ruleset, post, gate_read, gate_write, verify_read, verify_write,
@@ -980,9 +1204,218 @@ exit "$payload_status"
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'chain', 'chain-degraded',
-                           'chain-expiry', 'chain-change', 'chain-recovery', 'chain-removed',
-                           'chain-expired', 'chain-replay', 'chain-foreign'}, 'cases')
+    require(set(CASES) == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
+                           'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
+                           'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
+                           'chain-replay', 'chain-foreign', 'chain-revoke',
+                           'peer-version', 'peer-restart'},
+            'cases')
+    # The three lifecycle cases share the isolated grant, the isolated source subset and the
+    # isolated run directory, and each may only ever match its own summary.
+    require(LIFECYCLE <= ISOLATED and set(LIFECYCLE_STOPS) == LIFECYCLE
+            and LIFECYCLE <= set(SUMMARIES), 'lifecycle case dispatch')
+    # This offline check covers only the metadata: the new case dispatches to one exact Native test,
+    # it never joins the mapping or chain grant families, and its summary must match its own values.
+    require('peer-version' in PEER_CASES and 'peer-version' not in ISOLATED
+            and 'peer-version' not in CHAIN_CASES, 'peer version dispatch')
+    # The dynamic-peer role is one pure rule, exercised here for every original case: `false` is
+    # still accepted everywhere, `true` only for `chain` plus the new profile, and a non-bool flag
+    # (0, 1, None, a string) is refused rather than coerced into a role. The new profile's own
+    # branch additionally requires `true`; this layer never widens an old chain case.
+    for case in sorted(CASES):
+        require(peer_role_allowed(case, False) is True, f'peer role false changed {case}')
+        require(peer_role_allowed(case, True) is (case == 'chain' or case in PEER_CASES),
+                f'peer role true widened {case}')
+    for case in ('chain', 'chain-revoke', 'chain-degraded', 'dht', 'pmp', 'peer-version'):
+        for value in (0, 1, None, 'true', 'false', [], {}):
+            require(peer_role_allowed(case, value) is False,
+                    f'peer role accepted a non-bool for {case}')
+    require(CASES['peer-version'] == ('connectivity::join_tests::native_peer_tests::'
+                                      'owned_native_peer_control_version_is_exact'),
+            'peer version exact case')
+    require('apps/mesh-lab/src/connectivity/native_peer_tests.rs' in PEER_SOURCES
+            and {'crates/mesh-wire/src/control.rs', 'crates/mesh-wire/src/envelope.rs'}
+            <= PEER_SOURCES, 'peer version source manifest')
+    version_summary = SUMMARIES['peer-version']
+    accepted = ('native_peer_version legal=v1 drop=UNSOLICITED_SESSION_READY unsolicited=1 '
+                'data=v2 code=BAD_CONTROL_PAYLOAD control=v2 code=BAD_CONTROL_PAYLOAD bad_control=2 '
+                'sent_frames=3 signature_checks=3 delivered=0 sessions=0 paths=0 '
+                'head_before=7 head_after=7 rebound=true\n')
+    require(version_summary.search(accepted) is not None, 'peer version summary shape')
+    # A wider refusal, a moved head, or delivery/noise behind the decoder is not this case.
+    for refused in (accepted.replace('bad_control=2', 'bad_control=1'),
+                    accepted.replace('head_after=7', 'head_after=8'),
+                    accepted.replace('delivered=0', 'delivered=1'),
+                    accepted.replace('sent_frames=3', 'sent_frames=0')):
+        require(version_summary.search(refused) is None, 'peer version summary accepted a mismatch')
+    # The restart case is the same two permitted peers, so it needs no new grant shape, but its
+    # manifest must also cover every durable file the restarted peer writes. The list is checked
+    # against the real tree, so a renamed or missing file fails here instead of at a real window.
+    require('peer-restart' in PEER_CASES and 'peer-restart' in RESTART_CASES
+            and 'peer-restart' not in ISOLATED and 'peer-restart' not in CHAIN_CASES,
+            'peer restart dispatch')
+    require(CASES['peer-restart'] == ('connectivity::join_tests::native_peer_tests::'
+                                      'owned_native_peer_asymmetric_restart_exact'),
+            'peer restart exact case')
+    require(RESTART_SOURCES.isdisjoint(PEER_SOURCES) and len(RESTART_SOURCES) == 9
+            and all((ROOT / name).is_file() for name in RESTART_SOURCES),
+            'peer restart source manifest')
+    restart_summary = SUMMARIES['peer-restart']
+    accepted = ('native_peer_restart identity=loaded loaded_bytes=132 same_file=true '
+                'head_before=7 head_after=7 journal_next=131073 op=resubmitted '
+                'code=M8_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=87 '
+                'old_label=4660 labels_cleared=true invalid_label=1 replay_delivered=0 '
+                'redelivered=true sessions_after_restart=0 paths_after_restart=0 '
+                'same_fd=code_object_only a_still_bound=true released=true store_intact=true '
+                'reset=false\n')
+    require(restart_summary.search(accepted) is not None, 'peer restart summary shape')
+    # A moved head, a different identity file, a second label refusal, a resubmission that was
+    # accepted, and a delivery that never happened are all not this case.
+    for refused in (accepted.replace('head_after=7', 'head_after=8'),
+                    accepted.replace('same_file=true', 'same_file=false'),
+                    accepted.replace('invalid_label=1', 'invalid_label=2'),
+                    accepted.replace('code=M8_OP_RESUBMITTED', 'code=M8_REVOKED_CAPABILITY'),
+                    accepted.replace('redelivered=true', 'redelivered=false')):
+        require(restart_summary.search(refused) is None,
+                'peer restart summary accepted a mismatch')
+    # This offline check covers only the metadata: the revocation case reuses the chain grant, the
+    # chain source subset and the isolated directory, and it may only ever match its own summary.
+    require('chain-revoke' in ISOLATED and 'chain-revoke' in CHAIN_CASES
+            and 'chain-revoke' in SUMMARIES, 'revocation case dispatch')
+    revoke_summary = SUMMARIES['chain-revoke']
+    accepted = ('native_isolated_chain_negative capability=revoked code=M8_REVOKED_CAPABILITY '
+                'granted=true accepted=true head_before=12 head_after=12 rebound=true '
+                'source=11.0.0.1:6883\n')
+    require(revoke_summary.search(accepted) is not None, 'revocation summary shape')
+    # Replaying the committed op is the other negative case; a moved head is not a revocation.
+    for refused in (accepted.replace('M8_REVOKED_CAPABILITY', 'M8_OP_RESUBMITTED'),
+                    accepted.replace('head_after=12', 'head_after=13')):
+        require(revoke_summary.search(refused) is None, 'revocation summary accepted a mismatch')
+    # Each lifecycle summary names its own stop, and every downstream fact is required, so a run
+    # that stops differently or skips the join, the cleanup, the slot or a port stays red.
+    for case, stopped_as in LIFECYCLE_STOPS.items():
+        line = (f'native_isolated_dht_lifecycle stop={stopped_as} inflight=true '
+                'get_peers_hits=2 responder_hits=9 results_before_stop=0 joined=true '
+                'join_ms=251 cleanup_cleared=true '
+                'quota_held=7 quota_before=denied quota_after=true source_rebound=true '
+                'mesh_rebound=true probe=1 probe_from=11.0.0.1 probe_errno=1\n')
+        summary = SUMMARIES[case]
+        require(summary.search(line) is not None, f'{case} summary shape')
+        # A positive total hit count with no measured get_peers is not an in-flight lookup.
+        require(summary.search(line.replace('get_peers_hits=2', 'get_peers_hits=0')) is None,
+                f'{case} summary accepted a total-only hit count')
+        for other, other_stop in LIFECYCLE_STOPS.items():
+            if other != case:
+                require(summary.search(line.replace(f'stop={stopped_as}',
+                                                    f'stop={other_stop}')) is None,
+                        f'{case} summary accepted another stop')
+        for required in ('inflight=true', 'get_peers_hits=2', 'joined=true', 'join_ms=251',
+                         'cleanup_cleared=true', 'quota_after=true', 'source_rebound=true',
+                         'mesh_rebound=true', 'probe=1'):
+            require(summary.search(line.replace(required, 'absent')) is None,
+                    f'{case} summary accepted a run without {required}')
+    # The namespace supervisor: a fake child object only, so no namespace, no signal and no socket
+    # is involved. It may only ever signal the child it created, and only while that child is
+    # unreaped and armed.
+    module_spec = importlib.util.spec_from_file_location(
+        'lifecycle', ROOT / 'mesh-lab/harness/lifecycle.py')
+    supervisor = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(supervisor)
+
+    class FakeChild:
+        pid = 4242
+
+        def __init__(self, returncode=None):
+            self.returncode = returncode
+
+    sent = []
+
+    def send(pid, number):
+        sent.append((pid, number))
+
+    # The handler holds the wait: it records one flag and returns, so namespace init never leaves
+    # the child it is waiting for just because the group was stopped.
+    supervisor.TERM_SEEN = False
+    require(supervisor.note_term(signal.SIGTERM, None) is None and supervisor.TERM_SEEN is True,
+            'supervisor signal handler did not only record the flag')
+    require(supervisor.signal_owner(FakeChild(), True, 'sigterm', send) is True
+            and sent == [(4242, signal.SIGTERM)], 'armed supervisor did not signal its child')
+    for armed, stop, returncode in ((False, 'sigterm', None), (True, 'cancel', None),
+                                    (True, 'timeout', None), (True, 'sigterm', 0)):
+        sent.clear()
+        require(supervisor.signal_owner(FakeChild(returncode), armed, stop, send) is False
+                and not sent, 'supervisor signalled without an armed, live child')
+
+    # A child that is already gone leaves the group unproven; the supervisor must record that
+    # instead of guessing it, and it must never signal afterwards.
+    def missing_child(_pid):
+        raise ProcessLookupError(3, 'no such process')
+
+    require(supervisor.group_membership(os.getpgid, os.getpid(), os.getpgid(0)) is True,
+            'supervisor could not read its own group')
+    require(supervisor.group_membership(missing_child, 4242, 1) is None,
+            'instant exit was reported as a proven group')
+    sent.clear()
+    require(supervisor.signal_owner(FakeChild(0), True, 'sigterm', send) is False and not sent,
+            'reaped child was signalled')
+
+    class InitChild(FakeChild):
+        pid = 1
+
+    sent.clear()
+    require(supervisor.signal_owner(InitChild(), True, 'sigterm', send) is False and not sent,
+            'namespace init pid was signalled')
+    # The payload's status comes from the supervisor, never from the leader's raw encoding.
+    require(payload_exit({'child_exit': 0, 'leader_exit': -15}) == 0,
+            'leader encoding replaced the payload exit')
+    require(payload_exit({'child_exit': -15}) == -15, 'payload signal status was clamped')
+    for missing in ({}, {'child_exit': None}, {'child_exit': '0'}):
+        try:
+            payload_exit(missing)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f'payload exit accepted: {missing}')
+    # The deadline may never be read as expected outside its own phase; the facts checker refuses
+    # every claim the supervisor did not really produce.
+    require(expected_timeout('dht-timeout', 'payload')
+            and not expected_timeout('dht-timeout', 'build')
+            and not expected_timeout('dht-timeout', 'guard')
+            and not expected_timeout('dht-sigterm', 'payload')
+            and not expected_timeout('dht-cancel', 'payload'), 'expected timeout dispatch')
+    facts = {'supervisor': 'lifecycle', 'pid': 1, 'stop': 'timeout', 'armed': True,
+             'term_seen': True, 'signal_sent': False, 'child_exit': 0,
+             'probes': {'11.0.0.1:6883': True, '11.0.0.1:47817': True}}
+    check_lifecycle(facts, 'dht-timeout')
+    check_lifecycle({**facts, 'stop': 'sigterm', 'term_seen': False, 'signal_sent': True},
+                    'dht-sigterm')
+    # Each negative names its own case, and every row but the stop-mode one must already agree with
+    # that case's stop mode. Without that, an unrelated stop override could be the field that fails
+    # first and the row would no longer test the message it claims.
+    for broken, case, message in (
+            ({**facts, 'pid': 2}, 'dht-timeout', 'namespace supervisor was not pid 1'),
+            # A stop delivered before the fixture armed is only an arming failure: the case's own
+            # stop mode stays valid, so this row reaches the armed check it is meant to test.
+            ({**facts, 'armed': False, 'signal_sent': False}, 'dht-timeout',
+             'actor never armed'),
+            ({**facts, 'probes': {}}, 'dht-timeout', 'payload ports still bound after exit'),
+            ({**facts, 'signal_sent': True}, 'dht-timeout', 'lifecycle signal delivery'),
+            ({**facts, 'child_exit': -9}, 'dht-timeout',
+             'payload child did not exit cleanly'),
+            ({**facts, 'probes': {'11.0.0.1:6883': False, '11.0.0.1:47817': True}},
+             'dht-timeout', 'payload ports still bound after exit'),
+            ({**facts, 'term_seen': False}, 'dht-timeout',
+             'timeout stop never reached the namespace'),
+            ({**facts, 'stop': 'sigterm'}, 'dht-timeout', 'lifecycle stop mode')):
+        if message != 'lifecycle stop mode':
+            require(broken['stop'] == LIFECYCLE_STOPS[case],
+                    f'{case} row for {message} also breaks the stop mode')
+        try:
+            check_lifecycle(broken, case)
+        except RuntimeError as error:
+            require(str(error) == message, f'lifecycle fact error changed: {message}')
+        else:
+            raise AssertionError(f'lifecycle fact accepted: {message}')
     fd = os.memfd_create('seal-selfcheck', os.MFD_ALLOW_SEALING)
     try:
         os.write(fd, b'not an authorization')
@@ -995,6 +1428,63 @@ def selfcheck():
             raise AssertionError('sealed inode remained writable')
     finally:
         os.close(fd)
+    # The B-10 payload descriptor binds to the exact size the harness measured on this very
+    # descriptor: 5 MiB is legal, a wrong size is not. Real memfd/fstat/fcntl metadata only; this
+    # passes no ELF, executes nothing, starts no child and needs no namespace.
+    from unittest.mock import patch
+    real_uid = os.geteuid()
+    payload_fd = os.memfd_create('payload-selfcheck', os.MFD_ALLOW_SEALING)
+    weak_fd = os.memfd_create('payload-seal-selfcheck', os.MFD_ALLOW_SEALING)
+    mode_fd = os.memfd_create('payload-mode-selfcheck', os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(b'\0' * (5 * 1024 * 1024))
+        while view:
+            written = os.write(payload_fd, view)
+            require(written > 0, 'payload selfcheck write')
+            view = view[written:]
+        os.fchmod(payload_fd, 0o700)
+        fcntl.fcntl(payload_fd, fcntl.F_ADD_SEALS, SEALS)
+        measured = os.fstat(payload_fd).st_size
+        require(measured == 5 * 1024 * 1024
+                and supervisor.executable(payload_fd, measured) == payload_fd,
+                'measured descriptor size was rejected')
+        for rejected in (measured + 1, 0, -measured):
+            try:
+                supervisor.executable(payload_fd, rejected)
+            except RuntimeError as error:
+                require(str(error) == 'payload descriptor size', 'descriptor size error changed')
+            else:
+                raise AssertionError(f'payload descriptor accepted size {rejected}')
+        # The same shape with three seals instead of four may only fail the seal gate.
+        os.write(weak_fd, b'\0' * 4096)
+        os.fchmod(weak_fd, 0o700)
+        fcntl.fcntl(weak_fd, fcntl.F_ADD_SEALS, SEALS & ~fcntl.F_SEAL_SEAL)
+        weak_size = os.fstat(weak_fd).st_size
+        try:
+            supervisor.executable(weak_fd, weak_size)
+        except RuntimeError as error:
+            require(str(error) == 'payload descriptor not sealed', 'seal error changed')
+        else:
+            raise AssertionError('descriptor with a missing seal was accepted')
+        # A missing execute bit and a foreign owner stay the refusals they always were.
+        os.write(mode_fd, b'\0' * 4096)
+        os.fchmod(mode_fd, 0o600)
+        try:
+            supervisor.executable(mode_fd, os.fstat(mode_fd).st_size)
+        except RuntimeError as error:
+            require(str(error) == 'payload descriptor identity', 'missing execute bit changed')
+        else:
+            raise AssertionError('descriptor without the execute bit was accepted')
+        with patch('os.geteuid', return_value=real_uid + 1):
+            try:
+                supervisor.executable(payload_fd, measured)
+            except RuntimeError as error:
+                require(str(error) == 'payload descriptor identity', 'foreign owner error changed')
+            else:
+                raise AssertionError('descriptor with a foreign owner was accepted')
+    finally:
+        close_if_open(payload_fd, weak_fd, mode_fd)
+    require(os.geteuid() == real_uid, 'selfcheck uid mock outlived its block')
     now, steady = time.time(), time.monotonic()
     require(clock_check({'created_at': now, 'expires_at': now + 90},
                         {'wall': now, 'monotonic': steady}, 40) > 40, 'valid clock window rejected')
@@ -1170,6 +1660,29 @@ def selfcheck():
                 raise AssertionError('runtime watchdog ignored')
         require(marker.is_file(), 'owned private scratch evidence missing')
         real_stop = stop_owned
+        # The settle a launch asks for must reach stop_owned, and an old path must keep the default:
+        # the two windows are budgeted differently, so a silently dropped value would shorten or
+        # lengthen the wrong one. Only the recording is mocked: every case spawns its own owned
+        # `python -c pass` child and the real stop still reaps it (known_remaining must be False).
+        recorded = []
+
+        def recording_stop(process, record=None, **kwargs):
+            recorded.append(kwargs.get('settle'))
+            real_stop(process, record=record, **kwargs)
+
+        require(STOP_SETTLE == 1.0 and LIFECYCLE_SETTLE == 5.0, 'settle constants changed')
+        for requested in (None, 5.0, LIFECYCLE_SETTLE):
+            with patch(__name__ + '.stop_owned', recording_stop):
+                with open(os.devnull, 'wb') as output:
+                    if requested is None:
+                        bounded_process([sys.executable, '-c', 'pass'], clean_env, output,
+                                        output, 5, stop_grace=0.2)
+                    else:
+                        bounded_process([sys.executable, '-c', 'pass'], clean_env, output,
+                                        output, 5, stop_grace=0.2, stop_settle=requested)
+        require(recorded == [1.0, 5.0, 5.0], f'settle forwarding changed: {recorded}')
+        require(stop_owned is real_stop, 'settle recording left stop_owned patched')
+
         # The stop protocol, offline and bounded: pipes, markers and synthetic children only.
         # Every mode asserts the facts the stop reports, so a silent fallback to SIGKILL fails.
         def start_child(code):
@@ -1317,7 +1830,8 @@ def selfcheck():
         facts = {}
         stop_owned(process, record=facts, grace=0.2, settle=1)
         require(facts['signals'] == [] and facts['escalated'] is False
-                and facts['known_remaining'] is False, f'reaped leader was signalled: {facts}')
+                and facts['known_remaining'] is False and facts['leader_exit'] == 0,
+                f'reaped leader was signalled: {facts}')
         # A pass only ever covers the pids it observed: a reaped leader leaves one pid of
         # evidence, so this false says nothing about the rest of the group.
         require(facts['leader_state_at_entry'] == 'gone' and facts['observed_pids'] == [process.pid]
@@ -1340,6 +1854,9 @@ def selfcheck():
         require(facts['escalated'] is True and facts['reaped'] is True,
                 f'expiry stop facts: {facts}')
         require(facts['known_remaining'] is False, f'expiry left the group behind: {facts}')
+        # The raw wait encoding is kept: an escalated stop leaves a negative status.
+        require(type(facts['leader_exit']) is int and facts['leader_exit'] < 0,
+                f'expiry lost the signal status: {facts}')
 
         # A child that only waits for EOF must get it: the harness may not keep a copy of the
         # write end, or a wedged payload would leave the verify barrier blocked forever.
@@ -1461,7 +1978,9 @@ if __name__ == '__main__':
                 if (any(path.resolve().is_relative_to(r.resolve()) for r in roots)
                         and path.name == 'private' and not path.is_symlink()
                         and path.stat().st_uid == os.getuid()
-                        and stat.S_IMODE(path.stat().st_mode) == 0o700):
+                        and stat.S_IMODE(path.stat().st_mode) == 0o700
+                        # A launch failure already archived the stop facts; keep that record.
+                        and not (path / 'failure.json').exists()):
                     write_json(path / 'failure.json', {'status': 'NOT_COMPLETE',
                         'failure_type': type(error).__name__, 'native_io_result': 'not inferred',
                         'private_scratch_retained': (path / 'scratch').exists()})

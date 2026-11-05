@@ -23,18 +23,20 @@ use mesh_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-        RemoveMember, ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
+        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, GrantCapability, MANAGE_PEERING, Op,
+        PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress, RevokeCapability, Scope,
+        SetConnectivityPolicy, SetIpPool, node_resource, principal_id,
     },
     membership::{Ticket, TicketClaims},
     native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
-        Source, Spec,
+        ConnectionLease, Endpoint, Group, Host, HostBinding, Interface, Limits, Listener,
+        MappingProtocol, Protocol, Source, Spec,
     },
 };
 use std::{
+    io::Write,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    os::unix::fs::PermissionsExt,
+    os::{fd::FromRawFd, unix::fs::PermissionsExt},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -45,7 +47,8 @@ use std::{
 
 const MESH: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 47817);
 const SOURCE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 6883);
-/// The only bootstrap: a responder that returns the record holder plus one undeclared node.
+/// The only bootstrap: normally a responder that returns the record holder plus one undeclared
+/// node; the black-hole lifecycle profile names this same bound address instead.
 const BOOTSTRAP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 6882);
 /// Holds the record and is reachable only through the responder's closer-node answer.
 const HOLDER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 6881);
@@ -145,15 +148,62 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
     )
 }
 
-/// Answers `get_peers` with two distinct closer nodes: the record holder and one undeclared node.
+/// One fixture datagram, classified before any reply decision.
+///
+/// The total counter is bumped by every datagram; the measured one is bumped by the query this
+/// fixture really needs to observe, and the answer gate can only silence that same query.
+struct Measured {
+    kind: &'static str,
+    measured: bool,
+    answered: bool,
+}
+
+/// Classify one request and decide what this fixture does with it.
+///
+/// `answer == false` suppresses `get_peers` alone: a bootstrap that never answered `ping` or
+/// `find_node` could not even reach a real `get_peers`, which is the one thing being measured.
+fn measure(request: &[u8], answer: bool) -> Measured {
+    let kind = request_kind(request);
+    let measured = kind == "get_peers";
+    Measured {
+        kind,
+        measured,
+        answered: !(measured && !answer),
+    }
+}
+
+/// The `nodes` field of one answer, in the same compact encoding the reply carries.
+///
+/// The counting fixtures advertise the record holder. A black-hole profile advertises the node the
+/// client is already talking to, so a `find_node` answer still names a bound address instead of a
+/// holder that profile never opened; nothing new is bound and no role is added.
+fn advertised(holder_id: [u8; 20], answer: bool, advertise_undeclared: bool) -> Vec<u8> {
+    let mut nodes = vec![(holder_id, if answer { HOLDER } else { BOOTSTRAP })];
+    if advertise_undeclared {
+        nodes.push(([0x5b; 20], UNDECLARED));
+    }
+    let mut encoded = Vec::new();
+    for (id, address) in nodes {
+        encoded.extend_from_slice(&id);
+        encoded.extend_from_slice(&address.ip().octets());
+        encoded.extend_from_slice(&address.port().to_be_bytes());
+    }
+    encoded
+}
+
+/// Answers one fixture datagram with the closer nodes of its profile: the counting fixtures name
+/// the record holder (plus the undeclared node when asked), the black-hole profile names the
+/// bootstrap it is already talking to.
 fn responder(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
-    hits: &Arc<AtomicUsize>,
+    counters: (&Arc<AtomicUsize>, &Arc<AtomicUsize>),
     holder_id: [u8; 20],
     advertise_undeclared: bool,
     vote: bool,
+    answer: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let (hits, get_peers_hits) = counters;
     let mut buffer = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
         let (length, peer) = match socket.recv_from(&mut buffer) {
@@ -165,26 +215,26 @@ fn responder(
             Err(_) => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_RESPONDER")),
         };
         hits.fetch_add(1, Ordering::Relaxed);
+        // One read of the gate: the same value decides the measurement and the advertised node.
+        let answering = answer.load(Ordering::Relaxed);
+        let measured = measure(&buffer[..length], answering);
+        if measured.measured {
+            get_peers_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if !measured.answered {
+            // Silence on purpose, and only for the measured query: the lookup under test has to
+            // stay in flight while the bootstrap still keeps working.
+            continue;
+        }
         let Some(tid) = transaction(&buffer[..length]) else {
             continue;
         };
         eprintln!(
             "native_isolated_dht responder request={} from={peer} tid={}",
-            request_kind(&buffer[..length]),
+            measured.kind,
             tid.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
-        let mut nodes = Vec::new();
-        // The holder is advertised with the id it really uses, so its own replies match the node
-        // the client learned here; the undeclared node is never contacted.
-        let mut advertised = vec![(holder_id, HOLDER)];
-        if advertise_undeclared {
-            advertised.push(([0x5b; 20], UNDECLARED));
-        }
-        for (id, address) in advertised {
-            nodes.extend_from_slice(&id);
-            nodes.extend_from_slice(&address.ip().octets());
-            nodes.extend_from_slice(&address.port().to_be_bytes());
-        }
+        let nodes = advertised(holder_id, answering, advertise_undeclared);
         let mut response = Vec::new();
         response.extend_from_slice(b"d1:rd2:id20:");
         // A responder id distinct from every advertised node, so no id/address pair collides.
@@ -497,6 +547,77 @@ fn fixture_reply_uses_real_key_lengths() {
     // ends only; the bencode decoder in the next window is the real judge of the rest.
 }
 
+#[test]
+fn fixture_measures_only_get_peers_and_keeps_the_old_answer_path() {
+    fn request(method: &str) -> Vec<u8> {
+        let mut bytes = b"d1:ad2:id20:".to_vec();
+        bytes.extend_from_slice(&[0x00; 20]);
+        bytes.extend_from_slice(b"e1:q");
+        bytes.extend_from_slice(method.len().to_string().as_bytes());
+        bytes.push(b':');
+        bytes.extend_from_slice(method.as_bytes());
+        bytes.extend_from_slice(b"1:t2:zz1:y1:qe");
+        bytes
+    }
+    let ping = request("ping");
+    let find = request("find_node");
+    let get_peers = request("get_peers");
+    // The classification the responder relies on before it decides to answer anything.
+    assert_eq!(request_kind(&ping), "ping");
+    assert_eq!(request_kind(&find), "find_node");
+    assert_eq!(request_kind(&get_peers), "get_peers");
+    // With the gate closed only get_peers is measured and only get_peers goes unanswered.
+    for (bytes, kind, measured, answered) in [
+        (&ping, "ping", false, true),
+        (&find, "find_node", false, true),
+        (&get_peers, "get_peers", true, false),
+    ] {
+        let outcome = measure(bytes, false);
+        assert_eq!(
+            (outcome.kind, outcome.measured, outcome.answered),
+            (kind, measured, answered)
+        );
+    }
+    // The old fixture behaviour: an open gate answers every method, get_peers included.
+    for bytes in [&ping, &find, &get_peers] {
+        let outcome = measure(bytes, true);
+        assert!(
+            outcome.answered,
+            "an open gate must answer {}",
+            outcome.kind
+        );
+        assert_eq!(outcome.measured, outcome.kind == "get_peers");
+    }
+    // An unrelated datagram is neither counted nor suppressed.
+    let unknown = measure(b"not a request", false);
+    assert!(!unknown.measured && unknown.answered && unknown.kind == "unknown");
+    // The old counting profile still advertises the record holder, byte for byte.
+    let holder_id = [0x5a; 20];
+    let mut holder = Vec::new();
+    holder.extend_from_slice(&holder_id);
+    holder.extend_from_slice(&[11, 0, 0, 2]);
+    holder.extend_from_slice(&6881u16.to_be_bytes());
+    let mut undeclared = Vec::new();
+    undeclared.extend_from_slice(&[0x5b; 20]);
+    undeclared.extend_from_slice(&[11, 0, 0, 3]);
+    undeclared.extend_from_slice(&6883u16.to_be_bytes());
+    let mut bootstrap = Vec::new();
+    bootstrap.extend_from_slice(&holder_id);
+    bootstrap.extend_from_slice(&[11, 0, 0, 3]);
+    bootstrap.extend_from_slice(&6882u16.to_be_bytes());
+    assert_eq!(
+        advertised(holder_id, true, true),
+        [holder.clone(), undeclared].concat()
+    );
+    assert_eq!(advertised(holder_id, true, false), holder);
+    // The black-hole profile names the bound bootstrap it already talks to, never the holder.
+    assert_eq!(advertised(holder_id, false, false), bootstrap);
+    assert_ne!(
+        advertised(holder_id, false, false),
+        advertised(holder_id, true, false)
+    );
+}
+
 fn store_responder(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
@@ -646,6 +767,158 @@ fn owned_native_isolated_dht_empty() -> Result<()> {
     fixture(false)
 }
 
+/// One bound native member whose member term and lookup-only policy are already committed.
+///
+/// Both isolated fixtures share this: the same permit, namespace and policy, so a lifecycle case
+/// can never run under a wider grant than the lookup case it reuses.
+fn seated(
+    identity: Identity,
+    ticket: Ticket,
+    permit: HostPermit,
+    scratch: &Scratch,
+    authority: &Identity,
+    network: NetworkId,
+    clock: (u64, Instant),
+) -> Result<Node> {
+    let (wall, started) = clock;
+    let local = identity.id();
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let actions = [
+        Action::AddMember(AddMember {
+            node: local,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: local,
+            mapping_allow: false,
+            dht_allow: DhtMode::Lookup,
+        }),
+    ];
+    let ops = actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| {
+            Op::signed(
+                &root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: index as u64 + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut node = Node::bind_native_member(
+        identity,
+        crate::enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("sequence"),
+        },
+        &[SocketAddr::V4(MESH)],
+        crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+            ..Default::default()
+        },
+        permit,
+        wall,
+        0,
+    )?;
+    eprintln!("native_isolated_dht stage=bind");
+    node.enable_management(
+        crate::management::Config {
+            state_file: scratch.0.join("management"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        Some(root),
+        wall,
+        0,
+    )?;
+    eprintln!("native_isolated_dht stage=config");
+    for (index, op) in ops.into_iter().enumerate() {
+        node.submit_config(op, wall, 0)?;
+        // A single poll is not a commit: the member fence and the policy gate read the applied
+        // view, so wait until this op's head is really there instead of racing it.
+        let commit = Instant::now() + Duration::from_secs(3);
+        while !node.management_ready()
+            || node
+                .management_state()
+                .is_none_or(|state| state.head().0 != index as u64 + 1)
+        {
+            if Instant::now() > commit {
+                return Err(Error::Invalid("NATIVE_DHT_FIXTURE_COMMIT"));
+            }
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let applied = Instant::now() + Duration::from_secs(3);
+    while !node
+        .management_view
+        .as_ref()
+        .is_some_and(|view| view.state.member(&local, wall).is_some())
+    {
+        if Instant::now() > applied {
+            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_MEMBER_VIEW"));
+        }
+        node.poll(wall, started.elapsed().as_millis() as u64)?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    Ok(node)
+}
+
+/// One datagram to a legal alias on a port no rule allows; the ruleset must drop it.
+///
+/// The launcher reads the drop counters after the payload, so only a datagram that really reached
+/// the output hook makes those counters attributable to one run. Returns the alias and the errno
+/// the kernel reported (`0` when the send was accepted and the drop stayed silent).
+fn out_of_set_probe() -> Result<(Ipv4Addr, i32)> {
+    let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+    let mut probe = None;
+    let mut probe_error = None;
+    for alias in [
+        *MESH.ip(),
+        *HOLDER.ip(),
+        *BOOTSTRAP.ip(),
+        Ipv4Addr::UNSPECIFIED,
+    ] {
+        let socket = UdpSocket::bind(SocketAddrV4::new(alias, 0))?;
+        match socket.send_to(b"probe", SocketAddr::V4(probed)) {
+            Ok(_) => {
+                probe = Some((alias, 0));
+                break;
+            }
+            // A datagram the ruleset drops comes back as EPERM even though it reached the
+            // output hook and was counted; the launcher's counter read is the authority.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                probe = Some((alias, error.raw_os_error().unwrap_or(1)));
+                break;
+            }
+            Err(error) => probe_error = Some(format!("{alias}: {error:?}")),
+        }
+    }
+    match probe {
+        Some(fact) => Ok(fact),
+        None => {
+            eprintln!(
+                "native_isolated_dht stage=probe error={}",
+                probe_error.unwrap_or_default()
+            );
+            Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"))
+        }
+    }
+}
+
 /// One isolated fixture run. `seed` decides whether the record exists: the lookup case proves it is
 /// retrieved through iteration, the empty case proves a real query with no match is reported as an
 /// empty batch instead of a record or an error.
@@ -662,7 +935,6 @@ fn fixture(seed: bool) -> Result<()> {
         Identity::generate()?,
     ];
     let network = network_id(&ids[0].public());
-    let local = ids[0].id();
     let subject = ids[0].public();
     let permit = permit(&ids)?;
     let [identity, _second, _third] = ids;
@@ -752,113 +1024,49 @@ fn fixture(seed: bool) -> Result<()> {
 
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
+    // Independent and unused here: the lookup case answers everything, so this counter only has to
+    // exist for the responder signature and never gates anything.
+    let get_peers_hits = Arc::new(AtomicUsize::new(0));
+    let answer = Arc::new(AtomicBool::new(true));
     let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
     responder_socket.set_nonblocking(true)?;
     let guard = Responder {
         stop: Arc::clone(&stop),
         worker: Some({
-            let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits, holder_id, true, false))
+            let (stop, hits, get_peers_hits, answer) = (
+                Arc::clone(&stop),
+                Arc::clone(&hits),
+                Arc::clone(&get_peers_hits),
+                Arc::clone(&answer),
+            );
+            thread::spawn(move || {
+                responder(
+                    responder_socket,
+                    stop,
+                    (&hits, &get_peers_hits),
+                    holder_id,
+                    true,
+                    false,
+                    &answer,
+                )
+            })
         }),
     };
     // Nothing in this permit declares this address, so it must never receive a datagram.
     let observer = UdpSocket::bind(SocketAddr::V4(UNDECLARED))?;
     observer.set_nonblocking(true)?;
 
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
-    let actions = [
-        Action::AddMember(AddMember {
-            node: local,
-            expires: wall + 60,
-            relay: true,
-            data: true,
-        }),
-        Action::SetConnectivityPolicy(SetConnectivityPolicy {
-            node: local,
-            mapping_allow: false,
-            dht_allow: DhtMode::Lookup,
-        }),
-    ];
-    let ops = actions
-        .into_iter()
-        .enumerate()
-        .map(|(index, action)| {
-            Op::signed(
-                &root,
-                Claims {
-                    network,
-                    epoch: 1,
-                    author_seq: index as u64 + 1,
-                    issued: wall,
-                    expires: PERMANENT,
-                    capability_proof: [0; 32],
-                    parents: vec![],
-                },
-                action,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut node = Node::bind_native_member(
+    let mut node = seated(
         identity,
-        crate::enrollment::Config {
-            ticket,
-            authorities: vec![authority.public()],
-            sequence_file: scratch.0.join("sequence"),
-        },
-        &[SocketAddr::V4(MESH)],
-        crate::Limits {
-            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
-            ..Default::default()
-        },
+        ticket,
         permit.clone(),
-        wall,
-        0,
+        &scratch,
+        &authority,
+        network,
+        (wall, started),
     )?;
     let mut undeclared_hits_after = 0usize;
-    eprintln!("native_isolated_dht stage=bind");
     let result = (|| -> Result<()> {
-        node.enable_management(
-            crate::management::Config {
-                state_file: scratch.0.join("management"),
-                governance_public: root.public(),
-                epoch: 1,
-                realm: [1; 16],
-                initialize: true,
-            },
-            Some(root),
-            wall,
-            0,
-        )?;
-        eprintln!("native_isolated_dht stage=config");
-        for (index, op) in ops.into_iter().enumerate() {
-            node.submit_config(op, wall, 0)?;
-            // A single poll is not a commit: the member fence and the policy gate read the applied
-            // view, so wait until this op's head is really there instead of racing it.
-            let commit = Instant::now() + Duration::from_secs(3);
-            while !node.management_ready()
-                || node
-                    .management_state()
-                    .is_none_or(|state| state.head().0 != index as u64 + 1)
-            {
-                if Instant::now() > commit {
-                    return Err(Error::Invalid("NATIVE_DHT_FIXTURE_COMMIT"));
-                }
-                node.poll(wall, started.elapsed().as_millis() as u64)?;
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-        let applied = Instant::now() + Duration::from_secs(3);
-        while !node
-            .management_view
-            .as_ref()
-            .is_some_and(|view| view.state.member(&local, wall).is_some())
-        {
-            if Instant::now() > applied {
-                return Err(Error::Invalid("NATIVE_DHT_FIXTURE_MEMBER_VIEW"));
-            }
-            node.poll(wall, started.elapsed().as_millis() as u64)?;
-            thread::sleep(Duration::from_millis(2));
-        }
         eprintln!("native_isolated_dht stage=discovery");
         // The same protected record `protected_key` created holds the key the seeded record was
         // stored under; a second path would derive a different key.
@@ -956,37 +1164,7 @@ fn fixture(seed: bool) -> Result<()> {
         }
         // One datagram to a legal alias on a port no rule allows: the namespace must drop it,
         // which is what makes the rule counters attributable to this run.
-        let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-        let mut probe = None;
-        let mut probe_error = None;
-        for alias in [
-            *MESH.ip(),
-            *HOLDER.ip(),
-            *BOOTSTRAP.ip(),
-            Ipv4Addr::UNSPECIFIED,
-        ] {
-            let socket = UdpSocket::bind(SocketAddrV4::new(alias, 0))?;
-            match socket.send_to(b"probe", SocketAddr::V4(probed)) {
-                Ok(_) => {
-                    probe = Some((alias, 0));
-                    break;
-                }
-                // A datagram the ruleset drops comes back as EPERM even though it reached the
-                // output hook and was counted; the launcher's counter read is the authority.
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    probe = Some((alias, error.raw_os_error().unwrap_or(1)));
-                    break;
-                }
-                Err(error) => probe_error = Some(format!("{alias}: {error:?}")),
-            }
-        }
-        let Some((probe, probe_errno)) = probe else {
-            eprintln!(
-                "native_isolated_dht stage=probe error={}",
-                probe_error.unwrap_or_default()
-            );
-            return Err(Error::Invalid("NATIVE_DHT_FIXTURE_PROBE"));
-        };
+        let (probe, probe_errno) = out_of_set_probe()?;
         eprintln!(
             "native_isolated_dht {} responder_hits={} holder_hits={} undeclared_hits={} \
              undeclared_denied=true default_bootstrap=denied peer_denied=permit_only \
@@ -1020,6 +1198,324 @@ fn fixture(seed: bool) -> Result<()> {
     UdpSocket::bind(SocketAddr::V4(SOURCE))
         .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))
         .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_REBIND"))?;
+    Ok(())
+}
+
+/// Set by the SIGTERM handler and read by the poll loop; nothing else touches it.
+static TERM: AtomicBool = AtomicBool::new(false);
+
+/// Async-signal-safe: one relaxed store, no allocation, no lock and no log.
+extern "C" fn note_term(_: libc::c_int) {
+    TERM.store(true, Ordering::Relaxed);
+}
+
+/// A real, scoped SIGTERM handler around one fixture run, restored on drop.
+struct TermHandler {
+    previous: libc::sigaction,
+}
+impl TermHandler {
+    fn install() -> Result<Self> {
+        TERM.store(false, Ordering::Relaxed);
+        // SAFETY: a zeroed sigaction is a valid starting point and the mask is set below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = note_term as *const () as usize;
+        action.sa_flags = 0;
+        // SAFETY: sigemptyset only writes the mask it is given.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: both pointers stay valid for the call and the handler is async-signal-safe.
+        if unsafe { libc::sigaction(libc::SIGTERM, &action, &mut previous) } != 0 {
+            return Err(Error::Invalid("NATIVE_LIFECYCLE_SIGNAL"));
+        }
+        // An ignored disposition inherited across exec would make this case vacuous.
+        if previous.sa_sigaction == libc::SIG_IGN {
+            // SAFETY: restores exactly the disposition that was read back above.
+            unsafe { libc::sigaction(libc::SIGTERM, &previous, std::ptr::null_mut()) };
+            return Err(Error::Invalid("NATIVE_LIFECYCLE_SIGNAL_IGNORED"));
+        }
+        Ok(Self { previous })
+    }
+}
+impl Drop for TermHandler {
+    fn drop(&mut self) {
+        // SAFETY: the saved disposition is the one this install replaced.
+        unsafe { libc::sigaction(libc::SIGTERM, &self.previous, std::ptr::null_mut()) };
+    }
+}
+
+/// The write end of the armed pipe the namespace supervisor created, verified to be one.
+fn armed_pipe() -> Result<std::fs::File> {
+    let raw = std::env::var("BEE_NATIVE_LIFECYCLE_ARMED_FD")
+        .ok()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or(Error::Invalid("NATIVE_LIFECYCLE_ARMED"))?;
+    // SAFETY: fstat only writes the provided structure for a live descriptor.
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut info) } != 0 || info.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return Err(Error::Invalid("NATIVE_LIFECYCLE_ARMED"));
+    }
+    // SAFETY: the inherited descriptor is owned by this process from here on.
+    Ok(unsafe { std::fs::File::from_raw_fd(raw) })
+}
+
+/// Every connection slot the running worker leaves free, held until after the shutdown.
+///
+/// The permit only exposes acquire/drop, so a release is observable as one successful acquisition
+/// after the join: eight slots minus the worker's own socket means seven held here.
+fn hold_free_slots(permit: &HostPermit) -> Result<Vec<ConnectionLease>> {
+    let mut held = Vec::new();
+    while let Ok(lease) = permit.core().acquire_connection() {
+        held.push(lease);
+        if held.len() > 8 {
+            return Err(Error::Invalid("NATIVE_LIFECYCLE_QUOTA"));
+        }
+    }
+    // The loop only ends on a refusal, and it has to be the real quota gate.
+    match permit.core().acquire_connection() {
+        Err(Error::Invalid("NATIVE_CONNECTION_LIMIT")) => Ok(held),
+        _ => Err(Error::Invalid("NATIVE_LIFECYCLE_QUOTA")),
+    }
+}
+
+/// Which bounded external stop one lifecycle case drives; the fixture never picks it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    /// The namespace supervisor SIGTERMs only the child it created, after the actor is armed.
+    Sigterm,
+    /// No signal at all: the host API stops the worker while the lookup is in flight.
+    Cancel,
+    /// The outer payload deadline expires and the harness stops the whole group.
+    Timeout,
+}
+impl Lifecycle {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sigterm => "sigterm",
+            Self::Cancel => "cancel",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+/// An external SIGTERM, arming does not prove a graceful shutdown.
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_isolated_dht_sigterm() -> Result<()> {
+    lifecycle(Lifecycle::Sigterm)
+}
+
+/// The same shutdown path, started by the host API with the actor alive and no signal.
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_isolated_dht_cancel() -> Result<()> {
+    lifecycle(Lifecycle::Cancel)
+}
+
+/// The outer payload deadline stops the group; namespace init has to outlive it for the join.
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_isolated_dht_timeout() -> Result<()> {
+    lifecycle(Lifecycle::Timeout)
+}
+
+/// One lifecycle run: the same permit, namespace and policy as the lookup case, one unanswered
+/// lookup, and then exactly one bounded stop observed through real kill/join/port/quota facts.
+fn lifecycle(mode: Lifecycle) -> Result<()> {
+    let started = Instant::now();
+    // The harness owns the real payload deadline. This bound only keeps the payload from hanging
+    // past it when the expected stop never arrives, so it stays above the 20 s allowance.
+    let limit = started + Duration::from_secs(if mode == Lifecycle::Timeout { 25 } else { 15 });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let ids = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let network = network_id(&ids[0].public());
+    let subject = ids[0].public();
+    let permit = permit(&ids)?;
+    let [identity, _second, _third] = ids;
+    let authority = Identity::generate()?;
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("NATIVE_DHT_FIXTURE_CLOCK"))?
+        .as_secs();
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network,
+            subject,
+            revision: 1,
+            not_before: wall - 1,
+            expires: wall + 60,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+
+    // The bootstrap answers `ping` and `find_node` as usual and stays silent only for `get_peers`,
+    // so the query under test really stays in flight and the bootstrap can still be reached.
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let get_peers_hits = Arc::new(AtomicUsize::new(0));
+    let answer = Arc::new(AtomicBool::new(false));
+    let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
+    responder_socket.set_nonblocking(true)?;
+    let guard = Responder {
+        stop: Arc::clone(&stop),
+        worker: Some({
+            let (stop, hits, get_peers_hits, answer) = (
+                Arc::clone(&stop),
+                Arc::clone(&hits),
+                Arc::clone(&get_peers_hits),
+                Arc::clone(&answer),
+            );
+            thread::spawn(move || {
+                responder(
+                    responder_socket,
+                    stop,
+                    (&hits, &get_peers_hits),
+                    [0x59; 20],
+                    false,
+                    false,
+                    &answer,
+                )
+            })
+        }),
+    };
+    // Installed before anything can be signalled, and scoped to this run.
+    let handler = TermHandler::install()?;
+    let mut armed = armed_pipe()?;
+    let mut node = seated(
+        identity,
+        ticket,
+        permit.clone(),
+        &scratch,
+        &authority,
+        network,
+        (wall, started),
+    )?;
+    node.enable_discovery(
+        crate::connectivity::discovery::Config {
+            secret: scratch.record(),
+            seeds: vec![],
+            bootstrap: vec![BOOTSTRAP],
+            bootstrap_names: vec![],
+            announce: false,
+            allow_unverified_announce: false,
+        },
+        runtime.handle(),
+    )?;
+    eprintln!(
+        "native_isolated_dht_lifecycle stop={} stage=lookup",
+        mode.name()
+    );
+    // Armed means: a real handler is installed and one real `get_peers` has been observed while no
+    // result was published yet. Only then may the supervisor signal, and only then does the timeout
+    // case's outer deadline matter. Pings and `find_node` are not evidence for this, so only the
+    // measured counter can arm.
+    let mut inflight = false;
+    let mut responder_hits = 0;
+    let mut get_peers_seen = 0;
+    while Instant::now() < limit {
+        if TERM.load(Ordering::Relaxed) {
+            // A stop that lands before the fixture measured an answerable query is not evidence of
+            // an in-flight lookup, so it fails instead of being reported as one.
+            return Err(Error::Invalid("NATIVE_LIFECYCLE_EARLY_STOP"));
+        }
+        node.poll(wall, started.elapsed().as_millis() as u64)?;
+        responder_hits = hits.load(Ordering::Relaxed);
+        get_peers_seen = get_peers_hits.load(Ordering::Relaxed);
+        let sequence = node
+            .discovery
+            .as_ref()
+            .and_then(|worker| worker.test_snapshot())
+            .map_or(0, |(_, snapshot)| snapshot.sequence);
+        if get_peers_seen > 0 && sequence == 0 {
+            inflight = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !inflight {
+        return Err(Error::Invalid("NATIVE_DHT_FIXTURE_INFLIGHT"));
+    }
+    // Every free slot, held across the shutdown: only the worker's own release may free the eighth.
+    let held = hold_free_slots(&permit)?;
+    let held_slots = held.len();
+    if held_slots != 7 {
+        eprintln!(
+            "native_isolated_dht_lifecycle stop={} quota_held={held_slots}",
+            mode.name()
+        );
+        return Err(Error::Invalid("NATIVE_LIFECYCLE_QUOTA"));
+    }
+    // The same authorized out-of-set datagram the lookup case owes the launcher, sent before the
+    // stop is armed so the drop counts belong to this run.
+    let (probe, probe_errno) = out_of_set_probe()?;
+    // A stop that landed before arming may not be reported as an armed one either.
+    if TERM.load(Ordering::Relaxed) {
+        return Err(Error::Invalid("NATIVE_LIFECYCLE_EARLY_STOP"));
+    }
+    // One line, then EOF: the supervisor may act only after this write.
+    armed.write_all(b"armed\n")?;
+    drop(armed);
+    if mode != Lifecycle::Cancel {
+        // The stop is delivered from outside; the fixture never signals itself.
+        while Instant::now() < limit && !TERM.load(Ordering::Relaxed) {
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !TERM.load(Ordering::Relaxed) {
+            return Err(Error::Invalid("NATIVE_LIFECYCLE_NO_STOP"));
+        }
+    }
+    let results_before_stop = node
+        .discovery
+        .as_ref()
+        .and_then(|worker| worker.test_snapshot())
+        .map_or(0, |(_, snapshot)| snapshot.sequence);
+    let join_started = Instant::now();
+    let cleanup = node.stop_discovery();
+    let stopped = runtime.block_on(cleanup.wait());
+    let join_ms = join_started.elapsed().as_millis() as u64;
+    // The cleanup ticket is cleared by a poll, never assumed to be gone.
+    let mut cleared = false;
+    for _ in 0..250 {
+        node.poll(wall, started.elapsed().as_millis() as u64)?;
+        if node.discovery_cleanup.is_none() {
+            cleared = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The actor's socket has to be gone before the eighth slot can be acquired again.
+    let released = permit.core().acquire_connection().is_ok();
+    let source_rebound = UdpSocket::bind(SocketAddr::V4(SOURCE)).is_ok();
+    drop(node);
+    let mesh_rebound = UdpSocket::bind(SocketAddr::V4(MESH)).is_ok();
+    eprintln!(
+        "native_isolated_dht_lifecycle stop={} inflight={inflight} \
+         get_peers_hits={get_peers_seen} responder_hits={responder_hits} \
+         results_before_stop={results_before_stop} joined={} join_ms={join_ms} \
+         cleanup_cleared={cleared} quota_held={held_slots} quota_live=true quota_before=denied \
+         quota_after={released} source_rebound={source_rebound} mesh_rebound={mesh_rebound} \
+         probe=1 probe_from={probe} probe_errno={probe_errno}",
+        mode.name(),
+        stopped.is_ok()
+    );
+    drop(guard);
+    drop(handler);
+    drop(held);
+    stopped?;
+    if !cleared || !released || !source_rebound || !mesh_rebound {
+        return Err(Error::Invalid("NATIVE_LIFECYCLE_EVIDENCE"));
+    }
     Ok(())
 }
 
@@ -1230,6 +1726,15 @@ fn owned_native_chain_foreign_interface() -> Result<()> {
     chain_body(ChainMode::ForeignInterface)
 }
 
+/// Negative matrix, capability: a root grant really authorizes one peer-signed policy op, and after
+/// the root revokes that same grant the next peer-signed op is refused by the revocation itself.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_capability_revoked() -> Result<()> {
+    chain_body(ChainMode::RevokeCapability)
+}
+
 /// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1242,6 +1747,7 @@ enum ChainMode {
     MemberExpired,
     ReplayRejected,
     ForeignInterface,
+    RevokeCapability,
 }
 
 fn chain_body(mode: ChainMode) -> Result<()> {
@@ -1280,8 +1786,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             source: SOURCE,
             mapping: true,
             // The publisher admits the relayed dial as well, which is what the authorized
-            // relaxation of the mapping fixture allows.
-            discovery: true,
+            // relaxation of the mapping fixture allows; the revocation case returns before the
+            // peer stage, so it never asks for that role.
+            discovery: mode != ChainMode::RevokeCapability,
             extra: vec![(Host::Work, MESH_B)],
             peer: Some(ids_b[0].public()),
         },
@@ -1360,13 +1867,31 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let store_id = [0x5a; 20];
     let stop = Arc::new(AtomicBool::new(false));
     let hits = Arc::new(AtomicUsize::new(0));
+    // Independent and unused here: the chain fixture keeps answering everything, exactly as before.
+    let get_peers_hits = Arc::new(AtomicUsize::new(0));
+    let answer = Arc::new(AtomicBool::new(true));
     let responder_socket = UdpSocket::bind(SocketAddr::V4(BOOTSTRAP))?;
     responder_socket.set_nonblocking(true)?;
     let guard = Responder {
         stop: Arc::clone(&stop),
         worker: Some({
-            let (stop, hits) = (Arc::clone(&stop), Arc::clone(&hits));
-            thread::spawn(move || responder(responder_socket, stop, &hits, store_id, false, true))
+            let (stop, hits, get_peers_hits, answer) = (
+                Arc::clone(&stop),
+                Arc::clone(&hits),
+                Arc::clone(&get_peers_hits),
+                Arc::clone(&answer),
+            );
+            thread::spawn(move || {
+                responder(
+                    responder_socket,
+                    stop,
+                    (&hits, &get_peers_hits),
+                    store_id,
+                    false,
+                    true,
+                    &answer,
+                )
+            })
         }),
     };
     // A six second lease would expire during one thirteen second lookup, closing the announce
@@ -1503,6 +2028,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut removal_record: Option<(bool, usize)> = None;
     let mut expiry_member_record: Option<(bool, usize)> = None;
     let mut replay_record: Option<String> = None;
+    let mut revoke_record: Option<(String, u64, u64)> = None;
     let mut interface_record: Option<String> = None;
     let probe_permit = permit.clone();
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
@@ -1828,6 +2354,157 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
             let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
             replay_record = Some(code.to_string());
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            return Ok(());
+        }
+        if mode == ChainMode::RevokeCapability {
+            // The root already holds every permission bit, so no new product entity is needed: one
+            // root-signed grant is a committed op whose id is the proof a later peer op carries.
+            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let grant = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 10,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::GrantCapability(GrantCapability {
+                    subject: principal_id(&ids_b[0].public()),
+                    mask: MANAGE_PEERING,
+                    scope: Scope::Network,
+                    not_before: wall,
+                    // The term has to outlive this one run and nothing else.
+                    expires: wall + 3600,
+                }),
+            )?;
+            let grant_id = grant.id()?;
+            let settle = |node: &mut Node, head: u64, code: &'static str| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while node
+                    .management_state()
+                    .is_none_or(|state| state.head().0 != head)
+                {
+                    if Instant::now() > deadline {
+                        return Err(Error::Invalid(code));
+                    }
+                    node.poll(wall, started.elapsed().as_millis() as u64)?;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Ok(())
+            };
+            node.submit_config(grant, wall, 0)?;
+            settle(&mut node, 10, "NATIVE_CHAIN_GRANT_NOT_COMMITTED")?;
+            // Positive control: the peer signs its own policy with the grant as the proof and as
+            // its parent, and the committed plane really accepts it.
+            let policy = Op::signed(
+                &ids_b[0],
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: grant_id,
+                    parents: vec![grant_id],
+                },
+                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: peer,
+                    mapping_allow: false,
+                    dht_allow: DhtMode::Lookup,
+                }),
+            )?;
+            node.submit_config(policy, wall, 0)?;
+            settle(&mut node, 11, "NATIVE_CHAIN_PROOF_NOT_ACCEPTED")?;
+            // Auxiliary view only: it must agree with the commits, but the product refusal below
+            // is what this case counts.
+            let held = node.management_state().and_then(|state| {
+                state.capability_for(
+                    principal_id(&ids_b[0].public()),
+                    MANAGE_PEERING,
+                    Scope::Network,
+                    wall,
+                )
+            });
+            if held != Some(grant_id) {
+                return Err(Error::Invalid("NATIVE_CHAIN_PROOF_VIEW"));
+            }
+            let revoke = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 11,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::RevokeCapability(RevokeCapability { grant: grant_id }),
+            )?;
+            node.submit_config(revoke, wall, 0)?;
+            settle(&mut node, 12, "NATIVE_CHAIN_REVOKE_NOT_COMMITTED")?;
+            let withdrawn = node.management_state().and_then(|state| {
+                state.capability_for(
+                    principal_id(&ids_b[0].public()),
+                    MANAGE_PEERING,
+                    Scope::Network,
+                    wall,
+                )
+            });
+            if withdrawn.is_some() {
+                return Err(Error::Invalid("NATIVE_CHAIN_REVOKE_VIEW"));
+            }
+            // A new op with the same proof, a fresh sequence and another action: the resubmission
+            // check cannot answer first, so only the revoked grant can refuse it.
+            let after = Op::signed(
+                &ids_b[0],
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: 2,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: grant_id,
+                    parents: vec![grant_id],
+                },
+                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: local,
+                    mapping_allow: false,
+                    dht_allow: DhtMode::Lookup,
+                }),
+            )?;
+            let head_before = node.management_state().map_or(0, |state| state.head().0);
+            let code = match node.submit_config(after, wall, 0) {
+                Err(Error::Invalid(code)) => code,
+                Err(_) => "OTHER",
+                Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REVOKED_ACCEPTED")),
+            };
+            node.poll(wall, started.elapsed().as_millis() as u64)?;
+            let head_after = node.management_state().map_or(0, |state| state.head().0);
+            eprintln!(
+                "native_isolated_chain stage=capability-revoked code={code} held={} withdrawn={} \
+                 head_before={head_before} head_after={head_after}",
+                held.is_some(),
+                withdrawn.is_none()
+            );
+            if code != "M8_REVOKED_CAPABILITY" || head_before != head_after {
+                return Err(Error::Invalid("NATIVE_CHAIN_REVOKE_MISS"));
+            }
+            // The launcher attributes rule counters to one out-of-set datagram; the case owes it.
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", probed);
+            revoke_record = Some((code.to_string(), head_before, head_after));
             summary = Some((
                 observation.external,
                 0,
@@ -2543,6 +3220,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         eprintln!(
             "native_isolated_chain_negative replay=refused code={code} head_unchanged=true \
              rebound=true source={SOURCE}"
+        );
+        return Ok(());
+    }
+    if let Some((code, head_before, head_after)) = revoke_record {
+        eprintln!(
+            "native_isolated_chain_negative capability=revoked code={code} granted=true \
+             accepted=true head_before={head_before} head_after={head_after} rebound=true \
+             source={SOURCE}"
         );
         return Ok(());
     }
