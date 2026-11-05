@@ -1,3 +1,4 @@
+# Rebuildable compile cache: safe to delete at any time
 target/
 target-m6-identity/
 target-tmp/
@@ -7,3 +8,10 @@ target-tmp/
 target-m6-isolated/
 target-m7-native/
 __pycache__/
+
+# Raw run state: original evidence, authorization state, scripts and review records.
+# Ignored because it holds secrets and unreviewed material, not because it may be deleted.
+.artifacts/
+
+# Linked worktrees of this repository
+.worktrees/

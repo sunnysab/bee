@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import stat
 import select
@@ -208,6 +209,19 @@ LIFECYCLE_SETTLE = 5.0
 # flag on, and it puts back whatever value it read there, never an assumed 0.
 PR_SET_CHILD_SUBREAPER = 36
 PR_GET_CHILD_SUBREAPER = 37
+# One port is reserved inside the fixture namespace, so no ephemeral bind of the fixture can take
+# it. The sysctl and the leaf name are fixed here on purpose: this is a namespace baseline, not a
+# knob, and every case shares the same guard.
+RESERVED_PORT = '47818'
+RESERVED_PROC = '/proc/sys/net/ipv4/ip_local_reserved_ports'
+RESERVED_LEAF = 'reserved-ports.txt'
+# The setup script's own exit codes for that reservation: every one halts before `ready`.
+GUARD_NO_ANCHOR = 93
+GUARD_BASELINE = 95
+GUARD_LEAF = 96
+# How much of a synthetic selfcheck child's stderr is quoted back: enough for the head of a Python
+# traceback, small enough that a chatty child cannot flood the parent.
+CHILD_STDERR_LIMIT = 8192
 
 
 def require(value, message):
@@ -226,6 +240,20 @@ def peer_role_allowed(case, discovery_peers):
     if discovery_peers is not True and discovery_peers is not False:
         return False
     return not discovery_peers or case == 'chain' or case in PEER_CASES
+
+
+def child_stderr(errors):
+    """The bounded stderr our own synthetic child left behind.
+
+    Only called after `bounded_process` returned or raised, i.e. after that child was stopped and
+    reaped, and the file is a private temporary file rather than a pipe, so this read can neither
+    block on a live writer nor deadlock a full pipe.
+    """
+    errors.seek(0)
+    data = errors.read(CHILD_STDERR_LIMIT + 1)
+    text = data[:CHILD_STDERR_LIMIT].decode('utf-8', 'replace')
+    return text + (f'[truncated at {CHILD_STDERR_LIMIT} bytes]\n'
+                   if len(data) > CHILD_STDERR_LIMIT else '')
 
 
 def child_subreaper(enabled=None):
@@ -269,6 +297,45 @@ def write_json(path, data):
         json.dump(data, output, indent=2)
         output.write('\n')
     path.chmod(0o600)
+
+
+def reserved_guard(proc_path, leaf_path):
+    """Shell that reserves one port in this namespace and proves the read-back.
+
+    The only source of this text: the setup script reaches it through `setup_head`, and the offline
+    selfcheck calls it against a temporary file and synthetic anchors. It runs after the parent's
+    `go` - so the child that was signalled is already proved ours - and before anything is
+    configured in the namespace. A baseline that already carries another reservation is refused
+    instead of parsed or merged into, the read-back must be exact, and the leaf is written once: an
+    existing file is never overwritten, so a stale artifact stays red. The leaf is the namespace's
+    own statement about what it read; it is not a kernel trace of every bind. No brace-expanded
+    variable may appear below, because the setup script is an f-string.
+    """
+    proc, leaf = shlex.quote(str(proc_path)), shlex.quote(str(leaf_path))
+    return f'''u=$(stat -Lc %i /proc/self/ns/user)
+n=$(stat -Lc %i /proc/self/ns/net)
+test -n "${{BEE_NATIVE_HOST_USERNS:-}}" -a -n "${{BEE_NATIVE_HOST_NETNS:-}}" || exit {GUARD_NO_ANCHOR}
+test "$u" != "${{BEE_NATIVE_HOST_USERNS:-}}" -a "$n" != "${{BEE_NATIVE_HOST_NETNS:-}}" || exit {GUARD_NO_ANCHOR}
+cur=$(cat {proc})
+case "$cur" in
+  '') printf '%s\\n' {RESERVED_PORT} > {proc} ;;
+  {RESERVED_PORT}) : ;;
+  *) exit {GUARD_BASELINE} ;;
+esac
+got=$(cat {proc})
+test "$got" = {RESERVED_PORT} || exit {GUARD_BASELINE}
+( umask 077; set -C; printf '%s\\n' "$got" > {leaf} ) || exit {GUARD_LEAF}
+'''
+
+
+def setup_head(gate_read, leaf):
+    """The opening of the setup script: permission, then the reservation, then loopback.
+
+    One source for that order, so the offline selfcheck asserts it on the same text the launch
+    runs: nothing may configure the namespace before the parent's `go` and the reserved port.
+    """
+    return (f'set -euo pipefail\nread -r permission <&{gate_read}\ntest "$permission" = go\n'
+            + reserved_guard(RESERVED_PROC, leaf) + 'ip link set lo up\n')
 
 
 def source_check(manifest):
@@ -723,7 +790,7 @@ def stop_owned(process, record=None, grace=STOP_GRACE, settle=STOP_SETTLE):
 
 def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, watchdog=None,
                     before_gate=None, verify=None, verify_timeout=15, case='pmp',
-                    stop_grace=STOP_GRACE, stop_settle=STOP_SETTLE, stop=None):
+                    stop_grace=STOP_GRACE, stop_settle=STOP_SETTLE, stop=None, reserved=None):
     process, pidfd, verify_write_extra = None, None, verify and verify[3]
     try:
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stdout, stderr=stderr,
@@ -761,6 +828,12 @@ def bounded_process(argv, env, stdout, stderr, seconds, pass_fds=(), gate=None, 
                 # Closed and no longer ours: a failing ruleset check must not re-close the number.
                 verify = (path, handle, None, None)
                 check_ruleset(path, case)
+                # The reservation the namespace recorded must still read back as exactly one port
+                # from the private leaf before the payload gets its final go: a missing, stale or
+                # wrong leaf is a refusal, never a warning.
+                if reserved is not None:
+                    require(private_bytes(reserved) == (RESERVED_PORT + '\n').encode(),
+                            'reserved ports not applied')
                 # Re-check the window after verification, immediately before the payload starts.
                 if before_gate is not None:
                     before_gate()
@@ -895,12 +968,45 @@ def payload_exit(facts):
     return facts['child_exit']
 
 
+def run_root(case):
+    """The one legal run root of a case family: the kept raw-state tree, never `target`.
+
+    `.artifacts` holds the original evidence, authorization state, scripts and review records of
+    a run, so it is kept; only a specific, already archived run may be deleted, and only with a
+    separate explicit approval. Only `target` may be deleted at any time, because it holds
+    reproducible compiler output. There is no fallback to the old roots and no override.
+    """
+    return ROOT / ('.artifacts/native-dht-fixture-qa' if case in ISOLATED
+                   else '.artifacts/native-mapping-fixture-qa')
+
+
+def build_cache():
+    """The one shared Cargo target directory of every Native case in this worktree.
+
+    Only reproducible compiler output belongs here. Build logs, launch/result/lifecycle
+    receipts, grants, manifests and scratch stay in the case's own private directory. The
+    cache may be deleted at any time; losing it only costs a rebuild.
+    """
+    parent = ROOT / 'target'
+    parent.mkdir(mode=0o700, exist_ok=True)
+    require(not parent.is_symlink() and stat.S_ISDIR(parent.stat().st_mode)
+            and parent.stat().st_uid == os.getuid()
+            and parent.resolve().is_relative_to(ROOT), 'build cache parent protection')
+    cache = parent / 'native-fixture-build'
+    cache.mkdir(mode=0o700, exist_ok=True)
+    # A red cache is refused as it is: never repaired, never widened, never removed.
+    require(not cache.is_symlink() and stat.S_ISDIR(cache.stat().st_mode)
+            and cache.stat().st_uid == os.getuid()
+            and stat.S_IMODE(cache.stat().st_mode) == 0o700
+            and cache.resolve().is_relative_to(ROOT), 'build cache protection')
+    return cache
+
+
 def run(args):
     os.umask(0o077)
     require(args.case in CASES, 'unknown case')
     directory = Path(args.directory).absolute()
-    expected = ROOT / ('target/native-dht-fixture-qa' if args.case in ISOLATED
-                       else 'target/native-mapping-fixture-qa')
+    expected = run_root(args.case)
     require(directory.resolve().is_relative_to(expected.resolve()) and directory.name == 'private', 'run directory')
     require(directory.is_dir() and not directory.is_symlink()
             and directory.stat().st_uid == os.getuid()
@@ -982,10 +1088,7 @@ def run(args):
     receipt_timing(receipt, grant, clock)
     clock_check(grant, clock)
     consume_grant(grant_registry(), sha(grant_raw))
-    build_dir = directory / 'build'
-    build_dir.mkdir(mode=0o700, exist_ok=True)
-    require(not build_dir.is_symlink() and build_dir.stat().st_uid == os.getuid()
-            and stat.S_IMODE(build_dir.stat().st_mode) == 0o700, 'private build target protection')
+    build_dir = build_cache()
     scratch = directory / 'scratch'
     scratch.mkdir(mode=0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
@@ -994,7 +1097,9 @@ def run(args):
                CARGO_TARGET_DIR=str(build_dir), MESH_NATIVE_SOURCE_SHA256=sha(manifest_raw),
                MESH_NATIVE_REVIEW_SHA256=sha(review_raw), MESH_NATIVE_AUTHORIZATION_SHA256=sha(grant_raw),
                MESH_NATIVE_AUTHORIZATION_JSON=grant_raw.decode())
-    argv = ['cargo', 'test', '-p', 'mesh-lab', '--lib', '--all-features', '--locked', '--offline',
+    # Dependencies come from the pre-warmed cache; --locked pins the lock file and Cargo still
+    # checks the sums. Registry time inside this window spends the same 45 s deadline.
+    argv = ['cargo', 'test', '-p', 'mesh-lab', '--lib', '--all-features', '--locked',
             '--no-run', '--message-format=json']
     remaining = min(grant['created_at'] + 45 - time.time(),
                     clock['monotonic'] + lead_seconds(grant, clock) + 45 - time.monotonic())
@@ -1073,10 +1178,7 @@ payload_status=$?
 nft list ruleset > /proc/self/fd/{post}
 exit "$payload_status"
 '''
-        setup = f'''set -euo pipefail
-read -r permission <&{gate_read}
-test "$permission" = go
-ip link set lo up
+        setup = f'''{setup_head(gate_read, directory / RESERVED_LEAF)}
 ip addr add 11.0.0.1/32 dev lo
 ip addr add 11.0.0.2/32 dev lo
 ip addr add 11.0.0.3/32 dev lo
@@ -1140,7 +1242,8 @@ test "$rules_ok" = go
                                            before_gate=lambda: clock_check(grant, clock, 40),
                                            verify=owned_verify,
                                            case=args.case, stop=stop, stop_grace=graceful,
-                                           stop_settle=settle)
+                                           stop_settle=settle,
+                                           reserved=directory / RESERVED_LEAF)
                 except subprocess.TimeoutExpired as error:
                     # Only a payload-phase deadline of the timeout case may be read as expected;
                     # every other expiry is raised outside this block and stays a failure.
@@ -1181,6 +1284,8 @@ test "$rules_ok" = go
                        'nftables_after_sha256': sha(post_path.read_bytes()),
                        'nftables_drop_counters': counters,
                        'nftables_dropped': dropped,
+                       # What the namespace itself recorded, read back here, never a constant.
+                       'reserved_ports': private_bytes(directory / RESERVED_LEAF).decode(),
                        'source_sha256': sha(manifest_raw), 'artifact_sha256': digest,
                        'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                        'remote_nat_delete_proven': False,
@@ -1592,6 +1697,59 @@ def selfcheck():
             if marker.exists():
                 raise RuntimeError('selfcheck clock jump')
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
+        # The namespace's own reserved-port guard: the same shell text the fixture setup runs, here
+        # against a temporary file and synthetic host anchors. This is our own metadata plus owned
+        # bash children only - no unshare, no host sysctl, no socket, no network - and it proves
+        # nothing about a private namespace: the anchor values below are made up on purpose.
+        own_user = os.stat('/proc/self/ns/user').st_ino
+        own_net = os.stat('/proc/self/ns/net').st_ino
+
+        def guard_run(proc, leaf, host_user, host_net):
+            shell_env = dict(clean_env)
+            shell_env.update(BEE_NATIVE_HOST_USERNS=str(host_user),
+                             BEE_NATIVE_HOST_NETNS=str(host_net))
+            return subprocess.run(['bash', '-c', reserved_guard(proc, leaf)], env=shell_env,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode
+
+        def guard_case(name, baseline, host_user=None, host_net=None, existing=None):
+            proc, leaf = base / f'{name}.proc', base / f'{name}.leaf'
+            proc.write_bytes(baseline)
+            if existing is not None:
+                leaf.write_bytes(existing)
+            code = guard_run(proc, leaf, own_user + 1 if host_user is None else host_user,
+                             own_net + 1 if host_net is None else host_net)
+            return code, proc, leaf
+
+        # An empty baseline is written, read back, and recorded as the exact bytes read.
+        code, proc, leaf = guard_case('guard-empty', b'')
+        require(code == 0 and proc.read_bytes() == b'47818\n' and leaf.read_bytes() == b'47818\n'
+                and stat.S_IMODE(leaf.stat().st_mode) == 0o600,
+                f'reserved guard refused an empty baseline: {code}')
+        # A namespace that already carries the reservation is idempotent, not an error.
+        code, proc, leaf = guard_case('guard-idempotent', b'47818\n')
+        require(code == 0 and proc.read_bytes() == b'47818\n' and leaf.read_bytes() == b'47818\n',
+                f'reserved guard was not idempotent: {code}')
+        # Any other baseline is refused on purpose: no parser, no union with someone else's set.
+        code, proc, leaf = guard_case('guard-foreign', b'47600\n')
+        require(code == GUARD_BASELINE and proc.read_bytes() == b'47600\n' and not leaf.exists(),
+                f'reserved guard accepted a foreign baseline: {code}')
+        # A leaf that already exists is never overwritten, so a stale artifact cannot pass.
+        code, proc, leaf = guard_case('guard-stale', b'', existing=b'47817\n')
+        require(code == GUARD_LEAF and leaf.read_bytes() == b'47817\n',
+                f'reserved guard overwrote an existing leaf: {code}')
+        # Our own namespace ids look exactly like host anchors here: refused, and nothing is written.
+        code, proc, leaf = guard_case('guard-same-host', b'', host_user=own_user)
+        require(code == GUARD_NO_ANCHOR and proc.read_bytes() == b'' and not leaf.exists(),
+                f'reserved guard ran with host anchors: {code}')
+        # The order is asserted on the text the launch uses: permission, then the one sysctl, then
+        # loopback. The paths here are placeholders and nothing is executed.
+        head = setup_head(7, Path('/tmp/selfcheck/reserved-ports.txt'))
+        require(head.index('test "$permission" = go') < head.index(RESERVED_PROC)
+                and head.rindex(RESERVED_PROC) < head.index('ip link set lo up')
+                and head.endswith('ip link set lo up\n')
+                and set(re.findall(r'/proc/sys/[a-z0-9_/]+', head)) == {RESERVED_PROC},
+                'the reserved guard is not the first thing after the gate')
         # Four offline paths of the verify barrier: release, silent exit, silent timeout, and a
         # ruleset that reads back wrong. No authorization and no network are involved.
         sample = 'table inet meshfixture {\n\tchain output {\n\t\ttype filter hook output priority 0; '
@@ -1603,17 +1761,28 @@ def selfcheck():
         child = ('import os,sys,time;mode=sys.argv[6];os.read(int(sys.argv[5]),3)\n'
                  'if mode=="missing": sys.exit(0)\n'
                  'if mode=="timeout": time.sleep(3)\n'
+                 'if mode=="short": os.write(int(sys.argv[3]),b"ready");sys.exit(0)\n'
+                 'if mode=="early-exit": sys.stderr.write("early-exit-marker");'
+                 'sys.stderr.flush();sys.exit(3)\n'
                  'data=open(sys.argv[2],"rb").read()\n'
                  'if mode=="invalid": data=b"not a ruleset"\n'
                  'if mode=="foreign": data=b"table inet other { " + data\n'
                  'if mode=="wider": data=data.replace(b"counter drop", '
                  'b"counter accept\\nip saddr 11.0.0.1 ip daddr 8.8.8.8 counter accept\\n'
                  'counter drop", 1)\n'
-                 'os.write(int(sys.argv[1]),data);os.write(int(sys.argv[3]),b"ready\\n");'
-                 'os.read(int(sys.argv[4]),3)')
+                 'os.write(int(sys.argv[1]),data);os.write(int(sys.argv[3]),b"ready\\n")\n'
+                 'if os.read(int(sys.argv[4]),3): open(sys.argv[7],"ab").write(b"go")')
+        # The `-c` program above is assembled from adjacent literals, so it is compiled here as
+        # well: a malformed join then fails the selfcheck before any child is spawned.
+        compile(child, '<selfcheck-child>', 'exec')
+        traces = {}
         for mode, expected in (('ok', None), ('missing', 'nftables dump not signalled'),
-                               ('timeout', 'nftables dump not signalled'), ('invalid', 'nftables'),
-                               ('foreign', 'nftables'), ('wider', 'nftables')):
+                               ('timeout', 'nftables dump not signalled'),
+                               ('short', 'nftables dump not signalled'),
+                               ('early-exit', 'nftables dump not signalled'),
+                               ('invalid', 'nftables table set'),
+                               ('foreign', 'nftables table set'),
+                               ('wider', 'nftables output rules')):
             ruleset = base / f'{mode}.ruleset'
             ruleset_fd = os.open(ruleset, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
             sandbox = base / f'{mode}.txt'
@@ -1622,20 +1791,25 @@ def selfcheck():
             gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
             verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
             try:
-                with open(os.devnull, 'wb') as output:
+                with open(os.devnull, 'wb') as output, tempfile.TemporaryFile() as errors:
                     try:
                         code = bounded_process(
                             [sys.executable, '-c', child, str(ruleset_fd), str(sandbox),
-                             str(ready_write), str(verify_read), str(gate_read), mode],
-                            clean_env, output, output, 10,
+                             str(ready_write), str(verify_read), str(gate_read), mode,
+                             str(base / f'{mode}.go')],
+                            clean_env, output, errors, 10,
                             pass_fds=(ruleset_fd, ready_write, verify_read, gate_read),
                             gate=gate_write,
                             verify=(ruleset, verify_write, ready_read, ready_write),
                             verify_timeout=0.3 if mode == 'timeout' else 15)
                     except RuntimeError as error:
-                        require(expected is not None and str(error).startswith(expected),
+                        traces[mode] = child_stderr(errors)
+                        if str(error) != expected:
+                            print(f'barrier {mode} child stderr:\n{traces[mode]}', file=sys.stderr)
+                        require(expected is not None and str(error) == expected,
                                 f'barrier {mode} rejected unexpectedly: {error}')
                     else:
+                        traces[mode] = child_stderr(errors)
                         require(expected is None and code == 0, f'barrier {mode} was accepted')
                 # Neither the gate, nor the verify write end, nor the release reader may survive
                 # the launch: a late payload would block on a writer that is already gone.
@@ -1646,8 +1820,63 @@ def selfcheck():
                     except OSError:
                         continue
                     raise AssertionError(f'barrier {mode} kept the {name} descriptor open')
+                # Only the released path reaches the final go; every refusal above closes the
+                # barrier and the payload sees EOF instead.
+                require((base / f'{mode}.go').exists() is (mode == 'ok'),
+                        f'barrier {mode} handed the payload its go')
             finally:
                 close_if_open(ruleset_fd, ready_write, gate_read, verify_read)
+
+        # The synthetic child's own stderr is captured, not discarded: the early exit leaves its
+        # marker while the two silent refusals leave nothing, so a chatty crash can never pass for
+        # a silent one and a real failure keeps the evidence it needs.
+        require(traces['early-exit'].strip() == 'early-exit-marker'
+                and not traces['missing'] and not traces['short'],
+                f'barrier child stderr evidence changed: {traces}')
+
+        # The backend leaf gates the payload: the harness reads back what the namespace recorded,
+        # and a wrong byte or a wrong mode is a refusal before the final go. Same sentinel child as
+        # above, so nothing here needs a namespace, a sysctl or a socket.
+        for name, content, leaf_mode, expected in (
+                ('reserved-ok', b'47818\n', 0o600, None),
+                ('reserved-value', b'47819\n', 0o600, 'reserved ports not applied'),
+                ('reserved-mode', b'47818\n', 0o644, 'private file protection')):
+            leaf = base / f'{name}.leaf'
+            leaf.write_bytes(content)
+            leaf.chmod(leaf_mode)
+            ruleset = base / f'{name}.ruleset'
+            ruleset_fd = os.open(ruleset, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            sandbox = base / f'{name}.sample'
+            sandbox.write_text(sample)
+            delivered = base / f'{name}.go'
+            ready_read, ready_write = os.pipe2(os.O_CLOEXEC)
+            gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
+            verify_read, verify_write = os.pipe2(os.O_CLOEXEC)
+            try:
+                with open(os.devnull, 'wb') as output, tempfile.TemporaryFile() as errors:
+                    try:
+                        code = bounded_process(
+                            [sys.executable, '-c', child, str(ruleset_fd), str(sandbox),
+                             str(ready_write), str(verify_read), str(gate_read), 'ok',
+                             str(delivered)],
+                            clean_env, output, errors, 10,
+                            pass_fds=(ruleset_fd, ready_write, verify_read, gate_read),
+                            gate=gate_write,
+                            verify=(ruleset, verify_write, ready_read, ready_write),
+                            reserved=leaf)
+                    except RuntimeError as error:
+                        details = child_stderr(errors)
+                        if str(error) != expected:
+                            print(f'{name} child stderr:\n{details}', file=sys.stderr)
+                        require(expected is not None and str(error) == expected,
+                                f'{name} was not refused before the payload: {error}')
+                    else:
+                        require(expected is None and code == 0, f'{name} was accepted')
+                require(delivered.exists() is (expected is None),
+                        f'{name} handed the payload its go')
+            finally:
+                close_if_open(ruleset_fd, ready_write, gate_read, verify_read)
+
         child = 'import pathlib,sys,time;pathlib.Path(sys.argv[1]).write_text("selfcheck");time.sleep(5)'
         clean_env['TMPDIR'] = str(scratch)
         with open(os.devnull, 'wb') as output:
@@ -1942,6 +2171,98 @@ def selfcheck():
                     require(str(error) == 'injected stop failure', 'stop failure was rewritten')
                 else:
                     raise AssertionError('failed stop was reported as success')
+
+    # Storage layout, offline and owned: two run roots in the kept raw-state tree (original
+    # evidence, authorization state, scripts, review records), one shared rebuildable compile
+    # cache. Pure paths plus one temporary directory of our own; no grant, no fixture, no
+    # network, no namespace, and the cache checks below only ever touch the directory tree this
+    # block created.
+    require(run_root('pmp') == ROOT / '.artifacts/native-mapping-fixture-qa'
+            and run_root('upnp') == run_root('pmp')
+            and run_root('dht') == ROOT / '.artifacts/native-dht-fixture-qa'
+            and run_root('chain') == run_root('dht'), 'run root families')
+    for case in ('pmp', 'dht'):
+        root = run_root(case)
+        require(root.is_relative_to(ROOT / '.artifacts')
+                and not root.is_relative_to(ROOT / 'target')
+                and root.name.endswith('-fixture-qa'), f'{case} run root left .artifacts')
+        # The containment run() applies: the old target/<fixture-qa> directory no longer
+        # resolves into a legal root, so it is refused without any compatibility path.
+        old = ROOT / 'target' / ('native-dht-fixture-qa' if case == 'dht'
+                                 else 'native-mapping-fixture-qa') / 'legacy/private'
+        require(not old.resolve().is_relative_to(root.resolve()),
+                'old target run directory was still accepted')
+    with tempfile.TemporaryDirectory() as layout:
+        holder = Path(layout)
+        repo = holder / 'repo'
+        repo.mkdir()
+        with patch.dict(globals(), {'ROOT': repo}):
+            cache = build_cache()
+            require(cache == repo / 'target/native-fixture-build'
+                    and stat.S_IMODE(cache.stat().st_mode) == 0o700
+                    and stat.S_IMODE((repo / 'target').stat().st_mode) == 0o700,
+                    'build cache layout')
+            # One worktree keeps one compile cache: a second call returns the same directory.
+            # The identity is bound right after the first call, so a helper that recreated the
+            # directory on every call could not compare two fresh stats of itself.
+            first = cache.stat()
+            again = build_cache()
+            require(again == cache and (again.stat().st_dev, again.stat().st_ino)
+                    == (first.st_dev, first.st_ino), 'build cache not reused')
+            # An existing target/ keeps its own mode; only a newly created one is 0700.
+            (repo / 'target').chmod(0o755)
+            require(build_cache() == cache
+                    and stat.S_IMODE((repo / 'target').stat().st_mode) == 0o755,
+                    'build cache rewrote the existing target mode')
+            cache.chmod(0o755)
+            try:
+                build_cache()
+            except RuntimeError as error:
+                require(str(error) == 'build cache protection', 'build cache mode error changed')
+            else:
+                raise AssertionError('wide build cache mode was accepted')
+            require(cache.is_dir() and stat.S_IMODE(cache.stat().st_mode) == 0o755,
+                    'refused build cache was repaired or removed')
+            cache.chmod(0o700)
+            elsewhere = holder / 'elsewhere'
+            elsewhere.mkdir()
+            # A symlinked leaf is refused and nothing is created through it.
+            cache.rmdir()
+            cache.symlink_to(elsewhere)
+            try:
+                build_cache()
+            except RuntimeError as error:
+                require(str(error) == 'build cache protection', 'symlinked cache error changed')
+            else:
+                raise AssertionError('symlinked build cache was accepted')
+            require(not any(elsewhere.iterdir()), 'build cache followed a symlinked leaf')
+            cache.unlink()
+            # The same for the parent: refused before the leaf is created, never followed.
+            (repo / 'target').rmdir()
+            (repo / 'target').symlink_to(elsewhere)
+            try:
+                build_cache()
+            except RuntimeError as error:
+                require(str(error) == 'build cache parent protection',
+                        'symlinked cache parent error changed')
+            else:
+                raise AssertionError('symlinked build cache parent was accepted')
+            require(not any(elsewhere.iterdir()), 'build cache followed a symlinked parent')
+            (repo / 'target').unlink()
+            (repo / 'target').mkdir()
+            # A foreign owner is the other first red of the same check.
+            own_uid = os.getuid()
+            with patch(__name__ + '.os.getuid', return_value=own_uid + 1):
+                try:
+                    build_cache()
+                except RuntimeError as error:
+                    require(str(error) == 'build cache parent protection',
+                            'cache owner error changed')
+                else:
+                    raise AssertionError('build cache with a foreign owner was accepted')
+                require(not (repo / 'target/native-fixture-build').exists(),
+                        'refused build cache left a leaf behind')
+            require(os.getuid() == own_uid, 'selfcheck uid mock outlived its block')
     print('selfcheck passed; no grant minted, no fixture or network executed')
 
 
@@ -1973,8 +2294,8 @@ if __name__ == '__main__':
         try:
             if '--directory' in sys.argv:
                 path = Path(sys.argv[sys.argv.index('--directory') + 1]).absolute()
-                roots = [ROOT / 'target/native-mapping-fixture-qa',
-                         ROOT / 'target/native-dht-fixture-qa']
+                # One case per family: the two run roots are the only ones that exist.
+                roots = [run_root('pmp'), run_root('dht')]
                 if (any(path.resolve().is_relative_to(r.resolve()) for r in roots)
                         and path.name == 'private' and not path.is_symlink()
                         and path.stat().st_uid == os.getuid()

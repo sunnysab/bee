@@ -1400,6 +1400,9 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         network,
         (wall, started),
     )?;
+    // The worker only loads the protected record and never creates it, so it has to exist before
+    // discovery starts; otherwise every cycle retries on a missing secret and never queries.
+    let _key = protected_key(&scratch, network)?;
     node.enable_discovery(
         crate::connectivity::discovery::Config {
             secret: scratch.record(),
@@ -1422,6 +1425,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
     let mut inflight = false;
     let mut responder_hits = 0;
     let mut get_peers_seen = 0;
+    let mut sequence = 0;
     while Instant::now() < limit {
         if TERM.load(Ordering::Relaxed) {
             // A stop that lands before the fixture measured an answerable query is not evidence of
@@ -1431,7 +1435,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         node.poll(wall, started.elapsed().as_millis() as u64)?;
         responder_hits = hits.load(Ordering::Relaxed);
         get_peers_seen = get_peers_hits.load(Ordering::Relaxed);
-        let sequence = node
+        sequence = node
             .discovery
             .as_ref()
             .and_then(|worker| worker.test_snapshot())
@@ -1443,6 +1447,13 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         thread::sleep(Duration::from_millis(5));
     }
     if !inflight {
+        // A prefix of its own: the strict summary line and the harness regex stay byte-identical.
+        eprintln!(
+            "native_isolated_dht_lifecycle_miss stop={} get_peers_seen={get_peers_seen} \
+             responder_hits={responder_hits} sequence={sequence} elapsed_ms={}",
+            mode.name(),
+            started.elapsed().as_millis() as u64
+        );
         return Err(Error::Invalid("NATIVE_DHT_FIXTURE_INFLIGHT"));
     }
     // Every free slot, held across the shutdown: only the worker's own release may free the eighth.
