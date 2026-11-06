@@ -1,5 +1,7 @@
 # Bee Mesh — 受控 E4 协议实验
 
+> **当前状态入口：** [正式文档索引](docs/README.md)、[当前协议](docs/protocol.md)、[中期审计](docs/audit/MIDTERM-AUDIT.md)、[功能与证据矩阵](docs/audit/FEATURE-MATRIX.md)。本页保留各阶段说明；其中“本轮”、测试数量与 PASS 均有各自历史源码范围，不代表最新 HEAD 已完整通过。M6 未完成、M7 原生聚合收益失败、Connectivity 整体 PARTIAL 的原结论保留。
+
 Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`](mesh_protocol_design_v0.1.md)。**这是实验实现，不是可上线的 VPN 或公网 Relay。** 没有复制候选组网客户端的代码；密码学使用现有库。
 
 ## 本轮范围
@@ -10,11 +12,11 @@ Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`]
 - UDP邻接默认Cookie先于签名/Noise，双方READY后发布Hop keys；显式loopback可信实验保留签名挑战；同时绑定 IPv4/IPv6、复用同一 Session；控制消息可先于 DATA Label 经预设路由投递。
 - 运行时限制输入/输出字节率、签名验证率、握手、路径、Session、重传、响应缓存及应用接收队列。
 
-正式实现补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。已运行的测试、实验原始输出和未覆盖场景见 [`docs/e4-results.md`](docs/e4-results.md)。
+本轮安全与 ABI 的导航入口是 [`docs/protocol.md`](docs/protocol.md)；具体字节补充规则见 [`docs/e4-abi.md`](docs/e4-abi.md)，包含草案尚未明确的字节布局、generation 与 READY 关联规则。已运行的历史测试、实验原始输出和未覆盖场景见 [`docs/e4-results.md`](docs/e4-results.md)。
 
 ## M8 管理平面
 
-M8 已完成开发与本地验收：独立管理员/能力、签名配置日志、持久反熵、普通/Guest per-cap 双栈IPAM、内建统计及可选OTel。见[交付结论与限制](docs/m8-closeout.md)和[最终Gate](docs/evidence/m8-final/gate.json)。这不改变项目的实验定位或 `public_deployment_allowed=false`；历史M6缺口、M7原生聚合收益失败仍保留，不宣称物理全网/生产部署通过。
+M8 的历史 Gate 绑定源码 `8fda4bcfda1c8b190d1c84dd3b19c88bd88ef521`，已完成其开发与本地验收范围：独立管理员/能力、签名配置日志、持久反熵、普通/Guest per-cap 双栈IPAM、内建统计及可选OTel。见[交付结论与限制](docs/m8-closeout.md)和[最终Gate](docs/evidence/m8-final/gate.json)；当前 HEAD 的重新验证另见[中期审计](docs/audit/MIDTERM-AUDIT.md)。这不改变项目的实验定位或 `public_deployment_allowed=false`；历史M6缺口、M7原生聚合收益失败仍保留，不宣称物理全网/生产部署通过。
 
 ## 构建与运行
 

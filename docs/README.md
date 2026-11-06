@@ -1,0 +1,21 @@
+# 项目文档索引
+
+本仓库是受控 Mesh 实验实现，不能据本地验收部署公网 Relay。当前源码状态与本轮实际执行结果统一见 [中期审计](audit/MIDTERM-AUDIT.md) 和 [功能追踪矩阵](audit/FEATURE-MATRIX.md)。历史阶段的 PASS 只约束其各自冻结源码与测试环境。
+
+| 需要了解什么 | 正式入口 |
+|---|---|
+| 当前线上格式、兼容性与安全不变量 | [协议索引](protocol.md) |
+| 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
+| Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
+| 构建、测试、专用 Harness 和环境限制 | [复验说明](audit/REPRODUCING.md) |
+| 删除计划、实际删除、恢复及剩余资产 | [清理报告](audit/CLEANUP-REPORT.md)、[机器清单](audit/cleanup-plan.json) |
+| 本轮机器可读结论 | [MIDTERM-GATE.json](audit/MIDTERM-GATE.json) |
+| 架构与安全决策 | [ADR 目录](adr/) |
+| M6 未完成范围 | [M6 closeout](m6-closeout.md) |
+| M7 原生收益失败及受控结果 | [M7 closeout](m7-closeout.md) |
+| M8 本地交付与限制 | [M8 closeout](m8-closeout.md) |
+| Connectivity 的局部交付和未闭合项 | [当前历史总 Gate](evidence/connectivity/final-gate.json)、[实施说明](connectivity-extension-implementation.md) |
+
+`evidence/` 保存原始 Gate、失败记录、抓包、源码与二进制摘要；不能为了缩小仓库删除唯一安全证据。`.artifacts/` 是本地私有原始材料与授权状态，不是缓存，也不作为对外文档。
+
+早期 `v02-progress.md`、`implementation-status.md`、`m4-readiness.md` 等保留独有决策与失败轨迹；它们不是当前项目状态表。现行承载是 UDP 或纯 TCP + 既有 Noise，历史 TLS 证据不代表当前代码仍有 Mesh TLS。
