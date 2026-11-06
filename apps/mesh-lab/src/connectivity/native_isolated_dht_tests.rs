@@ -1797,9 +1797,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             source: SOURCE,
             mapping: true,
             // The publisher admits the relayed dial as well, which is what the authorized
-            // relaxation of the mapping fixture allows; the revocation case returns before the
-            // peer stage, so it never asks for that role.
-            discovery: mode != ChainMode::RevokeCapability,
+            // relaxation of the mapping fixture allows; only the Full case reaches the peer
+            // stage, so every other mode returns before it ever asks for that role.
+            discovery: mode == ChainMode::Full,
             extra: vec![(Host::Work, MESH_B)],
             peer: Some(ids_b[0].public()),
         },
