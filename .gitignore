@@ -15,3 +15,7 @@ __pycache__/
 
 # Linked worktrees of this repository
 .worktrees/
+
+fuzz/
+docs/evidence/
+.agents/
