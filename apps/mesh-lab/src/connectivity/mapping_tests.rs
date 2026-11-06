@@ -574,7 +574,12 @@ pub(crate) fn injected_watch(
             }
         })
         .await
-        .expect("the real loopback kernel binding validates");
+        .unwrap_or_else(|error| {
+            panic!(
+                "the real loopback kernel binding validates: {error}; state={:?}",
+                *reader.borrow()
+            )
+        });
     });
     let revision = reader.borrow().revision;
     let (answer, watch) = watch::channel(MappingSnapshot {
