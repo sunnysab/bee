@@ -2527,12 +2527,52 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         if mode == ChainMode::MemberExpired {
-            let announces_before = announces.load(Ordering::Relaxed);
+            // One deadline for both waits: the lease has to run out first, then the published
+            // answer has to be withdrawn, and both belong to the same case window.
+            let expiry_deadline = Instant::now() + Duration::from_secs(20);
+            // The state drops the member at `at >= expires`, so the fixture waits on the real
+            // clock up to that boundary instead of assuming the second has already passed.
+            let mut clock_error: Option<Error> = None;
+            let mut observed_wall = 0;
+            // Refresh only while valid so the first expired poll cannot hide an announce.
+            let mut announces_before = announces.load(Ordering::Relaxed);
+            let expired = super::native_mapping_tests::drive(
+                &runtime,
+                &mut node,
+                started,
+                expiry_deadline,
+                |_node| match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                    Ok(since) => {
+                        observed_wall = since.as_secs();
+                        if observed_wall < member_expires {
+                            announces_before = announces.load(Ordering::Relaxed);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    // The closure cannot use `?`; hand the failure to the code below.
+                    Err(_) => {
+                        clock_error = Some(Error::Invalid("MAPPING_FIXTURE_CLOCK"));
+                        true
+                    }
+                },
+            );
+            if let Some(error) = clock_error {
+                return Err(error);
+            }
+            expired?;
+            // Self-check: the wait really sat on the boundary instead of leaving early.
+            debug_assert!(observed_wall >= member_expires);
+            eprintln!(
+                "native_isolated_chain stage=member-expiry-clock wall={observed_wall} \
+                 expires={member_expires}"
+            );
             let withdrawn = super::native_mapping_tests::drive(
                 &runtime,
                 &mut node,
                 started,
-                Instant::now() + Duration::from_secs(20),
+                expiry_deadline,
                 |node| node.port_mapping_observation().is_none(),
             );
             let mut cycle_at = Instant::now() - Duration::from_millis(500);
@@ -2578,7 +2618,6 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         if mode == ChainMode::MemberRemoved {
-            let announces_before = announces.load(Ordering::Relaxed);
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
             let removal = Op::signed(
                 &signer,
@@ -2605,6 +2644,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 node.poll(wall, started.elapsed().as_millis() as u64)?;
                 thread::sleep(Duration::from_millis(2));
             }
+            // Before the commit the removal is still pending, so a mapping then is legal; the
+            // fixture does not order the commit's poll, so only announces after head 10 are counted.
+            let announces_before = announces.load(Ordering::Relaxed);
             // The published answer must be withdrawn, and one more cycle must not announce again.
             let withdrawn = super::native_mapping_tests::drive(
                 &runtime,
