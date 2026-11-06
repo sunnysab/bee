@@ -9,3 +9,47 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: bash scripts/check.sh
+  features:
+    name: features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: connectivity
+            args: --features connectivity
+          - name: connectivity-dht
+            args: --features connectivity-dht
+          - name: connectivity-mapping
+            args: --features connectivity-mapping
+          - name: connectivity-dht+connectivity-mapping
+            args: --features connectivity-dht,connectivity-mapping
+          - name: connectivity-dht+isolated-kernel-fixture
+            args: --features connectivity-dht,isolated-kernel-fixture
+          - name: connectivity-dht+connectivity-mapping+isolated-kernel-fixture
+            args: --features connectivity-dht,connectivity-mapping,isolated-kernel-fixture
+          - name: all-features
+            args: --all-features
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # Compile-only: no authorized network or ignored test is ever run here.
+      - run: cargo check --workspace --all-targets --locked ${{ matrix.args }}
+      - run: cargo clippy --workspace --all-targets --locked ${{ matrix.args }} -- -D warnings
+  isolated-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - name: Test all features in an isolated loopback network
+        run: |
+          set -euo pipefail
+          unshare --user --map-root-user --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+              cargo test --workspace --all-features --locked --offline --no-fail-fast -- --test-threads=4
+          '

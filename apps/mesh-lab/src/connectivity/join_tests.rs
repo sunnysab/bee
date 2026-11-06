@@ -21,6 +21,11 @@ mod native_isolated_dht_tests;
 #[cfg(feature = "isolated-kernel-fixture")]
 #[path = "native_lookup_tests.rs"]
 mod native_lookup_tests;
+#[cfg(all(
+    target_os = "linux",
+    feature = "connectivity-mapping",
+    feature = "isolated-kernel-fixture"
+))]
 #[path = "native_mapping_tests.rs"]
 mod native_mapping_tests;
 #[cfg(feature = "isolated-kernel-fixture")]

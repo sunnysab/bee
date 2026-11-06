@@ -1437,11 +1437,7 @@ impl Discovery {
         true
     }
 
-    #[cfg(all(
-        test,
-        feature = "connectivity-mapping",
-        feature = "isolated-kernel-fixture"
-    ))]
+    #[cfg(all(test, feature = "isolated-kernel-fixture"))]
     pub(super) fn test_snapshot(&self) -> Option<(u64, Snapshot)> {
         let slot = self.results.try_lock().ok()?;
         Some((
