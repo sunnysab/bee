@@ -1330,6 +1330,170 @@ mod tests {
         assert_eq!(lab.nodes[0].session_count(), 0);
     }
     #[test]
+    fn an_initial_neighbor_request_lost_before_cookie_is_retransmitted() {
+        use mesh_core::control::{Payload, UDP_MAX};
+        let mut lab = Lab::with_relay_data(2, false);
+        lab.pump(0, 1000);
+        let relay = lab.nodes[0].id();
+        let endpoint = lab.nodes[1].id();
+        lab.nodes[0].mark_down(endpoint, WALL + 1, 1000);
+        lab.nodes[1].mark_down(relay, WALL + 1, 1000);
+        let mut bytes = [0; 4096];
+        for node in &mut lab.nodes {
+            node.pending.clear();
+            node.handshakes.clear();
+            while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+        }
+        let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
+        let (size, _) = lab.nodes[0].sockets[0].recv_from(&mut bytes).unwrap();
+        let frame = mesh_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX).unwrap();
+        assert!(
+            matches!(Payload::decode(frame.header.message_type, frame.payload).unwrap(),
+            Payload::Signal { id, step: 1, cookie, .. } if id == handshake && cookie == [0; 16])
+        );
+        // Drop only that initial request; the original bounded retry must recover without re-dialing.
+        lab.pump(1200, 2500);
+        assert!(
+            lab.nodes[1].neighbor_epoch(relay).is_some(),
+            "the first packet loss stalled NeighborAuth"
+        );
+        assert_eq!(
+            lab.nodes[1].neighbor_epoch(relay),
+            lab.nodes[0].neighbor_epoch(endpoint)
+        );
+    }
+
+    #[test]
+    fn neighbor_auth_recovers_when_any_one_handshake_datagram_is_lost() {
+        use mesh_core::control::{Payload, UDP_MAX};
+        for lost in [
+            "initial",
+            "cookie",
+            "cookie_request",
+            "signal2",
+            "signal3",
+            "ready_response",
+            "ready_confirmation",
+        ] {
+            let mut lab = Lab::with_relay_data(2, false);
+            lab.pump(0, 1000);
+            let relay = lab.nodes[0].id();
+            let endpoint = lab.nodes[1].id();
+            lab.nodes[0].mark_down(endpoint, WALL + 1, 1000);
+            lab.nodes[1].mark_down(relay, WALL + 1, 1000);
+            let mut bytes = [0; 4096];
+            for node in &mut lab.nodes {
+                node.pending.clear();
+                node.handshakes.clear();
+                while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+            }
+            lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
+            let mut dropped = false;
+            for _ in 0..32 {
+                let mut progress = false;
+                for index in 0..2 {
+                    let Ok((size, source)) = lab.nodes[index].sockets[0].recv_from(&mut bytes)
+                    else {
+                        continue;
+                    };
+                    progress = true;
+                    let stage = if mesh_wire::classify(&bytes[..size])
+                        == mesh_wire::FrameKind::Cookie
+                    {
+                        "cookie"
+                    } else {
+                        let frame =
+                            mesh_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX)
+                                .unwrap();
+                        match Payload::decode(frame.header.message_type, frame.payload).unwrap() {
+                            Payload::Signal {
+                                step: 1, cookie, ..
+                            } if cookie == [0; 16] => "initial",
+                            Payload::Signal { step: 1, .. } => "cookie_request",
+                            Payload::Signal { step: 2, .. } => "signal2",
+                            Payload::Signal { step: 3, .. } => "signal3",
+                            Payload::SessionReady { .. } if index == 1 => "ready_response",
+                            Payload::SessionReady { .. } => "ready_confirmation",
+                            _ => "other",
+                        }
+                    };
+                    if stage == lost && !dropped {
+                        dropped = true;
+                        continue;
+                    }
+                    if let Err(error) = lab.nodes[index].datagram_at_from(
+                        0,
+                        source,
+                        &mut bytes[..size],
+                        WALL + 1,
+                        1000,
+                        (true, Some(mesh_core::transport::TransportKind::Udp4)),
+                    ) {
+                        lab.nodes[index].record_drop(error);
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            assert!(dropped, "the requested loss stage was not reached: {lost}");
+            lab.pump(1200, 3500);
+            assert!(
+                lab.nodes[1].neighbor_epoch(relay).is_some(),
+                "lost {lost}: {:?}",
+                lab.nodes[1].stats
+            );
+            assert_eq!(
+                lab.nodes[1].neighbor_epoch(relay),
+                lab.nodes[0].neighbor_epoch(endpoint),
+                "lost {lost}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_neighbor_retries_require_the_exact_live_unsplit_context() {
+        for condition in ["expired", "split", "wrong_socket", "wrong_address"] {
+            let mut lab = Lab::with_relay_data(2, false);
+            lab.pump(0, 1000);
+            let relay = lab.nodes[0].id();
+            let endpoint = lab.nodes[1].id();
+            lab.nodes[0].mark_down(endpoint, WALL + 1, 1000);
+            lab.nodes[1].mark_down(relay, WALL + 1, 1000);
+            let mut bytes = [0; 4096];
+            for node in &mut lab.nodes {
+                node.pending.clear();
+                node.handshakes.clear();
+                while node.sockets[0].recv_from(&mut bytes).is_ok() {}
+            }
+            let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
+            lab.nodes[0].sockets[0].recv_from(&mut bytes).unwrap();
+            let node = &mut lab.nodes[1];
+            let context = node.handshakes.get_mut(&handshake).unwrap();
+            match condition {
+                "expired" => context.expires = 1200,
+                "split" => context.expected_epoch = Some([0x71; 16]),
+                "wrong_socket" => context.socket = 1,
+                "wrong_address" => context.address = Some("127.0.0.1:9".parse().unwrap()),
+                _ => unreachable!(),
+            }
+            let sent = node.stats.udp_sent_frames;
+            let retries = node.stats.retries;
+            node.maintain(WALL + 1, 1200).unwrap();
+            assert_eq!(node.stats.udp_sent_frames, sent, "{condition}");
+            assert_eq!(node.stats.retries, retries, "{condition}");
+            assert_eq!(
+                lab.nodes[0].sockets[0]
+                    .recv_from(&mut bytes)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
     fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint() {
         let mut lab = Lab::new(2);
         lab.pump(0, 1000);

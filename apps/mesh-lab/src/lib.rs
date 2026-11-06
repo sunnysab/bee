@@ -4947,7 +4947,27 @@ impl Node {
                     .neighbors
                     .get(&p.packet.next)
                     .and_then(|n| n.validated.get(&(p.packet.socket, p.packet.address)))
-                    .is_some_and(|t| *t > now);
+                    .is_some_and(|t| *t > now)
+                // A locally initiated NeighborAuth request must survive loss before Cookie proof.
+                || mesh_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
+                    .is_ok_and(|frame| {
+                        if frame.origin_public != &self.identity.public()
+                            || frame.recipient != &p.packet.next
+                        {
+                            return false;
+                        }
+                        let Ok(Payload::Signal {
+                            id, mode: Mode::NeighborAuth, step: 1, ..
+                        }) = Payload::decode(frame.header.message_type, frame.payload) else {
+                            return false;
+                        };
+                        self.handshakes.get(&id).is_some_and(|h| {
+                            h.initiator && h.mode == Mode::NeighborAuth
+                                && h.expected_epoch.is_none() && h.expires > now
+                                && h.peer == p.packet.next && h.socket == p.packet.socket
+                                && h.address == Some(p.packet.address)
+                        })
+                    });
             if valid {
                 let _ = self.transmit(&p.packet, now);
                 self.check_native()?;
