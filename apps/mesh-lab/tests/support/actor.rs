@@ -1,6 +1,7 @@
 //! Shared test-only real-process Actor; the library's cfg(test) callback may emit adversarial public CONTROL objects.
 #![cfg(target_os = "linux")]
 use mesh_core::{
+    NodeId,
     identity::Identity,
     membership::{Ticket, TicketClaims},
 };
@@ -55,6 +56,73 @@ pub(super) fn command_line(reader: &mut impl BufRead) -> Option<String> {
         "bounded actor command/output required"
     );
     Some(line)
+}
+pub(super) const TRACE_PREFIX: &str = "M5_TRACE ";
+// Leave room for libtest's test-name prefix inside the 4096-byte command-line limit.
+const TRACE_LINE_LIMIT: usize = 4000;
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+fn trace_line(snapshot: &Value) -> String {
+    let body = snapshot.to_string();
+    let body = if TRACE_PREFIX.len() + body.len() < TRACE_LINE_LIMIT {
+        body
+    } else {
+        json!({"role": snapshot["role"], "pid": snapshot["pid"],
+            "now_ms": snapshot["now_ms"], "wall_ms": snapshot["wall_ms"],
+            "error": "snapshot_over_budget", "truncated": true,
+            "totals": snapshot["totals"]})
+        .to_string()
+    };
+    format!("{TRACE_PREFIX}{body}")
+}
+fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
+    let resources = n.resources();
+    let graph = n.mesh_topology(wall, now).expect("M5 enrollment enabled");
+    let nodes: Vec<_> = graph
+        .nodes
+        .values()
+        .map(|view| {
+            json!({"id": hex(&view.id), "boot": hex(&view.boot),
+            "relay": view.relay, "data": view.data,
+            "neighbor_epoch": n.neighbor_epoch(view.id).map(|epoch| hex(&epoch))})
+        })
+        .collect();
+    let links: Vec<_> = graph
+        .links
+        .iter()
+        .map(|link| {
+            json!({"a": hex(&link.a), "b": hex(&link.b),
+            "transport": format!("{:?}", link.transport), "cost": link.cost})
+        })
+        .collect();
+    let paths: Vec<_> = n
+        .mesh_path_views(now)
+        .iter()
+        .map(|path| {
+            json!({"path": hex(&path.path), "peer": hex(&path.peer),
+            "next_hop": hex(&path.next_hop), "hop_epoch": hex(&path.hop_epoch),
+            "generation": path.generation, "expires_at": path.expires_at})
+        })
+        .collect();
+    json!({
+        "role": role, "pid": std::process::id(), "node_id": hex(&n.id()),
+        "now_ms": now,
+        "wall_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+        "session_epoch": n.session_epoch(peer).map(|epoch| hex(&epoch)),
+        "controller": n.mesh_controller_resources().map(|c| json!({
+            "targets": c.targets, "managed_paths": c.managed_paths,
+            "ready_paths": c.ready_paths, "flows": c.flows})),
+        "resources": {"handshakes": resources.handshakes, "pending": resources.pending,
+            "hop_epochs": resources.hop_epochs, "neighbors": resources.neighbors,
+            "responses": resources.responses, "sessions": resources.sessions},
+        "stats": {"control_errors": n.stats.control_errors, "retries": n.stats.retries,
+            "drop_reasons": n.stats.drop_reasons, "cookies_validated": n.stats.cookies_validated,
+            "cookie_retries_sent": n.stats.cookie_retries_sent},
+        "truncated": false,
+        "totals": {"nodes": nodes.len(), "links": links.len(), "paths": paths.len()},
+        "nodes": nodes, "links": links, "paths": paths,
+    })
 }
 pub(super) fn create_cross_host_fixture(dir: &Path) -> Identity {
     use std::os::unix::fs::DirBuilderExt;
@@ -225,6 +293,8 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
             let _ = tx.send("stop\n".into());
         }
     });
+    let diagnostics = std::env::var("MESH_M5_NAT_DIAGNOSTICS").as_deref() == Ok("1");
+    let mut next_trace = 0u64;
     let mut send = false;
     let mut await_epoch = None;
     let mut attempt = None;
@@ -235,6 +305,11 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
     while start.elapsed() < Duration::from_secs(if physical { 1200 } else { 240 }) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
+        if diagnostics && now >= next_trace {
+            next_trace = now + 500;
+            println!("{}", trace_line(&snapshot(&n, &role, peer, wall(), now)));
+            std::io::stdout().flush().unwrap();
+        }
         while let Ok(cmd) = rx.try_recv() {
             match cmd.trim() {
                 "send" => send = true,
@@ -342,4 +417,119 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!("owned process deadline exceeded");
+}
+
+#[test]
+fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
+    use std::os::unix::fs::DirBuilderExt;
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "bee-m5-snapshot-{}-{}",
+        std::process::id(),
+        hex(&mesh_core::random::<8>().unwrap())
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let directory = Temp(directory);
+    let authority = Identity::generate().unwrap();
+    let identity = Identity::generate().unwrap();
+    let now = wall();
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: mesh_core::identity::network_id(&authority.public()),
+            subject: identity.public(),
+            revision: 1,
+            not_before: now,
+            expires: now + 3600,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )
+    .unwrap();
+    let mut node = Node::bind_member(
+        identity,
+        Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: directory.0.join("self.sequence"),
+        },
+        &["127.0.0.1:0".parse().unwrap()],
+        NetScope::LoopbackLab,
+        Limits::default(),
+        now,
+        0,
+    )
+    .unwrap();
+    node.poll(now, 0).unwrap();
+    let mut value = snapshot(&node, "b", node.id(), now, 0);
+    let keys: std::collections::BTreeSet<_> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "role",
+            "pid",
+            "node_id",
+            "now_ms",
+            "wall_ms",
+            "session_epoch",
+            "controller",
+            "resources",
+            "stats",
+            "nodes",
+            "links",
+            "paths",
+            "truncated",
+            "totals"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(value["stats"].as_object().unwrap().len(), 5);
+    assert_eq!(value["resources"].as_object().unwrap().len(), 6);
+    assert!(value["wall_ms"].as_u64().unwrap() >= now * 1000);
+    assert_eq!(value["node_id"], hex(&node.id()));
+    // The real fixture has four nodes, four links, and two active paths.
+    value["nodes"] = json!(vec![value["nodes"][0].clone(); 4]);
+    value["links"] = json!(vec![
+        json!({"a": "aa".repeat(32), "b": "bb".repeat(32),
+        "transport": "Udp4", "cost": 1});
+        4
+    ]);
+    value["paths"] = json!(vec![
+        json!({"path": "ab".repeat(16), "peer": "aa".repeat(32),
+        "next_hop": "bb".repeat(32), "hop_epoch": "cd".repeat(16),
+        "generation": 1, "expires_at": 240_000});
+        2
+    ]);
+    let line = trace_line(&value);
+    assert!(line.len() < TRACE_LINE_LIMIT);
+    let decoded: Value = serde_json::from_str(line.strip_prefix(TRACE_PREFIX).unwrap()).unwrap();
+    assert_eq!(decoded["truncated"], false);
+    assert_eq!(decoded["nodes"].as_array().unwrap().len(), 4);
+    assert_eq!(decoded["paths"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn diagnostics_snapshot_overflow_is_explicit_and_bounded() {
+    let line = trace_line(&json!({"role": "b", "pid": 1, "now_ms": 0, "wall_ms": 0,
+        "nodes": vec!["ab".repeat(32); 200], "totals": {"nodes": 200, "links": 0, "paths": 0}}));
+    assert!(line.len() < TRACE_LINE_LIMIT);
+    let value: Value = serde_json::from_str(line.strip_prefix(TRACE_PREFIX).unwrap()).unwrap();
+    assert_eq!(value["error"], "snapshot_over_budget");
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["totals"]["nodes"], 200);
 }

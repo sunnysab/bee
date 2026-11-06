@@ -7,7 +7,7 @@ use mesh_core::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufReader, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -53,18 +53,22 @@ impl Actor {
         let mut child = cmd.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(16);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            while let Some(line) = command_line(&mut reader) {
-                if let Some((_, text)) = line.split_once("M5_ACTOR ") {
-                    let value = serde_json::from_str(text).unwrap();
-                    if tx.send(value).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
+        std::thread::spawn(move || Self::relay(BufReader::new(stdout), tx));
         Self { child, lines: rx }
+    }
+    // One reader per child: events go to the bounded channel, test-only traces bypass it.
+    fn relay(mut reader: impl BufRead, tx: mpsc::SyncSender<Value>) {
+        while let Some(line) = command_line(&mut reader) {
+            if let Some((_, text)) = line.split_once("M5_ACTOR ") {
+                let value = serde_json::from_str(text).unwrap();
+                if tx.send(value).is_err() {
+                    break;
+                }
+            } else if let Some((_, text)) = line.split_once(actor::TRACE_PREFIX) {
+                // Trace output must not fill a Relay's unread event channel.
+                eprint!("{}{text}", actor::TRACE_PREFIX);
+            }
+        }
     }
     fn spawn_nat(
         dir: &Path,
@@ -94,6 +98,7 @@ impl Actor {
             .env("MESH_DURABLE_DIR", dir)
             .env("MESH_DURABLE_BIND", bind)
             .env("MESH_M5_PRIVATE_CELL", "1")
+            .env("MESH_M5_NAT_DIAGNOSTICS", "1")
             .env("MESH_M5_BOOTSTRAPS", serde_json::to_string(seeds).unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -281,6 +286,23 @@ fn surviving_sender_recovers_automatically_when_the_receiver_reexecutes_on_its_k
         "surviving_sender":true,"manual_mark_down":false,"manual_neighbor_or_path_calls":false,"recovery_ms":recovery.elapsed().as_millis(),
         "old_pid":ready["pid"],"new_pid":restarted["pid"],"epoch_changed":true,"scope":"loopback UDP processes, not NAT/relay/physical Gate"})
     );
+}
+
+#[test]
+fn diagnostic_trace_lines_never_occupy_the_bounded_event_channel() {
+    let mut input = String::new();
+    for index in 0..20 {
+        // The first line may follow libtest's unterminated test-name prefix.
+        input.push_str(&format!("test actor ... M5_TRACE {{\"index\":{index}}}\n"));
+    }
+    input.push_str("M5_ACTOR {\"event\":\"sent\"}\n");
+    let (tx, rx) = mpsc::sync_channel(16);
+    let relay = std::thread::spawn(move || Actor::relay(std::io::Cursor::new(input), tx));
+    let received = rx.recv_timeout(Duration::from_secs(2));
+    drop(rx);
+    relay.join().unwrap();
+    let value = received.expect("trace lines must not fill the 16-slot event channel");
+    assert_eq!(value["event"], "sent");
 }
 
 fn tool(program: &str, args: &[&str]) -> String {
