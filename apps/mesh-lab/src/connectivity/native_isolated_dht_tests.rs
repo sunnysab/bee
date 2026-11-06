@@ -1905,13 +1905,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             })
         }),
     };
-    // A six second lease would expire during one thirteen second lookup, closing the announce
-    // gate before it ever runs, so this fixture grants a full minute.
     // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
-    // only an unreachable one lets the granted four seconds actually run out.
+    // only an unreachable one lets the granted four seconds actually run out. Every mode's service
+    // lifetime therefore covers the whole case; the expiry case joins the gateway itself below, so a
+    // second-wide clock boundary is never what decides when the fault exists.
     let (service, granted) = match mode {
-        // A live gateway renews the lease, so only an unreachable one lets it run out.
-        ChainMode::MappingExpiry => (wall + 6, 4),
+        // The service lifetime is only a backstop here; the case joins this gateway on purpose.
+        ChainMode::MappingExpiry => (wall + 60, 4),
         // A short lease makes the client ask again soon enough to see the changed answer.
         ChainMode::GatewayChange => (wall + 60, 4),
         _ => (wall + 60, 60),
@@ -1922,8 +1922,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
 
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    // Twelve seconds still expires inside the case but leaves the real PUT setup a real margin.
     let member_expires = if mode == ChainMode::MemberExpired {
-        wall + 6
+        wall + 12
     } else {
         wall + 60
     };
@@ -2802,6 +2803,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if mode == ChainMode::MappingExpiry {
             let announces_before = announces.load(Ordering::Relaxed);
+            // The fault is a gateway that stops answering, applied before the wait, so the granted
+            // four seconds expire inside it instead of racing a natural renewal.
+            gateway.join()?;
+            eprintln!("native_isolated_chain stage=mapping-expiry-fault gateway_joined=true");
             let expiry_deadline = Instant::now() + Duration::from_secs(20);
             let walked = super::native_mapping_tests::drive(
                 &runtime,
