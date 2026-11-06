@@ -45,12 +45,24 @@ fn core_error(error: mesh_core::Error) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, error)
 }
 
+/// One consumed datagram. The rejected variant keeps the consumed-but-unpaid case apart from a
+/// plain socket error, so only the caller whose capability the budget refused retires anything.
+enum Received {
+    /// Charged once at the real datagram length; `source` is decoded when the address fits.
+    Charged {
+        read: usize,
+        source: Option<SocketAddrV4>,
+    },
+    /// The packet is already consumed; the shared budget refused this one attempt.
+    Rejected(mesh_core::Error),
+}
+
 // The outer adapter must establish HostPermit, FD, member, binding and peer authority first.
 fn receive(
     permit: &mesh_core::native::NativePermit,
     socket: &UdpSocket,
     bytes: &mut [u8],
-) -> io::Result<(usize, Option<SocketAddrV4>)> {
+) -> io::Result<Received> {
     permit.check().map_err(core_error)?;
     // SAFETY: zero initializes writable sockaddr_in storage for recvfrom.
     let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -70,10 +82,9 @@ fn receive(
         return Err(io::Error::last_os_error());
     }
     let read = read as usize;
+    // Exactly one charge per consumed datagram, at the length the kernel reported.
     if let Err(error) = permit.charge_datagram(read) {
-        // The packet is already consumed; terminate instead of accepting uncharged retries.
-        permit.close();
-        return Err(core_error(error));
+        return Ok(Received::Rejected(error));
     }
     let source = (length as usize == std::mem::size_of_val(&address)
         && address.sin_family == libc::AF_INET as libc::sa_family_t)
@@ -83,7 +94,36 @@ fn receive(
                 u16::from_be(address.sin_port),
             )
         });
-    Ok((read, source))
+    Ok(Received::Charged { read, source })
+}
+// Quota exhaustion is local to an I/O owner; other capability failures remain shared revocations.
+fn reject_budget(
+    permit: &mesh_core::native::NativePermit,
+    failed: &AtomicBool,
+    error: mesh_core::Error,
+) -> io::Error {
+    if matches!(&error, mesh_core::Error::Invalid("NATIVE_RATE_LIMIT")) {
+        failed.store(true, Ordering::Release);
+    } else {
+        permit.close();
+    }
+    core_error(error)
+}
+
+// Callers serialize this socket's failure marker and I/O under the factory state lock.
+fn receive_scoped(
+    permit: &mesh_core::native::NativePermit,
+    socket: &UdpSocket,
+    failed: &AtomicBool,
+    bytes: &mut [u8],
+) -> io::Result<(usize, Option<SocketAddrV4>)> {
+    if failed.load(Ordering::Acquire) {
+        return Err(deny("NATIVE_MAPPING_SOCKET_EXHAUSTED"));
+    }
+    match receive(permit, socket, bytes)? {
+        Received::Charged { read, source } => Ok((read, source)),
+        Received::Rejected(error) => Err(reject_budget(permit, failed, error)),
+    }
 }
 fn checked_request(protocol: Protocol, bytes: &[u8]) -> io::Result<Request> {
     match protocol {
@@ -940,10 +980,14 @@ struct HttpStream {
     stream: tokio::net::TcpStream,
     target: SocketAddr,
     identity: StreamIdentity,
+    failed: AtomicBool,
 }
 
 impl HttpStream {
     fn boundary(&self) -> io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(deny("NATIVE_MAPPING_SOCKET_EXHAUSTED"));
+        }
         self.inner.http_boundary(
             self.stream.as_raw_fd(),
             self.stream.local_addr()?,
@@ -981,14 +1025,16 @@ impl AsyncRead for HttpStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            std::task::ready!(this.stream.poll_read_ready(cx))?;
             this.check()?;
+            std::task::ready!(this.stream.poll_read_ready(cx))?;
             match this.stream.try_read(buffer.initialize_unfilled()) {
                 Ok(read) => {
                     if let Err(error) = this.inner.permit.core().charge_bytes(read) {
-                        // The bytes are already consumed; terminate instead of retrying uncharged.
-                        this.inner.permit.close();
-                        return Poll::Ready(Err(core_error(error)));
+                        return Poll::Ready(Err(reject_budget(
+                            this.inner.permit.core(),
+                            &this.failed,
+                            error,
+                        )));
                     }
                     buffer.advance(read);
                     return Poll::Ready(Ok(()));
@@ -1012,8 +1058,8 @@ impl AsyncWrite for HttpStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         loop {
-            std::task::ready!(this.stream.poll_write_ready(cx))?;
             this.check()?;
+            std::task::ready!(this.stream.poll_write_ready(cx))?;
             // Reserve the whole attempt before the single nonblocking syscall; the shared lock is
             // held across it, so nothing inside this closure may re-enter the permit.
             let result = this
@@ -1028,15 +1074,22 @@ impl AsyncWrite for HttpStream {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Ok(Err(error)) => return Poll::Ready(Err(error)),
                 Err(error) => {
-                    this.inner.permit.close();
-                    return Poll::Ready(Err(core_error(error)));
+                    return Poll::Ready(Err(reject_budget(
+                        this.inner.permit.core(),
+                        &this.failed,
+                        error,
+                    )));
                 }
             }
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+        if self.failed.load(Ordering::Acquire) {
+            Poll::Ready(Err(deny("NATIVE_MAPPING_SOCKET_EXHAUSTED")))
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1258,6 +1311,8 @@ struct Datagram {
     purpose: Purpose,
     cleanup_scope: Option<u64>,
     context: Token,
+    /// A consumed rate-limit rejection retires this control socket, not the shared capability.
+    failed: AtomicBool,
     phase: Mutex<Phase>,
 }
 impl fmt::Debug for Datagram {
@@ -1388,6 +1443,7 @@ impl controlled::Factory for Factory {
             purpose,
             cleanup_scope: scope,
             context,
+            failed: AtomicBool::new(false),
             phase: Mutex::new(Phase::Idle),
         }))
     }
@@ -1602,6 +1658,7 @@ impl controlled::Factory for Factory {
                     stream,
                     target,
                     identity,
+                    failed: AtomicBool::new(false),
                 };
                 let bytes = http_with_io(
                     &mut stream,
@@ -1898,6 +1955,13 @@ impl Factory {
     }
 }
 impl Datagram {
+    /// A rejected control socket cannot overtake another operation's retirement while locked.
+    fn retired(&self) -> io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(deny("NATIVE_MAPPING_SOCKET_EXHAUSTED"));
+        }
+        Ok(())
+    }
     fn current(&self, state: &mut State, connected: bool) -> io::Result<()> {
         self.inner
             .socket(self.socket.get_ref(), self.protocol, connected)?;
@@ -1914,6 +1978,7 @@ impl Datagram {
     }
     fn deadline(&self) -> io::Result<tokio::time::Instant> {
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, self.protocol != Protocol::UpnpSsdp)?;
         let now = Instant::now();
         let duration = if self.purpose == Purpose::Live {
@@ -1938,6 +2003,7 @@ impl Datagram {
     }
     fn try_send(&self, bytes: &[u8]) -> io::Result<usize> {
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, true)?;
         let mut phase = self
             .phase
@@ -2092,6 +2158,7 @@ impl Datagram {
             .check_mapping_target(MappingProtocol::Upnp, Transport::Udp, target)
             .map_err(core_error)?;
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, false)?;
         let sent = self
             .inner
@@ -2111,8 +2178,14 @@ impl Datagram {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, false)?;
-        let (read, source) = receive(self.inner.permit.core(), self.socket.get_ref(), bytes)?;
+        let (read, source) = receive_scoped(
+            self.inner.permit.core(),
+            self.socket.get_ref(),
+            &self.failed,
+            bytes,
+        )?;
         let source = source.ok_or_else(|| deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"))?;
         if read > bytes.len() || *source.ip() != self.inner.binding.gateway_addr {
             return Err(deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"));
@@ -2121,6 +2194,7 @@ impl Datagram {
     }
     fn try_recv(&self, bytes: &mut [u8]) -> io::Result<usize> {
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, true)?;
         if self.purpose != Purpose::Live {
             return Err(io::ErrorKind::Unsupported.into());
@@ -2132,7 +2206,12 @@ impl Datagram {
         if matches!(*phase, Phase::Idle) {
             return Err(deny("NATIVE_MAPPING_NO_REQUEST"));
         }
-        let (read, source) = receive(self.inner.permit.core(), self.socket.get_ref(), bytes)?;
+        let (read, source) = receive_scoped(
+            self.inner.permit.core(),
+            self.socket.get_ref(),
+            &self.failed,
+            bytes,
+        )?;
         if read > bytes.len() || source.map(SocketAddr::V4) != Some(self.inner.target()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2231,11 +2310,13 @@ impl controlled::Datagram for Datagram {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         let mut state = self.inner.state()?;
+        self.retired()?;
         self.current(&mut state, false)?;
         self.socket.get_ref().local_addr()
     }
     fn connect(&self, target: SocketAddr) -> io::Result<()> {
         let mut state = self.inner.state()?;
+        self.retired()?;
         if self.protocol == Protocol::UpnpSsdp {
             // The search must stay unconnected: the group address is not the reply source.
             self.inner
@@ -2385,21 +2466,23 @@ mod tests {
             budget.charge_datagram(0).unwrap();
         }
         let (receiver, sender) = local_pair();
+        let failed = AtomicBool::new(false);
         let size = if control_exhausted { 1 } else { 64 };
         sender.send(&vec![7; size]).unwrap();
         sender.send(&[9]).unwrap();
         let mut buffer = [0; 8];
-        assert!(receive(&budget, &receiver, &mut buffer).is_err());
+        assert!(receive_scoped(&budget, &receiver, &failed, &mut buffer).is_err());
         assert!(
-            budget.check().is_err(),
-            "consumed over-budget receive must close the shared capability"
+            budget.check().is_ok(),
+            "a rate limit is not a shared revocation"
         );
-        assert!(budget.acquire_connection().is_err());
-        assert!(receive(&budget, &receiver, &mut buffer).is_err());
+        assert!(budget.acquire_connection().is_ok());
+        assert!(failed.load(Ordering::Acquire));
+        assert!(receive_scoped(&budget, &receiver, &failed, &mut buffer).is_err());
         assert_eq!(receiver.recv(&mut buffer).unwrap(), 1);
         assert_eq!(
             buffer[0], 9,
-            "closed capability must leave the next packet queued"
+            "the retired socket must leave the next packet queued"
         );
     }
 
@@ -2414,19 +2497,94 @@ mod tests {
     }
 
     #[test]
+    fn a_connected_reply_after_shared_budget_exhaustion_keeps_other_io_alive() {
+        let budget = metadata_budget(32, 2);
+        budget.charge_datagram(16).unwrap();
+        budget.charge_datagram(16).unwrap();
+        let (receiver, sender) = local_pair();
+        receiver.connect(sender.local_addr().unwrap()).unwrap();
+        sender.send(&[7]).unwrap();
+        let failed = AtomicBool::new(false);
+        assert!(receive_scoped(&budget, &receiver, &failed, &mut [0; 8]).is_err());
+        assert!(failed.load(Ordering::Acquire));
+        assert!(
+            budget.check().is_ok(),
+            "a shared rate limit must not become a shared revocation"
+        );
+    }
+
+    #[test]
+    fn ssdp_oversized_reply_isolation_keeps_the_shared_permit() {
+        assert_over_budget_closes(false);
+    }
+
+    #[test]
+    fn ssdp_control_exhausted_reply_isolation_keeps_the_shared_permit() {
+        assert_over_budget_closes(true);
+    }
+
+    /// A plain receive failure is not a budget rejection: the socket stays unmarked and the shared
+    /// permit keeps its bytes, control and connections.
+    #[test]
+    fn ssdp_receive_io_error_is_not_a_budget_rejection() {
+        let budget = metadata_budget(32, 2);
+        let (receiver, _sender) = local_pair();
+        let failed = AtomicBool::new(false);
+        let mut buffer = [0; 8];
+        let error = receive_scoped(&budget, &receiver, &failed, &mut buffer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!failed.load(Ordering::Acquire));
+        assert!(budget.check().is_ok());
+        assert!(budget.acquire_connection().is_ok());
+    }
+
+    #[test]
     fn received_length_and_control_are_charged_as_one_budget_attempt() {
         let budget = metadata_budget(32, 2);
         let (receiver, sender) = local_pair();
+        let failed = AtomicBool::new(false);
         sender.send(&[7; 8]).unwrap();
-        let (read, source) = receive(&budget, &receiver, &mut [0; 16]).unwrap();
+        let mut buffer = [0; 16];
+        let (read, source) = receive_scoped(&budget, &receiver, &failed, &mut buffer).unwrap();
         assert_eq!(read, 8);
         assert_eq!(
             source.map(SocketAddr::V4),
             Some(sender.local_addr().unwrap())
         );
+        assert!(!failed.load(Ordering::Acquire));
         assert!(budget.charge_datagram(25).is_err());
         budget.charge_datagram(24).unwrap();
         assert!(budget.charge_datagram(0).is_err());
+    }
+
+    #[test]
+    fn http_budget_rejections_retire_only_the_stream_owner() {
+        for writing in [false, true] {
+            let budget = metadata_budget(32, 2);
+            let failed = AtomicBool::new(false);
+            let error = if writing {
+                budget
+                    .with_write_budget(33, || -> io::Result<usize> {
+                        panic!("no write may run without its budget reservation")
+                    })
+                    .unwrap_err()
+            } else {
+                budget.charge_bytes(33).unwrap_err()
+            };
+            let _ = reject_budget(&budget, &failed, error);
+            assert!(failed.load(Ordering::Acquire));
+            assert!(budget.check().is_ok());
+            assert!(budget.acquire_connection().is_ok());
+        }
+    }
+
+    #[test]
+    fn non_rate_budget_errors_keep_shared_revocation() {
+        let budget = metadata_budget(32, 2);
+        let failed = AtomicBool::new(false);
+        let _ = reject_budget(&budget, &failed, mesh_core::Error::Invalid("NATIVE_CLOSED"));
+        assert!(budget.check().is_err());
+        assert!(budget.acquire_connection().is_err());
     }
 
     #[test]
