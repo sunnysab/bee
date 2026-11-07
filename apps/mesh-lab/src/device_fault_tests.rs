@@ -316,7 +316,9 @@ fn evidence(
 fn emit(mut evidence: Value, start: Instant) {
     assert!(
         start.elapsed().as_secs_f64() < 5.0,
-        "case exceeded five-second budget"
+        "case exceeded five-second budget: elapsed_ms={} phases={}",
+        start.elapsed().as_millis(),
+        evidence.get("timing_ms").unwrap_or(&Value::Null)
     );
     evidence["cleanup"]["observer_and_spy_dropped"] = json!(true);
     evidence["cleanup"]["hop_keys_reclaimed"] = json!(true);
@@ -751,16 +753,20 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
 fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     let start = Instant::now();
     let mut lab = autonomy::tests::Lab::with_relay_data(3, false);
+    let lab_ms = start.elapsed().as_millis();
     let a = lab.nodes[1].id();
     let b = lab.nodes[2].id();
     lab.nodes[1].connect_mesh(b).unwrap();
     lab.nodes[2].connect_mesh(a).unwrap();
+    let connect_ms = start.elapsed().as_millis();
     // Stop protocol setup at the required READY state, not after unrelated gossip churn.
+    let mut poll_calls = 0;
     let mut ready_at = None;
     for now in (0..=10_000).step_by(200) {
         for _ in 0..4 {
             for node in &mut lab.nodes {
                 node.poll(1000 + now / 1000, now).unwrap();
+                poll_calls += 1;
             }
         }
         if lab.nodes[1].mesh_paths(b, now).len() == 2
@@ -779,6 +785,7 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         ready_at.is_some(),
         "real managed primary/standby setup must converge"
     );
+    let ready_ms = start.elapsed().as_millis();
     let publics = [
         lab.nodes[0].identity.public(),
         lab.nodes[2].identity.public(),
@@ -800,7 +807,8 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     pending_refresh(node, paths[0], 1010, 10_000);
     let before = snapshot(node);
     let descriptors = fds(node);
-    let record = synthetic(node, &publics, |node, state| {
+    let before_fault_ms = start.elapsed().as_millis();
+    let mut record = synthetic(node, &publics, |node, state| {
         assert!(before["controller"]["managed_paths"].as_u64().unwrap() >= 2);
         let first_route = node.paths.route(paths[0], 10).unwrap();
         let second_route = node.paths.route(paths[1], 10).unwrap();
@@ -918,6 +926,10 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         record["before"]["ready_at_ms"] = json!(ready_at.unwrap());
         record
     });
+    let fault_done_ms = start.elapsed().as_millis();
     drop(lab);
+    record["timing_ms"] = json!({"lab": lab_ms, "connect": connect_ms, "ready": ready_ms,
+        "before_fault": before_fault_ms, "fault_done": fault_done_ms,
+        "cleanup_done": start.elapsed().as_millis(), "poll_calls": poll_calls});
     emit(record, start);
 }
