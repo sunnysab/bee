@@ -1,6 +1,6 @@
 # Bee Mesh — 受控 E4 协议实验
 
-> **当前状态入口：** [正式文档索引](docs/README.md)、[当前协议](docs/protocol.md)、[中期审计](docs/audit/MIDTERM-AUDIT.md)、[功能与证据矩阵](docs/audit/FEATURE-MATRIX.md)。本页保留各阶段说明；其中“本轮”、测试数量与 PASS 均有各自历史源码范围，不代表最新 HEAD 已完整通过。M6 未完成、M7 原生聚合收益失败、Connectivity 整体 PARTIAL 的原结论保留。
+> **当前状态入口：** [正式文档索引](docs/README.md)、[当前协议](docs/protocol.md)、[中期审计](docs/audit/MIDTERM-AUDIT.md)、[审计后跟进](docs/audit/FOLLOWUP.md)、[功能与证据矩阵](docs/audit/FEATURE-MATRIX.md)。本页保留各阶段说明；其中“本轮”、测试数量与 PASS 均有各自历史源码范围，不代表最新 HEAD 已完整通过。M6 未完成、M7 原生聚合收益失败、Connectivity 整体 PARTIAL 的原结论保留。
 
 Rust 自研 Mesh 数据面与控制面，依据 [`mesh_protocol_design_v0.1.md`](mesh_protocol_design_v0.1.md)。**这是实验实现，不是可上线的 VPN 或公网 Relay。** 没有复制候选组网客户端的代码；密码学使用现有库。
 

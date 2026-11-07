@@ -1,0 +1,72 @@
+# 运维说明：实验定位、时钟、持久状态与容量
+
+本文整理审计后仍然生效的运维约束。数字取自当前源码与 [中期审计](audit/MIDTERM-AUDIT.md)、[审计后跟进](audit/FOLLOWUP.md)；未实际验证的部分在结尾单列。项目仍是受控实验实现，不构成生产运行手册。
+
+## 1. 实验定位
+
+- `apps/mesh-lab/src/main.rs` 的 JSON 上下文与结束横幅、`service/runtime.rs` 的 `ready` 事件都输出 `public_deployment_allowed=false`，受控公网 Relay 许可同样为 `false`（见[中期审计](audit/MIDTERM-AUDIT.md)）。不要据此部署公网 Relay 或对外服务。
+- 入口只有前台进程：`mesh-lab member <config>`、`mesh-lab member-native <config> <permit>`、`mesh-lab guest <config>`、`mesh-lab guest-native <config> <permit>`、`mesh-lab fixture …`、`--json` 与 loopback 场景名。没有后台 daemon、systemd 单元或管理 socket。
+- 运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。
+
+## 2. 时钟与证书窗口
+
+- 每次握手重新生成证书（`crates/mesh-core/src/session.rs`）：`not_before = 当前 wall clock − 1` 秒，`not_after = 当前 wall clock + 7200` 秒。
+- 接收侧（`crates/mesh-core/src/identity.rs::verify_certificate`）在 `begin > now` 或 `end <= now` 时拒绝，错误为 `CERT_EXPIRED_OR_STATIC_MISMATCH`。
+- 因此两端 wall clock 需要在约 1 秒内一致；对端时钟快 2 秒以上即可导致握手失败。上线前先确认时间同步，不要在节点运行期间手工改表。
+- ticket 与 Policy 同样按 wall clock 过期：`authorization` 的 `expire(wall)` 会把过期条目标记为 `denied`，且该标记不可清除，只能由更高 revision 的新 ticket 恢复。时钟大幅前跳等价于一次性作废当前授权。
+
+## 3. 持久文件、双槽与备份
+
+| 文件 | 结构与已知上限 | 打开失败时的错误 |
+|---|---|---|
+| M8 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `M8_STATE_CORRUPT`、`M8_STATE_CONTEXT`、`M8_STATE_GENERATION_EXHAUSTED` |
+| M8 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `M8_IPAM_CORRUPT`、`M8_IPAM_CONTEXT`、`M8_IPAM_STATE_REQUIRED` |
+| M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
+| 序号日志 `member.sequence` | 固定 164 字节；单次预留 1–65,536 个序号；预留过的区间不回退 | `SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
+| 接收侧授权 floor | 512 条条目上限 | `AUTHORIZATION_STORE_CORRUPT`、`AUTHORIZATION_STORE_FULL` |
+| M8 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `M8_BINDING_CONFLICT` |
+
+- 表中 M8/M6 状态、序号日志和授权 floor 采用双槽，新槽的 generation 为旧槽加 1；打开时两槽都完整解码，任一槽损坏、长度不符、末尾多余字节或跨槽回滚都拒绝，不会退回旧槽。`member.sequence.m8-mode` 则是单份不可变绑定，不是双槽存储。
+- 备份必须整套、在停止写入之后进行：先停进程，再复制 `state_dir`、`management.state_file` **及其追加 `.ipam` 的地址状态文件**，并记录每个文件的 SHA-256。不能假定治理状态文件一定位于 `state_dir` 内；管理状态和地址状态缺一不可。不要只取单个文件，也不要从不同时刻的备份里各取一半。混用可能触发 `*_CONTEXT` 或配对错误，但同一身份下跨时刻的文件组合**不保证被拒绝**：文件之间没有共同快照代号，成功加载不能证明一致或新鲜。
+- 上表不涵盖配置另外指向的身份、票据与治理凭据。恢复必须仍能提供与状态一致的原身份和经核对的授权；凭据备份需要另行明确授权与访问保护，不能因为复制了 `state_dir` 就假定身份也已备份，更不能为核验而输出秘密内容。
+- 不承诺在线、无停机备份：双槽存储在进程存活期间持有独占锁（`M8_STATE_LOCKED`、`M6_STATE_LOCKED`、`AUTHORIZATION_STORE_LOCKED`、`SEQUENCE_JOURNAL_LOCKED`），运行中复制可能得到跨代字节。不可变的 `m8-mode` 绑定没有这种常驻独占锁，也应作为整套状态保留。
+- 恢复后的文件必须仍是普通文件、属主为运行用户、权限 0600、不是符号链接；M8 还要求配置里的 `state_file` 与绑定记录中的绝对路径一致，换路径会 `M8_BINDING_CONFLICT`。
+
+## 4. 只读诊断
+
+- 进程内诊断只用已有命令：`{"op":"status"}` 看路径、能力位、丢弃原因与 scheduler 状态。不要为了排查去打开或改写状态文件。
+- 离线诊断在副本上做：核对文件大小（上表固定长度）、权限、`sha256sum` 与 `cmp`。原件保持不动，副本核对完成前不当作可用备份。
+- 任一存储报 `*_CORRUPT`、`*_CONTEXT`、`*_POISONED` 时按失败关闭处理：进程不应继续对外提供授权视图。
+
+## 5. 容量上限与耗尽行为
+
+- 治理状态镜像超过 8,388,564 字节拒绝提交（`M8_STATE_IMAGE_TOO_LARGE`）；generation 用尽后存储被标记为 poisoned，不再发布候选状态。
+- M6 事实存储满 4096 行后拒绝新增（`M6_STATE_FULL`）；Policy、GuestGrant、Revocation 属于不可变事实，不能被删除；`unavailable` 标志一旦置位不可回退。
+- 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的 ticket 只更新自身条目。
+- Policy 平面（`crates/mesh-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`M6_STATE_UNAVAILABLE_STICKY`），没有回收接口。
+- 运行时并发项：roots、binds、bootstraps 各不超过 4；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
+- 容量耗尽时先停止继续消耗并保留状态；降低负载不能清除已经粘滞的 unavailable/poisoned 状态。需要新的治理域、身份或容量方案时必须走明确授权流程，不能删除状态文件或驱逐 live replay/dedup 条目来恢复服务，否则会解除反回滚保护。
+
+## 6. 退出语义
+
+- 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、退休 Native 能力、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
+- SIGTERM：产品进程没有安装信号处理器，默认动作直接终止，上述异步收尾与 `stopped` 事件都不会执行，因此不保证日志落盘、任务 join 或远端资源释放。
+- SIGKILL：不可捕获，必然跳过全部收尾。
+- 正常退出只保证实现范围内的本地停止与有界释放尝试，不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约；只有经授权的独立网关状态核验才能确认远端结果。
+- 前台进程异常退出后，先确认进程已消失再动状态目录，避免与残留进程的文件锁冲突。
+
+## 7. 复验与恢复步骤
+
+1. 停止写入：优先 `{"op":"stop"}` 并等待 `stopped`；无响应时按第 6 节理解残留，不要在进程仍存活时改文件。
+2. 保留原字节：整目录复制到新位置并记录 SHA-256；原件不修改、不删除。
+3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `mesh-lab member <config>` 前台启动。management 的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `M8_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
+4. 判断结果：能 `ready` 且 `status` 正常，只证明副本满足本地加载条件，**不证明它是最新状态，也不证明可以安全重新加入原网络**。整份旧快照可能内部一致，但丢失后来的撤销和序号预留；未经权威端及其他可信状态核对，不得把它作为可上线的回退点。报 `*_CORRUPT`、generation 不连续或跨槽回滚，则连本地加载条件也不成立。
+5. 当前没有安全恢复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
+6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续，不能绕过反回滚检查后继续使用旧文件。
+
+## 8. 本轮未覆盖
+
+- 没有做真实的数据损坏恢复演练：上述步骤只依据源码与单测中的失败关闭行为整理，未在故障注入下实际走通备份、核验与 BLOCKED 判定。
+- 没有生产验证：没有多物理机、长期运行或真实网关生命周期证据；M5 恢复专项仍有未定位的失败，承接范围见 [审计后跟进](audit/FOLLOWUP.md)。
+- 容量数字来自代码常量，未做极限压力测量；admission 内存估算不等于 RSS 上限，需要实测。
+- 不涉及凭据、密钥文件内容的查看或导出，也不建议改动宿主网络配置；这些不属于本文件的运维范围。

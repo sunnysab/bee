@@ -10,6 +10,7 @@
 | `autonomy` | MTK1/M5R1解析、规范roundtrip、固定测试Authority/Subject签名验证、拓扑重放及容量边界 |
 | `fragment` | Overlay分片头/边界/任意输入，不绕E2E验证 |
 | `hop` | 固定Label入站验证、任意输入不panic、无效MAC大Counter不移动窗口、有效MAC与重复拒绝 |
+| `multipath` | READY 视图驱动的多路径 Manager、聚合调度与容量边界；不执行真实 I/O |
 | `mapping_wire` | PCP、NAT-PMP响应与UPnP（SSDP搜索响应、设备描述、IGD SOAP）响应解析；任意字节不panic、不超时 |
 | `dht_record` | Mainline KRPC响应（含peer/node记录）、20字节lookup key与MDS1 100B发现记录解码；任意字节不panic、不超时 |
 
