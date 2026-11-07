@@ -2,6 +2,7 @@
 use super::Scratch;
 use crate::{
     Node,
+    native::mapping::Factory,
     permit::{HostPermit, fixture_build_authority},
 };
 use mesh_core::{
@@ -17,11 +18,16 @@ use mesh_core::{
         Source, Spec,
     },
 };
-use portmapper::controlled::{self, NatPmpRequestView, PcpRequestView};
+use portmapper::{
+    Client,
+    controlled::{self, Factory as _, NatPmpRequestView, PcpRequestView},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -408,6 +414,62 @@ fn fixture_limits() -> Limits {
     }
 }
 
+/// The narrower byte ceiling the one authorized SSDP RX case is reviewed for.
+///
+/// This is a fixture Spec value, not a product default and not a parent-grant field: the grant
+/// schema is unchanged, and every lifecycle case keeps [`fixture_limits`].
+fn rx_limits() -> Limits {
+    Limits {
+        max_connections: 8,
+        max_bytes_per_second: 16_384,
+        control_objects_per_second: 32,
+    }
+}
+
+/// One attack datagram: larger than the whole per-second ceiling, so no refill can pay for it.
+const RX_ATTACK_BYTES: usize = 32_768;
+
+/// The one line this payload writes to the supervisor: strict decimal, no leading zero.
+fn arm_line(port: u16) -> String {
+    format!("armed {port}\n")
+}
+
+/// The only acknowledgement this payload accepts: the supervisor installed both exact rules.
+fn ack_ready(line: &str) -> bool {
+    line == "1 0\n"
+}
+
+/// Runs one authorized work future under the fixture's original absolute deadline.
+///
+/// The timer is built inside `block_on`, so no tokio time object is created without a runtime.
+/// An already-expired deadline is refused before the future is polled at all.
+fn rx_work<T>(
+    runtime: &tokio::runtime::Runtime,
+    deadline: Instant,
+    future: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    runtime.block_on(async {
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future)
+            .await
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+    })
+}
+
+/// Whether one error is exactly the shared capability's closed identity, never a timeout or a
+/// different local refusal.
+fn rx_closed(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        && matches!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<Error>()),
+            Some(Error::Invalid("NATIVE_CLOSED"))
+        )
+}
+
 #[test]
 fn mapping_fixture_limits_stay_within_core_bounds() {
     let limits = fixture_limits();
@@ -416,7 +478,74 @@ fn mapping_fixture_limits_stay_within_core_bounds() {
     assert!(limits.control_objects_per_second > 0 && limits.control_objects_per_second <= 32);
 }
 
-fn permit(ids: &[Identity; 3], protocol: MappingProtocol) -> Result<HostPermit> {
+/// A first look at the narrower Spec and the exact handshake encoding: no permit, namespace or
+/// FD is involved here, so this is an ordinary unit test rather than an authorized case.
+#[test]
+fn native_rx_limits_stay_narrow_and_the_arm_line_is_exact() {
+    let limits = rx_limits();
+    assert_eq!(
+        (
+            limits.max_connections,
+            limits.max_bytes_per_second,
+            limits.control_objects_per_second,
+        ),
+        (8, 16_384, 32)
+    );
+    assert!(limits.max_connections <= 64);
+    assert!(limits.max_bytes_per_second <= 16_777_216);
+    assert!(limits.control_objects_per_second <= 32);
+    assert!(RX_ATTACK_BYTES as u64 > limits.max_bytes_per_second);
+    assert_eq!(arm_line(49_152), "armed 49152\n");
+    assert_eq!(arm_line(65_535), "armed 65535\n");
+    assert!(ack_ready("1 0\n"));
+    assert!(!ack_ready("1 0"));
+    assert!(!ack_ready("0 1\n"));
+    assert!(!ack_ready("1 0\n\n"));
+}
+
+/// The deadline helper never polls work whose absolute deadline already passed.
+#[test]
+fn rx_work_rejects_an_expired_deadline_without_polling() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a timer runtime");
+    let mut polled = false;
+    let result = rx_work(&runtime, Instant::now(), async {
+        polled = true;
+        Ok::<(), io::Error>(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(!polled, "an expired deadline must not poll the future");
+    let result = rx_work(&runtime, Instant::now() + Duration::from_secs(1), async {
+        Ok::<u8, io::Error>(7)
+    });
+    assert_eq!(result.unwrap(), 7);
+}
+
+/// Only the shared revocation identity is accepted as a closed permit; a timeout, another Native
+/// error or a plain message is not.
+#[test]
+fn rx_closed_accepts_only_the_shared_revocation() {
+    let closed = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        Error::Invalid("NATIVE_CLOSED"),
+    );
+    assert!(rx_closed(&closed));
+    assert!(!rx_closed(&io::Error::from(io::ErrorKind::TimedOut)));
+    let other = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        Error::Invalid("NATIVE_MAPPING_NOT_CURRENT"),
+    );
+    assert!(!rx_closed(&other));
+    let plain = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "NATIVE_MAPPING_SOCKET_EXHAUSTED",
+    );
+    assert!(!rx_closed(&plain));
+}
+
+fn permit(ids: &[Identity; 3], protocol: MappingProtocol, limits: Limits) -> Result<HostPermit> {
     let build = fixture_build_authority()?;
     let mapping = build
         .gateway_mapping
@@ -477,7 +606,7 @@ fn permit(ids: &[Identity; 3], protocol: MappingProtocol) -> Result<HostPermit> 
                 })
                 .collect(),
         }],
-        limits: fixture_limits(),
+        limits,
         cleanup_id: build.cleanup_id,
         public_dht: false,
         discovery_peers: false,
@@ -554,7 +683,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         Identity::generate()?,
     ];
     let network = network_id(&ids[0].public());
-    let capability = permit(&ids, protocol)?;
+    let capability = permit(&ids, protocol, fixture_limits())?;
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
@@ -954,12 +1083,486 @@ fn owned_native_upnp_mapping_lifecycle() -> Result<()> {
     run(MappingProtocol::Upnp)
 }
 
+/// Borrows an inherited pipe descriptor by number.
+///
+/// The descriptor belongs to the supervisor, not to this process: nothing here closes it or turns
+/// it into an owned `File`/`OwnedFd`. `F_GETFD` only proves the inherited number is still open.
+fn inherited_fd(name: &str) -> Result<RawFd> {
+    let fd: RawFd = std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|fd| *fd >= 0)
+        .ok_or(Error::Invalid("MAPPING_FIXTURE_FD"))?;
+    // SAFETY: F_GETFD inspects one inherited descriptor by number and takes no pointer arguments.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(Error::Invalid("MAPPING_FIXTURE_FD"));
+    }
+    Ok(fd)
+}
+
+/// Writes the whole acknowledged line to the supervisor's write end.
+fn write_fd_line(fd: RawFd, line: &[u8]) -> Result<()> {
+    let mut offset = 0;
+    while offset < line.len() {
+        // SAFETY: `fd` is the inherited write end borrowed for this call; the remaining slice is
+        // live for the call, and this process never closes or takes ownership of the descriptor.
+        let written =
+            unsafe { libc::write(fd, line[offset..].as_ptr().cast(), line.len() - offset) };
+        if written < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if written == 0 {
+            return Err(Error::Invalid("MAPPING_FIXTURE_FD"));
+        }
+        offset += written as usize;
+    }
+    Ok(())
+}
+
+/// Reads one acknowledged line inside the fixture's original deadline.
+///
+/// Every iteration polls for the remaining time, so a partial line can never block the test; the
+/// supervisor writes `1 0\n` only after its exact rules are installed and read back.
+fn read_ack(fd: RawFd, deadline: Instant) -> Result<String> {
+    let mut line = Vec::with_capacity(8);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Invalid("MAPPING_FIXTURE_ACK_TIMEOUT"));
+        }
+        let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd is borrowed for the call and never outlives it.
+        let ready = unsafe { libc::poll(std::ptr::from_mut(&mut poll), 1, millis) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if ready == 0 {
+            return Err(Error::Invalid("MAPPING_FIXTURE_ACK_TIMEOUT"));
+        }
+        let mut buffer = [0u8; 8];
+        // SAFETY: `fd` is the inherited read end borrowed for this call and the buffer is writable
+        // for its whole length; this process never closes or owns the descriptor.
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        if read == 0 {
+            return Err(Error::Invalid("MAPPING_FIXTURE_ACK_EOF"));
+        }
+        line.extend_from_slice(&buffer[..read as usize]);
+        if line.contains(&b'\n') {
+            return String::from_utf8(line).map_err(|_| Error::Invalid("MAPPING_FIXTURE_ACK_LINE"));
+        }
+        if line.len() > 8 {
+            return Err(Error::Invalid("MAPPING_FIXTURE_ACK_LINE"));
+        }
+    }
+}
+
+/// A plain discovery GET: no scope, no body and no headers, exactly the descriptor the fixture
+/// serves. This is a real same-permit HTTP exchange, not a Core metadata read.
+fn igd_descriptor_request(target: SocketAddrV4) -> controlled::HttpRequest {
+    controlled::HttpRequest {
+        target: SocketAddr::V4(target),
+        method: controlled::Method::Get,
+        path_and_query: IGD_DESCRIPTOR_PATH.into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
+
+/// Authorized single-packet Native SSDP RX budget case.
+///
+/// The supervisor owns the namespace: this payload never runs `nft` and has no capability. It
+/// announces the control port it really bound, waits for the exact acknowledgement, receives one
+/// legitimate gateway reply on this same datagram and then sends exactly one attack datagram.
+#[test]
+#[ignore = "requires fixed current mapping authorization and owned namespace"]
+fn owned_native_upnp_rx_budget() -> Result<()> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    let build = fixture_build_authority()?;
+    let expires = build.expires_at;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let scratch = Scratch::new()?;
+    let ids = [
+        Identity::generate()?,
+        Identity::generate()?,
+        Identity::generate()?,
+    ];
+    let network = network_id(&ids[0].public());
+    let capability = permit(&ids, MappingProtocol::Upnp, rx_limits())?;
+    let authority = Identity::generate()?;
+    let at = wall()?;
+    let member_expires = (at + 60).min(expires);
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network,
+            subject: ids[0].public(),
+            revision: 1,
+            not_before: at,
+            expires: member_expires,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root_public = root.public();
+    let node_id = ids[0].id();
+    let actions = [
+        Action::AddMember(AddMember {
+            node: node_id,
+            expires: member_expires,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: node_id,
+            mapping_allow: true,
+            dht_allow: DhtMode::Off,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: [41; 16],
+            realm: [1; 16],
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 60,
+        }),
+        Action::ReserveAddress(ReserveAddress {
+            claim: [1; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: node_id,
+            address: "10.0.0.1".parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: member_expires,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: node_id,
+            mapping_allow: true,
+            dht_allow: DhtMode::Off,
+        }),
+    ];
+    let ops = actions
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| {
+            Op::signed(
+                &root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: i as u64 + 1,
+                    issued: at,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let [identity, _second, _third] = ids;
+    let mut node = Node::bind_native_member(
+        identity,
+        crate::enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("member-sequence"),
+        },
+        &[MESH.into()],
+        crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+            ..Default::default()
+        },
+        capability.clone(),
+        at,
+        0,
+    )?;
+    let mut igd = Igd::start(*GATEWAY.ip(), GATEWAY_HTTP_PORT, Schema::AddAny)?;
+    node.enable_management(
+        crate::management::Config {
+            state_file: scratch.0.join("management"),
+            governance_public: root_public,
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        Some(root),
+        at,
+        0,
+    )?;
+    for (i, op) in ops[..4].iter().enumerate() {
+        node.submit_config(op.clone(), wall()?, started.elapsed().as_millis() as u64)?;
+        drive(&runtime, &mut node, started, deadline, |node| {
+            node.management_ready()
+                && node
+                    .management_state()
+                    .is_some_and(|state| state.head().0 == i as u64 + 1)
+        })?;
+    }
+    drive(&runtime, &mut node, started, deadline, |node| {
+        node.management_view
+            .as_ref()
+            .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
+    })?;
+    capability.check_socket_namespace(&node.sockets[0])?;
+    if crate::native::check_udp_socket(&capability, &node.sockets[0])? != SocketAddr::V4(MESH) {
+        return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
+    }
+    let binding = portmapper::GatewayBinding {
+        local_addr: *MESH.ip(),
+        gateway_addr: *GATEWAY.ip(),
+        interface: "lo".into(),
+    };
+    let view = node
+        .management_view
+        .as_ref()
+        .ok_or(Error::Invalid("MAPPING_FIXTURE_VIEW"))?;
+    let member = node.native_member_fence(0, 0)?;
+    let (factory, config) =
+        Factory::prepare(capability.clone(), &node.sockets[0], &binding, member, view)?;
+    let client = {
+        // `new_bound_controlled` needs the runtime that will drive its service.
+        let _entered = runtime.enter();
+        Client::new_bound_controlled(config, binding.clone(), factory.clone())
+            .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLIENT"))?
+    };
+    // The actual receiver of the real client, never a fabricated watch channel.
+    factory.attach(client.watch_binding_state())?;
+    loop {
+        let state = client.binding_state();
+        if state.valid && state.revision != u64::MAX {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("MAPPING_FIXTURE_BINDING"));
+        }
+        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
+    }
+    let datagram = {
+        let _entered = runtime.enter();
+        factory.datagram(
+            &binding,
+            controlled::Protocol::UpnpSsdp,
+            controlled::Purpose::Live,
+        )?
+    };
+    let control = match datagram.local_addr()? {
+        SocketAddr::V4(address)
+            if *address.ip() == *MESH.ip()
+                && address.port() != 0
+                && address.port() != MESH.port() =>
+        {
+            address
+        }
+        _ => return Err(Error::Invalid("MAPPING_FIXTURE_CONTROL")),
+    };
+    // One real, small SSDP exchange on this same Native datagram first proves the socket is live
+    // and seeds the byte bucket with a legitimate charge. The reply must come from the gateway.
+    let search = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    let ssdp_search = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST, 1900));
+    let gateway_reply = SocketAddr::V4(SocketAddrV4::new(*GATEWAY.ip(), 1900));
+    if rx_work(&runtime, deadline, datagram.send_to(search, ssdp_search))? != search.len() {
+        return Err(Error::Invalid("MAPPING_FIXTURE_SEARCH"));
+    }
+    let mut reply = [0u8; 1024];
+    let (read, source) = rx_work(&runtime, deadline, datagram.recv_from(&mut reply))?;
+    let text = String::from_utf8_lossy(&reply[..read]);
+    if source != gateway_reply
+        || !text.starts_with("HTTP/1.1 200")
+        || !text.contains("InternetGatewayDevice:1")
+    {
+        return Err(Error::Invalid("MAPPING_FIXTURE_SSDP_REPLY"));
+    }
+    // Binding 1900 needs no privilege and coexists with the fixture's wildcard socket through the
+    // existing `reuse_socket` helper; this process still gains no capability.
+    let attacker = UdpSocket::from(reuse_socket(
+        SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 1900),
+        libc::SOCK_DGRAM,
+    )?);
+    // The supervisor alone installs the exact input and output head rules. This payload only
+    // announces the actual control port and waits for the acknowledgement, so it never runs `nft`.
+    let armed = inherited_fd("BEE_NATIVE_LIFECYCLE_ARMED_FD")?;
+    let ack = inherited_fd("BEE_NATIVE_RX_ACK_FD")?;
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
+    }
+    write_fd_line(armed, arm_line(control.port()).as_bytes())?;
+    if !ack_ready(&read_ack(ack, deadline)?) {
+        return Err(Error::Invalid("MAPPING_FIXTURE_ACK"));
+    }
+    // Never send the attack after the work deadline: the acknowledgement may have completed just
+    // as the timer expired, and every later observation still has to fit the same 20s.
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
+    }
+    // Exactly one datagram after the acknowledgement. Its true `MSG_TRUNC` length is larger than
+    // the whole per-second ceiling, so the shared charge must refuse it deterministically.
+    let attack = vec![0xABu8; RX_ATTACK_BYTES];
+    if attacker.send_to(&attack, SocketAddr::V4(control))? != RX_ATTACK_BYTES {
+        return Err(Error::Invalid("MAPPING_FIXTURE_ATTACK"));
+    }
+    // The only packet this source sends is already queued; release its bind before the remaining
+    // assertions so no fixture socket outlives the success output.
+    drop(attacker);
+    let mut tiny = [0u8; 256];
+    let refused = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
+        .expect_err("the oversized attack must be refused");
+    let code = refused
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>());
+    if refused.kind() != std::io::ErrorKind::PermissionDenied
+        || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
+    {
+        return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
+    }
+    let permit_after_attack = capability.core().check().is_ok();
+    if !permit_after_attack {
+        return Err(Error::Invalid("MAPPING_FIXTURE_PERMIT"));
+    }
+    let retired = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
+        .expect_err("the retired control socket must refuse another read");
+    if retired.kind() != std::io::ErrorKind::PermissionDenied
+        || retired.to_string() != "NATIVE_MAPPING_SOCKET_EXHAUSTED"
+    {
+        return Err(Error::Invalid("MAPPING_FIXTURE_RETIRED"));
+    }
+    // A real same-permit HTTP GET of the existing descriptor: the shared capability still serves
+    // authorized I/O after the local SSDP socket was retired. It is an old Upnp prototype tuple,
+    // so the armed head rules only cover the attack and never this exchange.
+    let descriptor = rx_work(
+        &runtime,
+        deadline,
+        factory.http(
+            &binding,
+            controlled::Purpose::Live,
+            igd_descriptor_request(SocketAddrV4::new(*GATEWAY.ip(), GATEWAY_HTTP_PORT)),
+            None,
+        ),
+    )
+    .map_err(|_| Error::Invalid("MAPPING_FIXTURE_HTTP"))?;
+    if descriptor.as_slice() != IGD_DESCRIPTOR.as_bytes()
+        || igd.facts.lock().unwrap().descriptions == 0
+    {
+        return Err(Error::Invalid("MAPPING_FIXTURE_HTTP_DESCRIPTOR"));
+    }
+    // Eight real shared slots: this datagram holds one, so seven more fill the grant and the next
+    // reservation is refused by the shared capability itself.
+    let core = capability.core();
+    let mut leases = Vec::new();
+    for _ in 0..7 {
+        leases.push(core.acquire_connection()?);
+    }
+    let limit = match core.acquire_connection() {
+        Ok(_) => return Err(Error::Invalid("MAPPING_FIXTURE_CONNECTION_LIMIT")),
+        Err(error) => error,
+    };
+    if !matches!(limit, Error::Invalid("NATIVE_CONNECTION_LIMIT")) {
+        return Err(Error::Invalid("MAPPING_FIXTURE_CONNECTION_LIMIT"));
+    }
+    drop(leases.pop());
+    let recovered = core.acquire_connection()?;
+    drop(recovered);
+    drop(leases);
+    // Closing the shared capability must keep refusing a new Factory and this Factory's datagram
+    // and HTTP paths; the local retirement above is not a revocation proof on its own.
+    core.close();
+    match capability.core().check() {
+        Err(Error::Invalid("NATIVE_CLOSED")) => {}
+        _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
+    }
+    match Factory::prepare(capability.clone(), &node.sockets[0], &binding, member, view) {
+        Err(error) if rx_closed(&error) => {}
+        _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
+    }
+    match factory.datagram(
+        &binding,
+        controlled::Protocol::UpnpSsdp,
+        controlled::Purpose::Live,
+    ) {
+        Err(error) if rx_closed(&error) => {}
+        _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
+    }
+    match rx_work(
+        &runtime,
+        deadline,
+        factory.http(
+            &binding,
+            controlled::Purpose::Live,
+            igd_descriptor_request(SocketAddrV4::new(*GATEWAY.ip(), GATEWAY_HTTP_PORT)),
+            None,
+        ),
+    ) {
+        Err(error) if rx_closed(&error) => {}
+        _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
+    }
+    // Cleanup has its own explicit bound, capped by the same work deadline, so it can never
+    // extend the 20s work period or the outer 35s.
+    let cleanup_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    rx_work(&runtime, cleanup_deadline, async {
+        client
+            .shutdown()
+            .await
+            .map_err(|_| io::Error::other("MAPPING_FIXTURE_SHUTDOWN"))
+    })
+    .map_err(|_| Error::Invalid("MAPPING_FIXTURE_SHUTDOWN"))?;
+    // Unwind the real owners: the IGD fixture, the bound client, the datagram, the Node and the
+    // runtime. Rebinding is the supervisor's independent check, not a claim made here.
+    drop(datagram);
+    drop(client);
+    drop(factory);
+    igd.join()?;
+    drop(igd);
+    drop(node);
+    drop(runtime);
+    // The success line is emitted only after every bound work item, including cleanup, finished
+    // inside the original deadline; no keys, tickets, cookies or payload bytes are printed.
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
+    }
+    eprintln!(
+        "native_upnp_rx port={} armed=true attack_bytes={} sent=1 refused=true \
+         code=NATIVE_RATE_LIMIT http=1 permit_after_attack=valid retired=true \
+         connection_limit=true revoked=true",
+        control.port(),
+        RX_ATTACK_BYTES
+    );
+    Ok(())
+}
+
 // ---- UPnP: a real SSDP responder and a minimal IGD over HTTP ----
 
 const SSDP_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 
 /// The HTTP control surface the permit declares for this IGD fixture.
 const GATEWAY_HTTP_PORT: u16 = 49_152;
+
+/// The device description path the IGD fixture serves.
+const IGD_DESCRIPTOR_PATH: &str = "/rootDesc.xml";
 
 const IGD_DESCRIPTOR: &str = r#"<?xml version="1.0"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -1214,8 +1817,9 @@ pub(super) struct IgdFacts {
 
 /// One IPv4 socket bound to exactly this tuple with `SO_REUSEADDR`.
 ///
-/// Reuse here only skips a `TIME_WAIT` socket of our own: a live socket of either kind on the same
-/// tuple still fails the bind, and `SO_REUSEPORT` is deliberately never set.
+/// `SO_REUSEADDR` lets a TCP listener reuse a `TIME_WAIT` socket of its own. For UDP it may also
+/// let two sockets share a bind, so a successful bind here never proves that another owner
+/// released the tuple. `SO_REUSEPORT` is deliberately never set.
 fn reuse_socket(address: SocketAddrV4, socket_type: libc::c_int) -> Result<OwnedFd> {
     // SAFETY: a fresh descriptor is created here and immediately owned by the value returned.
     let fd = unsafe { libc::socket(libc::AF_INET, socket_type | libc::SOCK_CLOEXEC, 0) };

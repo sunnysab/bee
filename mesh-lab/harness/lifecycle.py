@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Namespace init for the B-10 lifecycle cases and for the interface flip, and nothing else.
+"""Namespace init for the B-10 lifecycle cases, the interface flip and the rx budget case.
 
 The fixture setup script ends with `exec python3 lifecycle.py`, so this file runs as PID 1 inside
 the same private user/net/mount/pid namespace and keeps everything the setup already installed: the
@@ -18,10 +18,16 @@ process that still holds the namespace's capabilities: the payload asks for one 
 this process runs that exact argv, reads the link and address list back, and only then acknowledges.
 Nothing here selects an interface, an address or a command from the environment.
 
+For the rx budget case it drives one bounded controller phase: the payload publishes the one UDP
+control port it really bound on its arm line, and this process installs the exact two chain-head
+rules that let the single authorized datagram through, after reading both chains back. It never
+selects a port, an address or a command from the environment, and it acts only after its own
+identity checks.
+
 Usage (all descriptors are inherited, none is opened by this file):
 
     lifecycle.py --case <test path> --probes <family case> --stop sigterm|cancel|timeout|none \
-                 [--flip] --executable <fd> --size <bytes> --post <fd> --facts <path>
+                 [--flip | --rx] --executable <fd> --size <bytes> --post <fd> --facts <path>
 
 The facts file is the run's evidence; the harness reads it back and never trusts this process's
 exit status alone.
@@ -30,6 +36,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -41,16 +48,24 @@ import time
 # memfd seals the launcher already applied; re-checked here instead of trusted.
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 # The fixture ports each payload binds, in the order they are witnessed. The three B-10 cases keep
-# exactly the two ports they always probed; the flip case witnesses the two mesh tuples it used.
+# exactly the two ports they always probed, the flip case witnesses the two mesh tuples it used, and
+# the rx case adds its own dynamic control port from the arm line.
 PROBES_BY_CASE = {
     'dht-sigterm': ('11.0.0.1:6883', '11.0.0.1:47817'),
     'dht-cancel': ('11.0.0.1:6883', '11.0.0.1:47817'),
     'dht-timeout': ('11.0.0.1:6883', '11.0.0.1:47817'),
     'peer-flip': ('11.0.0.1:47817', '11.0.0.2:47819'),
+    # The rx case probes the attacker tuple and the mesh tuple it always uses; the control port is
+    # dynamic and is added from this run's own arm line.
+    'upnp-rx-budget': ('11.0.0.2:1900', '11.0.0.1:47817'),
 }
 # The payload arms a few hundred milliseconds after it starts; this bound only catches a hang.
 ARM_WAIT = 15.0
-# `none` is not a stop: it is the absence of one, and only the flip case may ask for it.
+# The rx case's arm line names one port, so anything longer than that is refused, not buffered.
+ARM_LINE_LIMIT = 32
+# The one fixture port an arm line may not name: the mesh socket it would shadow.
+MESH_PORT = 47_817
+# `none` is not a stop: it is the absence of one, and only the flip and rx cases may ask for it.
 STOPS = ('sigterm', 'cancel', 'timeout', 'none')
 # The one controller program of the flip case, as four fixed argument vectors. No environment value
 # or caller-supplied argument can select a device, an address or a command here.
@@ -62,6 +77,11 @@ FLIP_STEPS = (('ip', 'link', 'set', 'dev', 'lo', 'down'),
 FLIP_LINK = ('ip', '-o', 'link', 'show', 'dev', 'lo')
 FLIP_ADDR = ('ip', '-o', 'addr', 'show', 'dev', 'lo')
 FLIP_PHASE_TIMEOUT = 6.0
+# One budget for the whole rx controller phase: both inserts and both read-backs.
+RX_PHASE_TIMEOUT = 6.0
+# The two chains the exact tuple rule is inserted into, and the fixed words around the port.
+RX_CHAINS = ('output', 'input')
+RULE_COUNTERS = re.compile(r'counter packets \d+ bytes \d+')
 READBACK_LIMIT = 4096
 CAP_KEYS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
 # The one accepted combination per supervised payload: exact Rust selector -> (probe family, stop,
@@ -69,13 +89,15 @@ CAP_KEYS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
 # derived from the caller or the environment.
 SUPERVISED = {
     'connectivity::join_tests::native_isolated_dht_tests::owned_native_isolated_dht_sigterm':
-        ('dht-sigterm', 'sigterm', False),
+        ('dht-sigterm', 'sigterm', 'none'),
     'connectivity::join_tests::native_isolated_dht_tests::owned_native_isolated_dht_cancel':
-        ('dht-cancel', 'cancel', False),
+        ('dht-cancel', 'cancel', 'none'),
     'connectivity::join_tests::native_isolated_dht_tests::owned_native_isolated_dht_timeout':
-        ('dht-timeout', 'timeout', False),
+        ('dht-timeout', 'timeout', 'none'),
     'connectivity::join_tests::native_peer_tests::owned_native_peer_interface_flip':
-        ('peer-flip', 'none', True),
+        ('peer-flip', 'none', 'flip'),
+    'connectivity::join_tests::native_mapping_tests::owned_native_upnp_rx_budget':
+        ('upnp-rx-budget', 'none', 'rx'),
 }
 # The sealed descriptor is executed exactly as the fixture launcher always executed it.
 PAYLOAD = ('import os,sys; os.execve(int(sys.argv[1]), ["native-mapping", "--ignored", '
@@ -146,6 +168,150 @@ def armed(read_fd, seconds):
             return False
 
 
+def parse_armed(line):
+    """The control port of one exact `armed <port>` line, or None.
+
+    The arm line is the only fact the payload may tell this process about its network, so it is
+    parsed as strictly as a protocol field: the literal prefix, ASCII digits with no sign and no
+    leading zero, the whole port range, and the one fixture port it may not name. Nothing here
+    guesses, trims or coerces a value out of a line that does not match exactly.
+    """
+    if not isinstance(line, bytes) or not line.endswith(b'\n'):
+        return None
+    body = line[:-1]
+    if not body.startswith(b'armed '):
+        return None
+    digits = body[len(b'armed '):]
+    if not digits or len(digits) > 5 or not digits.isdigit():
+        return None
+    if len(digits) > 1 and digits.startswith(b'0'):
+        return None
+    port = int(digits)
+    return port if 1 <= port <= 65_535 and port != MESH_PORT else None
+
+
+def armed_port_line(read_fd, seconds, read=os.read, ready=select.select, clock=time.monotonic):
+    """One whole `armed <port>` line inside the arm window, or None.
+
+    Every read waits on what is left of the same window, so a half line with the write end still
+    open ends on the deadline instead of blocking. EOF, a line over the cap and an expiring window
+    are all refusals: the caller then runs no command and acknowledges nothing.
+    """
+    deadline = clock() + seconds
+    data = b''
+    while not data.endswith(b'\n'):
+        left = deadline - clock()
+        if left <= 0:
+            return None
+        if not ready([read_fd], [], [], left)[0]:
+            return None
+        chunk = read(read_fd, 64)
+        if not chunk:
+            return None
+        data += chunk
+        if len(data) > ARM_LINE_LIMIT:
+            return None
+    return data
+
+
+def rx_rule(port):
+    """The one tuple rule this controller may install, built only from the validated port."""
+    return (f'ip saddr 11.0.0.2 udp sport 1900 ip daddr 11.0.0.1 udp dport {port} '
+            'counter accept')
+
+
+def rx_insert(chain, port):
+    """The exact argv of one insert. `insert` lands at the chain head and never appends."""
+    require(chain in RX_CHAINS, 'rx chain')
+    return ('nft', 'insert', 'rule', 'inet', 'meshfixture', chain,
+            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900',
+            'ip', 'daddr', '11.0.0.1', 'udp', 'dport', str(port), 'counter', 'accept')
+
+
+def rx_readback(chain):
+    """The exact argv of the one read-back of a chain."""
+    require(chain in RX_CHAINS, 'rx chain')
+    return ('nft', 'list', 'chain', 'inet', 'meshfixture', chain)
+
+
+def chain_rules(text):
+    """The rule lines of one `nft list chain` dump, in kernel order, counters normalised."""
+    rules = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line in ('{', '}') or line.startswith(('table ', 'chain ', 'type ')):
+            continue
+        rules.append(RULE_COUNTERS.sub('counter', line))
+    return rules
+
+
+def rx_head_ok(text, port):
+    """Whether the first rule of the dumped chain is exactly the inserted tuple rule."""
+    rules = chain_rules(text)
+    return bool(rules) and rules[0] == rx_rule(port)
+
+
+def rx_run(argv, deadline, run, clock):
+    """One command inside the shared phase; its own timeout keeps a hung `nft` inside it."""
+    left = deadline - clock()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(list(argv), RX_PHASE_TIMEOUT)
+    return run(list(argv), capture_output=True, timeout=left)
+
+
+def rx(ack_write, state, run=subprocess.run, write=os.write, clock=time.monotonic):
+    """Run the one bounded controller phase and acknowledge only a fully proven success.
+
+    At most two fixed inserts and their two read-backs run, all inside one 6 s phase; each
+    command's own timeout is what is left of that phase. A non-zero status, a read-back whose
+    first rule is not the exact tuple at the chain head, or an expiring phase stops the sequence
+    where it is. The `1 0` line is written once, and only after both chains were read back.
+    """
+    port = state['port']
+    deadline = clock() + RX_PHASE_TIMEOUT
+    for chain in RX_CHAINS:
+        step = {'chain': chain, 'argv': list(rx_insert(chain, port)), 'returncode': None,
+                'stdout': None, 'stderr': None, 'readback_argv': list(rx_readback(chain)),
+                'readback_returncode': None, 'readback': None, 'head': False}
+        state['commands'].append(step)
+        try:
+            inserted = rx_run(step['argv'], deadline, run, clock)
+        except subprocess.TimeoutExpired:
+            state['protocol'] = 'timeout'
+            state['timed_out'] = True
+            return
+        step['returncode'] = inserted.returncode
+        step['stdout'] = inserted.stdout[:READBACK_LIMIT].decode('utf-8', 'replace')
+        step['stderr'] = inserted.stderr[:READBACK_LIMIT].decode('utf-8', 'replace')
+        if inserted.returncode != 0:
+            # A failed insert is never followed by a read-back or by the other chain.
+            state['protocol'] = 'command'
+            return
+        try:
+            listed = rx_run(step['readback_argv'], deadline, run, clock)
+        except subprocess.TimeoutExpired:
+            state['protocol'] = 'timeout'
+            state['timed_out'] = True
+            return
+        step['readback_returncode'] = listed.returncode
+        step['readback'] = listed.stdout[:READBACK_LIMIT].decode('utf-8', 'replace')
+        if listed.returncode != 0:
+            state['protocol'] = 'command'
+            return
+        if not rx_head_ok(step['readback'], port):
+            # A rule appended behind the default drop looks installed and still drops the packet.
+            state['protocol'] = 'head'
+            return
+        step['head'] = True
+    if clock() >= deadline:
+        state['protocol'] = 'timeout'
+        state['timed_out'] = True
+        return
+    write(ack_write, b'1 0\n')
+    state['ack'] = '1 0\n'
+    state['protocol'] = 'complete'
+
+
 def group_membership(getpgid, pid, own):
     """Whether the child really shares the supervised group: True, False, or None when unproven.
 
@@ -171,11 +337,11 @@ def signal_owner(child, is_armed, stop, send=os.kill):
     return True
 
 
-def probe(case):
+def probe(case, extra=()):
     """Bind each fixture port once the child is gone; one boolean per address, never a retry."""
     require(case in PROBES_BY_CASE, 'probe case')
     released = {}
-    for address in PROBES_BY_CASE[case]:
+    for address in (*PROBES_BY_CASE[case], *extra):
         host, port = address.rsplit(':', 1)
         handle = None
         try:
@@ -332,11 +498,11 @@ def write_facts(path, record):
 
 
 def supervise(case, stop, executable_fd, post_fd, facts_path, artifact_size, probe_case,
-              flip_enabled=False):
+              controller='none'):
     require(os.getpid() == 1, 'not the namespace init')
-    # One fixed table binds the selector to its probe family, its stop and whether it may drive the
-    # controller; a wrong combination is refused here, before anything acts on the namespace.
-    require(SUPERVISED.get(case) == (probe_case, stop, flip_enabled),
+    # One fixed table binds the selector to its probe family, its stop and the one controller it may
+    # drive; a wrong combination is refused here, before anything acts on the namespace.
+    require(SUPERVISED.get(case) == (probe_case, stop, controller),
             'supervised case combination')
     # Nothing acts on this namespace before these kernel facts are read and accepted.
     identity_facts = identity()
@@ -352,14 +518,22 @@ def supervise(case, stop, executable_fd, post_fd, facts_path, artifact_size, pro
     try:
         read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
         pass_fds = (executable_fd, write_fd)
-        if flip_enabled:
+        if controller == 'flip':
             # payload -> supervisor requests, supervisor -> payload acknowledgements.
             request_read, request_write = os.pipe2(os.O_CLOEXEC)
+            pass_fds += (request_write,)
+        if controller != 'none':
+            # The acknowledgement pipe exists only for a case that owns a controller, and the rx
+            # case reads it under its own name.
             ack_read, ack_write = os.pipe2(os.O_CLOEXEC)
-            pass_fds += (request_write, ack_read)
+            pass_fds += (ack_read,)
         env = {**os.environ, 'BEE_NATIVE_LIFECYCLE_ARMED_FD': str(write_fd),
-               'BEE_NATIVE_FLIP_REQ_FD': str(request_write) if flip_enabled else '',
-               'BEE_NATIVE_FLIP_ACK_FD': str(ack_read) if flip_enabled else ''}
+               'BEE_NATIVE_FLIP_REQ_FD': str(request_write) if controller == 'flip' else '',
+               'BEE_NATIVE_FLIP_ACK_FD': str(ack_read) if controller == 'flip' else ''}
+        if controller == 'rx':
+            # The rx case's own acknowledgement name is added for that case alone, so the three
+            # B-10 payloads and the flip keep exactly the environment they always had.
+            env['BEE_NATIVE_RX_ACK_FD'] = str(ack_read)
         child = subprocess.Popen(
             ['setpriv', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
              '--no-new-privs', 'python3', '-c', PAYLOAD, str(executable_fd), case],
@@ -377,15 +551,30 @@ def supervise(case, stop, executable_fd, post_fd, facts_path, artifact_size, pro
         require(record['child_pgid_shared'] is True, 'payload group not supervised')
         os.close(write_fd)
         write_fd = None
-        record['armed'] = armed(read_fd, ARM_WAIT)
+        rx_port = None
+        if controller == 'rx':
+            # The arm line is the one place a port may come from, and only in its exact shape.
+            rx_port = parse_armed(armed_port_line(read_fd, ARM_WAIT))
+            record['armed'] = rx_port is not None
+        else:
+            record['armed'] = armed(read_fd, ARM_WAIT)
         os.close(read_fd)
         read_fd = None
         record['signal_sent'] = signal_owner(child, record['armed'], stop)
-        if flip_enabled:
+        if controller == 'flip':
             if record['armed']:
                 flip(request_read, ack_write, record)
             # Whether the sequence completed or stopped, the payload must not wait for an answer that
             # will never come: closing the acknowledgement end turns its next read into an EOF.
+            os.close(ack_write)
+            ack_write = None
+        elif controller == 'rx':
+            record['rx'] = {'port': rx_port, 'commands': [],
+                            'protocol': 'unarmed' if rx_port is None else 'incomplete',
+                            'timed_out': False, 'eof': False, 'ack': None}
+            if rx_port is not None:
+                rx(ack_write, record['rx'])
+            # A refusal must reach the payload as EOF, never as a wait for an answer.
             os.close(ack_write)
             ack_write = None
         # Waiting for the child is the whole point: nothing here may exit first.
@@ -395,13 +584,16 @@ def supervise(case, stop, executable_fd, post_fd, facts_path, artifact_size, pro
         # The post-run witness belongs only to a run that may claim something: a stopped flip
         # sequence or a failed payload keeps its partial facts and gets no further queries. The
         # three B-10 cases keep exactly the behaviour they always had.
-        stopped = flip_enabled and (record.get('flip', {}).get('protocol') != 'complete'
-                                    or record['child_exit'] != 0)
+        stopped = controller == 'flip' and (record.get('flip', {}).get('protocol') != 'complete'
+                                            or record['child_exit'] != 0)
         if stopped:
             record['witness'] = 'not_taken'
         else:
             dump_ruleset(post_fd)
-            record['probes'] = probe(probe_case)
+            extra = ()
+            if controller == 'rx' and record.get('rx', {}).get('port') is not None:
+                extra = (f'11.0.0.1:{record["rx"]["port"]}',)
+            record['probes'] = probe(probe_case, extra)
     finally:
         for fd in (read_fd, write_fd, request_read, request_write, ack_read, ack_write):
             if fd is not None:
@@ -425,16 +617,21 @@ def main():
     parser.add_argument('--case', required=True)
     parser.add_argument('--probes', required=True)
     parser.add_argument('--stop', required=True, choices=STOPS)
-    parser.add_argument('--flip', action='store_true')
+    controllers = parser.add_mutually_exclusive_group()
+    controllers.add_argument('--flip', action='store_true')
+    controllers.add_argument('--rx', action='store_true')
     parser.add_argument('--executable', required=True, type=int)
     parser.add_argument('--size', required=True, type=int)
     parser.add_argument('--post', required=True, type=int)
     parser.add_argument('--facts', required=True)
     args = parser.parse_args()
+    controller = 'flip' if args.flip else 'rx' if args.rx else 'none'
     record = supervise(args.case, args.stop, args.executable, args.post, args.facts, args.size,
-                       args.probes, args.flip)
-    # A flip sequence that stopped early is never reported as success, whatever the child's status.
-    stopped = args.flip and (record.get('flip') or {}).get('protocol') != 'complete'
+                       args.probes, controller)
+    # A controller sequence that stopped early is never reported as success, whatever the child's
+    # status; the three B-10 cases own no controller and keep exactly their old rule.
+    stopped = ((args.flip and (record.get('flip') or {}).get('protocol') != 'complete')
+               or (args.rx and (record.get('rx') or {}).get('protocol') != 'complete'))
     return 0 if record['child_exit'] == 0 and not stopped else 1
 
 
