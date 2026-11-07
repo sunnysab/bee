@@ -47,9 +47,14 @@ jobs:
       - name: Test all features in an isolated loopback network
         run: |
           set -euo pipefail
-          unshare --user --map-root-user --net -- bash -c '
+          # Hosted-runner policy may forbid unprivileged UID maps. Root only creates the
+          # private network and raises lo; Cargo runs as the original user with no capabilities.
+          sudo unshare --net -- bash -c '
             set -euo pipefail
             ip link set lo up
-            exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
-              cargo test --workspace --all-features --locked --offline --no-fail-fast -- --test-threads=4
-          '
+            exec setpriv --reuid "$1" --regid "$2" --init-groups \
+              --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs \
+              env HOME="$3" PATH="$4" CARGO_HOME="$5" RUSTUP_HOME="$6" \
+              "$7" test --workspace --all-features --locked --offline --no-fail-fast -- --test-threads=4
+          ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$CARGO_HOME" \
+            "${RUSTUP_HOME:-$HOME/.rustup}" "$(command -v cargo)"
