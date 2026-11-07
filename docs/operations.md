@@ -22,7 +22,7 @@
 | M8 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `M8_STATE_CORRUPT`、`M8_STATE_CONTEXT`、`M8_STATE_GENERATION_EXHAUSTED` |
 | M8 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `M8_IPAM_CORRUPT`、`M8_IPAM_CONTEXT`、`M8_IPAM_STATE_REQUIRED` |
 | M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
-| 序号日志 `member.sequence` | 固定 164 字节；单次预留 1–65,536 个序号；预留过的区间不回退 | `SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
+| 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 每个固定 164 字节；分别预留成员 CONTROL 和 M6 事实的序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
 | 接收侧授权 floor | 512 条条目上限 | `AUTHORIZATION_STORE_CORRUPT`、`AUTHORIZATION_STORE_FULL` |
 | M8 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `M8_BINDING_CONFLICT` |
 
@@ -64,9 +64,9 @@
 5. 当前没有安全恢复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
 6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续，不能绕过反回滚检查后继续使用旧文件。
 
-## 8. 本轮未覆盖
+## 8. 已验证范围与未覆盖项
 
-- 没有做真实的数据损坏恢复演练：上述步骤只依据源码与单测中的失败关闭行为整理，未在故障注入下实际走通备份、核验与 BLOCKED 判定。
+- 已完成[受控离线演练](recovery-drill.md)：正式 `member` 进程正常停止后备份整套状态，通过 mount namespace 保持绝对路径，在副本上验证完整加载、精确损坏/缺失拒绝、manifest 混用拦截和旧快照不得据 ready 入网。原件及快照摘要与 inode/mtime/ctime 不变。这不实现损坏数据修复，不证明安全重新入网；首次 queued/committed 协调失败保留，结果以对应证据为准。
 - 没有生产验证：没有多物理机、长期运行或真实网关生命周期证据；M5 恢复专项仍有未定位的失败，承接范围见 [审计后跟进](audit/FOLLOWUP.md)。
 - 容量数字来自代码常量，未做极限压力测量；admission 内存估算不等于 RSS 上限，需要实测。
 - 不涉及凭据、密钥文件内容的查看或导出，也不建议改动宿主网络配置；这些不属于本文件的运维范围。
