@@ -570,7 +570,8 @@ UPNP_INPUT = [
 # The one tuple rule the rx case may add, at the head of both filter chains and nowhere else. The
 # supervisor builds the same rule from the port it validated on the arm line; the offline selfcheck
 # compares the two builders, so the post-run check and the installed rule cannot drift apart.
-RX_HEAD = 'ip saddr 11.0.0.2 udp sport 1900 ip daddr 11.0.0.1 udp dport {port} counter accept'
+# Keep both UDP predicates adjacent, matching nft's observed canonical read-back order.
+RX_HEAD = 'ip saddr 11.0.0.2 udp sport 1900 udp dport {port} ip daddr 11.0.0.1 counter accept'
 RX_CHAINS = ('output', 'input')
 
 
@@ -582,8 +583,8 @@ def rx_insert_argv(chain, port):
     """The exact insert argv the supervisor must record: `insert` lands at the chain head."""
     require(chain in RX_CHAINS, 'rx chain')
     return ['nft', 'insert', 'rule', 'inet', 'meshfixture', chain,
-            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900',
-            'ip', 'daddr', '11.0.0.1', 'udp', 'dport', str(port), 'counter', 'accept']
+            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900', 'udp', 'dport', str(port),
+            'ip', 'daddr', '11.0.0.1', 'counter', 'accept']
 
 
 def rx_readback_argv(chain):
@@ -693,8 +694,8 @@ def check_ruleset(path, case='pmp', head=None):
             # Read from the raw line, not the normalised one: the counter is the proof that this
             # exact tuple accepted this very datagram, and zero packets is a red.
             counter = re.fullmatch(
-                r'ip saddr 11\.0\.0\.2 udp sport 1900 ip daddr 11\.0\.0\.1 '
-                r'udp dport ([0-9]+) counter packets ([0-9]+) bytes ([0-9]+) accept', lines[0])
+                r'ip saddr 11\.0\.0\.2 udp sport 1900 udp dport ([0-9]+) '
+                r'ip daddr 11\.0\.0\.1 counter packets ([0-9]+) bytes ([0-9]+) accept', lines[0])
             require(counter is not None and int(counter.group(2)) == 1
                     and int(counter.group(3)) >= 32_768, 'rx accept counter')
 
@@ -2103,6 +2104,14 @@ def selfcheck():
                 and list(supervisor.rx_readback(chain)) == rx_readback_argv(chain),
                 f'rx command builders drifted for {chain}')
     require(supervisor.rx_rule(47_819) == rx_rule(47_819), 'rx rule builders drifted')
+    # Literal shape from the first real kernel read-back: nft groups the two UDP predicates.
+    observed_head = ('table inet meshfixture {\n\tchain output {\n'
+                     '\t\ttype filter hook output priority filter; policy drop;\n'
+                     '\t\tip saddr 11.0.0.2 udp sport 1900 udp dport 39478 '
+                     'ip daddr 11.0.0.1 counter packets 0 bytes 0 accept\n'
+                     '\t\tcounter packets 2 bytes 80 drop\n\t}\n}\n')
+    require(supervisor.rx_head_ok(observed_head, 39_478),
+            'rx rejected the observed nft predicate order')
     # A failed insert runs no read-back, no second insert and no acknowledgement.
     state, calls, acks = rx_offline(fail=(supervisor.rx_insert('output', 47_819),))
     require(state['protocol'] == 'command' and not acks and len(state['commands']) == 1
@@ -2188,9 +2197,9 @@ def selfcheck():
 
         def post_text(head_chains=('output', 'input'), where='head', port=47_819, packets=1,
                       attack_bytes=32_796, extra=None, wildcard=False, drop_packets=0):
-            rule = (f'ip saddr 11.0.0.2 udp sport 1900 ip daddr '
+            rule = (f'ip saddr 11.0.0.2 udp sport 1900 udp dport {port} ip daddr '
                     f'{"11.0.0.1-11.0.0.3" if wildcard else "11.0.0.1"} '
-                    f'udp dport {port} counter packets {packets} bytes {attack_bytes} accept')
+                    f'counter packets {packets} bytes {attack_bytes} accept')
             text = 'table inet meshfixture {\n'
             for chain in ('output', 'input', 'forward'):
                 rules = list(expected_rules('upnp')[chain])

@@ -216,7 +216,7 @@ def armed_port_line(read_fd, seconds, read=os.read, ready=select.select, clock=t
 
 def rx_rule(port):
     """The one tuple rule this controller may install, built only from the validated port."""
-    return (f'ip saddr 11.0.0.2 udp sport 1900 ip daddr 11.0.0.1 udp dport {port} '
+    return (f'ip saddr 11.0.0.2 udp sport 1900 udp dport {port} ip daddr 11.0.0.1 '
             'counter accept')
 
 
@@ -224,8 +224,8 @@ def rx_insert(chain, port):
     """The exact argv of one insert. `insert` lands at the chain head and never appends."""
     require(chain in RX_CHAINS, 'rx chain')
     return ('nft', 'insert', 'rule', 'inet', 'meshfixture', chain,
-            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900',
-            'ip', 'daddr', '11.0.0.1', 'udp', 'dport', str(port), 'counter', 'accept')
+            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900', 'udp', 'dport', str(port),
+            'ip', 'daddr', '11.0.0.1', 'counter', 'accept')
 
 
 def rx_readback(chain):
