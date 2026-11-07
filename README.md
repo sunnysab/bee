@@ -65,6 +65,14 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 
 本轮 v0.2 的实现状态、ABI差异和可复查工件见 [迁移验证记录](docs/v02-progress.md)。
 
+## 许可
+
+除另有声明外，本项目自有代码采用 GPL-3.0-only。
+
+`vendor/` 中的第三方代码及其余第三方组件保留各自原有的许可证、版权和通知；本项目不重新授权这些组件，也不改变其版权归属。
+
+- [GPL 第 3 版许可全文](LICENSE)
+
 ## 安全限制与未实现项目
 
 - **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，隔离重绑定、完整[G-S1](docs/gs1-implementation.md)与独立增量技术复核已通过，但真实公网压力和正式外部安全审计仍未完成。不能把已认证邻接等同于无条件中继授权。
