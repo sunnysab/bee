@@ -5,7 +5,7 @@
 | 需要了解什么 | 正式入口 |
 |---|---|
 | 当前线上格式、兼容性与安全不变量 | [协议索引](protocol.md) |
-| 审计后的修复、复验与未决授权 | [审计后跟进](audit/FOLLOWUP.md)、[全量跟进验证](evidence/post-audit/003-complete-followup/validation.json) |
+| 审计后的修复、复验与未决授权 | [审计后跟进](audit/FOLLOWUP.md)、[全量跟进验证](evidence/post-audit/003-complete-followup/validation.json)、[网关矩阵](evidence/post-audit/004-gateway-matrices/validation.json) |
 | 时钟、容量、状态备份/恢复和退出限制 | [运维说明](operations.md) |
 | 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
 | Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
