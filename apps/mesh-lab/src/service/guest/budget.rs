@@ -34,6 +34,13 @@ pub(crate) struct Ledger {
     poisoned: bool,
 }
 
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // A forked child may retain the file description after the logical owner retires.
+        let _ = self.file.unlock();
+    }
+}
+
 fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
@@ -118,7 +125,7 @@ impl Ledger {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut file = match options.create_new(initialize).open(path) {
+        let file = match options.create_new(initialize).open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::Invalid("GUEST_BUDGET_REQUIRED"));
@@ -137,12 +144,21 @@ impl Ledger {
         {
             return Err(Error::Invalid("UNSAFE_GUEST_BUDGET"));
         }
-        file.try_lock()
-            .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(b"M6B1");
         prefix[4..36].copy_from_slice(&network);
         prefix[36..].copy_from_slice(&owner);
+        file.try_lock()
+            .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
+        let mut ledger = Self {
+            file,
+            prefix,
+            generation: 0,
+            active: 0,
+            accounts: BTreeMap::new(),
+            poisoned: false,
+        };
+        let file = &mut ledger.file;
         if initialize {
             let empty = encode(&prefix, 0, &BTreeMap::new());
             file.write_all(&prefix)?;
@@ -188,14 +204,10 @@ impl Ledger {
                 return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
             }
         }
-        Ok(Self {
-            file,
-            prefix,
-            generation: newer.0,
-            active,
-            accounts: newer.1,
-            poisoned: false,
-        })
+        ledger.generation = newer.0;
+        ledger.active = active;
+        ledger.accounts = newer.1;
+        Ok(ledger)
     }
 
     pub(crate) fn healthy(&self) -> bool {
@@ -397,6 +409,8 @@ mod tests {
         let mut ledger = temp.open(true).unwrap();
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
         let before = ledger.accounts.clone();
+        // Fault injection replaces the locked descriptor rather than retiring the Ledger itself.
+        ledger.file.unlock().unwrap();
         ledger.file = File::open(temp.path()).unwrap();
         assert!(ledger.charge([8; 32], 0, CHUNK, 1).is_err());
         assert_eq!(ledger.accounts, before);
@@ -528,6 +542,114 @@ mod tests {
         ledger.charge(GRANT, 0, u64::MAX, 7).unwrap();
         assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, u64::MAX);
         assert!(ledger.charge(GRANT, 0, u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn parent_drop_releases_a_lock_while_a_forked_child_still_has_the_descriptor() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        const CHILD_ENV: &str = "BEE_GUEST_LEDGER_FORK_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Keep the deliberate pre-exec pause from inheriting unrelated parallel tests' locks.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "service::guest::budget::tests::parent_drop_releases_a_lock_while_a_forked_child_still_has_the_descriptor",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        struct Child(libc::pid_t);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                // SAFETY: this unreaped PID is the direct child created below, never a reused PID.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(self.0, &mut status, 0) < 0 {
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let temp = Temp::new();
+        let mut ledger = temp.open(true).unwrap();
+        ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        let mut pipe = [-1; 2];
+        // SAFETY: pipe is writable storage for exactly two descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: pipe2 created these descriptors and each is immediately owned exactly once.
+        let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+        // SAFETY: the child calls only async-signal-safe libc operations and never runs Rust drops.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: the one-byte buffer is live, and the inherited descriptor is open. The child
+            // deliberately retains the ledger FD until its direct parent kills and reaps it.
+            unsafe {
+                let ready = [1u8];
+                libc::close(reader.as_raw_fd());
+                if libc::write(writer.as_raw_fd(), ready.as_ptr().cast(), 1) != 1 {
+                    libc::_exit(123);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        let child = Child(pid);
+        drop(writer);
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll and the byte read below use initialized storage of their stated lengths.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+        let mut ready = 0u8;
+        assert_eq!(
+            unsafe { libc::read(reader.as_raw_fd(), (&mut ready as *mut u8).cast(), 1) },
+            1
+        );
+        assert_eq!(ready, 1);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        drop(ledger);
+        let reopened = temp
+            .open(false)
+            .expect("the parent retired the only logical ledger owner");
+        assert_eq!(reopened.accounts[&(GRANT, 0)].reserved, CHUNK);
+        assert_eq!(reopened.accounts[&(GRANT, 0)].credit, 0);
+        assert!(matches!(
+            temp.open(false),
+            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+        ));
+        drop(reopened);
+        drop(child);
     }
 
     #[test]
