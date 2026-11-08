@@ -355,6 +355,139 @@ fn state_pairing_requires_explicit_initialization_without_reset() {
 }
 
 #[test]
+fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let mut lab = configured(1);
+    let dir = lab.dir.join("m6-missing-pair");
+    let node = &mut lab.nodes[0];
+    node.enable_service_plane(&dir, true, WALL, 0).unwrap();
+    let original_lease_end = node.service_plane.as_ref().unwrap().sequence.end;
+    let identity_file = lab.dir.join("m6-pair-member.key");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&identity_file)
+        .unwrap();
+    node.identity.write_private(&mut file).unwrap();
+    drop(file);
+    let ticket = node.enrollment.as_ref().unwrap().own.clone();
+    crate::runtime::handle()
+        .block_on(node.shutdown_service())
+        .unwrap();
+    drop(node.service_plane.take());
+    // Rebind the same member without reusing the old Node's M6 memory reservation.
+    lab.nodes.clear();
+    lab.nodes.push(
+        Node::bind_member(
+            crate::identity::load(&identity_file).unwrap(),
+            crate::enrollment::Config {
+                ticket,
+                authorities: vec![lab.root.public()],
+                sequence_file: lab.dir.join("0"),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            mesh_core::transport::NetScope::LoopbackLab,
+            crate::Limits {
+                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
+                ..Default::default()
+            },
+            WALL,
+            0,
+        )
+        .unwrap(),
+    );
+    let node = &mut lab.nodes[0];
+
+    let snapshots = [
+        ("m6.state", std::fs::read(dir.join("m6.state")).unwrap()),
+        (
+            "m6.sequence",
+            std::fs::read(dir.join("m6.sequence")).unwrap(),
+        ),
+    ];
+    assert_eq!(snapshots[1].1.len(), 164);
+    for (case, missing) in [
+        ("both", [true, true]),
+        ("sequence_only", [false, true]),
+        ("state_only", [true, false]),
+    ] {
+        for ((name, _), removed) in snapshots.iter().zip(missing) {
+            if removed {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        assert!(
+            matches!(
+                node.enable_service_plane(&dir, false, WALL, 0),
+                Err(Error::Invalid("M6_STATE_REQUIRED"))
+            ),
+            "{case}"
+        );
+        assert!(node.service_plane.is_none(), "{case}");
+        for ((name, bytes), removed) in snapshots.iter().zip(missing) {
+            let path = dir.join(name);
+            if removed {
+                assert!(!path.try_exists().unwrap(), "{case}: {name}");
+            } else {
+                assert!(std::fs::read(&path).unwrap() == *bytes, "{case}: {name}");
+            }
+        }
+        // Restore only this fixture's snapshots, with the original private file mode.
+        for ((name, bytes), removed) in snapshots.iter().zip(missing) {
+            if removed {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join(name))
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+                file.sync_all().unwrap();
+            }
+        }
+    }
+
+    node.enable_service_plane(&dir, false, WALL, 0).unwrap();
+    let id = crate::runtime::handle()
+        .block_on(node.publish_policy(
+            Event {
+                key: key(),
+                effect: Effect::Deny,
+                parents: vec![],
+            },
+            u64::MAX,
+            WALL,
+            0,
+        ))
+        .unwrap();
+    let sequence = node
+        .service_plane
+        .as_ref()
+        .unwrap()
+        .store
+        .rows()
+        .unwrap()
+        .iter()
+        .find(|row| row.record.id().unwrap() == id)
+        .unwrap()
+        .record
+        .claims
+        .sequence;
+    assert!(sequence >= original_lease_end);
+    assert_eq!(
+        node.service_policy(key(), WALL, 0).unwrap(),
+        Decision::Denied
+    );
+    assert!(node.service_resources().unwrap().healthy);
+    crate::runtime::handle()
+        .block_on(node.shutdown_service())
+        .unwrap();
+    drop(node.service_plane.take());
+}
+
+#[test]
 fn explicit_m6_reservation_does_not_raise_an_operators_memory_limit() {
     let mut lab = Lab::new(1);
     let path = lab.dir.join("over-budget");

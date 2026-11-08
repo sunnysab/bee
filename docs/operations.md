@@ -21,7 +21,7 @@
 |---|---|---|
 | M8 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `M8_STATE_CORRUPT`、`M8_STATE_CONTEXT`、`M8_STATE_GENERATION_EXHAUSTED` |
 | M8 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `M8_IPAM_CORRUPT`、`M8_IPAM_CONTEXT`、`M8_IPAM_STATE_REQUIRED` |
-| M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
+| M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_REQUIRED`、`M6_STATE_PAIR_MISMATCH`、`M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
 | 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 每个固定 164 字节；分别预留成员 CONTROL 和 M6 事实的序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员恢复）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
 | 接收侧授权 floor | 512 条条目上限 | `AUTHORIZATION_STORE_REQUIRED`、`AUTHORIZATION_STORE_CORRUPT`、`AUTHORIZATION_STORE_FULL` |
 | M8 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `M8_BINDING_REQUIRED`、`M8_BINDING_INVALID`、`M8_BINDING_CONFLICT` |
@@ -33,6 +33,7 @@
 - 恢复后的文件必须仍是普通文件、属主为运行用户、权限 0600、不是符号链接；M8 还要求配置里的 `state_file` 与绑定记录中的绝对路径一致，换路径会 `M8_BINDING_CONFLICT`。
 - 显式配置 management 且 `initialize=false` 时，缺少 `.m8-mode` 返回 `M8_BINDING_REQUIRED`，不会从配置重建绑定。CLI 在创建成员状态/网络资源前拒绝，直接 SDK 恢复在打开治理状态前拒绝。首次 `initialize=true` 启用管理保留。
 - 已有有效 `.m8-mode` 时，成员序号日志及其 `.auth` 必须存在；缺序号为 `SEQUENCE_JOURNAL_REQUIRED`，缺授权 floor 为 `AUTHORIZATION_STORE_REQUIRED`。即使两者同时缺失，或序号日志看似 pristine，也不得为该受管身份重新初始化。该拒绝先于成员序号预留和成员 socket 创建；保留文件的字节不变，缺失文件不补齐。这不代表 M6/Guest 的其它日志入口已采用同样策略，也不证明另一份合法旧文件足够新鲜。
+- M6 有独立的既有配对规则：在权限有效的既有目录中，`initialize=false` 时，`m6.state`、`m6.sequence` 缺任一或同时缺失均为 `M6_STATE_REQUIRED`；不能把 `initialize=true` 当作丢失状态的修复手段。新增普通 Node API 回归验证了三种缺失组合不补文件、保留字节不变及完整配套恢复和序号区间不复用，产品策略未改。该验证只覆盖目录不被并发修改的情形，不是 M8 CLI/TUN 端到端恢复，也不保证合法旧文件的新鲜性。
 - **省略 management 的自动入口仍有缺口**：绑定缺失时没有独立持久判据判断该身份曾受管，可能按未受管模式继续；不能把成员序号或授权 floor 的存在当作受管证明。操作方必须在启动前核验整套 manifest 和绑定存在，启动后确认 `config_status` 可用；不能只看 ready。该限制没有通过新增格式或标记绕过。
 
 ## 4. 只读诊断
