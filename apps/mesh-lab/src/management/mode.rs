@@ -85,7 +85,43 @@ pub(crate) fn load(path: &Path, network: NetworkId, owner: NodeId) -> Result<Opt
         initialize: false,
     }))
 }
+pub(crate) fn check_config(config: &Config, stored: Option<&Config>) -> Result<()> {
+    let Some(stored) = stored else {
+        return if config.initialize {
+            Ok(())
+        } else {
+            Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        };
+    };
+    if config.governance_public != stored.governance_public
+        || config.epoch != stored.epoch
+        || config.realm != stored.realm
+    {
+        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+    }
+    let state_file = match std::fs::canonicalize(&config.state_file) {
+        Ok(path) => path,
+        // Preserve the SDK state loader's missing-state error, not a relocated existing path.
+        Err(error)
+            if !config.initialize
+                && config.state_file == stored.state_file
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if state_file != stored.state_file {
+        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+    }
+    Ok(())
+}
+
 pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: NodeId) -> Result<()> {
+    let previous = read(path)?;
+    if previous.is_none() && !config.initialize {
+        return Err(Error::Invalid("M8_BINDING_REQUIRED"));
+    }
     let binding = Binding {
         network,
         owner,
@@ -94,7 +130,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
         realm: config.realm,
         state_file: std::fs::canonicalize(&config.state_file)?,
     };
-    if let Some(previous) = read(path)? {
+    if let Some(previous) = previous {
         return if previous == binding {
             Ok(())
         } else {

@@ -668,6 +668,7 @@ impl Drop for Plane {
 }
 
 impl Node {
+    /// Restoring management requires the existing immutable mode binding and matching context.
     pub fn enable_management(
         &mut self,
         config: Config,
@@ -681,6 +682,18 @@ impl Node {
         self.check_member_lease(self.id(), now, false)?;
         if self.enrollment.is_none() {
             return Err(Error::Invalid("M8_REQUIRES_ENROLLMENT"));
+        }
+        if !config.initialize {
+            let stored = mode::load(
+                &self
+                    .enrollment
+                    .as_ref()
+                    .expect("checked")
+                    .management_binding,
+                self.trust.network,
+                self.id(),
+            )?;
+            mode::check_config(&config, stored.as_ref())?;
         }
         let bound = self
             .memory_bound

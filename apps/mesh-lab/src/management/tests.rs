@@ -682,6 +682,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     assert_eq!(node.management_state().unwrap().root(), root.public());
     drop(node);
     let original = std::fs::read(&binding).unwrap();
+    let binding_permissions = std::fs::metadata(&binding).unwrap().permissions();
     let mut bad = original.clone();
     let last = bad.len() - 1;
     bad[last] ^= 1;
@@ -690,11 +691,112 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
         restore(limits.clone()),
         Err(Error::Invalid("M8_BINDING_INVALID"))
     ));
+    std::fs::write(&binding, &original).unwrap();
+    std::fs::remove_file(&binding).unwrap();
+    let mut unmanaged = restore(limits.clone()).unwrap();
+    // Automatic loading cannot distinguish a lost binding from an unmanaged restart.
+    assert!(unmanaged.management_state().is_none());
+    let before = std::fs::read(&state_file).unwrap();
+    assert!(matches!(
+        unmanaged.enable_management(
+            Config {
+                state_file: state_file.clone(),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: false,
+            },
+            None,
+            WALL,
+            0,
+        ),
+        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+    ));
+    assert!(unmanaged.management_state().is_none());
+    assert!(!binding.exists());
+    assert_eq!(std::fs::read(&state_file).unwrap(), before);
+    std::fs::write(&binding, &original).unwrap();
+    std::fs::set_permissions(&binding, binding_permissions).unwrap();
+    let mut config = Config {
+        state_file: state_file.clone(),
+        governance_public: root.public(),
+        epoch: 2,
+        realm: [1; 16],
+        initialize: false,
+    };
+    let mismatch = unmanaged.enable_management(config.clone(), None, WALL, 0);
+    assert!(
+        matches!(mismatch, Err(Error::Invalid("M8_BINDING_CONFLICT"))),
+        "{mismatch:?}"
+    );
+    assert!(unmanaged.management_state().is_none());
+    assert_eq!(std::fs::read(&state_file).unwrap(), before);
+    config.epoch = 1;
+    unmanaged.enable_management(config, None, WALL, 0).unwrap();
+    assert!(unmanaged.management_ready());
+    assert_eq!(unmanaged.management_state().unwrap().root(), root.public());
+    drop(unmanaged);
     std::fs::write(&binding, original).unwrap();
     std::fs::remove_file(state_file).unwrap();
     assert!(matches!(
         restore(limits),
         Err(Error::Invalid("M8_STATE_REQUIRED"))
+    ));
+}
+
+#[test]
+fn restoring_a_binding_never_creates_a_missing_file() {
+    let lab = managed_lab(1);
+    let state_file = lab.dir.join("binding-state");
+    std::fs::write(&state_file, b"test-owned canonical path").unwrap();
+    let binding = lab.dir.join("missing.m8-mode");
+    let mut config = Config {
+        state_file,
+        governance_public: [1; 32],
+        epoch: 1,
+        realm: [1; 16],
+        initialize: false,
+    };
+    assert!(matches!(
+        mode::save(&binding, &config, [7; 32], lab.nodes[0].id()),
+        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+    ));
+    assert!(!binding.exists());
+    config.initialize = true;
+    mode::save(&binding, &config, [7; 32], lab.nodes[0].id()).unwrap();
+    config.initialize = false;
+    mode::save(&binding, &config, [7; 32], lab.nodes[0].id()).unwrap();
+    let stored = mode::load(&binding, [7; 32], lab.nodes[0].id())
+        .unwrap()
+        .unwrap();
+    mode::check_config(&config, Some(&stored)).unwrap();
+    config.initialize = true;
+    mode::check_config(&config, None).unwrap();
+    config.initialize = false;
+    assert!(matches!(
+        mode::check_config(&config, None),
+        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+    ));
+    let other_path = lab.dir.join("other-binding-state");
+    std::fs::write(&other_path, b"different canonical path").unwrap();
+    for field in 0..4 {
+        let mut other = config.clone();
+        match field {
+            0 => other.governance_public = [2; 32],
+            1 => other.epoch += 1,
+            2 => other.realm = [2; 16],
+            _ => other.state_file = other_path.clone(),
+        }
+        assert!(matches!(
+            mode::check_config(&other, Some(&stored)),
+            Err(Error::Invalid("M8_BINDING_CONFLICT"))
+        ));
+    }
+    std::fs::rename(&config.state_file, &other_path).unwrap();
+    std::os::unix::fs::symlink(&other_path, &config.state_file).unwrap();
+    assert!(matches!(
+        mode::check_config(&config, Some(&stored)),
+        Err(Error::Invalid("M8_BINDING_CONFLICT"))
     ));
 }
 

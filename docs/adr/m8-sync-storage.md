@@ -40,6 +40,10 @@ M8-05真实内核分区揭示了一个已确认设计的实现缺陷：记录产
 
 M5 sequence路径固定追加`.m8-mode`作为不可覆盖绑定。M8-02使用M8B1；M8-03当前格式M8B2增加非零Realm，SHA256域升级v2，不静默兼容旧模式文件。0600/no-follow/UID校验，记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch/Realm。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
 
+显式management且`initialize=false`的恢复必须保留原绑定：CLI在打开成员Journal/auth及成员socket/TUN之前检查，直接`enable_management`在打开治理状态之前检查。缺失返回`M8_BINDING_REQUIRED`，治理公钥/Epoch/Realm/规范路径冲突返回`M8_BINDING_CONFLICT`；恢复模式的save也不得创建缺失绑定。直接SDK恢复的原绑定路径确实缺失时，让治理状态加载器保留原`M8_STATE_REQUIRED`等错误；若文件存在但实际规范路径变化，则在状态打开前拒绝，不能因配置路径字符串相等而跳过核验。显式CLI恢复仍在成员持久状态打开前检查治理路径存在，保留原缺路径错误和无成员写入的顺序。`initialize=true`首次启用管理不受此缺失检查限制，文件格式、内存额度和授权floor不变。
+
+此规则不覆盖省略management的自动入口：绑定缺失时仍无法区分正常未受管重启与原受管节点丢失绑定。启用管理没有在成员Journal/auth中另存模式判据，不能据其存在、generation或序号推断受管历史；本轮不新增标记或修改持久格式。恢复操作方须在启动前按完整manifest拒绝缺失绑定，不能用ready推断管理模式已恢复。这不是对并发删除/替换本地目录的原子性保证。
+
 Node只读Arc<State>与可用性标记在磁盘worker成功后整体发布，pending期间数据许可关闭但保留路径规划提示，避免单纯IP配置变化重置身份/Session。发送公共入口、完整已认证路径的成员/Relay角色、解密投递及无时钟receive_ip缓存读取都重验M8。Installer仅新增只读hops(path)访问器供app权限检查，不改PathManager状态流、DATA/Noise/Counter/Label/HopAuth/Replay或M7调度语义。
 
 M8独立预留32MiB，旧默认资源上限不自动提高；显式启用M8的宿主配置需提供对应额外预算。M8输出子预算8对象/秒，仍受现有transport/native硬预算约束；最大快照传输截止据此为900秒，不是授权有效期。Peer未签名摘要不同只拒绝该提示；仅根签检查点/有效seal证明的冲突才关闭允许视图。
@@ -65,6 +69,8 @@ SnapshotManifest含SnapshotID[32]和total_len:u32；SnapshotFetch含SnapshotID[3
 ## Alternatives considered
 
 SQLite能减少手写存储逻辑，但当前固定有界日志可复用成熟文件防护与双slot恢复模式，不新增依赖。普通append WAL较省写放大，但需要额外的durable-head与损坏尾部判定；首版采用等效原子双slot，不静默丢弃可能包含已确认撤销的坏尾。只重发最新对象不能补丢失依赖，拒绝。
+
+模式绑定缺失时按已有成员Journal一律拒绝，会误拒正常未受管重启；另存模式标记或重解释Journal/auth字段会改变持久契约。本轮仅收紧显式恢复意图，不采用上述两种扩大范围的方案。
 
 ## Verification
 

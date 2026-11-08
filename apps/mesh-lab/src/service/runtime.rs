@@ -741,13 +741,14 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let mut binding = directory.join("member.sequence").into_os_string();
     binding.push(".m8-mode");
     let stored = crate::management::mode::load(Path::new(&binding), network, local)?;
-    if let (Some(requested), Some(stored)) = (&requested, &stored)
-        && (requested.governance_public != stored.governance_public
-            || requested.epoch != stored.epoch
-            || requested.realm != stored.realm
-            || std::fs::canonicalize(&requested.state_file)? != stored.state_file)
-    {
-        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+    if let Some(requested) = &requested {
+        crate::management::mode::check_config(requested, stored.as_ref())?;
+        if let Some(stored) = &stored
+            && std::fs::canonicalize(&requested.state_file)? != stored.state_file
+        {
+            // Preserve the CLI's path check before any member persistence is opened.
+            return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+        }
     }
     let management = requested.or(stored);
     let defaults = Limits::default();
@@ -1432,6 +1433,125 @@ mod tests {
         assert!(!state.join("member.sequence.auth").exists());
         assert!(!state.join("service").exists());
     }
+    #[test]
+    fn explicit_management_restore_requires_binding_before_member_artifacts() {
+        let dir = Dir::new();
+        let local = identity::create(&dir.0.join("node.id")).unwrap();
+        let authority = Identity::generate().unwrap();
+        let now = wall().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: local.public(),
+                revision: 1,
+                not_before: now.saturating_sub(1),
+                expires: now.saturating_add(3599),
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &authority,
+        )
+        .unwrap();
+        write_protected(&dir.0.join("node.ticket"), &ticket.encode().unwrap());
+        let state = dir.0.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let governance = dir.0.join("governance");
+        let state_file = governance.join("state");
+        let config = json!({
+            "identity_file": dir.0.join("node.id"),
+            "ticket_file": dir.0.join("node.ticket"),
+            "roots": [hex(&authority.public())],
+            "state_dir": state,
+            "bind": ["127.0.0.1:0"],
+            "scope": "loopback",
+            "bootstraps": [],
+            "business_pid": std::process::id(),
+            "business_inode": 1,
+            "initialize": false,
+            "duration_seconds": 1,
+            "management": {"state_file": state_file,
+                "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
+        });
+        let path = dir.0.join("member.json");
+        write_protected(&path, config.to_string().as_bytes());
+        for existing in [false, true] {
+            if existing {
+                write_protected(&state.join("member.sequence"), b"unchanged journal");
+                write_protected(&state.join("member.sequence.auth"), b"unchanged floor");
+            }
+            assert!(matches!(
+                run(&path),
+                Err(Error::Invalid("M8_BINDING_REQUIRED"))
+            ));
+            assert!(!state.join("member.sequence.m8-mode").exists());
+            assert!(!state.join("service").exists());
+            assert!(!state_file.exists());
+            if existing {
+                assert_eq!(
+                    std::fs::read(state.join("member.sequence")).unwrap(),
+                    b"unchanged journal"
+                );
+                assert_eq!(
+                    std::fs::read(state.join("member.sequence.auth")).unwrap(),
+                    b"unchanged floor"
+                );
+            } else {
+                assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+            }
+        }
+        std::fs::create_dir(&governance).unwrap();
+        write_protected(&state_file, b"test-owned canonical path");
+        crate::management::mode::save(
+            &state.join("member.sequence.m8-mode"),
+            &crate::management::Config {
+                state_file: state_file.clone(),
+                governance_public: authority.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            [7; 32],
+            local.id(),
+        )
+        .unwrap();
+        std::fs::remove_file(&state_file).unwrap();
+        // Existing CLI recovery checked the state path before touching member persistence.
+        let result = run(&path);
+        assert!(
+            matches!(&result, Err(Error::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read(state.join("member.sequence")).unwrap(),
+            b"unchanged journal"
+        );
+        assert_eq!(
+            std::fs::read(state.join("member.sequence.auth")).unwrap(),
+            b"unchanged floor"
+        );
+        assert!(!state.join("service").exists());
+        write_protected(&state_file, b"test-owned relocated path");
+        let relocated = dir.0.join("relocated-governance");
+        std::fs::rename(&governance, &relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated, &governance).unwrap();
+        let result = run(&path);
+        assert!(
+            matches!(result, Err(Error::Invalid("M8_BINDING_CONFLICT"))),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read(state.join("member.sequence")).unwrap(),
+            b"unchanged journal"
+        );
+        assert_eq!(
+            std::fs::read(state.join("member.sequence.auth")).unwrap(),
+            b"unchanged floor"
+        );
+        assert!(!state.join("service").exists());
+    }
+
     #[test]
     fn lab_entry_refuses_tcp_before_identity_or_member_artifacts() {
         let dir = Dir::new();
