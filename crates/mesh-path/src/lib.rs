@@ -245,8 +245,8 @@ impl Installer {
         removed
     }
 
-    /// Source-side request. Installs the transaction and returns the REQUEST to sign.
-    pub fn start(&mut self, r: Request, now: u64, access: &Access) -> Result<Vec<Effect>> {
+    /// Checks source admission without allocating; `start` repeats these checks before mutation.
+    pub fn check_start(&self, r: &Request, access: &Access) -> Result<()> {
         r.validate()?;
         self.access_ok(access)?;
         if r.source != self.local {
@@ -256,7 +256,7 @@ impl Installer {
         if index != 0 {
             return Err(Error::Invalid("NOT_SOURCE"));
         }
-        self.validate_chain(&r, 0, access)?;
+        self.validate_chain(r, 0, access)?;
         if let Some(policy) = &self.churn {
             if !policy.clock_ready {
                 return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
@@ -278,11 +278,19 @@ impl Installer {
                 && p.policy_hint == r.policy_hint
                 && p.frame_budget == r.frame_budget
             {
-                return Ok(Vec::new());
+                return Ok(());
             }
             return Err(Error::Invalid("IMMUTABLE_PATH"));
         }
-        self.reserve_slot(r.source)?;
+        self.reserve_slot(r.source)
+    }
+
+    /// Source-side request. Installs the transaction and returns the REQUEST to sign.
+    pub fn start(&mut self, r: Request, now: u64, access: &Access) -> Result<Vec<Effect>> {
+        self.check_start(&r, access)?;
+        if self.paths.contains_key(&r.path) {
+            return Ok(Vec::new());
+        }
         self.paths.insert(
             r.path,
             Path {
@@ -1297,7 +1305,7 @@ impl Installer {
     }
 
     /// Bounded table: tombstones are never recycled, so a full table fails closed.
-    fn reserve_slot(&mut self, source: NodeId) -> Result<()> {
+    fn reserve_slot(&self, source: NodeId) -> Result<()> {
         if let Some(policy) = &self.churn
             && self
                 .paths
@@ -1488,6 +1496,70 @@ mod retention_tests {
         i.invalidate(f.source, 0);
         i
     }
+    #[test]
+    fn source_preflight_preserves_admission_order_without_allocating() {
+        let mut f = Fixture::new();
+        let mut installer = Installer::new(f.source, f.trust.network);
+        installer.enable_churn_policy(1).unwrap();
+        let request = f.request(1);
+        assert!(matches!(
+            installer.check_start(&request, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        assert_eq!(installer.path_count(), 0);
+        installer.observe_time(100, 0);
+        installer.check_start(&request, &f.access()).unwrap();
+        assert_eq!(installer.path_count(), 0);
+        assert_eq!(installer.labels.occupied(), 0);
+        assert_eq!(
+            installer
+                .start(request.clone(), 0, &f.access())
+                .unwrap()
+                .len(),
+            1
+        );
+        // An existing identical request remains idempotent even with its source quota full.
+        installer.check_start(&request, &f.access()).unwrap();
+        assert!(installer.start(request, 0, &f.access()).unwrap().is_empty());
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+        ));
+        let mut conflicting = f.request(1);
+        conflicting.lease -= 1;
+        assert!(matches!(
+            installer.check_start(&conflicting, &f.access()),
+            Err(Error::Invalid("IMMUTABLE_PATH"))
+        ));
+        installer
+            .churn
+            .as_mut()
+            .unwrap()
+            .floors
+            .insert(f.source, 100);
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("STALE_PATH_REQUEST"))
+        ));
+        f.trust.members.get_mut(&f.source).unwrap().data = false;
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("DATA_DENIED"))
+        ));
+        assert!(matches!(
+            installer.start(f.request(2), 0, &f.access()),
+            Err(Error::Invalid("DATA_DENIED"))
+        ));
+        f.trust.members.get_mut(&f.source).unwrap().data = true;
+        f.epochs.clear();
+        assert!(matches!(
+            installer.check_start(&f.request(2), &f.access()),
+            Err(Error::Invalid("NO_SESSION_EPOCH"))
+        ));
+        assert_eq!(installer.path_count(), 1);
+        assert_eq!(installer.labels.occupied(), 0);
+    }
+
     #[test]
     fn source_quota_keeps_another_source_and_active_slots_available() {
         let f = Fixture::new();

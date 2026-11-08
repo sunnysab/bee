@@ -2586,6 +2586,10 @@ impl Node {
             neighbors: &live,
             epochs: &epochs,
         };
+        self.paths.check_start(&request, &access)?;
+        if self.pending.len() >= self.limits.pending {
+            return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+        }
         let effects = self.paths.start(request, now / 1000, &access)?;
         self.effects(effects, None, wall, now)?;
         self.source_paths.insert(path);

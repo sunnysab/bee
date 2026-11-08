@@ -114,6 +114,7 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
             "targets": c.targets, "managed_paths": c.managed_paths,
             "ready_paths": c.ready_paths, "flows": c.flows})),
         "resources": {"handshakes": resources.handshakes, "pending": resources.pending,
+            "paths": resources.paths, "labels": resources.labels,
             "hop_epochs": resources.hop_epochs, "neighbors": resources.neighbors,
             "responses": resources.responses, "sessions": resources.sessions},
         "stats": {"control_errors": n.stats.control_errors, "retries": n.stats.retries,
@@ -499,7 +500,9 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
         .collect()
     );
     assert_eq!(value["stats"].as_object().unwrap().len(), 5);
-    assert_eq!(value["resources"].as_object().unwrap().len(), 6);
+    assert_eq!(value["resources"].as_object().unwrap().len(), 8);
+    assert_eq!(value["resources"]["paths"], node.resources().paths);
+    assert_eq!(value["resources"]["labels"], node.resources().labels);
     assert!(value["wall_ms"].as_u64().unwrap() >= now * 1000);
     assert_eq!(value["node_id"], hex(&node.id()));
     // The real fixture has four nodes, four links, and two active paths.
@@ -515,12 +518,18 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
         "generation": 1, "expires_at": 240_000});
         2
     ]);
+    value["resources"]["paths"] = json!(4);
+    value["resources"]["labels"] = json!(8);
+    value["totals"]["paths"] = json!(2);
     let line = trace_line(&value);
     assert!(line.len() < TRACE_LINE_LIMIT);
     let decoded: Value = serde_json::from_str(line.strip_prefix(TRACE_PREFIX).unwrap()).unwrap();
     assert_eq!(decoded["truncated"], false);
     assert_eq!(decoded["nodes"].as_array().unwrap().len(), 4);
     assert_eq!(decoded["paths"].as_array().unwrap().len(), 2);
+    assert_eq!(decoded["totals"]["paths"], 2);
+    assert_eq!(decoded["resources"]["paths"], 4);
+    assert_eq!(decoded["resources"]["labels"], 8);
 }
 
 #[test]

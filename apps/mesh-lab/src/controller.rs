@@ -1134,6 +1134,75 @@ mod tests {
         assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_400), 1);
     }
     #[test]
+    fn a_full_pending_queue_cannot_allocate_an_untracked_path() {
+        use mesh_core::control::Payload;
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let node = &mut lab.nodes[0];
+        let epoch = node.session_epoch(peer).expect("real end-to-end session");
+        assert!(!node.mesh_paths(peer, 5000).is_empty());
+        let prior_pending: BTreeSet<_> = node.pending.keys().copied().collect();
+        // Queue real signed controls without wire I/O; keep the original capacity unchanged.
+        for index in node.pending.len()..node.limits.pending {
+            let mut id = [0; 16];
+            id[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
+            node.sign_packet(
+                peer,
+                peer,
+                &Payload::Probe {
+                    id,
+                    path: [0; 16],
+                    challenge: [0x31; 16],
+                    candidate: 0,
+                },
+                WALL + 5,
+                5000,
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(node.pending.len(), node.limits.pending);
+        let paths = node.resources().paths;
+        let labels = node.resources().labels;
+        let source_paths = node.source_paths.clone();
+        let sent = node.stats.udp_sent_frames;
+        let tcp_sent = node.stats.tcp_sent_frames;
+        let own = node.id();
+        node.trust.members.get_mut(&own).unwrap().data = false;
+        let denied = node.install(vec![own, peer], 60, WALL + 5, 5000);
+        assert!(
+            matches!(denied, Err(Error::Invalid("DATA_DENIED"))),
+            "{denied:?}"
+        );
+        node.trust.members.get_mut(&own).unwrap().data = true;
+        let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
+        assert!(
+            matches!(result, Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))),
+            "{result:?}"
+        );
+        assert_eq!(
+            node.resources().paths,
+            paths,
+            "failed admission leaked an Installer entry"
+        );
+        assert_eq!(node.resources().labels, labels);
+        assert_eq!(node.source_paths, source_paths);
+        assert_eq!(node.pending.len(), node.limits.pending);
+        assert_eq!(node.stats.udp_sent_frames, sent);
+        assert_eq!(node.stats.tcp_sent_frames, tcp_sent);
+        assert_eq!(node.session_epoch(peer), Some(epoch));
+        node.pending.retain(|id, _| prior_pending.contains(id));
+        let path = node
+            .install(vec![node.id(), peer], 60, WALL + 5, 5000)
+            .unwrap();
+        lab.pump(5025, 6000);
+        assert!(lab.nodes[0].is_active(path, 6000));
+        assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
+    }
+
+    #[test]
     fn unknown_intents_are_bounded_and_do_not_grant_membership_or_allocate_paths() {
         let mut lab = Lab::new(1);
         let n = &mut lab.nodes[0];
