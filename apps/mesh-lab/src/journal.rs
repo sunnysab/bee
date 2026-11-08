@@ -46,6 +46,20 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, u64)> {
 impl Journal {
     /// The caller supplies an owned, trusted directory. No private key is read or stored here.
     pub fn open(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
+        Self::open_inner(path, network, owner, true)
+    }
+
+    /// Opens an existing journal without initializing a missing store.
+    pub(crate) fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
+        Self::open_inner(path, network, owner, false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        network: NetworkId,
+        owner: NodeId,
+        allow_create: bool,
+    ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
         }
@@ -57,12 +71,22 @@ impl Journal {
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
             o
         };
-        let (mut file, created) = match options().create_new(true).open(path) {
-            Ok(file) => (file, true),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                (options().open(path)?, false)
+        let (mut file, created) = if allow_create {
+            match options().create_new(true).open(path) {
+                Ok(file) => (file, true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    (options().open(path)?, false)
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
+        } else {
+            match options().open(path) {
+                Ok(file) => (file, false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"));
+                }
+                Err(error) => return Err(error.into()),
+            }
         };
         file.try_lock()
             .map_err(|_| Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))?;
@@ -178,6 +202,82 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn open_existing_requires_a_journal_without_creating_it() {
+        let t = Temp::new();
+        let path = t.path();
+        assert!(matches!(
+            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+        ));
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    #[test]
+    fn open_existing_preserves_a_pristine_journal() {
+        let t = Temp::new();
+        let path = t.path();
+        let journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        assert!(journal.was_created());
+        assert!(journal.is_pristine());
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        let journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        assert!(!journal.was_created());
+        assert!(journal.is_pristine());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        drop(journal);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    #[test]
+    fn open_existing_burns_previously_reserved_ranges() {
+        let t = Temp::new();
+        let path = t.path();
+        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        assert_eq!(journal.reserve(100).unwrap(), 1..101);
+        drop(journal);
+        let mut journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        assert!(!journal.was_created());
+        assert!(!journal.is_pristine());
+        assert_eq!(journal.reserve(7).unwrap(), 101..108);
+        drop(journal);
+        let mut journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        assert_eq!(journal.reserve(2).unwrap(), 108..110);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), LENGTH as u64);
+    }
+    #[test]
+    fn open_existing_preserves_lock_context_and_file_safety_errors() {
+        let t = Temp::new();
+        let path = t.path();
+        let journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        assert!(matches!(
+            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
+        ));
+        drop(journal);
+        assert!(matches!(
+            Journal::open_existing(&path, [3; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
+        ));
+        let link = t.0.join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let original_error = Journal::open(&link, [1; 32], [2; 32]).err().unwrap();
+        let existing_error = Journal::open_existing(&link, [1; 32], [2; 32])
+            .err()
+            .unwrap();
+        assert!(!matches!(
+            existing_error,
+            Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")
+        ));
+        assert_eq!(existing_error.to_string(), original_error.to_string());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))
+        ));
     }
     #[test]
     fn reopen_burns_reserved_ranges_and_has_a_fixed_size() {

@@ -126,14 +126,18 @@ impl Node {
         binding.push(".m8-mode");
         let management_binding = PathBuf::from(binding);
         let managed = crate::management::mode::load(&management_binding, network, identity.id())?;
-        let mut journal = Journal::open(&config.sequence_file, network, identity.id())?;
+        let mut journal = if managed.is_some() {
+            Journal::open_existing(&config.sequence_file, network, identity.id())?
+        } else {
+            Journal::open(&config.sequence_file, network, identity.id())?
+        };
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
         let mut authorization = crate::authorization::Store::open(
             std::path::Path::new(&authorization_path),
             network,
             identity.id(),
-            journal.is_pristine(),
+            managed.is_none() && journal.is_pristine(),
             journal.was_created(),
         )?;
         for row in authorization.entries()? {
@@ -744,6 +748,69 @@ mod tests {
         assert!(nodes[1].trust.member(&a).is_ok());
         assert!(nodes[1].neighbor_epoch(a).is_none());
     }
+    #[test]
+    fn managed_pristine_journal_never_recreates_authorization() {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let root = Identity::generate().unwrap();
+        let identity = Identity::generate().unwrap();
+        let ticket = grant(&root, identity.public(), 1, WALL + 60);
+        let temp = Temp::new();
+        let sequence = temp.0.join("sequence");
+        let journal = Journal::open(&sequence, [7; 32], identity.id()).unwrap();
+        assert!(journal.is_pristine());
+        drop(journal);
+        let before = std::fs::read(&sequence).unwrap();
+        let state_file = temp.0.join("governance.state");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&state_file)
+            .unwrap();
+        file.write_all(b"must not open governance before the authorization floor")
+            .unwrap();
+        drop(file);
+        crate::management::mode::save(
+            &temp.0.join("sequence.m8-mode"),
+            &crate::management::Config {
+                state_file: state_file.clone(),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            [7; 32],
+            identity.id(),
+        )
+        .unwrap();
+        let result = Node::bind_member(
+            identity,
+            Config {
+                ticket,
+                authorities: vec![root.public()],
+                sequence_file: sequence.clone(),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            NetScope::LoopbackLab,
+            Limits {
+                memory_bytes: Limits::default().memory_bytes + crate::management::MEMORY_BOUND,
+                ..Default::default()
+            },
+            WALL,
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+        ));
+        assert!(!temp.0.join("sequence.auth").exists());
+        assert!(std::fs::read(&sequence).unwrap() == before);
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            b"must not open governance before the authorization floor"
+        );
+    }
+
     #[test]
     fn missing_companion_state_never_reinitializes_a_used_identity_journal() {
         let root = Identity::generate().unwrap();

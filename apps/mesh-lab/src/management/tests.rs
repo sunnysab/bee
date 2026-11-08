@@ -745,6 +745,119 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
 }
 
 #[test]
+fn managed_binding_requires_the_original_member_state_pair() {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut lab = managed_lab(1);
+    let key = lab.dir.join("pair-member.key");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    lab.nodes[0].identity.write_private(&mut file).unwrap();
+    drop(file);
+    let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
+    let state_file = lab.dir.join("pair.state");
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: state_file.clone(),
+                governance_public: lab.root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    lab.nodes.clear();
+    let sequence = lab.dir.join("0");
+    let authorization = lab.dir.join("0.auth");
+    let snapshots: Vec<_> = [
+        sequence.clone(),
+        authorization.clone(),
+        lab.dir.join("0.m8-mode"),
+        state_file,
+        lab.dir.join("pair.state.ipam"),
+    ]
+    .into_iter()
+    .map(|path| {
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    })
+    .collect();
+    let restore = || {
+        Node::bind_member(
+            crate::identity::load(&key).unwrap(),
+            crate::enrollment::Config {
+                ticket: ticket.clone(),
+                authorities: vec![lab.root.public()],
+                sequence_file: sequence.clone(),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            mesh_core::transport::NetScope::LoopbackLab,
+            crate::Limits {
+                memory_bytes: crate::Limits::default().memory_bytes + MEMORY_BOUND,
+                ..Default::default()
+            },
+            WALL,
+            0,
+        )
+    };
+    for (missing_sequence, missing_authorization) in [(true, true), (true, false), (false, true)] {
+        if missing_sequence {
+            std::fs::remove_file(&sequence).unwrap();
+        }
+        if missing_authorization {
+            std::fs::remove_file(&authorization).unwrap();
+        }
+        let expected = if missing_sequence {
+            "SEQUENCE_JOURNAL_REQUIRED"
+        } else {
+            "AUTHORIZATION_STORE_REQUIRED"
+        };
+        match restore() {
+            Err(Error::Invalid(code)) => assert_eq!(code, expected),
+            Err(error) => panic!("unexpected recovery error: {error}"),
+            Ok(node) => {
+                drop(node);
+                panic!("managed recovery recreated missing member persistence");
+            }
+        }
+        for (path, bytes) in &snapshots {
+            let missing = (*path == sequence && missing_sequence)
+                || (*path == authorization && missing_authorization);
+            if missing {
+                assert!(
+                    !path.exists(),
+                    "managed recovery created {}",
+                    path.display()
+                );
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+            } else {
+                assert!(
+                    std::fs::read(path).unwrap() == *bytes,
+                    "rejected recovery changed {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    let node = restore().unwrap();
+    assert!(node.management_ready());
+    assert_eq!(node.management_state().unwrap().root(), lab.root.public());
+}
+
+#[test]
 fn restoring_a_binding_never_creates_a_missing_file() {
     let lab = managed_lab(1);
     let state_file = lab.dir.join("binding-state");
