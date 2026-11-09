@@ -2616,9 +2616,32 @@ impl Node {
             return Err(std::io::Error::new(ErrorKind::WouldBlock, "STREAM_BACKPRESSURE").into());
         }
         let effects = self.paths.start(request, now / 1000, &access)?;
-        self.effects(effects, None, wall, now)?;
+        if let Err(error) = self.effects(effects, None, wall, now) {
+            self.abort_failed_install(path, wall, now);
+            return Err(error);
+        }
         self.source_paths.insert(path);
         Ok(path)
+    }
+    /// Retain the signed transaction's retirement metadata, but never retry its REQUEST.
+    /// A first install has one effect; TCP enqueue is atomic and nothing fallible follows it,
+    /// so an Err here cannot leave a successfully queued TCP REQUEST to withdraw.
+    fn abort_failed_install(&mut self, path: PathId, wall: u64, now: u64) {
+        let public = self.identity.public();
+        self.pending.retain(|_, pending| {
+            let Ok(frame) = mesh_wire::envelope::SignedFrame::decode(&pending.packet.bytes, UDP_MAX)
+            else {
+                return true;
+            };
+            !(frame.origin_public == &public
+                && matches!(Payload::decode(frame.header.message_type, frame.payload),
+                    Ok(Payload::Request(request)) if request.path == path && request.generation == 1))
+        });
+        // Transition before best-effort teardown, even if signing or sending RELEASE also fails.
+        // Preserve the original installation error; never clear signature windows or floors.
+        if let Ok(effects) = self.paths.release(path, now / 1000) {
+            let _ = self.effects(effects, None, wall, now);
+        }
     }
     pub fn is_active(&self, path: PathId, now: u64) -> bool {
         self.paths.route(path, now / 1000).is_ok()

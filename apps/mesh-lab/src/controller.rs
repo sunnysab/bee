@@ -1319,6 +1319,141 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
+        use mesh_core::control::{Envelope, Payload};
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let node = &mut lab.nodes[0];
+        let epoch = node.session_epoch(peer).unwrap();
+        let managed = node.mesh_paths(peer, 5000);
+        assert_eq!(managed.len(), 1);
+        let sources = node.source_paths.clone();
+        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
+        let remaining = node.signer.remaining();
+        // Shut down only this fixture's owned UDP write side: real kernel send fails after
+        // signing, while local_addr, adjacency and budget preflight remain valid.
+        use std::os::fd::AsRawFd;
+        let address = node.sockets[0].local_addr().unwrap();
+        node.sockets[0]
+            .connect(
+                node.neighbors[&peer]
+                    .configured
+                    .iter()
+                    .next()
+                    .copied()
+                    .unwrap(),
+            )
+            .unwrap();
+        // SAFETY: the socket remains owned and open for this call.
+        assert_eq!(
+            unsafe { libc::shutdown(node.sockets[0].as_raw_fd(), libc::SHUT_WR) },
+            0
+        );
+        let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
+        assert!(
+            matches!(&result, Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EPIPE)),
+            "{result:?}"
+        );
+        assert!(node.signer.remaining() < remaining, "REQUEST was signed");
+        let new_requests: Vec<_> = node
+            .pending
+            .iter()
+            .filter(|(id, _)| !pending.contains(*id))
+            .filter_map(|(_, p)| {
+                let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
+                match e.payload {
+                    Payload::Request(r) => Some(r.path),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert!(
+            new_requests.is_empty(),
+            "failed install still has a retryable REQUEST"
+        );
+        assert_eq!(node.source_paths, sources);
+        assert!(pending.iter().all(|id| node.pending.contains_key(id)));
+        // Replace only the failed fixture socket at the same loopback tuple, then run real retries.
+        drop(node.sockets.remove(0));
+        let socket = std::net::UdpSocket::bind(address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        node.sockets.insert(0, crate::runtime::Io::new(socket));
+        lab.pump(5025, 9000);
+        let node = &mut lab.nodes[0];
+        assert_eq!(node.paths.active_count(), managed.len());
+        assert_eq!(node.mesh_paths(peer, 9000), managed);
+        assert_eq!(node.source_paths, sources);
+        assert_eq!(node.session_epoch(peer), Some(epoch));
+        let fresh = node
+            .install(vec![node.id(), peer], 60, WALL + 9, 9000)
+            .unwrap();
+        lab.pump(9025, 10000);
+        assert!(lab.nodes[0].is_active(fresh, 10000));
+    }
+
+    #[test]
+    fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_other_paths() {
+        use mesh_core::control::{Envelope, Payload};
+        for ready in [false, true] {
+            let mut lab = Lab::new(2);
+            let peer = lab.nodes[1].id();
+            lab.nodes[0].connect_mesh(peer).unwrap();
+            lab.pump(0, 5000);
+            let previous = lab.nodes[0].mesh_paths(peer, 5000);
+            let source = lab.nodes[0].id();
+            let path = lab.nodes[0]
+                .install(vec![source, peer], 60, WALL + 5, 5000)
+                .unwrap();
+            lab.nodes[1].poll(WALL + 5, 5000).unwrap();
+            if ready {
+                lab.nodes[0].poll(WALL + 5, 5000).unwrap();
+                lab.nodes[1].poll(WALL + 5, 5000).unwrap();
+            }
+            let bytes = lab.nodes[1]
+                .responses
+                .values()
+                .flat_map(|r| &r.output)
+                .find_map(|p| {
+                    let e = Envelope::decode(&p.bytes, &lab.nodes[0].trust, WALL + 5).unwrap();
+                    let wanted = if ready {
+                        matches!(e.payload, Payload::Ready { path: id, .. } if id == path)
+                    } else {
+                        matches!(e.payload, Payload::Offer { path: id, .. } if id == path)
+                    };
+                    wanted.then(|| p.bytes.clone())
+                })
+                .expect("real signed response, held before source receipt");
+            let node = &mut lab.nodes[0];
+            assert_eq!(node.paths.phase(path), Some(Phase::Pending));
+            // Exercise the same cancellation primitive on a real in-flight transaction.
+            // This is a late-frame component test, not a second OS-error experiment.
+            node.abort_failed_install(path, WALL + 5, 5000);
+            assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+            let envelope = Envelope::decode(&bytes, &node.trust, WALL + 5).unwrap();
+            let address = node.neighbors[&peer]
+                .configured
+                .iter()
+                .next()
+                .copied()
+                .unwrap();
+            assert!(matches!(
+                node.control(&envelope, peer, address, &bytes, WALL + 5, 5000),
+                Err(Error::Invalid("PATH_DEAD"))
+            ));
+            for old in &previous {
+                assert!(node.is_active(*old, 5000));
+            }
+            assert!(!node.is_active(path, 5000));
+            let paths = node.paths.path_count();
+            node.abort_failed_install(path, WALL + 5, 5000);
+            assert_eq!(node.paths.path_count(), paths);
+            assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+        }
+    }
+
+    #[test]
     fn a_full_tcp_carrier_rejects_install_before_allocating_or_signing() {
         use mesh_core::control::Payload;
         let mut lab = Lab::new(2);
