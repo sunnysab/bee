@@ -19,24 +19,91 @@ use crate::errors::{
 use crate::PortMappingProtocol;
 
 const MAX_XML_DEPTH: usize = 64;
+const MAX_XML_NAMESPACE_COST: usize = MAX_RESPONSE_BYTES;
+// Conservative weight for cumulative namespace copying work, not an exact RSS or allocator limit.
+const XML_NAMESPACE_ENTRY_COST: usize = 128;
+
+#[cfg(test)]
+fn namespace_sample(namespace_count: usize, child_count: usize) -> String {
+    let mut xml = String::from("<root");
+    for index in 0..namespace_count {
+        xml.push_str(&format!(" xmlns:p{index}=\"urn:test:{index}\""));
+    }
+    xml.push('>');
+    for _ in 0..child_count {
+        xml.push_str("<node/>");
+    }
+    xml.push_str("</root>");
+    xml
+}
+
+#[test]
+fn xml_rejects_namespace_copy_amplification_before_building_the_tree() {
+    let xml = namespace_sample(256, 256);
+    assert!(xml.len() < MAX_RESPONSE_BYTES);
+    assert!(matches!(
+        parse_limited_xml(xml.as_bytes()),
+        Err(SearchError::InvalidResponse)
+    ));
+}
+
+#[test]
+fn xml_accepts_namespaces_without_copy_amplification() {
+    for (namespace_count, child_count) in [(256, 1), (1, 256)] {
+        let xml = namespace_sample(namespace_count, child_count);
+        assert!(parse_limited_xml(xml.as_bytes()).is_ok());
+    }
+
+    let soap = r#"<Envelope xmlns="http://schemas.xmlsoap.org/soap/envelope/"><Body><GetExternalIPAddressResponse><NewExternalIPAddress>192.0.2.1</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>"#;
+    assert!(parse_response(soap.to_owned(), "GetExternalIPAddressResponse").is_ok());
+}
+
+#[test]
+fn soap_rejects_namespace_copy_amplification_before_building_the_tree() {
+    let xml = namespace_sample(256, 256)
+        .replace("<root", "<Envelope")
+        .replace(
+            "</root>",
+            "<Body><GetExternalIPAddressResponse><NewExternalIPAddress>192.0.2.1</NewExternalIPAddress></GetExternalIPAddressResponse></Body></Envelope>",
+        );
+    assert!(xml.len() < MAX_RESPONSE_BYTES);
+    assert!(matches!(
+        parse_response(xml, "GetExternalIPAddressResponse"),
+        Err(RequestError::InvalidResponse(_))
+    ));
+}
 
 pub(crate) fn parse_limited_xml<R: io::Read>(resp: R) -> Result<Element, SearchError> {
     let mut body = Vec::new();
     resp.take(MAX_RESPONSE_BYTES as u64 + 1).read_to_end(&mut body)?;
-    if body.len() > MAX_RESPONSE_BYTES || !xml_depth_ok(&body) {
+    if body.len() > MAX_RESPONSE_BYTES || !xml_budget_ok(&body) {
         return Err(SearchError::InvalidResponse);
     }
     Ok(Element::parse(body.as_slice())?)
 }
 
-fn xml_depth_ok(body: &[u8]) -> bool {
+fn xml_budget_ok(body: &[u8]) -> bool {
     let mut depth = 0;
+    let mut namespace_cost = 0usize;
     for event in EventReader::new(body) {
         match event {
-            Ok(XmlEvent::StartElement { .. }) => {
+            Ok(XmlEvent::StartElement { namespace, .. }) => {
                 depth += 1;
                 if depth > MAX_XML_DEPTH {
                     return false;
+                }
+                for (prefix, uri) in namespace.iter() {
+                    let Some(cost) = namespace_cost
+                        .checked_add(prefix.len())
+                        .and_then(|cost| cost.checked_add(uri.len()))
+                        .and_then(|cost| cost.checked_add(XML_NAMESPACE_ENTRY_COST))
+                    else {
+                        return false;
+                    };
+                    if cost > MAX_XML_NAMESPACE_COST {
+                        return false;
+                    }
+                    namespace_cost = cost;
                 }
             }
             Ok(XmlEvent::EndElement { .. }) => depth = depth.saturating_sub(1),
@@ -345,7 +412,7 @@ pub struct RequestReponse {
 pub type RequestResult = Result<RequestReponse, RequestError>;
 
 pub fn parse_response(text: String, ok: &str) -> RequestResult {
-    if text.len() > MAX_RESPONSE_BYTES || !xml_depth_ok(text.as_bytes()) {
+    if text.len() > MAX_RESPONSE_BYTES || !xml_budget_ok(text.as_bytes()) {
         return Err(RequestError::InvalidResponse(text));
     }
     let mut xml = match xmltree::Element::parse(text.as_bytes()) {

@@ -17,6 +17,7 @@
 | Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
 | 常驻及桥接交付后的安全与 ASan 复验 | [源码 0c9baa2c 的运行证据](evidence/post-audit/current-product-security-0c9baa2c/README.md) |
 | 当前产品回归、IP 解析与测试夹具验证 | [源码 95959b14 的 CI 记录](evidence/post-audit/current-ci-95959b14/README.md)、[IP 解析器 fuzz](evidence/post-audit/022-member-ip-parser-fuzz/README.md)、[描述符夹具隔离](evidence/post-audit/023-joint-fd-test-isolation/README.md) |
+| UPnP XML 解析资源修复 | [命名空间累计复制预算、红绿回归与 ASan](evidence/post-audit/024-upnp-xml-namespace-budget/README.md) |
 | 构建、测试、专用 Harness 和环境限制 | [复验说明](audit/REPRODUCING.md) |
 | 删除计划、实际删除、恢复及剩余资产 | [清理报告](audit/CLEANUP-REPORT.md)、[机器清单](audit/cleanup-plan.json) |
 | 本轮机器可读结论 | [MIDTERM-GATE.json](audit/MIDTERM-GATE.json) |
