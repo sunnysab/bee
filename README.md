@@ -85,9 +85,9 @@ mesh-lab/         保留的 R1 研究实验工具与历史数据
 ## 安全限制与未实现项目
 
 - **尚不能部署公网 Relay**：默认监听器已要求HopAuth，签名关键扩展绑定Noise模式及Label epoch，受控UDP验证逐包MAC和replay；初步Cookie准入与有界预算已通过[G-S0实现验收](docs/gs0-implementation.md)，隔离重绑定、完整[G-S1](docs/gs1-implementation.md)与独立增量技术复核已通过，但真实公网压力和正式外部安全审计仍未完成。不能把已认证邻接等同于无条件中继授权。
-- 没有常驻自动 Rekey 调度器；实验显式驱动新握手、新路径及旧路径释放。达到时间/Counter 门限时旧 Session 拒绝继续加密，不能静默复用 nonce。
-- 没有产品级 Ticket/撤销分发、持久身份/序号或独立安全审计。Cookie/Retry已接公开来源准入，但只代表初步G-S0保护；HopAuth已接Label/UDP并通过受控回归，但不是完整公网安全结论。静态成员撤销仅作用本地信任视图。
-- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片与TCP流承载；当前按[纯TCP决策](docs/adr/m6-raw-tcp.md)复用既有Noise，TLS历史组件已删除。[旧源码的M4稳定化Gate曾通过](docs/m4-stabilization.md)，原停工与失败证据保留；尚无产品级自动拓扑/Gossip、WSS、动态PMTUD、DNS/服务/联邦或单流聚合。
+- 已启用的自治成员控制器会为目标 peer 检查 `needs_rekey` 并尝试新握手与路径更替；基础实验仍可显式驱动。新握手不保证在底层网络不可达时成功，达到时间/Counter 门限的旧 Session 拒绝继续加密，不能静默复用 nonce。
+- 已有设备本地身份、离线 Ticket 签发、持久序号与授权 floor、M8 签名治理同步及新身份重新入网；普通主机 TUN 接入、自动设备邀请和独立外部安全审计仍未完成。静态成员撤销只影响本地视图，M8 撤权须被远端实际接收并持久化；离线节点不能立即获知。Cookie/Retry、HopAuth 的受控回归不代表公网安全结论。
+- 已有同socket STUN、有限候选认证、重绑定与流粘滞PathManager的隔离实验；不宣称最优NAT打洞。已实现隔离TUN、Overlay分片与TCP流承载；当前按[纯TCP决策](docs/adr/m6-raw-tcp.md)复用既有Noise，TLS历史组件已删除。[旧源码的M4稳定化Gate曾通过](docs/m4-stabilization.md)，原停工与失败证据保留；已有有界自治拓扑/Gossip 与 M6 Service/Guest 原型；WSS、动态 PMTUD、DNS/联邦及完整三网络验收未完成，M7 原生单流聚合收益失败仍保留。
 - 默认UDP预算仍1200B；隔离M4组件已验证1280B IPv6 inner在underlay1280下通过端到端分片传输，稳定化后的完整受控M4验收已通过，仍非公网许可。
 - 默认M4路径表保留有界tombstone，满时明确失败而非静默重用；M5 opt-in已按ADR0010加入源配额、双钟/签名窗口/Label引用与replay floor门禁的退休策略，不能借此缩短Label隔离。
 - 引入最新稳定密码库不代表完成安全审计；golden vectors 保证本实现格式回归，不替代独立互操作验证。
