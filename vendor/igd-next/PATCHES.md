@@ -216,3 +216,11 @@ Tokio 受控发现将 SSDP 目标与实际回复源分开，校验 binding、实
 
 测试：`src/aio/controlled.rs` 的 `soap_tests` 覆盖实体解码、重复参数、Fault code、非单一 action、
 未命名 action、超长与超深消息。本次未执行任何命令，运行验证由父代理负责；不能据本段声称已跑通。
+
+## 增量：XML 累计实体替换和解码工作预算
+
+构树前 streaming 预检增加1MiB累计自定义实体替换额度、解码字节与128字节节点权重，并显式约束普通属性数量128和属性值64KiB。注释、空CDATA、PI及拆分文本计入工作量；既有原文上限、64层深度和命名空间累计复制预算不变。设备描述、SCPD、SOAP与受控SOAP检查共用这些限制，不改变认证、Native授权或公开错误类型。
+
+直接 xml-rs 依赖改用同版本0.8.29的 `../xml-rs-budget`；xmltree仍使用注册表原版。副本在四个自定义实体替换入口先扣费，再追加或重解析，并在属性值闭合引号处复验解码长度，覆盖普通属性与xmlns。来源、许可证、最小语义补丁与统一格式化说明见[副本说明](../xml-rs-budget/PATCHES.md)。原有版本与校验和不变；同步 workspace、fuzz、IGD、portmapper和gateway harness的五个锁文件，避免独立消费者因 `--locked` 拒绝。
+
+定向库测试为默认30、全功能75项通过，低层副本42项通过；小实体、混合节点内容和UTF-16正控保留。项目workspace与IGD的Clippy `-D warnings`和formatter通过；副本独立Clippy仍有与原归档一致的12个上游诊断，未加allow或顺手重构。首事件前峰值分配不是1MiB RSS承诺；累计预算也不等于Connectivity总资源验收。继承第2轮完整候选静态复审已接受，公开[证据与限制](../../docs/evidence/post-audit/025-upnp-xml-entity-budget/README.md)已归档。

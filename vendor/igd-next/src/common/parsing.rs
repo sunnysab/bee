@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 
 use url::{Host, Url};
-use xml::reader::{EventReader, XmlEvent};
+use xml::reader::XmlEvent;
 use xmltree::{self, Element};
 
 use crate::common::endpoint;
@@ -22,6 +22,9 @@ const MAX_XML_DEPTH: usize = 64;
 const MAX_XML_NAMESPACE_COST: usize = MAX_RESPONSE_BYTES;
 // Conservative weight for cumulative namespace copying work, not an exact RSS or allocator limit.
 const XML_NAMESPACE_ENTRY_COST: usize = 128;
+const MAX_XML_DECODED_BYTES: usize = MAX_RESPONSE_BYTES;
+const MAX_XML_ATTRIBUTES: usize = 128;
+const MAX_XML_ATTRIBUTE_BYTES: usize = 64 * 1024;
 
 #[cfg(test)]
 fn namespace_sample(namespace_count: usize, child_count: usize) -> String {
@@ -35,6 +38,191 @@ fn namespace_sample(namespace_count: usize, child_count: usize) -> String {
     }
     xml.push_str("</root>");
     xml
+}
+
+#[cfg(test)]
+fn expanded_entity_sample() -> String {
+    format!(
+        "<!DOCTYPE root [<!ENTITY x \"{}\">]><root>{}</root>",
+        "a".repeat(65536),
+        "<node>&x;</node>".repeat(32)
+    )
+}
+
+#[cfg(test)]
+fn xml_encodings(xml: &str) -> [Vec<u8>; 3] {
+    let mut little_endian = vec![0xff, 0xfe];
+    let mut big_endian = vec![0xfe, 0xff];
+    for unit in xml.encode_utf16() {
+        little_endian.extend_from_slice(&unit.to_le_bytes());
+        big_endian.extend_from_slice(&unit.to_be_bytes());
+    }
+    [xml.as_bytes().to_vec(), little_endian, big_endian]
+}
+
+#[test]
+fn xml_rejects_expanded_entity_work_before_building_the_tree() {
+    for xml in xml_encodings(&expanded_entity_sample()) {
+        assert!(xml.len() < MAX_RESPONSE_BYTES);
+        assert!(matches!(
+            parse_limited_xml(xml.as_slice()),
+            Err(SearchError::InvalidResponse)
+        ));
+    }
+}
+
+#[test]
+fn soap_rejects_expanded_entity_work_before_building_the_tree() {
+    let xml = expanded_entity_sample()
+        .replace("<!DOCTYPE root", "<!DOCTYPE Envelope")
+        .replace("<root>", "<Envelope><Body><Response>")
+        .replace("</root>", "</Response></Body></Envelope>");
+    assert!(xml.len() < MAX_RESPONSE_BYTES);
+    assert!(matches!(
+        parse_response(xml, "Response"),
+        Err(RequestError::InvalidResponse(_))
+    ));
+}
+
+#[test]
+fn xml_rejects_oversized_parser_events_before_building_the_tree() {
+    let oversized_value = format!("<root value=\"{}\"/>", "a".repeat(65537));
+    let mut oversized_attribute_count = String::from("<root");
+    for index in 0..129 {
+        oversized_attribute_count.push_str(&format!(" a{index}=\"x\""));
+    }
+    oversized_attribute_count.push_str("/>");
+    for xml in [oversized_value, oversized_attribute_count] {
+        assert!(xml.len() < MAX_RESPONSE_BYTES);
+        assert!(matches!(
+            parse_limited_xml(xml.as_bytes()),
+            Err(SearchError::InvalidResponse)
+        ));
+    }
+}
+
+#[test]
+fn xml_rejects_entity_expansion_inside_namespace_declarations() {
+    let mut xml = format!("<!DOCTYPE root [<!ENTITY x \"{}\">]><root", "a".repeat(32768));
+    for index in 0..128 {
+        xml.push_str(&format!(" xmlns:p{index}=\"&x;\""));
+    }
+    xml.push_str("/>");
+    for encoded in xml_encodings(&xml) {
+        assert!(encoded.len() < MAX_RESPONSE_BYTES);
+        assert!(matches!(
+            parse_limited_xml(encoded.as_slice()),
+            Err(SearchError::InvalidResponse)
+        ));
+    }
+}
+
+#[test]
+fn xml_attribute_byte_limits_cover_namespace_references() {
+    for name in ["a", "xmlns:p", "xmlns"] {
+        for bytes in [MAX_XML_ATTRIBUTE_BYTES, MAX_XML_ATTRIBUTE_BYTES + 1] {
+            for numeric in [false, true] {
+                let value = if numeric {
+                    "&#65;".repeat(bytes)
+                } else {
+                    "&x;".to_owned()
+                };
+                let xml = format!(
+                    "<!DOCTYPE root [<!ENTITY x \"{}\">]><root {name}=\"{value}\"/>",
+                    if numeric { String::new() } else { "a".repeat(bytes) }
+                );
+                for encoded in xml_encodings(&xml) {
+                    assert!(encoded.len() < MAX_RESPONSE_BYTES);
+                    let result = parse_limited_xml(encoded.as_slice());
+                    if bytes == MAX_XML_ATTRIBUTE_BYTES {
+                        assert!(result.is_ok());
+                    } else {
+                        assert!(matches!(result, Err(SearchError::InvalidResponse)));
+                    }
+                }
+                let soap = xml
+                    .replace("<!DOCTYPE root", "<!DOCTYPE Envelope")
+                    .replace("<root", "<Envelope")
+                    .replace("/>", "><Body><Response/></Body></Envelope>");
+                let result = parse_response(soap, "Response");
+                if bytes == MAX_XML_ATTRIBUTE_BYTES {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(RequestError::InvalidResponse(_))));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn xml_limits_reused_namespaces_in_attribute_names() {
+    for (attribute_count, accepted) in [(8, true), (128, false)] {
+        let mut xml = format!("<root xmlns:p=\"{}\"", "a".repeat(32 * 1024));
+        for index in 0..attribute_count {
+            xml.push_str(&format!(" p:a{index}=\"x\""));
+        }
+        xml.push_str("/>");
+        assert!(xml.len() < MAX_RESPONSE_BYTES);
+        let result = parse_limited_xml(xml.as_bytes());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(SearchError::InvalidResponse)));
+        }
+    }
+}
+
+#[test]
+fn xml_rejects_entity_generated_empty_nodes_and_comments() {
+    for replacement in [
+        "<![CDATA[]]>",
+        "<!-- -->",
+        "<!--abc-->",
+        "<?p?>",
+        "<?p x?>",
+        "a<![CDATA[b]]>c",
+        "a<?p?>b",
+    ] {
+        let xml = format!(
+            "<!DOCTYPE root [<!ENTITY x \"{}\">]><root>{}</root>",
+            replacement.repeat(128),
+            "&x;".repeat(128)
+        );
+        assert!(xml.len() < MAX_RESPONSE_BYTES);
+        assert!(matches!(
+            parse_limited_xml(xml.as_bytes()),
+            Err(SearchError::InvalidResponse)
+        ));
+        let bounded = format!(
+            "<!DOCTYPE root [<!ENTITY x \"{}\">]><root>{}</root>",
+            replacement.repeat(8),
+            "&x;".repeat(8)
+        );
+        assert!(parse_limited_xml(bounded.as_bytes()).is_ok());
+    }
+}
+
+#[test]
+fn xml_accepts_bounded_entities_and_standard_escapes() {
+    let xml = r#"<!DOCTYPE root [<!ENTITY x "short text">]><root>&x;&amp;&lt;&gt;&apos;&quot;&#65;</root>"#;
+    for encoded in xml_encodings(xml) {
+        assert!(parse_limited_xml(encoded.as_slice()).is_ok());
+    }
+    let mixed = r#"<!DOCTYPE root [<!ENTITY x "café 😀">]><root xmlns:p="urn:test" p:label="&x;" plain="a&amp;b">before &x;&amp;&lt;&gt;&apos;&quot;&#65;<!--note é--><![CDATA[<raw>😀]]><?step short?> after</root>"#;
+    for encoded in xml_encodings(mixed) {
+        let checked = parse_limited_xml(encoded.as_slice()).unwrap();
+        let direct = Element::parse(encoded.as_slice()).unwrap();
+        assert_eq!(checked.prefix, direct.prefix);
+        assert_eq!(checked.namespace, direct.namespace);
+        assert_eq!(checked.namespaces, direct.namespaces);
+        assert_eq!(checked.name, direct.name);
+        assert_eq!(checked.attributes, direct.attributes);
+        // There are no child elements, so this Debug comparison contains no attribute maps.
+        assert_eq!(format!("{:?}", checked.children), format!("{:?}", direct.children));
+    }
+    let soap = "<Envelope><Body><Response><Value>a&amp;b</Value></Response></Body></Envelope>";
+    assert!(parse_response(soap.to_owned(), "Response").is_ok());
 }
 
 #[test]
@@ -82,15 +270,66 @@ pub(crate) fn parse_limited_xml<R: io::Read>(resp: R) -> Result<Element, SearchE
     Ok(Element::parse(body.as_slice())?)
 }
 
+fn xml_charge_decoded(remaining: &mut usize, bytes: usize) -> bool {
+    let Some(next) = remaining.checked_sub(bytes) else {
+        return false;
+    };
+    *remaining = next;
+    true
+}
+
+fn xml_name_within_budget(name: &xml::name::OwnedName, remaining: &mut usize) -> bool {
+    for part in [
+        Some(name.local_name.as_str()),
+        name.prefix.as_deref(),
+        name.namespace.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !xml_charge_decoded(remaining, part.len()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn xml_budget_ok(body: &[u8]) -> bool {
     let mut depth = 0;
     let mut namespace_cost = 0usize;
-    for event in EventReader::new(body) {
+    let mut decoded_remaining = MAX_XML_DECODED_BYTES;
+    let reader = xml::reader::ParserConfig2::default()
+        .ignore_comments(false)
+        .max_entity_expansion_length(MAX_XML_DECODED_BYTES)
+        .max_data_length(MAX_XML_DECODED_BYTES)
+        .max_name_length(MAX_XML_DECODED_BYTES)
+        .max_attribute_length(MAX_XML_ATTRIBUTE_BYTES)
+        .max_attributes(MAX_XML_ATTRIBUTES)
+        .create_reader(body);
+    for event in reader {
         match event {
-            Ok(XmlEvent::StartElement { namespace, .. }) => {
+            Ok(XmlEvent::StartElement {
+                name,
+                attributes,
+                namespace,
+            }) => {
+                if !xml_charge_decoded(&mut decoded_remaining, 128) {
+                    return false;
+                }
                 depth += 1;
                 if depth > MAX_XML_DEPTH {
                     return false;
+                }
+                if attributes.len() > MAX_XML_ATTRIBUTES || !xml_name_within_budget(&name, &mut decoded_remaining) {
+                    return false;
+                }
+                for attribute in attributes {
+                    if attribute.value.len() > MAX_XML_ATTRIBUTE_BYTES
+                        || !xml_name_within_budget(&attribute.name, &mut decoded_remaining)
+                        || !xml_charge_decoded(&mut decoded_remaining, attribute.value.len())
+                    {
+                        return false;
+                    }
                 }
                 for (prefix, uri) in namespace.iter() {
                     let Some(cost) = namespace_cost
@@ -107,6 +346,28 @@ fn xml_budget_ok(body: &[u8]) -> bool {
                 }
             }
             Ok(XmlEvent::EndElement { .. }) => depth = depth.saturating_sub(1),
+            Ok(XmlEvent::Characters(text))
+            | Ok(XmlEvent::CData(text))
+            | Ok(XmlEvent::Whitespace(text))
+            | Ok(XmlEvent::Comment(text)) => {
+                if !xml_charge_decoded(&mut decoded_remaining, 128)
+                    || !xml_charge_decoded(&mut decoded_remaining, text.len())
+                {
+                    return false;
+                }
+            }
+            Ok(XmlEvent::ProcessingInstruction { name, data }) => {
+                if !xml_charge_decoded(&mut decoded_remaining, 128)
+                    || !xml_charge_decoded(&mut decoded_remaining, name.len())
+                {
+                    return false;
+                }
+                if let Some(data) = data {
+                    if !xml_charge_decoded(&mut decoded_remaining, data.len()) {
+                        return false;
+                    }
+                }
+            }
             Err(_) => return false,
             _ => {}
         }

@@ -171,6 +171,7 @@ version = "2"
 
 [dependencies.xml-rs]
 version = "0.8"
+path = "../xml-rs-budget"
 
 [dependencies.xmltree]
 version = "0.10"
