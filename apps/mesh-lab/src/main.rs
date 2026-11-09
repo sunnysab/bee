@@ -12,7 +12,49 @@ mod failover;
 mod hidden;
 mod peer;
 mod probe;
+#[cfg(target_os = "linux")]
+mod provision;
 mod relay;
+
+const HELP: &str = "Bee Mesh
+
+Usage:
+  mesh-lab member <config>
+  mesh-lab member-native <config> <permit>
+  mesh-lab guest <config>
+  mesh-lab guest-native <config> <permit>
+  mesh-lab guest-key <network-id> <path>
+  mesh-lab identity-create <path>
+  mesh-lab identity-show <path>
+  mesh-lab ticket-issue <config>
+  mesh-lab member-rejoin <config>
+  mesh-lab member-rejoin-issue <config>
+  mesh-lab fixture <directory> <count>
+  mesh-lab l3
+  mesh-lab [--json] <scenario>
+  mesh-lab --help
+
+Members and guests:
+  member                 Run a member with the supplied configuration
+  member-native          Run a member with an explicit host permit
+  guest                  Run a guest with the supplied configuration
+  guest-native           Run a guest with an explicit host permit
+  guest-key              Create a new guest identity for a network
+  identity-create        Create a local identity without sharing its private key
+  identity-show          Show an identity's public key and identifiers
+  ticket-issue           Issue a membership ticket for a device's public key
+  member-rejoin          Request a fresh identity for a managed member
+  member-rejoin-issue    Authorize a managed member's rejoin request
+
+Experiments:
+  fixture                Create fresh local test identities (2 to 4 nodes)
+  l3                     Run the isolated TUN experiment
+  all                    Run all loopback scenarios
+  direct relay multihop dualstack rekey failover faults hopauth hop_rekey
+  nat_stun nat_peer nat_relay nat_hidden nat_dual nat_failover
+
+Configuration and operating instructions: docs/operations.md
+";
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -27,9 +69,34 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h" | "help")) {
+        print!("{HELP}");
+        return std::process::ExitCode::SUCCESS;
+    }
     let structured = args.first().is_some_and(|arg| arg == "--json");
     if structured {
         args.remove(0);
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, path] = args.as_slice()
+        && matches!(
+            mode.as_str(),
+            "identity-create" | "identity-show" | "ticket-issue"
+        )
+    {
+        return match provision::run(mode, std::path::Path::new(path)) {
+            Ok(value) => {
+                use std::io::Write;
+                match writeln!(std::io::stdout().lock(), "{value}") {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(_) => std::process::ExitCode::FAILURE,
+                }
+            }
+            Err(error) => {
+                eprintln!("PROVISION_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(target_os = "linux")]
     if let [mode, config] = args.as_slice()
@@ -174,10 +241,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(cell.exit_code());
     }
     if name != "all" && !SCENARIOS.contains(&name) {
-        eprintln!(
-            "usage: mesh-lab [--json] [all|nat_stun|nat_peer|nat_relay|nat_hidden|nat_dual|nat_failover|{}]",
-            SCENARIOS.join("|")
-        );
+        eprint!("{HELP}");
         return std::process::ExitCode::from(2);
     }
     let scenarios: Vec<_> = if name == "all" {

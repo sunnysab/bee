@@ -25,10 +25,18 @@ M8 的历史 Gate 绑定源码 `8fda4bcfda1c8b190d1c84dd3b19c88bd88ef521`，已�
 ```bash
 rustup component add rustfmt clippy
 bash scripts/check.sh
+cargo run -p mesh-lab -- --help
 cargo run -p mesh-lab -- all
 # 单个场景：direct relay multihop dualstack rekey failover faults hopauth hop_rekey
 cargo run -p mesh-lab -- relay
 ```
+
+`--help` 列出已有成员、访客、身份重新入网与实验入口。成员运行使用
+`mesh-lab member CONFIG`；已有 Native 许可时使用 `mesh-lab member-native CONFIG PERMIT`。
+配置、状态文件和退出方式见[运维说明](docs/operations.md)。`fixture` 用于生成一次性测试身份，
+不是日常创网或设备邀请命令；当前成员入口仍要求协调器准备业务 namespace。
+设备自行生成身份、管理员按公钥签发票据的操作见[身份与成员票据](docs/node-provisioning.md)，
+对应 `identity-create`、`identity-show`、`ticket-issue`，不需要传送设备私钥。
 
 构建沿用本机 `~/.cargo/config.toml` 的 linker 配置，不要求 GCC/bfd，也不覆盖你选择的 mold。实验 CLI 使用 `mimalloc 0.1.52` 作为全局分配器；协议库不强制替宿主选择 allocator。
 
