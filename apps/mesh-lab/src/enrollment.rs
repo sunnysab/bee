@@ -1133,45 +1133,60 @@ mod tests {
             let mut recovered_at = None;
             for now in (restarted_at..=restarted_at + 18_000).step_by(100) {
                 for _ in 0..64 {
-                    nodes[0].poll(WALL + now / 1000, now).unwrap();
-                    loop {
-                        let (length, source) = match nodes[1].sockets[0].recv_from(&mut buffer) {
-                            Ok(value) => value,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(error) => panic!("owned socket receive: {error}"),
-                        };
-                        let response =
-                            mesh_wire::envelope::SignedFrame::decode(&buffer[..length], UDP_MAX)
-                                .ok()
-                                .and_then(|frame| {
-                                    Payload::decode(frame.header.message_type, frame.payload).ok()
-                                })
-                                .is_some_and(|payload| {
-                                    matches!(
-                                        payload,
-                                        Payload::Signal {
-                                            mode: Mode::NeighborAuth,
-                                            step: 2,
-                                            ..
-                                        }
-                                    )
-                                });
-                        let result = nodes[1].datagram(
-                            source,
-                            &mut buffer[..length],
-                            WALL + now / 1000,
-                            now,
-                            true,
-                        );
-                        if response {
-                            responses += 1;
-                            assert!(
-                                result.is_ok(),
-                                "NeighborAuth step2 admission failed: {result:?}; held_ready={hold_ready}, expired_validation={expire_validation}"
+                    for node in nodes.iter_mut() {
+                        // This component owns every receive. A subsequent poll could consume a
+                        // newly arrived response between the empty read and the observation.
+                        node.paths.observe_time(WALL + now / 1000, now / 1000);
+                        node.enrollment_tick(WALL + now / 1000, now).unwrap();
+                        loop {
+                            let (length, source) = match node.sockets[0].recv_from(&mut buffer) {
+                                Ok(value) => value,
+                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                    break;
+                                }
+                                Err(error) => panic!("owned socket receive: {error}"),
+                            };
+                            let response = mesh_wire::envelope::SignedFrame::decode(
+                                &buffer[..length],
+                                UDP_MAX,
+                            )
+                            .ok()
+                            .and_then(|frame| {
+                                Payload::decode(frame.header.message_type, frame.payload).ok()
+                            })
+                            .is_some_and(|payload| {
+                                matches!(
+                                    payload,
+                                    Payload::Signal {
+                                        mode: Mode::NeighborAuth,
+                                        step: 2,
+                                        ..
+                                    }
+                                )
+                            });
+                            let result = node.datagram_at_from(
+                                0,
+                                source,
+                                &mut buffer[..length],
+                                WALL + now / 1000,
+                                now,
+                                (true, Some(mesh_core::transport::TransportKind::Udp4)),
                             );
+                            if response {
+                                responses += 1;
+                                assert!(
+                                    result.is_ok(),
+                                    "NeighborAuth step2 admission failed: {result:?}; held_ready={hold_ready}, expired_validation={expire_validation}"
+                                );
+                            }
+                            if let Err(error) = result {
+                                node.record_drop(error);
+                            }
                         }
+                        node.maintain(WALL + now / 1000, now).unwrap();
+                        node.autonomy_tick(WALL + now / 1000, now).unwrap();
+                        node.controller_tick(WALL + now / 1000, now).unwrap();
                     }
-                    nodes[1].poll(WALL + now / 1000, now).unwrap();
                 }
                 if recovered_at.is_none() && nodes[1].neighbor_epoch(origin).is_some() {
                     recovered_at = Some(now);
