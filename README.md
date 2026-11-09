@@ -147,7 +147,9 @@ timeout --kill-after=5s 150s unshare --user --map-root-user --mount --net \
 稳定化修复保留了已有数据链路：实际出口MTU绑定socket/remote，缺邻接仍NO_NEIGHBOR，TLS替换显式区分wall/monotonic；新源码G-S1、376普通测试、全部6个ignored、4×20k ASan/fuzz、真实十轮与独立静态复核均通过。复跑完整门禁和限制见[M4稳定化说明](docs/m4-stabilization.md)。该次M4稳定化不包含M5，两个公网许可仍false。后续M5已进入组件阶段，见下节。
 
 
-## M5 自治组网：本地验证已推进，完整验收仍阻塞
+## M5 自治组网：历史本地验证与物理验收阻塞记录
+
+下文保留该阶段的测试数量、PASS与“未进入M6”等当时表述；当前审计后进展见[跟进记录](docs/audit/FOLLOWUP.md)和[功能矩阵](docs/audit/FEATURE-MATRIX.md)，不据此判断最新HEAD的阶段状态。
 
 [阶段记录](docs/m5-implementation.md)与[结构化状态](docs/evidence/m5-progress.json)区分组件、本地安全Gate和物理验收。已实现Authority Ticket、可信Bootstrap、运行时Gossip/反熵、真实双向Link、自动双栈发现与认证、Planner→Noise→Installer/READY/PathManager自动主备、持久身份/接收授权floor和进程恢复，默认M4模式保留。
 

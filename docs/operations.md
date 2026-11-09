@@ -57,26 +57,29 @@
 
 ## 6. 退出语义
 
+下列stdin、运行期限和默认SIGTERM行为适用于原member/guest入口，不适用于member-daemon/member-daemon-native，也不规定SDK宿主的信号或整体退出策略。
+
 - 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、退休 Native 能力、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
-- SIGTERM：产品进程没有安装信号处理器，默认动作直接终止，上述异步收尾与 `stopped` 事件都不会执行，因此不保证日志落盘、任务 join 或远端资源释放。
+- SIGTERM：原member/guest入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务join或远端资源释放。member-daemon/member-daemon-native已处理SIGINT/SIGTERM并进入收尾，具体边界见[常驻成员](member-daemon.md)。
 - SIGKILL：不可捕获，必然跳过全部收尾。
-- 正常退出只保证实现范围内的本地停止与有界释放尝试，不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约；只有经授权的独立网关状态核验才能确认远端结果。
+- 正常退出按各模块执行本地停止与释放尝试；存储系统调用依赖内核返回，不承诺SDK整体有硬退出上限。daemon还显式等待管理writer关闭，不能把所有入口的`stopped`、返回或future取消统一解释为所有worker已退出。也不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约；只有经授权的独立网关状态核验才能确认远端结果。
 - 前台进程异常退出后，先确认进程已消失再动状态目录，避免与残留进程的文件锁冲突。
 
 ## 7. 复验与恢复步骤
 
-1. 停止写入：优先 `{"op":"stop"}` 并等待 `stopped`；无响应时按第 6 节理解残留，不要在进程仍存活时改文件。
+1. 停止写入：原member/guest优先通过stdin发送 `{"op":"stop"}` 并等待 `stopped`；daemon使用[本地控制socket](member-daemon.md)停止。无响应时按第6节理解残留，不要在进程仍存活时改文件。
 2. 保留原字节：整目录复制到新位置并记录 SHA-256；原件不修改、不删除。
 3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `mesh-lab member <config>` 前台启动。management 的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `M8_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
 4. 判断结果：能 `ready` 且 `status` 正常，只证明副本满足本地加载条件，**不证明它是最新状态，也不证明可以安全重新加入原网络**。整份旧快照可能内部一致，但丢失后来的撤销和序号预留；未经权威端及其他可信状态核对，不得把它作为可上线的回退点。报 `*_CORRUPT`、generation 不连续或跨槽回滚，则连本地加载条件也不成立。
-5. 当前没有安全恢复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
+5. 当前没有旧身份损坏状态修复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
 6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续，不能绕过反回滚检查后继续使用旧文件。
 
 受管成员可使用[一次性新身份重新入网入口](member-rejoin.md)：在同一活会话内向当前可信治理方申请固定证明，构建全新目录并最后发布新私钥。它不读取旧目录，不修复旧身份，也不证明离线节点已撤销永久旧凭据。失败目录不能补建或续写；`REJOIN_PUBLISH_UNCERTAIN` 只允许 existing-only 逐项核验。
 
 ## 8. 已验证范围与未覆盖项
 
-- 已完成[受控离线演练](recovery-drill.md)：正式 `member` 进程正常停止后备份整套状态，通过 mount namespace 保持绝对路径，在副本上验证完整加载、精确损坏/缺失拒绝、manifest 混用拦截和旧快照不得据 ready 入网。原件及快照摘要与 inode/mtime/ctime 不变。这不实现损坏数据修复，不证明安全重新入网；首次 queued/committed 协调失败保留，结果以对应证据为准。
+- [006历史受控离线演练](evidence/post-audit/006-offline-recovery/validation.json)已在其固定源码上完成：[执行方式](recovery-drill.md)使用正式 `member` 进程正常停止后备份整套状态，通过 mount namespace 保持绝对路径，在副本上验证完整加载、精确损坏/缺失拒绝、manifest 混用拦截和旧快照不得据 ready 入网。原件及快照摘要与 inode/mtime/ctime 不变。这不实现损坏数据修复，不证明安全重新入网；首次 queued/committed 协调失败保留，结果以对应证据为准。
+- 后续[028](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)补充发布与签发错误，[030](evidence/post-audit/030-member-rejoin-owned-state/README.md)核验真实完整旧树不变及无资源继承，均为普通测试，不是S0副本恢复。[029](evidence/post-audit/029-recovery-msq2-manifest/README.md)的24项selfcheck只验证协调器前置判断；当前原八case及真实隔离联合验证尚未执行，安全恢复任务仍未完成。
 - 没有生产验证：没有多物理机、长期运行或真实网关生命周期证据；M5 恢复专项仍有未定位的失败，承接范围见 [审计后跟进](audit/FOLLOWUP.md)。
 - 容量数字来自代码常量，未做极限压力测量；admission 内存估算不等于 RSS 上限，需要实测。
 - 不涉及凭据、密钥文件内容的查看或导出，也不建议改动宿主网络配置；这些不属于本文件的运维范围。
