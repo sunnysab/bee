@@ -684,6 +684,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "path_mode",
             "aggregate",
             "management",
+            "legacy_management_mode",
             "statistics",
         ],
     )?;
@@ -737,7 +738,20 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let initial = wall()?;
     let network = ticket.claims.network;
     let local = identity.id();
+    let mut legacy_mode = match cfg.get("legacy_management_mode") {
+        None => None,
+        Some(Value::String(mode)) if mode == "managed" => {
+            Some(crate::enrollment::LegacyMemberMode::Managed)
+        }
+        Some(Value::String(mode)) if mode == "unmanaged" => {
+            Some(crate::enrollment::LegacyMemberMode::Unmanaged)
+        }
+        _ => return Err(bad()),
+    };
     let (requested, signer_file) = management_config(cfg.get("management"), initialize)?;
+    if requested.is_some() && legacy_mode == Some(crate::enrollment::LegacyMemberMode::Unmanaged) {
+        return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
+    }
     let mut binding = directory.join("member.sequence").into_os_string();
     binding.push(".m8-mode");
     let stored = crate::management::mode::load(Path::new(&binding), network, local)?;
@@ -748,6 +762,23 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         {
             // Preserve the CLI's path check before any member persistence is opened.
             return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+        }
+    }
+    // Resolve Native authorization before the additional Journal format precheck.
+    let native_permit = permit_path
+        .map(|path| crate::permit::load(path, network, local))
+        .transpose()?;
+    if requested.is_some() && legacy_mode.is_none() {
+        match crate::journal::Journal::open_existing(
+            &directory.join("member.sequence"),
+            network,
+            local,
+        ) {
+            Ok(journal) if journal.management_mode().is_none() => {
+                legacy_mode = Some(crate::enrollment::LegacyMemberMode::Managed);
+            }
+            Ok(_) | Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {}
+            Err(error) => return Err(error),
         }
     }
     let management = requested.or(stored);
@@ -766,8 +797,9 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         ticket,
         authorities: roots,
         sequence_file: directory.join("member.sequence"),
+        legacy_mode,
     };
-    let mut node = match permit_path {
+    let mut node = match native_permit {
         None => Node::bind_member(
             identity,
             enrollment,
@@ -777,10 +809,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             initial,
             0,
         )?,
-        Some(path) => {
-            // Real identity and ticket facts are only available here; resolving the permit now
-            // keeps the durable Journal, member sockets and TUN strictly behind it.
-            let permit = crate::permit::load(path, network, local)?;
+        Some(permit) => {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
@@ -1500,6 +1529,46 @@ mod tests {
                 assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
             }
         }
+        let mut conflicting = config.clone();
+        conflicting["legacy_management_mode"] = json!("unmanaged");
+        write_protected(&path, conflicting.to_string().as_bytes());
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("MEMBER_MODE_CONFLICT"))
+        ));
+        // Real MSQ2 managed history must reject before touching the invalid auth sentinel or
+        // attempting the deliberately occupied member socket, even without management config.
+        std::fs::remove_file(state.join("member.sequence")).unwrap();
+        let mut journal = crate::journal::Journal::open_member(
+            &state.join("member.sequence"),
+            [7; 32],
+            local.id(),
+            true,
+        )
+        .unwrap();
+        journal.require_management().unwrap();
+        drop(journal);
+        let sequence_before = std::fs::read(state.join("member.sequence")).unwrap();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut automatic = config.clone();
+        automatic.as_object_mut().unwrap().remove("management");
+        automatic["bind"] = json!([occupied.local_addr().unwrap().to_string()]);
+        write_protected(&path, automatic.to_string().as_bytes());
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        ));
+        assert_eq!(
+            std::fs::read(state.join("member.sequence")).unwrap(),
+            sequence_before
+        );
+        assert_eq!(
+            std::fs::read(state.join("member.sequence.auth")).unwrap(),
+            b"unchanged floor"
+        );
+        assert!(!state.join("service").exists());
+        write_protected(&state.join("member.sequence"), b"unchanged journal");
+        write_protected(&path, config.to_string().as_bytes());
         std::fs::create_dir(&governance).unwrap();
         write_protected(&state_file, b"test-owned canonical path");
         crate::management::mode::save(

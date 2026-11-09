@@ -304,6 +304,7 @@ fn member_at(
             ticket: ticket.clone(),
             authorities: vec![root.public()],
             sequence_file: scratch.0.join(name),
+            legacy_mode: None,
         },
         addresses,
         NetScope::IsolatedLab,

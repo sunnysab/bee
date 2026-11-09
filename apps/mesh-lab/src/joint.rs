@@ -1230,6 +1230,7 @@ impl Context {
             ticket,
             authorities: vec![self.root],
             sequence_file: self.work.join(format!("journal-{}", ROLES[role])),
+            legacy_mode: None,
         };
         Node::bind_native_member(
             identity,
@@ -2270,6 +2271,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
             ticket: tickets[1].clone(),
             authorities: vec![context.root],
             sequence_file: journal_path.clone(),
+            legacy_mode: None,
         },
         &[family.socket(PORTS[1])],
         Limits::default(),

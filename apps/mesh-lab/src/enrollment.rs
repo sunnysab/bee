@@ -15,10 +15,19 @@ const MEMORY_BOUND: usize =
 const LEASE: u64 = 65_536;
 const LOW_WATER: u64 = 32_768;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Operator assertion for legacy MSQ1 state, which contains no management-history bit.
+pub enum LegacyMemberMode {
+    Managed,
+    Unmanaged,
+}
+
 pub struct Config {
     pub ticket: Ticket,
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
+    /// Required for an old unbound MSQ1 member. This never migrates or repairs its state.
+    pub legacy_mode: Option<LegacyMemberMode>,
 }
 pub(crate) struct Enrollment {
     pub(crate) management_binding: PathBuf,
@@ -34,6 +43,20 @@ pub(crate) struct Enrollment {
 }
 
 impl Enrollment {
+    pub(crate) fn require_management(&mut self) -> Result<()> {
+        if self.journal.management_mode().is_none()
+            && crate::management::mode::load(
+                &self.management_binding,
+                self.own.claims.network,
+                mesh_core::identity::node_id(&self.own.claims.subject),
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.journal.require_management()
+    }
+
     /// Admission's side-effect-free checks, also used to stage a complete local seed batch.
     pub(crate) fn preflight_member_ticket(
         &self,
@@ -129,8 +152,24 @@ impl Node {
         let mut journal = if managed.is_some() {
             Journal::open_existing(&config.sequence_file, network, identity.id())?
         } else {
-            Journal::open(&config.sequence_file, network, identity.id())?
+            Journal::open_member(&config.sequence_file, network, identity.id(), true)?
         };
+        match (
+            journal.management_mode(),
+            managed.is_some(),
+            config.legacy_mode,
+        ) {
+            (Some(true), false, _) | (None, false, Some(LegacyMemberMode::Managed)) => {
+                return Err(Error::Invalid("M8_BINDING_REQUIRED"));
+            }
+            (Some(false), true, _)
+            | (_, true, Some(LegacyMemberMode::Unmanaged))
+            | (Some(false), _, Some(LegacyMemberMode::Managed)) => {
+                return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
+            }
+            (None, false, None) => return Err(Error::Invalid("MEMBER_MODE_REQUIRED")),
+            _ => {}
+        }
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
         let mut authorization = crate::authorization::Store::open(
@@ -208,6 +247,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<NodeId> {
+        self.check_management_available()?;
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         if self.neighbors.contains_key(&id) {
             return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));
@@ -226,6 +266,7 @@ impl Node {
     /// Trusted host admission (including explicit bootstrap pins); network callers must first
     /// verify subject possession. Roles come from Authority; revisions retire old contexts.
     pub fn admit_member_ticket(&mut self, ticket: Ticket, wall: u64, now: u64) -> Result<bool> {
+        self.check_management_available()?;
         let id = mesh_core::identity::node_id(&ticket.claims.subject);
         let prior = self.trust.members.contains_key(&id);
         let admission = (|| {
@@ -290,6 +331,7 @@ impl Node {
 
     /// Public send APIs may run just before poll: a cached Trust is not a fresh lease.
     pub(crate) fn check_member_lease(&self, peer: NodeId, now: u64, data: bool) -> Result<()> {
+        self.check_management_available()?;
         let Some(state) = &self.enrollment else {
             return Ok(());
         };
@@ -304,6 +346,7 @@ impl Node {
 
     /// A record sequence has a durable reservation independent of the DATA counter/key domain.
     pub fn next_record_sequence(&mut self) -> Result<u64> {
+        self.check_management_available()?;
         let state = self
             .enrollment
             .as_mut()
@@ -317,6 +360,7 @@ impl Node {
     }
 
     pub(crate) fn enrollment_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.check_management_available()?;
         let Some(state) = self.enrollment.as_mut() else {
             return Ok(());
         };
@@ -449,6 +493,7 @@ mod tests {
                 ticket,
                 authorities: vec![root.public()],
                 sequence_file: path,
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             NetScope::LoopbackLab,
@@ -863,6 +908,7 @@ mod tests {
                 ticket,
                 authorities: vec![root.public()],
                 sequence_file: sequence.clone(),
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             NetScope::LoopbackLab,
@@ -906,6 +952,7 @@ mod tests {
                 ticket,
                 authorities: vec![root.public()],
                 sequence_file: path,
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             NetScope::LoopbackLab,
@@ -953,3 +1000,6 @@ mod tests {
         assert!(receiver.trust.member(&a).is_ok());
     }
 }
+
+#[cfg(test)]
+mod mode_tests;

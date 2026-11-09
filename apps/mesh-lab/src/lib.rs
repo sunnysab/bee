@@ -440,6 +440,7 @@ pub struct Node {
     ))]
     native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     management_view: Option<ManagementView>,
+    management_failed: bool,
     #[cfg(target_os = "linux")]
     management_plane: Option<management::Plane>,
     #[cfg(target_os = "linux")]
@@ -661,6 +662,7 @@ impl Node {
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             management_view: None,
+            management_failed: false,
             #[cfg(target_os = "linux")]
             management_plane: None,
             #[cfg(target_os = "linux")]
@@ -758,11 +760,21 @@ impl Node {
         Ok(())
     }
 
+    fn check_management_available(&self) -> Result<()> {
+        if self.management_failed {
+            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+        }
+        Ok(())
+    }
+
     fn native_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         #[cfg(target_os = "linux")]
         if self.native.is_some() {
             self.native_depth += 1;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.check_management_available()?;
+                operation(self)
+            }));
             self.native_depth -= 1;
             let permission = self.check_native();
             if self.native_depth == 0 && permission.is_err() {
@@ -776,6 +788,7 @@ impl Node {
                 Err(payload) => std::panic::resume_unwind(payload),
             };
         }
+        self.check_management_available()?;
         operation(self)
     }
 
@@ -2823,6 +2836,7 @@ impl Node {
         outgoing: bool,
         now: Option<u64>,
     ) -> Result<()> {
+        self.check_management_available()?;
         let Some(view) = &self.management_view else {
             return Ok(());
         };
@@ -3217,6 +3231,12 @@ impl Node {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<()>> {
+        if let Err(error) = self
+            .check_native()
+            .and_then(|()| self.check_management_available())
+        {
+            return std::task::Poll::Ready(Err(error));
+        }
         let mut readiness = runtime::Readiness::default();
         #[cfg(target_os = "linux")]
         if let Some(plane) = &mut self.service_plane {

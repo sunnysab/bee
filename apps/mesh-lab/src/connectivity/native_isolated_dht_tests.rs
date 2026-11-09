@@ -821,6 +821,7 @@ fn seated(
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
+            legacy_mode: None,
         },
         &[SocketAddr::V4(MESH)],
         crate::Limits {
@@ -2021,6 +2022,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
+            legacy_mode: None,
         },
         &[SocketAddr::V4(MESH)],
         crate::Limits {
@@ -2942,6 +2944,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 ticket: ticket_b,
                 authorities: vec![authority.public()],
                 sequence_file: scratch.0.join("sequence-peer"),
+                legacy_mode: None,
             },
             &[SocketAddr::V4(MESH_B)],
             crate::Limits {

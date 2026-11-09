@@ -386,6 +386,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
                 ticket,
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("0"),
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             mesh_core::transport::NetScope::LoopbackLab,

@@ -667,6 +667,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                     ticket: tickets[index].clone(),
                     authorities: authorities.clone(),
                     sequence_file: sequence_files[index].clone(),
+                    legacy_mode: None,
                 },
                 &["127.0.0.1:0".parse().unwrap()],
                 mesh_core::transport::NetScope::LoopbackLab,

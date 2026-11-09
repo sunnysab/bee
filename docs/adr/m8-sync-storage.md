@@ -42,7 +42,7 @@ M5 sequence路径固定追加`.m8-mode`作为不可覆盖绑定。M8-02使用M8B
 
 显式management且`initialize=false`的恢复必须保留原绑定：CLI在打开成员Journal/auth及成员socket/TUN之前检查，直接`enable_management`在打开治理状态之前检查。缺失返回`M8_BINDING_REQUIRED`，治理公钥/Epoch/Realm/规范路径冲突返回`M8_BINDING_CONFLICT`；恢复模式的save也不得创建缺失绑定。直接SDK恢复的原绑定路径确实缺失时，让治理状态加载器保留原`M8_STATE_REQUIRED`等错误；若文件存在但实际规范路径变化，则在状态打开前拒绝，不能因配置路径字符串相等而跳过核验。显式CLI恢复仍在成员持久状态打开前检查治理路径存在，保留原缺路径错误和无成员写入的顺序。`initialize=true`首次启用管理不受此缺失检查限制，文件格式、内存额度和授权floor不变。
 
-此规则不覆盖省略management的自动入口：绑定缺失时仍无法区分正常未受管重启与原受管节点丢失绑定。启用管理没有在成员Journal/auth中另存模式判据，不能据其存在、generation或序号推断受管历史；本轮不新增标记或修改持久格式。恢复操作方须在启动前按完整manifest拒绝缺失绑定，不能用ready推断管理模式已恢复。这不是对并发删除/替换本地目录的原子性保证。
+上述显式恢复规则原先不覆盖省略 management 的自动入口。当前由[成员历史管理模式](member-management-history.md)补充：新成员 MSQ2 保留不可降级 managed 位，缺绑定不降级；旧 MSQ1 无绑定默认未知，操作方须显式核实旧模式，不从序号或 generation 猜测。MSQ1 不自动迁移且不能首次启用管理。整套状态回滚及并发替换本地文件的安全性仍不由这些模式判据证明。
 
 已读取并验证管理绑定时，统一成员入口只打开既有成员序号日志和授权floor：序号缺失返回`SEQUENCE_JOURNAL_REQUIRED`，授权floor缺失返回`AUTHORIZATION_STORE_REQUIRED`，两者同时缺失也不得重新创建。即使序号日志为pristine，也不能据此给受管身份初始化新的授权floor。实现使用不带create标志的日志打开路径及已有授权store的禁止创建模式，不用exists后再创建的检查；新开失败不会预留新的成员序号或打开成员socket。首次未受管启动及M6/Guest等其它Journal调用仍保留原入口行为，不新增持久字段或公开配置。此规则不检测另一份格式合法的旧文件组合，也不抵御本地管理员同时替换绑定和全部状态，恢复仍需外部新鲜性核验。
 
@@ -52,7 +52,7 @@ M8独立预留32MiB，旧默认资源上限不自动提高；显式启用M8的�
 
 submit_config成功表示进入有界内存待提交队列，不等于COMMITTED或持久确认；客户端保留签名Op并可在重启后重提交，OpID幂等。无签发者/无Peer时保留最多64个提案并周期转发；只有签名确认日志和其同步进度有持久承诺。ACK只在持久写入及ACL物化后发送，Peer ACK不推进本地head。
 
-M8-02阶段M6/M8共存曾显式拒绝。M8-03已有能力上限：双向启用及每次视图发布重新绑定M6 Plane，旧写/接收逐资源检查M8管理权限，Guest context同时检查共享ready/version，M6只能进一步拒绝；已解除互斥。Guest实际地址映射已按用户批准的per-cap ADR实现，范围见M8-03 Gate；权限组件通过与Guest内核地址验证仍分别归档。
+M8-02阶段M6/M8共存曾显式拒绝。M8-03已有能力上限；当前首次启用须先 M8 后 M6（见[模式决定](member-management-history.md)），每次视图发布重新绑定M6 Plane，旧写/接收逐资源检查M8管理权限，Guest context同时检查共享ready/version，M6只能进一步拒绝；已解除互斥。Guest实际地址映射已按用户批准的per-cap ADR实现，范围见M8-03 Gate；权限组件通过与Guest内核地址验证仍分别归档。
 
 M8P1为Realm绑定的IPAM本地镜像：124B上下文前缀及两个固定1MiB槽，父对两槽逐个解码验签并比较generation/attempt/终态水位。Config和IPAM共用容量1后台worker；候选先落盘后发布，任一I/O失败关闭允许视图。同步ACK只说明COMMITTED head及ACL物化，不代表外部内核已完成；member运行时显式require_address_routes，只有owned adapter执行成功且版本相符才confirm_address_routes并报告business_materialized。
 

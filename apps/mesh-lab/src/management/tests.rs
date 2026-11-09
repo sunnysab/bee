@@ -17,6 +17,179 @@ fn managed_lab(count: usize) -> Lab {
     Lab::with_limits(count, true, limits)
 }
 
+#[test]
+fn service_first_management_is_rejected_before_persisting_the_mode() {
+    let limits = crate::Limits {
+        memory_bytes: crate::Limits::default().memory_bytes
+            + MEMORY_BOUND
+            + crate::service::MEMORY_BOUND,
+        ..Default::default()
+    };
+    let mut lab = Lab::with_limits(1, true, limits);
+    lab.nodes[0]
+        .enable_service_plane(&lab.dir.join("service-first"), true, WALL, 0)
+        .unwrap();
+    let sequence = lab.dir.join("0");
+    let before = std::fs::read(&sequence).unwrap();
+    let root = Identity::generate().unwrap();
+    let result = lab.nodes[0].enable_management(
+        Config {
+            state_file: lab.dir.join("must-not-create"),
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        },
+        None,
+        WALL,
+        0,
+    );
+    assert!(matches!(
+        result,
+        Err(Error::Invalid("M8_ENABLE_REQUIRES_SERVICE_STOPPED"))
+    ));
+    assert_eq!(std::fs::read(sequence).unwrap(), before);
+    assert!(!lab.dir.join("must-not-create").exists());
+    assert!(!lab.nodes[0].management_failed);
+    lab.nodes[0].poll(WALL, 0).unwrap();
+}
+
+#[test]
+fn failed_management_open_or_binding_save_permanently_blocks_live_business() {
+    for fail_binding in [false, true] {
+        let mut lab = managed_lab(2);
+        let receiver = lab.nodes[0].id();
+        lab.nodes[1].connect_mesh(receiver).unwrap();
+        lab.pump(0, 5000);
+        let flow = mesh_path::manager::FlowKey {
+            source: "10.0.0.1".parse().unwrap(),
+            destination: "10.0.0.2".parse().unwrap(),
+            source_port: 42,
+            destination_port: 80,
+            protocol: 17,
+        };
+        let mut packet = vec![0; 24];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&24u16.to_be_bytes());
+        lab.nodes[1]
+            .send_mesh(receiver, flow, &packet, 64, 5000)
+            .unwrap();
+        lab.nodes[0].poll(WALL + 5, 5000).unwrap();
+        assert_eq!(lab.nodes[0].inbox.len(), 1);
+        let delivered = lab.nodes[0].stats.delivered;
+        let peer = lab.nodes[1].id();
+        let peer_public = lab.nodes[1].identity.public();
+        let root = Identity::generate().unwrap();
+        let binding = lab.nodes[0]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .management_binding
+            .clone();
+        let state_file = if fail_binding {
+            // A directory at the exact binding path forces a real save failure.
+            std::fs::create_dir(&binding).unwrap();
+            lab.dir.join("state")
+        } else {
+            lab.dir.join("missing-parent/state")
+        };
+        let config = Config {
+            state_file,
+            governance_public: root.public(),
+            epoch: 1,
+            realm: [1; 16],
+            initialize: true,
+        };
+        let node = &mut lab.nodes[0];
+        assert!(
+            node.enable_management(config.clone(), None, WALL + 5, 5000)
+                .is_err()
+        );
+        assert!(node.management_failed);
+        let before = (
+            node.stats.udp_sent_frames,
+            node.stats.tcp_sent_frames,
+            node.pending.len(),
+        );
+        assert!(matches!(
+            node.enable_management(config, None, WALL + 5, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            node.install(vec![peer], 60, WALL + 5, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            node.send_ip([0; 16], &[0; 24], 64, None, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        let flow = mesh_path::manager::FlowKey {
+            source: "10.0.0.1".parse().unwrap(),
+            destination: "10.0.0.2".parse().unwrap(),
+            source_port: 42,
+            destination_port: 80,
+            protocol: 17,
+        };
+        assert!(matches!(
+            node.send_mesh(peer, flow, &[0; 24], 64, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            node.poll(WALL + 5, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(node.receive_ip().is_none());
+        assert_eq!(node.inbox.len(), 1);
+        assert_eq!(node.stats.delivered, delivered);
+        let own_ticket = node.enrollment.as_ref().unwrap().own.clone();
+        let auth_path = lab.dir.join("0.auth");
+        let auth_before = std::fs::read(&auth_path).unwrap();
+        assert!(matches!(
+            node.admit_member_ticket(own_ticket.clone(), WALL + 5, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            node.add_bootstrap(own_ticket, vec![], WALL + 5, 5000),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
+        assert!(matches!(
+            node.next_record_sequence(),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            node.enable_service_plane(&lab.dir.join("service"), true, WALL, 0),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert!(matches!(
+            crate::runtime::handle().block_on(node.flush_service()),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+        assert_eq!(
+            (
+                node.stats.udp_sent_frames,
+                node.stats.tcp_sent_frames,
+                node.pending.len()
+            ),
+            before
+        );
+        assert!(!lab.dir.join("service").exists());
+        crate::permit::tests::with_synthetic_native(node, &[peer_public], |node| {
+            node.native.as_ref().unwrap().close();
+            assert!(matches!(
+                node.poll(WALL + 5, 5000),
+                Err(Error::Invalid("NATIVE_CLOSED"))
+            ));
+        });
+        let own = node.id();
+        lab.nodes.clear();
+        let journal =
+            crate::journal::Journal::open_member(&lab.dir.join("0"), [7; 32], own, false).unwrap();
+        assert_eq!(journal.management_mode(), Some(true));
+        drop(journal);
+    }
+}
+
 fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
     Op::signed(
         root,
@@ -661,6 +834,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
                 ticket: ticket.clone(),
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("0"),
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             mesh_core::transport::NetScope::LoopbackLab,
@@ -693,9 +867,19 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     ));
     std::fs::write(&binding, &original).unwrap();
     std::fs::remove_file(&binding).unwrap();
+    assert!(matches!(
+        restore(limits.clone()),
+        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+    ));
+    std::fs::write(&binding, &original).unwrap();
+    std::fs::set_permissions(&binding, binding_permissions.clone()).unwrap();
     let mut unmanaged = restore(limits.clone()).unwrap();
-    // Automatic loading cannot distinguish a lost binding from an unmanaged restart.
-    assert!(unmanaged.management_state().is_none());
+    // Remove only the live management attachment to exercise explicit restore preflight.
+    // The durable managed journal and original binding are preserved.
+    unmanaged.management_view = None;
+    unmanaged.management_plane = None;
+    unmanaged.memory_bound -= MEMORY_BOUND;
+    std::fs::remove_file(&binding).unwrap();
     let before = std::fs::read(&state_file).unwrap();
     assert!(matches!(
         unmanaged.enable_management(
@@ -796,6 +980,7 @@ fn managed_binding_requires_the_original_member_state_pair() {
                 ticket: ticket.clone(),
                 authorities: vec![lab.root.public()],
                 sequence_file: sequence.clone(),
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             mesh_core::transport::NetScope::LoopbackLab,
@@ -1025,9 +1210,6 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
         .enable_service_plane(&lab.dir.join("legacy-a"), true, WALL, 0)
         .unwrap();
     lab.nodes[1]
-        .enable_service_plane(&lab.dir.join("legacy-b"), true, WALL, 0)
-        .unwrap();
-    lab.nodes[1]
         .enable_management(
             Config {
                 state_file: lab.dir.join("managed-b.state"),
@@ -1040,6 +1222,9 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
             WALL,
             0,
         )
+        .unwrap();
+    lab.nodes[1]
+        .enable_service_plane(&lab.dir.join("legacy-b"), true, WALL, 0)
         .unwrap();
     for node in &mut lab.nodes {
         let key = mesh_core::service::policy::Key {

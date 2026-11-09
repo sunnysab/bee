@@ -22,7 +22,7 @@
 | M8 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `M8_STATE_CORRUPT`、`M8_STATE_CONTEXT`、`M8_STATE_GENERATION_EXHAUSTED` |
 | M8 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `M8_IPAM_CORRUPT`、`M8_IPAM_CONTEXT`、`M8_IPAM_STATE_REQUIRED` |
 | M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_REQUIRED`、`M6_STATE_PAIR_MISMATCH`、`M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
-| 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 每个固定 164 字节；分别预留成员 CONTROL 和 M6 事实的序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员恢复）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
+| 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 新成员为 MSQ2、固定 166 字节，保留不可降级的 managed 位；旧成员与 M6/Guest 为 MSQ1、固定 164 字节；分别预留成员 CONTROL 和 M6 事实的序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员恢复）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
 | 接收侧授权 floor | 512 条条目上限 | `AUTHORIZATION_STORE_REQUIRED`、`AUTHORIZATION_STORE_CORRUPT`、`AUTHORIZATION_STORE_FULL` |
 | M8 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `M8_BINDING_REQUIRED`、`M8_BINDING_INVALID`、`M8_BINDING_CONFLICT` |
 
@@ -31,10 +31,14 @@
 - 上表不涵盖配置另外指向的身份、票据与治理凭据。恢复必须仍能提供与状态一致的原身份和经核对的授权；凭据备份需要另行明确授权与访问保护，不能因为复制了 `state_dir` 就假定身份也已备份，更不能为核验而输出秘密内容。
 - 不承诺在线、无停机备份：双槽存储在进程存活期间持有独占锁（`M8_STATE_LOCKED`、`M6_STATE_LOCKED`、`AUTHORIZATION_STORE_LOCKED`、`SEQUENCE_JOURNAL_LOCKED`），运行中复制可能得到跨代字节。不可变的 `m8-mode` 绑定没有这种常驻独占锁，也应作为整套状态保留。
 - 恢复后的文件必须仍是普通文件、属主为运行用户、权限 0600、不是符号链接；M8 还要求配置里的 `state_file` 与绑定记录中的绝对路径一致，换路径会 `M8_BINDING_CONFLICT`。
-- 显式配置 management 且 `initialize=false` 时，缺少 `.m8-mode` 返回 `M8_BINDING_REQUIRED`，不会从配置重建绑定。CLI 在创建成员状态/网络资源前拒绝，直接 SDK 恢复在打开治理状态前拒绝。首次 `initialize=true` 启用管理保留。
+- 显式配置 management 且 `initialize=false` 时，缺少 `.m8-mode` 返回 `M8_BINDING_REQUIRED`，不会从配置重建绑定。CLI 在创建成员状态/网络资源前拒绝，直接 SDK 恢复在打开治理状态前拒绝。新 MSQ2 未受管成员可首次 `initialize=true` 启用管理；旧 MSQ1 缺绑定不能首次启用，返回 `MEMBER_MODE_MIGRATION_REQUIRED`，本次不提供迁移工具。
 - 已有有效 `.m8-mode` 时，成员序号日志及其 `.auth` 必须存在；缺序号为 `SEQUENCE_JOURNAL_REQUIRED`，缺授权 floor 为 `AUTHORIZATION_STORE_REQUIRED`。即使两者同时缺失，或序号日志看似 pristine，也不得为该受管身份重新初始化。该拒绝先于成员序号预留和成员 socket 创建；保留文件的字节不变，缺失文件不补齐。这不代表 M6/Guest 的其它日志入口已采用同样策略，也不证明另一份合法旧文件足够新鲜。
+- 新成员使用 MSQ2。Journal 为 managed 而 `.m8-mode` 缺失时，即使省略 management 配置也返回 `M8_BINDING_REQUIRED`；Journal 为 unmanaged 却存在绑定则返回 `MEMBER_MODE_CONFLICT`。这些检查先于授权文件更新、序号预留和成员 socket 创建。不要删除文件后用 `initialize=true` 补建。
+- 旧 MSQ1 不自动迁移。有有效绑定可按原管理配置恢复；无绑定时默认 `MEMBER_MODE_REQUIRED`。仅在操作方核实该身份原本未受管后，CLI 可设置顶层 `legacy_management_mode: "unmanaged"`，SDK 设置 `enrollment::Config.legacy_mode = Some(LegacyMemberMode::Unmanaged)`；旧格式每次启动都需要保留该声明。`managed` 声明仍须原绑定，不能修复绑定丢失。错误声明旧模式无法靠 MSQ1 字节识别。
+- SDK 必须先调用 `enable_management`，成功后再创建 Service/Guest/Exposure 工作对象。已启用 Service 时首次启用管理返回 `M8_ENABLE_REQUIRES_SERVICE_STOPPED`，不提升 Journal。CLI 已按此顺序执行。
+- 开始持久提升后，Journal 写入、治理 Plane 打开或绑定保存任一步失败，当前 Node 实例永久拒绝业务，返回 `M8_VIEW_UNAVAILABLE`，不能忽略错误继续使用或同实例重试。销毁 Node，保留状态再核对恢复条件。若提升在任何写入之前失败、磁盘仍是完整 unmanaged，新进程仍可合法按 unmanaged 启动；已经持久化 managed 的实例缺绑定则拒绝启动。该判据不证明整套旧快照的新鲜性，也不提供安全重新入网。
 - M6 有独立的既有配对规则：在权限有效的既有目录中，`initialize=false` 时，`m6.state`、`m6.sequence` 缺任一或同时缺失均为 `M6_STATE_REQUIRED`；不能把 `initialize=true` 当作丢失状态的修复手段。新增普通 Node API 回归验证了三种缺失组合不补文件、保留字节不变及完整配套恢复和序号区间不复用，产品策略未改。该验证只覆盖目录不被并发修改的情形，不是 M8 CLI/TUN 端到端恢复，也不保证合法旧文件的新鲜性。
-- **省略 management 的自动入口仍有缺口**：绑定缺失时没有独立持久判据判断该身份曾受管，可能按未受管模式继续；不能把成员序号或授权 floor 的存在当作受管证明。操作方必须在启动前核验整套 manifest 和绑定存在，启动后确认 `config_status` 可用；不能只看 ready。该限制没有通过新增格式或标记绕过。
+- 历史管理模式判据只覆盖仍保有 MSQ2 的成员；旧 MSQ1 缺绑定默认拒绝，由操作方核实旧模式。整套状态回滚仍无法仅靠这些文件判新鲜，恢复前必须核对 manifest、治理与撤销事实，启动后确认 `config_status` 可用，不能只看 ready。
 
 ## 4. 只读诊断
 

@@ -227,6 +227,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
             ticket: own,
             authorities: vec![root],
             sequence_file: dir.join(format!("{role}.sequence")),
+            legacy_mode: None,
         },
         &[std::env::var("MESH_DURABLE_BIND")
             .unwrap_or_else(|_| "127.0.0.1:0".into())
@@ -462,6 +463,7 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: directory.0.join("self.sequence"),
+            legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
         NetScope::LoopbackLab,

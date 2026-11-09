@@ -765,6 +765,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("member-sequence"),
+            legacy_mode: None,
         },
         &[MESH.into()],
         crate::Limits {
@@ -1292,6 +1293,7 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("member-sequence"),
+            legacy_mode: None,
         },
         &[MESH.into()],
         crate::Limits {

@@ -873,6 +873,7 @@ impl Node {
     /// Waits for already-submitted service writes. Success is a durable acknowledgement,
     /// not merely admission to the bounded worker queue.
     pub async fn flush_service(&mut self) -> Result<()> {
+        self.check_management_available()?;
         let Some(plane) = &mut self.service_plane else {
             return Ok(());
         };
@@ -971,6 +972,7 @@ impl Node {
         Ok(p.policy.authorize(key, &e.members, wall, now))
     }
     pub fn policy_frontier(&self, key: Key, wall: u64, now: u64) -> Result<Vec<[u8; 32]>> {
+        self.check_management_available()?;
         let e = self
             .enrollment
             .as_ref()

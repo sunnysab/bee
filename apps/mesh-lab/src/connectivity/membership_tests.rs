@@ -85,6 +85,7 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
             ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
+            legacy_mode: None,
         },
         &["127.0.0.1:0".parse().unwrap()],
         NetScope::LoopbackLab,

@@ -8,6 +8,7 @@
 | 审计后的修复、复验与未决授权 | [审计后跟进](audit/FOLLOWUP.md)、[全量跟进验证](evidence/post-audit/003-complete-followup/validation.json)、[网关矩阵](evidence/post-audit/004-gateway-matrices/validation.json)、[授权后验收](evidence/post-audit/005-authorized-validation/validation.json) |
 | 时钟、容量、状态备份/恢复和退出限制 | [运维说明](operations.md)、[离线恢复演练](recovery-drill.md)、[受控恢复证据](evidence/post-audit/006-offline-recovery/validation.json)、[显式管理恢复约束](evidence/post-audit/007-explicit-management-restore/validation.json)、[受管成员状态配对](evidence/post-audit/008-managed-member-state-pair/validation.json)、[M6 既有配对核验](evidence/post-audit/009-m6-pair-coverage/validation.json) |
 | 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
+| 成员历史管理模式与旧格式兼容 | [模式决定](adr/member-management-history.md)、[014 验证](evidence/post-audit/014-member-management-history/validation.json)、[运维说明](operations.md) |
 | M5 恢复诊断、主动安装准入与旧失败范围 | [诊断决策](adr/m5-recovery-diagnostics.md)、[安装准入修复](adr/m5-install-admission.md)、[010 验证](evidence/post-audit/010-m5-path-admission/validation.json)、[011 已知首发拒绝](evidence/post-audit/011-m5-known-refusals/validation.json)、[012 签发后有界取消](evidence/post-audit/012-m5-failed-install-cancel/validation.json) |
 | Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
 | 构建、测试、专用 Harness 和环境限制 | [复验说明](audit/REPRODUCING.md) |

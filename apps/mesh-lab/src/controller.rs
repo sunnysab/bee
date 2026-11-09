@@ -1596,6 +1596,7 @@ mod tests {
                 ticket,
                 authorities: vec![lab.root.public()],
                 sequence_file: lab.dir.join("2"),
+                legacy_mode: None,
             },
             &["127.0.0.1:0".parse().unwrap()],
             NetScope::LoopbackLab,

@@ -676,8 +676,12 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        self.check_management_available()?;
         if self.management_plane.is_some() || self.management_view.is_some() {
             return Err(Error::Invalid("M8_ALREADY_ENABLED"));
+        }
+        if self.service_plane.is_some() {
+            return Err(Error::Invalid("M8_ENABLE_REQUIRES_SERVICE_STOPPED"));
         }
         self.check_member_lease(self.id(), now, false)?;
         if self.enrollment.is_none() {
@@ -702,6 +706,11 @@ impl Node {
         if bound > self.limits.memory_bytes {
             return Err(Error::Invalid("MEMORY_RESOURCE_LIMITED"));
         }
+        self.management_failed = true;
+        self.enrollment
+            .as_mut()
+            .expect("checked")
+            .require_management()?;
         let plane = Plane::open(
             config.clone(),
             self.trust.network,
@@ -733,14 +742,8 @@ impl Node {
             now,
             observed: Instant::now(),
         });
-        if let Some(service) = &mut self.service_plane {
-            service.set_management_limit(
-                plane.state.clone(),
-                plane.ready.clone(),
-                plane.version.clone(),
-            );
-        }
         self.management_plane = Some(plane);
+        self.management_failed = false;
         self.memory_bound = bound;
         self.inbox.clear();
         self.enrollment
@@ -849,6 +852,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
+        self.check_management_available()?;
         if self.management_view.is_none() {
             return Ok(None);
         }
@@ -931,6 +935,7 @@ impl Node {
     }
 
     pub fn require_address_routes(&mut self) -> Result<()> {
+        self.check_management_available()?;
         if self.management_plane.is_none() {
             return Err(Error::Invalid("M8_NOT_ENABLED"));
         }
@@ -976,6 +981,7 @@ impl Node {
         })
     }
     pub fn confirm_address_routes(&mut self, version: u64) -> Result<()> {
+        self.check_management_available()?;
         let plane = self
             .management_plane
             .as_mut()
@@ -1024,6 +1030,7 @@ impl Node {
     }
 
     pub fn attach_management_signer(&mut self, signer: Identity) -> Result<()> {
+        self.check_management_available()?;
         let plane = self
             .management_plane
             .as_mut()
@@ -1045,6 +1052,7 @@ impl Node {
             .map(|view| view.state.as_ref())
     }
     pub fn submit_config(&mut self, op: Op, wall: u64, now: u64) -> Result<()> {
+        self.check_management_available()?;
         let peers = self.management_peers(wall, now);
         let result = self
             .management_plane
@@ -1062,6 +1070,7 @@ impl Node {
         result
     }
     pub fn authorized_config(&self) -> Result<&State> {
+        self.check_management_available()?;
         let view = self
             .management_view
             .as_ref()

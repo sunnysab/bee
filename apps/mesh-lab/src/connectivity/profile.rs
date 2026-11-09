@@ -80,6 +80,7 @@ impl NetworkProfile {
                 ticket,
                 authorities: self.authorities,
                 sequence_file: self.sequence_file,
+                legacy_mode: None,
             },
             &self.bind_addresses,
             self.scope,

@@ -228,6 +228,7 @@ fn lan_member(
             ticket: ticket.clone(),
             authorities: vec![root.public()],
             sequence_file: scratch.0.join(name),
+            legacy_mode: None,
         },
         &[SocketAddr::from((CLIENT, port))],
         NetScope::IsolatedLab,

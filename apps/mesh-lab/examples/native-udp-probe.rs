@@ -610,6 +610,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         ticket: ticket.clone(),
         authorities: vec![root.public()],
         sequence_file: Path::new(&args[5]).to_path_buf(),
+        legacy_mode: None,
     };
     let (wall, mono) = clock.now()?;
     let mut node = Node::bind_native_member(

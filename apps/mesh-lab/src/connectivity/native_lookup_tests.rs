@@ -344,6 +344,7 @@ fn owned_native_node_worker_uses_healthy_m8_and_cleans_up() -> Result<()> {
             ticket: own_ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
+            legacy_mode: None,
         },
         &[SocketAddr::V4(mesh)],
         limits,
