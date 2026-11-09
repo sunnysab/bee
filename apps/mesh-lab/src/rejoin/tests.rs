@@ -4,7 +4,10 @@ use mesh_core::{
     management::{Action, AddMember, Claims, Op},
     membership::TicketClaims,
 };
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 const WALL: u64 = 1000;
 struct Fixture {
@@ -121,11 +124,29 @@ impl Drop for Fixture {
     }
 }
 
-fn open(p: Published) -> Node {
+fn existing_published(f: &Fixture, target: &Path, owner: mesh_core::NodeId) -> Published {
+    Published {
+        identity_file: target.join("identity"),
+        ticket_file: target.join("ticket"),
+        state_dir: target.to_path_buf(),
+        network: f.context.network,
+        owner,
+        authorities: f.context.authorities.clone(),
+        management: management::Config {
+            state_file: target.join("m8.state"),
+            governance_public: f.context.governance_public,
+            epoch: f.context.epoch,
+            realm: f.context.realm,
+            initialize: false,
+        },
+    }
+}
+
+fn load(p: Published) -> Result<Node> {
     let mut node = Node::bind_member(
-        crate::identity::load(&p.identity_file).unwrap(),
+        crate::identity::load(&p.identity_file)?,
         enrollment::Config {
-            ticket: Ticket::decode(&std::fs::read(p.ticket_file).unwrap()).unwrap(),
+            ticket: Ticket::decode(&std::fs::read(p.ticket_file)?)?,
             authorities: p.authorities,
             sequence_file: p.state_dir.join("member.sequence"),
             legacy_mode: None,
@@ -140,12 +161,253 @@ fn open(p: Published) -> Node {
         },
         WALL,
         0,
+    )?;
+    if let Err(error) = node.enable_service_plane(&p.state_dir.join("service"), false, WALL, 0) {
+        // Failing loads in the synchronous negative cases still retire the management writer.
+        crate::runtime::handle()
+            .block_on(node.shutdown_management())
+            .unwrap();
+        drop(node);
+        return Err(error);
+    }
+    Ok(node)
+}
+
+fn open(p: Published) -> Node {
+    let node = load(p).unwrap();
+    assert!(node.management_state().is_some());
+    node
+}
+
+#[test]
+fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
+    let f = Fixture::new();
+    let session = Session::begin(f.context.clone()).unwrap();
+    let owner = session.identity.id();
+    let mut store = management::store::Store::open(
+        &f.dir.join("root.state"),
+        f.context.network,
+        f.root.id(),
+        f.root.public(),
+        1,
+        false,
     )
     .unwrap();
-    assert!(node.management_state().is_some());
-    node.enable_service_plane(&p.state_dir.join("service"), false, WALL, 0)
+    let mut state = store.state().unwrap().clone();
+    let op = Op::signed(
+        &f.root,
+        Claims {
+            network: f.context.network,
+            epoch: 1,
+            author_seq: state.next_root_sequence().unwrap(),
+            issued: WALL,
+            expires: WALL + 60,
+            capability_proof: [0; 32],
+            parents: vec![],
+        },
+        Action::AddMember(AddMember {
+            node: owner,
+            expires: WALL + 1,
+            relay: true,
+            data: true,
+        }),
+    )
+    .unwrap();
+    state
+        .accept(state.prepare(op, &f.root, WALL).unwrap())
         .unwrap();
-    node
+    store.commit(state).unwrap();
+    drop(store);
+
+    // No RemoveMember is issued: only the member's natural expiry changes its current view.
+    let state = f.state();
+    assert!(state.member(&owner, WALL).is_some());
+    assert!(state.member(&owner, WALL + 2).is_none());
+    assert!(state.has_member_history(&owner));
+    let before = std::fs::read(f.dir.join("root.state")).unwrap();
+    let mut claims = f.ticket(&session).claims;
+    claims.revision = 2;
+    claims.not_before = WALL + 2;
+    claims.expires = WALL + 3602;
+    let ticket = Ticket::sign(claims, &f.root).unwrap();
+    ticket
+        .verify(f.context.network, &f.context.authorities, WALL + 2)
+        .unwrap();
+    assert!(matches!(
+        issue(session.request(), ticket, f.config(), &f.root, WALL + 2),
+        Err(Error::Invalid("REJOIN_IDENTITY_REUSED"))
+    ));
+    assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn published_bundle_reopens_management_and_service_without_governance_updates() {
+    let f = Fixture::new();
+    let (session, bundle) = f.attempt();
+    let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
+    let published = session
+        .complete(&bundle, WALL, &f.dir.join("published"))
+        .unwrap();
+    assert!(!published.management.initialize);
+    let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
+    let management_file = published.management.state_file.clone();
+    let management_bytes = std::fs::read(&management_file).unwrap();
+    let owner = published.owner;
+    let state = f.state();
+    assert_eq!(state.head(), proof.head);
+    assert_eq!(state.digest().unwrap(), proof.digest);
+
+    // Open exactly what complete published, without installing any later governance image.
+    let mut node = open(published);
+    assert_eq!(node.id(), owner);
+    assert_eq!(node.management_state().unwrap().head(), proof.head);
+    assert_eq!(
+        node.management_state().unwrap().digest().unwrap(),
+        proof.digest
+    );
+    assert!(node.management_ready());
+    let resources = node.service_resources().unwrap();
+    assert!(resources.healthy);
+    assert!(!resources.unavailable);
+    assert_eq!(resources.policy_events, 0);
+    assert_eq!(std::fs::read(&management_file).unwrap(), management_bytes);
+    assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), root_bytes);
+    node.shutdown_service().await.unwrap();
+    node.shutdown_management().await.unwrap();
+    drop(node);
+}
+
+#[tokio::test]
+async fn uncertain_publication_can_reopen_complete_existing_only_state() {
+    let f = Fixture::new();
+    let (session, bundle) = f.attempt();
+    let owner = session.identity.id();
+    let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
+    let target = f.dir.join("uncertain");
+    let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
+    assert!(matches!(
+        session.complete_with(&bundle, WALL, &target, |at, _| {
+            if at == "published_sync" {
+                return Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
+                )));
+            }
+            Ok(())
+        }),
+        Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
+    ));
+    assert_eq!(
+        crate::identity::load(&target.join("identity"))
+            .unwrap()
+            .id(),
+        owner
+    );
+    let published = existing_published(&f, &target, owner);
+    assert!(!published.management.initialize);
+    let mut node = open(published);
+    assert_eq!(node.id(), owner);
+    assert_eq!(node.management_state().unwrap().head(), proof.head);
+    assert_eq!(
+        node.management_state().unwrap().digest().unwrap(),
+        proof.digest
+    );
+    assert!(node.management_ready());
+    assert!(node.service_resources().unwrap().healthy);
+    assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), root_bytes);
+    node.shutdown_service().await.unwrap();
+    node.shutdown_management().await.unwrap();
+    drop(node);
+}
+
+#[test]
+fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization() {
+    for publication in ["complete", "published_sync"] {
+        for defect in [
+            "ipam",
+            "service_sequence",
+            "service_state",
+            "authorization_owner",
+        ] {
+            let f = Fixture::new();
+            let (session, bundle) = f.attempt();
+            let owner = session.identity.id();
+            let target = f.dir.join("published");
+            let published = if publication == "complete" {
+                session.complete(&bundle, WALL, &target).unwrap()
+            } else {
+                assert!(matches!(
+                    session.complete_with(&bundle, WALL, &target, |at, _| {
+                        if at == "published_sync" {
+                            return Err(Error::Io(std::io::Error::from(
+                                std::io::ErrorKind::PermissionDenied,
+                            )));
+                        }
+                        Ok(())
+                    }),
+                    Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
+                ));
+                existing_published(&f, &target, owner)
+            };
+            assert!(!published.management.initialize);
+            assert_eq!(
+                crate::identity::load(&published.identity_file)
+                    .unwrap()
+                    .id(),
+                owner
+            );
+            let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
+            let (path, expected) = match defect {
+                "ipam" => (target.join("m8.state.ipam"), "M8_IPAM_STATE_REQUIRED"),
+                "service_sequence" => (target.join("service/m6.sequence"), "M6_STATE_REQUIRED"),
+                "service_state" => (target.join("service/m6.state"), "M6_STATE_REQUIRED"),
+                "authorization_owner" => (
+                    target.join("member.sequence.auth"),
+                    "AUTHORIZATION_STORE_CONTEXT",
+                ),
+                _ => unreachable!(),
+            };
+            let replacement = if defect == "authorization_owner" {
+                // This is a valid store for a different fresh owner, not a repaired checksum.
+                let donor = Identity::generate().unwrap();
+                let donor_path = f.dir.join("donor.auth");
+                let donor_store = crate::authorization::Store::open(
+                    &donor_path,
+                    f.context.network,
+                    donor.id(),
+                    true,
+                    true,
+                )
+                .unwrap();
+                drop(donor_store);
+                let bytes = std::fs::read(donor_path).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                Some(bytes)
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                None
+            };
+            match load(published) {
+                Err(Error::Invalid(error)) => {
+                    assert_eq!(error, expected, "{publication}/{defect}");
+                }
+                Err(error) => panic!("unexpected error for {publication}/{defect}: {error:?}"),
+                Ok(mut node) => {
+                    crate::runtime::handle().block_on(async {
+                        node.shutdown_service().await.unwrap();
+                        node.shutdown_management().await.unwrap();
+                    });
+                    drop(node);
+                    panic!("existing-only startup accepted {publication}/{defect}");
+                }
+            }
+            if let Some(bytes) = replacement {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            } else {
+                assert!(!path.exists(), "startup recreated {publication}/{defect}");
+            }
+            assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), root_bytes);
+        }
+    }
 }
 
 #[test]

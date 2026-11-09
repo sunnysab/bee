@@ -9,7 +9,7 @@ use serde_json::json;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -17,6 +17,17 @@ use std::{
 struct Owned {
     dir: PathBuf,
     child: Option<Child>,
+}
+impl Owned {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "bee-cli-rejoin-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random().unwrap())
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self { dir, child: None }
+    }
 }
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -36,18 +47,7 @@ fn write(path: &Path, bytes: &[u8]) {
         .unwrap();
     f.write_all(bytes).unwrap();
 }
-#[test]
-fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() {
-    let dir = std::env::temp_dir().join(format!(
-        "bee-cli-rejoin-{}-{:x}",
-        std::process::id(),
-        u64::from_be_bytes(mesh_core::random().unwrap())
-    ));
-    fs::DirBuilder::new().create(&dir).unwrap();
-    let mut owned = Owned {
-        dir: dir.clone(),
-        child: None,
-    };
+fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, serde_json::Value) {
     let root = mesh_lab::identity::create(&dir.join("root.identity")).unwrap();
     let old = Identity::generate().unwrap().id();
     let wall = SystemTime::now()
@@ -90,6 +90,13 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     drop(store);
     let anchors = json!({"network":(vec![7;32]),"governance_public":root.public().to_vec(),"epoch":1,
         "realm":(vec![1;16]),"old_node":old.to_vec(),"authorities":[root.public().to_vec()]});
+    (root, old, wall, anchors)
+}
+#[test]
+fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() {
+    let mut owned = Owned::new();
+    let dir = owned.dir.clone();
+    let (root, old, wall, anchors) = initialize(&dir);
     write(
         &dir.join("begin.json"),
         &serde_json::to_vec(&json!({"anchors":anchors,"target":dir.join("new")})).unwrap(),
@@ -188,4 +195,158 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
             .is_some()
     );
     assert!(!dir.join("new/.identity.pending").exists());
+}
+
+#[test]
+fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
+    let owned = Owned::new();
+    let dir = &owned.dir;
+    let (root, old, wall, anchors) = initialize(dir);
+    let session = mesh_lab::rejoin::Session::begin(mesh_lab::rejoin::Context {
+        network: [7; 32],
+        governance_public: root.public(),
+        epoch: 1,
+        realm: [1; 16],
+        old_node: old,
+        authorities: vec![root.public()],
+    })
+    .unwrap();
+    let request = session.request();
+    let subject: [u8; 32] = request[94..126].try_into().unwrap();
+    let new_node = mesh_core::identity::node_id(&subject);
+    let mut request_hex = request
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    request_hex.push('\n');
+    write(&dir.join("request.hex"), request_hex.as_bytes());
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: [7; 32],
+            subject,
+            revision: 1,
+            not_before: wall,
+            expires: wall + 3600,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &root,
+    )
+    .unwrap();
+    write(&dir.join("ticket"), &ticket.encode().unwrap());
+    write(
+        &dir.join("issue.json"),
+        &serde_json::to_vec(&json!({
+            "anchors": anchors,
+            "state_file": dir.join("root.state"),
+            "owner": root.id().to_vec(),
+            "governance_identity_file": dir.join("root.identity"),
+            "ticket_file": dir.join("ticket"),
+            "request_file": dir.join("request.hex")
+        }))
+        .unwrap(),
+    );
+    let before_head = {
+        let store = mesh_lab::management::store::Store::open(
+            &dir.join("root.state"),
+            [7; 32],
+            root.id(),
+            root.public(),
+            1,
+            false,
+        )
+        .unwrap();
+        let state = store.state().unwrap();
+        assert!(state.member(&old, wall).is_some());
+        assert!(!state.has_member_history(&new_node));
+        state.head()
+    };
+
+    // The child owns a newly opened sink whose writes fail, not a discarded SDK result.
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let failed = Command::new("timeout")
+        .arg("20s")
+        .arg(env!("CARGO_BIN_EXE_mesh-lab"))
+        .arg("member-rejoin-issue")
+        .arg(dir.join("issue.json"))
+        .stdout(Stdio::from(full))
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        failed.status.code().is_some(),
+        "issuer terminated by signal"
+    );
+    assert_ne!(failed.status.code(), Some(124), "issuer timed out");
+    assert_ne!(failed.status.code(), Some(137), "issuer was killed");
+    let enospc = format!(
+        "REJOIN_FAILED: {}",
+        mesh_core::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    );
+    assert!(
+        std::str::from_utf8(&failed.stderr)
+            .unwrap()
+            .lines()
+            .any(|line| line == enospc),
+        "issuer did not report the exact output ENOSPC error"
+    );
+    assert!(failed.stdout.is_empty());
+
+    // Reopening after child exit proves the changed membership and head are durable.
+    let committed_head = {
+        let store = mesh_lab::management::store::Store::open(
+            &dir.join("root.state"),
+            [7; 32],
+            root.id(),
+            root.public(),
+            1,
+            false,
+        )
+        .unwrap();
+        let state = store.state().unwrap();
+        assert!(state.member(&old, wall).is_none());
+        assert!(state.member(&new_node, wall).is_some());
+        assert!(state.has_member_history(&new_node));
+        assert_ne!(state.head(), before_head);
+        state.head()
+    };
+
+    // A separate issuer process receives the same files with an ordinary captured stdout.
+    let retry = Command::new("timeout")
+        .arg("20s")
+        .arg(env!("CARGO_BIN_EXE_mesh-lab"))
+        .arg("member-rejoin-issue")
+        .arg(dir.join("issue.json"))
+        .output()
+        .unwrap();
+    assert!(!retry.status.success());
+    assert!(retry.status.code().is_some(), "retry terminated by signal");
+    assert_ne!(retry.status.code(), Some(124), "retry timed out");
+    assert_ne!(retry.status.code(), Some(137), "retry was killed");
+    let reused = format!(
+        "REJOIN_FAILED: {}",
+        mesh_core::Error::Invalid("REJOIN_IDENTITY_REUSED")
+    );
+    assert!(
+        std::str::from_utf8(&retry.stderr)
+            .unwrap()
+            .lines()
+            .any(|line| line == reused),
+        "retry did not report exact REJOIN_IDENTITY_REUSED"
+    );
+    assert!(retry.stdout.is_empty());
+    let store = mesh_lab::management::store::Store::open(
+        &dir.join("root.state"),
+        [7; 32],
+        root.id(),
+        root.public(),
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(store.state().unwrap().head(), committed_head);
 }
