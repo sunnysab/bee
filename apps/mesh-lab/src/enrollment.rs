@@ -999,6 +999,226 @@ mod tests {
         );
         assert!(receiver.trust.member(&a).is_ok());
     }
+
+    #[test]
+    fn a_restarted_neighbor_recovers_with_or_without_an_inflight_ready() {
+        for (hold_ready, expire_validation) in [(false, false), (true, false), (false, true)] {
+            let root = Identity::generate().unwrap();
+            let temp = Temp::new();
+            let first = Identity::generate().unwrap();
+            let second = Identity::generate().unwrap();
+            let first_ticket = grant(&root, first.public(), 1, WALL + 3600);
+            let ticket = grant(&root, second.public(), 1, WALL + 3600);
+            let mut nodes = vec![
+                node(&root, first, first_ticket, temp.0.join("a")),
+                node(&root, second, ticket.clone(), temp.0.join("r")),
+            ];
+            let relay = seed(&mut nodes, ticket);
+            nodes[0].begin_neighbor(relay, WALL, 0).unwrap();
+            pump(&mut nodes, 0);
+            let origin = nodes[0].id();
+            assert!(nodes[0].neighbor_epoch(relay).is_some());
+            assert!(nodes[1].neighbor_epoch(origin).is_some());
+            // Start an actual second Noise exchange while the established Hop remains live.
+            let renewal = nodes[0].begin_neighbor(relay, WALL + 1, 1000).unwrap();
+            for _ in 0..4 {
+                nodes[1].poll(WALL + 1, 1000).unwrap();
+                nodes[0].poll(WALL + 1, 1000).unwrap();
+                if nodes[0].handshakes[&renewal].expected_epoch.is_some() {
+                    break;
+                }
+            }
+            assert!(nodes[0].handshakes[&renewal].expected_epoch.is_some());
+            nodes[1].poll(WALL + 1, 1000).unwrap();
+            let mut found_ready = false;
+            let mut buffer = [0; UDP_MAX];
+            loop {
+                let (length, address) = match nodes[0].sockets[0].recv_from(&mut buffer) {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("owned socket receive: {error}"),
+                };
+                let matching_ready = mesh_wire::envelope::SignedFrame::decode(
+                    &buffer[..length],
+                    UDP_MAX,
+                )
+                .ok()
+                .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
+                .is_some_and(
+                    |payload| matches!(payload, Payload::SessionReady { id, .. } if id == renewal),
+                );
+                if matching_ready {
+                    found_ready = true;
+                }
+                if !hold_ready || !matching_ready {
+                    nodes[0]
+                        .datagram(address, &mut buffer[..length], WALL + 1, 1000, true)
+                        .unwrap();
+                }
+            }
+            assert!(found_ready);
+            if !hold_ready {
+                pump(&mut nodes, 1000);
+            }
+            assert_eq!(nodes[0].handshakes.contains_key(&renewal), hold_ready);
+            let validated_until = nodes[0].neighbors[&relay]
+                .validated
+                .values()
+                .copied()
+                .max()
+                .unwrap();
+            let restarted_at = if expire_validation {
+                validated_until + 1
+            } else {
+                1100
+            };
+            assert!(
+                restarted_at + 18_000 < 3_600_000,
+                "validation deadline={validated_until}"
+            );
+            let restarted_wall = WALL + restarted_at / 1000;
+            let address = nodes[1].addresses().unwrap()[0];
+            let original_ticket = nodes[0].enrollment.as_ref().unwrap().own.clone();
+            let origin_addresses = nodes[0].addresses().unwrap();
+            let old = nodes.pop().unwrap();
+            let own = old.enrollment.as_ref().unwrap().own.clone();
+            let Node {
+                identity,
+                enrollment,
+                sockets,
+                ..
+            } = old;
+            drop(enrollment);
+            drop(sockets);
+            let mut restarted = Node::bind_member(
+                identity,
+                Config {
+                    ticket: own,
+                    authorities: vec![root.public()],
+                    sequence_file: temp.0.join("r"),
+                    legacy_mode: None,
+                },
+                &[address],
+                NetScope::LoopbackLab,
+                Limits::default(),
+                restarted_wall,
+                restarted_at,
+            )
+            .unwrap();
+            restarted
+                .add_bootstrap(
+                    original_ticket,
+                    origin_addresses,
+                    restarted_wall,
+                    restarted_at,
+                )
+                .unwrap();
+            restarted
+                .begin_neighbor(origin, restarted_wall, restarted_at)
+                .unwrap();
+            let hop_before_challenge = nodes[0].neighbor_epoch(relay);
+            let retries_before = nodes[0].stats.cookie_retries_sent;
+            let validated_before = nodes[0].stats.cookies_validated;
+            let input_before = nodes[0].stats.unverified_input_bytes;
+            let output_before = nodes[0].stats.unverified_response_bytes;
+            nodes[0].poll(restarted_wall, restarted_at).unwrap();
+            assert_eq!(nodes[0].neighbor_epoch(relay), hop_before_challenge);
+            assert!(nodes[0].stats.cookie_retries_sent > retries_before);
+            let challenge_input = nodes[0].stats.unverified_input_bytes - input_before;
+            let challenge_output = nodes[0].stats.unverified_response_bytes - output_before;
+            assert!(challenge_input > 0 && challenge_output > 0);
+            assert!(challenge_output <= 3 * challenge_input);
+            nodes.push(restarted);
+            let mut responses = 0;
+            let mut recovered_at = None;
+            for now in (restarted_at..=restarted_at + 18_000).step_by(100) {
+                for _ in 0..64 {
+                    nodes[0].poll(WALL + now / 1000, now).unwrap();
+                    loop {
+                        let (length, source) = match nodes[1].sockets[0].recv_from(&mut buffer) {
+                            Ok(value) => value,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => panic!("owned socket receive: {error}"),
+                        };
+                        let response =
+                            mesh_wire::envelope::SignedFrame::decode(&buffer[..length], UDP_MAX)
+                                .ok()
+                                .and_then(|frame| {
+                                    Payload::decode(frame.header.message_type, frame.payload).ok()
+                                })
+                                .is_some_and(|payload| {
+                                    matches!(
+                                        payload,
+                                        Payload::Signal {
+                                            mode: Mode::NeighborAuth,
+                                            step: 2,
+                                            ..
+                                        }
+                                    )
+                                });
+                        let result = nodes[1].datagram(
+                            source,
+                            &mut buffer[..length],
+                            WALL + now / 1000,
+                            now,
+                            true,
+                        );
+                        if response {
+                            responses += 1;
+                            assert!(
+                                result.is_ok(),
+                                "NeighborAuth step2 admission failed: {result:?}; held_ready={hold_ready}, expired_validation={expire_validation}"
+                            );
+                        }
+                    }
+                    nodes[1].poll(WALL + now / 1000, now).unwrap();
+                }
+                if recovered_at.is_none() && nodes[1].neighbor_epoch(origin).is_some() {
+                    recovered_at = Some(now);
+                }
+                if [restarted_at, restarted_at + 8000, restarted_at + 18_000].contains(&now) {
+                    eprintln!(
+                        "M5_HANDSHAKE_COMPONENT held_ready={hold_ready} expired_validation={expire_validation} now={now} survivor_half={} restarted_half={} survivor_cookie={} restarted_cookie={} survivor_busy={} survivor_ready={} restarted_ready={}",
+                        nodes[0].handshakes.len(),
+                        nodes[1].handshakes.len(),
+                        nodes[0]
+                            .stats
+                            .drop_reasons
+                            .get("COOKIE_REQUIRED")
+                            .copied()
+                            .unwrap_or(0),
+                        nodes[1]
+                            .stats
+                            .drop_reasons
+                            .get("COOKIE_REQUIRED")
+                            .copied()
+                            .unwrap_or(0),
+                        nodes[0]
+                            .stats
+                            .drop_reasons
+                            .get("HOP_HANDSHAKE_BUSY")
+                            .copied()
+                            .unwrap_or(0),
+                        nodes[0].neighbor_epoch(relay).is_some(),
+                        nodes[1].neighbor_epoch(origin).is_some()
+                    );
+                }
+            }
+            assert!(
+                responses > 0,
+                "the real NeighborAuth step2 was not observed"
+            );
+            assert!(nodes[0].stats.cookies_validated > validated_before);
+            eprintln!(
+                "M5_HANDSHAKE_RECOVERY held_ready={hold_ready} expired_validation={expire_validation} elapsed_ms={:?}",
+                recovered_at.map(|now| now - restarted_at)
+            );
+            assert!(
+                nodes[1].neighbor_epoch(origin).is_some(),
+                "held_ready={hold_ready}: restarted neighbor did not recover within original 18s window"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

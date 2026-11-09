@@ -3550,7 +3550,27 @@ impl Node {
         let validated = known.is_some_and(|peer| {
             tuple_is_validated(&self.neighbors[&peer].validated, socket_index, address, now)
         });
-        if require_hop_auth && !validated {
+        #[cfg(target_os = "linux")]
+        let member_introduction = self.enrollment.is_some()
+            && validated
+            && mesh_wire::envelope::SignedFrame::decode(bytes, UDP_MAX).is_ok_and(|frame| {
+                frame.network == &self.trust.network
+                    && frame.recipient == &self.id()
+                    && frame.header.message_type == 1
+                    && matches!(
+                        Payload::decode(frame.header.message_type, frame.payload),
+                        Ok(Payload::Signal {
+                            mode: Mode::NeighborAuth,
+                            step: 1,
+                            ticket: Some(_),
+                            ..
+                        })
+                    )
+            });
+        #[cfg(not(target_os = "linux"))]
+        let member_introduction = false;
+        let cookie_admission = require_hop_auth && (!validated || member_introduction);
+        if cookie_admission {
             self.stats.unverified_input_bytes = self
                 .stats
                 .unverified_input_bytes
@@ -3615,7 +3635,7 @@ impl Node {
         let mut initial = false;
         let mut solicited = false;
         let mut rebind = false;
-        if require_hop_auth && !validated {
+        if cookie_admission {
             if classify(bytes) == FrameKind::Data {
                 // The only entry that may create a bounded candidate; the frame still drops.
                 return self.rebind_observe(socket_index, address, bytes, wall, now);
@@ -3718,7 +3738,7 @@ impl Node {
                         return Err(Error::Invalid("COOKIE_INVALID"));
                     }
                     self.stats.cookies_validated += 1;
-                    initial = true;
+                    initial = !validated;
                 }
             }
         } else {
