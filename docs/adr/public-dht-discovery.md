@@ -1,5 +1,7 @@
 # ADR：公共 DHT 发现（Public DHT Discovery）
 
+> **当前源码说明（95959b14，静态核验）：**已有受 HostPermit 角色及逐包边界约束的 [Native DHT 适配](../../apps/mesh-lab/src/native/dht.rs)和 [Node 启动分支](../../apps/mesh-lab/src/connectivity/discovery.rs)；`NetworkProfile` 仍限 lab，正式成员 CLI 尚未接入 Mapping/DHT。当前 Native 映射→公告→DHT→受保护种子→认证 DATA 全链及负向矩阵仍未收口，[原总 Gate](../evidence/connectivity/final-gate.json)保持 PARTIAL / NOT_COMPLETE。两个公网许可标志仍为 false；本次无新增许可或 Native 执行。下方 `4d57`、`ba21` 及旧“当前”表述对应各自历史阶段，不覆盖本条，也不代表生产可用或完整验收。
+
 > **后续实施更新：**用户已批准的 PM-03 最小诊断接口已在 `dec62b8e` 实现并完成相关验证，见[本阶段证据](../evidence/connectivity/pm03-diagnostics/001/README.md)。下方 `d0c9ec17`、1126/0/29 和 970/0/13 仍是上次完整回归基线，不是最新实施源码的全量结果；本阶段不再等待 SDK 接口决定，原完整目标仍为 PARTIAL / NOT_COMPLETE。
 
 > **当前状态：PARTIAL / NOT_COMPLETE，禁止公网部署。** `4d57c5cc`已真实补齐私有DHT多候选生产链、退避/TTL/冷却、同次查询零端口及RFC1918过滤，完整回归1157/0/33ignored与default972/0/13。当前公共入口仍lab-only；程序化 `NetworkProfile::select → start` 已在Root `ba21b989` 实现并合流，本地alias精确选择与受保护资料启动的Root四项实测及Clippy通过（[证据](../evidence/connectivity/local-profile/001/README.md)），新的完整workspace回归仍待最终合流后执行。见[最终门禁](../evidence/connectivity/final-gate.md)、[补证](../evidence/connectivity/private-dht-batch/001/README.md)及[原合同复核/待决定方案](../evidence/connectivity/private-dht-batch/002-contract-review/README.md)。现有Native/SDK权限不会因alias选择自动放宽；alias当前采用下文明确修订的本地选择器契约，旧显示-only陈述仅为历史。017/018/019及正文各阶段源码、状态与待办均为历史，不覆盖此处当前结论。

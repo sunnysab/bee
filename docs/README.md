@@ -16,6 +16,7 @@
 | M5 恢复诊断、主动安装准入与旧失败范围 | [诊断决策](adr/m5-recovery-diagnostics.md)、[安装准入修复](adr/m5-install-admission.md)、[010 验证](evidence/post-audit/010-m5-path-admission/validation.json)、[011 已知首发拒绝](evidence/post-audit/011-m5-known-refusals/validation.json)、[012 签发后有界取消](evidence/post-audit/012-m5-failed-install-cancel/validation.json)、[015 新介绍 Cookie 准入](evidence/post-audit/015-m5-introduction-cookie/validation.json)、[016 组件观察](evidence/post-audit/016-m5-receive-observer/validation.json)、[018 当前十轮 NAT](evidence/post-audit/018-m5-post-cookie-nat/validation.json) |
 | Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
 | 常驻及桥接交付后的安全与 ASan 复验 | [源码 0c9baa2c 的运行证据](evidence/post-audit/current-product-security-0c9baa2c/README.md) |
+| 当前产品回归、IP 解析与测试夹具验证 | [源码 95959b14 的 CI 记录](evidence/post-audit/current-ci-95959b14/README.md)、[IP 解析器 fuzz](evidence/post-audit/022-member-ip-parser-fuzz/README.md)、[描述符夹具隔离](evidence/post-audit/023-joint-fd-test-isolation/README.md) |
 | 构建、测试、专用 Harness 和环境限制 | [复验说明](audit/REPRODUCING.md) |
 | 删除计划、实际删除、恢复及剩余资产 | [清理报告](audit/CLEANUP-REPORT.md)、[机器清单](audit/cleanup-plan.json) |
 | 本轮机器可读结论 | [MIDTERM-GATE.json](audit/MIDTERM-GATE.json) |
