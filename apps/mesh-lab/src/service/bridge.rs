@@ -1,4 +1,4 @@
-//! Complete TCP IP packets between an owned business TUN and existing M5 E2E paths.
+//! Complete member IP packets between an owned business TUN and existing M5 E2E paths.
 use crate::{Node, tun::Tun};
 use mesh_core::{EpochId, Error, NodeId, Result};
 use mesh_path::manager::FlowKey;
@@ -73,6 +73,112 @@ pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
         protocol: 6,
     })
 }
+fn ip_flow(packet: &[u8]) -> Result<FlowKey> {
+    mesh_core::session::validate_ip(packet)?;
+    let v4 = packet[0] >> 4 == 4;
+    let (source, destination, offset, protocol) = if v4 {
+        if packet[0] & 15 != 5 || u16::from_be_bytes([packet[6], packet[7]]) & 0xbfff != 0 {
+            return Err(Error::Invalid("M6_IP_HEADER"));
+        }
+        (
+            IpAddr::V4(Ipv4Addr::new(
+                packet[12], packet[13], packet[14], packet[15],
+            )),
+            IpAddr::V4(Ipv4Addr::new(
+                packet[16], packet[17], packet[18], packet[19],
+            )),
+            20,
+            packet[9],
+        )
+    } else {
+        (
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(&packet[8..24]).expect("validated header"),
+            )),
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(&packet[24..40]).expect("validated header"),
+            )),
+            40,
+            packet[6],
+        )
+    };
+    if protocol == 6 {
+        return tcp_flow(packet);
+    }
+    let payload = &packet[offset..];
+    if payload.len() < 8 {
+        return Err(Error::Invalid("M6_IP_PAYLOAD"));
+    }
+    let (source_port, destination_port) = if protocol == 17 {
+        let source_port = u16::from_be_bytes([payload[0], payload[1]]);
+        let destination_port = u16::from_be_bytes([payload[2], payload[3]]);
+        if destination_port == 0
+            || usize::from(u16::from_be_bytes([payload[4], payload[5]])) != payload.len()
+        {
+            return Err(Error::Invalid("M6_UDP_HEADER"));
+        }
+        (source_port, destination_port)
+    } else if (v4 && protocol == 1) || (!v4 && protocol == 58) {
+        validate_icmp(payload, v4)?;
+        (0, 0)
+    } else {
+        return Err(Error::Invalid("M6_IP_PROTOCOL"));
+    };
+    Ok(FlowKey {
+        source,
+        destination,
+        source_port,
+        destination_port,
+        protocol,
+    })
+}
+
+fn validate_icmp(payload: &[u8], v4: bool) -> Result<()> {
+    let kind = payload[0];
+    let code = payload[1];
+    let echo = if v4 {
+        matches!(kind, 0 | 8) && code == 0
+    } else {
+        matches!(kind, 128 | 129) && code == 0
+    };
+    if echo {
+        return Ok(());
+    }
+    let valid = if v4 {
+        match kind {
+            3 => code <= 15 && payload[4..6] == [0, 0] && (code == 4 || payload[6..8] == [0, 0]),
+            11 => code <= 1 && payload[4..8] == [0, 0, 0, 0],
+            12 => code <= 2 && payload[5..8] == [0, 0, 0],
+            _ => false,
+        }
+    } else {
+        match kind {
+            1 => code <= 6 && payload[4..8] == [0, 0, 0, 0],
+            2 => code == 0,
+            3 => code <= 1 && payload[4..8] == [0, 0, 0, 0],
+            4 => code <= 2,
+            _ => false,
+        }
+    };
+    if !valid {
+        return Err(Error::Invalid("M6_ICMP_HEADER"));
+    }
+    // Error quotes may contain only the beginning of the original packet.
+    // Their addresses never establish the sender's identity or permissions.
+    let quote = &payload[8..];
+    let valid_quote = if v4 {
+        quote.len() >= 28
+            && quote[0] == 0x45
+            && usize::from(u16::from_be_bytes([quote[2], quote[3]])) >= 28
+    } else {
+        quote.len() >= 48 && quote[0] >> 4 == 6 && u16::from_be_bytes([quote[4], quote[5]]) >= 8
+    };
+    if !valid_quote {
+        return Err(Error::Invalid("M6_ICMP_QUOTE"));
+    }
+    Ok(())
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Stats {
     pub reads: u64,
@@ -249,7 +355,7 @@ impl Bridge {
         now: u64,
     ) {
         let removed = self.queue.discard_stale(|queued| {
-            let flow_matches = tcp_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
+            let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
             queued.live(
                 node.session_epoch(queued.peer),
                 flow_matches
@@ -269,7 +375,7 @@ impl Bridge {
             let Some(queued) = self.queue.pop_front() else {
                 break;
             };
-            let flow_matches = tcp_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
+            let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
             let live = queued.live(
                 node.session_epoch(queued.peer),
                 flow_matches
@@ -373,7 +479,7 @@ impl Bridge {
                 break;
             };
             self.stats.reads += 1;
-            let flow = match tcp_flow(&packet) {
+            let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
                 Err(_) => {
                     self.stats.dropped += 1;
@@ -432,7 +538,7 @@ impl Bridge {
             let Some(received) = node.receive_ip() else {
                 break;
             };
-            let flow = match tcp_flow(&received.packet) {
+            let flow = match ip_flow(&received.packet) {
                 Ok(flow) => flow,
                 Err(_) => {
                     self.stats.dropped += 1;
@@ -446,9 +552,10 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
-            if !node
-                .service_tcp_allowed(received.peer, flow.destination_port, wall, now)
-                .unwrap_or(false)
+            if flow.protocol == 6
+                && !node
+                    .service_tcp_allowed(received.peer, flow.destination_port, wall, now)
+                    .unwrap_or(false)
             {
                 self.stats.dropped += 1;
                 continue;
@@ -465,6 +572,138 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn member_packet(v4: bool, protocol: u8, payload: &[u8]) -> Vec<u8> {
+        let offset = if v4 { 20 } else { 40 };
+        let mut p = vec![0; offset + payload.len()];
+        if v4 {
+            p[0] = 0x45;
+            let len = p.len() as u16;
+            p[2..4].copy_from_slice(&len.to_be_bytes());
+            p[9] = protocol;
+            p[12..16].copy_from_slice(&[172, 29, 1, 1]);
+            p[16..20].copy_from_slice(&[172, 29, 1, 2]);
+        } else {
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+            p[6] = protocol;
+            p[23] = 1;
+            p[39] = 2;
+        }
+        p[offset..].copy_from_slice(payload);
+        p
+    }
+
+    fn udp_payload(source: u16, destination: u16) -> Vec<u8> {
+        let mut payload = vec![0; 8];
+        payload[..2].copy_from_slice(&source.to_be_bytes());
+        payload[2..4].copy_from_slice(&destination.to_be_bytes());
+        payload[4..6].copy_from_slice(&8u16.to_be_bytes());
+        payload
+    }
+
+    #[test]
+    fn member_udp_accepts_both_families_and_zero_source_port() {
+        for v4 in [true, false] {
+            for source in [0, 1234] {
+                let flow = ip_flow(&member_packet(v4, 17, &udp_payload(source, 443))).unwrap();
+                assert_eq!(
+                    (flow.protocol, flow.source_port, flow.destination_port),
+                    (17, source, 443)
+                );
+            }
+            for payload in [vec![0; 7], udp_payload(1234, 0)] {
+                assert!(ip_flow(&member_packet(v4, 17, &payload)).is_err());
+            }
+            let mut payload = udp_payload(1234, 443);
+            payload[5] = 9;
+            assert!(ip_flow(&member_packet(v4, 17, &payload)).is_err());
+        }
+        let tcp = tcp_flow(&packet()).unwrap();
+        let udp = ip_flow(&member_packet(true, 17, &udp_payload(1234, 443))).unwrap();
+        assert_ne!(tcp, udp);
+    }
+
+    #[test]
+    fn member_icmp_accepts_echo_and_errors_with_partial_original_payload() {
+        for (v4, protocol, kinds) in [(true, 1, &[0, 8][..]), (false, 58, &[128, 129][..])] {
+            for &kind in kinds {
+                let mut payload = vec![0; 8];
+                payload[0] = kind;
+                let flow = ip_flow(&member_packet(v4, protocol, &payload)).unwrap();
+                assert_eq!((flow.source_port, flow.destination_port), (0, 0));
+                payload[1] = 1;
+                assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+            }
+        }
+        for (v4, protocol, kinds) in [
+            (true, 1, &[(3, 15), (11, 1), (12, 2)][..]),
+            (false, 58, &[(1, 6), (2, 0), (3, 1), (4, 2)][..]),
+        ] {
+            let mut quote = member_packet(v4, 17, &udp_payload(0, 443));
+            if v4 {
+                quote[2..4].copy_from_slice(&1000u16.to_be_bytes());
+            } else {
+                quote[4..6].copy_from_slice(&1000u16.to_be_bytes());
+            }
+            for &(kind, max_code) in kinds {
+                for code in 0..=max_code {
+                    let mut payload = vec![kind, code, 0, 0, 0, 0, 0, 0];
+                    payload.extend_from_slice(&quote);
+                    assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_ok());
+                    payload.pop();
+                    assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+                }
+                let mut payload = vec![kind, max_code + 1, 0, 0, 0, 0, 0, 0];
+                payload.extend_from_slice(&quote);
+                assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn member_ip_rejects_unsupported_headers_and_icmp_quotes() {
+        let mut p = member_packet(true, 17, &udp_payload(1, 443));
+        p[0] = 0x46;
+        assert!(ip_flow(&p).is_err());
+        p[0] = 0x45;
+        for flag in [0x80, 0x20, 0x01] {
+            p[6] = flag;
+            assert!(ip_flow(&p).is_err());
+        }
+        for (v4, protocols) in [
+            (true, &[0, 58, 255][..]),
+            (false, &[0, 1, 43, 44, 60, 255][..]),
+        ] {
+            for &protocol in protocols {
+                assert!(ip_flow(&member_packet(v4, protocol, &[0; 8])).is_err());
+            }
+        }
+        for (v4, protocol, kinds) in [
+            (true, 1, &[5, 9, 10, 255][..]),
+            (false, 58, &[133, 134, 135, 136, 137, 255][..]),
+        ] {
+            for &kind in kinds {
+                let mut payload = vec![0; 8];
+                payload[0] = kind;
+                assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+            }
+            let mut payload = vec![if v4 { 3 } else { 1 }, 0, 0, 0, 0, 0, 0, 0];
+            payload.extend_from_slice(&member_packet(!v4, 17, &udp_payload(1, 443)));
+            assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+            payload.truncate(8);
+            payload.extend_from_slice(&member_packet(v4, 17, &udp_payload(1, 443)));
+            payload[4] = 1;
+            assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+            payload[4] = 0;
+            if v4 {
+                payload[8] = 0x46;
+            } else {
+                payload[12..14].copy_from_slice(&7u16.to_be_bytes());
+            }
+            assert!(ip_flow(&member_packet(v4, protocol, &payload)).is_err());
+        }
+    }
+
     fn packet() -> Vec<u8> {
         let mut p = vec![0; 40];
         p[0] = 0x45;

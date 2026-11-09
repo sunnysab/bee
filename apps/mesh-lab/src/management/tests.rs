@@ -460,6 +460,32 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .is_some_and(|received| received.peer == ids[1] && received.packet == bytes)
     });
 
+    // Both protocols use the real authenticated path and the same M8 node/address ACLs.
+    let mut icmp = packet();
+    icmp[9] = 1;
+    icmp[20..].fill(0);
+    icmp[20] = 8;
+    for payload in [&bytes, &icmp] {
+        lab.nodes[1]
+            .send_packet(path, payload, 8, Some(false), now)
+            .unwrap();
+        now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+            lab.nodes[2]
+                .receive_ip()
+                .is_some_and(|received| received.peer == ids[1] && received.packet == *payload)
+        });
+        for index in [15, 19] {
+            let mut wrong = payload.clone();
+            wrong[index] = 99;
+            let sent = lab.nodes[1].stats.sent_data;
+            assert!(matches!(
+                lab.nodes[1].send_packet(path, &wrong, 8, Some(false), now),
+                Err(Error::Invalid("M8_ADDRESS_DENIED"))
+            ));
+            assert_eq!(lab.nodes[1].stats.sent_data, sent);
+        }
+    }
+
     let old_packet = bytes.clone();
     let renumber = {
         let root = lab.nodes[0]
@@ -515,7 +541,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         .unwrap();
     assert_eq!(
         mesh_wire::DataHeader::decode(&frames[0]).unwrap().counter,
-        first_counter + 1
+        first_counter + 3
     );
     drive(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
@@ -550,6 +576,60 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
         Err(Error::Invalid("M8_ACL_DENIED"))
     ));
+    assert_eq!(lab.nodes[1].stats.sent_data, sent);
+    icmp[19] = 3;
+    assert!(matches!(
+        lab.nodes[1].send_packet(path, &icmp, 8, Some(false), now),
+        Err(Error::Invalid("M8_ACL_DENIED"))
+    ));
+    assert_eq!(lab.nodes[1].stats.sent_data, sent);
+
+    // Persist and gossip a real finite member term, then advance only the call clock.
+    // No forged view, session, path, or credentials are installed for these negatives.
+    let expires = WALL + now / 1000 + 10;
+    let term = {
+        let root = lab.nodes[0]
+            .management_plane
+            .as_ref()
+            .unwrap()
+            .signer
+            .as_ref()
+            .unwrap();
+        op(
+            root,
+            11,
+            Action::AddMember(AddMember {
+                node: ids[1],
+                expires,
+                relay: true,
+                data: true,
+            }),
+            vec![],
+        )
+    };
+    lab.nodes[0]
+        .submit_config(term, WALL + now / 1000, now)
+        .unwrap();
+    now = drive(&mut lab, started, &[0, 1, 2], |lab, _| {
+        lab.nodes
+            .iter()
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == 11)
+    });
+    for payload in [&bytes, &icmp] {
+        assert!(matches!(
+            lab.nodes[1].send_packet(path, payload, 8, Some(false), now + 11_000),
+            Err(Error::Invalid("M8_MEMBER_DATA_DENIED"))
+        ));
+    }
+    crate::runtime::handle()
+        .block_on(lab.nodes[1].shutdown_management())
+        .unwrap();
+    for payload in [&bytes, &icmp] {
+        assert!(matches!(
+            lab.nodes[1].send_packet(path, payload, 8, Some(false), now),
+            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        ));
+    }
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
 }
 

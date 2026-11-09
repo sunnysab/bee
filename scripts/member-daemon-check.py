@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate daemon lifecycle and TCP traffic in fresh owned user/network namespaces."""
+"""Validate daemon lifecycle and TCP and dual-stack UDP/ICMP traffic in fresh owned user/network namespaces."""
 import argparse
 import concurrent.futures
 import importlib.util
@@ -146,9 +146,13 @@ def inner(binary, outer_netns_fd):
                 for argv in [
                     ['ip', 'link', 'set', 'lo', 'up'],
                     ['ip', 'address', 'add', ready['node_ipv4'] + '/32', 'dev', 'm6tun0'],
+                    ['ip', '-6', 'address', 'add', members[index]['ipv6'] + '/128',
+                     'dev', 'm6tun0', 'nodad'],
                     ['ip', 'link', 'set', 'm6tun0', 'up'],
                     ['ip', 'route', 'add', members[1-index]['ipv4'] + '/32', 'dev', 'm6tun0',
                      'advmss', '1096'],
+                    ['ip', '-6', 'route', 'add', members[1-index]['ipv6'] + '/128',
+                     'dev', 'm6tun0', 'advmss', '1096'],
                 ]:
                     checked(base.ns_command(keepers[index], *argv))
             backend = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', str(script),
@@ -160,6 +164,46 @@ def inner(binary, outer_netns_fd):
                                                          '--client', members[1]['ipv4'], '8080', '1', '65536')))
             require(traffic[0]['bytes'] == 65536, 'TCP_PAYLOAD_NOT_DELIVERED')
             cases['authenticated_tcp_payload'] = traffic
+
+            # Real kernel UDP sockets and ping exercise the production member bridge.
+            udp_server = """
+import json, socket, sys
+family = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as server:
+    server.settimeout(10)
+    server.bind((sys.argv[1], 0))
+    print(json.dumps({'event': 'udp_ready', 'port': server.getsockname()[1]}), flush=True)
+    data, peer = server.recvfrom(2048)
+    server.sendto(data, peer)
+    print(json.dumps({'event': 'udp_echoed', 'bytes': len(data)}), flush=True)
+"""
+            udp_client = """
+import json, socket, sys
+family = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+payload = bytes(range(256)) * 4
+with socket.socket(family, socket.SOCK_DGRAM) as client:
+    client.settimeout(5)
+    client.connect((sys.argv[1], int(sys.argv[2])))
+    assert client.send(payload) == len(payload)
+    received = client.recv(2048)
+    assert received == payload, 'UDP_PAYLOAD_MISMATCH'
+    print(json.dumps({'bytes': len(received), 'exact': True}))
+"""
+            for family in ['ipv4', 'ipv6']:
+                destination = members[1][family]
+                echo = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', '-c',
+                                                   udp_server, destination), work, 'udp-' + family)
+                actors.append(echo)
+                port = echo.wait('udp_ready')['port']
+                result = json.loads(checked(base.ns_command(keepers[0], sys.executable, '-B',
+                                                           '-c', udp_client, destination, str(port))))
+                require(result == {'bytes': 1024, 'exact': True}, 'UDP_ECHO_INCOMPLETE')
+                require(echo.wait('udp_echoed')['bytes'] == 1024, 'UDP_SERVER_INCOMPLETE')
+                require(echo.process.wait(timeout=5) == 0, 'UDP_SERVER_FAILED')
+                cases['authenticated_udp_' + family] = result
+                checked(base.ns_command(keepers[0], 'ping', '-6' if family == 'ipv6' else '-4',
+                                        '-n', '-c', '2', '-W', '3', destination))
+                cases['authenticated_ping_' + family] = True
 
             service = public['service']
             body = base.definition_body(service, members)

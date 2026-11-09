@@ -1,6 +1,6 @@
 # 常驻成员与本地控制
 
-Linux 成员可以常驻前台运行，由终端或服务管理器监督。进程不 fork，不自行安装系统服务。当前业务接口仍要求协调器创建的自有 user/network namespace；本入口没有完成普通主机 TUN 接入，业务桥接仍只支持 TCP。
+Linux 成员可以常驻前台运行，由终端或服务管理器监督。进程不 fork，不自行安装系统服务。当前业务接口仍要求协调器创建的自有 user/network namespace；本入口没有完成普通主机 TUN 接入，业务桥接支持双栈 TCP、UDP、ping 与限定 ICMP 错误报文。
 
 ## 配置与启动
 
@@ -45,9 +45,15 @@ SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出�
 
 原 `member` 和 `member-native` 继续使用 stdin、1～900 秒期限，且拒绝 `control_socket`。
 
+## IP 桥接范围
+
+正式成员的 TCP 继续接受原 Service 权限检查。UDP 与 ICMP 按节点 L3 权限授权，受管网络仍检查成员、节点 ACL、地址归属和有效租约；没有 UDP 端口级 ACL，TCP Service 端口规则不限制同数字的 UDP 端口。往返通信需要双向节点 ACL。Guest 与 Exposure 的范围不变。
+
+MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头，IPv6 仅接受直接 TCP、UDP 或 ICMPv6，不遍历扩展头。ICMP 接受 echo、destination unreachable、time exceeded、parameter problem，以及 IPv6 packet too big；具体 type/code 和引用检查见[桥接决策](adr/member-ip-bridge.md)。不接收 redirect、邻居发现或路由器公告。该范围还不能视作任意 IP 协议透传。
+
 ## 验证
 
-普通回归覆盖真实 socket 的并发、权限、大小上限、慢连接、断开和停止行为。业务验证需要 Linux user/network namespace、`/dev/net/tun`、`unshare`、`nsenter`、`ip` 及 Python 3：
+普通回归覆盖真实 socket 的并发、权限、大小上限、慢连接、断开和停止行为。业务验证需要 Linux user/network namespace、`/dev/net/tun`、`unshare`、`nsenter`、`ip`、`ping` 及 Python 3：
 
 ```bash
 set -euo pipefail
@@ -55,4 +61,4 @@ cargo build -p mesh-lab --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、持久化回复、并发 CLI、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行新 Native 实验，不修改宿主网络，不代替三网络或通用 IP 验收。不同 uid 的实际连接拒绝与 Native 许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行新 Native 实验，不修改宿主网络，不代替三网络或通用 IP 验收。不同 uid 的实际连接拒绝与 Native 许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
