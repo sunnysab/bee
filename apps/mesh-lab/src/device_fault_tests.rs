@@ -256,30 +256,51 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
         );
     }
     for (fd, identity) in fds {
-        match std::fs::read_link(format!("/proc/self/fd/{fd}")) {
-            Ok(target) => {
-                assert_ne!(
-                    target,
-                    std::path::PathBuf::from(format!("socket:[{}]", identity.1))
-                );
-                assert_ne!(
-                    socket_test::identity(*fd),
-                    *identity,
-                    "a reused FD must not own the retired socket inode"
-                );
-            }
-            Err(_) => {
-                // SAFETY: F_GETFD has no pointer/third argument; the former descriptor is closed.
-                assert_eq!(unsafe { libc::fcntl(*fd, libc::F_GETFD) }, -1);
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::EBADF)
-                );
-            }
-        }
+        assert_retired_descriptor(*fd, *identity);
     }
     assert!(node.poll(experiment::WALL, now).is_err());
 }
+// A descriptor number may be reused or closed by another test at any instant. One fstat
+// observes either a different object or EBADF without a /proc check followed by a second lookup.
+fn assert_retired_descriptor(fd: i32, retired: (u64, u64)) {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: stat points to writable storage; fstat neither retains it nor changes the FD.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+        // SAFETY: fstat initialized the entire stat after reporting success.
+        let stat = unsafe { stat.assume_init() };
+        assert_ne!(
+            (stat.st_dev, stat.st_ino),
+            retired,
+            "a reused FD must not own the retired socket inode"
+        );
+    } else {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    }
+}
+
+#[test]
+fn a_retired_descriptor_is_checked_with_one_kernel_observation() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let fd = socket.as_raw_fd();
+    let identity = socket_test::identity(fd);
+    let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+    assert_eq!(
+        target,
+        std::path::PathBuf::from(format!("socket:[{}]", identity.1))
+    );
+    drop(socket);
+    // The exact object was present at read_link and is now closed. Other threads may already
+    // have reused the number; either a different identity or EBADF is a valid retired state.
+    assert_retired_descriptor(fd, identity);
+    // A live owned replacement is the other branch; its identity cannot be the retired socket.
+    let replacement = std::fs::File::open("/dev/null").unwrap();
+    assert_retired_descriptor(replacement.as_raw_fd(), identity);
+    assert_retired_descriptor(-1, identity);
+}
+
 fn fds(node: &Node) -> Vec<(i32, (u64, u64))> {
     node.sockets
         .iter()
