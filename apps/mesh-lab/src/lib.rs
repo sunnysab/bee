@@ -193,7 +193,7 @@ impl Bucket {
             remainder: 0,
         }
     }
-    fn take(&mut self, n: usize, now: u64) -> bool {
+    fn can_take(&mut self, n: usize, now: u64) -> bool {
         let credit = now
             .saturating_sub(self.last)
             .saturating_mul(self.rate)
@@ -201,7 +201,10 @@ impl Bucket {
         self.tokens = self.capacity.min(self.tokens.saturating_add(credit / 1000));
         self.remainder = credit % 1000;
         self.last = self.last.max(now);
-        if n as u64 > self.tokens {
+        n as u64 <= self.tokens
+    }
+    fn take(&mut self, n: usize, now: u64) -> bool {
+        if !self.can_take(n, now) {
             false
         } else {
             self.tokens -= n as u64;
@@ -1406,7 +1409,7 @@ impl Node {
         // Cheapest possible gate first: a read-only credit check on the exact encoded length. Insufficient
         // credit must not even spend an admission.retry token, because the candidate then simply waits
         // for more authenticated bytes and no budget is refunded or invented.
-        let len = self.rebind_probe_len(&payload)?;
+        let len = self.control_frame_len(&payload)?;
         self.rebind_credit_allows(transport, len, now)?;
         // Credit is available: charge the hierarchical retry budget, then the candidate's 3x
         // credit, and only then pay for the signature.
@@ -1474,7 +1477,7 @@ impl Node {
 
     /// Exact wire length of a signed frame before signing it, so both the credit check and the rate
     /// gate can run ahead of the expensive encode.
-    fn rebind_probe_len(&self, payload: &Payload) -> Result<u16> {
+    fn control_frame_len(&self, payload: &Payload) -> Result<u16> {
         let body = mesh_core::control::BODY_MIN
             .checked_add(payload.encode()?.len())
             .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
@@ -2589,6 +2592,28 @@ impl Node {
         self.paths.check_start(&request, &access)?;
         if self.pending.len() >= self.limits.pending {
             return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+        }
+        let next = request.hops[1];
+        let endpoint = self.udp_endpoint(next, self.endpoint(next, now, None)?)?;
+        if self.signer.remaining() == 0 {
+            return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
+        }
+        let bytes = usize::from(self.control_frame_len(&Payload::Request(request.clone()))?);
+        self.egress_budget(next, endpoint)?;
+        let peer = self
+            .neighbors
+            .get_mut(&next)
+            .expect("checked adjacent peer");
+        if !peer.endpoints.contains_key(&endpoint.address)
+            || !peer.output.can_take(bytes, now)
+            || !self.output.can_take(bytes, now)
+        {
+            return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
+        }
+        if let Some((_, stream)) = self.tcp.get(&(endpoint.socket, endpoint.address))
+            && stream.queued_frames() >= stream::MAX_QUEUE
+        {
+            return Err(std::io::Error::new(ErrorKind::WouldBlock, "STREAM_BACKPRESSURE").into());
         }
         let effects = self.paths.start(request, now / 1000, &access)?;
         self.effects(effects, None, wall, now)?;
@@ -5424,6 +5449,22 @@ fn socket_address(family: u8, port: u16, ip: [u8; 16]) -> Result<SocketAddr> {
 #[cfg(test)]
 mod quota_tests {
     use super::Bucket;
+    #[test]
+    fn preflight_preserves_fractional_credit_without_spending_it_twice() {
+        let mut checked = Bucket::new(1, 128);
+        let mut direct = Bucket::new(1, 128);
+        for now in [0, 1, 7, 8, 8, 9, 100, 1000, 0, 1000, 1008] {
+            let allowed = checked.can_take(1, now);
+            let credit = (checked.tokens, checked.last, checked.remainder);
+            assert_eq!(checked.can_take(1, now), allowed);
+            assert_eq!((checked.tokens, checked.last, checked.remainder), credit);
+            assert_eq!(checked.take(1, now), direct.take(1, now));
+            assert_eq!(
+                (checked.tokens, checked.last, checked.remainder),
+                (direct.tokens, direct.last, direct.remainder)
+            );
+        }
+    }
     #[test]
     fn fractional_refill_does_not_starve_busy_neighbors() {
         let mut b = Bucket::new(1, 128);

@@ -483,6 +483,80 @@ mod tests {
         nodes[0].add_bootstrap(ticket, addr, WALL, 0).unwrap()
     }
     #[test]
+    fn an_exhausted_durable_signer_rejects_install_before_allocating() {
+        use std::collections::BTreeSet;
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let peer = lab.nodes[1].id();
+        lab.nodes[0].connect_mesh(peer).unwrap();
+        lab.pump(0, 5000);
+        let node = &mut lab.nodes[0];
+        let epoch = node.session_epoch(peer).expect("real end-to-end session");
+        assert!(!node.mesh_paths(peer, 5000).is_empty());
+        // A narrow durable fixture trigger, not natural exhaustion of the default 65,536 lease.
+        // Discard the old unused reservation; never restore or reuse its sequence numbers.
+        let range = node
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .journal
+            .reserve(1)
+            .unwrap();
+        node.signer = ControlSender::with_sequence_range(range).unwrap();
+        node.sign_packet(
+            peer,
+            peer,
+            &Payload::Ack {
+                id: [1; 16],
+                stage: 1,
+            },
+            WALL + 5,
+            5000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(node.signer.remaining(), 0);
+        let before = node.resources();
+        assert_eq!(before.paths, 1);
+        assert!(before.paths < node.limits.paths);
+        let source_paths = node.source_paths.clone();
+        let pending: BTreeSet<_> = node.pending.keys().copied().collect();
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
+        // Known signing refusal, not a path-count limit or arbitrary I/O rollback.
+        let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
+        assert!(
+            matches!(result, Err(Error::Invalid("SEQUENCE_EXHAUSTED"))),
+            "{result:?}"
+        );
+        assert_eq!(
+            node.resources().paths,
+            before.paths,
+            "failed admission leaked an Installer entry"
+        );
+        assert_eq!(node.resources().labels, before.labels);
+        assert_eq!(node.source_paths, source_paths);
+        assert_eq!(
+            node.pending.keys().copied().collect::<BTreeSet<_>>(),
+            pending
+        );
+        assert_eq!(node.signer.remaining(), 0);
+        assert_eq!(
+            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
+            sent
+        );
+        assert_eq!(node.resources().tcp_queued_frames, before.tcp_queued_frames);
+        assert_eq!(node.session_epoch(peer), Some(epoch));
+        // Normal poll renews from the journal without replacing the end-to-end session.
+        node.poll(WALL + 5, 5025).unwrap();
+        assert!(node.signer.remaining() > 0);
+        let path = node
+            .install(vec![node.id(), peer], 60, WALL + 5, 5025)
+            .unwrap();
+        lab.pump(5050, 6000);
+        assert!(lab.nodes[0].is_active(path, 6000));
+        assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
+    }
+
+    #[test]
     fn simultaneous_member_expiry_keeps_metadata_owned_until_native_operation_exits() {
         let mut lab = crate::autonomy::tests::Lab::new(3);
         lab.pump(0, 1500);
