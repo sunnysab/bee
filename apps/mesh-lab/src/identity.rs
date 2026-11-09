@@ -16,6 +16,14 @@ fn check(file: &File) -> Result<()> {
     }
     Ok(())
 }
+fn finish(file: &File, result: Result<Identity>) -> Result<Identity> {
+    // Closing the caller's descriptor alone does not release a lock inherited across fork.
+    let unlocked = file.unlock();
+    result.and_then(|identity| {
+        unlocked?;
+        Ok(identity)
+    })
+}
 /// Creates exactly one new identity in a caller-owned directory; existing files are never replaced.
 pub fn create(path: &Path) -> Result<Identity> {
     let mut file = OpenOptions::new()
@@ -27,17 +35,20 @@ pub fn create(path: &Path) -> Result<Identity> {
         .open(path)?;
     file.try_lock()
         .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
-    check(&file)?;
-    let identity = Identity::generate()?;
-    identity.write_private(&mut file)?;
-    file.sync_all()?;
-    File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(identity)
+    let result = (|| {
+        check(&file)?;
+        let identity = Identity::generate()?;
+        identity.write_private(&mut file)?;
+        file.sync_all()?;
+        File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(identity)
+    })();
+    finish(&file, result)
 }
 /// Reads a protected existing identity. No output contains its private material.
 pub fn load(path: &Path) -> Result<Identity> {
@@ -47,15 +58,56 @@ pub fn load(path: &Path) -> Result<Identity> {
         .open(path)?;
     file.try_lock()
         .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
-    check(&file)?;
-    if file.metadata()?.len() != 132 {
-        return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
-    }
-    Identity::read_private(&mut file)
+    let result = (|| {
+        check(&file)?;
+        if file.metadata()?.len() != 132 {
+            return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
+        }
+        Identity::read_private(&mut file)
+    })();
+    finish(&file, result)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_completed_identity_operation_unlocks_even_with_an_inherited_descriptor() {
+        let dir = std::env::temp_dir().join(format!(
+            "bee-identity-inherited-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random().unwrap())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("identity");
+        let identity = create(&path).unwrap();
+        for successful in [false, true] {
+            let file = File::open(&path).unwrap();
+            file.try_lock().unwrap();
+            // dup shares the open-file description exactly as a descriptor inherited by fork.
+            // Keep it alive after the original descriptor closes; no process or timing race.
+            let inherited = file.try_clone().unwrap();
+            assert!(matches!(
+                load(&path),
+                Err(Error::Invalid("IDENTITY_FILE_LOCKED"))
+            ));
+            let result = if successful {
+                Ok(Identity::generate().unwrap())
+            } else {
+                Err(Error::Invalid("TEST_OWNED_READ_FAILURE"))
+            };
+            drop(file);
+            assert!(matches!(
+                load(&path),
+                Err(Error::Invalid("IDENTITY_FILE_LOCKED"))
+            ));
+            let completed = finish(&inherited, result);
+            assert_eq!(completed.is_ok(), successful);
+            assert_eq!(load(&path).unwrap().id(), identity.id());
+            drop(inherited);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn creation_is_explicit_and_reopening_keeps_identity_without_unsafe_file_fallbacks() {
         let dir = std::env::temp_dir().join(format!(
