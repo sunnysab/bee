@@ -2570,8 +2570,59 @@ mod tests {
         assert!(pass_list(&[], 4).0.is_empty());
     }
 
+    // Process-wide descriptor tables and inheritable flags cannot be shared with other
+    // libtest threads. This marker only dispatches an isolated test body, not product config.
+    fn in_subprocess(test_name: &str) -> bool {
+        const MARKER: &str = "MESH_JOINT_FD_TEST";
+        if std::env::var(MARKER).as_deref() == Ok(test_name) {
+            return false;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(MARKER, test_name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let output = child.wait_with_output().unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        output.status.success()
+                            && stdout.contains("running 1 test")
+                            && stdout.contains("test result: ok. 1 passed")
+                            && stdout.contains(&format!("test {test_name} ... ok")),
+                        "isolated test {test_name} failed: {}; stdout={stdout}; stderr={stderr}",
+                        output.status
+                    );
+                    return true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to wait for isolated test {test_name}: {error}");
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated test {test_name} exceeded its deadline");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn inherited_flags_are_read_rather_than_assumed() {
+        if in_subprocess("joint::tests::inherited_flags_are_read_rather_than_assumed") {
+            return;
+        }
         let (left, right) = channel().unwrap();
         // `channel` creates both ends close-on-exec, so the child would get nothing until the
         // coordinator clears it for exactly one child.
@@ -2589,6 +2640,9 @@ mod tests {
 
     #[test]
     fn sealing_makes_an_unrequested_descriptor_non_inheritable() {
+        if in_subprocess("joint::tests::sealing_makes_an_unrequested_descriptor_non_inheritable") {
+            return;
+        }
         let leaked = fs::File::open("/proc/thread-self/status").unwrap();
         let (left, right) = channel().unwrap();
         set_cloexec(left.as_raw_fd(), false).unwrap();
@@ -2611,7 +2665,28 @@ mod tests {
         drop((left, right, leaked));
     }
     #[test]
+    fn sealing_fixture_does_not_change_another_callers_descriptor_flags() {
+        if in_subprocess(
+            "joint::tests::sealing_fixture_does_not_change_another_callers_descriptor_flags",
+        ) {
+            return;
+        }
+        let unrelated = fs::File::open("/proc/thread-self/status").unwrap();
+        set_cloexec(unrelated.as_raw_fd(), false).unwrap();
+        sealing_makes_an_unrequested_descriptor_non_inheritable();
+        assert!(
+            !descriptor_cloexec(unrelated.as_raw_fd()).unwrap(),
+            "fixture must not mutate caller descriptor flags"
+        );
+    }
+
+    #[test]
     fn truncated_payloads_and_oversized_ack_are_rejected_without_fd_leaks() {
+        if in_subprocess(
+            "joint::tests::truncated_payloads_and_oversized_ack_are_rejected_without_fd_leaks",
+        ) {
+            return;
+        }
         let (left, right) = channel().unwrap();
         let file = fs::File::open("/proc/thread-self/status").unwrap();
         let before = open_fds().unwrap();
