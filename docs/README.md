@@ -9,6 +9,7 @@
 | 时钟、容量、状态备份/恢复和退出限制 | [运维说明](operations.md)、[离线恢复演练](recovery-drill.md)、[受控恢复证据](evidence/post-audit/006-offline-recovery/validation.json)、[显式管理恢复约束](evidence/post-audit/007-explicit-management-restore/validation.json)、[受管成员状态配对](evidence/post-audit/008-managed-member-state-pair/validation.json)、[M6 既有配对核验](evidence/post-audit/009-m6-pair-coverage/validation.json) |
 | 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
 | 成员历史管理模式与旧格式兼容 | [模式决定](adr/member-management-history.md)、[014 验证](evidence/post-audit/014-member-management-history/validation.json)、[运维说明](operations.md) |
+| 常驻成员、本地查询与信号停止 | [操作说明](member-daemon.md)、[生命周期决定](adr/member-daemon-control.md) |
 | 设备本地生成身份、管理员按公钥签发票据 | [操作说明](node-provisioning.md)、[CLI 决定](adr/node-provisioning-cli.md) |
 | 损坏或丢失状态后的新身份重新入网 | [操作说明](member-rejoin.md)、[一次性挑战决定](adr/member-rejoin-fresh-identity.md) |
 | M5 恢复诊断、主动安装准入与旧失败范围 | [诊断决策](adr/m5-recovery-diagnostics.md)、[安装准入修复](adr/m5-install-admission.md)、[010 验证](evidence/post-audit/010-m5-path-admission/validation.json)、[011 已知首发拒绝](evidence/post-audit/011-m5-known-refusals/validation.json)、[012 签发后有界取消](evidence/post-audit/012-m5-failed-install-cancel/validation.json)、[015 新介绍 Cookie 准入](evidence/post-audit/015-m5-introduction-cookie/validation.json)、[016 组件观察](evidence/post-audit/016-m5-receive-observer/validation.json)、[018 当前十轮 NAT](evidence/post-audit/018-m5-post-cookie-nat/validation.json) |

@@ -33,6 +33,7 @@ cargo run -p mesh-lab -- relay
 
 `--help` 列出已有成员、访客、身份重新入网与实验入口。成员运行使用
 `mesh-lab member CONFIG`；已有 Native 许可时使用 `mesh-lab member-native CONFIG PERMIT`。
+常驻运行使用 `mesh-lab member-daemon CONFIG`，通过本地 socket 查询和停止，见[常驻成员](docs/member-daemon.md)。
 配置、状态文件和退出方式见[运维说明](docs/operations.md)。`fixture` 用于生成一次性测试身份，
 不是日常创网或设备邀请命令；当前成员入口仍要求协调器准备业务 namespace。
 设备自行生成身份、管理员按公钥签发票据的操作见[身份与成员票据](docs/node-provisioning.md)，

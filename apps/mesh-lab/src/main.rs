@@ -21,6 +21,9 @@ const HELP: &str = "Bee Mesh
 Usage:
   mesh-lab member <config>
   mesh-lab member-native <config> <permit>
+  mesh-lab member-daemon <config>
+  mesh-lab member-daemon-native <config> <permit>
+  mesh-lab control <socket> <command-json>
   mesh-lab guest <config>
   mesh-lab guest-native <config> <permit>
   mesh-lab guest-key <network-id> <path>
@@ -37,6 +40,9 @@ Usage:
 Members and guests:
   member                 Run a member with the supplied configuration
   member-native          Run a member with an explicit host permit
+  member-daemon          Run until a local stop command or SIGINT/SIGTERM
+  member-daemon-native   Run until stopped or the explicit host permit retires
+  control                Submit one command to a local member daemon
   guest                  Run a guest with the supplied configuration
   guest-native           Run a guest with an explicit host permit
   guest-key              Create a new guest identity for a network
@@ -76,6 +82,54 @@ fn main() -> std::process::ExitCode {
     let structured = args.first().is_some_and(|arg| arg == "--json");
     if structured {
         args.remove(0);
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, socket, command] = args.as_slice()
+        && mode == "control"
+    {
+        return match mesh_lab::service::runtime::control(std::path::Path::new(socket), command) {
+            Ok(value) => {
+                use std::io::Write;
+                if writeln!(std::io::stdout().lock(), "{value}").is_ok() {
+                    std::process::ExitCode::SUCCESS
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
+            }
+            Err(error) => {
+                eprintln!("CONTROL_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        args.first().map(String::as_str),
+        Some("member-daemon" | "member-daemon-native")
+    ) {
+        let entry = match args.as_slice() {
+            [mode, config] if mode == "member-daemon" => Some((config, None)),
+            [mode, config, permit] if mode == "member-daemon-native" => {
+                Some((config, Some(permit)))
+            }
+            _ => None,
+        };
+        return match entry {
+            Some((config, permit)) => match mesh_lab::service::runtime::run_daemon(
+                std::path::Path::new(config),
+                permit.map(std::path::Path::new),
+            ) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("MEMBER_DAEMON_FAILED: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            },
+            None => {
+                eprintln!("MEMBER_DAEMON_BAD_ARGUMENTS");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(target_os = "linux")]
     if let [mode, path] = args.as_slice()

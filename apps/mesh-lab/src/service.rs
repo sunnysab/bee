@@ -1,5 +1,6 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
 pub mod bridge;
+mod control;
 pub mod exposure;
 pub mod fixture;
 mod guest;

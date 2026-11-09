@@ -5,8 +5,8 @@
 ## 1. 实验定位
 
 - `apps/mesh-lab/src/main.rs` 的 JSON 上下文与结束横幅、`service/runtime.rs` 的 `ready` 事件都输出 `public_deployment_allowed=false`，受控公网 Relay 许可同样为 `false`（见[中期审计](audit/MIDTERM-AUDIT.md)）。不要据此部署公网 Relay 或对外服务。
-- 入口只有前台进程：`mesh-lab member <config>`、`mesh-lab member-native <config> <permit>`、`mesh-lab guest <config>`、`mesh-lab guest-native <config> <permit>`、`mesh-lab fixture …`、`--json` 与 loopback 场景名。没有后台 daemon、systemd 单元或管理 socket。
-- 运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。
+- 成员常驻入口为 `member-daemon CONFIG`、`member-daemon-native CONFIG PERMIT`，通过同用户 Unix socket 控制，SIGINT/SIGTERM 进入收尾；仍运行在前台，不安装 systemd 单元。具体配置与限制见[常驻成员](member-daemon.md)。原 member、guest、fixture 和实验入口保留。
+- 原 member/guest 运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。
 
 ## 2. 时钟与证书窗口
 

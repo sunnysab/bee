@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Validate daemon lifecycle and TCP traffic in fresh owned user/network namespaces."""
+import argparse
+import concurrent.futures
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def checked(argv, timeout=20):
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                            stdin=subprocess.DEVNULL)
+    require(result.returncode == 0, f'COMMAND_FAILED:{argv[0]}:{result.stderr[:1024]}')
+    return result.stdout
+
+
+def write(path, value):
+    with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+        json.dump(value, out)
+
+
+def inner(binary, outer_netns_fd):
+    require(Path('/proc/self/uid_map').read_text().split() != ['0', '0', '4294967295'],
+            'OWNED_USER_NAMESPACE_REQUIRED')
+    require(outer_netns_fd is not None and os.readlink(f'/proc/self/fd/{outer_netns_fd}').startswith('net:['),
+            'OUTER_NETNS_DESCRIPTOR_REQUIRED')
+    require(os.stat('/proc/self/ns/net').st_ino != os.fstat(outer_netns_fd).st_ino,
+            'OWNED_NETWORK_NAMESPACE_REQUIRED')
+    os.close(outer_netns_fd)
+    checked(['ip', 'link', 'set', 'lo', 'up'])
+    script = Path(__file__).resolve().with_name('m6-vip.py')
+    spec = importlib.util.spec_from_file_location('owned_vip', script)
+    base = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(base)
+    actors = []
+    cases = {}
+    with tempfile.TemporaryDirectory(prefix='bee-daemon-') as temporary:
+        work = Path(temporary)
+        try:
+            fixture = work / 'fixture'
+            checked([binary, 'fixture', str(fixture), '2'])
+            public = json.loads((fixture / 'public.json').read_text())
+            members = public['members']
+            keepers = []
+            configs = []
+            holders = []
+            ports = []
+            # Reserve both loopback endpoints until the configs are complete.
+            for _ in members:
+                holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                holder.bind(('127.0.0.1', 0))
+                holders.append(holder)
+                ports.append(holder.getsockname()[1])
+            for index, member in enumerate(members):
+                keeper = base.Actor(['unshare', '--net', '--', sys.executable, '-B', str(script), '--hold'],
+                                    work, f'keeper-{index}')
+                actors.append(keeper)
+                info = keeper.wait()
+                keepers.append(info)
+                state = work / f'state-{index}'
+                state.mkdir(mode=0o700)
+                configs.append({
+                    'identity_file': member['identity_file'], 'ticket_file': member['ticket_file'],
+                    'roots': public['roots'], 'state_dir': str(state), 'scope': 'loopback',
+                    'bind': [f'127.0.0.1:{ports[index]}'], 'initialize': True,
+                    'business_pid': info['pid'], 'business_inode': info['inode'],
+                    'bootstraps': [{'ticket_file': members[1-index]['ticket_file'],
+                                    'endpoints': [f'127.0.0.1:{ports[1-index]}']}],
+                    'control_socket': str(work / f'control-{index}.sock'),
+                })
+            for holder in holders:
+                holder.close()
+
+            serial = 0
+            def start(index, config=None, ready=True, mode='member-daemon'):
+                nonlocal serial
+                serial += 1
+                config = configs[index] if config is None else config
+                path = work / f'config-{serial}.json'
+                write(path, config)
+                actor = base.Actor(['sh', '-c', 'exec "$@" </dev/null', 'bee-daemon-check',
+                                    binary, mode, str(path)], work, f'member-{serial}')
+                actors.append(actor)
+                # The daemon must work with the same closed stdin as a service manager.
+                actor.process.stdin.close()
+                event = actor.wait('ready') if ready else None
+                if ready and mode == 'member-daemon':
+                    require(actor.process.poll() is None, 'DAEMON_EXITED_WITH_STDIN_EOF')
+                    require(os.readlink(f'/proc/{actor.process.pid}/fd/0') == '/dev/null',
+                            'DAEMON_STDIN_NOT_DEVNULL')
+                return actor, event
+
+            def control(index, command, event=None):
+                value = json.loads(checked([binary, 'control', configs[index]['control_socket'],
+                                           json.dumps(command)]))
+                if event:
+                    require(value.get('event') == event, f'UNEXPECTED_RESPONSE:{value}')
+                return value
+
+            def clean_exit(actor, index, how):
+                if how == 'stop':
+                    control(index, {'op': 'stop'}, 'stopped')
+                elif how is not None:
+                    actor.process.send_signal(how)
+                require(actor.process.wait(timeout=10) == 0, 'NONZERO_GRACEFUL_EXIT')
+                require(not Path(configs[index]['control_socket']).exists(), 'SOCKET_NOT_REMOVED')
+                links = json.loads(checked(base.ns_command(keepers[index], 'ip', '-j', 'link', 'show')))
+                require(all(link['ifname'] != 'm6tun0' for link in links), 'TUN_NOT_RELEASED')
+
+            # Fail after service startup, then reuse its state: no leaked socket or store lock.
+            invalid = dict(configs[0], business_inode=0)
+            failed, _ = start(0, invalid, ready=False)
+            require(failed.process.wait(timeout=10) != 0, 'BAD_NAMESPACE_ACCEPTED')
+            require(not Path(configs[0]['control_socket']).exists(), 'FAILED_START_SOCKET_LEAK')
+            configs[0]['initialize'] = False
+            a, ready_a = start(0)
+            b, ready_b = start(1)
+            configs[1]['initialize'] = False
+            cases['failed_start_cleanup_and_closed_stdin'] = True
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                operations = ['status', 'statistics', 'guest_status', 'status', 'statistics', 'config_status']
+                replies = list(pool.map(lambda op: control(0, {'op': op}), operations))
+            expected = ['status', 'statistics', 'guest_host_status', 'status', 'statistics', 'command_error']
+            require([r['event'] for r in replies] == expected, 'REPLIES_CROSSED')
+            require(replies[-1]['reason'] == 'M8_NOT_ENABLED', 'M8_AUTHORIZATION_CHANGED')
+            cases['concurrent_cli_reply_ownership'] = True
+
+            def reachable():
+                row = control(0, {'op': 'status'}, 'status')
+                return any(item['active_paths'] for item in row['diagnostics']['reachable'])
+            base.wait_until(reachable, 'authenticated daemon path', timeout=20)
+            for index, ready in enumerate([ready_a, ready_b]):
+                for argv in [
+                    ['ip', 'link', 'set', 'lo', 'up'],
+                    ['ip', 'address', 'add', ready['node_ipv4'] + '/32', 'dev', 'm6tun0'],
+                    ['ip', 'link', 'set', 'm6tun0', 'up'],
+                    ['ip', 'route', 'add', members[1-index]['ipv4'] + '/32', 'dev', 'm6tun0',
+                     'advmss', '1096'],
+                ]:
+                    checked(base.ns_command(keepers[index], *argv))
+            backend = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', str(script),
+                                                 '--backend', members[1]['ipv4'], '8080', 'daemon'),
+                                 work, 'backend')
+            actors.append(backend)
+            backend.wait('backend_ready')
+            traffic = json.loads(checked(base.ns_command(keepers[0], sys.executable, '-B', str(script),
+                                                         '--client', members[1]['ipv4'], '8080', '1', '65536')))
+            require(traffic[0]['bytes'] == 65536, 'TCP_PAYLOAD_NOT_DELIVERED')
+            cases['authenticated_tcp_payload'] = traffic
+
+            service = public['service']
+            body = base.definition_body(service, members)
+            definition = control(0, {'op': 'definition', 'body': body.hex(),
+                                     'expires': int(time.time()) + 150}, 'definition')
+            require(body in (work / 'state-0/service/m6.state').read_bytes(),
+                    'SUCCESS_BEFORE_DURABLE_DEFINITION')
+            base.wait_until(lambda: body in (work / 'state-1/service/m6.state').read_bytes(),
+                            'durable definition gossip')
+            instance = base.instance_body(service, members[1], 1, definition['id'])
+            control(1, {'op': 'instance', 'body': instance.hex()}, 'instance')
+            require(instance in (work / 'state-1/service/m6.state').read_bytes(),
+                    'SUCCESS_BEFORE_DURABLE_INSTANCE')
+            cases['durable_commands'] = True
+
+            base.wait_until(lambda: len(control(0, {'op': 'candidates', 'service': service['id']},
+                                                 'candidates')['items']) == 1,
+                            'signed daemon backend')
+            checked(base.ns_command(keepers[0], 'ip', 'address', 'add', service['vip4'] + '/32',
+                                    'dev', 'lo'))
+            control(0, {'op': 'proxy', 'service': service['id'], 'ipv6': False}, 'proxy')
+            hold_flow = (
+                'import json,socket,sys; '
+                's=socket.create_connection((sys.argv[1],int(sys.argv[2])),5);s.settimeout(10); '
+                'label=s.recv(16); '
+                'print(json.dumps({"event":"flow_open","label_bytes":len(label)}),flush=True); '
+                'end=s.recv(1); '
+                'print(json.dumps({"event":"flow_closed","eof":end==b""}),flush=True)')
+            flowing = base.Actor(base.ns_command(keepers[0], sys.executable, '-B', '-c', hold_flow,
+                                                  service['vip4'], str(service['port'])), work, 'flow')
+            actors.append(flowing)
+            require(flowing.wait('flow_open')['label_bytes'] == 16, 'PROXY_FLOW_NOT_ESTABLISHED')
+            require(control(0, {'op': 'proxy_status', 'service': service['id']},
+                            'proxy_status')['active'] == 1, 'PROXY_FLOW_NOT_ACTIVE')
+            clean_exit(a, 0, 'stop')
+            require(flowing.wait('flow_closed')['eof'], 'STOP_DID_NOT_CLOSE_PROXY_FLOW')
+            require(flowing.process.wait(timeout=5) == 0, 'PROXY_CLIENT_NOT_RELEASED')
+            cases['active_proxy_shutdown'] = True
+            for how in [signal.SIGINT, signal.SIGTERM]:
+                a, _ = start(0)
+                clean_exit(a, 0, how)
+            cases['stop_sigint_sigterm_cleanup_and_restart'] = True
+
+            # A real unclean exit must leave the control socket, never be called graceful.
+            a, _ = start(0)
+            a.process.kill()
+            require(a.process.wait(timeout=5) == -signal.SIGKILL, 'SIGKILL_NEGATIVE_FAILED')
+            leftover = Path(configs[0]['control_socket'])
+            require(leftover.is_socket(), 'SIGKILL_CLAIMED_GRACEFUL_CLEANUP')
+            collision, _ = start(0, ready=False)
+            require(collision.process.wait(timeout=5) != 0, 'STALE_SOCKET_SILENTLY_REMOVED')
+            require(leftover.is_socket(), 'STALE_SOCKET_DELETED')
+            leftover.unlink()  # Only this coordinator's explicitly confirmed dead child.
+            cases['sigkill_and_stale_socket_negative'] = True
+            a, _ = start(0)
+            clean_exit(a, 0, 'stop')
+            # Queue a real persistent service command and stop without awaiting the first
+            # reply. The result remains attached to its own connection across the commit.
+            mutation = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stopping = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                mutation.settimeout(5)
+                stopping.settimeout(5)
+                mutation.connect(configs[1]['control_socket'])
+                next_instance = base.instance_body(service, members[1], 2, definition['id'])
+                mutation.sendall((json.dumps({'op': 'instance', 'body': next_instance.hex()}) + '\n').encode())
+                stopping.connect(configs[1]['control_socket'])
+                stopping.sendall(b'{"op":"stop"}\n')
+                try:
+                    with mutation.makefile('rb') as response:
+                        line = response.readline(256 * 1024 + 1)
+                except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
+                    line = b''
+                require(len(line) <= 256 * 1024, 'CONCURRENT_RESPONSE_TOO_LARGE')
+                changed = json.loads(line) if line.endswith(b'\n') else {'event': 'result_unknown'}
+                with stopping.makefile('rb') as response:
+                    stopped = json.loads(response.readline(256 * 1024 + 1))
+                require(stopped['event'] == 'stopped', 'CONCURRENT_STOP_NOT_COMPLETE')
+                persisted = next_instance in (work / 'state-1/service/m6.state').read_bytes()
+                if changed['event'] == 'instance':
+                    require(persisted, 'CONCURRENT_SUCCESS_NOT_DURABLE')
+                elif changed['event'] != 'result_unknown':
+                    require(changed == {'event': 'command_error', 'reason': 'CONTROL_STOPPING'},
+                            'CONCURRENT_RESULT_MISDELIVERED')
+                # Missing delivery never proves owner admission or a committed command.
+                cases['persistent_request_with_concurrent_stop'] = {
+                    'delivery': changed['event'], 'persisted': persisted}
+
+            finally:
+                mutation.close()
+                stopping.close()
+            clean_exit(b, 1, None)
+
+            legacy = dict(configs[0], duration_seconds=1)
+            del legacy['control_socket']
+            old, _ = start(0, legacy, mode='member')
+            require(old.process.wait(timeout=10) == 0, 'LEGACY_EOF_CHANGED')
+            cases['legacy_member_eof'] = True
+            managed_fixture = work / 'managed-fixture'
+            checked([binary, 'fixture', str(managed_fixture), '2'])
+            managed_public = json.loads((managed_fixture / 'public.json').read_text())
+            managed_member = managed_public['members'][0]
+            governance_file = work / 'governance.identity'
+            governance = json.loads(checked([binary, 'identity-create', str(governance_file)]))
+            managed_state = work / 'managed-state'
+            managed_state.mkdir(mode=0o700)
+            managed_config = dict(configs[0], initialize=True,
+                                  identity_file=managed_member['identity_file'],
+                                  ticket_file=managed_member['ticket_file'],
+                                  roots=managed_public['roots'], state_dir=str(managed_state),
+                                  bootstraps=[], management={
+                                      'state_file': str(managed_state / 'm8.state'),
+                                      'root': governance['public'], 'epoch': 1,
+                                      'realm': '01' * 16, 'signer_file': str(governance_file)})
+            a, _ = start(0, managed_config)
+            control(0, {'op': 'config_status'}, 'config_status')
+            clean_exit(a, 0, 'stop')
+            cases['managed_config_status_and_shutdown'] = True
+            print(json.dumps({'status': 'PASS_OWNED_DAEMON', 'cases': cases,
+                              'public_deployment_allowed': False}), flush=True)
+        except Exception:
+            for logfile in work.glob("member-*.stderr.log"):
+                detail = logfile.read_text()[:2048]
+                if detail:
+                    print(logfile.name + ": " + detail, file=sys.stderr)
+            raise
+        finally:
+            failures = []
+            for actor in reversed(actors):
+                try:
+                    actor.stop()
+                except Exception as error:
+                    failures.append(f'{actor.name}:{type(error).__name__}:{error}')
+            require(not failures, 'CLEANUP_FAILED:' + ';'.join(failures))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--run', action='store_true', help='Run only in newly created owned namespaces')
+    parser.add_argument('--inner', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--outer-netns-fd', type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    binary = str(args.binary.resolve(strict=True))
+    if args.inner:
+        inner(binary, args.outer_netns_fd)
+    elif args.run:
+        with open('/proc/self/ns/net', 'rb') as outer_netns:
+            result = subprocess.run(['unshare', '--user', '--map-root-user', '--net', '--',
+                                     sys.executable, '-B', str(Path(__file__).resolve()),
+                                     '--binary', binary, '--inner', '--outer-netns-fd', str(outer_netns.fileno())],
+                                    pass_fds=(outer_netns.fileno(),), timeout=150)
+        return result.returncode
+    else:
+        parser.error('Explicit --run is required; no experiment was executed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

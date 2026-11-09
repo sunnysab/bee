@@ -976,6 +976,39 @@ impl Node {
             .is_some_and(|plane| plane.busy && !plane.disabled)
     }
 
+    /// Retire the process-owned management writer, including an already accepted commit.
+    /// Queued proposals remain proposals; shutdown never reports them as committed.
+    pub(crate) async fn shutdown_management(&mut self) -> Result<()> {
+        let Some(mut plane) = self.management_plane.take() else {
+            return Ok(());
+        };
+        plane.ready.store(false, Ordering::Release);
+        tokio::task::spawn_blocking(move || {
+            drop(plane.sender.take());
+            let persisted = if plane.busy {
+                plane
+                    .completed
+                    .recv()
+                    .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"))?
+                    .map(|_| ())
+            } else if plane.disabled {
+                Err(Error::Invalid("M8_UNAVAILABLE"))
+            } else {
+                Ok(())
+            };
+            // Always join, including persistence failure. Drop is a final fallback if recv fails.
+            let joined = plane
+                .worker
+                .take()
+                .map(|worker| worker.join())
+                .transpose()
+                .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"));
+            persisted.and(joined.map(|_| ()))
+        })
+        .await
+        .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"))?
+    }
+
     pub fn require_address_routes(&mut self) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_none() {

@@ -384,6 +384,7 @@ struct Inner {
     scope: BackendScope,
     started: Instant,
     stop: AtomicBool,
+    task_failed: AtomicBool,
     paused: AtomicBool,
     generation: AtomicU64,
     gate: Mutex<Option<Arc<Session>>>,
@@ -396,9 +397,9 @@ struct Inner {
     next_id: AtomicU64,
     rate: Rate,
     live: Mutex<HashMap<u64, Live>>,
-    /// Exactly the proxy-wide tasks (accept, monitor, probe); flow tasks are detached and
-    /// bounded by `slots` instead of being kept here.
+    /// Exactly the proxy-wide tasks (accept, monitor, probe).
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    flows: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Inner {
@@ -411,6 +412,7 @@ impl Inner {
             scope,
             started: Instant::now(),
             stop: AtomicBool::new(false),
+            task_failed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             gate: Mutex::new(None),
@@ -423,6 +425,7 @@ impl Inner {
             next_id: AtomicU64::new(1),
             live: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
+            flows: Mutex::new(Vec::new()),
         })
     }
 
@@ -688,8 +691,11 @@ impl Inner {
         self.deactivate();
         self.shutdown_live(None);
         // Cancellation must also wake an idle accept task, not leave its listener parked.
-        for task in std::mem::take(&mut *lock(&self.tasks)) {
-            task.abort();
+        // Admission owns the first handle. Keep every handle for close_async to join;
+        // in particular, a probe may be awaiting a bounded blocking connect, whose
+        // completion must not be detached by aborting the outer future.
+        if let Some(accept) = lock(&self.tasks).first() {
+            accept.abort();
         }
     }
 }
@@ -838,6 +844,33 @@ impl Proxy {
         self.0.cancel();
     }
 
+    /// Stop admission and wait for the owned monitors and every reserved flow.
+    /// A flow keeps its slot while connecting, including across spawn_blocking,
+    /// so an empty live-socket registry alone would not establish completion.
+    pub(super) async fn close_async(&self) -> io::Result<()> {
+        self.cancel();
+        let tasks = std::mem::take(&mut *lock(&self.0.tasks));
+        let mut result = Ok(());
+        for (index, task) in tasks.into_iter().enumerate() {
+            if let Err(error) = task.await
+                && !(index == 0 && error.is_cancelled())
+            {
+                result = Err(io::Error::other("PROXY_TASK_FAILED"));
+            }
+        }
+        // The accept task is gone, so no later flow can register after this take.
+        let flows = std::mem::take(&mut *lock(&self.0.flows));
+        for flow in flows {
+            if flow.await.is_err() {
+                result = Err(io::Error::other("PROXY_TASK_FAILED"));
+            }
+        }
+        if self.0.task_failed.load(Ordering::SeqCst) {
+            result = Err(io::Error::other("PROXY_TASK_FAILED"));
+        }
+        result
+    }
+
     pub fn stats(&self) -> Stats {
         let backends: Vec<BackendStats> = lock(&self.0.gate)
             .as_ref()
@@ -876,6 +909,31 @@ impl Drop for Proxy {
 /// recoverable here, so the proxy would be inert rather than half-started.
 fn schedule(inner: &Arc<Inner>, task: impl Future<Output = ()> + Send + 'static) {
     lock(&inner.tasks).push(crate::runtime::handle().spawn(task));
+}
+
+async fn schedule_flow(inner: &Arc<Inner>, task: impl Future<Output = ()> + Send + 'static) {
+    let completed = {
+        let mut flows = lock(&inner.flows);
+        let mut completed = Vec::new();
+        let mut index = 0;
+        while index < flows.len() {
+            if flows[index].is_finished() {
+                completed.push(flows.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        completed
+    };
+    for flow in completed {
+        if flow.await.is_err() {
+            inner.task_failed.store(true, Ordering::SeqCst);
+            inner.cancel();
+        }
+    }
+    if !inner.stop.load(Ordering::SeqCst) {
+        lock(&inner.flows).push(crate::runtime::handle().spawn(task));
+    }
 }
 
 fn start_monitors(inner: &Arc<Inner>) -> Proxy {
@@ -939,13 +997,11 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                         inner.rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    // Detached: the slot this flow owns is its bound, so no handle is kept.
-                    crate::runtime::handle().spawn(serve(
-                        inner.clone(),
-                        End::Std(Io::new(client)),
-                        id,
-                        slot,
-                    ));
+                    schedule_flow(
+                        &inner,
+                        serve(inner.clone(), End::Std(Io::new(client)), id, slot),
+                    )
+                    .await;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -1016,7 +1072,7 @@ async fn accept_native_loop(inner: Arc<Inner>, mut listener: crate::native::tcp:
                 continue;
             };
             let client = End::Native(Arc::new(Mutex::new(stream)));
-            crate::runtime::handle().spawn(serve(inner.clone(), client, id, slot));
+            schedule_flow(&inner, serve(inner.clone(), client, id, slot)).await;
         }
     }
 }
@@ -1419,6 +1475,57 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_reports_a_panicking_flow_and_still_releases_the_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = super::Proxy::start(listener, super::Limits::default()).unwrap();
+        // An owned task fault must not be converted to successful shutdown.
+        super::lock(&proxy.0.flows).push(crate::runtime::handle().spawn(async {
+            panic!("injected proxy flow task failure");
+        }));
+        assert!(
+            crate::runtime::handle()
+                .block_on(proxy.close_async())
+                .is_err()
+        );
+        assert_eq!(proxy.stats().active, 0);
+        assert!(std::net::TcpListener::bind(address).is_ok());
+    }
+
+    #[test]
+    fn close_async_releases_an_active_flow_and_listener_before_returning() {
+        use std::io::Write;
+        let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = super::Proxy::start(listener, super::Limits::default()).unwrap();
+        proxy
+            .authorize(
+                vec![backend.local_addr().unwrap()],
+                std::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .unwrap();
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        client.write_all(b"pending flow").unwrap();
+        for _ in 0..500 {
+            if proxy.stats().active == 1 && proxy.stats().backend_selections == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(proxy.stats().active, 1);
+        assert_eq!(proxy.stats().backend_selections, 1);
+        crate::runtime::handle()
+            .block_on(proxy.close_async())
+            .unwrap();
+        assert_eq!(proxy.stats().active, 0);
+        assert!(super::lock(&proxy.0.tasks).is_empty());
+        // No sleeps or retrying binds after close: the accept task is already gone.
+        let rebound = std::net::TcpListener::bind(address).unwrap();
+        drop(rebound);
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

@@ -76,7 +76,7 @@ mesh-lab ticket-issue /absolute/admin/issue.json
 
 设备使用已有成员配置中的 `identity_file`、`ticket_file`、`roots` 和 `bootstraps`。运行入口和状态要求见[运维说明](operations.md)。票据只证明 Authority 授权，实际连接仍要完成 Cookie、Noise 和 READY。
 
-受管网络还必须由有权限的管理员通过 M8 提交 AddMember，并按需配置 ACL 和地址池。这三个命令不会替代该治理提交，不会自动建立主机 TUN 或路由。当前 `member` 仍是有期限、依赖业务 namespace 的入口；常驻运行接入尚待实现。
+受管网络还必须由有权限的管理员通过 M8 提交 AddMember，并按需配置 ACL 和地址池。这三个命令不会替代该治理提交，不会自动建立主机 TUN 或路由。常驻运行使用[常驻成员入口](member-daemon.md)，目前仍依赖协调器创建的业务 namespace。
 
 ## 出错和重试
 

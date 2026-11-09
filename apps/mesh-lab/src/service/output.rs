@@ -48,6 +48,16 @@ pub(super) fn emit(value: Value) -> Result<()> {
         })
 }
 
+pub(super) fn check() -> Result<()> {
+    if sender().is_closed() {
+        Err(Error::Invalid("OUTPUT_CLOSED"))
+    } else if sender().capacity() == 0 {
+        Err(Error::Invalid("OUTPUT_BACKPRESSURE"))
+    } else {
+        Ok(())
+    }
+}
+
 pub(super) async fn flush() -> Result<()> {
     let (done, completed) = oneshot::channel();
     tokio::time::timeout(std::time::Duration::from_secs(1), async {

@@ -85,6 +85,115 @@ fn respond(result: Result<Value>) -> Result<()> {
     }
 }
 
+struct CommandInput {
+    bytes: Vec<u8>,
+    reply: Option<tokio::sync::oneshot::Sender<Value>>,
+}
+
+enum Inputs {
+    Stdin(Option<mpsc::Receiver<Option<Vec<u8>>>>),
+    Control(super::control::Server),
+}
+impl Inputs {
+    fn try_recv(&mut self) -> std::result::Result<Option<CommandInput>, mpsc::error::TryRecvError> {
+        match self {
+            Self::Stdin(rx) => rx
+                .as_mut()
+                .expect("stdin starts after ready")
+                .try_recv()
+                .map(|v| v.map(|bytes| CommandInput { bytes, reply: None })),
+            Self::Control(server) => server.receiver.try_recv().map(|v| {
+                v.map(|request| CommandInput {
+                    bytes: request.bytes,
+                    reply: Some(request.reply),
+                })
+            }),
+        }
+    }
+    async fn recv(&mut self) -> Option<CommandInput> {
+        match self {
+            Self::Stdin(rx) => rx
+                .as_mut()
+                .expect("stdin starts after ready")
+                .recv()
+                .await
+                .flatten()
+                .map(|bytes| CommandInput { bytes, reply: None }),
+            Self::Control(server) => {
+                server
+                    .receiver
+                    .recv()
+                    .await
+                    .flatten()
+                    .map(|request| CommandInput {
+                        bytes: request.bytes,
+                        reply: Some(request.reply),
+                    })
+            }
+        }
+    }
+    fn stop_accepting(&mut self) {
+        if let Self::Control(server) = self {
+            server.stop_accepting();
+        }
+    }
+    async fn check(&mut self) -> Result<()> {
+        if let Self::Control(server) = self {
+            server.check().await
+        } else {
+            Ok(())
+        }
+    }
+    fn start(&mut self) {
+        if let Self::Stdin(rx) = self {
+            *rx = Some(commands());
+        }
+    }
+    async fn quiesce(&mut self) -> Result<()> {
+        if let Self::Control(server) = self {
+            server.quiesce().await
+        } else {
+            Ok(())
+        }
+    }
+    async fn close(&mut self) -> Result<()> {
+        if let Self::Control(server) = self {
+            server.close().await
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn reply_to(
+    reply: Option<tokio::sync::oneshot::Sender<Value>>,
+    result: Result<Value>,
+) -> Result<()> {
+    if let Some(reply) = reply {
+        let value = result
+            .unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
+        // A disconnected local caller cannot undo a command or stop protocol maintenance.
+        let _ = reply.send(value);
+        Ok(())
+    } else {
+        respond(result)
+    }
+}
+
+struct Signals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+async fn stop_signal(signals: &mut Option<Signals>) {
+    match signals {
+        Some(signals) => tokio::select! {
+            _ = signals.interrupt.recv() => {},
+            _ = signals.terminate.recv() => {},
+        },
+        None => std::future::pending().await,
+    }
+}
+
 fn body(v: &Value) -> Result<Vec<u8>> {
     let h = text(v, "body")?;
     if h.len() > 1250
@@ -147,6 +256,39 @@ pub(super) async fn wait(
     }
 }
 
+/// Closing a proxy may await an owned namespace connect; maintenance must keep running.
+#[derive(Default)]
+struct RetiringProxies {
+    tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+impl RetiringProxies {
+    fn full(&self) -> bool {
+        self.tasks.len() >= 32
+    }
+    fn retire(&mut self, proxy: super::tcp::Proxy, daemon: bool) {
+        proxy.cancel();
+        if daemon {
+            self.tasks
+                .push(tokio::spawn(async move { proxy.close_async().await }));
+        }
+    }
+    async fn reap(&mut self, all: bool) -> Result<()> {
+        let mut result = Ok(());
+        let tasks = std::mem::take(&mut self.tasks);
+        for task in tasks {
+            if all || task.is_finished() {
+                match task.await {
+                    Ok(closed) => result = result.and(closed.map_err(Error::from)),
+                    Err(_) => result = Err(Error::Invalid("PROXY_CLEANUP_FAILED")),
+                }
+            } else {
+                self.tasks.push(task);
+            }
+        }
+        result
+    }
+}
+
 struct ManagedProxy {
     family6: bool,
     proxy: super::tcp::Proxy,
@@ -206,9 +348,10 @@ fn maintain_exposures(
     entries: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
     wall: u64,
     now: u64,
+    retired: &mut RetiringProxies,
+    daemon: bool,
 ) {
     let old = std::mem::take(entries);
-    let mut retired = Vec::new();
     for (id, mut entry) in old {
         let valid = (|| -> Result<()> {
             let plan = node.exposure_plan(id, wall, now)?;
@@ -236,12 +379,10 @@ fn maintain_exposures(
                 entries.insert(id, entry);
             }
             Err(_) => {
-                entry.proxy.cancel();
-                retired.push(entry);
+                retired.retire(entry.proxy, daemon);
             }
         }
     }
-    drop(retired);
 }
 
 fn pause_proxies(
@@ -589,7 +730,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 }
 
 pub async fn run_async(config_path: &Path) -> Result<()> {
-    let result = serve(config_path, None).await;
+    let result = serve(config_path, None, None).await;
     let flushed = super::output::flush().await;
     result.and(flushed)
 }
@@ -600,9 +741,29 @@ pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
 }
 
 pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<()> {
-    let result = serve(config_path, Some(permit_path)).await;
+    let result = serve(config_path, Some(permit_path), None).await;
     let flushed = super::output::flush().await;
     result.and(flushed)
+}
+
+/// Explicit process entry: owns SIGINT/SIGTERM handlers, unlike the embedded SDK runtime.
+pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
+    crate::runtime::handle().block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        // Register before loading configuration or allocating persistent/network state.
+        let signals = Signals {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        };
+        let result = serve(config_path, permit_path, Some(signals)).await;
+        let flushed = super::output::flush().await;
+        result.and(flushed)
+    })
+}
+
+/// Submit one local command; no automatic replay after an uncertain result.
+pub fn control(socket: &Path, command: &str) -> Result<Value> {
+    crate::runtime::handle().block_on(super::control::client(socket, command))
 }
 
 fn management_config(
@@ -661,7 +822,11 @@ fn statistics_config(value: Option<&Value>) -> Result<(&str, Option<&str>)> {
     }
 }
 
-async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
+async fn serve(
+    config_path: &Path,
+    permit_path: Option<&Path>,
+    signals: Option<Signals>,
+) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
     keys(
@@ -678,6 +843,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "business_inode",
             "initialize",
             "duration_seconds",
+            "control_socket",
             "exposure_enabled",
             "guest_bind",
             "tcp",
@@ -688,6 +854,63 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             "statistics",
         ],
     )?;
+    let daemon = signals.is_some();
+    // Preserve the legacy refusal before identity files or lifecycle fields are read.
+    super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
+    let duration = if daemon {
+        if cfg.get("duration_seconds").is_some() {
+            return Err(bad());
+        }
+        None
+    } else {
+        if cfg.get("control_socket").is_some() {
+            return Err(bad());
+        }
+        let seconds = number(&cfg, "duration_seconds")?;
+        if !(1..=900).contains(&seconds) {
+            return Err(bad());
+        }
+        Some(Duration::from_secs(seconds))
+    };
+    let mut inputs = if daemon {
+        Inputs::Control(super::control::Server::bind(Path::new(text(
+            &cfg,
+            "control_socket",
+        )?))?)
+    } else {
+        Inputs::Stdin(None)
+    };
+    let mut stop_reply = None;
+    let result = serve_config(
+        &cfg,
+        permit_path,
+        signals,
+        duration,
+        &mut inputs,
+        &mut stop_reply,
+    )
+    .await;
+    let result = result.and(inputs.quiesce().await);
+    if let Some(reply) = stop_reply {
+        let value = match &result {
+            Ok(()) => json!({"event":"stopped"}),
+            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
+        };
+        let _ = reply.send(value);
+    }
+    let closed = inputs.close().await;
+    result.and(closed)
+}
+
+async fn serve_config(
+    cfg: &Value,
+    permit_path: Option<&Path>,
+    mut signals: Option<Signals>,
+    duration: Option<Duration>,
+    inputs: &mut Inputs,
+    stop_reply: &mut Option<tokio::sync::oneshot::Sender<Value>>,
+) -> Result<()> {
+    let daemon = signals.is_some();
     let (statistics_mode, statistics_endpoint) = statistics_config(cfg.get("statistics"))?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
     let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
@@ -697,8 +920,8 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         Some(Value::Bool(enabled)) => *enabled,
         _ => return Err(bad()),
     };
-    let identity: Identity = identity::load(Path::new(text(&cfg, "identity_file")?))?;
-    let ticket = Ticket::decode(&protected(Path::new(text(&cfg, "ticket_file")?), 189)?)?;
+    let identity: Identity = identity::load(Path::new(text(cfg, "identity_file")?))?;
+    let ticket = Ticket::decode(&protected(Path::new(text(cfg, "ticket_file")?), 189)?)?;
     let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
     if roots.is_empty() || roots.len() > 4 {
         return Err(bad());
@@ -722,16 +945,12 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     // Only the entry itself decides which scope family the config may name, so a mislabelled
     // config is rejected before any Journal, member socket or TUN is created.
-    let scope = entry_scope(permit_path.is_some(), text(&cfg, "scope")?)?;
+    let scope = entry_scope(permit_path.is_some(), text(cfg, "scope")?)?;
     let initialize = cfg
         .get("initialize")
         .and_then(Value::as_bool)
         .ok_or_else(bad)?;
-    let duration = number(&cfg, "duration_seconds")?;
-    if !(1..=900).contains(&duration) {
-        return Err(bad());
-    }
-    let directory = PathBuf::from(text(&cfg, "state_dir")?);
+    let directory = PathBuf::from(text(cfg, "state_dir")?);
     if !directory.is_absolute() {
         return Err(bad());
     }
@@ -813,6 +1032,9 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    let mut service_closed = false;
+    let mut stopped_event = None;
+    let outcome: Result<()> = async {
     node.set_statistics_enabled(statistics_mode != "off");
     #[cfg(feature = "otel")]
     let _exporter = statistics_endpoint
@@ -864,8 +1086,8 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         node.add_bootstrap(t, endpoints, initial, 0)?;
     }
-    let pid = u32::try_from(number(&cfg, "business_pid")?).map_err(|_| bad())?;
-    let inode = number(&cfg, "business_inode")?;
+    let pid = u32::try_from(number(cfg, "business_pid")?).map_err(|_| bad())?;
+    let inode = number(cfg, "business_inode")?;
     let tun = Tun::open_in_owned_namespace(pid, inode, "m6tun0")?;
     let mut bridge = if node.management_state().is_some() {
         Bridge::owned(tun, pid, inode)?
@@ -889,15 +1111,12 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         node.business_ip(node.id(), false, initial),
         node.business_ip(node.id(), true, initial),
     );
-    emit(
-        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
-    )?;
-    let mut rx = commands();
-    let mut queued_command = None;
-    let mut deferred_response = None;
+    let mut queued_command: Option<Option<CommandInput>> = None;
+    let mut deferred_response: Option<(Result<Value>, Option<tokio::sync::oneshot::Sender<Value>>)> = None;
     let start = Instant::now();
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
+    let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
     let mut next_proxy_refresh = 0;
     let mut stop = false;
@@ -916,7 +1135,18 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         },
     };
     let result: Result<()> = async {
-        while !stop && start.elapsed() < Duration::from_secs(duration) {
+    emit(
+        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
+    )?;
+    inputs.start();
+
+        while !stop && duration.is_none_or(|duration| start.elapsed() < duration) {
+            if daemon {
+                inputs.check().await?;
+                super::output::check()?;
+                tokio::select! { biased; _ = stop_signal(&mut signals) => break, _ = std::future::ready(()) => {} }
+            }
+            retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
             // A probe with no answer must not block the next attempt forever: the lab controller
@@ -925,6 +1155,9 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
             node.poll(wall, now)?;
+            if daemon && node.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
+                return Err(Error::Invalid("NATIVE_CAPABILITY_CLOSED"));
+            }
             if node.management_pending() || node.service_pending() {
                 pause_proxies(&proxies, &exposures);
                 next_proxy_refresh = now;
@@ -949,30 +1182,33 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
 
             if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
                 maintain_proxies(&mut node, &mut proxies, wall, now);
-                maintain_exposures(&mut node, &mut exposures, wall, now);
+                maintain_exposures(&mut node, &mut exposures, wall, now, &mut retiring, daemon);
                 next_proxy_refresh = now.saturating_add(100);
             }
 
             if !node.service_pending()
-                && let Some(response) = deferred_response.take()
+                && let Some((response, reply)) = deferred_response.take()
             {
                 let durable = node.service_plane.as_ref().map(|plane| plane.store.ensure_healthy()).unwrap_or(Ok(()));
-                respond(durable.and(response))?;
+                reply_to(reply, durable.and(response))?;
             }
             for _ in 0..16 {
                 if node.service_pending() || deferred_response.is_some() { break; }
-                let bytes = match queued_command.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
-                    Ok(Some(b)) => b,
+                let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.try_recv()) {
+                    Ok(Some(input)) => input,
                     Ok(None) => {
+                        if daemon { return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")); }
                         stop = true;
                         break;
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(_) => {
+                        if daemon { return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")); }
                         stop = true;
                         break;
                     }
                 };
+                let CommandInput { bytes, reply } = input;
                 let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
                 let op=text(&v,"op")?;match op {
                     "status"=>{
@@ -1031,7 +1267,7 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     "proxy"=>{
                         keys(&v,&["op","service","ipv6"])?;
                         let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
-                        if proxies.len()>=16 || proxies.contains_key(&service){return Err(Error::Invalid("M6_PROXY_RESOURCE_OR_DUPLICATE"));}
+                        if proxies.len()>=16 || retiring.full() || proxies.contains_key(&service){return Err(Error::Invalid("M6_PROXY_RESOURCE_OR_DUPLICATE"));}
                         let plan=node.service_proxy_plan(service,family6,wall,now)?;
                         if proxies.values().any(|p|p.plan.listen==plan.listen){return Err(Error::Invalid("VIP_CONFLICT"));}
                         let listen=plan.listen;
@@ -1039,11 +1275,11 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             let listener=TcpListener::bind(listen)?;
                             Ok(super::tcp::Proxy::start_owned(listener,super::tcp::Limits::default(),pid,inode)?)
                         })?;
-                        if !plan.backends.is_empty(){proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2))?;}
+                        if !plan.backends.is_empty() && let Err(error)=proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2)){retiring.retire(proxy,daemon);return Err(error.into());}
                         proxies.insert(service,ManagedProxy {family6,proxy,plan});
                         Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
                     }
-                    "stop_proxy"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let removed=proxies.remove(&service).ok_or_else(bad)?;drop(removed);Ok(json!({"event":"proxy_stopped","service":hex(&service)}))}
+                    "stop_proxy"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let removed=proxies.remove(&service).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"proxy_stopped","service":hex(&service)}))}
                     "proxy_status"=>{
                         keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
                         let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
@@ -1060,16 +1296,17 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         keys(&v,&["op","exposure"])?;
                         if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
                         let id=decode::<16>(text(&v,"exposure")?)?;
-                        if exposures.len()>=16 || exposures.contains_key(&id){return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));}
+                        if exposures.len()>=16 || retiring.full() || exposures.contains_key(&id){return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));}
                         let plan=node.exposure_plan(id,wall,now)?;
                         if exposures.values().any(|e|e.plan.lease.listen==plan.lease.listen){return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));}
                         let proxy=exposure_proxy(&node,&plan,pid,inode)?;
-                        proxy.authorize(plan.backends.clone(),exposure_deadline(&plan,now)?)?;
+                        let deadline=match exposure_deadline(&plan,now){Ok(deadline)=>deadline,Err(error)=>{retiring.retire(proxy,daemon);return Err(error);}};
+                        if let Err(error)=proxy.authorize(plan.backends.clone(),deadline){retiring.retire(proxy,daemon);return Err(error.into());}
                         let listen=plan.lease.listen;exposures.insert(id,ManagedExposure {proxy,plan});
                         Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
                     }
                     "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
-                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;removed.proxy.cancel();drop(removed);Ok(json!({"event":"exposure_stopped"}))}
+                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
                     _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
                 }
@@ -1080,16 +1317,26 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 }
                 if node.service_pending() {
                     if matches!(&command, Err(Error::Invalid("M6_COMMIT_BUSY"))) {
-                        queued_command = Some(Some(bytes));
+                        queued_command = Some(Some(CommandInput { bytes, reply }));
                     } else {
-                        deferred_response = Some(command);
+                        deferred_response = Some((command, reply));
                     }
                     break;
                 }
-                respond(command)?;
+                if stop && daemon && command.is_ok() {
+                    *stop_reply = reply;
+                    break;
+                }
+                reply_to(reply, command)?;
             }
             if stop { break; }
-            let next_command = wait(&mut rx, queued_command.is_none() && deferred_response.is_none() && !node.service_pending(), bridge.maintenance_delay(), |cx| {
+            let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
+            let delay = bridge.maintenance_delay();
+            let next_command = tokio::select! {
+                biased;
+                _ = stop_signal(&mut signals) => { break; },
+                command = inputs.recv(), if commands_enabled => Some(command),
+                ready = std::future::poll_fn(|cx| {
                 let mut readiness = crate::runtime::Readiness::default();
                 readiness.add(node.poll_ready(cx).map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))));
                 readiness.add(bridge.poll_ready(cx));
@@ -1100,11 +1347,14 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     readiness.add(guest.poll_ready(cx));
                 }
                 readiness.finish()
-            }).await?;
+                }) => { ready?; None },
+                _ = tokio::time::sleep(delay) => None,
+            };
             if next_command.is_some() { queued_command = next_command; }
         }
         Ok(())
     }.await;
+    inputs.stop_accepting();
     if let Some(transport) = &mut transport {
         transport.close_async().await;
         // Retire native Node state only after every owned connect result and task is gone.
@@ -1114,26 +1364,59 @@ async fn serve(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
         );
     }
     let guest_cleanup = if let Some(active) = &mut guest {
-        active.close(&mut node, wall()?, start.elapsed().as_millis() as u64)
+        active.close(&mut node, wall().unwrap_or(initial), start.elapsed().as_millis() as u64)
     } else {
         Ok(())
     };
-    for entry in exposures.values() {
-        entry.proxy.cancel();
+    for entry in exposures.values() { entry.proxy.cancel(); }
+    for entry in proxies.values() { entry.proxy.cancel(); }
+    let mut proxy_cleanup = Ok(());
+    if daemon {
+        for entry in exposures.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
+        for entry in proxies.values() { proxy_cleanup = proxy_cleanup.and(entry.proxy.close_async().await.map_err(Error::from)); }
     }
     drop(exposures);
+    drop(proxies);
+    proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
     let service_cleanup = node.shutdown_service().await;
-    if let Some(response) = deferred_response
-        && service_cleanup.is_ok()
-    {
-        respond(response)?;
+    service_closed = true;
+    if let Some((response, reply)) = deferred_response {
+        let response = match &service_cleanup {
+            Ok(()) => response,
+            Err(_) => Err(Error::Invalid("M6_PERSISTENCE_FAILED")),
+        };
+        reply_to(reply, response)?;
     }
     result?;
     guest_cleanup?;
+    proxy_cleanup?;
     service_cleanup?;
-    emit(
+    stopped_event = Some(
         json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
-    )
+    );
+    Ok(())
+    }.await;
+    inputs.stop_accepting();
+    // Also run on failures during startup after service state has been opened.
+    let cleanup = if service_closed {
+        Ok(())
+    } else {
+        node.shutdown_service().await
+    };
+    if daemon && let Some(permit) = &node.native {
+        permit.close();
+        let _ = node.poll(wall().unwrap_or(initial), 0);
+    }
+    let management_cleanup = if daemon {
+        node.shutdown_management().await
+    } else {
+        Ok(())
+    };
+    outcome.and(cleanup).and(management_cleanup)?;
+    if let Some(event) = stopped_event {
+        emit(event)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

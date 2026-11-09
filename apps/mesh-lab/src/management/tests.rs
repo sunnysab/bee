@@ -18,6 +18,45 @@ fn managed_lab(count: usize) -> Lab {
 }
 
 #[test]
+fn daemon_shutdown_waits_for_an_accepted_management_commit_and_releases_the_store() {
+    let mut lab = managed_lab(1);
+    let root = Identity::generate().unwrap();
+    let public = root.public();
+    let owner = lab.nodes[0].id();
+    let path = lab.dir.join("daemon-management.state");
+    lab.nodes[0]
+        .enable_management(
+            Config {
+                state_file: path.clone(),
+                governance_public: public,
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            None,
+            WALL,
+            0,
+        )
+        .unwrap();
+    let operation = op(&root, 1, member(owner), vec![]);
+    let id = operation.id().unwrap();
+    let plane = lab.nodes[0].management_plane.as_mut().unwrap();
+    let commit = plane.state.prepare(operation, &root, WALL).unwrap();
+    let mut candidate = (*plane.state).clone();
+    candidate.accept(commit).unwrap();
+    // Real signed state is already handed to the existing disk worker; no poll consumes
+    // its completion before shutdown. This covers the accepted-commit boundary exactly.
+    plane.persist(candidate).unwrap();
+    assert!(plane.busy);
+    crate::runtime::handle()
+        .block_on(lab.nodes[0].shutdown_management())
+        .unwrap();
+    assert!(lab.nodes[0].management_plane.is_none());
+    let reopened = store::Store::open(&path, [7; 32], owner, public, 1, false).unwrap();
+    assert!(reopened.state().unwrap().has_op(&id));
+}
+
+#[test]
 fn service_first_management_is_rejected_before_persisting_the_mode() {
     let limits = crate::Limits {
         memory_bytes: crate::Limits::default().memory_bytes
