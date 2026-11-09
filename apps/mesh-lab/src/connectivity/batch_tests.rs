@@ -496,7 +496,10 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     );
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("ZERO_PORT_RAW_CLOSE_FAILED"))?;
-    let backend = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap, NetScope::LoopbackLab)?;
+    // This fixture alone owns this loopback address. Other concurrent DHT fixtures prefer
+    // 127.0.0.1:6881 and can take a released port before the immediate close assertion.
+    let backend_ip = Ipv4Addr::new(127, 77, 0, 1);
+    let backend = DhtBackend::open(backend_ip, &bootstrap, NetScope::LoopbackLab)?;
     std::thread::sleep(Duration::from_secs(1));
     assert!(backend.lookup(key)?.is_empty());
     let (raw_count, zero_count, _private_count, accepted) = backend
@@ -506,7 +509,10 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     assert_eq!(accepted, 0);
     let local = backend.local_addr();
     backend.close()?;
-    assert!(UdpSocket::bind(local).is_ok());
+    assert_eq!(*local.ip(), backend_ip);
+    let rebound = UdpSocket::bind(local)
+        .unwrap_or_else(|error| panic!("closed fixture DHT {local} cannot be rebound: {error}"));
+    drop(rebound);
     eprintln!(
         "{{\"zeroPort\":{{\"sdkZero\":{raw_zero},\"backendRaw\":{raw_count},\"backendZero\":{zero_count},\"accepted\":{accepted}}},\"cleanup\":true}}"
     );
