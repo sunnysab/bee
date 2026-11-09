@@ -32,6 +32,18 @@ fn main() -> std::process::ExitCode {
         args.remove(0);
     }
     #[cfg(target_os = "linux")]
+    if let [mode, config] = args.as_slice()
+        && matches!(mode.as_str(), "member-rejoin" | "member-rejoin-issue")
+    {
+        return match mesh_lab::rejoin::cli::run(
+            std::path::Path::new(config),
+            mode == "member-rejoin-issue",
+        ) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
+    #[cfg(target_os = "linux")]
     if let [mode, directory, count] = args.as_slice()
         && mode == "fixture"
     {

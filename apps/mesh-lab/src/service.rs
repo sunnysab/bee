@@ -45,6 +45,26 @@ use std::{
 pub const FEATURE: u64 = 1 << 16;
 pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
+
+/// A rejoined identity starts with an empty service history and a fresh sequence space.
+pub(crate) fn initialize_rejoin(
+    directory: &Path,
+    network: mesh_core::NetworkId,
+    owner: NodeId,
+    authorities: &[[u8; 32]],
+) -> Result<()> {
+    DirBuilder::new().mode(0o700).create(directory)?;
+    let _journal = Journal::open(&directory.join("m6.sequence"), network, owner)?;
+    let _store = store::Store::open(
+        &directory.join("m6.state"),
+        network,
+        owner,
+        authorities.to_vec(),
+        true,
+    )?;
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
 /// Read-only M8 ceiling over the legacy M6 plane; never serialized into the M6 store.
 #[derive(Clone)]
 pub(crate) struct Management {

@@ -67,6 +67,8 @@ mod native;
 mod neighbor_tests;
 #[cfg(target_os = "linux")]
 pub mod permit;
+#[cfg(target_os = "linux")]
+pub mod rejoin;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;

@@ -141,6 +141,21 @@ impl State {
         self.ops.get(id).copied()
     }
 
+    /// Includes expired and removed members retained by signed snapshots.
+    pub fn has_member_history(&self, node: &NodeId) -> bool {
+        self.members.contains_key(node)
+    }
+
+    /// Continue the root's durable author floor, which may exceed the commit sequence.
+    pub fn next_root_sequence(&self) -> Result<u64> {
+        self.authors
+            .get(&principal_id(&self.root))
+            .and_then(|sequences| sequences.last_key_value().map(|(sequence, _)| *sequence))
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(Error::Invalid("M8_AUTHOR_SEQUENCE_EXHAUSTED"))
+    }
+
     pub fn permits(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> bool {
         if self.unavailable
             || self.isolated.contains(&principal)

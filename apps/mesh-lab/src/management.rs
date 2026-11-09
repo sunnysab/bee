@@ -47,6 +47,48 @@ pub struct Config {
     pub initialize: bool,
 }
 
+/// Import only a verified rejoin snapshot into a new owner's unpublished directory.
+pub(crate) fn initialize_rejoin(
+    config: &Config,
+    network: mesh_core::NetworkId,
+    owner: NodeId,
+    state: State,
+) -> Result<()> {
+    if !config.initialize
+        || state.network() != network
+        || state.root() != config.governance_public
+        || state.epoch() != config.epoch
+        || state.is_unavailable()
+    {
+        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+    }
+    let mut store = store::Store::open(
+        &config.state_file,
+        network,
+        owner,
+        config.governance_public,
+        config.epoch,
+        true,
+    )?;
+    store.commit(state)?;
+    let seed = ipam::State::new(network, owner, config.realm)?;
+    let mut path = config.state_file.as_os_str().to_owned();
+    path.push(".ipam");
+    let addresses = ipam_store::Store::open(
+        std::path::Path::new(&path),
+        ipam_store::Context {
+            network,
+            owner,
+            root: config.governance_public,
+            epoch: config.epoch,
+            realm: config.realm,
+        },
+        true,
+        &seed.encode_store()?,
+    )?;
+    addresses.ensure_healthy()
+}
+
 struct Candidate {
     configuration: Option<State>,
     addresses: ipam::State,

@@ -29,6 +29,36 @@ fn fresh() -> State {
     State::new(NET, root().public(), EPOCH).unwrap()
 }
 
+#[test]
+fn member_history_and_root_author_floor_survive_signed_compaction() {
+    let mut state = fresh();
+    let node = other().id();
+    assert!(!state.has_member_history(&node));
+    seal(
+        &mut state,
+        &root(),
+        claims(900, NOW, [0; 32], vec![]),
+        add_member(node, NOW + 10),
+        NOW,
+    )
+    .unwrap();
+    seal(
+        &mut state,
+        &root(),
+        claims(901, NOW, [0; 32], vec![]),
+        Action::RemoveMember(RemoveMember { node }),
+        NOW,
+    )
+    .unwrap();
+    assert!(state.member(&node, NOW).is_none());
+    let snapshot = state.compact(&root()).unwrap();
+    let mut restored = fresh();
+    restored.install_snapshot(&snapshot).unwrap();
+    assert!(restored.has_member_history(&node));
+    assert_eq!(restored.next_root_sequence().unwrap(), 902);
+    assert_eq!(restored.head().0, 2);
+}
+
 fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> Claims {
     parents.sort_unstable();
     Claims {
