@@ -771,6 +771,137 @@ fn a05_late_ready_request_generation_and_reopened_journal_cannot_revive() {
 }
 
 #[test]
+fn a07_device_name_fault_after_request_signing_retires_the_failed_install() {
+    use crate::install_fault::{self, Stage};
+
+    let start = Instant::now();
+    let mut f = Fixture::with_source(|node| node.paths.enable_churn_policy(32).unwrap());
+    let publics = [
+        f.nodes[1].identity.public(),
+        f.nodes[2].identity.public(),
+        f.nodes[3].identity.public(),
+    ];
+    let hops = [0, 1, 3].map(|index| f.nodes[index].id()).to_vec();
+    let paths = f.paths;
+    let node = &mut f.nodes[0];
+    let descriptors = fds(node);
+    let record = synthetic(node, &publics, |node, state| {
+        positive(node, &state, paths[0], 0);
+        let control = state.borrow().io;
+        let before = snapshot(node);
+        let remaining = node.signer.remaining();
+        let sent = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
+        let captured = Rc::new(RefCell::new(None));
+        let observed = captured.clone();
+        let fault_state = state.clone();
+        let result = install_fault::with(
+            Stage::RequestSigned,
+            move |node, path| {
+                let path = path.expect("real Installer path");
+                assert_eq!(node.paths.phase(path), Some(mesh_path::Phase::Pending));
+                assert!(
+                    node.signer.remaining() < remaining,
+                    "REQUEST consumed its sequence"
+                );
+                // sign_packet already called observe_sent and queued the signed REQUEST.
+                let requests: Vec<_> = node
+                    .pending
+                    .values()
+                    .filter_map(|pending| {
+                        let e =
+                            Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL)
+                                .unwrap();
+                        matches!(&e.payload, Payload::Request(request) if request.path == path)
+                            .then_some(e)
+                    })
+                    .collect();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].origin, node.id());
+                assert_eq!(requests[0].issued, experiment::WALL);
+                assert!(requests[0].expires > requests[0].issued);
+                assert!(observed.borrow().is_none());
+                *observed.borrow_mut() = Some((path, requests[0].sequence, requests[0].expires));
+                assert_eq!(fault_state.borrow().consumed, 0);
+                fault_state.borrow_mut().inject(Fault::Name);
+                // Continue into the real Native check; the checkpoint does not return the error.
+                Ok(())
+            },
+            || {
+                node.native_operation(|node| {
+                    let result = node.install(hops, 60, experiment::WALL, 0);
+                    assert!(
+                        matches!(&result, Err(Error::Invalid("NATIVE_CLOSED"))),
+                        "{result:?}"
+                    );
+                    assert_eq!(node.native_depth, 1);
+                    assert!(node.sockets.is_empty());
+                    assert!(
+                        !node.sessions.is_empty(),
+                        "outer operation still owns cleanup"
+                    );
+                    let path = captured
+                        .borrow()
+                        .expect("REQUEST signed checkpoint reached")
+                        .0;
+                    assert_eq!(node.paths.phase(path), Some(mesh_path::Phase::Draining));
+                    assert!(node.pending.values().all(|pending| {
+                        let e =
+                            Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL)
+                                .unwrap();
+                        !matches!(e.payload, Payload::Request(request) if request.path == path)
+                    }));
+                    result
+                })
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Invalid("NATIVE_CLOSED"))),
+            "{result:?}"
+        );
+        let (failed, sequence, expires) = captured.borrow().expect("real signed REQUEST captured");
+        assert!(
+            node.signer.remaining() < remaining,
+            "retirement cannot refund the signed sequence"
+        );
+        assert_eq!(
+            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
+            sent
+        );
+        assert_eq!(state.borrow().injection_attempts, 1);
+        assert!(state.borrow().consumed > 0);
+        assert_eq!(state.borrow().io, Io::default());
+        let all_paths = [paths[0], paths[1], paths[2], failed];
+        retired(node, &descriptors, &all_paths, 0);
+        assert_eq!(node.paths.phase(failed), Some(mesh_path::Phase::Dead));
+        assert!(
+            node.paths
+                .reap_retired(expires, 0, &BTreeSet::new())
+                .is_empty()
+        );
+        assert!(
+            node.paths.contains_path(failed),
+            "signed retirement tombstone retained"
+        );
+        let mut record = evidence(
+            "A07",
+            before,
+            control,
+            &state.borrow(),
+            snapshot(node),
+            "request_signed_then_native_device_check_rejected_before_memory_sendto",
+        );
+        record["installation"] = json!({
+            "checkpoint": "request_signed_after_observe_sent_before_transmit",
+            "signed_request_sequence": sequence, "signed_request_expires": expires,
+            "checkpoint_returned_ok": true, "original_permission_error": "NATIVE_CLOSED",
+            "failed_request_not_retryable": true, "signed_tombstone_retained": true,
+        });
+        record
+    });
+    emit(record, start);
+}
+
+#[test]
 fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     let start = Instant::now();
     let mut lab = autonomy::tests::Lab::with_relay_data(3, false);

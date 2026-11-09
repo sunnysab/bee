@@ -48,6 +48,8 @@ pub mod experiment;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 pub mod identity;
+#[cfg(test)]
+mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
 #[cfg(target_os = "linux")]
@@ -2004,6 +2006,14 @@ impl Node {
             Some(target) => target,
             None => self.udp_endpoint(next, self.endpoint(next, now, None)?)?,
         };
+        #[cfg(test)]
+        if let Payload::Request(request) = payload {
+            install_fault::run(
+                install_fault::Stage::RequestRandom,
+                self,
+                Some(request.path),
+            )?;
+        }
         let bytes =
             self.signer
                 .encode(&self.identity, self.trust.network, recipient, payload, wall)?;
@@ -2054,6 +2064,14 @@ impl Node {
     ) -> Result<Vec<Datagram>> {
         let mut packets = Vec::new();
         for effect in effects {
+            #[cfg(test)]
+            let request_path = match &effect {
+                Effect::New {
+                    payload: Payload::Request(request),
+                    ..
+                } => Some(request.path),
+                _ => None,
+            };
             let packet = match effect {
                 Effect::New {
                     next,
@@ -2105,6 +2123,10 @@ impl Node {
                     packet
                 }
             };
+            #[cfg(test)]
+            if let Some(path) = request_path {
+                install_fault::run(install_fault::Stage::RequestSigned, self, Some(path))?;
+            }
             self.transmit(&packet, now)?;
             packets.push(packet);
         }
@@ -2584,6 +2606,8 @@ impl Node {
         if self.paths.path_count() >= self.limits.paths {
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
+        #[cfg(test)]
+        install_fault::run(install_fault::Stage::PathRandom, self, None)?;
         let path = random()?;
         let request = Request {
             path,

@@ -1394,6 +1394,198 @@ mod tests {
     }
 
     #[test]
+    fn random_boundary_failures_cancel_only_the_new_install() {
+        use crate::install_fault::{self, Stage};
+        use mesh_core::control::{Envelope, Payload, Request};
+        use std::{cell::RefCell, rc::Rc};
+
+        for stage in [Stage::PathRandom, Stage::RequestRandom] {
+            let mut lab = Lab::new(2);
+            let peer = lab.nodes[1].id();
+            let source = lab.nodes[0].id();
+            lab.nodes[0].connect_mesh(peer).unwrap();
+            lab.nodes[1].connect_mesh(source).unwrap();
+            lab.pump(0, 5000);
+            let node = &mut lab.nodes[0];
+            let epoch = node
+                .session_epoch(peer)
+                .expect("real end-to-end Noise session");
+            let hop_epoch = node
+                .neighbor_epoch(peer)
+                .expect("real NeighborAuth session");
+            let managed = node.mesh_paths(peer, 5000);
+            assert_eq!(managed.len(), 1);
+            let route = node.paths.route(managed[0], 5).unwrap();
+            let sources = node.source_paths.clone();
+            let paths = node.paths.path_count();
+            let labels: Vec<_> = node
+                .paths
+                .labels
+                .bindings()
+                .map(|(label, b)| (label, b.path, b.generation, b.state, b.lease_until))
+                .collect();
+            assert!(
+                !labels.is_empty(),
+                "real reverse READY path owns an inbound Label"
+            );
+            let pending: BTreeMap<_, _> = node
+                .pending
+                .iter()
+                .map(|(id, p)| (*id, p.packet.bytes.clone()))
+                .collect();
+            let controller = node.mesh_controller_resources().unwrap();
+            let remaining = node.signer.remaining();
+            let captured = Rc::new(RefCell::new(None));
+            let observed = captured.clone();
+            // Inject the boundary result, not a failure of the actual OS entropy source.
+            let result = install_fault::with(
+                stage,
+                move |node, path| {
+                    assert!(observed.borrow().is_none(), "one-shot checkpoint");
+                    assert_eq!(node.signer.remaining(), remaining);
+                    match stage {
+                        Stage::PathRandom => {
+                            assert!(path.is_none());
+                            assert_eq!(node.paths.path_count(), paths);
+                        }
+                        Stage::RequestRandom => {
+                            let path = path.expect("Installer already allocated the real path");
+                            assert_eq!(node.paths.phase(path), Some(Phase::Pending));
+                            assert_eq!(node.paths.path_count(), paths + 1);
+                        }
+                        Stage::RequestSigned => unreachable!(),
+                    }
+                    *observed.borrow_mut() = Some(path);
+                    Err(Error::Invalid("OS_RANDOM_FAILED"))
+                },
+                || node.install(vec![source, peer], 60, WALL + 5, 5000),
+            );
+            assert!(
+                matches!(result, Err(Error::Invalid("OS_RANDOM_FAILED"))),
+                "{result:?}"
+            );
+            let failed = captured.borrow().expect("requested checkpoint was reached");
+            assert_eq!(failed.is_some(), stage == Stage::RequestRandom);
+            if let Some(path) = failed {
+                assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+                assert!(!node.is_active(path, 5000));
+            }
+            assert_eq!(
+                node.paths.path_count(),
+                paths + usize::from(failed.is_some())
+            );
+            assert_eq!(node.source_paths, sources);
+            assert_eq!(node.paths.route(managed[0], 5).unwrap(), route);
+            assert_eq!(
+                node.paths
+                    .labels
+                    .bindings()
+                    .map(|(label, b)| (label, b.path, b.generation, b.state, b.lease_until))
+                    .collect::<Vec<_>>(),
+                labels
+            );
+            for (id, bytes) in &pending {
+                assert_eq!(&node.pending[id].packet.bytes, bytes);
+            }
+            assert!(
+                node.pending
+                    .iter()
+                    .filter(|(id, _)| !pending.contains_key(*id))
+                    .all(|(_, p)| {
+                        let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
+                        !matches!(e.payload, Payload::Request(_))
+                    }),
+                "failed REQUEST must not remain retryable"
+            );
+            // Best-effort RELEASE may legitimately consume a sequence; it is never refunded.
+            let after = node.signer.remaining();
+            assert!(after <= remaining);
+            if failed.is_some() {
+                assert!(
+                    after < remaining,
+                    "the signed cancellation RELEASE must not be refunded"
+                );
+            }
+            for (id, p) in node
+                .pending
+                .iter()
+                .filter(|(id, _)| !pending.contains_key(*id))
+            {
+                let e = Envelope::decode(&p.packet.bytes, &node.trust, WALL + 5).unwrap();
+                assert_eq!(e.id, *id);
+                assert!(matches!(e.payload, Payload::Release { path, .. } if Some(path) == failed));
+            }
+            let current = node.mesh_controller_resources().unwrap();
+            assert_eq!(
+                (
+                    current.targets,
+                    current.managed_paths,
+                    current.ready_paths,
+                    current.flows
+                ),
+                (
+                    controller.targets,
+                    controller.managed_paths,
+                    controller.ready_paths,
+                    controller.flows
+                )
+            );
+            assert_eq!(node.session_epoch(peer), Some(epoch));
+            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch));
+            // Keep the existing retry rounds and deadlines; no failed REQUEST may become ACTIVE.
+            lab.pump(5025, 9000);
+            let node = &mut lab.nodes[0];
+            assert_eq!(node.paths.active_count(), managed.len() + 1);
+            assert_eq!(node.mesh_paths(peer, 9000), managed);
+            assert_eq!(node.source_paths, sources);
+            if let Some(path) = failed {
+                assert!(!node.is_active(path, 9000));
+                assert_eq!(node.paths.phase(path), Some(Phase::Draining));
+            }
+            assert!(node.signer.remaining() <= after);
+            assert_eq!(node.session_epoch(peer), Some(epoch));
+            assert_eq!(node.neighbor_epoch(peer), Some(hop_epoch));
+            let fresh = node
+                .install(vec![source, peer], 60, WALL + 9, 9000)
+                .unwrap();
+            lab.pump(9025, 10000);
+            let node = &mut lab.nodes[0];
+            assert!(node.is_active(fresh, 10000));
+            assert!(node.is_active(managed[0], 10000));
+            assert_eq!(node.session_epoch(peer), Some(epoch));
+            if let Some(path) = failed {
+                // Reclaim only retired metadata, then roll wall time back: cancellation must
+                // retain the source replay floor even for this unsigned REQUEST boundary.
+                let reaped = node.paths.reap_retired(WALL + 1445, 1445, &BTreeSet::new());
+                assert!(reaped.contains(&path));
+                node.paths.observe_time(WALL + 5, 1445);
+                let links = node.links(10000);
+                let epochs = node.epochs();
+                let access = mesh_path::Access {
+                    trust: &node.trust,
+                    neighbors: &links,
+                    epochs: &epochs,
+                };
+                let request = Request {
+                    path,
+                    generation: 1,
+                    epoch,
+                    source,
+                    target: peer,
+                    hops: vec![source, peer],
+                    lease: 60,
+                    policy_hint: 0,
+                    frame_budget: 1200,
+                };
+                assert!(matches!(
+                    node.paths.check_start(&request, &access),
+                    Err(Error::Invalid("STALE_PATH_REQUEST"))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_other_paths() {
         use mesh_core::control::{Envelope, Payload};
         for ready in [false, true] {
