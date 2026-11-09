@@ -331,7 +331,20 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     packet[9] = 17;
     packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
     packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
-    b.send_mesh(a.id(), flow, &packet, 64, 10000).unwrap();
+    b.send_mesh(a.id(), flow, &packet, 64, 10000)
+        .unwrap_or_else(|error| {
+            panic!(
+                "send_mesh failed: {error:?}; session_epoch={:?}; controller={:?}; paths={:?}; path_views={:?}; b_management_pending={:?}; a_management_pending={:?}; a_stats={:?}; b_stats={:?}",
+                b.session_epoch(a.id()),
+                b.mesh_controller_resources(),
+                b.mesh_paths(a.id(), 10000),
+                b.mesh_path_views(10000),
+                b.management_pending(),
+                a.management_pending(),
+                a.stats,
+                b.stats,
+            )
+        });
     for now in (10000..=11000).step_by(25) {
         a.poll(WALL + now / 1000, now).unwrap();
         b.poll(WALL + now / 1000, now).unwrap();
