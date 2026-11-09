@@ -27,6 +27,8 @@ use log::debug;
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod body_tests;
 
 #[derive(Debug)]
 enum SearchSocket {
@@ -155,6 +157,22 @@ fn connector(binding: Option<&GatewayBinding>) -> HttpConnector {
     connector
 }
 
+/// Read one response body with the configured length limit.
+async fn read_body<B>(body: B) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut body = Limited::new(body, MAX_RESPONSE_BYTES);
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
+}
+
 /// Send one control request, sourced from `binding` when one is configured.
 async fn send_request(
     url: &str,
@@ -190,12 +208,10 @@ async fn send_request(
 
     let send = async {
         let resp = client.request(req).await?;
-        let body = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
+        let body = read_body(resp.into_body())
             .await
-            .map_err(|e| RequestError::InvalidResponse(format!("could not read response body: {e}")))?
-            .to_bytes();
-        let string = String::from_utf8(body.to_vec())?;
+            .map_err(|e| RequestError::InvalidResponse(format!("could not read response body: {e}")))?;
+        let string = String::from_utf8(body)?;
         Ok::<_, RequestError>(string)
     };
 
@@ -567,12 +583,9 @@ async fn get_control_urls(
         let client: Client<_, Empty<Bytes>> =
             Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
 
-        Limited::new(client.get(uri).await?.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
+        read_body(client.get(uri).await?.into_body())
             .await
             .map_err(|_| SearchError::InvalidResponse)?
-            .to_bytes()
-            .to_vec()
     };
 
     debug!("handling control response from: {addr}");
@@ -627,12 +640,9 @@ async fn get_control_schemas(
         let client: Client<_, Empty<Bytes>> =
             Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector(binding));
 
-        Limited::new(client.get(uri).await?.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
+        read_body(client.get(uri).await?.into_body())
             .await
             .map_err(|_| SearchError::InvalidResponse)?
-            .to_bytes()
-            .to_vec()
     };
 
     debug!("handling schema response from: {addr}");
@@ -774,12 +784,10 @@ where
 
     let request = async move {
         let resp = sender.send_request(req).await?;
-        let bytes = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
-            .collect()
+        let bytes = read_body(resp.into_body())
             .await
-            .map_err(|e| RequestError::InvalidResponse(format!("could not read response body: {e}")))?
-            .to_bytes();
-        Ok::<Vec<u8>, RequestError>(bytes.to_vec())
+            .map_err(|e| RequestError::InvalidResponse(format!("could not read response body: {e}")))?;
+        Ok::<Vec<u8>, RequestError>(bytes)
     };
 
     let mut request = std::pin::pin!(request);

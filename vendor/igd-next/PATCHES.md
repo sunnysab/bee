@@ -224,3 +224,9 @@ Tokio 受控发现将 SSDP 目标与实际回复源分开，校验 binding、实
 直接 xml-rs 依赖改用同版本0.8.29的 `../xml-rs-budget`；xmltree仍使用注册表原版。副本在四个自定义实体替换入口先扣费，再追加或重解析，并在属性值闭合引号处复验解码长度，覆盖普通属性与xmlns。来源、许可证、最小语义补丁与统一格式化说明见[副本说明](../xml-rs-budget/PATCHES.md)。原有版本与校验和不变；同步 workspace、fuzz、IGD、portmapper和gateway harness的五个锁文件，避免独立消费者因 `--locked` 拒绝。
 
 定向库测试为默认30、全功能75项通过，低层副本42项通过；小实体、混合节点内容和UTF-16正控保留。项目workspace与IGD的Clippy `-D warnings`和formatter通过；副本独立Clippy仍有与原归档一致的12个上游诊断，未加allow或顺手重构。首事件前峰值分配不是1MiB RSS承诺；累计预算也不等于Connectivity总资源验收。继承第2轮完整候选静态复审已接受，公开[证据与限制](../../docs/evidence/post-audit/025-upnp-xml-entity-budget/README.md)已归档。
+
+## 增量：HTTP 响应逐片复制并及时释放
+
+`src/aio/tokio.rs` 的SOAP POST、设备描述GET、SCPD GET和受控HTTP codec共用私有read_body。保留原1MiB Limited和错误映射，逐frame复制data到单个Vec，并在下一次读取前释放当前Bytes，不再collect全部分片。trailers仍不进入body，恰好读满上限后仍读至EOF或错误；期限、Factory/scope和取消归属不变。未升级依赖、添加配置或改变公开API。
+
+新增3项body回归检查底层对象生命周期、精确长度边界、trailers和原始错误，包括恰好读满后继续报错。修复前对象峰值32，修复后至多1；同一16KiB分片HTTP响应的workspace峰值请求分配从124302401B降至51505B，独立Hyper版本同样完成复测。指标不是RSS。完整默认1073／隔离全功能1389通过，原ignored不变；IGD默认30／全功能78、mapping39/0/1及项目Clippy／formatter通过，首轮独立静态复审接受。公开[026证据](../../docs/evidence/post-audit/026-upnp-http-body-budget/README.md)保留原失败、分配对照与范围，不由025原验证代签。
