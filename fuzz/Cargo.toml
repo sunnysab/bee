@@ -83,3 +83,10 @@ path = "fuzz_targets/autonomy.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ip_bridge"
+path = "fuzz_targets/ip_bridge.rs"
+test = false
+doc = false
+bench = false

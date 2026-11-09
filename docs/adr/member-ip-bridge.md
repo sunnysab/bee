@@ -47,6 +47,12 @@ owner 已单独批准此协议范围与节点访问权限覆盖；不扩大 Gues
 
 ## Testing
 
+为让覆盖引导模糊测试直接进入正式解析路径，TCP、IP 和 ICMP 解析函数体原样移到私有 `service/bridge/flow.rs`。`Bridge` 和新 `ip_bridge` fuzz 目标都编译这份源码；公开 `tcp_flow` 保留原签名并转调私有实现，不增加 SDK API、不改变错误或授权语义。相比复制函数或仅 fuzz 原 TCP 导出，这种方式能直接覆盖新 UDP/ICMP 边界，后续修改也会同时进入产品与 fuzz。
+
+`ip_bridge` 对任意原始字节检查无 panic 及成功结果的字段约束，并以有界输入载荷构造双栈 TCP、UDP（含源端口 0）、echo 和允许的 ICMP error 正控；错误引用允许原声明长度大于实际引用内容。派生长度、零目的端口、TCP 头、fragment/options、IPv6 扩展头、ICMP code 及截断引用反控。目标不执行 I/O、身份加载或授权判定，合成校验和不代表内核验收；具体运行结果另以实际日志记录，不由 harness 存在推定通过。
+
+本次[短程 ASan 实测证据](../evidence/post-audit/022-member-ip-parser-fuzz/README.md)记录实际运行 20,000 次、执行前后源码及二进制摘要不变，并有解析回归 10/10 通过；这些结果不代表完整安全验证。
+
 - 私有解析测试覆盖双栈 UDP（含源端口 0）、echo、允许的错误 type/code、原包声明长度大于引用内容，以及不同协议同端口的 FlowKey；畸形长度、fragment/options、扩展头、错族引用、非法 type/code 与保留字段被拒绝。原 TCP 测试保持。
 - `scripts/member-daemon-check.py` 经真实正式 daemon、内核 TUN、两个自有业务 namespace 完成双栈 1024B UDP 原样往返和各两次 ping。原 64KiB TCP、签名 Service、并发控制、持久化和停止场景通过；总期限仍为 150 秒。
 - `management::tests::real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state` 使用真实成员、认证会话和实际路径完成 UDP/ICMP 交付，拒绝错源/目的地址与撤权；真实持久治理变更及同步后，用推进的调用时钟验证成员过期，实际停止管理 worker 后验证视图不可用。拒绝时 DATA 计数保持不变。这是 SDK/M8 路径验证，不是 daemon 受管双栈实测；校验和及完整内核交付由上一项独立覆盖。
