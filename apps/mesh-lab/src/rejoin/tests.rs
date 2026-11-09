@@ -5,7 +5,8 @@ use mesh_core::{
     membership::TicketClaims,
 };
 use std::{
-    os::unix::fs::PermissionsExt,
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -17,6 +18,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_old_node([3; 32])
+    }
+    fn with_old_node(old_node: NodeId) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "bee-rejoin-{}-{:x}",
             std::process::id(),
@@ -30,7 +34,7 @@ impl Fixture {
             governance_public: root.public(),
             epoch: 1,
             realm: [1; 16],
-            old_node: [3; 32],
+            old_node,
             authorities: vec![root.public()],
         };
         let mut store = management::store::Store::open(
@@ -102,6 +106,38 @@ impl Fixture {
         )
         .unwrap();
         (session, bundle)
+    }
+    fn commit(&self, action: Action) -> [u8; 32] {
+        let mut store = management::store::Store::open(
+            &self.dir.join("root.state"),
+            self.context.network,
+            self.root.id(),
+            self.root.public(),
+            self.context.epoch,
+            false,
+        )
+        .unwrap();
+        let mut state = store.state().unwrap().clone();
+        let op = Op::signed(
+            &self.root,
+            Claims {
+                network: self.context.network,
+                epoch: self.context.epoch,
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: WALL,
+                expires: WALL + 60,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )
+        .unwrap();
+        let id = op.id().unwrap();
+        state
+            .accept(state.prepare(op, &self.root, WALL).unwrap())
+            .unwrap();
+        store.commit(state).unwrap();
+        id
     }
     fn state(&self) -> State {
         management::store::Store::open(
@@ -177,6 +213,461 @@ fn open(p: Published) -> Node {
     let node = load(p).unwrap();
     assert!(node.management_state().is_some());
     node
+}
+
+fn initialize_old(f: &Fixture, identity: &Identity) -> Published {
+    use std::{
+        fs::{DirBuilder, File, OpenOptions},
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+
+    assert_eq!(identity.id(), f.context.old_node);
+    let target = std::fs::canonicalize(&f.dir).unwrap().join("old");
+    DirBuilder::new().mode(0o700).create(&target).unwrap();
+    assert_eq!(std::fs::canonicalize(&target).unwrap(), target);
+    let mut published = existing_published(f, &target, identity.id());
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: f.context.network,
+            subject: identity.public(),
+            revision: 1,
+            not_before: WALL,
+            expires: u64::MAX,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &f.root,
+    )
+    .unwrap();
+    ticket
+        .verify(f.context.network, &f.context.authorities, WALL)
+        .unwrap();
+
+    // First construction at the final canonical path, using the same initializers as persist.
+    // The signed governance state comes from the independent current root, not an old backup.
+    let mut journal = crate::journal::Journal::open_member(
+        &target.join("member.sequence"),
+        f.context.network,
+        identity.id(),
+        true,
+    )
+    .unwrap();
+    journal.require_management().unwrap();
+    let mut authorization = crate::authorization::Store::open(
+        &target.join("member.sequence.auth"),
+        f.context.network,
+        identity.id(),
+        true,
+        true,
+    )
+    .unwrap();
+    authorization
+        .remember(ticket.clone(), true, true, false)
+        .unwrap();
+    published.management.initialize = true;
+    management::initialize_rejoin(
+        &published.management,
+        f.context.network,
+        identity.id(),
+        f.state(),
+    )
+    .unwrap();
+    management::mode::save(
+        &target.join("member.sequence.m8-mode"),
+        &published.management,
+        f.context.network,
+        identity.id(),
+    )
+    .unwrap();
+    crate::service::initialize_rejoin(
+        &target.join("service"),
+        f.context.network,
+        identity.id(),
+        &f.context.authorities,
+    )
+    .unwrap();
+    let mut ticket_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&published.ticket_file)
+        .unwrap();
+    ticket_file.write_all(&ticket.encode().unwrap()).unwrap();
+    ticket_file.sync_all().unwrap();
+    let mut key = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&published.identity_file)
+        .unwrap();
+    identity.write_private(&mut key).unwrap();
+    key.sync_all().unwrap();
+    File::open(&target).unwrap().sync_all().unwrap();
+    File::open(target.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    published.management.initialize = false;
+    published
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OldEntry {
+    digest: [u8; 32],
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    mode: u32,
+    length: u64,
+}
+impl OldEntry {
+    fn read(path: &Path, bytes: &[u8]) -> Self {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        Self {
+            digest: hash(bytes),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            mode: metadata.mode(),
+            length: metadata.len(),
+        }
+    }
+}
+
+fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
+    let mut entries = BTreeMap::new();
+    // This fixed layout is deliberately not a recursive or general-purpose backup walker.
+    for (relative, expected) in [
+        (
+            "",
+            &[
+                "identity",
+                "member.sequence",
+                "member.sequence.auth",
+                "member.sequence.m8-mode",
+                "m8.state",
+                "m8.state.ipam",
+                "service",
+                "ticket",
+            ][..],
+        ),
+        ("service", &["m6.sequence", "m6.state"][..]),
+    ] {
+        let path = directory.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        let names: BTreeSet<_> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            expected
+                .iter()
+                .map(|name| std::ffi::OsString::from(*name))
+                .collect::<BTreeSet<_>>()
+        );
+        let mut listing = Vec::new();
+        for name in names {
+            listing.extend_from_slice(name.as_encoded_bytes());
+            listing.push(0);
+        }
+        entries.insert(PathBuf::from(relative), OldEntry::read(&path, &listing));
+    }
+    for relative in [
+        "identity",
+        "ticket",
+        "member.sequence",
+        "member.sequence.auth",
+        "member.sequence.m8-mode",
+        "m8.state",
+        "m8.state.ipam",
+        "service/m6.sequence",
+        "service/m6.state",
+    ] {
+        let path = directory.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        entries.insert(
+            PathBuf::from(relative),
+            OldEntry::read(&path, &std::fs::read(&path).unwrap()),
+        );
+    }
+    assert_eq!(entries.len(), 11);
+    entries
+}
+
+#[tokio::test]
+async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_resources() {
+    use mesh_core::{
+        management::{
+            ALLOCATE_ADDRESSES, Access, ClaimKind, DhtMode, Effect, GrantCapability,
+            PUBLISH_SERVICES, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
+            SetIpPool, principal_id,
+        },
+        service::registry::{Definition, Delegate, Instance, service_id},
+    };
+
+    let old_identity = Identity::generate().unwrap();
+    let old_id = old_identity.id();
+    let old_principal = principal_id(&old_identity.public());
+    let f = Fixture::with_old_node(old_id);
+    assert_ne!(f.root.id(), old_id);
+    assert_eq!(f.context.governance_public, f.root.public());
+    assert_eq!(f.context.authorities, vec![f.root.public()]);
+    let namespace = [0x51; 16];
+    let service = service_id(f.context.network, &old_identity.public(), &namespace);
+    let pool = [0x52; 16];
+    let rule = [0x53; 16];
+    let publish_grant = GrantCapability {
+        subject: old_principal,
+        mask: PUBLISH_SERVICES,
+        scope: Scope::Resource(service),
+        not_before: WALL,
+        expires: u64::MAX,
+    };
+    let publish_op = f.commit(Action::GrantCapability(publish_grant.clone()));
+    let allocate_grant = GrantCapability {
+        subject: old_principal,
+        mask: ALLOCATE_ADDRESSES,
+        scope: Scope::Resource(pool),
+        not_before: WALL,
+        expires: u64::MAX,
+    };
+    let allocate_op = f.commit(Action::GrantCapability(allocate_grant.clone()));
+    f.commit(Action::PutAclRule(PutAclRule {
+        rule,
+        subject: old_id,
+        resource: service,
+        effect: Effect::Allow,
+        valid_until: u64::MAX,
+    }));
+    f.commit(Action::SetIpPool(SetIpPool {
+        pool,
+        realm: f.context.realm,
+        address: "10.42.0.0".parse().unwrap(),
+        prefix_len: 24,
+        kind: PoolKind::Member,
+        lease_secs: 3600,
+    }));
+    f.commit(Action::ReserveAddress(ReserveAddress {
+        claim: [0x54; 32],
+        realm: f.context.realm,
+        pool,
+        node: old_id,
+        address: "10.42.0.7".parse().unwrap(),
+        kind: ClaimKind::Static,
+        generation: 1,
+        valid_until: u64::MAX,
+    }));
+
+    let old = initialize_old(&f, &old_identity);
+    let old_directory = old.state_dir.clone();
+    let definition = Definition {
+        service,
+        namespace,
+        virtual_port: 443,
+        delegates: vec![Delegate {
+            node: old_id,
+            port: 8080,
+        }],
+    };
+    let mut old_node = open(old);
+    let loaded_old_id = old_node.id();
+    let old_observed = async {
+        let definition_id = old_node
+            .publish_service_definition(definition.clone(), WALL + 600, WALL, 0)
+            .await?;
+        let instance_id = old_node
+            .publish_service_instance(
+                Instance {
+                    service,
+                    id: [0x55; 16],
+                    definition: definition_id,
+                    target: old_id,
+                    target_port: 8080,
+                    weight: 1,
+                },
+                WALL,
+                0,
+            )
+            .await?;
+        let candidates = old_node.service_candidates(service, WALL, 0)?;
+        let count = old_node.service_record_count()?;
+        let ready = old_node.management_ready();
+        let state = old_node.authorized_config()?.clone();
+        Ok::<_, Error>((definition_id, instance_id, candidates, count, ready, state))
+    }
+    .await;
+    // Close both writers even if a publication or observation returned an error.
+    let service_closed = old_node.shutdown_service().await;
+    let management_closed = old_node.shutdown_management().await;
+    drop(old_node);
+    service_closed.unwrap();
+    management_closed.unwrap();
+    let (definition_id, instance_id, candidates, count, ready, old_state) = old_observed.unwrap();
+    assert_eq!(loaded_old_id, old_id);
+    assert!(ready);
+    assert!(count > 0);
+    assert_eq!(count, 2);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].definition, definition_id);
+    assert_eq!(candidates[0].instance, instance_id);
+    assert_eq!(candidates[0].target, old_id);
+    assert_eq!(candidates[0].port, 8080);
+    assert!(old_state.member(&old_id, WALL).is_some());
+    assert_eq!(old_state.acl(&old_id, &service, WALL), Access::Allow);
+    assert_eq!(old_state.claims().len(), 1);
+    assert_eq!(old_state.claims()[0].node, old_id);
+    drop(old_identity);
+
+    // Freeze the whole owned tree only after explicit writer shutdown. It is never started again.
+    // Ordinary Fixture cleanup at the end is not evidence of retained-backup protection.
+    assert_eq!(
+        &std::fs::read(old_directory.join("member.sequence")).unwrap()[..4],
+        b"MSQ2"
+    );
+    let frozen = old_fingerprint(&old_directory);
+    let root_path = f.dir.join("root.state");
+    let root_metadata = std::fs::symlink_metadata(&root_path).unwrap();
+    let old_management = &frozen[Path::new("m8.state")];
+    assert_ne!(
+        (root_metadata.dev(), root_metadata.ino()),
+        (old_management.device, old_management.inode)
+    );
+    let root_before = std::fs::read(&root_path).unwrap();
+    assert_eq!(f.state().head(), old_state.head());
+    assert_eq!(f.state().digest().unwrap(), old_state.digest().unwrap());
+
+    // Ready at creation plus this later head comparison makes the recorded old head stale.
+    // No S0 copy is restored, and no old state is used to establish the independent current root.
+    let advance = f.commit(Action::SetConnectivityPolicy(SetConnectivityPolicy {
+        node: old_id,
+        mapping_allow: false,
+        dht_allow: DhtMode::Off,
+    }));
+    let current = f.state();
+    assert!(current.has_op(&advance));
+    assert_eq!(current.head().0, old_state.head().0 + 1);
+    assert_ne!(current.head().1, old_state.head().1);
+    assert_ne!(current.digest().unwrap(), old_state.digest().unwrap());
+    assert_ne!(
+        hash(&std::fs::read(&root_path).unwrap()),
+        hash(&root_before)
+    );
+
+    // Only independently supplied context, including the public old NodeID, enters this session.
+    let session = Session::begin(f.context.clone()).unwrap();
+    let new_id = session.identity.id();
+    let new_principal = principal_id(&session.identity.public());
+    assert_ne!(new_id, old_id);
+    assert_ne!(new_id, f.root.id());
+    let bundle = issue(
+        session.request(),
+        f.ticket(&session),
+        f.config(),
+        &f.root,
+        WALL,
+    )
+    .unwrap();
+    let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
+    let durable = f.state();
+    assert_eq!(durable.head().0, current.head().0 + 2);
+    assert_eq!(durable.head(), proof.head);
+    assert_eq!(durable.digest().unwrap(), proof.digest);
+    let root_issued = std::fs::read(&root_path).unwrap();
+    let target = std::fs::canonicalize(&f.dir).unwrap().join("fresh");
+    assert!(!target.exists());
+    let published = session.complete(&bundle, WALL, &target).unwrap();
+    assert_eq!(published.state_dir, target);
+    assert_eq!(published.owner, new_id);
+    assert!(!published.management.initialize);
+
+    // Use the unchanged existing-only helper, without replacing any governance image.
+    let mut new_node = open(published);
+    let loaded_new_id = new_node.id();
+    let new_observed = async {
+        let state = new_node.authorized_config()?.clone();
+        let initial_count = new_node.service_record_count()?;
+        let publication = new_node
+            .publish_service_definition(definition, WALL + 600, WALL, 0)
+            .await;
+        let count = new_node.service_record_count()?;
+        let candidates = new_node.service_candidates(service, WALL, 0)?;
+        let addresses = new_node.address_view();
+        let own_addresses = [
+            new_node.business_ip(new_id, false, WALL),
+            new_node.business_ip(new_id, true, WALL),
+        ];
+        let resources = new_node.service_resources();
+        Ok::<_, Error>((
+            state,
+            initial_count,
+            publication,
+            count,
+            candidates,
+            addresses,
+            own_addresses,
+            resources,
+        ))
+    }
+    .await;
+    let service_closed = new_node.shutdown_service().await;
+    let management_closed = new_node.shutdown_management().await;
+    drop(new_node);
+    service_closed.unwrap();
+    management_closed.unwrap();
+    let (state, initial_count, publication, count, candidates, addresses, own_addresses, resources) =
+        new_observed.unwrap();
+    assert_eq!(loaded_new_id, new_id);
+    assert_eq!(state.head(), proof.head);
+    assert_eq!(state.digest().unwrap(), proof.digest);
+    assert!(state.member(&old_id, WALL).is_none());
+    assert!(state.has_member_history(&old_id));
+    assert!(state.member(&new_id, WALL).is_some());
+    assert_eq!(state.rules(), current.rules());
+    assert_eq!(state.rule(&rule).unwrap().subject, old_id);
+    assert_eq!(state.acl(&old_id, &service, WALL), Access::Allow);
+    assert_eq!(state.acl(&new_id, &service, WALL), Access::Absent);
+    for (op, grant) in [(publish_op, publish_grant), (allocate_op, allocate_grant)] {
+        assert_eq!(state.capability(&op, WALL), Some(&grant));
+        assert!(state.permits(old_principal, grant.mask, grant.scope, WALL));
+        assert!(!state.permits(new_principal, grant.mask, grant.scope, WALL));
+        assert_eq!(
+            state.capability_for(new_principal, grant.mask, grant.scope, WALL),
+            None
+        );
+    }
+    assert_eq!(state.pools(), current.pools());
+    assert_eq!(state.claims(), current.claims());
+    assert!(state.claims().iter().all(|claim| claim.node == old_id));
+    assert!(state.claims().iter().all(|claim| claim.node != new_id));
+    assert!(addresses.unwrap().entries.is_empty());
+    assert!(own_addresses.iter().all(Option::is_none));
+    assert_eq!(initial_count, 0);
+    assert_eq!(count, 0);
+    assert!(matches!(
+        publication,
+        Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+    ));
+    assert!(candidates.is_empty());
+    let resources = resources.unwrap();
+    assert!(resources.healthy);
+    assert!(!resources.unavailable);
+    assert!(!resources.pending);
+    assert_eq!(
+        hash(&std::fs::read(&root_path).unwrap()),
+        hash(&root_issued)
+    );
+    assert_eq!(f.state().head(), proof.head);
+    assert_eq!(f.state().digest().unwrap(), proof.digest);
+    assert_eq!(old_fingerprint(&old_directory), frozen);
 }
 
 #[test]

@@ -12,7 +12,7 @@
 | 常驻成员、本地查询与信号停止 | [操作说明](member-daemon.md)、[生命周期决定](adr/member-daemon-control.md) |
 | 正式成员双栈 UDP、ping 与限定 ICMP | [桥接范围](member-daemon.md#ip-桥接范围)、[授权与解析决定](adr/member-ip-bridge.md)、[019 运行证据](evidence/post-audit/019-member-ip-bridge/validation.json) |
 | 设备本地生成身份、管理员按公钥签发票据 | [操作说明](node-provisioning.md)、[CLI 决定](adr/node-provisioning-cli.md) |
-| 损坏或丢失状态后的新身份重新入网 | [操作说明](member-rejoin.md)、[一次性挑战决定](adr/member-rejoin-fresh-identity.md)、[028 发布与签发错误边界](evidence/post-audit/028-member-rejoin-error-boundaries/README.md) |
+| 损坏或丢失状态后的新身份重新入网 | [操作说明](member-rejoin.md)、[一次性挑战决定](adr/member-rejoin-fresh-identity.md)、[028 发布与签发错误边界](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)、[030 真实旧成员与无继承基础验证](evidence/post-audit/030-member-rejoin-owned-state/README.md) |
 | M5 恢复诊断、主动安装准入与旧失败范围 | [诊断决策](adr/m5-recovery-diagnostics.md)、[安装准入修复](adr/m5-install-admission.md)、[010 验证](evidence/post-audit/010-m5-path-admission/validation.json)、[011 已知首发拒绝](evidence/post-audit/011-m5-known-refusals/validation.json)、[012 签发后有界取消](evidence/post-audit/012-m5-failed-install-cancel/validation.json)、[027 安装错误边界补充验证](evidence/post-audit/027-m5-install-error-boundaries/README.md)、[015 新介绍 Cookie 准入](evidence/post-audit/015-m5-introduction-cookie/validation.json)、[016 组件观察](evidence/post-audit/016-m5-receive-observer/validation.json)、[018 当前十轮 NAT](evidence/post-audit/018-m5-post-cookie-nat/validation.json) |
 | Feature → 实现 → 测试 → 证据 → Gate | [功能矩阵](audit/FEATURE-MATRIX.md) |
 | 常驻及桥接交付后的安全与 ASan 复验 | [源码 0c9baa2c 的运行证据](evidence/post-audit/current-product-security-0c9baa2c/README.md) |

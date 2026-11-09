@@ -916,6 +916,15 @@ impl Node {
         flushed.and(closed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn service_record_count(&self) -> Result<usize> {
+        let plane = self
+            .service_plane
+            .as_ref()
+            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+        Ok(plane.store.rows()?.len())
+    }
+
     pub fn service_resources(&self) -> Option<Resources> {
         self.service_plane.as_ref().map(Plane::resources)
     }
