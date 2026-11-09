@@ -1580,6 +1580,15 @@ mod tests {
         let mut bytes = [0; 3];
         client.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"one");
+        // Socket receipt can precede the forwarding task's post-write byte accounting.
+        // Observe both directions of this first echo before freezing the paused baseline.
+        for _ in 0..40 {
+            if proxy.stats().bytes >= 6 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(proxy.stats().bytes, 6);
         proxy.pause();
         let forwarded = proxy.stats().bytes;
         client.write_all(b"two").unwrap();
@@ -2317,6 +2326,50 @@ mod tests {
             calls: 0,
             block_first,
         }
+    }
+
+    #[test]
+    fn a_delivered_write_can_finish_its_accounting_after_pause() {
+        struct PauseOnDelivery<'a> {
+            proxy: &'a Proxy,
+            written: Vec<u8>,
+            baseline: u64,
+        }
+        impl Write for PauseOnDelivery<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.written.extend(bytes);
+                self.proxy.pause();
+                self.baseline = self.proxy.stats().bytes;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Writable for PauseOnDelivery<'_> {
+            async fn writable(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let proxy = Proxy::start(listening(), Limits::default()).unwrap();
+        let mut writer = PauseOnDelivery {
+            proxy: &proxy,
+            written: Vec::new(),
+            baseline: u64::MAX,
+        };
+        crate::runtime::handle()
+            .block_on(write_chunk(
+                &mut writer,
+                &|| Ok(()),
+                b"one",
+                &proxy.0,
+                &AtomicU64::new(proxy.0.now_ms()),
+                &AtomicBool::new(false),
+            ))
+            .unwrap();
+        assert_eq!(writer.written, b"one");
+        assert_eq!(writer.baseline, 0);
+        assert_eq!(proxy.stats().bytes, 3);
     }
 
     #[test]
