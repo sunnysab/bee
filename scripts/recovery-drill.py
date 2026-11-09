@@ -153,8 +153,8 @@ def validate_entries(entries, expected=None, allow_missing_ipam=False):
                 'MANIFEST_UNSAFE_FILE')
         require(row['size'] > 0 and re.fullmatch('[0-9a-f]{64}', row['sha256']),
                 'MANIFEST_INVALID_ENTRY')
-    for name in ('state/member.sequence', 'state/service/m6.sequence'):
-        require(entries[name]['size'] == 164, 'MANIFEST_SEQUENCE_SIZE_MISMATCH')
+    for name, size in (('state/member.sequence', 166), ('state/service/m6.sequence', 164)):
+        require(entries[name]['size'] == size, 'MANIFEST_SEQUENCE_SIZE_MISMATCH')
     if expected is not None:
         require(entries == expected, 'MANIFEST_CONTENT_MISMATCH')
 
@@ -258,8 +258,24 @@ def selfcheck():
     # Pure synthetic metadata: no processes, namespaces, sockets or filesystem writes.
     good = {name: {'kind': 'regular', 'uid': os.geteuid(), 'mode': 0o600,
                    'nlink': 1, 'size': 164, 'sha256': 'a' * 64} for name in REQUIRED_FILES}
+    good['state/member.sequence']['size'] = 166
     validate_entries(good, good)
     tests = ['exact_set_and_hash']
+    for name, key, size in (
+        ('member_legacy_size', 'state/member.sequence', 164),
+        ('service_member_size', 'state/service/m6.sequence', 166),
+    ):
+        rows = {key: dict(value) for key, value in good.items()}
+        rows[key]['size'] = size
+        try:
+            # No expected manifest: exercise the intrinsic size guard, not equality checks.
+            validate_entries(rows)
+        except Failure as error:
+            require(str(error) == 'MANIFEST_SEQUENCE_SIZE_MISMATCH',
+                    'SELFCHECK_WRONG_SEQUENCE_ERROR')
+            tests.append(name + '_rejected')
+        else:
+            raise Failure('SELFCHECK_ACCEPTED_' + name.upper())
     variants = {}
     for name in ('missing', 'extra', 'symlink', 'hash', 'mixed', 'mode', 'owner', 'hardlink'):
         rows = {key: dict(value) for key, value in good.items()}
