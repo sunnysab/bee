@@ -8,6 +8,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Check recovery harnesses without executing experiments
+        run: |
+          set -euo pipefail
+          python3 -B scripts/recovery-drill.py --selfcheck
+          python3 -B scripts/rejoin-recovery.py --selfcheck
       - run: bash scripts/check.sh
   features:
     name: features (${{ matrix.name }})

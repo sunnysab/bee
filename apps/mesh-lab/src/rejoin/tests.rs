@@ -6,15 +6,19 @@ use mesh_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 const WALL: u64 = 1000;
+#[path = "tests/owned_recovery.rs"]
+mod owned_recovery;
+
 struct Fixture {
     dir: PathBuf,
     root: Identity,
     context: Context,
+    retain: bool,
 }
 impl Fixture {
     fn new() -> Self {
@@ -26,7 +30,15 @@ impl Fixture {
             std::process::id(),
             u64::from_be_bytes(mesh_core::random().unwrap())
         ));
-        std::fs::create_dir(&dir).unwrap();
+        Self::create_at(dir, old_node, WALL, false)
+    }
+    fn retained_at(dir: PathBuf, old_node: NodeId, wall: u64) -> Self {
+        owned_recovery::retained_destination(&dir).unwrap();
+        Self::create_at(dir, old_node, wall, true)
+    }
+    fn create_at(dir: PathBuf, old_node: NodeId, wall: u64, retain: bool) -> Self {
+        // Retained construction never installs a removal guard, including during initialization.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = Identity::generate().unwrap();
         let context = Context {
@@ -53,7 +65,7 @@ impl Fixture {
                 network: context.network,
                 epoch: 1,
                 author_seq: 900,
-                issued: WALL,
+                issued: wall,
                 expires: u64::MAX,
                 capability_proof: [0; 32],
                 parents: vec![],
@@ -67,10 +79,15 @@ impl Fixture {
         )
         .unwrap();
         state
-            .accept(state.prepare(op, &root, WALL).unwrap())
+            .accept(state.prepare(op, &root, wall).unwrap())
             .unwrap();
         store.commit(state).unwrap();
-        Self { dir, root, context }
+        Self {
+            dir,
+            root,
+            context,
+            retain,
+        }
     }
     fn config(&self) -> IssueConfig {
         IssueConfig {
@@ -108,6 +125,9 @@ impl Fixture {
         (session, bundle)
     }
     fn commit(&self, action: Action) -> [u8; 32] {
+        self.commit_at(action, WALL)
+    }
+    fn commit_at(&self, action: Action, wall: u64) -> [u8; 32] {
         let mut store = management::store::Store::open(
             &self.dir.join("root.state"),
             self.context.network,
@@ -124,8 +144,8 @@ impl Fixture {
                 network: self.context.network,
                 epoch: self.context.epoch,
                 author_seq: state.next_root_sequence().unwrap(),
-                issued: WALL,
-                expires: WALL + 60,
+                issued: wall,
+                expires: wall + 60,
                 capability_proof: [0; 32],
                 parents: vec![],
             },
@@ -134,7 +154,7 @@ impl Fixture {
         .unwrap();
         let id = op.id().unwrap();
         state
-            .accept(state.prepare(op, &self.root, WALL).unwrap())
+            .accept(state.prepare(op, &self.root, wall).unwrap())
             .unwrap();
         store.commit(state).unwrap();
         id
@@ -156,29 +176,39 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).unwrap();
+        if !self.retain {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
     }
 }
 
 fn existing_published(f: &Fixture, target: &Path, owner: mesh_core::NodeId) -> Published {
+    existing_context_published(&f.context, target, owner)
+}
+
+fn existing_context_published(context: &Context, target: &Path, owner: NodeId) -> Published {
     Published {
         identity_file: target.join("identity"),
         ticket_file: target.join("ticket"),
         state_dir: target.to_path_buf(),
-        network: f.context.network,
+        network: context.network,
         owner,
-        authorities: f.context.authorities.clone(),
+        authorities: context.authorities.clone(),
         management: management::Config {
             state_file: target.join("m8.state"),
-            governance_public: f.context.governance_public,
-            epoch: f.context.epoch,
-            realm: f.context.realm,
+            governance_public: context.governance_public,
+            epoch: context.epoch,
+            realm: context.realm,
             initialize: false,
         },
     }
 }
 
 fn load(p: Published) -> Result<Node> {
+    load_at(p, WALL, 0)
+}
+
+fn load_at(p: Published, wall: u64, now: u64) -> Result<Node> {
     let mut node = Node::bind_member(
         crate::identity::load(&p.identity_file)?,
         enrollment::Config {
@@ -195,15 +225,19 @@ fn load(p: Published) -> Result<Node> {
                 + crate::service::MEMORY_BOUND,
             ..Limits::default()
         },
-        WALL,
-        0,
+        wall,
+        now,
     )?;
-    if let Err(error) = node.enable_service_plane(&p.state_dir.join("service"), false, WALL, 0) {
-        // Failing loads in the synchronous negative cases still retire the management writer.
-        crate::runtime::handle()
-            .block_on(node.shutdown_management())
-            .unwrap();
+    if let Err(error) = node.enable_service_plane(&p.state_dir.join("service"), false, wall, now) {
+        // Attempt both writer shutdowns before inspecting either outcome.
+        let (service_closed, management_closed) = crate::runtime::handle().block_on(async {
+            let service_closed = node.shutdown_service().await;
+            let management_closed = node.shutdown_management().await;
+            (service_closed, management_closed)
+        });
         drop(node);
+        service_closed.unwrap();
+        management_closed.unwrap();
         return Err(error);
     }
     Ok(node)
@@ -216,6 +250,10 @@ fn open(p: Published) -> Node {
 }
 
 fn initialize_old(f: &Fixture, identity: &Identity) -> Published {
+    initialize_old_at(f, identity, WALL)
+}
+
+fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
     use std::{
         fs::{DirBuilder, File, OpenOptions},
         io::Write,
@@ -232,7 +270,7 @@ fn initialize_old(f: &Fixture, identity: &Identity) -> Published {
             network: f.context.network,
             subject: identity.public(),
             revision: 1,
-            not_before: WALL,
+            not_before: wall,
             expires: u64::MAX,
             relay: true,
             data: true,
@@ -242,7 +280,7 @@ fn initialize_old(f: &Fixture, identity: &Identity) -> Published {
     )
     .unwrap();
     ticket
-        .verify(f.context.network, &f.context.authorities, WALL)
+        .verify(f.context.network, &f.context.authorities, wall)
         .unwrap();
 
     // First construction at the final canonical path, using the same initializers as persist.
@@ -393,6 +431,9 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
         let path = directory.join(relative);
         let metadata = std::fs::symlink_metadata(&path).unwrap();
         assert!(metadata.is_file());
+        assert_eq!(metadata.nlink(), 1);
+        // SAFETY: geteuid has no arguments and only reads the effective uid.
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
         assert_eq!(metadata.mode() & 0o7777, 0o600);
         entries.insert(
             PathBuf::from(relative),

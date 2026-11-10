@@ -79,7 +79,7 @@
 ## 8. 已验证范围与未覆盖项
 
 - [006历史受控离线演练](evidence/post-audit/006-offline-recovery/validation.json)已在其固定源码上完成：[执行方式](recovery-drill.md)使用正式 `member` 进程正常停止后备份整套状态，通过 mount namespace 保持绝对路径，在副本上验证完整加载、精确损坏/缺失拒绝、manifest 混用拦截和旧快照不得据 ready 入网。原件及快照摘要与 inode/mtime/ctime 不变。这不实现损坏数据修复，不证明安全重新入网；首次 queued/committed 协调失败保留，结果以对应证据为准。
-- 后续[028](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)补充发布与签发错误，[030](evidence/post-audit/030-member-rejoin-owned-state/README.md)核验真实完整旧树不变及无资源继承，均为普通测试，不是S0副本恢复。[029](evidence/post-audit/029-recovery-msq2-manifest/README.md)修正协调器前置判断后，[032](evidence/post-audit/032-current-offline-recovery/README.md)在32532c2a以新fixture实际执行原八case，外层exit0，原件／两快照及已知owned回收均复核通过；B真实隔离副本与重新入网联合验证尚未执行，安全恢复任务仍未完成。
+- 后续[028](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)补充发布与签发错误，[030](evidence/post-audit/030-member-rejoin-owned-state/README.md)核验真实完整旧树不变及无资源继承，均为普通测试，不是S0副本恢复。[029](evidence/post-audit/029-recovery-msq2-manifest/README.md)修正协调器前置判断后，[032](evidence/post-audit/032-current-offline-recovery/README.md)在32532c2a以新fixture实际执行原八case，外层exit0，原件／两快照及已知owned回收均复核通过；B真实隔离副本与重新入网联合验证尚未执行，安全恢复任务仍未完成；[B协调器说明](rejoin-recovery.md)仅是准备代码、普通自检和后续执行确认点，不授予运行许可。
 - 没有生产验证：没有多物理机、长期运行或真实网关生命周期证据；M5 恢复专项仍有未定位的失败，承接范围见 [审计后跟进](audit/FOLLOWUP.md)。
 - 容量数字来自代码常量，未做极限压力测量；admission 内存估算不等于 RSS 上限，需要实测。
 - 不涉及凭据、密钥文件内容的查看或导出，也不建议改动宿主网络配置；这些不属于本文件的运维范围。
