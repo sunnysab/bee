@@ -1231,6 +1231,7 @@ impl Discovery {
     }
 
     /// Policy withdrew: hints of this generation are void and the running lookup is interrupted.
+    #[cfg_attr(all(test, feature = "connectivity-mapping"), track_caller)]
     fn withdraw(&mut self) {
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1242,6 +1243,11 @@ impl Discovery {
         // The worker voids the approval by generation; this mirror owns nothing any more either.
         self.revoke();
         self.request_stop();
+        #[cfg(all(test, feature = "connectivity-mapping"))]
+        eprintln!(
+            "discovery_withdraw caller={}",
+            std::panic::Location::caller()
+        );
     }
 
     /// Signal every part of the worker; never waits and never joins.
@@ -1544,7 +1550,7 @@ impl Discovery {
             })?;
         self.test_next_id = id;
         self.test_pending = Some(id);
-        Ok(TestCycleHandle {
+        let handle = TestCycleHandle {
             worker: Arc::clone(&self.test_worker),
             id,
             approval: self.test_approval(),
@@ -1554,7 +1560,16 @@ impl Discovery {
             epoch: self.permit_epoch.load(Ordering::Acquire),
             approved: self.approved,
             queued: self.queued,
-        })
+        };
+        eprintln!(
+            "discovery_tracked_cycle_queued id={} generation={} epoch={} approval={} queued={}",
+            handle.id,
+            handle.generation,
+            handle.epoch,
+            handle.approval.is_some(),
+            handle.queued
+        );
+        Ok(handle)
     }
 
     /// Consume a completed result independently of whether its approval is still valid.
@@ -1584,29 +1599,67 @@ impl Discovery {
         };
         drop(slot);
         self.test_pending = None;
-        if handle.approval.is_none() && result.outcome == TestAnnounceOutcome::NotAttempted {
-            if handle.generation != self.generation.load(Ordering::Acquire)
-                || handle.epoch != self.permit_epoch.load(Ordering::Acquire)
-                || handle.approved != self.approved
-                || handle.queued != self.queued
-                || self.test_approval() != handle.approval
-                || result.approval.is_some()
-            {
-                return Some(TestAnnounceOutcome::Stale);
-            }
-            return Some(TestAnnounceOutcome::NotAttempted);
-        }
-        if handle.approval != Some(approval)
-            || result.approval.is_some_and(|actual| actual != approval)
-            || self.test_approval() != Some(approval)
-            || handle
-                .expires
-                .is_none_or(|expires| self.now_for_test() >= expires)
-            || !handle.binding.as_ref().is_some_and(BindingFence::current)
-        {
+        if let Some(reason) = self.test_announce_stale_reason(&handle, &result, approval) {
+            let raw_outcome = match &result.outcome {
+                TestAnnounceOutcome::Succeeded => "succeeded",
+                TestAnnounceOutcome::Failed(_) => "failed",
+                TestAnnounceOutcome::Refused(_) => "refused",
+                TestAnnounceOutcome::NotAttempted => "not_attempted",
+                TestAnnounceOutcome::Stale => "stale",
+                TestAnnounceOutcome::WorkerStopped => "worker_stopped",
+            };
+            eprintln!(
+                "discovery_tracked_cycle_stale id={} reason={reason} raw_outcome={raw_outcome} \
+                 raw_approval={} captured_generation={} captured_epoch={}",
+                handle.id,
+                result.approval.is_some(),
+                handle.generation,
+                handle.epoch
+            );
             return Some(TestAnnounceOutcome::Stale);
         }
         Some(result.outcome)
+    }
+
+    /// Preserve the original short-circuit order; diagnostics must not add binding checks.
+    fn test_announce_stale_reason(
+        &self,
+        handle: &TestCycleHandle,
+        result: &TestAnnounceResult,
+        approval: TestApproval,
+    ) -> Option<&'static str> {
+        if handle.approval.is_none() && result.outcome == TestAnnounceOutcome::NotAttempted {
+            if handle.generation != self.generation.load(Ordering::Acquire) {
+                Some("generation_changed")
+            } else if handle.epoch != self.permit_epoch.load(Ordering::Acquire) {
+                Some("epoch_changed")
+            } else if handle.approved != self.approved {
+                Some("approval_mirror_changed")
+            } else if handle.queued != self.queued {
+                Some("queue_state_changed")
+            } else if self.test_approval() != handle.approval {
+                Some("visible_approval_changed")
+            } else if result.approval.is_some() {
+                Some("result_has_approval")
+            } else {
+                None
+            }
+        } else if handle.approval != Some(approval) {
+            Some("handle_approval_mismatch")
+        } else if result.approval.is_some_and(|actual| actual != approval) {
+            Some("result_approval_mismatch")
+        } else if self.test_approval() != Some(approval) {
+            Some("visible_approval_mismatch")
+        } else if handle
+            .expires
+            .is_none_or(|expires| self.now_for_test() >= expires)
+        {
+            Some("approval_expired")
+        } else if !handle.binding.as_ref().is_some_and(BindingFence::current) {
+            Some("binding_not_current")
+        } else {
+            None
+        }
     }
 
     fn now_for_test(&self) -> u64 {
@@ -4555,7 +4608,7 @@ mod wait_tests {
     #[cfg(feature = "connectivity-mapping")]
     #[test]
     fn unattempted_cycle_is_stale_after_authorization_changes() {
-        for change in 0..3 {
+        for change in 0..6 {
             let (mut discovery, worker) = diagnostic_fixture();
             let approval = TestApproval {
                 generation: 1,
@@ -4563,11 +4616,15 @@ mod wait_tests {
                 external: "127.0.0.1:4000".parse().expect("address"),
             };
             let handle = discovery.test_tracked_cycle().expect("queued");
-            *lock(&worker.test_announce) = Some(TestAnnounceResult {
+            let mut result = TestAnnounceResult {
                 id: handle.id,
                 approval: None,
                 outcome: TestAnnounceOutcome::NotAttempted,
-            });
+            };
+            assert_eq!(
+                discovery.test_announce_stale_reason(&handle, &result, approval),
+                None
+            );
             match change {
                 0 => {
                     discovery.generation.fetch_add(1, Ordering::AcqRel);
@@ -4575,11 +4632,30 @@ mod wait_tests {
                 1 => {
                     discovery.permit_epoch.fetch_add(1, Ordering::AcqRel);
                 }
-                _ => {
+                2 => {
                     discovery.approved = Some((1, approval.external, u64::MAX));
                     discovery.queued = true;
                 }
+                3 => discovery.queued = true,
+                4 => result.approval = Some(approval),
+                _ => {
+                    discovery.generation.fetch_add(1, Ordering::AcqRel);
+                    discovery.permit_epoch.fetch_add(1, Ordering::AcqRel);
+                }
             }
+            *lock(&worker.test_announce) = Some(result.clone());
+            let expected = [
+                "generation_changed",
+                "epoch_changed",
+                "approval_mirror_changed",
+                "queue_state_changed",
+                "result_has_approval",
+                "generation_changed",
+            ][change];
+            assert_eq!(
+                discovery.test_announce_stale_reason(&handle, &result, approval),
+                Some(expected)
+            );
             assert_eq!(
                 discovery.test_announce_result(handle, approval),
                 Some(TestAnnounceOutcome::Stale)
