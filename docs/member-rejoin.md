@@ -44,3 +44,7 @@ mesh-lab member-rejoin-issue issue.json
 ## 验证范围
 
 测试使用新生成的 Identity、真实治理 store、Authority、签名 snapshot、原格式重开和 loopback 认证 DATA。DATA 夹具另外显式提交新 ACL 和新地址，再向两端导入当前治理状态；它不冒充 M8 网络同步验收。失败点使用内部 checkpoint 注入 IO 错误，检查私钥发布前拒绝启动与发布后不确定情况；这不是每个实际磁盘故障的穷举，CLI 测试通过真实子进程管道完成申请与签发。Native 生命周期和真实三网络验收保持独立。
+
+[034 B v1联合执行](evidence/post-audit/034-owned-rejoin-recovery/README.md)在冻结501e447b上以真实隔离副本完成stale_s0、missing_ipam、corrupt_m8、mixed四case，均为EXPECTED、helper exit0；父监督／协调器exit0，用时46.272秒，无超时、中断或强杀。独立current issuer在RAM持有root，从S1 head7正常撤旧增新，连续签发head9、10、11、12，不回滚、不重加old。每case新Session／target／ID均独立，完整existing-only加载精确匹配Proof及head/digest，无旧ACL、capability、地址或M6记录继承，旧服务发布精确`M8_SERVICE_UNAUTHORIZED`，分别正常关闭两writer。mixed只由manifest阻止old Node，fresh worker仍跑完整流程，不代表产品自动检测混用。本轮没有新DATA投递。
+
+034执行后独立审查给出`ACCEPT_EXECUTION_RECORD_SCOPE`，无blocking／important；A+B在可信独立current治理方未整套回滚／分叉前提下覆盖限定safe-recovery-rejoin合同，该任务按此合同完成，父任务工具确认整体3/8。`safe_rejoin_proven`／`global_freshness_proven`仍false，可信治理方未整体回滚／分叉仍是外部前提，不证明离线立即全网撤销、SDK正式接线或整个Goal。原八case、原M6 Definition恢复／新Instance与TUN回收由[032](evidence/post-audit/032-current-offline-recovery/README.md)承担，仍绑定32532c2a，不能改写为B源码。A／B一次许可均已消费，后续复验须新授权、新目录、新pins。
