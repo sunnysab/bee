@@ -26,7 +26,7 @@
 | M6 未完成范围 | [M6 closeout](m6-closeout.md) |
 | M7 原生收益失败及受控结果 | [M7 closeout](m7-closeout.md) |
 | M8 本地交付与限制 | [M8 closeout](m8-closeout.md) |
-| Connectivity 的局部交付和未闭合项 | [当前历史总 Gate](evidence/connectivity/final-gate.json)、[实施说明](connectivity-extension-implementation.md)、[036 Ticket续期与M8期限的软件断言](evidence/post-audit/036-native-member-ticket-ceiling/README.md)、[037 Native Ticket负例准备](evidence/post-audit/037-native-ticket-preparation/README.md) |
+| Connectivity 的局部交付和未闭合项 | [当前历史总 Gate](evidence/connectivity/final-gate.json)、[实施说明](connectivity-extension-implementation.md)、[036 Ticket续期与M8期限的软件断言](evidence/post-audit/036-native-member-ticket-ceiling/README.md)、[037 Native Ticket负例准备](evidence/post-audit/037-native-ticket-preparation/README.md)、[038 首次Native尝试失败](evidence/post-audit/038-native-ticket-failed/README.md) |
 
 `evidence/` 保存原始 Gate、失败记录、抓包、源码与二进制摘要；不能为了缩小仓库删除唯一安全证据。`.artifacts/` 是本地私有原始材料与授权状态，不是缓存，也不作为对外文档。
 
