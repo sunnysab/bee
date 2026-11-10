@@ -1,12 +1,13 @@
 //! Linux kernel events for one immutable mapping binding.
 use std::{
+    future::Future,
     net::IpAddr,
     sync::{Arc, atomic::AtomicU8},
 };
 
 use netwatch::interfaces::State;
 use tokio::sync::watch;
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::ACTIVE;
@@ -35,6 +36,19 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
+    pub(crate) fn spawn(
+        future: impl Future<Output = ()> + Send + 'static,
+        tasks: Option<&TaskTracker>,
+    ) -> Self {
+        let task = match tasks {
+            Some(tasks) => tokio::spawn(tasks.track_future(future)),
+            None => tokio::spawn(future),
+        };
+        Self {
+            _task: AbortOnDropHandle::new(task),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_test_task(task: tokio::task::JoinHandle<()>) -> Self {
         Self {
@@ -520,6 +534,7 @@ mod linux {
         binding: Arc<GatewayBinding>,
         state: watch::Sender<BindingState>,
         active: Arc<AtomicU8>,
+        tasks: Option<&TaskTracker>,
     ) -> io::Result<Listener> {
         if state.borrow().revision == u64::MAX || active.load(Ordering::Acquire) != ACTIVE {
             return Err(invalid());
@@ -541,7 +556,7 @@ mod linux {
         // and drops AsyncFd before the Socket. All access below is through shared get_ref().
         let fd = unsafe { AsyncFd::register(socket) }.map_err(io::Error::from)?;
         let revoke = RevokeOnDrop(state.clone());
-        let task = tokio::spawn(async move {
+        let future = async move {
             let _revoke = revoke;
             let mut buffer = vec![0; BUFFER_SIZE];
             let mut check_at = Some(Instant::now());
@@ -628,10 +643,8 @@ mod linux {
                     }
                 }
             }
-        });
-        Ok(Listener {
-            _task: AbortOnDropHandle::new(task),
-        })
+        };
+        Ok(Listener::spawn(future, tasks))
     }
 
     #[cfg(test)]
@@ -676,6 +689,7 @@ mod linux {
                     cleaning.await.unwrap();
                 }))),
                 shutdown_failed: Default::default(),
+                tasks: service.tasks.clone(),
                 stop: Some(stop),
                 control: Some(control),
                 active: active.clone(),
@@ -1039,6 +1053,7 @@ pub(crate) fn start(
     _binding: Arc<GatewayBinding>,
     _state: watch::Sender<BindingState>,
     _active: Arc<AtomicU8>,
+    _tasks: Option<&TaskTracker>,
 ) -> std::io::Result<Listener> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

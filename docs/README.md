@@ -7,6 +7,7 @@
 | 当前线上格式、兼容性与安全不变量 | [协议索引](protocol.md) |
 | 审计后的修复、复验与未决授权 | [审计后跟进](audit/FOLLOWUP.md)、[全量跟进验证](evidence/post-audit/003-complete-followup/validation.json)、[网关矩阵](evidence/post-audit/004-gateway-matrices/validation.json)、[授权后验收](evidence/post-audit/005-authorized-validation/validation.json) |
 | 时钟、容量、状态备份/恢复和退出限制 | [运维说明](operations.md)、[离线恢复演练](recovery-drill.md)、[受控恢复证据](evidence/post-audit/006-offline-recovery/validation.json)、[029 当前日志长度校验](evidence/post-audit/029-recovery-msq2-manifest/README.md)、[032 当前MSQ2八case复验](evidence/post-audit/032-current-offline-recovery/README.md)、[B联合验证与复验确认点](rejoin-recovery.md)、[034 B四case执行与父读回（限定执行记录独审接受）](evidence/post-audit/034-owned-rejoin-recovery/README.md)、[显式管理恢复约束](evidence/post-audit/007-explicit-management-restore/validation.json)、[受管成员状态配对](evidence/post-audit/008-managed-member-state-pair/validation.json)、[M6 既有配对核验](evidence/post-audit/009-m6-pair-coverage/validation.json) |
+| SDK 本地任务退出完成与限制 | [退出语义](operations.md#6-退出语义)、[设计决定](adr/portmapper-owned-shutdown.md)、[035 实施与软件验证](evidence/post-audit/035-portmapper-owned-shutdown/README.md) |
 | 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
 | 成员历史管理模式与旧格式兼容 | [模式决定](adr/member-management-history.md)、[014 验证](evidence/post-audit/014-member-management-history/validation.json)、[运维说明](operations.md) |
 | 常驻成员、本地查询与信号停止 | [操作说明](member-daemon.md)、[生命周期决定](adr/member-daemon-control.md) |

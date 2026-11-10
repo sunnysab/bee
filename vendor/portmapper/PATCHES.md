@@ -450,3 +450,11 @@ unshare --user --map-root-user --net sh -c \
   igd-next 是否已把 `AddAnyPortMapping` 的 725 翻译成 `OnlyPermanentLeasesSupported`（本补丁两种写法都认）。
 - 宿主未接线：`apps/mesh-lab` 仍以 `Client::new_bound(Config::default(), …)` 创建客户端，因此这个开关
   目前只存在于库层；在真实 RouterOS 部署上打开它是宿主的显式决定，本轮未改宿主。
+
+## 增量：bound 本地任务退出完成（035）
+
+按用户批准的API v2新增`Client::shutdown_and_wait(&self) -> Result<(), BindingError>`，旧`shutdown`方法体逐字不变。新方法在主slot跨await保留owner，join后close／wait同一tracker；空handle重入继续wait，历史`Err`在受管child future及未领取output析构后原样返回，不改成`Ok`。复用已有`tokio-util`的`rt`能力，无新依赖；unbound tracker为`None`，调用返回`NotBound`。create／renew／probe及listener初建、重建在spawn前登记，私有Task wrapper中output value先于token析构，不新增supervisor。
+
+父已执行新增14项无socket软件测试及SDK／workspace回归；计数、宿主原失败、Feature／Clippy／fmt与fresh candidate3源码审查范围见[035证据](../../docs/evidence/post-audit/035-portmapper-owned-shutdown/README.md)，新提交CI尚待实际核验。真实create／renew／probe使用内存Factory，listener仅验证真实spawn helper两次，不证明kernel重建。
+
+新API无硬退出期限，caller须持续驱动等待future及runtime；不等于逐child join，不证明远端删除、外部Client／Factory或Node主socket释放。Node／正式run／Discovery接线、配置、总预算、Native及A／B复验仍未获批准，整体目标与历史Gate不因本增量关闭。设计见[本地退出决定](../../docs/adr/portmapper-owned-shutdown.md)。

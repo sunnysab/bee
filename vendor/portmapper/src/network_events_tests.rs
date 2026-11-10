@@ -608,7 +608,7 @@ async fn a_real_loopback_subscription_is_joined_on_stop() {
         valid: false,
     });
     let listener =
-        start(Arc::new(bound), tx, Arc::new(AtomicU8::new(ACTIVE))).expect("kernel event fd");
+        start(Arc::new(bound), tx, Arc::new(AtomicU8::new(ACTIVE)), None).expect("kernel event fd");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !rx.borrow().valid {
             tokio::task::yield_now().await;

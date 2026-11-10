@@ -63,6 +63,7 @@
 - SIGTERM：原member/guest入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务join或远端资源释放。member-daemon/member-daemon-native已处理SIGINT/SIGTERM并进入收尾，具体边界见[常驻成员](member-daemon.md)。
 - SIGKILL：不可捕获，必然跳过全部收尾。
 - 正常退出按各模块执行本地停止与释放尝试；存储系统调用依赖内核返回，不承诺SDK整体有硬退出上限。daemon还显式等待管理writer关闭，不能把所有入口的`stopped`、返回或future取消统一解释为所有worker已退出。也不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约；只有经授权的独立网关状态核验才能确认远端结果。
+- bound SDK 新增 `Client::shutdown_and_wait(&self) -> Result<(), BindingError>`，旧 `shutdown` 方法体逐字保留。新方法持有主任务 owner 等待 join，再等待同一 tracker 中已登记的子任务 future 及未领取结果完成析构；空 handle 重入仍继续等待，历史 `Err` 不改成 `Ok`。它没有硬退出期限，调用方必须持续驱动等待 future 和 runtime；unbound 返回 `NotBound`。返回不证明远端删除、外部 Client/Factory 或 Node 主 socket 已释放，也不等于逐个 child join。该 API 尚未接入 Node、正式 run 或 Discovery，详见[设计决定](adr/portmapper-owned-shutdown.md)与[035 实施证据](evidence/post-audit/035-portmapper-owned-shutdown/README.md)。
 - 前台进程异常退出后，先确认进程已消失再动状态目录，避免与残留进程的文件锁冲突。
 
 ## 7. 复验与恢复步骤
@@ -80,7 +81,7 @@
 
 - [006历史受控离线演练](evidence/post-audit/006-offline-recovery/validation.json)已在其固定源码上完成：[执行方式](recovery-drill.md)使用正式 `member` 进程正常停止后备份整套状态，通过 mount namespace 保持绝对路径，在副本上验证完整加载、精确损坏/缺失拒绝、manifest 混用拦截和旧快照不得据 ready 入网。原件及快照摘要与 inode/mtime/ctime 不变。这不实现损坏数据修复，不证明安全重新入网；首次 queued/committed 协调失败保留，结果以对应证据为准。
 - 后续[028](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)补充发布与签发错误，[030](evidence/post-audit/030-member-rejoin-owned-state/README.md)核验真实完整旧树不变及无资源继承，均为普通测试，不是S0副本恢复。[029](evidence/post-audit/029-recovery-msq2-manifest/README.md)修正协调器前置判断后，[032](evidence/post-audit/032-current-offline-recovery/README.md)在32532c2a以新fixture实际执行原八case，承担原M6 Definition恢复／新Instance及TUN回收验证。[034 B v1](evidence/post-audit/034-owned-rejoin-recovery/README.md)另在501e447b完成四case的loopback隔离副本与新身份联合执行，父监督／协调器exit0、46.272秒，无超时或强杀；旧原件及两快照共27文件、11份不可变证据摘要相等，36个已知owned PID读回时不存在。mixed仅由manifest阻止old Node，不是产品自动检测；fresh worker仍完整运行。执行后独审已给出`ACCEPT_EXECUTION_RECORD_SCOPE`、无blocking／important，A+B在可信独立current治理方未整套回滚／分叉前提下覆盖限定safe-recovery-rejoin合同，该任务按此合同完成，父任务工具确认整体3/8。A／B各自绑定原执行pins，不改写A来源；两次许可均已消费，[协调器说明](rejoin-recovery.md)不授予复验许可。
-- B只验证可信独立current治理方未整套回滚／分叉前提下的联合合同，`safe_rejoin_proven`与`global_freshness_proven`仍false；没有本轮新DATA、Native、物理三网络或穷尽FD／内核资源审计。SDK owned shutdown仅方案／原语验证，总预算、API、配置和正式接线未获实施批准，不因B结果推进。
+- B只验证可信独立current治理方未整套回滚／分叉前提下的联合合同，`safe_rejoin_proven`与`global_freshness_proven`仍false；没有本轮新DATA、Native、物理三网络或穷尽FD／内核资源审计。SDK owned shutdown已按另批API v2完成窄实施与软件验证，见[035](evidence/post-audit/035-portmapper-owned-shutdown/README.md)；Node／正式run／Discovery接线、配置、总预算与Native仍未获实施批准，不因B或该API交付推进。
 - 没有生产验证：没有多物理机、长期运行或真实网关生命周期证据；M5 恢复专项仍有未定位的失败，承接范围见 [审计后跟进](audit/FOLLOWUP.md)。
 - 容量数字来自代码常量，未做极限压力测量；admission 内存估算不等于 RSS 上限，需要实测。
 - 不涉及凭据、密钥文件内容的查看或导出，也不建议改动宿主网络配置；这些不属于本文件的运维范围。

@@ -698,13 +698,14 @@ fn upnp_renew_takes_no_new_port_when_ownership_is_unknown() {
 
 /// A request task the teardown cannot end must never be reported as a clean stop.
 ///
-/// Aborting a blocking task is a no-op, which models a request task that outlives the service's
-/// teardown budget and holds its socket until it really ends. Reporting success while such a task
-/// is still alive breaks the contract that `Ok` means every request socket was dropped.
+/// Aborting a task cannot interrupt a synchronous blocking poll, which models a request task that
+/// outlives the service's teardown budget and holds its socket until it really ends. Reporting
+/// success while such a task is still alive breaks the contract that `Ok` means every request
+/// socket was dropped.
 ///
 /// Every blocking wait below is bounded and the request task is released on drop, so a failed
 /// assertion fails the test instead of hanging it in the runtime drop.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
     /// Signals that the request task, and with it its socket, is gone.
     struct DropSignal(std::sync::mpsc::Sender<()>);
@@ -751,6 +752,7 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
     let snapshot = service.snapshot_tx.clone();
     let metrics = service.metrics.clone();
     let active = service.active.clone();
+    let tasks = service.tasks.clone();
 
     let (entered, entering) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
@@ -759,14 +761,18 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
     // Held for the whole test, so a panicking assertion still lets the blocking task end.
     let release = ReleaseOnDrop(release);
     service.probing_task = Some((
-        tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            entered.send(()).expect("the test waits for the task");
-            blocked
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the test releases the task");
-            Probe::empty()
-        })),
+        task::spawn(
+            async move {
+                // A non-yielding poll remains alive after abort, just like the old blocking task.
+                let _guard = guard;
+                entered.send(()).expect("the test waits for the task");
+                blocked
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the test releases the task");
+                Probe::empty()
+            },
+            service.tasks.as_ref(),
+        ),
         Vec::new(),
     ));
 
@@ -781,6 +787,7 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
         service: std::sync::Arc::new(ServiceHandle {
             _abort_on_drop: None,
             join: tokio::sync::Mutex::new(Some(join)),
+            tasks,
             shutdown_failed: Default::default(),
             stop: Some(stop),
             control: Some(control),

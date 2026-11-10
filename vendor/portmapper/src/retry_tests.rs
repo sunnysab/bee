@@ -705,7 +705,7 @@ async fn unbound_recovery_empty_probe_schedules_backoff_and_port_change_cancels_
 
     let (tx, rx) = oneshot::channel();
     service.probing_task = Some((
-        AbortOnDropHandle::new(tokio::spawn(std::future::pending::<Probe>())),
+        task::spawn(std::future::pending::<Probe>(), service.tasks.as_ref()),
         vec![tx],
     ));
     service.update_local_port(None).await;

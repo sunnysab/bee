@@ -15,7 +15,7 @@ use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{Instrument, debug, info_span, trace};
 
 mod binding;
@@ -111,9 +111,12 @@ pub struct MappingSnapshot {
 mod mapping;
 mod metrics;
 mod nat_pmp;
+#[cfg(test)]
+mod owned_shutdown_tests;
 mod pcp;
 #[cfg(test)]
 mod retry_tests;
+mod task;
 mod upnp;
 #[cfg(test)]
 mod upnp_tests;
@@ -323,6 +326,8 @@ struct ServiceHandle {
     /// that is still being torn down for a stopped one.
     #[debug(skip)]
     join: Mutex<Option<JoinHandle<()>>>,
+    /// Bound service work, including outputs not yet transferred to the service.
+    tasks: Option<TaskTracker>,
     /// Remember a failed teardown so later callers cannot report it as a clean stop.
     shutdown_failed: std::sync::atomic::AtomicBool,
     /// Monotonic stop flag of a bound client, [`None`] for the default route.
@@ -396,6 +401,7 @@ impl Client {
             service: Arc::new(ServiceHandle {
                 _abort_on_drop: Some(handle),
                 join: Mutex::new(None),
+                tasks: None,
                 shutdown_failed: Default::default(),
                 stop: None,
                 control: None,
@@ -470,11 +476,13 @@ impl Client {
                 service.bound.as_ref().expect("bound client").clone(),
                 service.binding_tx.clone(),
                 service.active.clone(),
+                service.tasks.as_ref(),
             )
             .map_err(|_| e!(BindingError::NetworkEvents))?,
         );
         service.network_managed = true;
         let active = service.active.clone();
+        let tasks = service.tasks.clone();
         let handle = tokio::spawn(
             async move { service.run().await }.instrument(info_span!("portmapper.service.bound")),
         );
@@ -489,6 +497,7 @@ impl Client {
             service: Arc::new(ServiceHandle {
                 _abort_on_drop: None,
                 join: Mutex::new(Some(handle)),
+                tasks,
                 shutdown_failed: Default::default(),
                 stop: Some(stop),
                 control: Some(control),
@@ -663,6 +672,50 @@ impl Client {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 Err(e!(BindingError::ShutdownTimeout))
             }
+        }
+    }
+
+    /// Stops a bound service and waits for its locally owned work to be destroyed.
+    ///
+    /// Unlike [`Client::shutdown`], this has no deadline and does not abort the service. The
+    /// caller must keep driving the Tokio runtime; waiting may take indefinitely. Cancelling this
+    /// future leaves ownership with the shared client, so another call can continue waiting.
+    ///
+    /// Both success and a remembered shutdown error are returned only after the service task has
+    /// been joined and its tracked futures and unclaimed outputs have been destroyed. This is not
+    /// a join of each child task, proof of remote mapping deletion, or a guarantee that external
+    /// clients, I/O factories, or their main sockets have been released.
+    pub async fn shutdown_and_wait(&self) -> Result<(), BindingError> {
+        let Some(stop) = self.service.stop.as_ref() else {
+            return Err(e!(BindingError::NotBound));
+        };
+        self.service.active.store(STOPPED, Ordering::Release);
+        stop.send_replace(true);
+
+        // Keep both the handle and the shared owner intact if this wait is cancelled.
+        let mut join = self.service.join.lock().await;
+        if let Some(handle) = join.as_mut() {
+            if let Err(err) = handle.await {
+                debug!("the port mapping service ended with {err}");
+                self.service
+                    .shutdown_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            join.take();
+        }
+        // Even a caller finding an empty handle slot must finish a previously cancelled wait.
+        if let Some(tasks) = self.service.tasks.as_ref() {
+            tasks.close();
+            tasks.wait().await;
+        }
+        if self
+            .service
+            .shutdown_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Err(e!(BindingError::ShutdownTimeout))
+        } else {
+            Ok(())
         }
     }
 
@@ -910,6 +963,8 @@ pub struct Service {
     config: Config,
     /// Trusted egress of a bound client. It never changes while the client exists.
     bound: Option<Arc<GatewayBinding>>,
+    /// Allocated only for bound services and shared with their client owner.
+    tasks: Option<TaskTracker>,
     io_factory: Option<Arc<dyn igd_next::aio::controlled::Factory>>,
     /// Local port to map.
     local_port: Option<NonZeroU16>,
@@ -941,7 +996,7 @@ pub struct Service {
     ///
     /// This task will be cancelled if a request to set the local port arrives before it's
     /// finished.
-    mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
+    mapping_task: Option<task::Task<Result<mapping::Mapping, mapping::Error>>>,
     mapping_pending: Option<nat_pmp::Pending>,
     /// Local port the in-flight mapping task was started for.
     mapping_task_port: Option<NonZeroU16>,
@@ -955,7 +1010,7 @@ pub struct Service {
     ///
     /// Requests for a probe that arrive while this task is still in progress will receive the same
     /// result.
-    probing_task: Option<(AbortOnDropHandle<Probe>, Vec<oneshot::Sender<ProbeResult>>)>,
+    probing_task: Option<(task::Task<Probe>, Vec<oneshot::Sender<ProbeResult>>)>,
     /// Description registered with UPnP.
     #[debug(skip)]
     description: String,
@@ -1012,9 +1067,11 @@ impl Service {
         } else {
             upnp::PORT_MAPPING_DESCRIPTION.to_string()
         };
+        let tasks = bound.as_ref().map(|_| TaskTracker::new());
         let service = Service {
             config,
             bound,
+            tasks,
             io_factory: None,
             local_port: None,
             rx,
@@ -1553,7 +1610,7 @@ impl Service {
         let pending = Arc::new(std::sync::Mutex::new(None));
         self.mapping_pending = Some(pending.clone());
         self.mapping_task_kind = Some(MappingTaskKind::Renew);
-        self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
+        self.mapping_task = Some(task::spawn(
             async move {
                 tokio::time::timeout(
                     OPERATION_TIMEOUT,
@@ -1563,7 +1620,8 @@ impl Service {
                 .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
             }
             .instrument(info_span!("portmap.renew")),
-        )));
+            self.tasks.as_ref(),
+        ));
     }
 
     async fn handle_msg(&mut self, msg: Message) {
@@ -1628,7 +1686,12 @@ impl Service {
                     activation_allowed = false;
                 } else {
                     let binding = self.bound.as_ref().expect("managed bound service").clone();
-                    match network::start(binding, self.binding_tx.clone(), self.active.clone()) {
+                    match network::start(
+                        binding,
+                        self.binding_tx.clone(),
+                        self.active.clone(),
+                        self.tasks.as_ref(),
+                    ) {
                         Ok(listener) => self.listener = Some(listener),
                         Err(_) => {
                             self.binding_tx.send_modify(|state| {
@@ -1767,7 +1830,7 @@ impl Service {
         let pending = Arc::new(std::sync::Mutex::new(None));
         self.mapping_pending = Some(pending.clone());
         self.mapping_task_kind = Some(MappingTaskKind::Create);
-        self.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(
+        self.mapping_task = Some(task::spawn(
             async move {
                 let mapping = async {
                     match strategy {
@@ -1823,7 +1886,8 @@ impl Service {
                     .unwrap_or_else(|_| Err(e!(mapping::Error::Timeout)))
             }
             .instrument(info_span!("portmap.mapping")),
-        )));
+            self.tasks.as_ref(),
+        ));
     }
 
     /// Handles a probe request.
@@ -1869,7 +1933,7 @@ impl Service {
                     let guard = self.request_guard();
                     self.probe_task_revision = self.binding_revision;
                     self.probe_task_port = self.local_port;
-                    let handle = tokio::spawn(
+                    let handle = task::spawn(
                         async move {
                             Probe::from_output(
                                 config,
@@ -1883,9 +1947,10 @@ impl Service {
                             .await
                         }
                         .instrument(info_span!("portmapper.probe")),
+                        self.tasks.as_ref(),
                     );
                     let receivers = vec![result_tx];
-                    self.probing_task = Some((AbortOnDropHandle::new(handle), receivers));
+                    self.probing_task = Some((handle, receivers));
                 }
             }
         }
@@ -2083,10 +2148,11 @@ mod accepted_mapping_metrics_tests {
             service.shutdown().await;
         }
         let mut service = fixture(Ipv4Addr::new(127, 0, 1, 21), Ipv4Addr::new(127, 0, 1, 22));
-        let task = tokio::spawn(std::future::pending::<
-            Result<mapping::Mapping, mapping::Error>,
-        >());
-        task.abort();
+        let task = task::spawn(
+            std::future::pending::<Result<mapping::Mapping, mapping::Error>>(),
+            service.tasks.as_ref(),
+        );
+        task.abort_handle().abort();
         service.mapping_task_port = service.local_port;
         service.mapping_task_kind = Some(MappingTaskKind::Renew);
         service.on_mapping_result(task.await).await;
