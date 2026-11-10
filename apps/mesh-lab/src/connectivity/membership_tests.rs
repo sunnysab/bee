@@ -253,6 +253,37 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     assert!(renewed.current_at(renewed.sampled));
     assert!(renewed.m8_deadline.unwrap() > snapshot.m8_deadline.unwrap());
     assert!(renewed.current_at(renewed.sampled + Duration::from_secs(3)));
+
+    // A signed ticket renewal can extend its own ceiling, never the unchanged M8 head's ceiling.
+    let old_ticket = node.enrollment.as_ref().unwrap().own.clone();
+    let mut claims = old_ticket.claims.clone();
+    claims.revision += 1;
+    claims.expires += 60;
+    let ticket = Ticket::sign(claims, &authority)?;
+    assert!(node.admit_member_ticket(ticket.clone(), WALL + 3, 3000)?);
+    let ticket_renewed = node.native_member_fence(3000, WALL + 3)?;
+    assert_eq!(ticket_renewed.revision, 2);
+    assert!(ticket_renewed.deadline > renewed.deadline);
+    assert_eq!(ticket_renewed.m8_head, renewed.m8_head);
+    assert!(ticket_renewed.m8_deadline.unwrap() <= renewed.m8_deadline.unwrap());
+    assert!(!ticket_renewed.current_at(renewed.m8_deadline.unwrap()));
+    assert!(matches!(
+        node.admit_member_ticket(old_ticket, WALL + 3, 3000),
+        Err(Error::Invalid("STALE_REVISION"))
+    ));
+    let state = node.enrollment.as_ref().unwrap();
+    assert_eq!(state.own, ticket);
+    assert_eq!(state.members.ticket(&node.id()), Some(&ticket));
+    let retained = node.native_member_anchor.lock().unwrap().fence.unwrap();
+    assert_eq!(retained.revision, ticket_renewed.revision);
+    assert_eq!(retained.deadline, ticket_renewed.deadline);
+    assert_eq!(retained.m8_head, ticket_renewed.m8_head);
+    assert_eq!(retained.m8_deadline, ticket_renewed.m8_deadline);
+    let after_stale = node.native_member_fence(3000, WALL + 3)?;
+    assert_eq!(after_stale.revision, ticket_renewed.revision);
+    assert!(after_stale.deadline <= ticket_renewed.deadline);
+    assert!(after_stale.m8_deadline.unwrap() <= ticket_renewed.m8_deadline.unwrap());
+
     let guard = node.native_member_anchor.lock().unwrap();
     assert!(node.native_member_fence(3000, WALL + 3).is_err());
     drop(guard);
