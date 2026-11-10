@@ -4427,7 +4427,22 @@ mod wait_tests {
             epoch: 1,
             external,
         };
+        for _ in 0..CONTROL_QUEUE {
+            assert!(discovery.control.try_send(Command::Cycle).is_ok());
+        }
+        let next_id = discovery.test_next_id;
+        assert!(matches!(
+            discovery.test_tracked_cycle(),
+            Err(Error::Invalid("DISCOVERY_QUEUE_FULL"))
+        ));
+        assert_eq!(discovery.test_next_id, next_id);
+        assert_eq!(discovery.test_pending, None);
+        for _ in 0..CONTROL_QUEUE {
+            assert!(matches!(worker.control.try_recv(), Ok(Command::Cycle)));
+        }
         let handle = discovery.test_tracked_cycle().expect("queued");
+        assert_eq!(discovery.test_next_id, next_id + 1);
+        assert_eq!(discovery.test_pending, Some(handle.id));
         assert!(!discovery.test_cancel_cycle(handle.clone()));
         assert!(matches!(worker.wait(1), Woke::Timeout));
         worker.finish_test_cycle();

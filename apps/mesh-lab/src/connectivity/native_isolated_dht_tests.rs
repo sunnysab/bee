@@ -1729,6 +1729,15 @@ fn owned_native_chain_replay_rejected() -> Result<()> {
     chain_body(ChainMode::ReplayRejected)
 }
 
+/// A new Authority-signed local ticket retires the real Mapping owner and queued announcement.
+/// This covers Mapping, M8 and the fixture DHT only, not peer authentication or DATA.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_ticket_revision() -> Result<()> {
+    chain_body(ChainMode::TicketRevision)
+}
+
 /// Negative matrix, interface: a socket the permit does not declare must be refused even though it
 /// sits in the same fixture namespace.
 #[cfg(feature = "connectivity-mapping")]
@@ -1758,6 +1767,7 @@ enum ChainMode {
     MemberRemoved,
     MemberExpired,
     ReplayRejected,
+    TicketRevision,
     ForeignInterface,
     RevokeCapability,
 }
@@ -2044,6 +2054,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut replay_record: Option<String> = None;
     let mut revoke_record: Option<(String, u64, u64)> = None;
     let mut interface_record: Option<String> = None;
+    let mut ticket_record = None;
     let probe_permit = permit.clone();
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
@@ -2296,6 +2307,238 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         }
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
+        }
+        if mode == ChainMode::TicketRevision {
+            use crate::connectivity::discovery::{TestAnnounceOutcome, TestCycleHandle};
+
+            // Keep non-owning readers of the actual published fact, never synthetic approval.
+            let old_owner = node
+                .port_mapping
+                .as_ref()
+                .and_then(|state| state.announcement_owner())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_OWNER"))?;
+            let old_approval = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_approval())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_APPROVAL"))?;
+            let old_observation = node
+                .port_mapping_observation()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_OBSERVATION"))?;
+            let generation_before = node.port_mapping_serial;
+            if !old_owner.current()
+                || old_observation.generation != generation_before
+                || old_approval.external != old_observation.external
+            {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_FACT"));
+            }
+            let head_before = node
+                .management_state()
+                .map(|state| state.head())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            let old_ticket = {
+                let state = node
+                    .enrollment
+                    .as_ref()
+                    .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_ENROLLMENT"))?;
+                if state.members.ticket(&local) != Some(&state.own) {
+                    return Err(Error::Invalid("NATIVE_CHAIN_TICKET_MEMBER"));
+                }
+                state.own.clone()
+            };
+            let revision_before = old_ticket.claims.revision;
+            if revision_before != 1 {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_REVISION"));
+            }
+            // Same subject, rights and term: only the signed revision changes.
+            let mut claims = old_ticket.claims.clone();
+            claims.revision = 2;
+            let replacement = Ticket::sign(claims, &authority)?;
+            let announces_before = announces.load(Ordering::Relaxed);
+            let now = started.elapsed().as_millis() as u64;
+            let changed = node.admit_member_ticket(replacement.clone(), wall, now)?;
+            let revision_after = {
+                let state = node
+                    .enrollment
+                    .as_ref()
+                    .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_ENROLLMENT"))?;
+                if !changed
+                    || state.own != replacement
+                    || state.members.ticket(&local) != Some(&replacement)
+                {
+                    return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_ACCEPTED"));
+                }
+                state.own.claims.revision
+            };
+            // These reads precede every later Node poll: admission itself must withdraw the fact.
+            let mapping_withdrawn = node.port_mapping_observation().is_none();
+            let owner_current = old_owner.current();
+            let approval_gone = node
+                .discovery
+                .as_ref()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                .test_approval()
+                .is_none();
+            let generation_after = node.port_mapping_serial;
+            let generation_advanced = generation_after > generation_before;
+            let head_after = node
+                .management_state()
+                .map(|state| state.head())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            if !mapping_withdrawn
+                || owner_current
+                || !approval_gone
+                || !generation_advanced
+                || head_after != head_before
+            {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_WITHDRAWN"));
+            }
+            let code = match node.admit_member_ticket(old_ticket, wall, now) {
+                Err(Error::Invalid(code @ "STALE_REVISION")) => code,
+                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_CODE")),
+                Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_ACCEPTED")),
+            };
+            if node.enrollment.as_ref().is_none_or(|state| {
+                state.own != replacement || state.members.ticket(&local) != Some(&replacement)
+            }) || node.management_state().map(|state| state.head()) != Some(head_after)
+                || node.port_mapping_serial != generation_after
+                || node.port_mapping_observation().is_some()
+                || old_owner.current()
+                || node
+                    .discovery
+                    .as_ref()
+                    .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                    .test_approval()
+                    .is_some()
+            {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_MUTATED"));
+            }
+            // Poll until the new generation is stable, then request one independently identified
+            // cycle with no approval. A valid new ticket may still permit ordinary lookups.
+            let outcome = runtime.block_on(async {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                    let mut stable_generation = None;
+                    let mut handle: Option<TestCycleHandle> = None;
+                    loop {
+                        if Instant::now() >= deadline {
+                            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_CYCLE_TIMEOUT"));
+                        }
+                        node.poll(wall, started.elapsed().as_millis() as u64)?;
+                        if node.port_mapping_observation().is_some()
+                            || old_owner.current()
+                            || node
+                                .discovery
+                                .as_ref()
+                                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                                .test_approval()
+                                .is_some()
+                        {
+                            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_REVIVED"));
+                        }
+                        if let Some(handle) = handle.as_ref() {
+                            // The old approval is only the API comparison argument; this handle
+                            // was captured without approval and is cloned until a result exists.
+                            if let Some(outcome) = node
+                                .discovery
+                                .as_mut()
+                                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                                .test_announce_result(handle.clone(), old_approval)
+                            {
+                                if Instant::now() >= deadline {
+                                    return Err(Error::Invalid(
+                                        "NATIVE_CHAIN_TICKET_CYCLE_TIMEOUT",
+                                    ));
+                                }
+                                return Ok(outcome);
+                            }
+                        } else {
+                            let generation = node
+                                .discovery
+                                .as_ref()
+                                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                                .test_snapshot()
+                                .map(|(generation, _)| (node.port_mapping_serial, generation));
+                            if generation.is_some() && stable_generation == generation {
+                                match node
+                                    .discovery
+                                    .as_mut()
+                                    .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                                    .test_tracked_cycle()
+                                {
+                                    Ok(queued) => handle = Some(queued),
+                                    Err(Error::Invalid("DISCOVERY_QUEUE_FULL")) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            } else {
+                                stable_generation = generation;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .map_err(|_| Error::Invalid("NATIVE_CHAIN_TICKET_CYCLE_TIMEOUT"))?
+            })?;
+            let cycle = match outcome {
+                TestAnnounceOutcome::NotAttempted => "not_attempted",
+                other => {
+                    eprintln!("native_isolated_chain stage=ticket-revision cycle={other:?}");
+                    return Err(Error::Invalid("NATIVE_CHAIN_TICKET_CYCLE_OUTCOME"));
+                }
+            };
+            let mapping_withdrawn = node.port_mapping_observation().is_none();
+            let owner_current = old_owner.current();
+            let approval_gone = node
+                .discovery
+                .as_ref()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_WORKER"))?
+                .test_approval()
+                .is_none();
+            let generation_advanced = node.port_mapping_serial > generation_before;
+            let head_after = node
+                .management_state()
+                .map(|state| state.head())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            if !mapping_withdrawn
+                || owner_current
+                || !approval_gone
+                || !generation_advanced
+                || head_after != head_before
+                || node.enrollment.as_ref().is_none_or(|state| {
+                    state.own != replacement || state.members.ticket(&local) != Some(&replacement)
+                })
+            {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_FINAL_STATE"));
+            }
+            // In-flight I/O cannot be recalled. This global delta is diagnostic only; the tracked
+            // cycle's NotAttempted result is the evidence that this cycle attempted no PUT.
+            let inflight_announces = announces
+                .load(Ordering::Relaxed)
+                .saturating_sub(announces_before);
+            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+            ticket_record = Some((
+                revision_before,
+                revision_after,
+                code.to_string(),
+                mapping_withdrawn,
+                owner_current,
+                approval_gone,
+                generation_advanced,
+                head_before.0,
+                head_after.0,
+                cycle,
+                inflight_announces,
+            ));
+            summary = Some((
+                old_observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                generation_before,
+            ));
+            return Ok(());
         }
         if mode == ChainMode::ForeignInterface {
             // An address that is neither this node's listener nor any declared endpoint, inside the
@@ -3264,12 +3507,37 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     result?;
     stopped?;
     discovery_stopped?;
-    UdpSocket::bind(SocketAddr::V4(SOURCE))
-        .and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)))
-        .map_err(|_| Error::Invalid("NATIVE_CHAIN_REBIND"))?;
+    let rebound_result =
+        UdpSocket::bind(SocketAddr::V4(SOURCE)).and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)));
+    let rebound = rebound_result.is_ok();
+    rebound_result.map_err(|_| Error::Invalid("NATIVE_CHAIN_REBIND"))?;
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if let Some((
+        revision_before,
+        revision_after,
+        code,
+        mapping_withdrawn,
+        owner_current,
+        approval_gone,
+        generation_advanced,
+        head_before,
+        head_after,
+        cycle,
+        inflight_announces,
+    )) = ticket_record
+    {
+        eprintln!(
+            "native_isolated_ticket_revision revision_before={revision_before} \
+             revision_after={revision_after} code={code} mapping_withdrawn={mapping_withdrawn} \
+             owner_current={owner_current} approval_gone={approval_gone} \
+             generation_advanced={generation_advanced} head_before={head_before} \
+             head_after={head_after} cycle={cycle} inflight_announces={inflight_announces} \
+             rebound={rebound} source={SOURCE}"
+        );
+        return Ok(());
+    }
     if let Some(code) = interface_record {
         eprintln!(
             "native_isolated_chain_negative interface=foreign code={code} denied=true \

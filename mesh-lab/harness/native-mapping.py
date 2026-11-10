@@ -58,6 +58,8 @@ CASES['chain-foreign'] = ('connectivity::join_tests::native_isolated_dht_tests::
                           'owned_native_chain_foreign_interface')
 CASES['chain-revoke'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_capability_revoked')
+CASES['chain-ticket'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                         'owned_native_chain_ticket_revision')
 CASES['peer-version'] = ('connectivity::join_tests::native_peer_tests::'
                          'owned_native_peer_control_version_is_exact')
 CASES['peer-restart'] = ('connectivity::join_tests::native_peer_tests::'
@@ -74,7 +76,7 @@ CASES['peer-flip'] = ('connectivity::join_tests::native_peer_tests::'
 # legs and the dynamic-peer role, so a new chain case reuses that shape instead of widening it.
 CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
                          'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
-                         'chain-foreign', 'chain-revoke'})
+                         'chain-foreign', 'chain-revoke', 'chain-ticket'})
 # The CONTROL version case runs two permitted peers and nothing else: no mapping legs, no isolated
 # DHT targets and no public DHT. Its only role is the dynamic-peer one, which the isolated 11.0.0.x
 # interface addresses need before any socket may bind them. The restart case runs the same two
@@ -112,7 +114,15 @@ CASE_SOURCES = {'peer-perf': frozenset({'apps/mesh-lab/src/experiment.rs'}),
                     'apps/mesh-lab/src/identity.rs', 'apps/mesh-lab/src/lib.rs',
                     'apps/mesh-lab/src/management.rs', 'apps/mesh-lab/src/native.rs',
                     'apps/mesh-lab/src/native/member.rs',
-                    'crates/mesh-core/src/identity.rs'})}
+                    'crates/mesh-core/src/identity.rs'}),
+                'chain-ticket': frozenset({
+                    'apps/mesh-lab/src/enrollment.rs', 'apps/mesh-lab/src/authorization.rs',
+                    'apps/mesh-lab/src/native/member.rs', 'apps/mesh-lab/src/identity.rs',
+                    'apps/mesh-lab/src/journal.rs', 'apps/mesh-lab/src/management/store.rs',
+                    'apps/mesh-lab/src/management/mode.rs',
+                    'crates/mesh-core/src/membership.rs', 'crates/mesh-core/src/identity.rs',
+                    'vendor/portmapper/src/task.rs', 'vendor/portmapper/src/network.rs',
+                    'vendor/portmapper/src/binding.rs'})}
 # The three lifecycle cases and the one stop each of them drives.
 LIFECYCLE = frozenset({'dht-sigterm', 'dht-cancel', 'dht-timeout'})
 LIFECYCLE_STOPS = {'dht-sigterm': 'sigterm', 'dht-cancel': 'cancel', 'dht-timeout': 'timeout'}
@@ -161,6 +171,13 @@ SUMMARIES = {
     'chain': re.compile(
         r'^native_isolated_chain put=true endpoint_from_observation=true .*noise=true data=true '
         r'.*rebound=true ',
+        re.MULTILINE),
+    'chain-ticket': re.compile(
+        r'^native_isolated_ticket_revision revision_before=1 revision_after=2 '
+        r'code=STALE_REVISION mapping_withdrawn=true owner_current=false '
+        r'approval_gone=true generation_advanced=true '
+        r'head_before=([1-9][0-9]*) head_after=\1 cycle=not_attempted '
+        r'inflight_announces=(?:0|[1-9][0-9]*) rebound=true ',
         re.MULTILINE),
     # A socket the permit does not declare must be refused inside the same namespace.
     'chain-foreign': re.compile(
@@ -435,7 +452,7 @@ def source_check(manifest):
            'apps/mesh-lab/src/connectivity.rs', 'apps/mesh-lab/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
     if manifest.get('case') in CHAIN_CASES:
-        required = common | mapping | dht
+        required = common | mapping | dht | CASE_SOURCES.get(manifest.get('case'), frozenset())
     elif manifest.get('case') in PEER_CASES:
         required = common | PEER_SOURCES | CASE_SOURCES.get(manifest.get('case'), frozenset())
         if manifest.get('case') in RESTART_CASES:
@@ -1530,7 +1547,7 @@ def selfcheck():
     require(set(CASES) == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
                            'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
                            'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
-                           'chain-replay', 'chain-foreign', 'chain-revoke',
+                           'chain-replay', 'chain-foreign', 'chain-revoke', 'chain-ticket',
                            'peer-version', 'peer-restart', 'peer-perf', 'peer-flip',
                            'upnp-rx-budget'},
             'cases')
@@ -1641,7 +1658,7 @@ def selfcheck():
             'peer flip exact case')
     # The source extras are case-specific and checked against the real tree: the ladder and the flip
     # both read `experiment`, and neither widens an old case's required set.
-    require(CASE_SOURCES.keys() == {'peer-perf', 'peer-flip', 'upnp-rx-budget'}
+    require(CASE_SOURCES.keys() == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
             and CASE_SOURCES['peer-perf'] == {'apps/mesh-lab/src/experiment.rs'}
             and CASE_SOURCES['peer-flip'] == {'apps/mesh-lab/src/experiment.rs'}
             and all((ROOT / path).is_file()
@@ -1662,6 +1679,43 @@ def selfcheck():
                     accepted.replace('payload_caps=zero', 'payload_caps=full')):
         require(flip_summary.search(refused) is None,
                 'peer flip summary accepted a mismatch')
+    # A new ticket uses the existing mapping/DHT grant, never the dynamic-peer role.
+    require('chain-ticket' in CHAIN_CASES and 'chain-ticket' in ISOLATED
+            and 'chain-ticket' not in PEER_CASES and not peer_role_allowed('chain-ticket', True)
+            and CASES['chain-ticket'] == ('connectivity::join_tests::native_isolated_dht_tests::'
+                                          'owned_native_chain_ticket_revision'),
+            'ticket revision exact case and roles')
+    require(CASE_SOURCES['chain-ticket'] == {
+        'apps/mesh-lab/src/enrollment.rs', 'apps/mesh-lab/src/authorization.rs',
+        'apps/mesh-lab/src/native/member.rs', 'apps/mesh-lab/src/identity.rs',
+        'apps/mesh-lab/src/journal.rs', 'apps/mesh-lab/src/management/store.rs',
+        'apps/mesh-lab/src/management/mode.rs', 'crates/mesh-core/src/membership.rs',
+        'crates/mesh-core/src/identity.rs', 'vendor/portmapper/src/task.rs',
+        'vendor/portmapper/src/network.rs', 'vendor/portmapper/src/binding.rs'},
+        'ticket revision source extras')
+    ticket_summary = SUMMARIES['chain-ticket']
+    accepted = ('native_isolated_ticket_revision revision_before=1 revision_after=2 '
+                'code=STALE_REVISION mapping_withdrawn=true owner_current=false '
+                'approval_gone=true generation_advanced=true head_before=9 head_after=9 '
+                'cycle=not_attempted inflight_announces=3 rebound=true source=11.0.0.1:6883\n')
+    require(ticket_summary.search(accepted) is not None, 'ticket revision summary shape')
+    require(ticket_summary.search(accepted.replace('inflight_announces=3',
+                                                   'inflight_announces=0')) is not None,
+            'ticket revision must not require in-flight traffic')
+    for old, new in (('revision_after=2', 'revision_after=1'),
+                     ('code=STALE_REVISION', 'code=NOT_AUTHORIZED'),
+                     ('mapping_withdrawn=true', 'mapping_withdrawn=false'),
+                     ('owner_current=false', 'owner_current=true'),
+                     ('approval_gone=true', 'approval_gone=false'),
+                     ('generation_advanced=true', 'generation_advanced=false'),
+                     ('head_after=9', 'head_after=10'),
+                     ('cycle=not_attempted', 'cycle=stale'),
+                     ('rebound=true', 'rebound=false'),
+                     ('inflight_announces=3', 'inflight_announces=-1')):
+        require(ticket_summary.search(accepted.replace(old, new)) is None,
+                f'ticket revision summary accepted {new}')
+    require(SUMMARIES['chain'].search(accepted) is None,
+            'ticket revision summary became full DATA proof')
     # This offline check covers only the metadata: the revocation case reuses the chain grant, the
     # chain source subset and the isolated directory, and it may only ever match its own summary.
     require('chain-revoke' in ISOLATED and 'chain-revoke' in CHAIN_CASES
@@ -1978,7 +2032,7 @@ def selfcheck():
             'rx budget pre-run ruleset')
     # Its source extras are case-specific, every one is a real file, and the supervisor file is
     # required for every supervised case, so no old mapping case's required set is widened.
-    require(set(CASE_SOURCES) == {'peer-perf', 'peer-flip', 'upnp-rx-budget'}
+    require(set(CASE_SOURCES) == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
             and 'apps/mesh-lab/src/connectivity/native_mapping_tests.rs'
             not in CASE_SOURCES['upnp-rx-budget']
             and all((ROOT / path).is_file() for path in CASE_SOURCES['upnp-rx-budget']),

@@ -8,11 +8,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Check recovery harnesses without executing experiments
+      - name: Check harnesses without executing experiments
         run: |
           set -euo pipefail
           python3 -B scripts/recovery-drill.py --selfcheck
           python3 -B scripts/rejoin-recovery.py --selfcheck
+          python3 -B mesh-lab/harness/native-mapping.py --selfcheck
       - name: Test owned mapping shutdown without network I/O
         run: cargo test --manifest-path vendor/portmapper/Cargo.toml --lib --locked owned_shutdown_tests
       - run: bash scripts/check.sh
