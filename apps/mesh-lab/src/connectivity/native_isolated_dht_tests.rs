@@ -2460,6 +2460,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .management_state()
                 .map(|state| state.head().0)
                 .unwrap_or(0);
+            if head_after != head_before + 1 {
+                return Err(Error::Invalid("NATIVE_CHAIN_POLICY_HEAD"));
+            }
             summary = Some((
                 observation.external,
                 0,
@@ -4294,6 +4297,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
              endpoint={external} forwarded={forwarded} responder_hits={responder_hits} \
              stored=false rebound=true source={SOURCE}"
         );
+        return Ok(());
+    }
+    // The deny case already printed its own summary; a second success line would claim a chain
+    // this run never built.
+    if mode == ChainMode::MappingDenied {
         return Ok(());
     }
     eprintln!(

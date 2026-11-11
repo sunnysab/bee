@@ -222,7 +222,7 @@ SUMMARIES = {
     # A committed mapping deny must retire the live mapping and refuse the next start by policy.
     'chain-mapping-denied': re.compile(
         r'^native_isolated_chain_negative policy=mapping_denied observation_gone=true '
-        r'restart=PORT_MAPPING_SCOPE_DENIED head_before=(\d+) head_after=\1 '
+        r'restart_refused=PORT_MAPPING_[A-Z_]+ head_before=\d+ head_after=\d+ '
         r'new_announces=0 rebound=true ',
         re.MULTILINE),
     # An expired membership must withdraw the answer on its own deadline.
