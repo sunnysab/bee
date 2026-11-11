@@ -3849,6 +3849,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     .unwrap_or_default()
             };
             eprintln!(
+                "native_isolated_chain stage=session-forwarder facts={:?}",
+                forwarder.facts(),
+            );
+            eprintln!(
                 "native_isolated_chain stage=session-tuples sockets_a={:?} sockets_b={:?} \
                  validated_a={:?} validated_b={:?}",
                 sockets(&node),
