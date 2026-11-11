@@ -2460,6 +2460,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .management_state()
                 .map(|state| state.head().0)
                 .unwrap_or(0);
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
             eprintln!(
                 "native_isolated_chain_negative policy=mapping_denied observation_gone=true \
                  restart_refused={refused_by} head_before={head_before} \
