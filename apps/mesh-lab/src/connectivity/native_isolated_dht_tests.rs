@@ -3834,6 +3834,28 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 node.stats.drop_reasons,
                 node_b.stats.drop_reasons,
             );
+            // Which local socket and which local tuple each side holds: the same address under two
+            // socket indexes is a different validated key, so the indexes matter.
+            let sockets = |node: &Node| {
+                node.sockets
+                    .iter()
+                    .filter_map(|socket| socket.local_addr().ok())
+                    .collect::<Vec<_>>()
+            };
+            let validated = |node: &Node, other: &[u8; 32]| {
+                node.neighbors
+                    .get(other)
+                    .map(|found| found.validated.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            eprintln!(
+                "native_isolated_chain stage=session-tuples sockets_a={:?} sockets_b={:?} \
+                 validated_a={:?} validated_b={:?}",
+                sockets(&node),
+                sockets(&node_b),
+                validated(&node, &peer),
+                validated(&node_b, &local),
+            );
             return Err(Error::Invalid("NATIVE_CHAIN_SESSION"));
         };
         if node.session_epoch(peer) != Some(session) {
