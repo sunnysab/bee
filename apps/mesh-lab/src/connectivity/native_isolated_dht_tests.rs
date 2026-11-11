@@ -3797,17 +3797,31 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     .as_ref()
                     .is_some_and(|state| state.members.get(&id, wall, now).is_ok())
             };
+            // Which tuple each side holds for the dialled identity: an endpoint that never became
+            // known and one that is no longer live are different failures.
+            let link = |node: &Node, other: &[u8; 32]| {
+                let neighbor = node.neighbors.get(other);
+                (
+                    neighbor.map(|found| found.endpoints.len()).unwrap_or(0),
+                    neighbor.map(|found| found.validated.len()).unwrap_or(0),
+                    neighbor.is_some_and(|found| found.dynamic),
+                    node.routes.contains_key(other),
+                    node.hop_preferred.contains_key(other),
+                    node.sessions
+                        .keys()
+                        .filter(|(peer, _)| peer == other)
+                        .count(),
+                    node.preferred.contains_key(other),
+                )
+            };
             eprintln!(
                 "native_isolated_chain stage=session-miss local_a={} peer_a={} local_b={} \
-                 peer_b={} sessions={} neighbors={} handshakes={} view_a={} view_b={} \
+                 peer_b={} view_a={} view_b={} link_a={:?} link_b={:?} \
                  drops_a={:?} drops_b={:?}",
                 member(&node, local),
                 member(&node, peer),
                 member(&node_b, local),
                 member(&node_b, peer),
-                node_b.session_count(),
-                node_b.neighbors.len(),
-                node_b.handshakes.len(),
                 node.management_view
                     .as_ref()
                     .is_some_and(|view| view.active()),
@@ -3815,6 +3829,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     .management_view
                     .as_ref()
                     .is_some_and(|view| view.active()),
+                link(&node, &peer),
+                link(&node_b, &local),
                 node.stats.drop_reasons,
                 node_b.stats.drop_reasons,
             );
