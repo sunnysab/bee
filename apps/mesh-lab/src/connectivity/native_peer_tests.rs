@@ -2088,7 +2088,23 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     // check (endpoint, ACL, HopAuth, PathManager) still applies to the real peer.
     nodes[0].set_route(b_id, b_id)?;
     eprintln!("native_peer_restart stage=session2_pre now={now} route=direct");
-    crate::experiment::session(&mut nodes, 0, 1, now)?;
+    if let Err(error) = crate::experiment::session(&mut nodes, 0, 1, now) {
+        // One bounded, secret-free line for the re-handshake that did not complete: a side that
+        // dropped frames, a side that holds a session, and one that never saw the exchange differ.
+        eprintln!(
+            "native_peer_restart stage=session2_miss sessions={}/{} neighbours={}/{} \
+             handshakes={}/{} drops0={:?} drops1={:?}",
+            nodes[0].sessions.len(),
+            nodes[1].sessions.len(),
+            nodes[0].neighbors.len(),
+            nodes[1].neighbors.len(),
+            nodes[0].handshakes.len(),
+            nodes[1].handshakes.len(),
+            nodes[0].stats.drop_reasons,
+            nodes[1].stats.drop_reasons,
+        );
+        return Err(error);
+    }
     eprintln!(
         "native_peer_restart stage=session2_post now={now} epoch={}",
         nodes[0].session_epoch(b_id).is_some()
