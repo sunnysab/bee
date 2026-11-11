@@ -2470,6 +2470,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 0,
                 observation.generation,
             ));
+            // The isolated post-check reads the namespace default drop, so send one datagram the
+            // fixture rules must refuse; without it the case would pass without that witness.
+            let refused_target = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(refused_target));
             eprintln!(
                 "native_isolated_chain_negative policy=mapping_denied observation_gone=true \
                  restart_refused={refused_by} head_before={head_before} \
