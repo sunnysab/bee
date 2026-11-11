@@ -2088,9 +2088,22 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     // check (endpoint, ACL, HopAuth, PathManager) still applies to the real peer.
     nodes[0].set_route(b_id, b_id)?;
     eprintln!("native_peer_restart stage=session2_pre now={now} route=direct");
-    if let Err(error) = crate::experiment::session(&mut nodes, 0, 1, now) {
-        // One bounded, secret-free line for the re-handshake that did not complete: a side that
-        // dropped frames, a side that holds a session, and one that never saw the exchange differ.
+    // After an asymmetric restart the peer must re-handshake. One pump is an assumption this
+    // fixture cannot make, so wait inside a bounded window for both sides to publish the same
+    // epoch; every assertion stays, only the driver stops being single-shot.
+    let mut now = now;
+    nodes[0].begin_session(b_id, WALL + now / 1000, now)?;
+    let session_deadline = now + 2_000;
+    while now < session_deadline
+        && (nodes[0].session_epoch(b_id).is_none()
+            || nodes[0].session_epoch(b_id) != nodes[1].session_epoch(nodes[0].id()))
+    {
+        let (_, next) = rounds.poll(&mut nodes, 2)?;
+        now = next;
+    }
+    if nodes[0].session_epoch(b_id).is_none()
+        || nodes[0].session_epoch(b_id) != nodes[1].session_epoch(nodes[0].id())
+    {
         eprintln!(
             "native_peer_restart stage=session2_miss sessions={}/{} neighbours={}/{} \
              handshakes={}/{} drops0={:?} drops1={:?}",
@@ -2103,13 +2116,31 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
             nodes[0].stats.drop_reasons,
             nodes[1].stats.drop_reasons,
         );
-        return Err(error);
+        return Err(Error::Invalid("SESSION_EXPERIMENT_FAILED"));
     }
     eprintln!(
         "native_peer_restart stage=session2_post now={now} epoch={}",
         nodes[0].session_epoch(b_id).is_some()
     );
-    let route = crate::experiment::path(&mut nodes, &[0, 1], now)?;
+    let hops = vec![nodes[0].id(), nodes[1].id()];
+    let route = nodes[0].install(hops, 60, WALL + now / 1000, now)?;
+    if nodes[0].is_active(route, now) {
+        return Err(Error::Invalid("PATH_ACTIVE_BEFORE_READY"));
+    }
+    let path_deadline = now + 2_000;
+    while now < path_deadline && !nodes[0].is_active(route, now) {
+        let (_, next) = rounds.poll(&mut nodes, 2)?;
+        now = next;
+    }
+    if !nodes[0].is_active(route, now) {
+        eprintln!(
+            "native_peer_restart stage=path2_miss active={} source_paths={} ingress_labels={}",
+            nodes[0].is_active(route, now),
+            nodes[0].paths.path_count(),
+            nodes[1].paths.labels.occupied(),
+        );
+        return Err(Error::Invalid("PATH_INSTALL_FAILED"));
+    }
     eprintln!(
         "native_peer_restart stage=path2 now={now} source_paths={} ingress_labels={}",
         nodes[0].paths.path_count(),
