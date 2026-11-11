@@ -295,6 +295,292 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     Ok(())
 }
 
+#[cfg(all(unix, feature = "connectivity-mapping"))]
+#[test]
+fn ipam_materialization_stales_unapproved_cycle_at_same_m8_head() -> Result<()> {
+    use super::{TestAnnounceOutcome, TestApproval, Woke};
+    use crate::{Node, enrollment, management};
+    use mesh_core::{
+        ipam,
+        management::{
+            Action, AddMember, ClaimKind, Claims, Op, PERMANENT, PoolKind, ReserveAddress,
+            SetConnectivityPolicy, SetIpPool,
+        },
+        transport::NetScope,
+    };
+    use std::{
+        os::unix::fs::DirBuilderExt,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+        path::PathBuf,
+    };
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "bee-ipam-unapproved-cycle-{}-{:032x}",
+        std::process::id(),
+        u128::from_be_bytes(mesh_core::random::<16>()?)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    let scratch = Scratch(path);
+    const WALL: u64 = 1000;
+    let authority = Identity::generate()?;
+    let subject = Identity::generate()?;
+    let id = subject.id();
+    let ticket = Ticket::sign(
+        TicketClaims {
+            network: [7; 32],
+            subject: subject.public(),
+            revision: 1,
+            not_before: WALL,
+            expires: WALL + 120,
+            relay: true,
+            data: true,
+            revoked: false,
+        },
+        &authority,
+    )?;
+    let mut node = Node::bind_member(
+        subject,
+        enrollment::Config {
+            ticket,
+            authorities: vec![authority.public()],
+            sequence_file: scratch.0.join("sequence"),
+            legacy_mode: None,
+        },
+        &["127.0.0.1:0".parse().unwrap()],
+        NetScope::LoopbackLab,
+        crate::Limits {
+            memory_bytes: crate::Limits::default().memory_bytes + management::MEMORY_BOUND,
+            ..Default::default()
+        },
+        WALL,
+        0,
+    )?;
+    let root = Identity::generate()?;
+    let operations = [
+        Action::AddMember(AddMember {
+            node: id,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            node: id,
+            mapping_allow: false,
+            dht_allow: DhtMode::Lookup,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: [41; 16],
+            realm: [1; 16],
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 3600,
+        }),
+        Action::ReserveAddress(ReserveAddress {
+            claim: [1; 32],
+            realm: [1; 16],
+            pool: [41; 16],
+            node: id,
+            address: "10.0.0.2".parse().unwrap(),
+            kind: ClaimKind::Static,
+            generation: 1,
+            valid_until: WALL + 3600,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, action)| {
+        Op::signed(
+            &root,
+            Claims {
+                network: [7; 32],
+                epoch: 1,
+                author_seq: index as u64 + 1,
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+        node.enable_management(
+            management::Config {
+                state_file: scratch.0.join("management"),
+                governance_public: root.public(),
+                epoch: 1,
+                realm: [1; 16],
+                initialize: true,
+            },
+            Some(root),
+            WALL,
+            0,
+        )?;
+        for (index, op) in operations.into_iter().enumerate() {
+            node.submit_config(op, WALL, 0)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                node.management_tick(WALL, 0)?;
+                if node.management_ready()
+                    && node
+                        .management_state()
+                        .is_some_and(|state| state.head().0 == index as u64 + 1)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "management commit was not published"
+                );
+                std::thread::yield_now();
+            }
+        }
+        let view = node.management_view.as_ref().unwrap();
+        assert!(view.active());
+        assert!(view.state.member(&id, WALL + 2).is_some());
+        assert_eq!(view.now, 0);
+        assert_eq!(view.addresses.entries().len(), 1);
+        assert_eq!(view.addresses.entries()[0].phase, ipam::Phase::Tentative);
+        let head = view.state.head();
+        let revision = view.addresses.revision();
+        assert_eq!(head.0, 4);
+        assert_eq!(node.discovery_gate(0), Some((true, Some(DhtMode::Lookup))));
+
+        let (discovery, mut worker) = diagnostic_fixture();
+        assert!(node.native.is_none());
+        node.discovery = Some(discovery);
+        let discovery = node.discovery.as_mut().unwrap();
+        let handle = discovery.test_tracked_cycle()?;
+        assert!(handle.approval.is_none());
+        assert!(discovery.test_approval().is_none());
+        // The consume API requires this argument but does not use it for an unapproved cycle.
+        let unused_approval = TestApproval {
+            generation: handle.generation,
+            epoch: handle.epoch,
+            external: "127.0.0.1:4000".parse().unwrap(),
+        };
+        assert!(matches!(worker.wait(1), Woke::Timeout));
+        assert_eq!(worker.test_cycle_id, Some(handle.id));
+        worker.finish_test_cycle();
+        let original = lock(&discovery.test_announce)
+            .as_ref()
+            .expect("completed tracked cycle")
+            .clone();
+        assert_eq!(original.id, handle.id);
+        assert_eq!(original.outcome, TestAnnounceOutcome::NotAttempted);
+        assert!(original.approval.is_none());
+        assert_eq!(
+            discovery.test_announce_stale_reason(&handle, &original, unused_approval),
+            None
+        );
+        assert_eq!(discovery.test_pending, Some(handle.id));
+
+        let now = ipam::OBSERVE_MS;
+        let wall = WALL + 2;
+        assert_eq!(now, 2000);
+        // Completions precede resources, so this tick cannot accept the write it enqueues.
+        node.management_tick(wall, now)?;
+        let view = node.management_view.as_ref().unwrap();
+        assert!(
+            view.state.head() == head,
+            "IPAM must not change the M8 head"
+        );
+        assert!(!view.active());
+        assert!(!view.ready.load(Ordering::Acquire));
+        assert!(!node.management_ready());
+        assert_eq!(view.addresses.revision(), revision);
+        assert_eq!(
+            node.discovery_gate(now),
+            Some((false, Some(DhtMode::Lookup)))
+        );
+        let discovery = node.discovery.as_ref().unwrap();
+        assert_eq!(
+            discovery.generation.load(Ordering::Acquire),
+            handle.generation
+        );
+        assert_eq!(
+            discovery.test_announce_stale_reason(&handle, &original, unused_approval),
+            None
+        );
+
+        node.discovery_tick(wall, now)?;
+        let discovery = node.discovery.as_mut().unwrap();
+        assert_eq!(
+            discovery.generation.load(Ordering::Acquire),
+            handle.generation + 1
+        );
+        assert!(!discovery.allowed.load(Ordering::Acquire));
+        assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), handle.epoch);
+        let raw = lock(&discovery.test_announce)
+            .as_ref()
+            .expect("retained tracked cycle")
+            .clone();
+        assert_eq!(raw.id, original.id);
+        assert_eq!(raw.outcome, original.outcome);
+        assert!(raw.approval.is_none());
+        assert!(discovery.test_approval().is_none());
+        assert_eq!(
+            discovery.test_announce_stale_reason(&handle, &raw, unused_approval),
+            Some("generation_changed")
+        );
+        assert_eq!(
+            discovery.test_announce_result(handle, unused_approval),
+            Some(TestAnnounceOutcome::Stale)
+        );
+        assert_eq!(discovery.test_pending, None);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            node.management_tick(wall, now)?;
+            if node.management_ready() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "IPAM commit was not published");
+            std::thread::yield_now();
+        }
+        let view = node.management_view.as_ref().unwrap();
+        assert!(view.active());
+        assert!(
+            view.state.head() == head,
+            "IPAM must not change the M8 head"
+        );
+        assert_eq!(view.now, now);
+        assert!(view.addresses.revision() > revision);
+        assert_eq!(view.addresses.entries().len(), 1);
+        assert_eq!(view.addresses.entries()[0].phase, ipam::Phase::Active);
+        assert_eq!(
+            view.address_for(id, false, wall),
+            Some("10.0.0.2".parse().unwrap())
+        );
+        assert_eq!(
+            node.discovery_gate(now),
+            Some((true, Some(DhtMode::Lookup)))
+        );
+        Ok(())
+    }));
+    let _cleanup = node.stop_discovery();
+    let shutdown = crate::runtime::handle().block_on(node.shutdown_management());
+    match result {
+        Ok(result) => {
+            result?;
+            shutdown?;
+            Ok(())
+        }
+        Err(payload) => {
+            let _ = shutdown;
+            resume_unwind(payload)
+        }
+    }
+}
+
 #[test]
 fn native_participation_refuses_expired_ticket_despite_live_m8_policy() -> Result<()> {
     let (_, subject, members, _) = member()?;
