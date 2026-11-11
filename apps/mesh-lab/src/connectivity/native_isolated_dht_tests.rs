@@ -2450,6 +2450,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let retry_deadline = Instant::now() + Duration::from_secs(5);
             let retry_deadline = std::cmp::min(deadline, retry_deadline);
             let mut refused_by = None;
+            let mut last_code = "none";
             while Instant::now() < retry_deadline {
                 match node.enable_port_mapping(binding.clone(), runtime.handle()) {
                     Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
@@ -2457,14 +2458,28 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         refused_by = Some("PORT_MAPPING_SCOPE_DENIED");
                         break;
                     }
-                    Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING")) => {
+                    Err(Error::Invalid(code)) if code == "PORT_MAPPING_CLEANUP_PENDING" => {
+                        last_code = "PORT_MAPPING_CLEANUP_PENDING";
+                        // The retired owner finishes on the runtime, so drive it; a plain sleep
+                        // would never let its cleanup run and the retry would only time out.
+                        runtime.block_on(async {
+                            tokio::time::sleep(Duration::from_millis(10)).await
+                        });
                         node.poll(wall, started.elapsed().as_millis() as u64)?;
-                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(Error::Invalid(code)) => {
+                        last_code = code;
+                        return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE"));
                     }
                     Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
                 }
             }
             if refused_by.is_none() {
+                eprintln!(
+                    "native_isolated_chain stage=policy-retry-timeout last_code={last_code} \
+                     head={:?}",
+                    node.management_state().map(|state| state.head().0)
+                );
                 return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RETRY_TIMEOUT"));
             }
             let head_after = node
