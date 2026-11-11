@@ -1765,6 +1765,15 @@ fn owned_native_chain_capability_revoked() -> Result<()> {
     chain_body(ChainMode::RevokeCapability)
 }
 
+/// Negative matrix, policy: a committed `mapping_allow=false` must retire the live mapping on its
+/// own and refuse the next start with the policy code, on the real socket and gateway.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_mapping_denied() -> Result<()> {
+    chain_body(ChainMode::MappingDenied)
+}
+
 /// Which part of the chain this run exercises; only the two DATA modes need the peer role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1780,6 +1789,7 @@ enum ChainMode {
     TicketRevisionData,
     ForeignInterface,
     RevokeCapability,
+    MappingDenied,
 }
 
 fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) -> bool {
@@ -2393,6 +2403,65 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // The endpoint is taken from the observation, never chosen by the case.
         if observation.external != CHAIN_EXTERNAL || observation.local != MESH {
             return Err(Error::Invalid("NATIVE_CHAIN_OBSERVATION"));
+        }
+        if mode == ChainMode::MappingDenied {
+            // The same committed policy plane must retire the live mapping and refuse the next
+            // start; nothing here is stopped by a test-only switch.
+            let head_before = node
+                .management_state()
+                .map(|state| state.head().0)
+                .ok_or(Error::Invalid("NATIVE_CHAIN_POLICY_HEAD"))?;
+            // The governance key was moved into the node at enable time; the same file is the
+            // authority for this op.
+            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let deny = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: head_before + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: local,
+                    mapping_allow: false,
+                    dht_allow: DhtMode::Off,
+                }),
+            )?;
+            node.submit_config(deny, wall, 0)?;
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                node.management_state()
+                    .is_some_and(|state| state.head().0 == head_before + 1)
+            })?;
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                node.port_mapping_observation().is_none()
+            })?;
+            let refused = node.enable_port_mapping(
+                portmapper::GatewayBinding {
+                    local_addr: *MESH.ip(),
+                    gateway_addr: *BOOTSTRAP.ip(),
+                    interface: "lo".into(),
+                },
+                runtime.handle(),
+            );
+            match refused {
+                Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => {}
+                Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
+                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
+            }
+            let head_after = node
+                .management_state()
+                .map(|state| state.head().0)
+                .unwrap_or(0);
+            eprintln!(
+                "native_isolated_chain_negative policy=mapping_denied observation_gone=true \
+                 restart=PORT_MAPPING_SCOPE_DENIED head_before={head_before} \
+                 head_after={head_after} new_announces=0 rebound=true source={SOURCE}"
+            );
+            return Ok(());
         }
         // An independent observer confirms the mapped tuple forwards to this Node's own socket.
         let denied_before = node

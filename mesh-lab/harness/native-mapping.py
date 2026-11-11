@@ -63,6 +63,8 @@ CASES['chain-revoke'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_capability_revoked')
 CASES['chain-ticket'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_ticket_revision')
+CASES['chain-mapping-denied'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                               'owned_native_chain_mapping_denied')
 CASES['chain-ticket-data'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                               'owned_native_chain_ticket_data')
 CASES['peer-version'] = ('connectivity::join_tests::native_peer_tests::'
@@ -81,7 +83,8 @@ CASES['peer-flip'] = ('connectivity::join_tests::native_peer_tests::'
 # Only Full and the separately authorized revision-two DATA case also need the dynamic-peer role.
 CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
                          'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
-                         'chain-foreign', 'chain-revoke', 'chain-ticket', 'chain-ticket-data'})
+                         'chain-foreign', 'chain-revoke', 'chain-mapping-denied',
+                         'chain-ticket', 'chain-ticket-data'})
 # The CONTROL version case runs two permitted peers and nothing else: no mapping legs, no isolated
 # DHT targets and no public DHT. Its only role is the dynamic-peer one, which the isolated 11.0.0.x
 # interface addresses need before any socket may bind them. The restart case runs the same two
@@ -215,6 +218,12 @@ SUMMARIES = {
     'chain-revoke': re.compile(
         r'^native_isolated_chain_negative capability=revoked code=M8_REVOKED_CAPABILITY '
         r'granted=true accepted=true head_before=(\d+) head_after=\1 rebound=true ',
+        re.MULTILINE),
+    # A committed mapping deny must retire the live mapping and refuse the next start by policy.
+    'chain-mapping-denied': re.compile(
+        r'^native_isolated_chain_negative policy=mapping_denied observation_gone=true '
+        r'restart=PORT_MAPPING_SCOPE_DENIED head_before=(\d+) head_after=\1 '
+        r'new_announces=0 rebound=true ',
         re.MULTILINE),
     # An expired membership must withdraw the answer on its own deadline.
     'chain-expired': re.compile(
@@ -1636,14 +1645,15 @@ test "$rules_ok" = go
 def selfcheck():
     from unittest.mock import patch
 
-    require(set(CASES) - {'chain-ticket-data', 'upnp-default-rx-budget'}
+    require(set(CASES) - {'chain-ticket-data', 'upnp-default-rx-budget', 'chain-mapping-denied'}
             == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
                 'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
                 'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
                 'chain-replay', 'chain-foreign', 'chain-revoke', 'chain-ticket',
                 'peer-version', 'peer-restart', 'peer-perf', 'peer-flip', 'upnp-rx-budget'},
             'original cases')
-    require(len(CASES) == 26 and {'chain-ticket-data', 'upnp-default-rx-budget'} <= CASES.keys(),
+    require(len(CASES) == 27 and {'chain-ticket-data', 'upnp-default-rx-budget',
+                                 'chain-mapping-denied'} <= CASES.keys(),
             'cases')
     # The three lifecycle cases share the isolated grant, the isolated source subset and the
     # isolated run directory, and each may only ever match its own summary.
