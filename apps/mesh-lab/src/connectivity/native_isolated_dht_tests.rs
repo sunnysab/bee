@@ -1774,6 +1774,15 @@ fn owned_native_chain_mapping_denied() -> Result<()> {
     chain_body(ChainMode::MappingDenied)
 }
 
+/// Negative matrix, policy: a committed `dht_allow=Off` must stop the announcement on its own,
+/// keep the still-allowed mapping, and add no fixture traffic.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_dht_denied() -> Result<()> {
+    chain_body(ChainMode::DhtDenied)
+}
+
 /// Which part of the chain this run exercises; only the two DATA modes need the peer role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
@@ -1790,6 +1799,7 @@ enum ChainMode {
     ForeignInterface,
     RevokeCapability,
     MappingDenied,
+    DhtDenied,
 }
 
 fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) -> bool {
@@ -3540,6 +3550,95 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // Its protected seed carries the accepted ticket, never an identity inferred from a hint.
         if ticket_data && Instant::now() >= deadline {
             return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
+        if mode == ChainMode::DhtDenied {
+            // The announce is already real here; a committed Off must stop it without a test-only
+            // switch, and the fixture's own counters are the evidence.
+            let head_before = node
+                .management_state()
+                .map(|state| state.head().0)
+                .unwrap_or(0);
+            let generation_before = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map(|(generation, _)| generation)
+                .unwrap_or(0);
+            let announces_before = announces.load(Ordering::Relaxed);
+            let requests_before = hits.load(Ordering::Relaxed);
+            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let deny = Op::signed(
+                &signer,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: head_before + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+                    node: local,
+                    mapping_allow: true,
+                    dht_allow: DhtMode::Off,
+                }),
+            )?;
+            node.submit_config(deny, wall, 0)?;
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                node.management_state()
+                    .is_some_and(|state| state.head().0 == head_before + 1)
+            })?;
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                node.discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_snapshot())
+                    .is_some_and(|(generation, _)| generation > generation_before)
+            })?;
+            // Let any exchange already in flight drain, then read the fixture's own counters.
+            let settle_end = Instant::now() + Duration::from_millis(300);
+            let settle_end = std::cmp::min(deadline, settle_end);
+            while Instant::now() < settle_end {
+                let wall_now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| Error::Invalid("NATIVE_CHAIN_CLOCK"))?
+                    .as_secs();
+                node.poll(wall_now, started.elapsed().as_millis() as u64)?;
+                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+            }
+            let announces_after = announces.load(Ordering::Relaxed);
+            let requests_after = hits.load(Ordering::Relaxed);
+            if announces_after != announces_before || requests_after != requests_before {
+                return Err(Error::Invalid("NATIVE_CHAIN_DHT_TRAFFIC_AFTER_DENY"));
+            }
+            if node.port_mapping_observation().is_none() {
+                return Err(Error::Invalid("NATIVE_CHAIN_DHT_MAPPING_LOST"));
+            }
+            let generation_after = node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .map(|(generation, _)| generation)
+                .unwrap_or(0);
+            summary = Some((
+                observation.external,
+                0,
+                hits.load(Ordering::Relaxed),
+                0,
+                observation.generation,
+            ));
+            let refused_target = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+            let _ = probe.send_to(b"probe", SocketAddr::V4(refused_target));
+            eprintln!(
+                "native_isolated_chain_negative policy=dht_denied announces_before={announces_before} \
+                 announces_after={announces_after} requests_before={requests_before} \
+                 requests_after={requests_after} generation_before={generation_before} \
+                 generation_after={generation_after} mapping_alive=true head_before={head_before} \
+                 head_after={} new_announces=0 rebound=true source={SOURCE}",
+                head_before + 1
+            );
+            return Ok(());
         }
         eprintln!("native_isolated_chain stage=peer");
         let record_b = scratch.0.join("discovery-peer");
