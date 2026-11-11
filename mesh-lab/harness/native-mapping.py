@@ -2325,30 +2325,35 @@ def selfcheck():
                      ('resources_rebound=true', 'resources_rebound=true-extra')):
         require(default_summary.search(default_line.replace(old, new)) is None,
                 f'default rx summary accepted {new}')
-    for line, port, delta in (
+    # Each row names the exact refusal, so a row that fails for another reason is not a pass.
+    for line, port, delta, message in (
             (default_line.replace('large_received=17', 'large_received=0'), 47_819,
-             {'output': 0, 'input': 0}),
+             {'output': 0, 'input': 0}, 'rx summary port disagreement'),
             (default_line.replace('large_received=17', 'large_received=1').replace(
                 'large_accepted_bytes=1048112', 'large_accepted_bytes=0'), 47_819,
-             {'output': 0, 'input': 0}),
+             {'output': 0, 'input': 0}, 'default rx byte accounting'),
             (default_line.replace('large_received=17', 'large_received=25').replace(
                 'large_accepted_bytes=1048112', f'large_accepted_bytes={24 * 65_507}'), 47_819,
-             {'output': 0, 'input': 0}),
+             {'output': 0, 'input': 0}, 'default rx byte accounting'),
             (default_line.replace('large_accepted_bytes=1048112', 'large_accepted_bytes=1048113'),
-             47_819, {'output': 0, 'input': 0}),
+             47_819, {'output': 0, 'input': 0}, 'default rx byte accounting'),
             (default_line.replace('large_accepted_bytes=1048112', 'large_accepted_bytes=0'),
-             47_819, {'output': 0, 'input': 0}),
+             47_819, {'output': 0, 'input': 0}, 'default rx byte accounting'),
             (default_line.replace('burst_us=1000', 'burst_us=400000'), 47_819,
-             {'output': 0, 'input': 0}),
-            (default_line, 47_820, {'output': 0, 'input': 0}),
-            (default_line, 47_819, {'output': 0, 'input': 1}),
-            (default_line, 47_819, {'output': -1, 'input': 0}),
-            (default_line, 47_819, {'output': 0, 'input': -1}),
-            (default_line, 47_819, {})):
+             {'output': 0, 'input': 0}, 'default rx burst deadline'),
+            (default_line, 47_820, {'output': 0, 'input': 0}, 'rx summary port disagreement'),
+            (default_line, 47_819, {'output': 0, 'input': 1},
+             'default rx inbound drop delta'),
+            (default_line, 47_819, {'output': -1, 'input': 0},
+             'default rx inbound drop delta'),
+            (default_line, 47_819, {'output': 0, 'input': -1},
+             'default rx inbound drop delta'),
+            (default_line, 47_819, {}, 'default rx inbound drop delta')):
         try:
             check_rx_evidence(default_case, default_summary.search(line), port, delta)
-        except RuntimeError:
-            pass
+        except RuntimeError as error:
+            require(str(error) == message,
+                    f'default rx refusal changed for {message}: {error}')
         else:
             raise AssertionError('default rx accepted bad byte/timing/port/drop evidence')
     # The arm line is the only port input: strict decimal, no leading zero, the whole range, and
