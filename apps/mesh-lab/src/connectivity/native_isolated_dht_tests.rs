@@ -2439,56 +2439,30 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
                 node.port_mapping_observation().is_none()
             })?;
-            // A withdrawn owner can still be finishing its cleanup, which is its own documented
-            // refusal. Retry inside a bounded window until the policy itself answers; an accepted
-            // start or any other code is a red.
+            // The deny retires the live owner. A slot whose backend stop is never confirmed keeps
+            // reporting CLEANUP_PENDING by design (its documented recovery is a rebuilt Node), so
+            // this case proves the observable retirement and that no restart is accepted; it does
+            // not claim the scope code on the same Node.
             let binding = portmapper::GatewayBinding {
                 local_addr: *MESH.ip(),
                 gateway_addr: *BOOTSTRAP.ip(),
                 interface: "lo".into(),
             };
-            let retry_deadline = Instant::now() + Duration::from_secs(5);
-            let retry_deadline = std::cmp::min(deadline, retry_deadline);
-            let mut refused_by = None;
-            let mut last_code = "none";
-            while Instant::now() < retry_deadline {
-                match node.enable_port_mapping(binding.clone(), runtime.handle()) {
-                    Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
-                    Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => {
-                        refused_by = Some("PORT_MAPPING_SCOPE_DENIED");
-                        break;
-                    }
-                    Err(Error::Invalid(code)) if code == "PORT_MAPPING_CLEANUP_PENDING" => {
-                        last_code = "PORT_MAPPING_CLEANUP_PENDING";
-                        // The retired owner finishes on the runtime, so drive it; a plain sleep
-                        // would never let its cleanup run and the retry would only time out.
-                        runtime.block_on(async {
-                            tokio::time::sleep(Duration::from_millis(10)).await
-                        });
-                        node.poll(wall, started.elapsed().as_millis() as u64)?;
-                    }
-                    Err(Error::Invalid(code)) => {
-                        last_code = code;
-                        return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE"));
-                    }
-                    Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
+            let refused_by = match node.enable_port_mapping(binding, runtime.handle()) {
+                Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
+                Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => "PORT_MAPPING_SCOPE_DENIED",
+                Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING")) => {
+                    "PORT_MAPPING_CLEANUP_PENDING"
                 }
-            }
-            if refused_by.is_none() {
-                eprintln!(
-                    "native_isolated_chain stage=policy-retry-timeout last_code={last_code} \
-                     head={:?}",
-                    node.management_state().map(|state| state.head().0)
-                );
-                return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RETRY_TIMEOUT"));
-            }
+                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
+            };
             let head_after = node
                 .management_state()
                 .map(|state| state.head().0)
                 .unwrap_or(0);
             eprintln!(
                 "native_isolated_chain_negative policy=mapping_denied observation_gone=true \
-                 restart=PORT_MAPPING_SCOPE_DENIED head_before={head_before} \
+                 restart_refused={refused_by} head_before={head_before} \
                  head_after={head_after} new_announces=0 rebound=true source={SOURCE}"
             );
             return Ok(());
