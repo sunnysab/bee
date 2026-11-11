@@ -2439,18 +2439,33 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
                 node.port_mapping_observation().is_none()
             })?;
-            let refused = node.enable_port_mapping(
-                portmapper::GatewayBinding {
-                    local_addr: *MESH.ip(),
-                    gateway_addr: *BOOTSTRAP.ip(),
-                    interface: "lo".into(),
-                },
-                runtime.handle(),
-            );
-            match refused {
-                Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => {}
-                Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
-                Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
+            // A withdrawn owner can still be finishing its cleanup, which is its own documented
+            // refusal. Retry inside a bounded window until the policy itself answers; an accepted
+            // start or any other code is a red.
+            let binding = portmapper::GatewayBinding {
+                local_addr: *MESH.ip(),
+                gateway_addr: *BOOTSTRAP.ip(),
+                interface: "lo".into(),
+            };
+            let retry_deadline = Instant::now() + Duration::from_secs(5);
+            let retry_deadline = std::cmp::min(deadline, retry_deadline);
+            let mut refused_by = None;
+            while Instant::now() < retry_deadline {
+                match node.enable_port_mapping(binding.clone(), runtime.handle()) {
+                    Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
+                    Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => {
+                        refused_by = Some("PORT_MAPPING_SCOPE_DENIED");
+                        break;
+                    }
+                    Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING")) => {
+                        node.poll(wall, started.elapsed().as_millis() as u64)?;
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
+                }
+            }
+            if refused_by.is_none() {
+                return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RETRY_TIMEOUT"));
             }
             let head_after = node
                 .management_state()
