@@ -4405,7 +4405,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     }
     // The deny case already printed its own summary; a second success line would claim a chain
     // this run never built.
-    if mode == ChainMode::MappingDenied {
+    if matches!(mode, ChainMode::MappingDenied | ChainMode::DhtDenied) {
         return Ok(());
     }
     eprintln!(
