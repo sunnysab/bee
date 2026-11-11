@@ -26,6 +26,9 @@ CASES = {name: f'connectivity::join_tests::native_mapping_tests::owned_native_{n
 # and consumption marker. It is supervised, so it reuses the namespace init instead of a new actor.
 CASES['upnp-rx-budget'] = ('connectivity::join_tests::native_mapping_tests::'
                            'owned_native_upnp_rx_budget')
+# The original 1 MiB/s Native I/O profile, with its own fixed gateway-source RX controller.
+CASES['upnp-default-rx-budget'] = ('connectivity::join_tests::native_mapping_tests::'
+                                   'owned_native_upnp_default_rx_budget')
 CASES['dht'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                 'owned_native_isolated_dht_lookup')
 CASES['dht-empty'] = ('connectivity::join_tests::native_isolated_dht_tests::'
@@ -60,6 +63,8 @@ CASES['chain-revoke'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_capability_revoked')
 CASES['chain-ticket'] = ('connectivity::join_tests::native_isolated_dht_tests::'
                          'owned_native_chain_ticket_revision')
+CASES['chain-ticket-data'] = ('connectivity::join_tests::native_isolated_dht_tests::'
+                              'owned_native_chain_ticket_data')
 CASES['peer-version'] = ('connectivity::join_tests::native_peer_tests::'
                          'owned_native_peer_control_version_is_exact')
 CASES['peer-restart'] = ('connectivity::join_tests::native_peer_tests::'
@@ -72,11 +77,11 @@ CASES['peer-perf'] = ('connectivity::join_tests::native_peer_tests::'
 # removal/restoration, both driven by the namespace init.
 CASES['peer-flip'] = ('connectivity::join_tests::native_peer_tests::'
                       'owned_native_peer_interface_flip')
-# Cases that run the chain fixture: one grant shape carries the mapping legs, the isolated DHT
-# legs and the dynamic-peer role, so a new chain case reuses that shape instead of widening it.
+# Cases that run the chain fixture: the mapping legs and isolated DHT targets stay the same.
+# Only Full and the separately authorized revision-two DATA case also need the dynamic-peer role.
 CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-change',
                          'chain-recovery', 'chain-removed', 'chain-expired', 'chain-replay',
-                         'chain-foreign', 'chain-revoke', 'chain-ticket'})
+                         'chain-foreign', 'chain-revoke', 'chain-ticket', 'chain-ticket-data'})
 # The CONTROL version case runs two permitted peers and nothing else: no mapping legs, no isolated
 # DHT targets and no public DHT. Its only role is the dynamic-peer one, which the isolated 11.0.0.x
 # interface addresses need before any socket may bind them. The restart case runs the same two
@@ -123,17 +128,24 @@ CASE_SOURCES = {'peer-perf': frozenset({'apps/mesh-lab/src/experiment.rs'}),
                     'crates/mesh-core/src/membership.rs', 'crates/mesh-core/src/identity.rs',
                     'vendor/portmapper/src/task.rs', 'vendor/portmapper/src/network.rs',
                     'vendor/portmapper/src/binding.rs'})}
+# Both revision modes exercise the same admission and withdrawal implementation. The DATA case
+# adds only its own selector and peer role, never source requirements for an older case.
+CASE_SOURCES['chain-ticket-data'] = CASE_SOURCES['chain-ticket'] | frozenset({
+    'apps/mesh-lab/src/connectivity/candidate.rs'})
+CASE_SOURCES['upnp-default-rx-budget'] = CASE_SOURCES['upnp-rx-budget']
+# Only these two supervised cases may install a head rule, each from its fixed source tuple.
+RX_SOURCES = {'upnp-rx-budget': 2, 'upnp-default-rx-budget': 3}
 # The three lifecycle cases and the one stop each of them drives.
 LIFECYCLE = frozenset({'dht-sigterm', 'dht-cancel', 'dht-timeout'})
 LIFECYCLE_STOPS = {'dht-sigterm': 'sigterm', 'dht-cancel': 'cancel', 'dht-timeout': 'timeout'}
 # Payloads that run under the namespace supervisor. The three B-10 cases keep exactly their own
-# stops and probes; the flip and rx cases ask for no stop at all, so `none` is legal for those two
-# alone.
-SUPERVISED_CASES = LIFECYCLE | {'peer-flip', 'upnp-rx-budget'}
-SUPERVISED_STOPS = {**LIFECYCLE_STOPS, 'peer-flip': 'none', 'upnp-rx-budget': 'none'}
-# Which controller a supervised case owns: the four flip steps, the one rx head-rule decision, or
-# none at all. It is part of the fixed supervisor table, never something a caller may choose.
-CONTROLLERS = {'peer-flip': 'flip', 'upnp-rx-budget': 'rx'}
+# stops and probes; the flip and two rx cases ask for no stop at all.
+SUPERVISED_CASES = LIFECYCLE | {'peer-flip'} | set(RX_SOURCES)
+SUPERVISED_STOPS = {**LIFECYCLE_STOPS, 'peer-flip': 'none',
+                    'upnp-rx-budget': 'none', 'upnp-default-rx-budget': 'none'}
+# Each controller is part of the fixed supervisor table, never a caller-selected source address.
+CONTROLLERS = {'peer-flip': 'flip', 'upnp-rx-budget': 'rx',
+               'upnp-default-rx-budget': 'rx-default'}
 # The ports each supervised payload binds, in the order the supervisor witnesses them. The flip
 # case witnesses the two mesh tuples it used; the three B-10 cases keep their original two; the rx
 # case adds its own dynamic control port from the arm line.
@@ -141,7 +153,8 @@ PROBE_PORTS = {'dht-sigterm': ('11.0.0.1:6883', '11.0.0.1:47817'),
                'dht-cancel': ('11.0.0.1:6883', '11.0.0.1:47817'),
                'dht-timeout': ('11.0.0.1:6883', '11.0.0.1:47817'),
                'peer-flip': ('11.0.0.1:47817', '11.0.0.2:47819'),
-               'upnp-rx-budget': ('11.0.0.2:1900', '11.0.0.1:47817')}
+               'upnp-rx-budget': ('11.0.0.2:1900', '11.0.0.1:47817'),
+               'upnp-default-rx-budget': ('11.0.0.3:1900', '11.0.0.1:47817')}
 ISOLATED = {'dht', 'dht-empty'} | CHAIN_CASES | LIFECYCLE
 SUMMARIES = {
     'dht': re.compile(r'^native_isolated_dht record=true .*undeclared_hits=0 .*rebound=true ',
@@ -178,6 +191,15 @@ SUMMARIES = {
         r'approval_gone=true generation_advanced=true '
         r'head_before=([1-9][0-9]*) head_after=\1 cycle=not_attempted '
         r'inflight_announces=(?:0|[1-9][0-9]*) rebound=true ',
+        re.MULTILINE),
+    'chain-ticket-data': re.compile(
+        r'^native_isolated_ticket_data revision_before=1 revision_after=2 '
+        r'code=STALE_REVISION mapping_withdrawn=true owner_current=false '
+        r'approval_gone=true generation_advanced=true '
+        r'head_before=([1-9][0-9]*) head_after=\1 cycle=not_attempted '
+        r'inflight_announces=(?:0|[1-9][0-9]*) '
+        r'seed_revision=2 peer_revision=2 own_revision=2 stranger_code=NOT_AUTHORIZED '
+        r'noise=true session=true path=true data=true data_reverse=true rebound=true ',
         re.MULTILINE),
     # A socket the permit does not declare must be refused inside the same namespace.
     'chain-foreign': re.compile(
@@ -281,6 +303,18 @@ SUMMARIES = {
         r'refused=true code=NATIVE_RATE_LIMIT http=1 permit_after_attack=valid retired=true '
         r'connection_limit=true revoked=true',
         re.MULTILINE),
+    # Default Native I/O pressure only, not Node heap pressure or a complete UPnP exchange.
+    # Counts and timing are checked numerically against the same run's OS evidence below.
+    'upnp-default-rx-budget': re.compile(
+        r'^native_upnp_default_rx port=([1-9][0-9]{0,4}) armed=true '
+        r'profile=fixture-default max_connections=8 bytes_per_second=1048576 '
+        r'control_per_second=32 source=11\.0\.0\.3:1900 packet_bytes=65507 '
+        r'large_received=(?P<large_received>[1-9][0-9]*) '
+        r'large_accepted_bytes=(?P<large_accepted_bytes>0|[1-9][0-9]*) '
+        r'budget_rejected=1 burst_us=(?P<burst_us>0|[1-9][0-9]*) '
+        r'code=NATIVE_RATE_LIMIT scope_retired=true permit_alive=true sibling_http=1 '
+        r'connection_limit=true connection_recovered=true revoked=true resources_rebound=true$',
+        re.MULTILINE),
 }
 DEFAULT_SUMMARY = re.compile(
     r'^native_mapping protocol=(?:NatPmp|Pcp) maps=\d+ .*resources_rebound=true ', re.MULTILINE)
@@ -323,13 +357,15 @@ def require(value, message):
 def peer_role_allowed(case, discovery_peers):
     """Whether this case's grant may declare the dynamic-peer role.
 
-    The role stays a per-case decision: `false` is accepted for every case exactly as before,
-    `true` is only allowed for the `chain` case that already had it and for the two permitted-peer
-    cases (version and restart), and a flag that is not a bool is refused instead of being coerced.
-    Copying a chain grant therefore cannot widen `chain-revoke` or any other chain case.
+    The original cases keep their role decisions: `false` is accepted for all 24, and `true` only
+    for Full and the four permitted-peer cases. The new revision-two DATA case requires `true` for
+    its owned fixture peers; it grants no public DHT role. Non-bool flags are always refused.
+    Copying a chain grant therefore cannot widen `chain-ticket`, `chain-revoke` or another case.
     """
     if discovery_peers is not True and discovery_peers is not False:
         return False
+    if case == 'chain-ticket-data':
+        return discovery_peers
     return not discovery_peers or case == 'chain' or case in PEER_CASES
 
 
@@ -588,19 +624,22 @@ UPNP_INPUT = [
 # supervisor builds the same rule from the port it validated on the arm line; the offline selfcheck
 # compares the two builders, so the post-run check and the installed rule cannot drift apart.
 # Keep both UDP predicates adjacent, matching nft's observed canonical read-back order.
-RX_HEAD = 'ip saddr 11.0.0.2 udp sport 1900 udp dport {port} ip daddr 11.0.0.1 counter accept'
+RX_HEAD = ('ip saddr 11.0.0.{source} udp sport 1900 udp dport {port} '
+           'ip daddr 11.0.0.1 counter accept')
 RX_CHAINS = ('output', 'input')
 
 
-def rx_rule(port):
-    return RX_HEAD.format(port=port)
+def rx_rule(port, source=2):
+    require(type(source) is int and source in (2, 3), 'rx source')
+    return RX_HEAD.format(port=port, source=source)
 
 
-def rx_insert_argv(chain, port):
+def rx_insert_argv(chain, port, source=2):
     """The exact insert argv the supervisor must record: `insert` lands at the chain head."""
     require(chain in RX_CHAINS, 'rx chain')
+    require(type(source) is int and source in (2, 3), 'rx source')
     return ['nft', 'insert', 'rule', 'inet', 'meshfixture', chain,
-            'ip', 'saddr', '11.0.0.2', 'udp', 'sport', '1900', 'udp', 'dport', str(port),
+            'ip', 'saddr', f'11.0.0.{source}', 'udp', 'sport', '1900', 'udp', 'dport', str(port),
             'ip', 'daddr', '11.0.0.1', 'counter', 'accept']
 
 
@@ -610,14 +649,41 @@ def rx_readback_argv(chain):
     return ['nft', 'list', 'chain', 'inet', 'meshfixture', chain]
 
 
+def rx_head_ok(text, port, source=2):
+    """Re-check the controller's first rule, including its case-bound source and armed port."""
+    rules = [COUNTERS.sub('counter', line.strip()) for line in text.splitlines()
+             if line.strip() and line.strip() not in ('{', '}')
+             and not line.strip().startswith(('table ', 'chain ', 'type '))]
+    return bool(rules) and rules[0] == rx_rule(port, source)
+
+
+def check_rx_evidence(case, found, port, drop_delta):
+    """Bind the payload summary to the supervisor; the default case also proves byte pressure."""
+    require(case in RX_SOURCES and found is not None and int(found.group(1)) == port,
+            'rx summary port disagreement')
+    if case == 'upnp-rx-budget':
+        return 1
+    received = int(found.group('large_received'))
+    accepted = int(found.group('large_accepted_bytes'))
+    require(1 <= received <= 24 and accepted == (received - 1) * 65_507 and accepted > 0,
+            'default rx byte accounting')
+    require(int(found.group('burst_us')) < 400_000, 'default rx burst deadline')
+    # Rust's ordinary calculation test binds the initial 32 controls and the two real positive
+    # controls. Even this run's entire burst cannot consume them; no invented counter is needed.
+    require(received + 2 < 32, 'default rx exhausted control budget')
+    require(drop_delta == {'output': 0, 'input': 0}, 'default rx nftables drop delta')
+    return received
+
+
 def mapping_grant(case):
     """The exact gateway role a wire case must carry: one protocol and, for the IGD, one HTTP port.
 
-    The rx case is not a second IGD profile: it requires byte-for-byte the same grant shape as
-    `upnp`, and the narrowed Spec lives only in the Rust test, never in the parent authorization.
+    Both rx cases require byte-for-byte the same grant as `upnp`. Only the original narrow case
+    changes its Rust Spec's byte ceiling; the default case keeps the fixture's existing limits.
     """
-    protocol = {'pcp': 'pcp', 'pmp': 'nat-pmp', 'upnp': 'upnp', 'upnp-rx-budget': 'upnp'}[case]
-    ports = [49_152] if case in ('upnp', 'upnp-rx-budget') else []
+    protocol = {'pcp': 'pcp', 'pmp': 'nat-pmp', 'upnp': 'upnp',
+                'upnp-rx-budget': 'upnp', 'upnp-default-rx-budget': 'upnp'}[case]
+    ports = [49_152] if case == 'upnp' or case in RX_SOURCES else []
     return {'gateway': '11.0.0.3', 'mesh': '11.0.0.1:47817',
             'protocols': [protocol], 'upnp_http_ports': ports}
 
@@ -628,7 +694,7 @@ def expected_rules(case):
     the post-run check, never to the pre-run ruleset. Every other case keeps exactly the rules it
     always had."""
     rules = {name: list(lines) for name, lines in EXPECTED_RULES.items()}
-    if case in ('upnp', 'upnp-rx-budget'):
+    if case == 'upnp' or case in RX_SOURCES:
         rules['output'][-1:-1] = UPNP_OUTPUT
         rules['input'][-1:-1] = UPNP_INPUT
     return rules
@@ -673,16 +739,25 @@ def drop_packets(path, chain="output"):
     return int(match.group(1)) if match else 0
 
 
-def check_ruleset(path, case='pmp', head=None):
+def check_ruleset(path, case='pmp', head=None, rx_packets=1):
     """The read-back must be exactly one fixture table with the three expected chains.
 
-    `head` is the one rule a run may have inserted at the head of both filter chains. It is required
-    there and nowhere else, and its own counter must show exactly one packet of at least the attack
-    size: a datagram the default drop behind it consumed can therefore never stand in for it.
+    Only a supervised rx case may insert `head`, exactly once in each filter chain. Its own accept
+    counters must cover every consumed packet, including the one Native refused, so a default drop
+    behind it cannot stand in for the product's budget refusal.
     """
     raw = path.read_text()
     expected = expected_rules(case)
     if head is not None:
+        require(case in RX_SOURCES, 'rx head outside controlled case')
+        match = re.fullmatch(
+            rf'ip saddr 11\.0\.0\.{RX_SOURCES[case]} udp sport 1900 '
+            r'udp dport ([1-9][0-9]{0,4}) ip daddr 11\.0\.0\.1 counter accept', head)
+        require(match is not None and 1 <= int(match.group(1)) <= 65_535
+                and int(match.group(1)) != 47_817, 'rx head tuple')
+        require(type(rx_packets) is int
+                and (1 <= rx_packets <= 24 if case == 'upnp-default-rx-budget'
+                     else rx_packets == 1), 'rx packet count')
         for name in ('output', 'input'):
             expected[name].insert(0, head)
     # Keep raw counters until their per-rule checks; normalise only semantic rule comparisons.
@@ -711,10 +786,11 @@ def check_ruleset(path, case='pmp', head=None):
             # Read from the raw line, not the normalised one: the counter is the proof that this
             # exact tuple accepted this very datagram, and zero packets is a red.
             counter = re.fullmatch(
-                r'ip saddr 11\.0\.0\.2 udp sport 1900 udp dport ([0-9]+) '
+                rf'ip saddr 11\.0\.0\.{RX_SOURCES[case]} udp sport 1900 udp dport ([0-9]+) '
                 r'ip daddr 11\.0\.0\.1 counter packets ([0-9]+) bytes ([0-9]+) accept', lines[0])
-            require(counter is not None and int(counter.group(2)) == 1
-                    and int(counter.group(3)) >= 32_768, 'rx accept counter')
+            minimum = rx_packets * 65_507 if case == 'upnp-default-rx-budget' else 32_768
+            require(counter is not None and int(counter.group(2)) == rx_packets
+                    and int(counter.group(3)) >= minimum, 'rx accept counter')
 
 
 
@@ -1115,7 +1191,7 @@ def check_lifecycle(facts, case):
                                                    'CapAmb'}
             and identity.get('no_new_privs') in ('0', '1'),
             'supervisor identity')
-    if case == 'upnp-rx-budget':
+    if case in RX_SOURCES:
         # The controller is proved by the record of what really ran: the one validated port, two
         # exact successful inserts, a successful read-back of each chain with the exact tuple at
         # its head, and one acknowledgement written only after both. A missing field is a red.
@@ -1126,15 +1202,19 @@ def check_lifecycle(facts, case):
                 and type(port) is int and 1 <= port <= 65_535 and port != 47_817,
                 'rx controller facts')
         commands = rx.get('commands') or []
+        source = RX_SOURCES[case]
         require(len(commands) == 2
                 and [command.get('chain') for command in commands] == list(RX_CHAINS)
-                and all(command.get('argv') == rx_insert_argv(command.get('chain'), port)
+                and all(command.get('argv') == rx_insert_argv(command.get('chain'), port, source)
                         for command in commands)
                 and all(command.get('returncode') == 0 for command in commands)
                 and all(command.get('readback_argv') == rx_readback_argv(command.get('chain'))
                         for command in commands)
                 and all(command.get('readback_returncode') == 0 for command in commands)
-                and all(command.get('head') is True for command in commands),
+                and all(command.get('head') is True for command in commands)
+                and (case != 'upnp-default-rx-budget'
+                     or all(rx_head_ok(command.get('readback') or '', port, source)
+                            for command in commands)),
                 'rx controller commands')
         expected = {address: True for address in PROBE_PORTS[case]}
         expected[f'11.0.0.1:{port}'] = True
@@ -1155,8 +1235,8 @@ def check_lifecycle(facts, case):
                 'flip controller facts')
     else:
         require('flip' not in facts, 'flip facts on a case that never flips')
-        # The rx record belongs only to the one case that drives that controller.
-        require(case == 'upnp-rx-budget' or 'rx' not in facts,
+        # An rx record belongs only to the two cases that own that controller protocol.
+        require(case in RX_SOURCES or 'rx' not in facts,
                 'rx facts on a case that never runs the controller')
 
 
@@ -1230,8 +1310,8 @@ def run(args):
             and grant['source_manifest_sha256'] == sha(manifest_raw)
             and grant['expires_at'] - grant['created_at'] == 90
             and grant['public_dht'] is False
-            # The dynamic-peer role stays per-case: `false` everywhere as before, `true` only for
-            # `chain` and the CONTROL version profile, never for the other chain cases.
+            # The revision-two DATA fixture requires its own explicit peer role; every original
+            # case keeps its old allowed-role decision, including the Ticket-only negative.
             and peer_role_allowed(args.case, grant['discovery_peers'])
             and re.fullmatch('[0-9a-f]{32}', grant['cleanup_id']), 'grant identity')
     isolated = grant['isolated_dht']
@@ -1259,9 +1339,8 @@ def run(args):
                 and grant['gateway_mapping'] is None
                 and not grant['public_dht'] and not grant['discovery_peers'], 'isolated dht case')
     else:
-        # Each wire case names exactly the protocol it exercises; the two IGD cases also name the
-        # one HTTP port this fixture serves, so a grant cannot open a wider surface. The rx case is
-        # not a second profile: it requires byte-for-byte the same shape as `upnp`.
+        # Each wire case names exactly its protocol; the IGD cases also name the one HTTP port.
+        # Both rx cases require byte-for-byte the same grant shape as `upnp`.
         require(not isolated and grant['gateway_mapping'] == mapping_grant(args.case),
                 'mapping grant')
     clock = json.loads(private_bytes(directory / 'clock.json'))
@@ -1361,7 +1440,7 @@ def run(args):
         # The IGD legs exist only for the cases that really serve an IGD; the rx case starts from
         # exactly this prototype and may only add its one head rule after the payload ran.
         upnp_output = upnp_input = ''
-        if args.case in ('upnp', 'upnp-rx-budget'):
+        if args.case == 'upnp' or args.case in RX_SOURCES:
             upnp_output = ''.join(f'nft add rule inet meshfixture output {rule}\n'
                                   for rule in UPNP_OUTPUT)
             upnp_input = ''.join(f'nft add rule inet meshfixture input {rule}\n'
@@ -1372,7 +1451,8 @@ def run(args):
             # flip case it drives the four fixed controller steps inside this namespace; for the
             # rx case it drives the one bounded head-rule decision from the payload's arm line.
             extra = (' --flip' if args.case == 'peer-flip'
-                     else ' --rx' if args.case == 'upnp-rx-budget' else '')
+                     else ' --rx' if args.case == 'upnp-rx-budget'
+                     else ' --rx-default' if args.case == 'upnp-default-rx-budget' else '')
             payload = (f'exec python3 {ROOT / "mesh-lab/harness/lifecycle.py"}'
                        f' --case {expected_case} --probes {args.case}'
                        f' --stop {SUPERVISED_STOPS[args.case]}'
@@ -1424,9 +1504,9 @@ test "$rules_ok" = go
                    'receipt_kind': 'operator machine launch checks, not independent security review',
                    'artifact_kind': 'same sealed memfd checked and executed'})
         supervised = args.case in SUPERVISED_CASES
-        # The B-10 join cases own the larger stop windows; every other case, including the rx case
-        # that only borrows the supervisor, keeps the original 35 s payload and stop timing.
-        if supervised and args.case != 'upnp-rx-budget':
+        # The two rx cases only borrow the supervisor and keep the original 35 s payload and
+        # stop timing; they never inherit the larger B-10 stop windows.
+        if supervised and args.case not in RX_SOURCES:
             graceful, settle, payload_seconds = LIFECYCLE_GRACE, LIFECYCLE_SETTLE, LIFECYCLE_PAYLOAD
         else:
             graceful, settle, payload_seconds = STOP_GRACE, STOP_SETTLE, 35
@@ -1470,19 +1550,18 @@ test "$rules_ok" = go
                 require(stop.get('escalated') is False, 'lifecycle stop escalated')
                 require(args.case != 'dht-timeout' or expected == 'TimeoutExpired',
                         'timeout case did not end on the payload deadline')
-                if args.case == 'upnp-rx-budget':
+                if args.case in RX_SOURCES:
                     # The one port the post check is allowed to see comes from the supervisor's
                     # own record, never from the summary or from a constant here.
                     rx_port = facts['rx']['port']
             else:
                 require(code is not None, 'stopped payload left no status')
-            # Counters come from the namespace after the payload, so they describe this run. The
-            # post check is never skipped: for the rx case it is the strict original ruleset plus
-            # the one exact head rule in each filter chain, with its own accept counter.
-            check_ruleset(post_path, args.case, head=rx_rule(rx_port) if rx_port else None)
+            # Counters come from this namespace after the payload, not from its success line.
             counters = [line.strip() for line in post_path.read_text().splitlines()
                         if 'counter' in line and ' drop' in line]
             dropped = {chain: drop_packets(post_path, chain) for chain in ("output", "input")}
+            drop_delta = {chain: dropped[chain] - drop_packets(ruleset_path, chain)
+                          for chain in ("output", "input")} if args.case in RX_SOURCES else None
             if args.case in ISOLATED:
                 # The fixture sends one datagram the rules must drop; a zero here means the
                 # OS-level evidence is missing, so the run cannot claim B-08.
@@ -1494,10 +1573,14 @@ test "$rules_ok" = go
             found = summary.search(output) if code == 0 else None
             observed = found is not None
             require(observed, 'case success summary missing')
-            if args.case == 'upnp-rx-budget':
-                # The Rust line, the supervisor's arm line and the installed rules must name the
-                # same control port; any disagreement is a red, never a coincidence.
-                require(int(found.group(1)) == rx_port, 'rx summary port disagreement')
+            rx_packets = 1
+            if args.case in RX_SOURCES:
+                # Summary, arm line, exact-source head counters and default-drop delta must all
+                # describe the same run. A default drop is never a Native budget refusal.
+                rx_packets = check_rx_evidence(args.case, found, rx_port, drop_delta)
+            check_ruleset(post_path, args.case,
+                          head=rx_rule(rx_port, RX_SOURCES[args.case]) if rx_port else None,
+                          rx_packets=rx_packets)
             record = {'case': args.case, 'exit_code': code,
                       'exit_kind': exit_kind, 'expected_error': expected,
                       'nftables_ruleset_sha256': sha((directory / 'nftables.ruleset').read_bytes()),
@@ -1511,20 +1594,18 @@ test "$rules_ok" = go
                       'remote_nat_delete_proven': False,
                       'process_stop': stop,
                       'private_scratch_retained': any(scratch.iterdir())}
-            if args.case == 'upnp-rx-budget':
-                # The rx evidence, in one place: the one port every record agrees on, the two
-                # accept counters that prove the datagram was accepted (not dropped), and the
-                # drop delta behind them so a default drop can never be read as the rejection.
+            if args.case in RX_SOURCES:
+                # Include only the exact dynamic head rules, not the default case's ordinary
+                # gateway reply leg, which has the same source but no control-port predicate.
+                prefix = (f'ip saddr 11.0.0.{RX_SOURCES[args.case]} udp sport 1900 '
+                          f'udp dport {rx_port} ')
                 record.update(
                     rx_port=rx_port,
                     rx_summary_port=int(found.group(1)),
                     rx_accept_counters=[
                         line.strip() for line in post_path.read_text().splitlines()
-                        if line.strip().startswith('ip saddr 11.0.0.2 udp sport 1900 ')],
-                    nftables_drop_delta={
-                        chain: drop_packets(post_path, chain)
-                               - drop_packets(directory / 'nftables.ruleset', chain)
-                        for chain in ("output", "input")})
+                        if line.strip().startswith(prefix)],
+                    nftables_drop_delta=drop_delta)
             write_json(directory / 'result.json', record)
             return code
         except BaseException as error:
@@ -1544,12 +1625,16 @@ test "$rules_ok" = go
 
 
 def selfcheck():
-    require(set(CASES) == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
-                           'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
-                           'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
-                           'chain-replay', 'chain-foreign', 'chain-revoke', 'chain-ticket',
-                           'peer-version', 'peer-restart', 'peer-perf', 'peer-flip',
-                           'upnp-rx-budget'},
+    from unittest.mock import patch
+
+    require(set(CASES) - {'chain-ticket-data', 'upnp-default-rx-budget'}
+            == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
+                'dht-timeout', 'chain', 'chain-degraded', 'chain-expiry',
+                'chain-change', 'chain-recovery', 'chain-removed', 'chain-expired',
+                'chain-replay', 'chain-foreign', 'chain-revoke', 'chain-ticket',
+                'peer-version', 'peer-restart', 'peer-perf', 'peer-flip', 'upnp-rx-budget'},
+            'original cases')
+    require(len(CASES) == 26 and {'chain-ticket-data', 'upnp-default-rx-budget'} <= CASES.keys(),
             'cases')
     # The three lifecycle cases share the isolated grant, the isolated source subset and the
     # isolated run directory, and each may only ever match its own summary.
@@ -1559,16 +1644,14 @@ def selfcheck():
     # it never joins the mapping or chain grant families, and its summary must match its own values.
     require('peer-version' in PEER_CASES and 'peer-version' not in ISOLATED
             and 'peer-version' not in CHAIN_CASES, 'peer version dispatch')
-    # The dynamic-peer role is one pure rule, exercised here for every original case: `false` is
-    # still accepted everywhere, `true` only for `chain` plus the new profile, and a non-bool flag
-    # (0, 1, None, a string) is refused rather than coerced into a role. The new profile's own
-    # branch additionally requires `true`; this layer never widens an old chain case.
-    for case in sorted(CASES):
+    # Every non-DATA case accepts false, and only the original peer-owning cases accept true.
+    # The revision-two DATA case alone requires true; no copied grant widens another case.
+    for case in sorted(CASES.keys() - {'chain-ticket-data'}):
         require(peer_role_allowed(case, False) is True, f'peer role false changed {case}')
         require(peer_role_allowed(case, True) is (case == 'chain' or case in PEER_CASES),
                 f'peer role true widened {case}')
     for case in ('chain', 'chain-revoke', 'chain-degraded', 'dht', 'pmp', 'peer-version',
-                 'peer-perf', 'peer-flip'):
+                 'peer-perf', 'peer-flip', 'chain-ticket-data', 'upnp-default-rx-budget'):
         for value in (0, 1, None, 'true', 'false', [], {}):
             require(peer_role_allowed(case, value) is False,
                     f'peer role accepted a non-bool for {case}')
@@ -1658,7 +1741,8 @@ def selfcheck():
             'peer flip exact case')
     # The source extras are case-specific and checked against the real tree: the ladder and the flip
     # both read `experiment`, and neither widens an old case's required set.
-    require(CASE_SOURCES.keys() == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
+    require(CASE_SOURCES.keys() - {'chain-ticket-data', 'upnp-default-rx-budget'}
+            == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
             and CASE_SOURCES['peer-perf'] == {'apps/mesh-lab/src/experiment.rs'}
             and CASE_SOURCES['peer-flip'] == {'apps/mesh-lab/src/experiment.rs'}
             and all((ROOT / path).is_file()
@@ -1679,7 +1763,7 @@ def selfcheck():
                     accepted.replace('payload_caps=zero', 'payload_caps=full')):
         require(flip_summary.search(refused) is None,
                 'peer flip summary accepted a mismatch')
-    # A new ticket uses the existing mapping/DHT grant, never the dynamic-peer role.
+    # The original Ticket-only negative keeps its mapping/DHT grant, never the dynamic-peer role.
     require('chain-ticket' in CHAIN_CASES and 'chain-ticket' in ISOLATED
             and 'chain-ticket' not in PEER_CASES and not peer_role_allowed('chain-ticket', True)
             and CASES['chain-ticket'] == ('connectivity::join_tests::native_isolated_dht_tests::'
@@ -1716,6 +1800,66 @@ def selfcheck():
                 f'ticket revision summary accepted {new}')
     require(SUMMARIES['chain'].search(accepted) is None,
             'ticket revision summary became full DATA proof')
+    # New metadata only: the same gateway/DHT/ruleset and revision sources, but a required peer
+    # role and an isolated summary that demands the accepted revision-two seed and actual DATA.
+    require('chain-ticket-data' in CHAIN_CASES and 'chain-ticket-data' in ISOLATED
+            and 'chain-ticket-data' not in PEER_CASES
+            and 'chain-ticket-data' not in SUPERVISED_CASES
+            and 'chain-ticket-data' not in RESTART_CASES
+            and CASES['chain-ticket-data']
+            == ('connectivity::join_tests::native_isolated_dht_tests::'
+                'owned_native_chain_ticket_data'), 'ticket DATA exact case and dispatch')
+    require(peer_role_allowed('chain-ticket-data', True) is True
+            and peer_role_allowed('chain-ticket-data', False) is False
+            and peer_role_allowed('chain-ticket', True) is False,
+            'ticket DATA explicit peer role')
+    require(CASE_SOURCES['chain-ticket-data'] == CASE_SOURCES['chain-ticket'] | {
+                'apps/mesh-lab/src/connectivity/candidate.rs'}
+            and run_root('chain-ticket-data') == run_root('chain')
+            and expected_rules('chain-ticket-data') == expected_rules('chain'),
+            'ticket DATA sources and fixture scope')
+    ticket_data_summary = SUMMARIES['chain-ticket-data']
+    require(ticket_data_summary.search(accepted) is None,
+            'ticket-only withdrawal became ticket DATA proof')
+    accepted = ('native_isolated_ticket_data revision_before=1 revision_after=2 '
+                'code=STALE_REVISION mapping_withdrawn=true owner_current=false '
+                'approval_gone=true generation_advanced=true head_before=9 head_after=9 '
+                'cycle=not_attempted inflight_announces=3 '
+                'seed_revision=2 peer_revision=2 own_revision=2 stranger_code=NOT_AUTHORIZED '
+                'noise=true session=true path=true data=true data_reverse=true rebound=true '
+                'source=11.0.0.1:6883\n')
+    require(ticket_data_summary.search(accepted) is not None, 'ticket DATA summary shape')
+    require(ticket_data_summary.search(accepted.replace('inflight_announces=3',
+                                                        'inflight_announces=0')) is not None,
+            'ticket DATA must not require in-flight traffic')
+    for old, new in (('revision_before=1', 'revision_before=2'),
+                     ('revision_after=2', 'revision_after=1'),
+                     ('code=STALE_REVISION', 'code=NOT_AUTHORIZED'),
+                     ('mapping_withdrawn=true', 'mapping_withdrawn=false'),
+                     ('owner_current=false', 'owner_current=true'),
+                     ('approval_gone=true', 'approval_gone=false'),
+                     ('generation_advanced=true', 'generation_advanced=false'),
+                     ('head_after=9', 'head_after=10'),
+                     ('cycle=not_attempted', 'cycle=stale'),
+                     ('inflight_announces=3', 'inflight_announces=-1'),
+                     ('seed_revision=2', 'seed_revision=1'),
+                     ('peer_revision=2', 'peer_revision=1'),
+                     ('own_revision=2', 'own_revision=1'),
+                     ('stranger_code=NOT_AUTHORIZED', 'stranger_code=NATIVE_ENDPOINT_DENIED'),
+                     ('noise=true', 'noise=false'),
+                     ('session=true', 'session=false'),
+                     ('path=true', 'path=false'),
+                     ('data=true', 'data=false'),
+                     ('data_reverse=true', 'data_reverse=false'),
+                     ('rebound=true', 'rebound=false')):
+        require(ticket_data_summary.search(accepted.replace(old, new)) is None,
+                f'ticket DATA summary accepted {new}')
+    require(ticket_summary.search(accepted) is None and SUMMARIES['chain'].search(accepted) is None,
+            'ticket DATA summary matched an original case')
+    require(ticket_data_summary.search(
+        'native_isolated_chain put=true endpoint_from_observation=true announced=11.0.0.1:47900 '
+        'noise=true data=true rebound=true source=11.0.0.1:6883\n') is None,
+        'revision-one Full summary became ticket DATA proof')
     # This offline check covers only the metadata: the revocation case reuses the chain grant, the
     # chain source subset and the isolated directory, and it may only ever match its own summary.
     require('chain-revoke' in ISOLATED and 'chain-revoke' in CHAIN_CASES
@@ -1913,6 +2057,64 @@ def selfcheck():
         require(tuple(ports) == supervisor.PROBES_BY_CASE[case],
                 f'{case} probe list changed')
     require(set(supervisor.PROBES_BY_CASE) == SUPERVISED_CASES, 'supervised probe set')
+    # Wrong selector/probes/stop/controller combinations must fail before identity or any action.
+    with (patch.object(supervisor.os, 'getpid', return_value=1),
+          patch.object(supervisor, 'identity',
+                       side_effect=AssertionError('bad binding reached namespace identity'))):
+        for case in SUPERVISED_CASES:
+            controller = CONTROLLERS.get(case, 'none')
+            stop = SUPERVISED_STOPS[case]
+            other_probe = ('upnp-rx-budget' if case == 'upnp-default-rx-budget'
+                           else 'upnp-default-rx-budget')
+            other_controller = 'rx' if controller == 'rx-default' else 'rx-default'
+            for selector, probes, stopped_as, driven_by in (
+                    (CASES[case], other_probe, stop, controller),
+                    (CASES[case], case, 'timeout' if stop == 'none' else 'none', controller),
+                    (CASES[case], case, stop, other_controller),
+                    (CASES['upnp'], case, stop, controller)):
+                try:
+                    supervisor.supervise(selector, stopped_as, 0, 0, '.tmp/not-written', 1,
+                                         probes, driven_by)
+                except RuntimeError as error:
+                    require(str(error) == 'supervised case combination',
+                            'supervisor binding refusal changed')
+                else:
+                    raise AssertionError('supervisor accepted a mismatched case binding')
+    # Exercise the real parser without launching anything. No source/port option is introduced;
+    # each RX flag dispatches only its own controller, and all three flags are mutually exclusive.
+    with patch.object(supervisor.os, 'umask'):
+        for case, flag in (('upnp-rx-budget', '--rx'),
+                           ('upnp-default-rx-budget', '--rx-default')):
+            argv = ['lifecycle.py', '--case', CASES[case], '--probes', case, '--stop', 'none',
+                    '--executable', '7', '--size', '4096', '--post', '8',
+                    '--facts', '.tmp/not-written']
+            for protocol in ('complete', 'head', 'command', 'timeout', 'eof', 'incomplete'):
+                with (patch.object(sys, 'argv', [*argv, flag]),
+                      patch.object(supervisor, 'supervise', return_value={
+                          'child_exit': 0, 'rx': {'protocol': protocol}}) as dispatch):
+                    require(supervisor.main() == (0 if protocol == 'complete' else 1),
+                            'rx CLI accepted an incomplete controller')
+                    dispatch.assert_called_once_with(CASES[case], 'none', 7, 8,
+                                                     '.tmp/not-written', 4096, case,
+                                                     CONTROLLERS[case])
+            with (patch.object(sys, 'argv', [*argv, flag]),
+                  patch.object(supervisor, 'supervise', return_value={
+                      'child_exit': 1, 'rx': {'protocol': 'complete'}})):
+                require(supervisor.main() == 1, 'rx CLI accepted a failed payload')
+        for flags in (('--flip', '--rx'), ('--flip', '--rx-default'),
+                      ('--rx', '--rx-default')):
+            with (patch.object(sys, 'argv', [*argv, *flags]),
+                  patch.object(supervisor, 'supervise') as dispatch,
+                  patch.object(argparse.ArgumentParser, 'error',
+                               side_effect=RuntimeError('mutually exclusive controller'))):
+                try:
+                    supervisor.main()
+                except RuntimeError as error:
+                    require(str(error) == 'mutually exclusive controller',
+                            'controller flag refusal changed')
+                else:
+                    raise AssertionError('supervisor accepted multiple controller flags')
+                dispatch.assert_not_called()
 
     class FakeRun:
         def __init__(self, returncode, stdout=b'1: lo: <LOOPBACK,UP> mtu 65536\n'):
@@ -2032,7 +2234,8 @@ def selfcheck():
             'rx budget pre-run ruleset')
     # Its source extras are case-specific, every one is a real file, and the supervisor file is
     # required for every supervised case, so no old mapping case's required set is widened.
-    require(set(CASE_SOURCES) == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
+    require(set(CASE_SOURCES) - {'chain-ticket-data', 'upnp-default-rx-budget'}
+            == {'peer-perf', 'peer-flip', 'upnp-rx-budget', 'chain-ticket'}
             and 'apps/mesh-lab/src/connectivity/native_mapping_tests.rs'
             not in CASE_SOURCES['upnp-rx-budget']
             and all((ROOT / path).is_file() for path in CASE_SOURCES['upnp-rx-budget']),
@@ -2057,6 +2260,88 @@ def selfcheck():
                     accepted.replace('revoked=true', 'revoked=false')):
         require(rx_summary.search(refused) is None,
                 'rx budget summary accepted a mismatch')
+    # The default-profile case adds no role or endpoint to the old Upnp grant and no sources to
+    # an older manifest. Only its selector, controller, fixed source and measured summary differ.
+    default_case = 'upnp-default-rx-budget'
+    require(CASES[default_case] == ('connectivity::join_tests::native_mapping_tests::'
+                                   'owned_native_upnp_default_rx_budget')
+            and default_case in SUPERVISED_CASES
+            and default_case not in ISOLATED | CHAIN_CASES | PEER_CASES | LIFECYCLE | RESTART_CASES
+            and SUPERVISED_STOPS[default_case] == 'none'
+            and CONTROLLERS[default_case] == 'rx-default'
+            and RX_SOURCES == {'upnp-rx-budget': 2, default_case: 3}
+            and PROBE_PORTS[default_case] == ('11.0.0.3:1900', '11.0.0.1:47817')
+            and PROBE_PORTS['upnp-rx-budget'] == ('11.0.0.2:1900', '11.0.0.1:47817'),
+            'default rx exact dispatch and source isolation')
+    require(peer_role_allowed(default_case, False) and not peer_role_allowed(default_case, True)
+            and mapping_grant(default_case) == mapping_grant('upnp')
+            and expected_rules(default_case) == expected_rules('upnp')
+            and CASE_SOURCES[default_case] == CASE_SOURCES['upnp-rx-budget']
+            and run_root(default_case) == run_root('upnp'),
+            'default rx unchanged roles, grant, sources and base rules')
+    default_summary = SUMMARIES[default_case]
+    require(default_summary.search(accepted) is None,
+            'narrow rx summary became default profile evidence')
+    default_line = ('native_upnp_default_rx port=47819 armed=true profile=fixture-default '
+                    'max_connections=8 bytes_per_second=1048576 control_per_second=32 '
+                    'source=11.0.0.3:1900 packet_bytes=65507 large_received=17 '
+                    'large_accepted_bytes=1048112 budget_rejected=1 burst_us=1000 '
+                    'code=NATIVE_RATE_LIMIT scope_retired=true permit_alive=true sibling_http=1 '
+                    'connection_limit=true connection_recovered=true revoked=true '
+                    'resources_rebound=true\n')
+    require(rx_summary.search(default_line) is None, 'default rx summary matched narrow case')
+    for received, burst in ((2, 0), (17, 1000), (24, 399_999)):
+        line = default_line.replace('large_received=17', f'large_received={received}').replace(
+            'large_accepted_bytes=1048112', f'large_accepted_bytes={(received - 1) * 65_507}'
+        ).replace('burst_us=1000', f'burst_us={burst}')
+        require(check_rx_evidence(default_case, default_summary.search(line), 47_819,
+                                  {'output': 0, 'input': 0}) == received,
+                'default rx summary and numeric bounds')
+    for old, new in (('port=47819', 'port=047819'), ('port=47819', 'port=0'),
+                     ('armed=true', 'armed=false'), ('profile=fixture-default', 'profile=narrow'),
+                     ('max_connections=8', 'max_connections=64'),
+                     ('bytes_per_second=1048576', 'bytes_per_second=16384'),
+                     ('control_per_second=32', 'control_per_second=31'),
+                     ('source=11.0.0.3:1900', 'source=11.0.0.2:1900'),
+                     ('source=11.0.0.3:1900', 'source=11.0.0.3:1901'),
+                     ('packet_bytes=65507', 'packet_bytes=32768'),
+                     ('budget_rejected=1', 'budget_rejected=0'),
+                     ('code=NATIVE_RATE_LIMIT', 'code=NATIVE_ENDPOINT_DENIED'),
+                     ('scope_retired=true', 'scope_retired=false'),
+                     ('permit_alive=true', 'permit_alive=false'), ('sibling_http=1', 'sibling_http=0'),
+                     ('connection_limit=true', 'connection_limit=false'),
+                     ('connection_recovered=true', 'connection_recovered=false'),
+                     ('revoked=true', 'revoked=false'),
+                     ('resources_rebound=true', 'resources_rebound=false'),
+                     ('resources_rebound=true', 'resources_rebound=true-extra')):
+        require(default_summary.search(default_line.replace(old, new)) is None,
+                f'default rx summary accepted {new}')
+    for line, port, delta in (
+            (default_line.replace('large_received=17', 'large_received=0'), 47_819,
+             {'output': 0, 'input': 0}),
+            (default_line.replace('large_received=17', 'large_received=1').replace(
+                'large_accepted_bytes=1048112', 'large_accepted_bytes=0'), 47_819,
+             {'output': 0, 'input': 0}),
+            (default_line.replace('large_received=17', 'large_received=25').replace(
+                'large_accepted_bytes=1048112', f'large_accepted_bytes={24 * 65_507}'), 47_819,
+             {'output': 0, 'input': 0}),
+            (default_line.replace('large_accepted_bytes=1048112', 'large_accepted_bytes=1048113'),
+             47_819, {'output': 0, 'input': 0}),
+            (default_line.replace('large_accepted_bytes=1048112', 'large_accepted_bytes=0'),
+             47_819, {'output': 0, 'input': 0}),
+            (default_line.replace('burst_us=1000', 'burst_us=400000'), 47_819,
+             {'output': 0, 'input': 0}),
+            (default_line, 47_820, {'output': 0, 'input': 0}),
+            (default_line, 47_819, {'output': 1, 'input': 0}),
+            (default_line, 47_819, {'output': 0, 'input': 1}),
+            (default_line, 47_819, {'output': -1, 'input': 0}),
+            (default_line, 47_819, {})):
+        try:
+            check_rx_evidence(default_case, default_summary.search(line), port, delta)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('default rx accepted bad byte/timing/port/drop evidence')
     # The arm line is the only port input: strict decimal, no leading zero, the whole range, and
     # never the mesh port. Everything else is refused, and a refusal runs no command and writes no
     # acknowledgement.
@@ -2107,10 +2392,10 @@ def selfcheck():
     # The rx controller, offline: exactly two inserts and two read-backs inside one phase, an
     # acknowledgement only after both chains proved the head tuple, and no later action after a
     # first red. Only injected callables and a fixed clock are used; no `nft`, no namespace.
-    def rx_chain_dump(chain, port, head=True):
+    def rx_chain_dump(chain, port, head=True, source=2):
         rules = []
         if head:
-            rules.append(rx_rule(port).replace(
+            rules.append(rx_rule(port, source).replace(
                 'counter accept', 'counter packets 1 bytes 32796 accept'))
         rules += expected_rules('upnp')[chain]
         body = ''.join(f'\t\t{rule}\n' for rule in rules)
@@ -2118,7 +2403,8 @@ def selfcheck():
                 f'\t\ttype filter hook {chain} priority filter; policy drop;\n'
                 f'{body}\t}}\n}}\n').encode()
 
-    def rx_offline(head=True, fail=(), expire=(), finish_late=False):
+    def rx_offline(head=True, fail=(), expire=(), finish_late=False, source=2,
+                   readback_source=None, readback_port=47_819, ack_eof=False):
         calls = []
         acks = []
         now = [0.0]
@@ -2134,112 +2420,162 @@ def selfcheck():
             if argv[:4] == ['nft', 'list', 'chain', 'inet']:
                 if finish_late and argv == rx_readback_argv('input'):
                     now[0] = supervisor.RX_PHASE_TIMEOUT
-                return FakeRun(0, stdout=rx_chain_dump(argv[-1], 47_819, head=head))
+                return FakeRun(0, stdout=rx_chain_dump(
+                    argv[-1], readback_port, head=head,
+                    source=source if readback_source is None else readback_source))
             return FakeRun(0)
 
         def write(_fd, data):
+            if ack_eof:
+                raise BrokenPipeError('offline closed acknowledgement reader')
             acks.append(data)
 
         state = {'port': 47_819, 'commands': [], 'protocol': 'incomplete',
                  'timed_out': False, 'eof': False, 'ack': None}
-        supervisor.rx(0, state, run=run, write=write, clock=lambda: now[0])
+        try:
+            supervisor.rx(0, state, run=run, write=write, clock=lambda: now[0], source=source)
+        except BrokenPipeError:
+            require(ack_eof, 'unexpected rx acknowledgement EOF')
         return state, calls, acks
 
-    state, calls, acks = rx_offline()
-    require(state['protocol'] == 'complete' and state['ack'] == '1 0\n'
-            and acks == [b'1 0\n'], 'rx controller acknowledgement')
-    require(calls == [rx_insert_argv('output', 47_819), rx_readback_argv('output'),
-                      rx_insert_argv('input', 47_819), rx_readback_argv('input')],
-            'rx controller command order')
-    # The supervisor and the harness must build the identical argv and rule, or the post-run check
-    # would describe a rule the supervisor never installed.
-    for chain in RX_CHAINS:
-        require(list(supervisor.rx_insert(chain, 47_819)) == rx_insert_argv(chain, 47_819)
-                and list(supervisor.rx_readback(chain)) == rx_readback_argv(chain),
-                f'rx command builders drifted for {chain}')
-    require(supervisor.rx_rule(47_819) == rx_rule(47_819), 'rx rule builders drifted')
+    for source in (2, 3):
+        state, calls, acks = rx_offline(source=source)
+        require(state['protocol'] == 'complete' and state['ack'] == '1 0\n'
+                and acks == [b'1 0\n'], 'rx controller acknowledgement')
+        require(calls == [rx_insert_argv('output', 47_819, source), rx_readback_argv('output'),
+                          rx_insert_argv('input', 47_819, source), rx_readback_argv('input')],
+                'rx controller command order')
+        for chain in RX_CHAINS:
+            require(list(supervisor.rx_insert(chain, 47_819, source))
+                    == rx_insert_argv(chain, 47_819, source)
+                    and list(supervisor.rx_readback(chain)) == rx_readback_argv(chain),
+                    f'rx command builders drifted for {chain}')
+        require(supervisor.rx_rule(47_819, source) == rx_rule(47_819, source),
+                'rx rule builders drifted')
+        # Failed inserts/read-backs, a wrong source/port, a moved head and a deadline never ack.
+        insert = rx_insert_argv('output', 47_819, source)
+        other = rx_insert_argv('input', 47_819, source)
+        state, calls, acks = rx_offline(source=source, fail=(insert,))
+        require(state['protocol'] == 'command' and not acks and len(state['commands']) == 1
+                and rx_readback_argv('output') not in calls and other not in calls,
+                'rx continued after a failed insert')
+        state, calls, acks = rx_offline(source=source, fail=(rx_readback_argv('output'),))
+        require(state['protocol'] == 'command' and not acks and other not in calls,
+                'rx continued after a failed read-back')
+        for mismatch in ({'head': False}, {'readback_source': 5 - source},
+                         {'readback_port': 47_820}):
+            state, calls, acks = rx_offline(source=source, **mismatch)
+            require(state['protocol'] == 'head' and not acks and other not in calls,
+                    'rx accepted a moved, wrong-source or wrong-port head')
+        state, calls, acks = rx_offline(source=source, expire=(other,))
+        require(state['protocol'] == 'timeout' and state['timed_out'] is True and not acks
+                and rx_readback_argv('input') not in calls,
+                'rx ran past an expired phase')
+        state, calls, acks = rx_offline(source=source, finish_late=True)
+        require(state['protocol'] == 'timeout' and state['timed_out'] is True and not acks
+                and len(calls) == 4,
+                'rx acknowledged after its last read-back crossed the deadline')
+        state, calls, acks = rx_offline(source=source, ack_eof=True)
+        require(state['protocol'] != 'complete' and state['ack'] is None and not acks
+                and len(calls) == 4, 'rx accepted an acknowledgement EOF')
+        text = rx_chain_dump('output', 47_819, source=source).decode()
+        require(supervisor.rx_head_ok(text, 47_819, source)
+                and rx_head_ok(text, 47_819, source)
+                and not supervisor.rx_head_ok(text, 47_819, 5 - source)
+                and not rx_head_ok(text, 47_819, 5 - source), 'rx head source isolation')
+    for source in (0, 1, 4, '3', True, None, '11.0.0.3'):
+        for build in (lambda: rx_rule(47_819, source),
+                      lambda: rx_insert_argv('output', 47_819, source),
+                      lambda: supervisor.rx_rule(47_819, source),
+                      lambda: supervisor.rx_insert('output', 47_819, source),
+                      lambda: rx_offline(source=source)):
+            try:
+                build()
+            except RuntimeError as error:
+                require(str(error) == 'rx source', 'rx source refusal changed')
+            else:
+                raise AssertionError('rx accepted an undeclared source')
     # Literal shape from the first real kernel read-back: nft groups the two UDP predicates.
     observed_head = ('table inet meshfixture {\n\tchain output {\n'
                      '\t\ttype filter hook output priority filter; policy drop;\n'
                      '\t\tip saddr 11.0.0.2 udp sport 1900 udp dport 39478 '
                      'ip daddr 11.0.0.1 counter packets 0 bytes 0 accept\n'
                      '\t\tcounter packets 2 bytes 80 drop\n\t}\n}\n')
-    require(supervisor.rx_head_ok(observed_head, 39_478),
+    require(supervisor.rx_head_ok(observed_head, 39_478)
+            and rx_head_ok(observed_head, 39_478),
             'rx rejected the observed nft predicate order')
-    # A failed insert runs no read-back, no second insert and no acknowledgement.
-    state, calls, acks = rx_offline(fail=(supervisor.rx_insert('output', 47_819),))
-    require(state['protocol'] == 'command' and not acks and len(state['commands']) == 1
-            and rx_readback_argv('output') not in calls
-            and rx_insert_argv('input', 47_819) not in calls,
-            'rx continued after a failed insert')
-    # A failed read-back is never acknowledged and never followed by the other chain.
-    state, calls, acks = rx_offline(fail=(supervisor.rx_readback('output'),))
-    require(state['protocol'] == 'command' and not acks
-            and rx_insert_argv('input', 47_819) not in calls,
-            'rx continued after a failed read-back')
-    # A rule that is not at the head (an append behind the default drop) is a refusal.
-    state, calls, acks = rx_offline(head=False)
-    require(state['protocol'] == 'head' and not acks
-            and rx_insert_argv('input', 47_819) not in calls,
-            'rx accepted an appended rule')
-    # An expiring phase stops where it is.
-    state, calls, acks = rx_offline(expire=(supervisor.rx_insert('input', 47_819),))
-    require(state['protocol'] == 'timeout' and state['timed_out'] is True and not acks
-            and list(supervisor.rx_readback('input')) not in calls,
-            'rx ran past an expired phase')
-    state, calls, acks = rx_offline(finish_late=True)
-    require(state['protocol'] == 'timeout' and state['timed_out'] is True and not acks
-            and len(calls) == 4, 'rx acknowledged after its last read-back crossed the deadline')
 
-    # The rx facts checker: one complete record passes, and every required claim has its own red.
-    rx_steps = [{'chain': chain, 'argv': rx_insert_argv(chain, 47_819), 'returncode': 0,
-                 'stdout': '', 'stderr': '',
-                 'readback_argv': rx_readback_argv(chain), 'readback_returncode': 0,
-                 'readback': 'table inet meshfixture {\n}\n', 'head': True}
-                for chain in RX_CHAINS]
-    rx_facts = {**facts, 'stop': 'none', 'term_seen': False, 'armed': True, 'signal_sent': False,
-                'child_exit': 0,
-                'probes': {'11.0.0.2:1900': True, '11.0.0.1:47817': True,
-                           '11.0.0.1:47819': True},
-                'rx': {'port': 47_819, 'commands': rx_steps, 'protocol': 'complete',
-                       'timed_out': False, 'eof': False, 'ack': '1 0\n'}}
-    check_lifecycle(rx_facts, 'upnp-rx-budget')
-    for broken, case, message in (
-            ({**rx_facts, 'rx': {**rx_facts['rx'], 'protocol': 'eof', 'eof': True}},
-             'upnp-rx-budget', 'rx controller facts'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'], 'ack': None}},
-             'upnp-rx-budget', 'rx controller facts'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'], 'port': 47_817}},
-             'upnp-rx-budget', 'rx controller facts'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': rx_steps[:1]}},
-             'upnp-rx-budget', 'rx controller commands'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'],
-                                 'commands': [{**rx_steps[0], 'returncode': 1}, rx_steps[1]]}},
-             'upnp-rx-budget', 'rx controller commands'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'],
-                                 'commands': [rx_steps[0],
-                                              {**rx_steps[1], 'readback_returncode': 1}]}},
-             'upnp-rx-budget', 'rx controller commands'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'],
-                                 'commands': [rx_steps[0], {**rx_steps[1], 'head': False}]}},
-             'upnp-rx-budget', 'rx controller commands'),
-            ({**rx_facts, 'rx': {**rx_facts['rx'],
-                                 'commands': [{**rx_steps[0],
-                                               'argv': rx_insert_argv('input', 47_819)},
-                                              rx_steps[1]]}},
-             'upnp-rx-budget', 'rx controller commands'),
-            ({**rx_facts, 'probes': {'11.0.0.2:1900': True, '11.0.0.1:47817': True}},
-             'upnp-rx-budget', 'payload ports still bound after exit'),
-            ({**rx_facts, 'probes': {**rx_facts['probes'], '11.0.0.1:47819': False}},
-             'upnp-rx-budget', 'payload ports still bound after exit'),
-            ({**facts, 'rx': rx_facts['rx']}, 'dht-timeout',
-             'rx facts on a case that never runs the controller')):
-        try:
-            check_lifecycle(broken, case)
-        except RuntimeError as error:
-            require(str(error) == message, f'rx fact error changed: {message}')
-        else:
-            raise AssertionError(f'rx fact accepted: {message}')
+    # Both RX facts families use the same checker; each keeps its own source and release probes.
+    for case, source in RX_SOURCES.items():
+        rx_steps = [{'chain': chain, 'argv': rx_insert_argv(chain, 47_819, source), 'returncode': 0,
+                     'stdout': '', 'stderr': '',
+                     'readback_argv': rx_readback_argv(chain), 'readback_returncode': 0,
+                     'readback': rx_chain_dump(chain, 47_819, source=source).decode(), 'head': True}
+                    for chain in RX_CHAINS]
+        probes = {address: True for address in (*PROBE_PORTS[case], '11.0.0.1:47819')}
+        rx_facts = {**facts, 'stop': 'none', 'term_seen': False, 'armed': True, 'signal_sent': False,
+                    'child_exit': 0, 'probes': probes,
+                    'rx': {'port': 47_819, 'commands': rx_steps, 'protocol': 'complete',
+                           'timed_out': False, 'eof': False, 'ack': '1 0\n'}}
+        check_lifecycle(rx_facts, case)
+        for broken, message in (
+                ({**rx_facts, 'armed': False}, 'actor never armed'),
+                ({**rx_facts, 'child_exit': 1}, 'payload child did not exit cleanly'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'protocol': 'eof', 'eof': True}},
+                 'rx controller facts'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'timed_out': True}},
+                 'rx controller facts'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'ack': None}}, 'rx controller facts'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'port': 47_817}}, 'rx controller facts'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'port': 47_820}}, 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': rx_steps[:1]}},
+                 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    {**rx_steps[0], 'returncode': 1}, rx_steps[1]]}}, 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    rx_steps[0], {**rx_steps[1], 'readback_returncode': 1}]}},
+                 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    rx_steps[0], {**rx_steps[1], 'head': False}]}}, 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    {**rx_steps[0], 'argv': rx_insert_argv('input', 47_819, source)}, rx_steps[1]]}},
+                 'rx controller commands'),
+                ({**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    {**rx_steps[0], 'argv': rx_insert_argv('output', 47_819, 5 - source)},
+                    rx_steps[1]]}}, 'rx controller commands'),
+                ({**rx_facts, 'probes': {address: True for address in PROBE_PORTS[case]}},
+                 'payload ports still bound after exit'),
+                ({**rx_facts, 'probes': {**probes, '11.0.0.1:47819': False}},
+                 'payload ports still bound after exit'),
+                ({**rx_facts, 'probes': {f'11.0.0.{5 - source}:1900': True,
+                                       '11.0.0.1:47817': True, '11.0.0.1:47819': True}},
+                 'payload ports still bound after exit')):
+            try:
+                check_lifecycle(broken, case)
+            except RuntimeError as error:
+                require(str(error) == message, f'rx fact error changed: {message}')
+            else:
+                raise AssertionError(f'rx fact accepted: {message}')
+        if case == default_case:
+            for readback in (rx_chain_dump('output', 47_819, source=2).decode(),
+                             rx_chain_dump('output', 47_820, source=3).decode(),
+                             rx_chain_dump('output', 47_819, head=False).decode(), ''):
+                broken = {**rx_facts, 'rx': {**rx_facts['rx'], 'commands': [
+                    {**rx_steps[0], 'readback': readback}, rx_steps[1]]}}
+                try:
+                    check_lifecycle(broken, case)
+                except RuntimeError as error:
+                    require(str(error) == 'rx controller commands',
+                            'default rx read-back error changed')
+                else:
+                    raise AssertionError('default rx trusted a head flag without its exact tuple')
+    try:
+        check_lifecycle({**facts, 'rx': rx_facts['rx']}, 'dht-timeout')
+    except RuntimeError as error:
+        require(str(error) == 'rx facts on a case that never runs the controller',
+                'rx context refusal changed')
+    else:
+        raise AssertionError('a non-rx case accepted rx facts')
 
     # The post-run ruleset: strictly the original prototype plus one exact head rule per filter
     # chain, with its own accept counter. Appended, missing, widened, wrong-port, extra, zero-packet
@@ -2250,8 +2586,9 @@ def selfcheck():
         written = []
 
         def post_text(head_chains=('output', 'input'), where='head', port=47_819, packets=1,
-                      attack_bytes=32_796, extra=None, wildcard=False, drop_packets=0):
-            rule = (f'ip saddr 11.0.0.2 udp sport 1900 udp dport {port} ip daddr '
+                      attack_bytes=32_796, extra=None, wildcard=False, drop_packets=0,
+                      source=2, source_port=1900):
+            rule = (f'ip saddr 11.0.0.{source} udp sport {source_port} udp dport {port} ip daddr '
                     f'{"11.0.0.1-11.0.0.3" if wildcard else "11.0.0.1"} '
                     f'counter packets {packets} bytes {attack_bytes} accept')
             text = 'table inet meshfixture {\n'
@@ -2272,11 +2609,12 @@ def selfcheck():
                 text += '\t}\n'
             return (text + '}\n').encode()
 
-        def ruleset(text, case='upnp-rx-budget', head=rx_rule(47_819)):
+        def ruleset(text, case='upnp-rx-budget', head=rx_rule(47_819), rx_packets=1):
             path = base / f'post-{len(written)}.ruleset'
             written.append(path)
             path.write_bytes(text)
-            check_ruleset(path, case, head)
+            check_ruleset(path, case, head, rx_packets)
+            return path
 
         # The strict positive: exactly the prototype plus the one rule at each head, one packet of
         # the attack size on each counter.
@@ -2319,6 +2657,63 @@ def selfcheck():
             require(str(error) == 'nftables output rules', 'upnp attack rule error changed')
         else:
             raise AssertionError('the old Upnp case accepted the attack rule')
+        # Reuse the same ruleset builder for default-profile counts: every packet, including the
+        # rejected one, must have crossed both exact gateway-source heads, never the base rule.
+        default_head = rx_rule(47_819, 3)
+        for received in (2, 17, 24):
+            ruleset(post_text(source=3, packets=received, attack_bytes=received * 65_535),
+                    default_case, default_head, received)
+        for change, message in (
+                ({'source': 2}, 'nftables output rules'),
+                ({'source': 4}, 'nftables output rules'),
+                ({'source_port': 1901}, 'nftables output rules'),
+                ({'port': 47_820}, 'nftables output rules'),
+                ({'wildcard': True}, 'nftables output rules'),
+                ({'where': 'append'}, 'nftables output rules'),
+                ({'head_chains': ('output',)}, 'nftables input rules'),
+                ({'head_chains': (), 'drop_packets': 1}, 'nftables output rules'),
+                ({'extra': rx_rule(47_819, 2)}, 'nftables output rules'),
+                ({'packets': 0}, 'rx accept counter'),
+                ({'packets': 16}, 'rx accept counter'),
+                ({'packets': 18}, 'rx accept counter'),
+                ({'attack_bytes': 17 * 65_507 - 1}, 'rx accept counter')):
+            settings = {'source': 3, 'packets': 17, 'attack_bytes': 17 * 65_535, **change}
+            try:
+                ruleset(post_text(**settings), default_case, default_head, 17)
+            except RuntimeError as error:
+                require(str(error) == message, f'default rx ruleset refusal changed: {error}')
+            else:
+                raise AssertionError('default rx accepted a wrong tuple or packet counter')
+        for case in CASES.keys() - RX_SOURCES.keys():
+            try:
+                ruleset(post_text(source=3), case, default_head)
+            except RuntimeError as error:
+                require(str(error) == 'rx head outside controlled case',
+                        'rx rule context refusal changed')
+            else:
+                raise AssertionError('a non-rx case accepted a head rule')
+        for case, head in (('upnp-rx-budget', default_head),
+                           (default_case, rx_rule(47_819)),
+                           *((default_case, rx_rule(port, 3))
+                             for port in (0, 47_817, 65_536, '047819'))):
+            try:
+                ruleset(post_text(source=3), case, head)
+            except RuntimeError as error:
+                require(str(error) == 'rx head tuple', 'rx fixed tuple refusal changed')
+            else:
+                raise AssertionError('rx accepted another source or invalid control port')
+        baseline = ruleset(post_text(head_chains=()), default_case, head=None)
+        dropped_path = ruleset(post_text(source=3, packets=17, attack_bytes=17 * 65_535,
+                                         drop_packets=1), default_case, default_head, 17)
+        delta = {chain: drop_packets(dropped_path, chain) - drop_packets(baseline, chain)
+                 for chain in RX_CHAINS}
+        try:
+            check_rx_evidence(default_case, default_summary.search(default_line), 47_819, delta)
+        except RuntimeError as error:
+            require(str(error) == 'default rx nftables drop delta',
+                    'default rx drop evidence refusal changed')
+        else:
+            raise AssertionError('default rx treated a measured default drop as Native rejection')
     # Run receipts and facts are created once with 0600 and never chmod'ed afterwards; both refuse
     # to overwrite an existing file. Own temporary directory only.
     with tempfile.TemporaryDirectory() as own:
@@ -2356,7 +2751,6 @@ def selfcheck():
     # The B-10 payload descriptor binds to the exact size the harness measured on this very
     # descriptor: 5 MiB is legal, a wrong size is not. Real memfd/fstat/fcntl metadata only; this
     # passes no ELF, executes nothing, starts no child and needs no namespace.
-    from unittest.mock import patch
     real_uid = os.geteuid()
     payload_fd = os.memfd_create('payload-selfcheck', os.MFD_ALLOW_SEALING)
     weak_fd = os.memfd_create('payload-seal-selfcheck', os.MFD_ALLOW_SEALING)
@@ -2494,7 +2888,6 @@ def selfcheck():
                 return False
         with ThreadPoolExecutor(max_workers=2) as pool:
             require(sorted(pool.map(competing_claim, range(2))) == [False, True], 'concurrent replay')
-        from unittest.mock import patch
         failed_digest = sha(b'non-authorizing directory sync failure')
         with patch(__name__ + '.sync_directory', side_effect=OSError('injected directory sync failure')):
             try:

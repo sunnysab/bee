@@ -429,6 +429,11 @@ fn rx_limits() -> Limits {
 /// One attack datagram: larger than the whole per-second ceiling, so no refill can pay for it.
 const RX_ATTACK_BYTES: usize = 32_768;
 
+/// The largest IPv4 UDP payload; the default byte bucket needs several real receives to fill.
+const DEFAULT_RX_PACKET_BYTES: usize = 65_507;
+const DEFAULT_RX_MAX_PACKETS: usize = 24;
+const DEFAULT_RX_BURST: Duration = Duration::from_millis(400);
+
 /// The one line this payload writes to the supervisor: strict decimal, no leading zero.
 fn arm_line(port: u16) -> String {
     format!("armed {port}\n")
@@ -501,6 +506,31 @@ fn native_rx_limits_stay_narrow_and_the_arm_line_is_exact() {
     assert!(!ack_ready("1 0"));
     assert!(!ack_ready("0 1\n"));
     assert!(!ack_ready("1 0\n\n"));
+}
+
+/// The default Native I/O profile needs a multi-packet burst, whose bytes exceed even a full
+/// bucket plus its maximum real-time refill. Two positive-control datagrams and the entire burst
+/// still fit the initial control bucket; this calculation performs no socket or Native I/O.
+#[test]
+fn native_default_rx_burst_exceeds_refill_without_exhausting_control() {
+    let limits = fixture_limits();
+    assert_eq!(
+        (
+            limits.max_connections,
+            limits.max_bytes_per_second,
+            limits.control_objects_per_second,
+        ),
+        (8, 1_048_576, 32)
+    );
+    assert_eq!(DEFAULT_RX_PACKET_BYTES, 65_507);
+    assert_eq!(DEFAULT_RX_MAX_PACKETS, 24);
+    assert_eq!(DEFAULT_RX_BURST, Duration::from_millis(400));
+    assert!((DEFAULT_RX_PACKET_BYTES as u64) < limits.max_bytes_per_second);
+    let unit = 1_000_000_000u128;
+    let burst = DEFAULT_RX_MAX_PACKETS as u128 * DEFAULT_RX_PACKET_BYTES as u128 * unit;
+    let ceiling = u128::from(limits.max_bytes_per_second);
+    assert!(burst > ceiling * unit + ceiling * DEFAULT_RX_BURST.as_nanos());
+    assert!(DEFAULT_RX_MAX_PACKETS + 2 < usize::from(limits.control_objects_per_second));
 }
 
 /// The deadline helper never polls work whose absolute deadline already passed.
@@ -1197,6 +1227,21 @@ fn igd_descriptor_request(target: SocketAddrV4) -> controlled::HttpRequest {
 #[test]
 #[ignore = "requires fixed current mapping authorization and owned namespace"]
 fn owned_native_upnp_rx_budget() -> Result<()> {
+    run_upnp_rx_budget(false)
+}
+
+/// Authorized receive pressure at the original Native I/O limits, not a Node heap-budget or
+/// complete UPnP proof. The controlled sender uses the declared gateway source, one packet at a
+/// time; the narrower case keeps its original non-gateway source.
+#[test]
+#[ignore = "requires fixed current mapping authorization and owned namespace"]
+fn owned_native_upnp_default_rx_budget() -> Result<()> {
+    run_upnp_rx_budget(true)
+}
+
+/// Keeps the original narrow single-packet branch and its shared lifecycle checks together with
+/// the default-profile branch. Neither profile changes a product limit or the supervisor grant.
+fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(20);
     let build = fixture_build_authority()?;
@@ -1211,7 +1256,12 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
         Identity::generate()?,
     ];
     let network = network_id(&ids[0].public());
-    let capability = permit(&ids, MappingProtocol::Upnp, rx_limits())?;
+    let limits = if default_budget {
+        fixture_limits()
+    } else {
+        rx_limits()
+    };
+    let capability = permit(&ids, MappingProtocol::Upnp, limits.clone())?;
     let authority = Identity::generate()?;
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
@@ -1402,10 +1452,15 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     }
     // Binding 1900 needs no privilege and coexists with the fixture's wildcard socket through the
     // existing `reuse_socket` helper; this process still gains no capability.
-    let attacker = UdpSocket::from(reuse_socket(
-        SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 2), 1900),
-        libc::SOCK_DGRAM,
-    )?);
+    let attack_source = SocketAddrV4::new(
+        if default_budget {
+            *GATEWAY.ip()
+        } else {
+            Ipv4Addr::new(11, 0, 0, 2)
+        },
+        1900,
+    );
+    let attacker = UdpSocket::from(reuse_socket(attack_source, libc::SOCK_DGRAM)?);
     // The supervisor alone installs the exact input and output head rules. This payload only
     // announces the actual control port and waits for the acknowledgement, so it never runs `nft`.
     let armed = inherited_fd("BEE_NATIVE_LIFECYCLE_ARMED_FD")?;
@@ -1422,30 +1477,96 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     if Instant::now() >= deadline {
         return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
     }
-    // Exactly one datagram after the acknowledgement. Its true `MSG_TRUNC` length is larger than
-    // the whole per-second ceiling, so the shared charge must refuse it deterministically.
-    let attack = vec![0xABu8; RX_ATTACK_BYTES];
-    if attacker.send_to(&attack, SocketAddr::V4(control))? != RX_ATTACK_BYTES {
-        return Err(Error::Invalid("MAPPING_FIXTURE_ATTACK"));
-    }
-    // The only packet this source sends is already queued; release its bind before the remaining
-    // assertions so no fixture socket outlives the success output.
-    drop(attacker);
-    let mut tiny = [0u8; 256];
-    let refused = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
-        .expect_err("the oversized attack must be refused");
-    let code = refused
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Error>());
-    if refused.kind() != std::io::ErrorKind::PermissionDenied
-        || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
-    {
-        return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
+    let mut large_received = 0usize;
+    let mut large_accepted_bytes = 0usize;
+    let mut burst_elapsed = Duration::ZERO;
+    if default_budget {
+        // prepare/new_bound_controlled only establish metadata and a kernel-event listener. No
+        // local port, probe or mapping is requested, so that service performs no Native I/O. The
+        // permit starts with 32 control units and only the search/reply above spent two: even all
+        // 24 receives cannot exhaust control. Refill only increases that lower bound.
+        if attacker.local_addr()? != SocketAddr::V4(attack_source) {
+            return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_SOURCE"));
+        }
+        attacker.set_nonblocking(true)?;
+        let pressure = vec![0xABu8; DEFAULT_RX_PACKET_BYTES];
+        let mut received = vec![0u8; DEFAULT_RX_PACKET_BYTES];
+        let burst_started = Instant::now();
+        let burst_deadline = deadline.min(burst_started + DEFAULT_RX_BURST);
+        let mut limited = false;
+        for _ in 0..DEFAULT_RX_MAX_PACKETS {
+            if Instant::now() >= burst_deadline {
+                return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_DEADLINE"));
+            }
+            if attacker.send_to(&pressure, SocketAddr::V4(control))? != pressure.len() {
+                return Err(Error::Invalid("MAPPING_FIXTURE_ATTACK"));
+            }
+            // Never queue the next packet until this Native receive consumed the previous one.
+            // A full-size buffer avoids source/length rejection after a successful byte charge.
+            let result = rx_work(&runtime, burst_deadline, datagram.recv_from(&mut received));
+            if Instant::now() >= burst_deadline {
+                return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_DEADLINE"));
+            }
+            match result {
+                Ok((read, source)) => {
+                    if read != pressure.len() || source != gateway_reply || received != pressure {
+                        return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_PACKET"));
+                    }
+                    large_received += 1;
+                    large_accepted_bytes += read;
+                }
+                Err(refused) => {
+                    let code = refused
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<Error>());
+                    if refused.kind() != io::ErrorKind::PermissionDenied
+                        || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
+                    {
+                        return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
+                    }
+                    // receive() consumed this one queued packet before returning the exact
+                    // budget error. It is included in consumed count, not accepted byte count.
+                    large_received += 1;
+                    limited = true;
+                    break;
+                }
+            }
+        }
+        burst_elapsed = burst_started.elapsed();
+        drop(attacker);
+        if Instant::now() >= burst_deadline || burst_elapsed >= DEFAULT_RX_BURST {
+            return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_DEADLINE"));
+        }
+        if !limited || large_accepted_bytes == 0 {
+            return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_NO_LIMIT"));
+        }
+    } else {
+        // Exactly one datagram after the acknowledgement. Its true `MSG_TRUNC` length is larger
+        // than the whole per-second ceiling, so the shared charge must refuse it deterministically.
+        let attack = vec![0xABu8; RX_ATTACK_BYTES];
+        if attacker.send_to(&attack, SocketAddr::V4(control))? != RX_ATTACK_BYTES {
+            return Err(Error::Invalid("MAPPING_FIXTURE_ATTACK"));
+        }
+        // The only packet this source sends is already queued; release its bind before the
+        // remaining assertions so no fixture socket outlives the success output.
+        drop(attacker);
+        let mut tiny = [0u8; 256];
+        let refused = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
+            .expect_err("the oversized attack must be refused");
+        let code = refused
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Error>());
+        if refused.kind() != std::io::ErrorKind::PermissionDenied
+            || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
+        {
+            return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
+        }
     }
     let permit_after_attack = capability.core().check().is_ok();
     if !permit_after_attack {
         return Err(Error::Invalid("MAPPING_FIXTURE_PERMIT"));
     }
+    let mut tiny = [0u8; 256];
     let retired = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
         .expect_err("the retired control socket must refuse another read");
     if retired.kind() != std::io::ErrorKind::PermissionDenied
@@ -1453,9 +1574,23 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     {
         return Err(Error::Invalid("MAPPING_FIXTURE_RETIRED"));
     }
+    if default_budget {
+        // Local retirement does not refill the shared byte bucket. Give the small sibling GET
+        // 20ms of real refill after the burst, under the original deadline, rather than retrying
+        // an exchange that happened to start with fewer bytes than its request needs.
+        rx_work(&runtime, deadline, async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })?;
+    }
     // A real same-permit HTTP GET of the existing descriptor: the shared capability still serves
     // authorized I/O after the local SSDP socket was retired. It is an old Upnp prototype tuple,
     // so the armed head rules only cover the attack and never this exchange.
+    let descriptions_before = if default_budget {
+        igd.facts.lock().unwrap().descriptions
+    } else {
+        0
+    };
     let descriptor = rx_work(
         &runtime,
         deadline,
@@ -1470,6 +1605,18 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     if descriptor.as_slice() != IGD_DESCRIPTOR.as_bytes()
         || igd.facts.lock().unwrap().descriptions == 0
     {
+        return Err(Error::Invalid("MAPPING_FIXTURE_HTTP_DESCRIPTOR"));
+    }
+    let sibling_http = if default_budget {
+        igd.facts
+            .lock()
+            .unwrap()
+            .descriptions
+            .saturating_sub(descriptions_before)
+    } else {
+        0
+    };
+    if default_budget && sibling_http != 1 {
         return Err(Error::Invalid("MAPPING_FIXTURE_HTTP_DESCRIPTOR"));
     }
     // Eight real shared slots: this datagram holds one, so seven more fill the grant and the next
@@ -1533,7 +1680,8 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     })
     .map_err(|_| Error::Invalid("MAPPING_FIXTURE_SHUTDOWN"))?;
     // Unwind the real owners: the IGD fixture, the bound client, the datagram, the Node and the
-    // runtime. Rebinding is the supervisor's independent check, not a claim made here.
+    // runtime. The default case also checks local binds; the supervisor retains its independent
+    // final OS witness for both cases.
     drop(datagram);
     drop(client);
     drop(factory);
@@ -1541,18 +1689,48 @@ fn owned_native_upnp_rx_budget() -> Result<()> {
     drop(igd);
     drop(node);
     drop(runtime);
+    if default_budget {
+        // Plain UDP binds cannot coexist with the live non-reuse Native sockets. The IGD probe
+        // separately checks both of its SSDP binds and its listening HTTP tuple after join/drop.
+        drop(UdpSocket::bind(MESH)?);
+        drop(UdpSocket::bind(control)?);
+        if !igd_released(*GATEWAY.ip(), GATEWAY_HTTP_PORT) {
+            return Err(Error::Invalid("MAPPING_FIXTURE_DEFAULT_RX_REBIND"));
+        }
+    }
     // The success line is emitted only after every bound work item, including cleanup, finished
     // inside the original deadline; no keys, tickets, cookies or payload bytes are printed.
     if Instant::now() >= deadline {
         return Err(Error::Invalid("MAPPING_FIXTURE_DEADLINE"));
     }
-    eprintln!(
-        "native_upnp_rx port={} armed=true attack_bytes={} sent=1 refused=true \
-         code=NATIVE_RATE_LIMIT http=1 permit_after_attack=valid retired=true \
-         connection_limit=true revoked=true",
-        control.port(),
-        RX_ATTACK_BYTES
-    );
+    if default_budget {
+        eprintln!(
+            "native_upnp_default_rx port={} armed=true profile=fixture-default max_connections={} \
+             bytes_per_second={} control_per_second={} source={} packet_bytes={} \
+             large_received={} large_accepted_bytes={} budget_rejected=1 burst_us={} \
+             code=NATIVE_RATE_LIMIT scope_retired=true permit_alive={} sibling_http={} \
+             connection_limit=true connection_recovered=true revoked=true resources_rebound=true",
+            control.port(),
+            limits.max_connections,
+            limits.max_bytes_per_second,
+            limits.control_objects_per_second,
+            attack_source,
+            DEFAULT_RX_PACKET_BYTES,
+            large_received,
+            large_accepted_bytes,
+            burst_elapsed.as_micros(),
+            permit_after_attack,
+            sibling_http,
+        );
+    } else {
+        eprintln!(
+            "native_upnp_rx port={} armed=true attack_bytes={} sent=1 refused=true \
+             code=NATIVE_RATE_LIMIT http=1 permit_after_attack=valid retired=true \
+             connection_limit=true revoked=true",
+            control.port(),
+            RX_ATTACK_BYTES
+        );
+    }
     Ok(())
 }
 

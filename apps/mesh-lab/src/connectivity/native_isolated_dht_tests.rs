@@ -1738,6 +1738,15 @@ fn owned_native_chain_ticket_revision() -> Result<()> {
     chain_body(ChainMode::TicketRevision)
 }
 
+/// The same revision withdrawal followed by protected revision-two seeds, stranger refusal and
+/// real authenticated DATA. This fixture needs its own explicit dynamic-peer authorization.
+#[cfg(feature = "connectivity-mapping")]
+#[test]
+#[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
+fn owned_native_chain_ticket_data() -> Result<()> {
+    chain_body(ChainMode::TicketRevisionData)
+}
+
 /// Negative matrix, interface: a socket the permit does not declare must be refused even though it
 /// sits in the same fixture namespace.
 #[cfg(feature = "connectivity-mapping")]
@@ -1756,7 +1765,7 @@ fn owned_native_chain_capability_revoked() -> Result<()> {
     chain_body(ChainMode::RevokeCapability)
 }
 
-/// Which part of the chain this run exercises. Every mode shares the same fixture and permissions.
+/// Which part of the chain this run exercises; only the two DATA modes need the peer role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainMode {
     Full,
@@ -1768,6 +1777,7 @@ enum ChainMode {
     MemberExpired,
     ReplayRejected,
     TicketRevision,
+    TicketRevisionData,
     ForeignInterface,
     RevokeCapability,
 }
@@ -1970,6 +1980,11 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
 
 fn chain_body(mode: ChainMode) -> Result<()> {
     let degraded = mode == ChainMode::DhtUnreachable;
+    let ticket_data = mode == ChainMode::TicketRevisionData;
+    let ticket_revision = matches!(
+        mode,
+        ChainMode::TicketRevision | ChainMode::TicketRevisionData
+    );
     use super::native_mapping_tests::{Forwarder, Gateway};
 
     let started = Instant::now();
@@ -2003,10 +2018,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             mesh: MESH,
             source: SOURCE,
             mapping: true,
-            // The publisher admits the relayed dial as well, which is what the authorized
-            // relaxation of the mapping fixture allows; only the Full case reaches the peer
-            // stage, so every other mode returns before it ever asks for that role.
-            discovery: mode == ChainMode::Full,
+            // Only Full and the separately authorized revision-two DATA case reach the peer
+            // stage; the original TicketRevision negative never asks for this role.
+            discovery: matches!(mode, ChainMode::Full | ChainMode::TicketRevisionData),
             extra: vec![(Host::Work, MESH_B)],
             peer: Some(ids_b[0].public()),
         },
@@ -2030,8 +2044,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         },
         &authority,
     )?;
-    // The peer admits this ticket, so it must survive the local enrollment below.
-    let ticket_a = ticket.clone();
+    // Full keeps revision one; only a successfully admitted replacement may supply the new case's
+    // peer seed after the strict withdrawal stage below.
+    let mut ticket_a = ticket.clone();
     // Both tickets exist before either node enrolls: each side's protected seed carries the other
     // side's ticket, and the publisher's policy needs the peer id.
     let ticket_b = Ticket::sign(
@@ -2203,7 +2218,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             valid_until: wall + 3600,
         }),
     ];
-    let ticket_reservations = if mode == ChainMode::TicketRevision {
+    let ticket_reservations = if ticket_revision {
         actions
             .iter()
             .filter_map(|action| match action {
@@ -2262,6 +2277,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let mut revoke_record: Option<(String, u64, u64)> = None;
     let mut interface_record: Option<String> = None;
     let mut ticket_record = None;
+    let mut ticket_data_record = None;
+    let mut stranger_code = None;
     let probe_permit = permit.clone();
     let mut changed_gateway: Option<(Gateway, Forwarder)> = None;
     let result = (|| -> Result<()> {
@@ -2278,8 +2295,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             0,
         )?;
         for (index, op) in ops.into_iter().enumerate() {
+            if ticket_data && Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
             node.submit_config(op, wall, 0)?;
             let commit = Instant::now() + Duration::from_secs(3);
+            let commit = if ticket_data {
+                std::cmp::min(deadline, commit)
+            } else {
+                commit
+            };
             while !node.management_ready()
                 || node
                     .management_state()
@@ -2293,9 +2318,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }
         }
         eprintln!("native_isolated_chain stage=config");
-        // IPAM can withdraw connectivity without moving M8, so this added Ticket-only
-        // synchronization keeps materialization out of the later revision observation.
-        let ticket_head = if mode == ChainMode::TicketRevision {
+        // IPAM can withdraw connectivity without moving M8, so both revision modes use the
+        // original readiness synchronization before observing the signed revision change.
+        let ticket_head = if ticket_revision {
             let head = node
                 .management_state()
                 .map(|state| state.head())
@@ -2334,7 +2359,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // thread sleep would never run its first attempt.
         let observation = {
             let mapping_deadline = Instant::now() + Duration::from_secs(10);
-            let mapping_deadline = if mode == ChainMode::TicketRevision {
+            let mapping_deadline = if ticket_revision {
                 std::cmp::min(deadline, mapping_deadline)
             } else {
                 mapping_deadline
@@ -2346,7 +2371,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 mapping_deadline,
                 |node| node.port_mapping_observation().is_some(),
             );
-            if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+            if ticket_revision && Instant::now() >= deadline {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
             }
             if driven.is_err() {
@@ -2381,7 +2406,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
         // expired answer would silently close the announce gate.
         let probe_deadline = Instant::now() + Duration::from_secs(1);
-        let probe_deadline = if mode == ChainMode::TicketRevision {
+        let probe_deadline = if ticket_revision {
             std::cmp::min(deadline, probe_deadline)
         } else {
             probe_deadline
@@ -2401,7 +2426,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     && forwarder.facts().0 >= 1
             },
         );
-        if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+        if ticket_revision && Instant::now() >= deadline {
             return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
         }
         let (forwarded, _returned, sources, forward_error) = forwarder.facts();
@@ -2484,7 +2509,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 published |= found;
                 found
             });
-        if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+        if ticket_revision && Instant::now() >= deadline {
             return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
         }
         eprintln!("native_isolated_chain stage=put-forced forced={forced}");
@@ -2564,7 +2589,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if hits.load(Ordering::Relaxed) == 0 {
             return Err(Error::Invalid("NATIVE_CHAIN_ITERATION_UNPROVEN"));
         }
-        if mode == ChainMode::TicketRevision {
+        if ticket_revision {
             use crate::connectivity::discovery::{TestAnnounceOutcome, TestCycleHandle};
 
             // Keep non-owning readers of the actual published fact, never synthetic approval.
@@ -2771,9 +2796,6 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let inflight_announces = announces
                 .load(Ordering::Relaxed)
                 .saturating_sub(announces_before);
-            let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
-            let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
-            let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
             ticket_record = Some((
                 revision_before,
                 revision_after,
@@ -2787,14 +2809,23 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 cycle,
                 inflight_announces,
             ));
-            summary = Some((
-                old_observation.external,
-                0,
-                hits.load(Ordering::Relaxed),
-                0,
-                generation_before,
-            ));
-            return Ok(());
+            if ticket_data {
+                // No second mapping or PUT attempt: the same positive control precedes the
+                // withdrawal, and only its accepted new ticket can authorize the later peer.
+                ticket_a = replacement;
+            } else {
+                let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
+                let probe = UdpSocket::bind(SocketAddrV4::new(*MESH.ip(), 0))?;
+                let _ = probe.send_to(b"probe", SocketAddr::V4(probed));
+                summary = Some((
+                    old_observation.external,
+                    0,
+                    hits.load(Ordering::Relaxed),
+                    0,
+                    generation_before,
+                ));
+                return Ok(());
+            }
         }
         if mode == ChainMode::ForeignInterface {
             // An address that is neither this node's listener nor any declared endpoint, inside the
@@ -3417,8 +3448,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             ));
             return Ok(());
         }
-        // Gate C peer half: a second member shares the protected discovery record, admits the
-        // publisher's ticket and looks the record up with its own Native client.
+        // Gate C peer half begins only after the complete revision stage in the new case.
+        // Its protected seed carries the accepted ticket, never an identity inferred from a hint.
+        if ticket_data && Instant::now() >= deadline {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
         eprintln!("native_isolated_chain stage=peer");
         let record_b = scratch.0.join("discovery-peer");
         std::fs::copy(scratch.record(), &record_b)?;
@@ -3530,6 +3564,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }),
         ];
         for (index, action) in actions_b.into_iter().enumerate() {
+            if ticket_data && Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
             let op = Op::signed(
                 &crate::identity::load(&scratch.0.join("governance-key"))?,
                 Claims {
@@ -3545,6 +3582,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             node_b.submit_config(op, wall, 0)?;
             let commit = Instant::now() + Duration::from_secs(3);
+            let commit = if ticket_data {
+                std::cmp::min(deadline, commit)
+            } else {
+                commit
+            };
             while !node_b.management_ready()
                 || node_b
                     .management_state()
@@ -3557,12 +3599,18 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+        if ticket_data {
+            assert_eq!(ticket_a.claims.revision, 2);
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
+        }
         let seed_path = scratch.0.join("seeds-peer");
         drop(crate::connectivity::DiscoverySeeds::create(
             &seed_path,
             network,
             peer,
-            &[ticket_a],
+            std::slice::from_ref(&ticket_a),
         )?);
         let seeds = crate::connectivity::DiscoverySeeds::load(&seed_path, network, peer)?;
         node_b.enable_discovery_with_seeds(
@@ -3584,8 +3632,79 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if node_b.trust.member(&local).is_err() {
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_SEED"));
         }
+        let ticket_current = |publisher: &Node, reader: &Node| {
+            publisher.enrollment.as_ref().is_some_and(|state| {
+                state.own == ticket_a && state.members.ticket(&local) == Some(&ticket_a)
+            }) && reader
+                .enrollment
+                .as_ref()
+                .is_some_and(|state| state.members.ticket(&local) == Some(&ticket_a))
+        };
+        if ticket_data {
+            assert!(ticket_current(&node, &node_b));
+            assert_eq!(node_b.trust.members.len(), 2);
+            // The ordinary entry point must refuse an unknown identity before creating a
+            // placeholder, handshake, route or queued frame. No stranger actor or socket exists.
+            let stranger = Identity::generate()?.id();
+            assert!(!node_b.trust.members.contains_key(&stranger));
+            let now = started.elapsed().as_millis() as u64;
+            node_b.check_native()?;
+            node_b.check_native_sockets()?;
+            node_b.check_member_lease(local, now, false)?;
+            let members = &node_b
+                .enrollment
+                .as_ref()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_ENROLLMENT"))?
+                .members;
+            members.get(&peer, wall, now)?;
+            members.get(&local, wall, now)?;
+            node_b.check_discovery_management(local, wall, now)?;
+            node_b.trust.member(&peer)?;
+            node_b.trust.member(&local)?;
+            let before = (
+                node_b.trust.members.len(),
+                node_b.neighbors.len(),
+                node_b.handshakes.len(),
+                node_b.session_count(),
+                node_b.paths.path_count(),
+                node_b.routes.len(),
+                node_b.pending.len(),
+                node_b.responses.len(),
+                node_b.inbox.len(),
+            );
+            stranger_code = Some(
+                match node_b.begin_discovered_neighbor(
+                    stranger,
+                    SocketAddr::V4(observation.external),
+                    wall,
+                    now,
+                ) {
+                    Err(Error::Invalid(code @ "NOT_AUTHORIZED")) => code,
+                    Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_CODE")),
+                    Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_ACCEPTED")),
+                },
+            );
+            assert_eq!(
+                before,
+                (
+                    node_b.trust.members.len(),
+                    node_b.neighbors.len(),
+                    node_b.handshakes.len(),
+                    node_b.session_count(),
+                    node_b.paths.path_count(),
+                    node_b.routes.len(),
+                    node_b.pending.len(),
+                    node_b.responses.len(),
+                    node_b.inbox.len(),
+                )
+            );
+            assert!(!node_b.trust.members.contains_key(&stranger));
+            assert!(!node_b.neighbors.contains_key(&stranger));
+            assert!(!node_b.routes.contains_key(&stranger));
+            assert!(ticket_current(&node, &node_b));
+        }
         let mut got = false;
-        let _ =
+        let lookup =
             super::native_mapping_tests::drive(&runtime, &mut node_b, started, deadline, |node| {
                 got |= node
                     .discovery
@@ -3594,6 +3713,12 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
                 got
             });
+        if ticket_data {
+            lookup?;
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
+        }
         eprintln!(
             "native_isolated_chain stage=peer-lookup got={got} expected={}",
             observation.external
@@ -3610,9 +3735,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         };
         let pump_pair = |a: &mut Node, b: &mut Node, started: Instant| -> Result<()> {
             for _ in 0..32 {
+                if ticket_data && Instant::now() >= deadline {
+                    return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+                }
                 let (wall, now) = clock(started)?;
                 a.poll(wall, now)?;
                 b.poll(wall, now)?;
+            }
+            if ticket_data && Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
             }
             Ok(())
         };
@@ -3629,6 +3760,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             Err(other) => return Err(other),
         }
         let connect_deadline = Instant::now() + Duration::from_secs(10);
+        let connect_deadline = if ticket_data {
+            std::cmp::min(deadline, connect_deadline)
+        } else {
+            connect_deadline
+        };
         while Instant::now() < connect_deadline {
             pump_pair(&mut node, &mut node_b, started)?;
             if node_b.neighbor_epoch(local).is_some() && node.neighbor_epoch(peer).is_some() {
@@ -3664,6 +3800,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // The path is installed by the peer, so its own id must be the first hop.
         let route = node_b.install(vec![peer, local], 60, wall_now, now)?;
         let path_deadline = Instant::now() + Duration::from_secs(5);
+        let path_deadline = if ticket_data {
+            std::cmp::min(deadline, path_deadline)
+        } else {
+            path_deadline
+        };
         while Instant::now() < path_deadline && !node_b.is_active(route, now) {
             pump_pair(&mut node, &mut node_b, started)?;
             thread::sleep(Duration::from_millis(5));
@@ -3683,11 +3824,27 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // A static claim reaches Active only after two ticks and a two second observation window,
         // so the send waits that window out instead of racing it.
         let settle = Instant::now() + Duration::from_secs(3);
+        let settle = if ticket_data {
+            std::cmp::min(deadline, settle)
+        } else {
+            settle
+        };
         while Instant::now() < settle {
             pump_pair(&mut node, &mut node_b, started)?;
             thread::sleep(Duration::from_millis(20));
         }
+        if ticket_data && Instant::now() >= deadline {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
         let (_, now) = clock(started)?;
+        if ticket_data {
+            let transport = node_b.path_transport(route, false, now)?;
+            assert_eq!((transport.peer, transport.next_hop), (local, local));
+            assert_eq!(transport.remote_addr, SocketAddr::V4(observation.external));
+            assert_eq!(transport.epoch, session);
+            assert_eq!(transport.hop_epoch, epoch);
+            assert!(ticket_current(&node, &node_b));
+        }
         if let Err(error) = node_b.send_ip(route, &packet, 8, None, now) {
             eprintln!(
                 "native_isolated_chain stage=data-miss error={error} peer_drops={:?} \
@@ -3697,13 +3854,28 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(error);
         }
         let data_deadline = Instant::now() + Duration::from_secs(5);
+        let data_deadline = if ticket_data {
+            std::cmp::min(deadline, data_deadline)
+        } else {
+            data_deadline
+        };
         let mut delivered = false;
         while Instant::now() < data_deadline {
             pump_pair(&mut node, &mut node_b, started)?;
-            if node
-                .receive_ip()
-                .is_some_and(|received| received.packet == packet)
-            {
+            if node.receive_ip().is_some_and(|received| {
+                if ticket_data {
+                    assert_eq!(
+                        (
+                            received.socket,
+                            received.peer,
+                            received.ingress,
+                            received.epoch
+                        ),
+                        (0, peer, peer, session)
+                    );
+                }
+                received.packet == packet
+            }) {
                 delivered = true;
                 break;
             }
@@ -3728,6 +3900,81 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 "native_isolated_chain stage=peer-miss hints={hints} error={error} key_same=true"
             );
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_LOOKUP"));
+        }
+        if ticket_data {
+            // Reuse the same mutually authenticated Session for the return direction. Swapping
+            // the two IPv4 addresses preserves the checksum and matches the original Static owners.
+            let (wall_now, now) = clock(started)?;
+            let reverse = node.install(vec![local, peer], 60, wall_now, now)?;
+            let path_deadline = std::cmp::min(deadline, Instant::now() + Duration::from_secs(5));
+            while Instant::now() < path_deadline && !node.is_active(reverse, now) {
+                pump_pair(&mut node, &mut node_b, started)?;
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (_, now) = clock(started)?;
+            if !node.is_active(reverse, now) {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_REVERSE_PATH"));
+            }
+            let transport = node.path_transport(reverse, false, now)?;
+            assert_eq!(transport.peer, peer);
+            assert_eq!(transport.epoch, session);
+            assert_eq!(transport.hop_epoch, epoch);
+            let mut response = packet.clone();
+            response[12..16].copy_from_slice(&packet[16..20]);
+            response[16..20].copy_from_slice(&packet[12..16]);
+            node.send_ip(reverse, &response, 8, None, now)?;
+            let data_deadline = std::cmp::min(deadline, Instant::now() + Duration::from_secs(5));
+            let mut returned = false;
+            while Instant::now() < data_deadline {
+                pump_pair(&mut node, &mut node_b, started)?;
+                if let Some(received) = node_b.receive_ip() {
+                    assert_eq!(received.packet, response);
+                    assert_eq!(
+                        (
+                            received.socket,
+                            received.peer,
+                            received.ingress,
+                            received.epoch
+                        ),
+                        (0, local, local, session)
+                    );
+                    returned = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !returned {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_REVERSE_DATA"));
+            }
+            assert!(ticket_current(&node, &node_b));
+            assert_eq!(node.neighbor_epoch(peer), Some(epoch));
+            assert_eq!(node_b.neighbor_epoch(local), Some(epoch));
+            assert_eq!(node.session_epoch(peer), Some(session));
+            assert_eq!(node_b.session_epoch(local), Some(session));
+            let (_, now) = clock(started)?;
+            assert!(node.is_active(reverse, now) && node_b.is_active(route, now));
+            if node.management_state().map(|state| state.head()) != ticket_head {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"));
+            }
+            let peer_revision = node_b
+                .enrollment
+                .as_ref()
+                .and_then(|state| state.members.ticket(&local))
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_PEER_MEMBER"))?
+                .claims
+                .revision;
+            let own_revision = node
+                .enrollment
+                .as_ref()
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_ENROLLMENT"))?
+                .own
+                .claims
+                .revision;
+            assert_eq!(
+                (ticket_a.claims.revision, peer_revision, own_revision),
+                (2, 2, 2)
+            );
+            ticket_data_record = Some((ticket_a.claims.revision, peer_revision, own_revision));
         }
         let peer_cleanup = node_b.stop_discovery();
         let peer_stopped = runtime.block_on(peer_cleanup.wait());
@@ -3770,7 +4017,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
-    if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+    if ticket_revision && Instant::now() >= deadline {
         return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
     }
     if let Some((
@@ -3787,6 +4034,26 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         inflight_announces,
     )) = ticket_record
     {
+        if ticket_data {
+            let (seed_revision, peer_revision, own_revision) =
+                ticket_data_record.ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_DATA_SUMMARY"))?;
+            let stranger_code =
+                stranger_code.ok_or(Error::Invalid("NATIVE_CHAIN_STRANGER_SUMMARY"))?;
+            eprintln!(
+                "native_isolated_ticket_data revision_before={revision_before} \
+                 revision_after={revision_after} code={code} mapping_withdrawn={mapping_withdrawn} \
+                 owner_current={owner_current} approval_gone={approval_gone} \
+                 generation_advanced={generation_advanced} head_before={head_before} \
+                 head_after={head_after} cycle={cycle} inflight_announces={inflight_announces} \
+                 seed_revision={seed_revision} peer_revision={peer_revision} own_revision={own_revision} \
+                 stranger_code={stranger_code} noise=true session=true path=true data=true \
+                 data_reverse=true rebound={rebound} source={SOURCE}"
+            );
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
+            return Ok(());
+        }
         eprintln!(
             "native_isolated_ticket_revision revision_before={revision_before} \
              revision_after={revision_after} code={code} mapping_withdrawn={mapping_withdrawn} \
