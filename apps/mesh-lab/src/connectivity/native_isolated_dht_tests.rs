@@ -1772,6 +1772,202 @@ enum ChainMode {
     RevokeCapability,
 }
 
+fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) -> bool {
+    if expected.len() != 2 || expected[0].claim == expected[1].claim || !view.active() {
+        return false;
+    }
+    let wall = view.wall_at(None);
+    let claims = view.state.claims();
+    let entries = view.addresses.entries();
+    expected.iter().all(|reservation| {
+        reservation.kind == ClaimKind::Static
+            && reservation.realm == view.addresses.realm()
+            // Raw ids must match governance because static materialization derives its own id.
+            && claims.iter().any(|claim| {
+                claim.claim == reservation.claim
+                    && claim.realm == reservation.realm
+                    && claim.node == reservation.node
+                    && claim.pool == reservation.pool
+                    && claim.address == reservation.address
+                    && claim.kind == ClaimKind::Static
+                    && claim.generation == reservation.generation
+                    && claim.valid_until == reservation.valid_until
+                    && entries.iter().any(|entry| {
+                        entry.node == claim.node
+                            && entry.pool == claim.pool
+                            && entry.address == claim.address
+                            && entry.kind == ClaimKind::Static
+                            && entry.generation == claim.generation
+                            && entry.valid_until == claim.valid_until
+                            && entry.authority_proof == claim.op
+                            && entry.phase == mesh_core::ipam::Phase::Active
+                    })
+                    && view.addresses.owner_at(claim.address, &view.state, wall) == Some(claim.node)
+            })
+    })
+}
+
+#[test]
+fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()> {
+    use mesh_core::ipam;
+    use std::sync::atomic::AtomicU64;
+
+    const WALL: u64 = 1000;
+    let network = [7; 32];
+    let root = Identity::generate()?;
+    let first = ReserveAddress {
+        claim: [1; 32],
+        realm: [1; 16],
+        pool: [41; 16],
+        node: [2; 32],
+        address: "10.0.0.2".parse().unwrap(),
+        kind: ClaimKind::Static,
+        generation: 1,
+        valid_until: WALL + 3600,
+    };
+    let expected = [
+        first.clone(),
+        ReserveAddress {
+            claim: [2; 32],
+            node: [3; 32],
+            address: "10.0.0.1".parse().unwrap(),
+            ..first
+        },
+    ];
+    let mut state = mesh_core::management::State::new(network, root.public(), 1)?;
+    let apply = |state: &mut mesh_core::management::State, action| -> Result<()> {
+        let op = Op::signed(
+            &root,
+            Claims {
+                network,
+                epoch: 1,
+                author_seq: state.head().0 + 1,
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            action,
+        )?;
+        let commit = state.prepare(op, &root, WALL)?;
+        state.accept(commit)?;
+        Ok(())
+    };
+    for action in [
+        Action::AddMember(AddMember {
+            node: expected[0].node,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::AddMember(AddMember {
+            node: expected[1].node,
+            expires: WALL + 60,
+            relay: true,
+            data: true,
+        }),
+        Action::SetIpPool(SetIpPool {
+            pool: expected[0].pool,
+            realm: expected[0].realm,
+            address: "10.0.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 3600,
+        }),
+        Action::ReserveAddress(expected[0].clone()),
+    ] {
+        apply(&mut state, action)?;
+    }
+    let mut view = crate::ManagementView {
+        state: Arc::new(state.clone()),
+        ready: Arc::new(AtomicBool::new(true)),
+        version: Arc::new(AtomicU64::new(1)),
+        addresses: Arc::new(ipam::State::new(
+            network,
+            expected[0].node,
+            expected[0].realm,
+        )?),
+        routes_required: false,
+        routes_version: 0,
+        transport_version: 0,
+        wall: WALL,
+        now: 0,
+        observed: Instant::now(),
+    };
+    assert!(view.active());
+    assert!(view.addresses.entries().is_empty());
+    assert!(!ticket_ipam_ready(&view, &expected));
+    Arc::make_mut(&mut view.addresses).tick(&view.state, WALL, 0)?;
+    Arc::make_mut(&mut view.addresses).tick(&view.state, WALL, ipam::OBSERVE_MS)?;
+    assert_eq!(view.addresses.active().len(), 1);
+    assert!(!ticket_ipam_ready(&view, &expected));
+
+    apply(&mut state, Action::ReserveAddress(expected[1].clone()))?;
+    view.state = Arc::new(state);
+    Arc::make_mut(&mut view.addresses).tick(&view.state, WALL, ipam::OBSERVE_MS)?;
+    assert_eq!(view.addresses.entries().len(), 2);
+    assert_eq!(view.addresses.active().len(), 1);
+    assert!(!ticket_ipam_ready(&view, &expected));
+    Arc::make_mut(&mut view.addresses).tick(&view.state, WALL, 2 * ipam::OBSERVE_MS)?;
+    view.now = 2 * ipam::OBSERVE_MS;
+    assert_eq!(view.addresses.active().len(), 2);
+    for reservation in &expected {
+        assert_eq!(
+            view.addresses
+                .owner_at(reservation.address, &view.state, view.wall_at(None)),
+            Some(reservation.node)
+        );
+    }
+    assert!(ticket_ipam_ready(&view, &expected));
+    assert!(!ticket_ipam_ready(&view, &[]));
+    assert!(!ticket_ipam_ready(&view, &expected[..1]));
+    assert!(!ticket_ipam_ready(
+        &view,
+        &[expected[0].clone(), expected[0].clone()]
+    ));
+    for wrong in [
+        ReserveAddress {
+            claim: [9; 32],
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            node: [9; 32],
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            pool: [42; 16],
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            address: "10.0.0.3".parse().unwrap(),
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            kind: ClaimKind::Dynamic,
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            generation: 2,
+            ..expected[1].clone()
+        },
+        ReserveAddress {
+            valid_until: WALL + 3599,
+            ..expected[1].clone()
+        },
+    ] {
+        assert!(!ticket_ipam_ready(&view, &[expected[0].clone(), wrong]));
+    }
+    view.observed = Instant::now() - Duration::from_secs(60);
+    assert!(view.active());
+    assert_eq!(view.addresses.active().len(), 2);
+    assert!(!ticket_ipam_ready(&view, &expected));
+    view.observed = Instant::now();
+    Arc::make_mut(&mut view.state).disable();
+    assert!(!view.active());
+    assert!(!ticket_ipam_ready(&view, &expected));
+    Ok(())
+}
+
 fn chain_body(mode: ChainMode) -> Result<()> {
     let degraded = mode == ChainMode::DhtUnreachable;
     use super::native_mapping_tests::{Forwarder, Gateway};
@@ -2007,6 +2203,17 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             valid_until: wall + 3600,
         }),
     ];
+    let ticket_reservations = if mode == ChainMode::TicketRevision {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ReserveAddress(reservation) => Some(reservation.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let ops = actions
         .into_iter()
         .enumerate()
@@ -2086,6 +2293,35 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }
         }
         eprintln!("native_isolated_chain stage=config");
+        // IPAM can withdraw connectivity without moving M8, so this added Ticket-only
+        // synchronization keeps materialization out of the later revision observation.
+        let ticket_head = if mode == ChainMode::TicketRevision {
+            let head = node
+                .management_state()
+                .map(|state| state.head())
+                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
+            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+                node.management_state().map(|state| state.head()) != Some(head)
+                    || (node.managed_business_ready()
+                        && !node.management_pending()
+                        && node
+                            .management_view
+                            .as_ref()
+                            .is_some_and(|view| ticket_ipam_ready(view, &ticket_reservations)))
+            })?;
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
+            if node.management_state().map(|state| state.head()) != Some(head) {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"));
+            }
+            Some(head)
+        } else {
+            None
+        };
         node.enable_port_mapping(
             portmapper::GatewayBinding {
                 local_addr: *MESH.ip(),
@@ -2098,6 +2334,11 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // thread sleep would never run its first attempt.
         let observation = {
             let mapping_deadline = Instant::now() + Duration::from_secs(10);
+            let mapping_deadline = if mode == ChainMode::TicketRevision {
+                std::cmp::min(deadline, mapping_deadline)
+            } else {
+                mapping_deadline
+            };
             let driven = super::native_mapping_tests::drive(
                 &runtime,
                 &mut node,
@@ -2105,6 +2346,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 mapping_deadline,
                 |node| node.port_mapping_observation().is_some(),
             );
+            if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+            }
             if driven.is_err() {
                 let telemetry = node
                     .telemetry
@@ -2136,11 +2380,17 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
         // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
         // expired answer would silently close the announce gate.
+        let probe_deadline = Instant::now() + Duration::from_secs(1);
+        let probe_deadline = if mode == ChainMode::TicketRevision {
+            std::cmp::min(deadline, probe_deadline)
+        } else {
+            probe_deadline
+        };
         let _ = super::native_mapping_tests::drive(
             &runtime,
             &mut node,
             started,
-            Instant::now() + Duration::from_secs(1),
+            probe_deadline,
             |node| {
                 node.stats
                     .drop_reasons
@@ -2151,6 +2401,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     && forwarder.facts().0 >= 1
             },
         );
+        if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
         let (forwarded, _returned, sources, forward_error) = forwarder.facts();
         // The dynamic-peer role changed which stable code refuses an unknown sender, so the case
         // counts any denial instead of one exact string; the arrival is still proven by the
@@ -2231,6 +2484,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 published |= found;
                 found
             });
+        if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
         eprintln!("native_isolated_chain stage=put-forced forced={forced}");
         if degraded {
             let (announce_error, lookup_error) = node
@@ -2332,10 +2588,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_FACT"));
             }
-            let head_before = node
-                .management_state()
-                .map(|state| state.head())
-                .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            let head_before = ticket_head.ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"))?;
+            if node.management_state().map(|state| state.head()) != Some(head_before) {
+                return Err(Error::Invalid("NATIVE_CHAIN_TICKET_HEAD"));
+            }
             let old_ticket = {
                 let state = node
                     .enrollment
@@ -3514,6 +3770,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let (external, forwarded, responder_hits, store_hits, generation) =
         summary.ok_or(Error::Invalid("NATIVE_CHAIN_SUMMARY"))?;
     gateway.join()?;
+    if mode == ChainMode::TicketRevision && Instant::now() >= deadline {
+        return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+    }
     if let Some((
         revision_before,
         revision_after,
@@ -3536,6 +3795,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
              head_after={head_after} cycle={cycle} inflight_announces={inflight_announces} \
              rebound={rebound} source={SOURCE}"
         );
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
+        }
         return Ok(());
     }
     if let Some(code) = interface_record {
