@@ -671,7 +671,16 @@ def check_rx_evidence(case, found, port, drop_delta):
     # Rust's ordinary calculation test binds the initial 32 controls and the two real positive
     # controls. Even this run's entire burst cannot consume them; no invented counter is needed.
     require(received + 2 < 32, 'default rx exhausted control budget')
-    require(drop_delta == {'output': 0, 'input': 0}, 'default rx nftables drop delta')
+    # The attack is generated on the gateway alias inside this namespace, so it crosses output
+    # first and is delivered on input. Both exact head counters must equal `received` downstream,
+    # and those heads match this tuple before the default drop; a stray output drop therefore
+    # cannot be one of the attack packets. An inbound default drop would mean the kernel, rather
+    # than the product, consumed a datagram this case must charge, so only that direction is a
+    # red. Stray output drops stay in result.json as fixture-side observations instead of being
+    # read as the product's refusal.
+    require(drop_delta.get('input') == 0
+            and all(type(value) is int and value >= 0 for value in drop_delta.values()),
+            'default rx inbound drop delta')
     return received
 
 
@@ -2332,9 +2341,9 @@ def selfcheck():
             (default_line.replace('burst_us=1000', 'burst_us=400000'), 47_819,
              {'output': 0, 'input': 0}),
             (default_line, 47_820, {'output': 0, 'input': 0}),
-            (default_line, 47_819, {'output': 1, 'input': 0}),
             (default_line, 47_819, {'output': 0, 'input': 1}),
             (default_line, 47_819, {'output': -1, 'input': 0}),
+            (default_line, 47_819, {'output': 0, 'input': -1}),
             (default_line, 47_819, {})):
         try:
             check_rx_evidence(default_case, default_summary.search(line), port, delta)
@@ -2587,7 +2596,7 @@ def selfcheck():
 
         def post_text(head_chains=('output', 'input'), where='head', port=47_819, packets=1,
                       attack_bytes=32_796, extra=None, wildcard=False, drop_packets=0,
-                      source=2, source_port=1900):
+                      drop_chain='output', source=2, source_port=1900):
             rule = (f'ip saddr 11.0.0.{source} udp sport {source_port} udp dport {port} ip daddr '
                     f'{"11.0.0.1-11.0.0.3" if wildcard else "11.0.0.1"} '
                     f'counter packets {packets} bytes {attack_bytes} accept')
@@ -2599,7 +2608,7 @@ def selfcheck():
                         rules.insert(0, rule)
                     else:
                         rules.append(rule)
-                if chain == 'output' and drop_packets:
+                if chain == drop_chain and drop_packets:
                     rules[-1] = f'counter packets {drop_packets} bytes 32796 drop'
                 if extra is not None and chain == 'output':
                     rules.insert(1, extra)
@@ -2703,17 +2712,30 @@ def selfcheck():
             else:
                 raise AssertionError('rx accepted another source or invalid control port')
         baseline = ruleset(post_text(head_chains=()), default_case, head=None)
-        dropped_path = ruleset(post_text(source=3, packets=17, attack_bytes=17 * 65_535,
-                                         drop_packets=1), default_case, default_head, 17)
-        delta = {chain: drop_packets(dropped_path, chain) - drop_packets(baseline, chain)
+        evidence = default_summary.search(default_line)
+        # A stray output drop is fixture-side traffic: both head counters must equal the consumed
+        # count, and they match that tuple before the default drop.
+        stray_path = ruleset(post_text(source=3, packets=17, attack_bytes=17 * 65_535,
+                                       drop_packets=1), default_case, default_head, 17)
+        stray = {chain: drop_packets(stray_path, chain) - drop_packets(baseline, chain)
                  for chain in RX_CHAINS}
+        require(stray == {'output': 1, 'input': 0}
+                and check_rx_evidence(default_case, evidence, 47_819, stray) == 17,
+                'default rx output stray drop')
+        # An inbound default drop is the confusion this case forbids: there the kernel, not the
+        # product, consumed the datagram.
+        inbound_path = ruleset(post_text(source=3, packets=17, attack_bytes=17 * 65_535,
+                                         drop_packets=1, drop_chain='input'),
+                               default_case, default_head, 17)
+        inbound = {chain: drop_packets(inbound_path, chain) - drop_packets(baseline, chain)
+                   for chain in RX_CHAINS}
         try:
-            check_rx_evidence(default_case, default_summary.search(default_line), 47_819, delta)
+            check_rx_evidence(default_case, evidence, 47_819, inbound)
         except RuntimeError as error:
-            require(str(error) == 'default rx nftables drop delta',
-                    'default rx drop evidence refusal changed')
+            require(str(error) == 'default rx inbound drop delta',
+                    'default rx inbound drop evidence refusal changed')
         else:
-            raise AssertionError('default rx treated a measured default drop as Native rejection')
+            raise AssertionError('default rx treated an inbound default drop as Native rejection')
     # Run receipts and facts are created once with 0600 and never chmod'ed afterwards; both refuse
     # to overwrite an existing file. Own temporary directory only.
     with tempfile.TemporaryDirectory() as own:
