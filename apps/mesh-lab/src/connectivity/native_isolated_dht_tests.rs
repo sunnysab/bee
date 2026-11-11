@@ -3789,9 +3789,37 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let (wall_now, now) = clock(started)?;
         node_b.begin_session(local, wall_now, now)?;
         pump_pair(&mut node, &mut node_b, started)?;
-        let session = node_b
-            .session_epoch(local)
-            .ok_or(Error::Invalid("NATIVE_CHAIN_SESSION"))?;
+        let Some(session) = node_b.session_epoch(local) else {
+            // Bounded, secret-free facts for the one place a refused session would otherwise be a
+            // bare code: which local member views accept both ends, and what each node dropped.
+            let member = |node: &Node, id: [u8; 32]| {
+                node.enrollment
+                    .as_ref()
+                    .is_some_and(|state| state.members.get(&id, wall, now).is_ok())
+            };
+            eprintln!(
+                "native_isolated_chain stage=session-miss local_a={} peer_a={} local_b={} \
+                 peer_b={} sessions={} neighbors={} handshakes={} view_a={} view_b={} \
+                 drops_a={:?} drops_b={:?}",
+                member(&node, local),
+                member(&node, peer),
+                member(&node_b, local),
+                member(&node_b, peer),
+                node_b.session_count(),
+                node_b.neighbors.len(),
+                node_b.handshakes.len(),
+                node.management_view
+                    .as_ref()
+                    .is_some_and(|view| view.active()),
+                node_b
+                    .management_view
+                    .as_ref()
+                    .is_some_and(|view| view.active()),
+                node.stats.drop_reasons,
+                node_b.stats.drop_reasons,
+            );
+            return Err(Error::Invalid("NATIVE_CHAIN_SESSION"));
+        };
         if node.session_epoch(peer) != Some(session) {
             return Err(Error::Invalid("NATIVE_CHAIN_SESSION_ASYMMETRIC"));
         }
