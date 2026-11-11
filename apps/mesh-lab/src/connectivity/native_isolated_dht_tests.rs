@@ -3786,6 +3786,17 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_NOISE_ASYMMETRIC"));
         }
         eprintln!("native_isolated_chain stage=noise-ready epoch={epoch:?}");
+        if ticket_data {
+            // This case's own discovery lookups spend the shared control objects (the Spec caps
+            // them at 32/s), and the session frames are charged from the same bucket. Let it
+            // refill before the handshake instead of racing a burst this case created itself.
+            let refill = Instant::now() + Duration::from_millis(500);
+            let refill = std::cmp::min(deadline, refill);
+            while Instant::now() < refill {
+                pump_pair(&mut node, &mut node_b, started)?;
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let (wall_now, now) = clock(started)?;
         node_b.begin_session(local, wall_now, now)?;
         pump_pair(&mut node, &mut node_b, started)?;
