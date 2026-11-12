@@ -1528,6 +1528,8 @@ test "$rules_ok" = go
                    'grant_sha256': sha(grant_raw), 'review_sha256': sha(review_raw), 'artifact_sha256': digest,
                    'artifact_size': artifact_size,
                    'userns_anchor': user, 'netns_anchor': net, 'remaining': clock_check(grant, clock, 40),
+                   'execution_launch_wall': time.time(),
+                   'execution_launch_monotonic': time.monotonic(),
                    'receipt_kind': 'operator machine launch checks, not independent security review',
                    'artifact_kind': 'same sealed memfd checked and executed'})
         supervised = args.case in SUPERVISED_CASES
@@ -1620,7 +1622,9 @@ test "$rules_ok" = go
                       'fixture_launch_attempted': True, 'case_success_summary_observed': observed,
                       'remote_nat_delete_proven': False,
                       'process_stop': stop,
-                      'private_scratch_retained': any(scratch.iterdir())}
+                      'private_scratch_retained': any(scratch.iterdir()),
+                      'execution_result_wall': time.time(),
+                      'execution_result_monotonic': time.monotonic()}
             if args.case in RX_SOURCES:
                 # Include only the exact dynamic head rules, not the default case's ordinary
                 # gateway reply leg, which has the same source but no control-port predicate.
