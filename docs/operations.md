@@ -2,6 +2,12 @@
 
 本文整理审计后仍然生效的运维约束。数字取自当前源码与 [中期审计](audit/MIDTERM-AUDIT.md)、[审计后跟进](audit/FOLLOWUP.md)；未实际验证的部分在结尾单列。项目仍是受控实验实现，不构成生产运行手册。
 
+## 实验资料与编译缓存
+
+- `target/` 只放可再生编译产物；实验状态、日志、授权、抓包、crash artifact、固定二进制与虚拟机磁盘放 `.artifacts/`，已审查公开材料放 `docs/evidence/`。临时源码 worktree 不放在 `target/`。
+- 旧 `target` 的保留内容已迁到 `.artifacts/cleanup-migrations/target-20261112T083339Z/`，详见[整理报告](audit/CLEANUP-REPORT.md)。历史记录里的旧绝对路径是来源信息，不是新的运行入口；不要创建符号链接让编译缓存重新指向证据。
+- 清理 Cargo 缓存不代表可以删除 `.artifacts`、授权消费账本、crash 输入或含未提交内容的 worktree。历史冻结工具要迁移运行路径时，必须重新准备其源码/授权绑定，不改旧 pins 求通过。
+
 ## 1. 实验定位
 
 - `apps/mesh-lab/src/main.rs` 的 JSON 上下文与结束横幅、`service/runtime.rs` 的 `ready` 事件都输出 `public_deployment_allowed=false`，受控公网 Relay 许可同样为 `false`（见[中期审计](audit/MIDTERM-AUDIT.md)）。不要据此部署公网 Relay 或对外服务。
