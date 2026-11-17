@@ -503,6 +503,63 @@ mod sequence_range_tests {
 }
 
 #[cfg(test)]
+mod punch_contract_tests {
+    use super::*;
+
+    #[test]
+    fn punch_is_signed_unicast_replay_checked_and_forwardable_without_resigning() {
+        let signer = Identity::fixture([1; 32], [0; 32], [0; 32]);
+        let mut trust = Trust::new([7; 32]);
+        trust.add(signer.public(), true, true);
+        let payload = Payload::Punch {
+            id: [2; 16],
+            generation: 1,
+            announcement: 3,
+            expires: 124,
+            phase: 0,
+            entries: vec![Candidate {
+                id: 1,
+                family: 4,
+                transport: 1,
+                kind: 1,
+                priority: 100,
+                port: 4567,
+                ip: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1],
+            }],
+        };
+        let frame = encode(&signer, trust.network, [3; 32], &payload, 100, [4; 16], 5).unwrap();
+        assert_eq!(frame.len(), 282);
+        assert_eq!(frame[5], 0x15);
+        let envelope = Envelope::decode(&frame, &trust, 100).unwrap();
+        assert_eq!(envelope.payload, payload);
+        let forwarded = Envelope::forward(&frame).unwrap();
+        assert_eq!(
+            Envelope::decode(&forwarded, &trust, 100).unwrap().origin,
+            signer.id()
+        );
+        let mut replay = ControlReplay::default();
+        assert!(replay.check(&envelope, &frame, 100).unwrap());
+        assert!(!replay.check(&envelope, &frame, 100).unwrap());
+        assert!(!replay.check(&envelope, &forwarded, 100).unwrap());
+        assert!(encode(&signer, trust.network, [0; 32], &payload, 100, [4; 16], 5).is_err());
+        assert!(Envelope::decode(&frame, &Trust::new(trust.network), 100).is_err());
+        let mut other_network = Trust::new([8; 32]);
+        other_network.add(signer.public(), true, true);
+        assert!(Envelope::decode(&frame, &other_network, 100).is_err());
+        assert!(Envelope::decode(&frame, &trust, 160).is_err());
+        // Envelope fields, transaction, binding generation, announcement, expiry, phase and candidate.
+        for offset in [25, 89, 146, 162, 170, 178, 186, 194, 214, frame.len() - 1] {
+            let mut bad = frame.clone();
+            bad[offset] ^= 1;
+            assert!(
+                Envelope::decode(&bad, &trust, 100).is_err(),
+                "offset {offset}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod autonomy_carrier_tests {
     use super::*;
     #[test]

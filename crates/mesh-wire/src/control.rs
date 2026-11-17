@@ -146,6 +146,15 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
+    /// Bounded member rendezvous; entries are signed hints, never path authority.
+    Punch {
+        id: [u8; 16],
+        generation: u64,
+        announcement: u64,
+        expires: u64,
+        phase: u8,
+        entries: Vec<Candidate>,
+    },
     /// Untrusted management bytes; a valid CONTROL signature grants no governance authority.
     Management {
         message: Vec<u8>,
@@ -267,6 +276,7 @@ pub enum Payload {
 impl Payload {
     pub fn code(&self) -> u8 {
         match self {
+            Self::Punch { .. } => 0x15,
             Self::Management { .. } => 0x14,
             Self::ServiceObject { .. } => 0x13,
             Self::Autonomy { .. } => 0x12,
@@ -296,7 +306,8 @@ impl Payload {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
             self,
-            Self::Management { .. }
+            Self::Punch { .. }
+                | Self::Management { .. }
                 | Self::ServiceObject { .. }
                 | Self::Autonomy { .. }
                 | Self::Ack { .. }
@@ -335,6 +346,30 @@ impl Payload {
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
+            Self::Punch {
+                id,
+                generation,
+                announcement,
+                expires,
+                phase,
+                entries,
+            } => {
+                b.extend(id);
+                b.extend(generation.to_be_bytes());
+                b.extend(announcement.to_be_bytes());
+                b.extend(expires.to_be_bytes());
+                b.push(*phase);
+                b.push(entries.len() as u8);
+                for entry in entries {
+                    b.extend(entry.id.to_be_bytes());
+                    b.push(entry.family);
+                    b.push(entry.transport);
+                    b.push(entry.kind);
+                    b.extend(entry.priority.to_be_bytes());
+                    b.extend(entry.port.to_be_bytes());
+                    b.extend(entry.ip);
+                }
+            }
             Self::Management { message } => {
                 b.extend(u16_len(message.len())?.to_be_bytes());
                 b.extend(message);
@@ -603,6 +638,37 @@ impl Payload {
         }
         let mut c = Cursor(b);
         let mut payload = match code {
+            0x15 => {
+                let id = c.array()?;
+                let generation = c.u64()?;
+                let announcement = c.u64()?;
+                let expires = c.u64()?;
+                let phase = c.u8()?;
+                let count = c.u8()? as usize;
+                if !(1..=4).contains(&count) {
+                    return Err(invalid("punch candidate count"));
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entries.push(Candidate {
+                        id: c.u32()?,
+                        family: c.u8()?,
+                        transport: c.u8()?,
+                        kind: c.u8()?,
+                        priority: c.u16()?,
+                        port: c.u16()?,
+                        ip: c.array()?,
+                    });
+                }
+                Self::Punch {
+                    id,
+                    generation,
+                    announcement,
+                    expires,
+                    phase,
+                    entries,
+                }
+            }
             0x14 => {
                 let len = c.u16()? as usize;
                 if !(1..=MANAGEMENT_MESSAGE_MAX).contains(&len) {
@@ -837,6 +903,37 @@ impl Payload {
     /// Encode-side semantics; `decode` runs the same checks on what it parsed.
     fn check(&self) -> Result<(), ControlError> {
         match self {
+            Self::Punch {
+                id,
+                generation,
+                announcement,
+                expires,
+                phase,
+                entries,
+            } => {
+                if *id == [0; 16]
+                    || *generation == 0
+                    || *announcement == 0
+                    || *expires == 0
+                    || *phase > 3
+                    || !(1..=4).contains(&entries.len())
+                {
+                    return Err(invalid("punch fields"));
+                }
+                for (i, entry) in entries.iter().enumerate() {
+                    entry.check()?;
+                    if entry.transport != 1
+                        || entries[..i].iter().any(|e| {
+                            e.id == entry.id
+                                || (e.family == entry.family
+                                    && e.port == entry.port
+                                    && e.ip == entry.ip)
+                        })
+                    {
+                        return Err(invalid("punch endpoint"));
+                    }
+                }
+            }
             Self::Management { message } => {
                 if !(1..=MANAGEMENT_MESSAGE_MAX).contains(&message.len()) {
                     return Err(invalid("management message length"));

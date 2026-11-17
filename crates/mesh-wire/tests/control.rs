@@ -221,7 +221,7 @@ fn all_nineteen_legacy_codes_keep_their_numbers() {
         let bytes = sample.encode().unwrap();
         assert_eq!(Payload::decode(code, &bytes).unwrap().code(), code);
     }
-    for code in [0x00, 0x15, 0xff] {
+    for code in [0x00, 0x16, 0xff] {
         assert_eq!(
             Payload::decode(code, &[0; 64]),
             Err(ControlError::UnknownCode(code))
