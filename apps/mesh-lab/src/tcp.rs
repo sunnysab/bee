@@ -285,6 +285,9 @@ impl Node {
             let udp_local = crate::native::check_udp_socket(permit, udp)?;
             let local = transport.local_addr()?;
             let remote = transport.peer_addr()?;
+            node.check_host_endpoint(local.ip())?;
+            node.check_host_endpoint(remote.ip())?;
+            let permit = node.native.as_ref().expect("checked native context");
             validate_native_tuple(
                 permit,
                 peer,

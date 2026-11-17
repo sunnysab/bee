@@ -914,6 +914,12 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
     // Stop protocol setup at the required READY state, not after unrelated gossip churn.
     let mut poll_calls = 0;
     let mut ready_at = None;
+    // Installer READY precedes the controller's next 200 ms reconcile, so stopping on the
+    // installed path alone can observe one managed path not yet handed to the Manager.
+    let managed_ready = |node: &Node| {
+        node.mesh_controller_resources()
+            .is_some_and(|c| c.managed_paths == 2 && c.ready_paths == 2)
+    };
     for now in (0..=10_000).step_by(200) {
         for _ in 0..4 {
             for node in &mut lab.nodes {
@@ -923,6 +929,7 @@ fn a06_repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         }
         if lab.nodes[1].mesh_paths(b, now).len() == 2
             && lab.nodes[2].mesh_paths(a, now).len() == 2
+            && managed_ready(&lab.nodes[1])
             && lab.nodes[1]
                 .paths
                 .labels

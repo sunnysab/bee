@@ -39,6 +39,19 @@ fn address(value: &Value) -> Result<SocketAddr> {
     Ok(address)
 }
 impl Config {
+    pub(super) fn host_endpoints(&self) -> std::collections::BTreeSet<std::net::IpAddr> {
+        self.listen
+            .iter()
+            .copied()
+            .chain(
+                self.dial
+                    .iter()
+                    .flat_map(|dial| [dial.source, dial.endpoint]),
+            )
+            .map(|address| address.ip())
+            .collect()
+    }
+
     pub(super) fn parse(value: Option<&Value>, native: bool) -> Result<Option<Self>> {
         let Some(value) = value else { return Ok(None) };
         if !native {
@@ -361,6 +374,8 @@ impl Transport {
         frames.check_live()?;
         let local = frames.local_addr()?;
         let remote = frames.peer_addr()?;
+        node.check_host_endpoint(local.ip())?;
+        node.check_host_endpoint(remote.ip())?;
         let outbound = frames.expected_peer().is_some();
         let mapping = mapping(node, peer, local, outbound, now)?;
         if expected.is_some_and(|expected| expected != mapping) {
@@ -470,6 +485,8 @@ impl Transport {
             self.permit
                 .core()
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
+            node.check_host_endpoint(dial.source.ip())?;
+            node.check_host_endpoint(dial.endpoint.ip())?;
             let permit = self.permit.clone();
             let requested = dial.clone();
             let thread = crate::runtime::handle().spawn_blocking(move || {

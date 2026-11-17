@@ -96,6 +96,8 @@ pub use mesh_core::transport::{
     CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED, NetScope, PUBLIC_DEPLOYMENT_ALLOWED,
 };
 pub use stun::StunObservation;
+#[cfg(target_os = "linux")]
+pub use stun::{MappingSample, MappingSummary};
 
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
@@ -487,6 +489,8 @@ pub struct Node {
     native: Option<permit::HostPermit>,
     #[cfg(target_os = "linux")]
     native_depth: usize,
+    #[cfg(target_os = "linux")]
+    host_guard: Option<service::host::guard::Guard>,
     require_hop_auth: bool,
     trusted_sockets: BTreeSet<usize>,
     neighbors: BTreeMap<NodeId, Neighbor>,
@@ -709,6 +713,8 @@ impl Node {
             },
             #[cfg(target_os = "linux")]
             native_depth: 0,
+            #[cfg(target_os = "linux")]
+            host_guard: None,
             require_hop_auth,
             neighbors: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -966,6 +972,8 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
     ) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        self.check_host_endpoint(address.ip())?;
         self.check_native()?;
         let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
         let result = socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
@@ -1887,6 +1895,14 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_member_lease(next, now, false)?;
         let address = endpoint.address;
+        #[cfg(target_os = "linux")]
+        if self.host_guard.is_some() {
+            self.check_host_endpoint(address.ip())?;
+            if let Some((_, carrier)) = self.tcp.get(&(endpoint.socket, address)) {
+                let remote = carrier.peer_addr()?.ip();
+                self.check_host_endpoint(remote)?;
+            }
+        }
         self.trust.member(&self.id())?;
         self.trust.member(&next)?;
         let publication = if classify(bytes) == FrameKind::Control {
@@ -2938,18 +2954,6 @@ impl Node {
         let wall = view.wall_at(now);
         let source_owner = view.addresses.owner_at(source, &view.state, wall);
         let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
-        #[cfg(test)]
-        eprintln!(
-            "mgmt_packet outgoing={outgoing} source={source}->{source_owner:?} \
-             destination={destination}->{destination_owner:?} from={from:?} to={to:?} wall={wall} \
-             member_from={:?} member_to={:?}",
-            view.state
-                .member(&from, wall)
-                .map(|m| (m.relay, m.data, m.expires)),
-            view.state
-                .member(&to, wall)
-                .map(|m| (m.relay, m.data, m.expires))
-        );
         if source_owner != Some(from) || destination_owner != Some(to) {
             return Err(Error::Invalid("M8_ADDRESS_DENIED"));
         }
@@ -3055,6 +3059,18 @@ impl Node {
             #[cfg(target_os = "linux")]
             node.check_native_sockets()?;
             while let Some(packet) = node.inbox.pop_front() {
+                #[cfg(target_os = "linux")]
+                {
+                    let now = node
+                        .enrollment
+                        .as_ref()
+                        .map_or(0, |state| state.current_now());
+                    if node.check_member_lease(packet.peer, now, true).is_err() {
+                        node.stats.dropped += 1;
+                        node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
+                        continue;
+                    }
+                }
                 if node
                     .check_management_access(packet.peer, false, None)
                     .and_then(|()| {
@@ -3655,6 +3671,10 @@ impl Node {
         if let Some(result) = self.stun_at(socket_index, address, bytes, now) {
             return result;
         }
+        #[cfg(target_os = "linux")]
+        if udp_arrival && let Some(result) = self.punch_datagram(arrival, bytes, wall, now) {
+            return result;
+        }
         if classify(bytes) == FrameKind::Cookie {
             return self.cookie_retry(arrival, bytes, wall, now);
         }
@@ -3736,6 +3756,8 @@ impl Node {
                         {
                             return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
                         }
+                        #[cfg(target_os = "linux")]
+                        self.check_host_endpoint(address.ip())?;
                         if let Some((_, transport)) = self.tcp.get_mut(&(socket_index, address)) {
                             transport.enqueue(&retry)?;
                             self.stats.tcp_sent_frames += 1;
@@ -4348,6 +4370,14 @@ impl Node {
         let address = endpoint.address;
         match &e.payload {
             #[cfg(target_os = "linux")]
+            Payload::Punch { .. } => {
+                if !self.live(now).contains(&ingress) || !self.hop_preferred.contains_key(&ingress)
+                {
+                    return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
+                }
+                self.receive_punch(e, ingress, raw, wall, now)
+            }
+            #[cfg(target_os = "linux")]
             Payload::Management { message } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
@@ -4463,7 +4493,9 @@ impl Node {
                 path,
                 challenge,
                 candidate,
-                ..
+                family,
+                port,
+                ip,
             } => {
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_PROBE_ACK"));
@@ -4521,6 +4553,9 @@ impl Node {
                 self.pending.remove(&message_id);
                 self.challenges.remove(id);
                 self.validate_transport(ingress, endpoint, now.saturating_add(60_000))?;
+                if udp_arrival && let Ok(external) = socket_address(*family, *port, *ip) {
+                    self.observe_bootstrap_address(ingress, endpoint, external, now);
+                }
                 self.policy.live_neighbors.insert(ingress);
                 Ok(Vec::new())
             }

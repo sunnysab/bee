@@ -1743,6 +1743,38 @@ impl Discovery {
     }
 }
 
+#[cfg(all(test, feature = "isolated-kernel-fixture"))]
+pub(super) fn lookup_trace_clock_ns() -> u128 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos()
+}
+
+#[cfg(all(test, feature = "isolated-kernel-fixture"))]
+#[derive(serde::Serialize)]
+struct LookupTrace {
+    generation: u64,
+    query_sequence: u64,
+    started_ns: u128,
+    returned_ns: u128,
+    elapsed_ns: u128,
+    hints: usize,
+    error: Option<&'static str>,
+    discarded: bool,
+    published_sequence: Option<u64>,
+    retained: bool,
+}
+
+#[cfg(all(test, feature = "isolated-kernel-fixture"))]
+impl LookupTrace {
+    fn json(&self) -> String {
+        serde_json::to_string(self).expect("serialize the fixed lookup observation")
+    }
+
+    fn emit(&self) {
+        eprintln!("DHT_LOOKUP_JSON {}", self.json());
+    }
+}
+
 /// The single blocking worker. Every file access, DHT query and close happens on this thread.
 struct Worker {
     secret: PathBuf,
@@ -2133,8 +2165,14 @@ impl Worker {
         // One query really handed to the actor.
         self.telemetry
             .add(crate::telemetry::Counter::DhtLookupAttempts, 1);
-        let found: std::result::Result<Vec<SocketAddrV4>, &'static str> = match backend.lookup(key)
-        {
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        let started_ns = lookup_trace_clock_ns();
+        let result = backend.lookup(key);
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        let returned_ns = lookup_trace_clock_ns();
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        let hints = result.as_ref().map_or(0, Vec::len);
+        let found: std::result::Result<Vec<SocketAddrV4>, &'static str> = match result {
             Ok(peers) => Ok(peers.into_iter().take(MAX_HINTS).collect()),
             Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
             Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
@@ -2148,21 +2186,54 @@ impl Worker {
             // or may not end up in.
             self.telemetry.record_lookup_result(peers.len());
         }
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        let mut trace = LookupTrace {
+            generation,
+            query_sequence: self.cycles,
+            started_ns,
+            returned_ns,
+            elapsed_ns: returned_ns - started_ns,
+            hints,
+            error: found.as_ref().err().copied(),
+            discarded: false,
+            published_sequence: None,
+            retained: false,
+        };
         // A query that overlapped a withdrawal, a restore or any other generation change is void:
         // its addresses must not be re-stamped with the newer generation.
         if !batch_valid(generation, self.generation.load(Ordering::Acquire))
             || !self.member_current()
         {
+            #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+            {
+                trace.discarded = true;
+                trace.emit();
+            }
             return;
         }
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        let retained = self.lookup_result(generation, found);
+        #[cfg(not(all(test, feature = "isolated-kernel-fixture")))]
         self.lookup_result(generation, found);
+        #[cfg(all(test, feature = "isolated-kernel-fixture"))]
+        {
+            trace.retained = retained;
+            if !retained {
+                let slot = lock(&self.results);
+                trace.published_sequence = slot.as_ref().and_then(|snapshot| {
+                    (snapshot.generation == generation && snapshot.sequence == self.sequence)
+                        .then_some(snapshot.sequence)
+                });
+            }
+            trace.emit();
+        }
     }
 
     fn lookup_result(
         &mut self,
         generation: u64,
         found: std::result::Result<Vec<SocketAddrV4>, &'static str>,
-    ) {
+    ) -> bool {
         match found {
             Ok(hints) if hints.is_empty() => {
                 // Observation cannot interleave between the retention check and replacement.
@@ -2188,9 +2259,16 @@ impl Worker {
                         ..Snapshot::default()
                     });
                 }
+                retain
             }
-            Ok(hints) => self.publish_at(generation, hints, None),
-            Err(error) => self.publish_at(generation, Vec::new(), Some(error)),
+            Ok(hints) => {
+                self.publish_at(generation, hints, None);
+                false
+            }
+            Err(error) => {
+                self.publish_at(generation, Vec::new(), Some(error));
+                false
+            }
         }
     }
 
@@ -3723,6 +3801,69 @@ mod wait_tests {
             test_binding: Some(BindingFence::synthetic()),
         };
         (discovery, worker)
+    }
+
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
+    fn lookup_trace_records_new_retained_discarded_and_error() {
+        let before = lookup_trace_clock_ns();
+        let other = thread::spawn(lookup_trace_clock_ns).join().unwrap();
+        let after = lookup_trace_clock_ns();
+        assert!(before <= other && other <= after);
+
+        let (_discovery, mut worker) = diagnostic_fixture();
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+        let mut trace = LookupTrace {
+            generation: 1,
+            query_sequence: 1,
+            started_ns: 100,
+            returned_ns: 142,
+            elapsed_ns: 42,
+            hints: 1,
+            error: None,
+            discarded: false,
+            published_sequence: None,
+            retained: false,
+        };
+        assert!(!worker.lookup_result(1, Ok(vec![address])));
+        trace.published_sequence = Some(worker.sequence);
+        assert_eq!(
+            trace.json(),
+            "{\"generation\":1,\"query_sequence\":1,\"started_ns\":100,\"returned_ns\":142,\"elapsed_ns\":42,\"hints\":1,\"error\":null,\"discarded\":false,\"published_sequence\":1,\"retained\":false}"
+        );
+
+        lock(&worker.results).as_mut().unwrap().observed = Some((0, false));
+        trace.query_sequence = 2;
+        trace.hints = 0;
+        trace.retained = worker.lookup_result(1, Ok(Vec::new()));
+        trace.published_sequence = None;
+        assert!(trace.retained);
+        assert_eq!(worker.sequence, 2);
+        assert_eq!(lock(&worker.results).as_ref().unwrap().sequence, 1);
+        assert_eq!(
+            trace.json(),
+            "{\"generation\":1,\"query_sequence\":2,\"started_ns\":100,\"returned_ns\":142,\"elapsed_ns\":42,\"hints\":0,\"error\":null,\"discarded\":false,\"published_sequence\":null,\"retained\":true}"
+        );
+
+        trace.query_sequence = 3;
+        trace.retained = false;
+        trace.discarded = true;
+        trace.hints = 2;
+        assert_eq!(
+            trace.json(),
+            "{\"generation\":1,\"query_sequence\":3,\"started_ns\":100,\"returned_ns\":142,\"elapsed_ns\":42,\"hints\":2,\"error\":null,\"discarded\":true,\"published_sequence\":null,\"retained\":false}"
+        );
+
+        trace.query_sequence = 4;
+        trace.discarded = false;
+        trace.hints = 0;
+        trace.error = Some("DISCOVERY_BUSY");
+        assert!(!worker.lookup_result(1, Err("DISCOVERY_BUSY")));
+        trace.published_sequence = Some(worker.sequence);
+        assert_eq!(
+            trace.json(),
+            "{\"generation\":1,\"query_sequence\":4,\"started_ns\":100,\"returned_ns\":142,\"elapsed_ns\":42,\"hints\":0,\"error\":\"DISCOVERY_BUSY\",\"discarded\":false,\"published_sequence\":3,\"retained\":false}"
+        );
     }
 
     #[test]

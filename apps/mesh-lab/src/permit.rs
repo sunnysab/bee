@@ -9,14 +9,21 @@ use mesh_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::ffi::{CStr, CString};
+#[cfg(any(test, feature = "isolated-kernel-fixture"))]
+use std::ffi::CStr;
+#[cfg(test)]
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+#[cfg(any(test, feature = "isolated-kernel-fixture"))]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 mod discovery;
+mod interface;
+use interface::kernel;
 #[cfg(test)]
 mod mapping_tests;
 
@@ -712,6 +719,8 @@ struct Kernel {
     addresses: BTreeSet<IpAddr>,
     physical: bool,
     #[cfg(feature = "isolated-kernel-fixture")]
+    ipv6_complete: bool,
+    #[cfg(feature = "isolated-kernel-fixture")]
     loopback: bool,
 }
 /// One code per OS fact, so a refusal names the predicate that failed instead of collapsing a
@@ -730,7 +739,9 @@ fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
         "NATIVE_OS_ADDRESS",
     )
 }
-fn kernel(interface: &Interface) -> Result<Kernel> {
+#[cfg(test)]
+#[allow(dead_code)]
+fn kernel_reference(interface: &Interface) -> Result<Kernel> {
     // The name is already core-validated; the stricter path rule also excludes dot components.
     require(
         !interface.name.is_empty()
@@ -809,6 +820,8 @@ fn kernel(interface: &Interface) -> Result<Kernel> {
         index,
         addresses,
         physical,
+        #[cfg(feature = "isolated-kernel-fixture")]
+        ipv6_complete: true,
         #[cfg(feature = "isolated-kernel-fixture")]
         loopback,
     })
@@ -1096,8 +1109,17 @@ mod isolated {
     fn check_interface(declared: &Interface, discovery: bool, mapping: bool) -> Result<()> {
         require(declared.name == "lo", "NATIVE_FIXTURE_INTERFACE")?;
         let actual = kernel(declared)?;
+        check_interface_facts(declared, &actual, discovery, mapping)
+    }
+    fn check_interface_facts(
+        declared: &Interface,
+        actual: &Kernel,
+        discovery: bool,
+        mapping: bool,
+    ) -> Result<()> {
         require(
-            actual.loopback
+            actual.ipv6_complete
+                && actual.loopback
                 && actual
                     .addresses
                     .iter()
@@ -1178,6 +1200,28 @@ mod isolated {
     }
     #[cfg(test)]
     #[test]
+    fn incomplete_ipv6_cannot_hide_an_unapproved_fixture_address() {
+        let declared = Interface {
+            name: "lo".into(),
+            index: 1,
+            addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        };
+        let mut actual = Kernel {
+            index: 1,
+            addresses: declared.addresses.iter().copied().collect(),
+            physical: false,
+            ipv6_complete: true,
+            loopback: true,
+        };
+        assert!(check_interface_facts(&declared, &actual, false, false).is_ok());
+        actual.addresses.insert("::2".parse().unwrap());
+        assert!(check_interface_facts(&declared, &actual, false, false).is_err());
+        actual.addresses.remove(&"::2".parse::<IpAddr>().unwrap());
+        actual.ipv6_complete = false;
+        assert!(check_interface_facts(&declared, &actual, false, false).is_err());
+    }
+
+    #[test]
     fn observed_fixture_addresses_are_role_specific() {
         for (value, plain, mapping, discovery) in [
             ("127.0.0.1", true, true, true),
@@ -1238,6 +1282,15 @@ pub(crate) mod tests {
         peers: &[[u8; 32]],
         operation: impl FnOnce(&mut crate::Node) -> T,
     ) -> T {
+        with_synthetic_native_spec(node, peers, |_| {}, operation)
+    }
+
+    pub(crate) fn with_synthetic_native_spec<T>(
+        node: &mut crate::Node,
+        peers: &[[u8; 32]],
+        configure: impl FnOnce(&mut Spec),
+        operation: impl FnOnce(&mut crate::Node) -> T,
+    ) -> T {
         let (value, _, _) = fixture();
         let mut spec = spec(&value).unwrap();
         spec.network_id = node.trust.network;
@@ -1276,6 +1329,7 @@ pub(crate) mod tests {
                 address: format!("192.0.2.{}:49000", index + 2).parse().unwrap(),
             })
             .collect();
+        configure(&mut spec);
         let native = NativePermit::authorize(spec.clone(), &spec).unwrap();
         assert!(node.native.is_none());
         node.native = Some(HostPermit { native });

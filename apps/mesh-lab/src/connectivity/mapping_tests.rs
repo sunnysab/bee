@@ -267,6 +267,38 @@ fn controlled_public_without_native_is_not_mapping_eligible() {
 }
 
 #[test]
+fn confirmed_policy_cannot_substitute_for_a_native_mapping_permit() {
+    let runtime = test_runtime();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.scope = NetScope::ControlledPublic;
+    assert!(node.management_view.as_ref().expect("managed").active());
+    assert!(matches!(
+        node.port_mapping_policy(WALL),
+        Ok(Policy::Allow { .. })
+    ));
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
+        Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"))
+    ));
+    assert!(node.port_mapping.is_none(), "no ordinary client fallback");
+    let snapshot = node.statistics_snapshot(WALL, 0);
+    assert_eq!(
+        snapshot.counters[Counter::PortMappingEnableAttempts as usize],
+        1
+    );
+    assert_eq!(
+        snapshot.counters[Counter::PortMappingEnableAccepted as usize],
+        0
+    );
+    assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 0);
+}
+
+#[test]
 fn a_tcp_only_or_non_member_node_is_refused() {
     let runtime = test_runtime();
     let handle = runtime.handle().clone();
@@ -446,6 +478,40 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     runtime
         .block_on(node.disable_port_mapping())
         .expect("stopped again");
+}
+
+#[test]
+fn a_confirmed_mapping_stop_does_not_hide_the_policy_denial() {
+    let runtime = test_runtime();
+    let handle = runtime.handle();
+    let mut node = managed(
+        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        true,
+        PERMANENT,
+        true,
+    );
+    node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle)
+        .expect("confirmed allow starts the real client");
+    authorize(&mut node, false, PERMANENT, true, WALL);
+    node.poll(WALL, 0).expect("deny withdraws the mapping");
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
+        Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+    ));
+
+    runtime
+        .block_on(node.disable_port_mapping())
+        .expect("confirmed stop");
+    node.poll(WALL, 1).expect("reap the confirmed stop");
+    assert!(node.port_mapping.is_none());
+    assert!(matches!(
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
+        Err(Error::Invalid("PORT_MAPPING_POLICY_DENIED"))
+    ));
+    assert!(
+        node.port_mapping.is_none(),
+        "a denied restart creates no client"
+    );
 }
 
 #[test]

@@ -1,4 +1,9 @@
 //! Signed public-object flooding over real direct Neighbors; never a Label installer.
+mod punch;
+mod reflection;
+pub use punch::{PunchCandidateStatus, PunchStatus};
+pub use reflection::BootstrapObservation;
+
 use crate::{Bucket, Node};
 use mesh_core::{
     Error, NetworkId, NodeId, Result,
@@ -52,15 +57,20 @@ struct MappingFingerprint {
 }
 
 pub(crate) struct State {
+    punch: punch::Punches,
     // Local publication provenance only; never a remote candidate or a wire field.
     mapping: Option<MappingFingerprint>,
     own_node: Option<(u64, Option<MappingFingerprint>, u64)>,
+    reflections: BTreeMap<(NodeId, usize), BootstrapObservation>,
+    own_reflections: Vec<BootstrapObservation>,
     pub(crate) topology: Topology,
     directory: Directory,
     tickets: BTreeMap<NodeId, Ticket>,
     ticket_cursor: usize,
     bootstrap: BTreeSet<NodeId>,
-    seeds: BTreeSet<NodeId>,
+    // Exact operator pins, not signed hints: a wildcard listener publishes none, yet the
+    // configured bootstrap address stays the only way to redial it after a restart.
+    seeds: BTreeMap<NodeId, Vec<SocketAddr>>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
     observed_hops: BTreeMap<NodeId, mesh_core::EpochId>,
@@ -116,14 +126,17 @@ impl State {
     }
     fn from_parts(topology: Topology, directory: Directory) -> Result<Self> {
         Ok(Self {
+            punch: punch::Punches::default(),
             mapping: None,
             own_node: None,
+            reflections: BTreeMap::new(),
+            own_reflections: Vec::new(),
             topology,
             directory,
             tickets: BTreeMap::new(),
             ticket_cursor: 0,
             bootstrap: BTreeSet::new(),
-            seeds: BTreeSet::new(),
+            seeds: BTreeMap::new(),
             boot: mesh_core::random()?,
             links: BTreeMap::new(),
             observed_hops: BTreeMap::new(),
@@ -159,6 +172,8 @@ pub struct Resources {
     pub sent: u64,
     pub dials: u64,
     pub queue_dropped: u64,
+    pub punch_peers: usize,
+    pub punch_bytes_bound: usize,
 }
 impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
@@ -217,13 +232,16 @@ impl Node {
     /// Invalidate queued local provenance before retrying a signed replacement on the normal budget.
     pub(crate) fn sync_mapping_publication(&mut self, now: u64) {
         let mapping = self.local_mapping_fingerprint(now);
+        let reflections = self.bootstrap_observations(now);
         let own = self.id();
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };
         let s = &mut e.autonomy;
-        if s.mapping != mapping {
+        s.reflections.retain(|_, fact| reflections.contains(fact));
+        if s.mapping != mapping || s.own_reflections != reflections {
             s.mapping = mapping;
+            s.own_node = None;
             s.queue.retain(|f| f.key != Key::Node(own));
             s.request_refresh();
             for (_, carrier) in self.tcp.values_mut() {
@@ -238,6 +256,7 @@ impl Node {
         (*deadline > now
             && *mapping == self.local_mapping_fingerprint(now)
             && *mapping == e.autonomy.mapping
+            && e.autonomy.own_reflections == self.bootstrap_observations(now)
             && self.check_member_lease(self.id(), now, false).is_ok())
         .then_some(*sequence)
     }
@@ -278,7 +297,7 @@ impl Node {
                 } else {
                     TransportKind::Udp4
                 },
-                priority: 0,
+                priority: 1,
             })
             .collect();
         let observed = self
@@ -290,7 +309,11 @@ impl Node {
             .local_mapping_fingerprint(now)
             .map(|m| SocketAddr::V4(m.external));
         // Observations are only signed hints, never local dial targets or reachability proofs.
-        for address in observed.into_iter().chain(mapped) {
+        for address in observed.into_iter().chain(mapped).chain(
+            self.bootstrap_observations(now)
+                .into_iter()
+                .map(|o| o.external_addr),
+        ) {
             if endpoints.len() < 4 && !endpoints.iter().any(|h| h.address == address) {
                 endpoints.push(EndpointHint {
                     address,
@@ -299,7 +322,8 @@ impl Node {
                     } else {
                         TransportKind::Udp4
                     },
-                    priority: 1,
+                    // Prefer the observed mesh socket; a bind address can itself be behind NAT.
+                    priority: 0,
                 });
             }
         }
@@ -329,6 +353,8 @@ impl Node {
             sent: s.sent,
             dials: s.dials,
             queue_dropped: s.queue_dropped,
+            punch_peers: s.punch.peer_count(),
+            punch_bytes_bound: 128 * 8192,
         })
     }
     /// Planning input only: the final per-hop Installer/HopAuth/READY gates are still mandatory.
@@ -360,7 +386,8 @@ impl Node {
                 sequence: 1,
                 expires,
                 hints: addresses
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(|address| EndpointHint {
                         address,
                         transport: if address.is_ipv6() {
@@ -377,7 +404,10 @@ impl Node {
             now,
         )?;
         e.autonomy.bootstrap.insert(peer);
-        e.autonomy.seeds.insert(peer);
+        // Only the two operator pins worth redialing are retained; hints themselves stay as given.
+        let mut pinned = addresses;
+        pinned.truncate(2);
+        e.autonomy.seeds.insert(peer, pinned);
         Ok(())
     }
     pub(crate) fn withdraw_topology(&mut self, peer: NodeId) {
@@ -388,6 +418,7 @@ impl Node {
         let s = &mut e.autonomy;
         s.topology.remove_member(peer);
         s.directory.remove(&peer);
+        s.punch.remove(peer, own);
         s.observed_hops.remove(&peer);
         s.dial_after.remove(&peer);
         s.links.retain(|(id, _), _| *id != peer);
@@ -523,6 +554,74 @@ impl Node {
         }
         let observed_hop = self.neighbor_epoch(id);
         let own = self.addresses()?;
+        let observed = match &record.body {
+            Body::Node { endpoints, .. } => endpoints
+                .iter()
+                .filter(|h| {
+                    !own.contains(&h.address)
+                        && match h.transport {
+                            TransportKind::Udp4 | TransportKind::Udp6 => {
+                                self.autonomy_udp_permitted(id, h.address)
+                            }
+                            TransportKind::Tcp4 | TransportKind::Tcp6 => {
+                                self.native.as_ref().map_or_else(
+                                    || self.scope.permits_address(h.address.ip()),
+                                    |permit| {
+                                        permit
+                                            .core()
+                                            .check_peer(
+                                                mesh_core::native::Protocol::Tcp,
+                                                id,
+                                                h.address,
+                                            )
+                                            .is_ok()
+                                    },
+                                )
+                            }
+                        }
+                })
+                .cloned()
+                .collect::<Vec<EndpointHint>>(),
+            _ => Vec::new(),
+        };
+        // A restart may leave the record without a dialable listener (wildcard bind or a
+        // hidden mapping correctly publishes no private tuple). The operator's exact pin is
+        // trusted host configuration rather than a reachability claim, so keep it a local
+        // candidate. Membership, permit, scope, TTL and sequence still gate the update.
+        let pinned = self
+            .enrollment
+            .as_ref()
+            .and_then(|e| e.autonomy.seeds.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // Merge by address and transport: signed record hints keep their exact order and
+        // priority, and an exact pin only fills a free slot. The directory caps hints at four.
+        let mut hints = observed;
+        for address in pinned
+            .iter()
+            .copied()
+            .filter(|address| !own.contains(address))
+        {
+            if hints.len() >= 4 {
+                break;
+            }
+            let transport = if address.is_ipv6() {
+                TransportKind::Udp6
+            } else {
+                TransportKind::Udp4
+            };
+            if self.autonomy_udp_permitted(id, address)
+                && !hints
+                    .iter()
+                    .any(|hint| hint.address == address && hint.transport == transport)
+            {
+                hints.push(EndpointHint {
+                    address,
+                    transport,
+                    priority: 0,
+                });
+            }
+        }
         let e = self
             .enrollment
             .as_mut()
@@ -535,7 +634,7 @@ impl Node {
             return Ok(());
         }
         e.autonomy.accepted += 1;
-        if let Body::Node { endpoints, .. } = &record.body {
+        if matches!(&record.body, Body::Node { .. }) {
             if let Some(epoch) = observed_hop {
                 e.autonomy.observed_hops.insert(id, epoch);
             }
@@ -551,27 +650,7 @@ impl Node {
                     peer: id,
                     sequence: record.sequence,
                     expires: record.expires,
-                    hints: endpoints
-                        .iter()
-                        .filter(|h| {
-                            !own.contains(&h.address) && {
-                                if let Some(permit) = &self.native {
-                                    let protocol = match h.transport {
-                                        TransportKind::Udp4 | TransportKind::Udp6 => {
-                                            mesh_core::native::Protocol::Udp
-                                        }
-                                        TransportKind::Tcp4 | TransportKind::Tcp6 => {
-                                            mesh_core::native::Protocol::Tcp
-                                        }
-                                    };
-                                    permit.core().check_peer(protocol, id, h.address).is_ok()
-                                } else {
-                                    self.scope.permits_address(h.address.ip())
-                                }
-                            }
-                        })
-                        .cloned()
-                        .collect(),
+                    hints,
                 },
                 &e.members,
                 wall,
@@ -671,11 +750,13 @@ impl Node {
             expires,
         )?;
         let bytes = record.encode()?;
+        let reflections = self.bootstrap_observations(now);
         let e = self.enrollment.as_mut().expect("present");
         e.autonomy
             .topology
             .insert(record.clone(), &e.members, wall, now)?;
         if matches!(record.body, Body::Node { .. }) {
+            e.autonomy.own_reflections = reflections;
             e.autonomy.own_node = Some((
                 sequence,
                 e.autonomy.mapping.clone(),
@@ -687,6 +768,7 @@ impl Node {
     }
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.sync_mapping_publication(now);
+        self.sync_punches(now);
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
         } else {
@@ -741,6 +823,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        self.reseed_bootstrap(wall, now);
         self.discover_peers(wall, now)?;
         let e = self.enrollment.as_mut().expect("present");
         if now >= e.autonomy.next_entropy {
@@ -876,6 +959,40 @@ impl Node {
         self.enrollment.as_mut().expect("present").autonomy.links = actual;
         Ok(())
     }
+    fn autonomy_udp_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
+        if self.peer_address_permitted(peer, address) {
+            return true;
+        }
+        #[cfg(all(target_os = "linux", feature = "connectivity"))]
+        if self.discovered_peer_address_permitted(peer, address) {
+            return true;
+        }
+        false
+    }
+
+    /// Signed hints expire with their record; the pinned bootstrap is configuration and must
+    /// stay dialable. Only reseed after the Directory dropped the peer, so a retained
+    /// tombstone keeps its higher sequence until local history expires. Never reset history.
+    fn reseed_bootstrap(&mut self, wall: u64, now: u64) {
+        let stale: Vec<(NodeId, Vec<SocketAddr>)> = self
+            .enrollment
+            .as_ref()
+            .map(|e| {
+                e.autonomy
+                    .seeds
+                    .iter()
+                    .filter(|(peer, _)| e.autonomy.directory.current(peer, now).is_none())
+                    .map(|(peer, addresses)| (*peer, addresses.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (peer, addresses) in stale {
+            // Best effort: membership, native permits and scope still gate this exactly as in
+            // `add_bootstrap`, and a still-retained tombstone rejects the lower sequence.
+            let _ = self.seed_bootstrap(peer, addresses, wall, now);
+        }
+    }
+
     fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
         let mut excluded = BTreeSet::from([self.id()]);
         let validated: BTreeSet<_> = self
@@ -893,7 +1010,7 @@ impl Node {
             // Relay-only nodes accept endpoint-initiated joins instead of reverse-dialing
             // every private DATA hint. Explicit seeds and other relays remain eligible.
             let endpoint_only = !state.own.claims.data
-                && !state.autonomy.seeds.contains(peer)
+                && !state.autonomy.seeds.contains_key(peer)
                 && state
                     .members
                     .get(peer, wall, now)
@@ -922,7 +1039,16 @@ impl Node {
         excluded.extend(
             self.handshakes
                 .values()
-                .filter(|h| h.mode == Mode::NeighborAuth)
+                .filter(|h| {
+                    h.mode == Mode::NeighborAuth
+                        && !self
+                            .enrollment
+                            .as_ref()
+                            .unwrap()
+                            .autonomy
+                            .punch
+                            .contains(&h.peer)
+                })
                 .map(|h| h.peer),
         );
         for _ in 0..8 {
@@ -938,9 +1064,19 @@ impl Node {
                 break;
             };
             if self.check_member_lease(peer, now, false).is_err()
-                || !self.peer_address_permitted(peer, address)
+                || !self.autonomy_udp_permitted(peer, address)
             {
                 continue;
+            }
+            match self.punch_candidate(peer, address, wall, now) {
+                Ok(true) => {
+                    continue;
+                }
+                Err(_) => {
+                    self.check_native()?;
+                    continue;
+                }
+                Ok(false) => {}
             }
             // Both ends may know the hints; deterministic initiator avoids simultaneous Noise races.
             let bootstrap = self
@@ -963,6 +1099,19 @@ impl Node {
                         .copied()
                         .unwrap_or(0)
             {
+                continue;
+            }
+            #[cfg(all(target_os = "linux", feature = "connectivity"))]
+            if !self.peer_address_permitted(peer, address) {
+                // Signed hints use the existing dynamic discovery gate, never trusted add_peer.
+                let initiated = self
+                    .begin_discovered_neighbor(peer, address, wall, now)
+                    .is_ok();
+                self.check_native()?;
+                if initiated {
+                    self.enrollment.as_mut().expect("present").autonomy.dials += 1;
+                    excluded.insert(peer);
+                }
                 continue;
             }
             if !self.neighbors.contains_key(&peer) {
@@ -1007,6 +1156,11 @@ fn record_key(record: &Record) -> Key {
         } => Key::Link(record.id(), neighbor, transport),
     }
 }
+
+#[cfg(test)]
+mod punch_tests;
+#[cfg(test)]
+mod reflection_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1661,6 +1815,58 @@ pub(crate) mod tests {
         assert!(!reopened.trust.member(&peer).unwrap().relay);
         assert!(reopened.neighbor_epoch(peer).is_none());
     }
+    #[test]
+    fn expired_pinned_bootstrap_waits_for_retained_attempt_history_before_reseeding() {
+        let mut lab = Lab::new(2);
+        let peer = lab.nodes[0].id();
+        let address = lab.nodes[0].addresses().unwrap()[0];
+        let node = &mut lab.nodes[1];
+        let enrollment = node.enrollment.as_mut().unwrap();
+        let state = &mut enrollment.autonomy;
+        state
+            .directory
+            .update(
+                HintUpdate {
+                    peer,
+                    sequence: 99,
+                    expires: WALL + 1,
+                    hints: vec![EndpointHint {
+                        address,
+                        transport: TransportKind::Udp4,
+                        priority: 0,
+                    }],
+                },
+                &enrollment.members,
+                WALL,
+                0,
+            )
+            .unwrap();
+        assert_eq!(state.directory.next_attempt(0), Some((peer, address)));
+        state.directory.expire(1000);
+        let before = (node.stats.udp_sent_frames, node.signer.remaining());
+        node.reseed_bootstrap(WALL + 1, 1000);
+        let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+        assert_eq!(state.directory.resources(), (1, 1));
+        assert!(state.directory.current(&peer, 1000).is_none());
+        state.directory.expire(26_000);
+        assert_eq!(state.directory.resources(), (0, 0));
+        node.reseed_bootstrap(WALL + 26, 26_000);
+        let (sequence, hints) = node
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .directory
+            .current(&peer, 26_000)
+            .unwrap();
+        assert_eq!(sequence, 1);
+        assert_eq!(hints[0].address, address);
+        assert_eq!(
+            (node.stats.udp_sent_frames, node.signer.remaining()),
+            before
+        );
+    }
+
     #[test]
     fn colliding_private_tuple_is_not_identity_and_never_becomes_a_local_dial_target() {
         let mut lab = Lab::new(2);

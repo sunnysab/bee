@@ -108,6 +108,69 @@ fn assert_observing_only(node: &Node) {
     assert!(node.live(0).is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation() {
+    let mut node = fixture(&["127.0.0.1:0", "127.0.0.1:0"]);
+    let local = node.addresses().unwrap()[0];
+    assert_eq!(
+        node.mapping_summaries(0)[0].state,
+        "insufficient_observations"
+    );
+    for (index, bind) in ["127.0.0.1:0", "127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
+        .into_iter()
+        .enumerate()
+    {
+        let external = if index == 3 {
+            "127.0.0.9:4567".parse().unwrap()
+        } else {
+            local
+        };
+        let (server, handle) = responder(bind, move |transaction, _| {
+            vec![wire_stun::binding_success(&transaction, external)]
+        });
+        node.begin_stun(0, server, 0).unwrap();
+        assert!(poll_until(&mut node, |node| node
+            .resources()
+            .stun_observations
+            == index + 1));
+        handle.join().unwrap();
+        let summaries = node.mapping_summaries(0);
+        let summary = &summaries[0];
+        assert_eq!(summary.distinct_target_endpoints, index + 1);
+        assert_eq!(
+            summary.distinct_target_ips,
+            if index < 2 { 1 } else { index }
+        );
+        assert_eq!(
+            summary.state,
+            match index {
+                0 | 1 => "insufficient_observations",
+                2 => "consistent_samples",
+                _ => "target_dependent_samples",
+            }
+        );
+        assert_eq!(summaries[1].state, "insufficient_observations");
+        assert!(summaries[1].samples.is_empty());
+    }
+    assert_observing_only(&node);
+    // Replacing the FD with the exact same local tuple is still a new generation.
+    let old = node.sockets[0].generation();
+    let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    drop(std::mem::replace(
+        &mut node.sockets[0],
+        crate::runtime::Io::new(placeholder),
+    ));
+    let socket = UdpSocket::bind(local).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    node.sockets[0] = crate::runtime::Io::new(socket);
+    let summary = &node.mapping_summaries(1)[0];
+    assert_ne!(summary.generation, old);
+    assert_eq!(summary.local, local);
+    assert!(summary.samples.is_empty());
+    assert_eq!(summary.state, "insufficient_observations");
+}
+
 #[test]
 fn ipv4_request_leaves_the_selected_socket_and_becomes_one_observation() {
     let mut node = fixture(&["127.0.0.1:0"]);
@@ -126,6 +189,7 @@ fn ipv4_request_leaves_the_selected_socket_and_becomes_one_observation() {
         node.stun_observations(0),
         vec![StunObservation {
             socket: 0,
+            generation: node.sockets[0].generation(),
             local_addr: local,
             server,
             external_addr: local,
@@ -209,6 +273,7 @@ fn a_transaction_belongs_to_its_socket_and_its_local_address() {
         node.stun_observations(0),
         vec![StunObservation {
             socket: 1,
+            generation: node.sockets[1].generation(),
             local_addr: locals[1],
             server,
             external_addr: mapped,

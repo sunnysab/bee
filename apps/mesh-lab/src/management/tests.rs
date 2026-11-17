@@ -291,6 +291,7 @@ fn packet() -> Vec<u8> {
     bytes[24..26].copy_from_slice(&8u16.to_be_bytes());
     bytes
 }
+#[track_caller]
 fn drive(
     lab: &mut Lab,
     started: Instant,
@@ -308,7 +309,7 @@ fn drive(
         }
         assert!(
             Instant::now() < deadline,
-            "heads={:?}, errors={:?}",
+            "heads={:?}, errors={:?}, {}, drops={:?}",
             lab.nodes
                 .iter()
                 .map(|n| n.management_state().map(State::head))
@@ -316,10 +317,100 @@ fn drive(
             lab.nodes
                 .iter()
                 .map(|n| &n.stats.last_drop)
+                .collect::<Vec<_>>(),
+            // Built only on failure, so the passing path pays nothing.
+            {
+                let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
+                lab.nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| {
+                        let own = ids[index];
+                        let links: Vec<_> = ids
+                            .iter()
+                            .filter(|id| **id != own)
+                            .map(|id| {
+                                let direct: Vec<_> = node
+                                    .mesh_paths(*id, now)
+                                    .into_iter()
+                                    .filter(|path| {
+                                        node.paths
+                                            .route(*path, now / 1000)
+                                            .is_ok_and(|route| route.next == *id)
+                                    })
+                                    .map(|path| hex(&path[..4]))
+                                    .collect();
+                                let status = node
+                                    .punch_status(now)
+                                    .into_iter()
+                                    .find(|status| status.peer == *id);
+                                let mut routes = Vec::new();
+                                for path in node.mesh_paths(*id, now) {
+                                    if let Ok(route) = node.paths.route(path, now / 1000) {
+                                        routes.push((
+                                            hex(&path[..4]),
+                                            hex(&route.next[..4]),
+                                            hex(&route.peer[..4]),
+                                        ));
+                                    }
+                                }
+                                let autonomy = node
+                                    .resources()
+                                    .autonomy
+                                    .map(|a| (a.candidate_peers, a.hints, a.dials, a.sent));
+                                let announce = node.enrollment.as_ref().and_then(|e| {
+                                    // The local announcement PUNCH_NO_ANNOUNCEMENT compares against
+                                    // the cached hints of that same peer.
+                                    e.autonomy
+                                        .topology
+                                        .node_record(&own, WALL + now / 1000, now)
+                                        .and_then(|record| match &record.body {
+                                            mesh_core::topology::Body::Node {
+                                                endpoints, ..
+                                            } => Some(endpoints.len()),
+                                            _ => None,
+                                        })
+                                });
+                                format!(
+                                    "peer={} live={} hop={:?} paths={} direct={:?} route={:?} punch={:?} autonomy={:?} announce={:?}",
+                                    hex(&id[..4]),
+                                    node.live(now).contains(id),
+                                    node.hop_preferred.get(id).map(|e| hex(&e[..4])),
+                                    node.mesh_paths(*id, now).len(),
+                                    direct,
+                                    routes,
+                                    status.map(|status| (
+                                        status.state,
+                                        status.reason,
+                                        status.sent,
+                                        status.received,
+                                        status.deadline_ms,
+                                        status
+                                            .candidates
+                                            .iter()
+                                            .map(|c| (c.address, c.proved))
+                                            .collect::<Vec<_>>(),
+                                    )),
+                                    autonomy,
+                                    announce,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        format!("node{index}[{}]", links.join(" | "))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            lab.nodes
+                .iter()
+                .map(|n| n.stats.drop_reasons.clone())
                 .collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]
@@ -442,10 +533,23 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .all(|node| node.management_state().unwrap().digest().unwrap() == digest)
     );
     lab.nodes[1].connect_mesh(ids[2]).unwrap();
+    // Punching can install a relayed path first and promote a direct one later. The pinned path
+    // must already egress to the receiver itself, because the issuer stops polling below.
+    let direct = |lab: &Lab, now: u64| {
+        lab.nodes[1]
+            .mesh_paths(ids[2], now)
+            .into_iter()
+            .find(|path| {
+                lab.nodes[1]
+                    .paths
+                    .route(*path, now / 1000)
+                    .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2])
+            })
+    };
     let mut now = drive(&mut lab, started, &[0, 1, 2], |lab, now| {
-        !lab.nodes[1].mesh_paths(ids[2], now).is_empty()
+        direct(lab, now).is_some()
     });
-    let path = lab.nodes[1].mesh_paths(ids[2], now)[0];
+    let path = direct(&lab, now).expect("a current direct managed path");
     let mut bytes = packet();
     let epoch = lab.nodes[1].session_epoch(ids[2]).unwrap();
     let first_frames = lab.nodes[1]
@@ -554,6 +658,13 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         lab.nodes[1]
             .check_management_access(ids[2], true, Some(now + 365 * 24 * 3600 * 1000))
             .is_ok()
+    );
+    assert!(
+        lab.nodes[1]
+            .paths
+            .route(path, now / 1000)
+            .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2]),
+        "the pinned path must egress to the receiver once the issuer stops polling"
     );
     lab.nodes[1]
         .send_packet(path, &bytes, 8, Some(false), now)
@@ -1373,6 +1484,8 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
 #[test]
 fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     let mut lab = Lab::new(2);
+    // The queued source must already have passed the ordinary membership admission.
+    lab.pump(0, 1500);
     let root = Identity::generate().unwrap();
     let own = lab.nodes[0].id();
     let peer = lab.nodes[1].id();

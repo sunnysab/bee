@@ -5,7 +5,9 @@
 //! addresses, routes, the default route or the link state; the interface is created down and the
 //! harness owns everything else. `open` also cannot prove that it runs inside an owned network
 //! namespace. Only the harness may call it, after its own owned-netns preflight has passed;
-//! nothing here is an isolation check and no public licence is granted.
+//! nothing here is an isolation check and no public licence is granted. The separate host entry
+//! uses `create_exclusive` in its privileged manager and verifies the handed-over descriptor;
+//! it never relaxes the owned-namespace entry below.
 //!
 //! Linux-only (`ifreq` layout and the two ioctcp), registered under `cfg(target_os = "linux")`.
 use mesh_core::{Error, Result};
@@ -29,10 +31,11 @@ const NAME_MAX: usize = 15;
 /// every release; these are values, not layout, so nothing here hand-writes a struct.
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_TUN_EXCL: libc::c_short = 0x8000u16 as libc::c_short;
 
 #[derive(Debug)]
 pub struct Tun {
-    file: crate::runtime::Io<File>,
+    file: Option<crate::runtime::Io<File>>,
     name: String,
 }
 
@@ -41,31 +44,8 @@ impl Tun {
     /// inside the owned lab namespace; the name must be a caller-chosen constant, never remote
     /// input, and an empty name (kernel-chosen) is refused.
     pub fn open(name: &str) -> std::io::Result<Self> {
-        check_name(name)?;
-        // Non-blocking in both directions; O_CLOEXEC keeps the handle out of any child process.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(DEVICE)?;
-        let mut request = request(name);
-        // SAFETY: `request` is a live `ifreq` with a NUL-terminated name below IFNAMSIZ, and the
-        // flag write only stores an integer member of its union; TUNSETIFF reads those members
-        // from an open /dev/net/tun descriptor, which is the only kind it accepts.
-        let attached = unsafe {
-            request.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
-            libc::ioctl(
-                file.as_raw_fd(),
-                libc::TUNSETIFF,
-                &mut request as *mut libc::ifreq,
-            )
-        };
-        if attached < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        set_mtu(name)?;
         Ok(Self {
-            file: file.into(),
+            file: Some(create_file(name, false)?.into()),
             name: name.to_owned(),
         })
     }
@@ -78,11 +58,54 @@ impl Tun {
         in_owned_namespace(pid, inode, move || Ok(Tun::open(&name)?))
     }
 
+    /// Accepts only the exact TUN handed over on the authenticated private host channel.
+    pub(crate) fn from_host_file(file: File, name: &str, index: u32) -> Result<Self> {
+        check_name(name)?;
+        let mut actual = request(name);
+        // SAFETY: the owned descriptor and writable ifreq stay live for this ioctl.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &mut actual) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: fcntl inspects the live owned descriptor without transferring ownership.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        // SAFETY: same owned descriptor; no pointer argument is required for F_GETFD.
+        let descriptor_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0 || descriptor_flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: TUNGETIFF initialized the flags and a NUL-terminated IFNAMSIZ name.
+        let matches = unsafe {
+            actual.ifr_ifru.ifru_flags & (IFF_TUN | IFF_NO_PI) == IFF_TUN | IFF_NO_PI
+                && std::ffi::CStr::from_ptr(actual.ifr_name.as_ptr()).to_bytes() == name.as_bytes()
+                && libc::if_nametoindex(actual.ifr_name.as_ptr()) == index
+                && index != 0
+                && flags & libc::O_NONBLOCK != 0
+                && descriptor_flags & libc::FD_CLOEXEC != 0
+        };
+        if !matches {
+            return Err(Error::Invalid("HOST_TUN_HANDOFF_MISMATCH"));
+        }
+        Ok(Self {
+            file: Some(file.into()),
+            name: name.to_owned(),
+        })
+    }
+
     pub(crate) fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        self.file.poll_read_ready(cx)
+        match &mut self.file {
+            Some(file) => file.poll_read_ready(cx),
+            None => std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "TUN_DEVICE_CLOSED",
+            ))),
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.file = None;
     }
 
     pub fn name(&self) -> &str {
@@ -93,8 +116,12 @@ impl Tun {
     /// frame is refused by validation instead of being accepted as a truncated packet.
     pub fn read_packet(&mut self) -> Result<Option<Vec<u8>>> {
         let mut buffer = [0u8; MTU + 1];
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         let len = loop {
-            match self.file.read(&mut buffer) {
+            match file.read(&mut buffer) {
                 Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
                 Ok(len) => break len,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -111,8 +138,12 @@ impl Tun {
     /// surfaces as `WouldBlock` rather than as a silently dropped packet.
     pub fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
         validate_packet(packet)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         loop {
-            match self.file.write(packet) {
+            match file.write(packet) {
                 Ok(written) if written == packet.len() => return Ok(()),
                 Ok(_) => return Err(Error::Invalid("TUN_SHORT_WRITE")),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -180,6 +211,32 @@ pub fn validate_packet(packet: &[u8]) -> Result<()> {
         return Err(Error::Invalid("TUN_MTU_EXCEEDED"));
     }
     mesh_core::session::validate_ip(packet)
+}
+
+/// Creates a host-owned device without initializing the protocol executor or retaining a copy.
+pub(crate) fn create_exclusive(name: &str) -> std::io::Result<File> {
+    create_file(name, true)
+}
+
+fn create_file(name: &str, exclusive: bool) -> std::io::Result<File> {
+    check_name(name)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(DEVICE)?;
+    let mut request = request(name);
+    // SAFETY: the ifreq and owned TUN descriptor stay live; the validated name is NUL-terminated.
+    let attached = unsafe {
+        request.ifr_ifru.ifru_flags =
+            IFF_TUN | IFF_NO_PI | if exclusive { IFF_TUN_EXCL } else { 0 };
+        libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request)
+    };
+    if attached < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    set_mtu(name)?;
+    Ok(file)
 }
 
 fn check_name(name: &str) -> std::io::Result<()> {
@@ -301,6 +358,34 @@ mod tests {
         }
         // Refused before /dev/net/tun is touched, so this holds without CAP_NET_ADMIN.
         assert_eq!(Tun::open("").unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn host_handoff_rejects_non_tun_descriptors() {
+        let file = File::open("/dev/null").unwrap();
+        assert!(Tun::from_host_file(file, "beehost0", 1).is_err());
+        assert_eq!(
+            create_exclusive("").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn closing_the_host_handle_refuses_further_packets() {
+        let mut tun = Tun {
+            file: Some(File::open("/dev/null").unwrap().into()),
+            name: "beehost0".to_owned(),
+        };
+        tun.close();
+        tun.close();
+        assert!(matches!(
+            tun.read_packet(),
+            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+        ));
+        assert!(matches!(
+            tun.write_packet(&ipv4(20, 20)),
+            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+        ));
     }
 
     #[test]

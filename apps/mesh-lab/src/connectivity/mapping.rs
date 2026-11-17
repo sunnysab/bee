@@ -550,9 +550,10 @@ impl Node {
     /// The port is never a caller argument: exactly one already bound IPv4 socket must exist, and
     /// the backend receives only that socket's actual port, pinned to `binding`. Managed Nodes need
     /// a currently valid, durable connectivity policy that allows mapping; a policy never grants
-    /// membership, data, relay or admin. General Native and ControlledPublic remain refused;
-    /// only the fixed isolated mapping fixture can pass its additional FD checks. An unconfirmed
-    /// in-flight commit may not create a new lease.
+    /// membership, data, relay or admin. Native requires its current HostPermit and the controlled
+    /// factory's actual socket, namespace, device and mapping-grant checks; a declared mapping alone
+    /// grants no I/O. The fixed isolated fixture keeps its additional exact FD checks. ControlledPublic
+    /// without Native remains refused. An unconfirmed in-flight commit may not create a new lease.
     ///
     /// Needs the handle of the runtime that drives this Node, so the backend's service runs on it.
     /// Only the out-of-band client is created here; nothing is awaited and no thread is started. The
@@ -1073,31 +1074,38 @@ impl Node {
         self.sync_mapping_publication(self.port_mapping_epoch());
     }
 
-    /// The local preconditions, including actual socket checks for the isolated Native exception.
+    /// Admit Native only to the controlled factory below; preserve the fixed fixture's FD gate.
     fn port_mapping_scope(&self) -> Result<()> {
-        #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
-        let fixture = if let Some(permit) = &self.native {
-            let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
-            if permit.core().fixture().is_some() && permit.core().mapping_for_mesh(mesh).is_ok() {
-                permit.check()?;
-                let mut socket = None;
-                for candidate in &self.sockets {
-                    if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some() {
-                        return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
+        #[cfg(target_os = "linux")]
+        let native = if let Some(permit) = &self.native {
+            permit.check()?;
+            if permit.core().fixture().is_some() {
+                #[cfg(feature = "isolated-kernel-fixture")]
+                {
+                    let mesh = SocketAddrV4::new(std::net::Ipv4Addr::new(11, 0, 0, 1), 47817);
+                    if permit.core().mapping_for_mesh(mesh).is_err() {
+                        return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
                     }
+                    let mut socket = None;
+                    for candidate in &self.sockets {
+                        if candidate.local_addr()?.is_ipv4() && socket.replace(candidate).is_some()
+                        {
+                            return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
+                        }
+                    }
+                    let socket = socket.ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
+                    permit.check_mapping_fixture(socket)?;
                 }
-                let socket = socket.ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
-                permit.check_mapping_fixture(socket)?;
-                true
-            } else {
-                false
+                #[cfg(not(feature = "isolated-kernel-fixture"))]
+                return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
             }
+            true
         } else {
             false
         };
-        #[cfg(not(all(target_os = "linux", feature = "isolated-kernel-fixture")))]
-        let fixture = false;
-        if (self.native.is_some() || matches!(self.scope, NetScope::ControlledPublic)) && !fixture {
+        #[cfg(not(target_os = "linux"))]
+        let native = false;
+        if (self.native.is_some() || matches!(self.scope, NetScope::ControlledPublic)) && !native {
             return Err(Error::Invalid("PORT_MAPPING_NATIVE_UNSUPPORTED"));
         }
         if !self.require_hop_auth {
@@ -1106,7 +1114,7 @@ impl Node {
         if self.tcp_only {
             return Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"));
         }
-        if !fixture && !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
+        if !native && !matches!(self.scope, NetScope::LoopbackLab | NetScope::IsolatedLab) {
             return Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED"));
         }
         Ok(())

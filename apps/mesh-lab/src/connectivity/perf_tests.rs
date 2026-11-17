@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::Write,
+    net::UdpSocket,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -372,15 +373,72 @@ fn owned_holder() -> Result<()> {
     Ok(())
 }
 
+fn check_lookup_deadline(observed_at: Instant, deadline: Instant) -> Result<()> {
+    require(observed_at < deadline, "PERF_WORKER_LOOKUP_NOT_OBSERVED")
+}
+
+#[test]
+fn lookup_observation_respects_the_absolute_deadline() {
+    let before = Instant::now();
+    let deadline = before + Duration::from_nanos(1);
+    assert!(check_lookup_deadline(before, deadline).is_ok());
+    assert!(check_lookup_deadline(deadline, deadline).is_err());
+    assert!(check_lookup_deadline(deadline + Duration::from_nanos(1), deadline).is_err());
+}
+
+fn silent_worker_requests(socket: Option<&UdpSocket>, node: &Node) -> Result<usize> {
+    let (Some(socket), Some(source)) = (socket, node.discovery_local_addr()) else {
+        return Ok(0);
+    };
+    let mut received = 0;
+    let mut bytes = [0; 4096];
+    for _ in 0..32 {
+        match socket.recv_from(&mut bytes) {
+            Ok((size, actual)) => {
+                require(
+                    size > 0 && actual == SocketAddr::V4(source),
+                    "PERF_SILENT_SOURCE",
+                )?;
+                received += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(received)
+}
+
 #[test]
 #[ignore = "requires connectivity-dht, connectivity-mapping, isolated-kernel-fixture and owned runner"]
 fn owned_mode() -> Result<()> {
+    run_mode(false)
+}
+
+#[test]
+#[ignore = "requires the owned runner and a live receive-without-reply DHT fixture"]
+fn owned_unresponsive_mode() -> Result<()> {
+    run_mode(true)
+}
+
+fn run_mode(unresponsive: bool) -> Result<()> {
     let input = guard()?;
     let mode = std::env::var("BEE_PERF_MODE").map_err(|_| Error::Invalid("PERF_MODE"))?;
     require(matches!(mode.as_str(), "OFF" | "ON"), "PERF_MODE")?;
+    require(!unresponsive || mode == "ON", "PERF_SILENT_MODE")?;
+    let silent = if unresponsive {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        Some(socket)
+    } else {
+        None
+    };
+    let mut silent_requests = 0;
+    let mut silent_first_request_ns = None;
+    let mut data_received_ns = Vec::new();
+    let mut post_lookup_data_received_ns = None;
     let ready: Value = serde_json::from_slice(&fs::read(input.join("ready.json"))?)
         .map_err(|_| Error::Invalid("PERF_JSON"))?;
-    let bootstrap: Vec<SocketAddrV4> = ready["bootstrap"]
+    let mut bootstrap: Vec<SocketAddrV4> = ready["bootstrap"]
         .as_array()
         .ok_or(Error::Invalid("PERF_BOOTSTRAP"))?
         .iter()
@@ -399,6 +457,12 @@ fn owned_mode() -> Result<()> {
                 .all(|a| a.ip().is_loopback() && a.port() != 0),
         "PERF_DHT_NOT_LOOPBACK",
     )?;
+    if let Some(socket) = &silent {
+        let SocketAddr::V4(address) = socket.local_addr()? else {
+            return Err(Error::Invalid("PERF_SILENT_ADDRESS"));
+        };
+        bootstrap = vec![address];
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -441,10 +505,12 @@ fn owned_mode() -> Result<()> {
                 measurements["mapping_failure_kind"] = json!("ENABLE_FAILED");
                 return Err(error);
             }
-            let mut options = protected_seeds::config(&scratch, bootstrap.clone());
-            options.secret = input.join("discovery");
-            options.seeds = vec![b_id];
-            nodes[0].enable_discovery(options, runtime.handle())?;
+            if !unresponsive {
+                let mut options = protected_seeds::config(&scratch, bootstrap.clone());
+                options.secret = input.join("discovery");
+                options.seeds = vec![b_id];
+                nodes[0].enable_discovery(options, runtime.handle())?;
+            }
         } else {
             require(
                 nodes[0].port_mapping.is_none() && !nodes[0].discovery_enabled(),
@@ -457,6 +523,8 @@ fn owned_mode() -> Result<()> {
         drive(&mut nodes, &runtime, start)?;
         session(&mut nodes, 0, 1, now(start))?;
         let route = path(&mut nodes, &[0, 1], now(start))?;
+        let session_epoch = nodes[0].session_epoch(b_id);
+        let hop_epoch = nodes[0].neighbor_epoch(b_id);
         measurements["connection_ns"] = json!(connected.elapsed().as_nanos() as u64);
         measurements["connection_total_ns"] = json!(setup.elapsed().as_nanos() as u64);
         measurements["connection_after"] = proc_sample()?;
@@ -511,6 +579,13 @@ fn owned_mode() -> Result<()> {
                 "PERF_WARM_DATA",
             )?;
         }
+        if unresponsive {
+            // The healthy path and its warm-up DATA precede the live, non-answering service.
+            let mut options = protected_seeds::config(&scratch, bootstrap.clone());
+            options.secret = input.join("discovery");
+            options.seeds = vec![b_id];
+            nodes[0].enable_discovery(options, runtime.handle())?;
+        }
         measurements["data_before"] = proc_sample()?;
         let started = Instant::now();
         data_start = Some(started);
@@ -521,7 +596,16 @@ fn owned_mode() -> Result<()> {
                     .is_ok(),
             );
             let driven = drive(&mut nodes, &runtime, start);
-            progress.observe(nodes[1].receive_ip().is_some_and(|p| p.packet == packet));
+            silent_requests += silent_worker_requests(silent.as_ref(), &nodes[0])?;
+            if silent_requests > 0 && silent_first_request_ns.is_none() {
+                silent_first_request_ns =
+                    Some(crate::connectivity::discovery::lookup_trace_clock_ns());
+            }
+            let received = nodes[1].receive_ip().is_some_and(|p| p.packet == packet);
+            if unresponsive && received && silent_first_request_ns.is_some() {
+                data_received_ns.push(crate::connectivity::discovery::lookup_trace_clock_ns());
+            }
+            progress.observe(received);
             driven?;
         }
         measurements["data_wall_ns"] = json!(started.elapsed().as_nanos() as u64);
@@ -535,6 +619,51 @@ fn owned_mode() -> Result<()> {
         }
         measurements["idle_wall_ns"] = json!(idle.elapsed().as_nanos() as u64);
         measurements["idle_after"] = proc_sample()?;
+        if mode == "ON" {
+            // Observe the first natural query within the unchanged 25-second case budget.
+            let deadline = start + Duration::from_secs(15);
+            let snapshot = loop {
+                silent_requests += silent_worker_requests(silent.as_ref(), &nodes[0])?;
+                let observed = nodes[0]
+                    .discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_snapshot());
+                check_lookup_deadline(Instant::now(), deadline)?;
+                if let Some((generation, snapshot)) = observed
+                    && generation == snapshot.generation
+                {
+                    break snapshot;
+                }
+                runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
+                drive(&mut nodes, &runtime, start)?;
+            };
+            measurements["lookup_completion_observed_ns"] =
+                json!(start.elapsed().as_nanos() as u64);
+            measurements["worker_lookup_batch"] = json!({
+                "generation":snapshot.generation, "sequence":snapshot.sequence,
+                "hints":snapshot.hints.len(), "error":snapshot.error,
+            });
+            if unresponsive {
+                require(
+                    silent_requests > 0
+                        && !data_received_ns.is_empty()
+                        && snapshot.hints.is_empty()
+                        && snapshot.error == Some("DISCOVERY_LOOKUP_EMPTY"),
+                    "PERF_SILENT_QUERY_NOT_PROVEN",
+                )?;
+                nodes[0].send_ip(route, &packet, 8, None, now(start))?;
+                drive(&mut nodes, &runtime, start)?;
+                require(
+                    nodes[1].receive_ip().is_some_and(|p| p.packet == packet)
+                        && nodes[0].session_epoch(b_id) == session_epoch
+                        && nodes[0].neighbor_epoch(b_id) == hop_epoch
+                        && nodes[0].is_active(route, now(start)),
+                    "PERF_SILENT_BUSINESS_PATH_CHANGED",
+                )?;
+                post_lookup_data_received_ns =
+                    Some(crate::connectivity::discovery::lookup_trace_clock_ns());
+            }
+        }
         Ok(())
     })();
     for (key, started) in [("data_wall_ns", data_start), ("idle_wall_ns", idle_start)] {
@@ -556,7 +685,14 @@ fn owned_mode() -> Result<()> {
     emit(json!({"kind":"mode", "mode":mode, "pid":std::process::id(),
         "features":["connectivity-dht","connectivity-mapping","isolated-kernel-fixture"],
         "discovery_mode":if mode == "ON" { "LOOKUP_ONLY_ANNOUNCE_FALSE" } else { "OFF" },
-        "bootstrap":ready["bootstrap"], "before":before, "after":after.as_ref().ok(), "total_wall_ns":total_wall_ns,
+        "bootstrap":bootstrap.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "before":before, "after":after.as_ref().ok(), "total_wall_ns":total_wall_ns,
+        "unresponsive_discovery":unresponsive, "silent_worker_requests":silent_requests,
+        "silent_fixture_replies":0, "data_packets_during_lookup":null,
+        "silent_first_request_ns":silent_first_request_ns,
+        "data_after_request_received_ns":data_received_ns,
+        "post_lookup_data_received_ns":post_lookup_data_received_ns,
+        "post_lookup_data_delivered":unresponsive && measured.is_ok(),
         "measurements":measurements, "data_progress":progress.json(abort_error.as_deref()),
         "error":abort_error, "after_sample_error":after.as_ref().err().map(ToString::to_string),
         "cleanup_confirmed":cleaned, "backend_request_failures":null,

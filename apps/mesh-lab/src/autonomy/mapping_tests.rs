@@ -87,11 +87,12 @@ fn mapping_is_a_deduplicated_fourth_hint_not_a_local_target_or_path() {
             .len(),
         4
     );
-    assert_eq!(hints[0].priority, 0);
-    assert_eq!(hints[1].priority, 0);
+    assert_eq!(hints[0].priority, 1);
+    assert_eq!(hints[1].priority, 1);
+    assert_eq!(hints[2].priority, 0);
     assert_eq!(
         (hints[3].address, hints[3].transport, hints[3].priority),
-        (SocketAddr::V4(external), TransportKind::Udp4, 1)
+        (SocketAddr::V4(external), TransportKind::Udp4, 0)
     );
     assert_eq!(
         node.port_mapping_observation().unwrap().reachable,
@@ -437,9 +438,21 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     let runtime = test_runtime();
     let mut lab = Lab::dual(3);
     lab.pump(0, 1500);
+    // This fixture installs a specific IPv6 relay path, independent of discovery's family order.
+    for (source, destination) in [(0, 1), (1, 2)] {
+        let peer = lab.nodes[destination].id();
+        let address = lab.nodes[destination].addresses().unwrap()[1];
+        lab.nodes[source]
+            .reserve_discovery_tuple(peer, address)
+            .unwrap();
+        lab.nodes[source]
+            .begin_neighbor_on(peer, 1, address, WALL + 1, 1500)
+            .unwrap();
+    }
+    lab.pump(1500, 1550);
     let target = lab.nodes[2].id();
-    lab.nodes[0].begin_session(target, WALL + 1, 1500).unwrap();
-    lab.pump(1500, 1700);
+    lab.nodes[0].begin_session(target, WALL + 1, 1550).unwrap();
+    lab.pump(1550, 1700);
     let hops = lab.nodes.iter().map(Node::id).collect();
     let path = lab.nodes[0].install(hops, 60, WALL + 1, 1700).unwrap();
     lab.pump(1700, 1900);

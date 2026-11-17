@@ -94,16 +94,25 @@ mod descriptor {
     /// need no executor; deregistration and descriptor closure always happen together.
     #[derive(Debug)]
     pub struct Io<T: Descriptor> {
+        generation: u64,
         plain: Option<T>,
         registered: Option<AsyncFd<T>>,
     }
 
     impl<T: Descriptor> Io<T> {
         pub(crate) fn new(inner: T) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(generation != u64::MAX, "descriptor generation exhausted");
             Self {
+                generation,
                 plain: Some(inner),
                 registered: None,
             }
+        }
+
+        pub(crate) fn generation(&self) -> u64 {
+            self.generation
         }
 
         fn register(&mut self) -> io::Result<&mut AsyncFd<T>> {

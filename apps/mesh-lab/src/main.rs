@@ -23,6 +23,8 @@ Usage:
   mesh-lab member-native <config> <permit>
   mesh-lab member-daemon <config>
   mesh-lab member-daemon-native <config> <permit>
+  mesh-lab member-host <host-config>
+  mesh-lab member-host-native <host-config> <permit>
   mesh-lab control <socket> <command-json>
   mesh-lab guest <config>
   mesh-lab guest-native <config> <permit>
@@ -42,6 +44,8 @@ Members and guests:
   member-native          Run a member with an explicit host permit
   member-daemon          Run until a local stop command or SIGINT/SIGTERM
   member-daemon-native   Run until stopped or the explicit host permit retires
+  member-host            Run with an explicit administrator-owned host TUN policy
+  member-host-native     Run a host member with an explicit native permit
   control                Submit one command to a local member daemon
   guest                  Run a guest with the supplied configuration
   guest-native           Run a guest with an explicit host permit
@@ -78,6 +82,45 @@ fn main() -> std::process::ExitCode {
     if matches!(args.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h" | "help")) {
         print!("{HELP}");
         return std::process::ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        args.first().map(String::as_str),
+        Some("member-host" | "member-host-native" | "__member-host-child")
+    ) {
+        use std::path::Path;
+        let result = match args.as_slice() {
+            [mode, config] if mode == "member-host" => {
+                mesh_lab::service::runtime::run_host(Path::new(config), None)
+            }
+            [mode, config, permit] if mode == "member-host-native" => {
+                mesh_lab::service::runtime::run_host(Path::new(config), Some(Path::new(permit)))
+            }
+            [mode, fd, config, rest @ ..] if mode == "__member-host-child" && rest.len() <= 1 => {
+                match fd.parse::<i32>() {
+                    Ok(fd) if fd >= 3 => {
+                        // SAFETY: this fresh process transfers the inherited CLI descriptor;
+                        // the child entry validates its private root-parent socket before use.
+                        unsafe {
+                            mesh_lab::service::runtime::run_host_internal(
+                                fd,
+                                Path::new(config),
+                                rest.first().map(Path::new),
+                            )
+                        }
+                    }
+                    _ => Err(mesh_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
+                }
+            }
+            _ => Err(mesh_core::Error::Invalid("HOST_BAD_ARGUMENTS")),
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("MEMBER_HOST_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     let structured = args.first().is_some_and(|arg| arg == "--json");
     if structured {

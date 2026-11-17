@@ -429,17 +429,21 @@ fn exposure_proxy(
         // Only backend/probe creation enters the business namespace; guards stay physical.
         let listener =
             crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
-        return Ok(super::tcp::Proxy::start_native(
-            listener, limits, pid, inode,
-        )?);
+        return Ok(if node.host_guard.is_some() {
+            super::tcp::Proxy::start_native_host(listener, limits)?
+        } else {
+            super::tcp::Proxy::start_native(listener, limits, pid, inode)?
+        });
     }
     if !plan.lease.listen.ip().is_loopback() {
         return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;
-    Ok(super::tcp::Proxy::start_owned(
-        listener, limits, pid, inode,
-    )?)
+    Ok(if node.host_guard.is_some() {
+        super::tcp::Proxy::start(listener, limits)?
+    } else {
+        super::tcp::Proxy::start_owned(listener, limits, pid, inode)?
+    })
 }
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
@@ -523,6 +527,15 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
         .collect::<Vec<_>>();
     Ok(json!({
         "bind": node.addresses()?,
+        "bootstrap_observations": node.bootstrap_observations(now).into_iter().map(|fact| json!({
+            "bootstrap": hex(&fact.bootstrap),
+            "socket": fact.socket,
+            "local": fact.local_addr,
+            "server": fact.server,
+            "external": fact.external_addr,
+            "observed_at": fact.observed_at,
+            "expires_at": fact.expires_at,
+        })).collect::<Vec<_>>(),
         "tcp_carriers": node.tcp.len(),
         "reachable": reachable,
         "neighbors": neighbors,
@@ -730,7 +743,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 }
 
 pub async fn run_async(config_path: &Path) -> Result<()> {
-    let result = serve(config_path, None, None).await;
+    let result = serve(config_path, None, None, None).await;
     let flushed = super::output::flush().await;
     result.and(flushed)
 }
@@ -741,7 +754,7 @@ pub fn run_native(config_path: &Path, permit_path: &Path) -> Result<()> {
 }
 
 pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<()> {
-    let result = serve(config_path, Some(permit_path), None).await;
+    let result = serve(config_path, Some(permit_path), None, None).await;
     let flushed = super::output::flush().await;
     result.and(flushed)
 }
@@ -755,9 +768,43 @@ pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> 
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
         };
-        let result = serve(config_path, permit_path, Some(signals)).await;
+        let result = serve(config_path, permit_path, Some(signals), None).await;
         let flushed = super::output::flush().await;
         result.and(flushed)
+    })
+}
+
+/// Explicit root process entry; the protocol executor is created only after permanent demotion.
+pub fn run_host(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
+    super::host::run(config_path, permit_path)
+}
+
+/// Internal process entry for the one inherited private host channel.
+///
+/// # Safety
+/// `fd` must be an inherited descriptor not owned by another Rust value in this process.
+pub unsafe fn run_host_internal(
+    fd: std::os::fd::RawFd,
+    config_path: &Path,
+    permit_path: Option<&Path>,
+) -> Result<()> {
+    // SAFETY: the process entry transfers its sole inherited descriptor as required above.
+    unsafe { super::host::child(fd, config_path, permit_path) }
+}
+
+pub(super) fn run_host_child(
+    config_path: &Path,
+    permit_path: Option<&Path>,
+    client: super::host::Client,
+) -> Result<()> {
+    crate::runtime::handle().block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let signals = Signals {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        };
+        let result = serve(config_path, permit_path, Some(signals), Some(client)).await;
+        result.and(super::output::flush().await)
     })
 }
 
@@ -826,6 +873,7 @@ async fn serve(
     config_path: &Path,
     permit_path: Option<&Path>,
     signals: Option<Signals>,
+    host: Option<super::host::Client>,
 ) -> Result<()> {
     let cfg: Value =
         serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
@@ -847,6 +895,7 @@ async fn serve(
             "exposure_enabled",
             "guest_bind",
             "tcp",
+            "connectivity",
             "path_mode",
             "aggregate",
             "management",
@@ -855,8 +904,21 @@ async fn serve(
         ],
     )?;
     let daemon = signals.is_some();
+    if host.is_some()
+        && [
+            "business_pid",
+            "business_inode",
+            "duration_seconds",
+            "guest_bind",
+        ]
+        .iter()
+        .any(|field| cfg.get(field).is_some())
+    {
+        return Err(Error::Invalid("HOST_MEMBER_CONFIG_FORBIDDEN_FIELD"));
+    }
     // Preserve the legacy refusal before identity files or lifecycle fields are read.
     super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
+    super::connectivity::Config::parse(cfg.get("connectivity"))?;
     let duration = if daemon {
         if cfg.get("duration_seconds").is_some() {
             return Err(bad());
@@ -888,6 +950,7 @@ async fn serve(
         duration,
         &mut inputs,
         &mut stop_reply,
+        host,
     )
     .await;
     let result = result.and(inputs.quiesce().await);
@@ -909,12 +972,15 @@ async fn serve_config(
     duration: Option<Duration>,
     inputs: &mut Inputs,
     stop_reply: &mut Option<tokio::sync::oneshot::Sender<Value>>,
+    mut host: Option<super::host::Client>,
 ) -> Result<()> {
     let daemon = signals.is_some();
+    let host_mode = host.is_some();
     let (statistics_mode, statistics_endpoint) = statistics_config(cfg.get("statistics"))?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
     let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
     let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
+    let mut connectivity = super::connectivity::Config::parse(cfg.get("connectivity"))?;
     let exposure_enabled = match cfg.get("exposure_enabled") {
         None => false,
         Some(Value::Bool(enabled)) => *enabled,
@@ -1032,7 +1098,15 @@ async fn serve_config(
             Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
         }
     };
+    if host_mode {
+        node.enable_host_guard();
+        if let Some(config) = &tcp_config {
+            node.set_host_endpoints(config.host_endpoints())?;
+        }
+    }
+    let host_start = Instant::now();
     let mut service_closed = false;
+    let mut connectivity_closed = false;
     let mut stopped_event = None;
     let outcome: Result<()> = async {
     node.set_statistics_enabled(statistics_mode != "off");
@@ -1086,14 +1160,47 @@ async fn serve_config(
             .collect::<Result<Vec<_>>>()?;
         node.add_bootstrap(t, endpoints, initial, 0)?;
     }
-    let pid = u32::try_from(number(cfg, "business_pid")?).map_err(|_| bad())?;
-    let inode = number(cfg, "business_inode")?;
-    let tun = Tun::open_in_owned_namespace(pid, inode, "m6tun0")?;
-    let mut bridge = if node.management_state().is_some() {
+    let (pid, inode, tun) = match &mut host {
+        Some(client) => (0, 0, client.acquire()?),
+        None => {
+            let pid = u32::try_from(number(cfg, "business_pid")?).map_err(|_| bad())?;
+            let inode = number(cfg, "business_inode")?;
+            (pid, inode, Tun::open_in_owned_namespace(pid, inode, "m6tun0")?)
+        }
+    };
+    if let Some(permit) = &node.native {
+        permit.check()?;
+    }
+    let tun_name = tun.name().to_owned();
+    let mut bridge = if let Some(client) = host.take() {
+        Bridge::host(tun, client)
+    } else if node.management_state().is_some() {
         Bridge::owned(tun, pid, inode)?
     } else {
         Bridge::new(tun)
     };
+    if host_mode || (connectivity.needs_management() && node.management_state().is_some()) {
+        let deadline = host_start + Duration::from_secs(5);
+        let prepared: Result<()> = async {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(Error::Invalid(if host_mode { "HOST_STARTUP_TIMEOUT" } else { "CONNECTIVITY_STARTUP_TIMEOUT" }));
+                }
+                let now = host_start.elapsed().as_millis() as u64;
+                node.poll(wall()?, now)?;
+                if let Some(permit) = &node.native { permit.check()?; }
+                if bridge.prepare(&mut node, now)? { return Ok(()); }
+                tokio::select! {
+                    _ = stop_signal(&mut signals) => return Err(Error::Invalid(if host_mode { "HOST_STARTUP_CANCELLED" } else { "CONNECTIVITY_STARTUP_CANCELLED" })),
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                }
+            }
+        }.await;
+        if let Err(error) = prepared {
+            let _ = bridge.close_host().await;
+            return Err(error);
+        }
+    }
     let mut guest = match cfg.get("guest_bind") {
         None => None,
         Some(value) => Some(super::guest::member::Member::open(
@@ -1113,7 +1220,7 @@ async fn serve_config(
     );
     let mut queued_command: Option<Option<CommandInput>> = None;
     let mut deferred_response: Option<(Result<Value>, Option<tokio::sync::oneshot::Sender<Value>>)> = None;
-    let start = Instant::now();
+    let start = host_start;
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut retiring = RetiringProxies::default();
@@ -1135,8 +1242,10 @@ async fn serve_config(
         },
     };
     let result: Result<()> = async {
+    // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
+    connectivity.start(&mut node, start.elapsed().as_millis() as u64)?;
     emit(
-        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":pid,"business_inode":inode,"tun":"m6tun0","path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
+        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
     )?;
     inputs.start();
 
@@ -1155,6 +1264,8 @@ async fn serve_config(
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
             node.poll(wall, now)?;
+            connectivity.poll(&mut node, now)?;
+            node.check_host_routes()?;
             if daemon && node.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
                 return Err(Error::Invalid("NATIVE_CAPABILITY_CLOSED"));
             }
@@ -1235,6 +1346,7 @@ async fn serve_config(
                             "path_metrics_transport_order":["udp4","udp6","tcp4","tcp6"],
                             "path_quality_source":"host_confirmed_application_probe",
                             "diagnostics":diagnostics(&node,now)?,
+                            "connectivity":super::connectivity::status(&mut node,now),
                             "topology":topology_view(&node,wall,now)?,
                         }))
                     },
@@ -1271,10 +1383,14 @@ async fn serve_config(
                         let plan=node.service_proxy_plan(service,family6,wall,now)?;
                         if proxies.values().any(|p|p.plan.listen==plan.listen){return Err(Error::Invalid("VIP_CONFLICT"));}
                         let listen=plan.listen;
-                        let proxy=crate::tun::in_owned_namespace(pid,inode,move || {
-                            let listener=TcpListener::bind(listen)?;
-                            Ok(super::tcp::Proxy::start_owned(listener,super::tcp::Limits::default(),pid,inode)?)
-                        })?;
+                        let proxy=if host_mode {
+                            super::tcp::Proxy::start(TcpListener::bind(listen)?,super::tcp::Limits::default())?
+                        } else {
+                            crate::tun::in_owned_namespace(pid,inode,move || {
+                                let listener=TcpListener::bind(listen)?;
+                                Ok(super::tcp::Proxy::start_owned(listener,super::tcp::Limits::default(),pid,inode)?)
+                            })?
+                        };
                         if !plan.backends.is_empty() && let Err(error)=proxy.authorize(plan.backends.clone(),Instant::now()+Duration::from_secs(2)){retiring.retire(proxy,daemon);return Err(error.into());}
                         proxies.insert(service,ManagedProxy {family6,proxy,plan});
                         Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
@@ -1355,6 +1471,10 @@ async fn serve_config(
         Ok(())
     }.await;
     inputs.stop_accepting();
+    // TCP teardown closes the shared Native permit; release owned backends before that.
+    let connectivity_cleanup = super::connectivity::shutdown(&mut node).await;
+    connectivity_closed = true;
+    let host_cleanup = bridge.close_host().await;
     if let Some(transport) = &mut transport {
         transport.close_async().await;
         // Retire native Node state only after every owned connect result and task is gone.
@@ -1388,6 +1508,8 @@ async fn serve_config(
         reply_to(reply, response)?;
     }
     result?;
+    connectivity_cleanup?;
+    host_cleanup?;
     guest_cleanup?;
     proxy_cleanup?;
     service_cleanup?;
@@ -1403,6 +1525,11 @@ async fn serve_config(
     } else {
         node.shutdown_service().await
     };
+    let connectivity_cleanup = if connectivity_closed {
+        Ok(())
+    } else {
+        super::connectivity::shutdown(&mut node).await
+    };
     if daemon && let Some(permit) = &node.native {
         permit.close();
         let _ = node.poll(wall().unwrap_or(initial), 0);
@@ -1412,7 +1539,10 @@ async fn serve_config(
     } else {
         Ok(())
     };
-    outcome.and(cleanup).and(management_cleanup)?;
+    outcome
+        .and(cleanup)
+        .and(connectivity_cleanup)
+        .and(management_cleanup)?;
     if let Some(event) = stopped_event {
         emit(event)?;
     }
@@ -1916,6 +2046,19 @@ mod tests {
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
     }
+    #[test]
+    fn invalid_connectivity_fails_before_member_artifacts() {
+        let dir = Dir::new();
+        let path = dir.0.join("member.json");
+        write_protected(&path, br#"{"connectivity":{"unknown":true}}"#);
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))
+        ));
+        assert!(!dir.0.join("member.sequence").exists());
+        assert!(!dir.0.join("service").exists());
+    }
+
     #[test]
     fn a_revalidated_allow_head_renews_the_same_pinned_backend() {
         use std::{io::Write, net::TcpStream};

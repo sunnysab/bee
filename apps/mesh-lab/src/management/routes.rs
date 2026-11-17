@@ -73,9 +73,19 @@ fn delta(addresses: &BTreeSet<IpAddr>, routes: &BTreeSet<IpAddr>, desired: &Desi
 }
 
 /// Exactly what the kernel has confirmed in the owned namespace, one verified call at a time.
+enum Context {
+    Owned {
+        pid: u32,
+        inode: u64,
+    },
+    Host {
+        resource: Box<crate::service::host::resource::Resource>,
+        deadline: Instant,
+    },
+}
+
 pub(crate) struct Routes {
-    pid: u32,
-    inode: u64,
+    context: Context,
     interface: String,
     version: Option<u64>,
     /// Content accepted for the last complete version, kept only to refuse a same-version rewrite.
@@ -89,14 +99,74 @@ impl Routes {
     pub(crate) fn new(pid: u32, inode: u64, interface: &str) -> Result<Self> {
         check_interface(interface)?;
         Ok(Self {
-            pid,
-            inode,
+            context: Context::Owned { pid, inode },
             interface: interface.to_owned(),
             version: None,
             accepted: None,
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
         })
+    }
+
+    pub(crate) fn host(resource: crate::service::host::resource::Resource) -> Self {
+        Self {
+            interface: resource.interface().to_owned(),
+            context: Context::Host {
+                resource: Box::new(resource),
+                deadline: Instant::now(),
+            },
+            version: None,
+            accepted: None,
+            addresses: BTreeSet::new(),
+            routes: BTreeSet::new(),
+        }
+    }
+
+    /// Host requests share one deadline, including validation and every kernel operation.
+    pub(crate) fn apply_host(
+        &mut self,
+        desired: &Desired,
+        endpoints: &BTreeSet<IpAddr>,
+        deadline: Instant,
+    ) -> Result<()> {
+        desired.validate()?;
+        if self
+            .accepted
+            .as_ref()
+            .is_some_and(|(version, _, _)| desired.version < *version)
+        {
+            return Err(Error::Invalid("HOST_ROUTES_STALE_VERSION"));
+        }
+        let Context::Host {
+            resource,
+            deadline: current,
+        } = &mut self.context
+        else {
+            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+        };
+        resource.validate(&desired.addresses, &desired.routes, endpoints, deadline)?;
+        *current = deadline;
+        self.apply(desired)
+    }
+
+    pub(crate) fn fence_host(&mut self, deadline: Instant) -> Result<()> {
+        let Context::Host {
+            resource,
+            deadline: current,
+        } = &mut self.context
+        else {
+            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+        };
+        resource.check()?;
+        *current = deadline;
+        self.fence()
+    }
+
+    pub(crate) fn check_host(&self, endpoints: &BTreeSet<IpAddr>, deadline: Instant) -> Result<()> {
+        let Context::Host { resource, .. } = &self.context else {
+            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+        };
+        resource.validate(&self.addresses, &self.routes, endpoints, deadline)
     }
 
     /// Version of the last fully applied state; a failed `apply` never advances it.
@@ -231,8 +301,13 @@ impl Routes {
 
     /// One operation, its own owned-namespace re-verification, its own bounded child.
     fn ip(&self, kind: &'static str, args: Vec<String>) -> Result<()> {
-        let (pid, inode) = (self.pid, self.inode);
-        in_owned_namespace(pid, inode, move || run(kind, &args))
+        match &self.context {
+            Context::Owned { pid, inode } => {
+                let (pid, inode) = (*pid, *inode);
+                in_owned_namespace(pid, inode, move || run(kind, &args))
+            }
+            Context::Host { resource, deadline } => resource.run(kind, &args, *deadline),
+        }
     }
 }
 

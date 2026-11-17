@@ -38,11 +38,25 @@ pub(crate) struct Enrollment {
     journal: Journal,
     records: Range<u64>,
     wall: u64,
+    clock: (u64, std::time::Instant),
     pub(crate) autonomy: crate::autonomy::State,
     pub(crate) controller: crate::controller::State,
 }
 
 impl Enrollment {
+    pub(crate) fn current_now(&self) -> u64 {
+        self.clock
+            .0
+            .saturating_add(u64::try_from(self.clock.1.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn observe_time(&mut self, now: u64) {
+        // Repeated logical samples must not pause real membership expiry.
+        if now > self.current_now() {
+            self.clock = (now, std::time::Instant::now());
+        }
+    }
+
     pub(crate) fn require_management(&mut self) -> Result<()> {
         if self.journal.management_mode().is_none()
             && crate::management::mode::load(
@@ -140,6 +154,7 @@ impl Node {
         now: u64,
         access: TransportAccess,
     ) -> Result<Self> {
+        let sampled = std::time::Instant::now();
         if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
@@ -227,6 +242,7 @@ impl Node {
             journal,
             records,
             wall,
+            clock: (now, sampled),
             autonomy,
             controller,
         });
@@ -258,6 +274,22 @@ impl Node {
         }
         // An operator-pinned identity is trusted host input, never proof of a live Neighbor.
         self.admit_member_ticket(ticket, wall, now)?;
+        #[cfg(all(target_os = "linux", feature = "connectivity"))]
+        if self.native.is_some()
+            && id != self.id()
+            && self.neighbors.len() < self.limits.neighbors
+            && addresses.len() <= 2
+            && !addresses
+                .iter()
+                .all(|a| self.peer_address_permitted(id, *a))
+            && addresses
+                .iter()
+                .all(|a| self.discovered_peer_address_permitted(id, *a))
+        {
+            // A mapped bootstrap is a candidate, not an already authenticated Neighbor.
+            self.seed_bootstrap(id, addresses, wall, now)?;
+            return Ok(id);
+        }
         self.add_peer(id, addresses.clone())?;
         self.seed_bootstrap(id, addresses, wall, now)?;
         Ok(id)
@@ -274,6 +306,7 @@ impl Node {
                 .enrollment
                 .as_mut()
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            state.observe_time(now);
             let mut next = state.members.clone();
             let (changed, active) =
                 state.preflight_member_ticket(&ticket, &mut next, prior, wall, now)?;
@@ -364,6 +397,7 @@ impl Node {
         let Some(state) = self.enrollment.as_mut() else {
             return Ok(());
         };
+        state.observe_time(now);
         state.authorization.ensure_healthy()?;
         state.authorization.expire(wall)?;
         state.wall = wall;
@@ -721,6 +755,70 @@ mod tests {
         assert_eq!(nodes[1].member_count(), Some(1));
         assert_eq!(nodes[1].stats.noise_started, 0);
     }
+    fn queued_data_is_rejected_after_lease_expiry(receiver: usize) {
+        let root = Identity::generate().unwrap();
+        let temp = Temp::new();
+        let (mut nodes, rt) = pair(&root, &temp, WALL + 20);
+        let a = nodes[0].id();
+        let r = seed(&mut nodes, rt);
+        nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        assert!(nodes[0].neighbor_epoch(r).is_some());
+        assert!(nodes[1].neighbor_epoch(a).is_some());
+        let sender = 1 - receiver;
+        let sender_id = nodes[sender].id();
+        let receiver_id = nodes[receiver].id();
+        nodes[sender].set_route(receiver_id, receiver_id).unwrap();
+        nodes[sender].begin_session(receiver_id, WALL, 0).unwrap();
+        pump(&mut nodes, 0);
+        assert!(nodes[sender].session_epoch(receiver_id).is_some());
+        let path = nodes[sender]
+            .install(vec![sender_id, receiver_id], 30, WALL, 0)
+            .unwrap();
+        pump(&mut nodes, 0);
+        assert!(nodes[sender].is_active(path, 0));
+        let first = crate::experiment::ipv4(b"positive control");
+        let second = crate::experiment::ipv4(b"queued before expiry");
+        nodes[sender].send_packet(path, &first, 8, None, 0).unwrap();
+        nodes[sender]
+            .send_packet(path, &second, 8, None, 0)
+            .unwrap();
+        pump(&mut nodes, 0);
+        assert_eq!(nodes[receiver].resources().inbox, 2);
+        let received = nodes[receiver].receive_ip().unwrap();
+        assert_eq!(received.peer, sender_id);
+        assert_eq!(received.packet, first);
+        assert_eq!(nodes[receiver].resources().inbox, 1);
+        assert_eq!(nodes[receiver].inbox.front().unwrap().packet, second);
+
+        let state = nodes[receiver].enrollment.as_mut().unwrap();
+        state.clock.1 -= std::time::Duration::from_secs(20);
+        let projected = state.current_now();
+        assert!(projected >= 20_000);
+        state.observe_time(0);
+        assert!(state.current_now() >= projected);
+        state.observe_time(projected - 1);
+        assert!(state.current_now() >= projected);
+        let now = state.current_now();
+        assert!(
+            nodes[receiver]
+                .check_member_lease(sender_id, now, true)
+                .is_err()
+        );
+        assert!(nodes[receiver].receive_ip().is_none());
+        assert_eq!(nodes[receiver].resources().inbox, 0);
+    }
+
+    #[test]
+    fn queued_data_is_rejected_when_receiver_lease_expires_without_poll() {
+        queued_data_is_rejected_after_lease_expiry(0);
+    }
+
+    #[test]
+    fn queued_data_is_rejected_when_sender_lease_expires_without_poll() {
+        queued_data_is_rejected_after_lease_expiry(1);
+    }
+
     #[test]
     fn expiry_is_applied_before_next_batch_and_clears_old_business_state() {
         let root = Identity::generate().unwrap();

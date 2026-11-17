@@ -1,0 +1,1595 @@
+//! Exact local TUN resource protection for the privileged `member-host` parent.
+//!
+//! The parent keeps one device and no second descriptor: [`Resource::create`] subscribes to
+//! rtnetlink link notifications *before* the interface exists, creates one exclusive
+//! non-persistent TUN through [`crate::tun::create_exclusive`], then records the namespace
+//! identity and the real ifindex. The only `File` goes back to the caller, which passes it to the
+//! unprivileged child over `SCM_RIGHTS` and drops its own copy; this module never holds a TUN
+//! descriptor, so it cannot read or write the data path and cannot keep the device alive.
+//!
+//! Address/route bookkeeping (version, desired set, delta, confirmation) stays in
+//! [`crate::management::routes`]; this module only answers "may this exact argv be executed
+//! against this exact link right now" and "does the current host state conflict with the desired
+//! view". Every mutating call takes the request's absolute deadline, so a request never gains a
+//! fresh time budget per kernel operation.
+//!
+//! Nothing here guesses: a missing link, a replaced link, an unreadable snapshot, an unexpected
+//! netlink frame or an argv shape outside the fixed list is refused. Renaming the interface, or
+//! creating a new one under the same name, is never accepted as a substitute for the recorded
+//! object.
+//!
+//! Conflict inspection reads *every* routing table (`ip route show table all`), so a LAN, VPN or
+//! policy-table prefix that would capture a requested address also refuses it. Only the exact
+//! host routes on the recorded device are ever written, and only in the main table.
+
+use super::policy::Config;
+use mesh_core::{Error, Result};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::{ErrorKind, Read},
+    net::IpAddr,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// `IFNAMSIZ` including the NUL. A local value instead of a `libc` constant: this is a number,
+/// not a layout, and the repo already keeps ABI values like this local.
+const IF_NAME_MAX: usize = 16;
+/// `RTMGRP_LINK` from `uapi/linux/rtnetlink.h`: only link add/remove notifications.
+const RTMGRP_LINK: u32 = 0x1;
+/// Netlink message types this module must recognise. Anything else is an anomaly.
+const NLMSG_NOOP: u16 = 1;
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLMSG_OVERRUN: u16 = 4;
+const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
+/// `struct nlmsghdr` is 16 bytes and `struct ifinfomsg` is 16 bytes in the Linux UAPI.
+const NLMSG_HEADER: usize = 16;
+const IFINFOMSG: usize = 16;
+/// A datagram larger than this is refused instead of being parsed as if complete.
+const WATCH_BUFFER: usize = 32 * 1024;
+/// Upper bound for one `ip -j` stdout snapshot. Larger output is killed, reaped and refused.
+const SNAPSHOT_LIMIT: usize = 1 << 20;
+const POLL: Duration = Duration::from_millis(5);
+/// The fixed, verified program, pinned once through [`super::policy::executable`] and then executed
+/// through that descriptor, so neither `PATH` nor a replaced file can change what runs.
+const IP: &str = "/usr/bin/ip";
+
+/// One exact local link and the policy that bounds what may be installed on it.
+pub(crate) struct Resource {
+    name: String,
+    index: u32,
+    /// `(st_dev, st_ino)` of `/proc/self/ns/net` at creation time.
+    netns: (u64, u64),
+    /// `RTMGRP_LINK` subscription opened before the interface, never re-created.
+    watcher: OwnedFd,
+    /// The verified `ip` object pinned by the host policy. The path is only a way to reach this
+    /// exact inode.
+    pin: File,
+    /// The host policy handed over by the parent; the parent no longer needs it.
+    config: Config,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for Resource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Resource")
+            .field("name", &self.name)
+            .field("index", &self.index)
+            .field("netns", &self.netns)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Set once and never cleared: the recorded object can no longer be trusted.
+    dead: bool,
+    /// The bounded sets of the last successful [`Resource::validate`], used to re-check an add
+    /// against the same endpoint snapshot the conflict check ran with.
+    accepted: Option<Accepted>,
+}
+
+#[derive(Debug, Clone)]
+struct Accepted {
+    addresses: BTreeSet<IpAddr>,
+    routes: BTreeSet<IpAddr>,
+    endpoints: BTreeSet<IpAddr>,
+}
+
+/// Current foreign host state, reduced to what can conflict with a host route or address.
+/// Objects owned by the recorded interface are filtered out while parsing, never here.
+#[derive(Debug, Default)]
+struct Observation {
+    /// Local addresses of every other interface.
+    local: BTreeSet<IpAddr>,
+    /// Every non-default prefix in any table that does not belong to the recorded interface.
+    routes: Vec<(IpAddr, u8)>,
+}
+
+impl Resource {
+    /// Subscribes to link notifications, creates the exclusive device and records its identity.
+    /// Returns the one and only TUN `File`; the caller hands it to the child and drops it.
+    ///
+    /// `pub(super)` because [`Config`] is only visible inside `service::host`.
+    pub(super) fn create(config: Config) -> Result<(Self, File)> {
+        // Ordering matters: the subscription must exist before the device, otherwise the device
+        // could already be replaced by the time the first notification is queued.
+        let watcher = watch()?;
+        let pin = pin_ip()?;
+        let name = config.tun_name.clone();
+        // The namespace recorded below must be the one the device was created in, so a change
+        // around the creation is refused rather than attributed to the wrong namespace.
+        let before = netns()?;
+        let file = crate::tun::create_exclusive(&name)?;
+        let namespace = netns()?;
+        if before != namespace {
+            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+        }
+        let index = index_of(&name)?;
+        if name_of(index)? != name {
+            return Err(Error::Invalid("HOST_TUN_NAME"));
+        }
+        let resource = Self {
+            name,
+            index,
+            netns: namespace,
+            watcher,
+            pin,
+            config,
+            state: Mutex::new(State::default()),
+        };
+        // A device that vanished during creation fails creation here. Dropping `file` destroys the
+        // device, so a failed handover never leaves one behind.
+        resource.check()?;
+        Ok((resource, file))
+    }
+
+    /// The recorded interface name, which is also the only `dev` argument ever accepted.
+    pub(crate) fn interface(&self) -> &str {
+        &self.name
+    }
+
+    /// The real ifindex of the recorded device, valid even when no descriptor is held.
+    pub(crate) fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Namespace, name and ifindex are still the recorded ones and the watcher saw no anomaly.
+    /// Consumes queued link notifications only; it never forks a snapshot. Root uses it for idle
+    /// supervision between requests.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.consume()?;
+        self.identity()?;
+        // A removal that raced with the identity check must be seen before the next kernel
+        // operation, so the queue is drained a second time.
+        self.consume()
+    }
+
+    /// Confirms the whole requested view against the independent host policy and the current host
+    /// state. Only here are the accepted sets replaced.
+    pub(crate) fn validate(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<IpAddr>,
+        endpoints: &BTreeSet<IpAddr>,
+        deadline: Instant,
+    ) -> Result<()> {
+        // The independent host grant is checked first, including its 512-entry limits; no snapshot
+        // is taken for a view outside it.
+        self.config.check_addresses(addresses, routes, endpoints)?;
+        self.check()?;
+        let observation = self.observe(deadline)?;
+        conflicts(&observation, addresses, routes, endpoints)?;
+        let mut state = self.lock();
+        if state.dead {
+            return Err(Error::Invalid("HOST_TUN_LOST"));
+        }
+        state.accepted = Some(Accepted {
+            addresses: addresses.clone(),
+            routes: routes.clone(),
+            endpoints: endpoints.clone(),
+        });
+        Ok(())
+    }
+
+    /// Runs one fixed `ip` invocation against the recorded link within the request deadline.
+    /// The argv shape, the device and the accepted view are re-checked first; an install also
+    /// re-reads the host state and re-checks the whole accepted view against it. Nothing is looked
+    /// up through `PATH`, no shell is involved, and the re-check shares the request's deadline.
+    pub(crate) fn run(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<()> {
+        let install = {
+            let state = self.lock();
+            if state.dead {
+                return Err(Error::Invalid("HOST_TUN_LOST"));
+            }
+            check_args(&self.name, args, state.accepted.as_ref())?;
+            // A withdrawal only removes this instance's own object; an install must still not
+            // collide with an address or prefix that appeared after `validate`.
+            if installs(args) {
+                state.accepted.clone()
+            } else {
+                None
+            }
+        };
+        self.check()?;
+        if let Some(accepted) = install {
+            let observation = self.observe(deadline)?;
+            conflicts(
+                &observation,
+                &accepted.addresses,
+                &accepted.routes,
+                &accepted.endpoints,
+            )?;
+        }
+        let result = self.execute(kind, args, false, deadline).map(|_| ());
+        // The link can be replaced while the child runs; a second check makes the instance fail
+        // closed instead of reporting success for an operation it can no longer attribute.
+        let verified = self.check();
+        match (result, verified) {
+            // A confirmed loss of the recorded object outranks whatever the child reported.
+            (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        match self.state.lock() {
+            Ok(state) => state,
+            // A panic while holding this state leaves the watcher position unknown; refuse
+            // future work instead of pretending the queue was read.
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.dead = true;
+                state
+            }
+        }
+    }
+
+    /// Reads every queued link notification and refuses on the first anomaly. The kernel datagram
+    /// is parsed as a whole; its real length is read before the data, so truncation cannot happen.
+    fn consume(&self) -> Result<()> {
+        let mut state = self.lock();
+        if state.dead {
+            return Err(Error::Invalid("HOST_TUN_LOST"));
+        }
+        let mut buffer = [0u8; WATCH_BUFFER];
+        loop {
+            let size = match pending(&self.watcher, &mut buffer) {
+                // Nothing queued: every notification so far has been checked.
+                Ok(None) => return Ok(()),
+                Ok(Some(size)) if size > 0 && size <= buffer.len() => size,
+                Ok(_) => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
+                Err(_) => return Err(lost(&mut state, "HOST_LINK_WATCH")),
+            };
+            match take(&self.watcher, &mut buffer[..size]) {
+                Ok(read) if read == size => {}
+                _ => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
+            }
+            if let Err(error) = scan_links(self.index, &buffer[..size]) {
+                state.dead = true;
+                return Err(error);
+            }
+        }
+    }
+
+    /// Re-reads the namespace and both directions of the name/index mapping. Any failure is
+    /// permanent: the recorded object cannot be proven to still be the same device.
+    fn identity(&self) -> Result<()> {
+        let mut state = self.lock();
+        if state.dead {
+            return Err(Error::Invalid("HOST_TUN_LOST"));
+        }
+        let current = netns().ok();
+        let mapped = match index_of(&self.name) {
+            Ok(index) => name_of(index).ok().map(|name| (index, name)),
+            Err(_) => None,
+        };
+        let verdict = match (current, mapped) {
+            (Some(current), Some((index, name))) => {
+                if current != self.netns {
+                    Err("HOST_NETNS_CHANGED")
+                } else if index != self.index {
+                    Err("HOST_TUN_IFINDEX")
+                } else if name != self.name {
+                    Err("HOST_TUN_NAME")
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err("HOST_TUN_LOST"),
+        };
+        match verdict {
+            Ok(()) => Ok(()),
+            Err(code) => Err(lost(&mut state, code)),
+        }
+    }
+
+    /// Reads the current host addresses and every-table routes as JSON, all within one deadline.
+    /// The write side stays on exact host routes in the main table; this is read-only inspection.
+    fn observe(&self, deadline: Instant) -> Result<Observation> {
+        let links = self.json("HOST_IP_ADDRESS_SHOW", &["-j", "address", "show"], deadline)?;
+        let v4 = self.json(
+            "HOST_IP_ROUTE_SHOW",
+            &["-j", "-4", "route", "show", "table", "all"],
+            deadline,
+        )?;
+        let v6 = self.json(
+            "HOST_IP_ROUTE_SHOW",
+            &["-j", "-6", "route", "show", "table", "all"],
+            deadline,
+        )?;
+        let mut observation = Observation {
+            local: addresses_of(self.index, &links)?,
+            routes: Vec::new(),
+        };
+        for (value, ipv6) in [(&v4, false), (&v6, true)] {
+            observation
+                .routes
+                .extend(routes_of(&self.name, value, ipv6)?);
+        }
+        Ok(observation)
+    }
+
+    fn json(
+        &self,
+        kind: &'static str,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Result<serde_json::Value> {
+        let words = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let output = self.execute(kind, &words, true, deadline)?;
+        serde_json::from_slice::<serde_json::Value>(&output)
+            .map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+    }
+
+    /// Spawns the pinned `ip`, then supervises it until it exits or the request deadline passes.
+    fn execute(
+        &self,
+        kind: &'static str,
+        args: &[String],
+        capture: bool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        if super::stopping() {
+            return Err(Error::Invalid("HOST_STOPPING"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Invalid("HOST_IP_DEADLINE"));
+        }
+        // The executable is pinned by policy before the device exists; the descriptor, not the
+        // path, is what gets executed below.
+        let mut command = Command::new(format!("/proc/self/fd/{}", self.pin.as_raw_fd()));
+        command
+            .args(args)
+            // No inherited environment can influence the helper, not even a loader variable.
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        let mut child = command
+            .spawn()
+            .map_err(|_| Error::Invalid("HOST_IP_SPAWN"))?;
+        let (status, output) = if capture {
+            collect(&mut child, deadline)?
+        } else {
+            (supervise(&mut child, deadline)?, Vec::new())
+        };
+        if status.success() {
+            Ok(output)
+        } else {
+            Err(Error::Invalid(kind))
+        }
+    }
+}
+
+/// Reports the queued datagram's real size without consuming it. `Ok(None)` means the queue is
+/// empty.
+fn pending(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<Option<usize>> {
+    loop {
+        // SAFETY: `buffer` is live and writable for its whole length, `fd` owns a netlink socket,
+        // and MSG_PEEK|MSG_TRUNC only writes header metadata and reports the datagram length.
+        let size = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                libc::MSG_PEEK | libc::MSG_TRUNC,
+            )
+        };
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                ErrorKind::Interrupted => continue,
+                ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(error),
+            }
+        }
+        return Ok(Some(size as usize));
+    }
+}
+
+/// Consumes one datagram into a buffer sized exactly to its reported length.
+fn take(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        // SAFETY: `buffer` is live and writable for its whole length and `fd` owns the netlink
+        // socket that `pending` just measured.
+        let size =
+            unsafe { libc::recv(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        if size < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok(size as usize);
+    }
+}
+
+/// Marks the resource permanently unusable and returns the stable reason.
+fn lost(state: &mut State, code: &'static str) -> Error {
+    state.dead = true;
+    Error::Invalid(code)
+}
+
+/// Opens a netlink socket subscribed to link notifications. Non-blocking, close-on-exec, and bound
+/// before the device exists so no removal can be missed.
+fn watch() -> Result<OwnedFd> {
+    // SAFETY: plain socket(2); the returned descriptor is owned immediately below.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw < 0 {
+        return Err(Error::Invalid("HOST_LINK_WATCH"));
+    }
+    // SAFETY: `raw` was just created here and is not aliased anywhere else.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: sockaddr_nl is C plain old data where all zero is a valid value.
+    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // Port id 0 lets the kernel assign a unique local port id.
+    address.nl_pid = 0;
+    address.nl_groups = RTMGRP_LINK;
+    // SAFETY: bind reads exactly the live sockaddr_nl whose length is passed.
+    let bound = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &address as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if bound != 0 {
+        return Err(Error::Invalid("HOST_LINK_WATCH"));
+    }
+    Ok(fd)
+}
+
+/// Parses one netlink datagram. A removal of the recorded index, an overflow, a malformed frame or
+/// any unexpected message type is refused; notifications about other links are ignored.
+fn scan_links(index: u32, data: &[u8]) -> Result<()> {
+    let mut rest = data;
+    while !rest.is_empty() {
+        if rest.len() < NLMSG_HEADER {
+            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+        }
+        let length = native_u32(&rest[0..4]) as usize;
+        let kind = native_u16(&rest[4..6]);
+        if length < NLMSG_HEADER {
+            return Err(Error::Invalid("HOST_LINK_MALFORMED"));
+        }
+        if length > rest.len() {
+            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+        }
+        // Every message is padded to a four-byte boundary, padding included in the datagram.
+        let aligned = (length + 3) & !3;
+        if aligned > rest.len() {
+            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+        }
+        match kind {
+            NLMSG_NOOP | NLMSG_DONE => {}
+            NLMSG_ERROR => return Err(Error::Invalid("HOST_LINK_ERROR")),
+            NLMSG_OVERRUN => return Err(Error::Invalid("HOST_LINK_OVERRUN")),
+            RTM_NEWLINK => {
+                link_index(&rest[..length])?;
+            }
+            RTM_DELLINK => {
+                if link_index(&rest[..length])? == index {
+                    return Err(Error::Invalid("HOST_LINK_REMOVED"));
+                }
+            }
+            _ => return Err(Error::Invalid("HOST_LINK_MALFORMED")),
+        }
+        rest = &rest[aligned..];
+    }
+    Ok(())
+}
+
+fn link_index(message: &[u8]) -> Result<u32> {
+    if message.len() < NLMSG_HEADER + IFINFOMSG {
+        return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+    }
+    let raw = native_u32(&message[NLMSG_HEADER + 4..NLMSG_HEADER + 8]) as i32;
+    u32::try_from(raw).map_err(|_| Error::Invalid("HOST_LINK_MALFORMED"))
+}
+
+/// Netlink writes host integers; the slices above are exactly two or four bytes long.
+fn native_u16(bytes: &[u8]) -> u16 {
+    u16::from_ne_bytes([bytes[0], bytes[1]])
+}
+
+fn native_u32(bytes: &[u8]) -> u32 {
+    u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn netns() -> Result<(u64, u64)> {
+    let metadata = std::fs::metadata("/proc/self/ns/net")
+        .map_err(|_| Error::Invalid("HOST_NETNS_UNAVAILABLE"))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn index_of(name: &str) -> Result<u32> {
+    let name = c_name(name)?;
+    // SAFETY: NUL-terminated C string that outlives the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(Error::Invalid("HOST_TUN_IFINDEX"));
+    }
+    Ok(index)
+}
+
+fn name_of(index: u32) -> Result<String> {
+    let mut buffer: [libc::c_char; IF_NAME_MAX] = [0; IF_NAME_MAX];
+    // SAFETY: the kernel writes at most IFNAMSIZ bytes including the NUL into this live buffer.
+    let written = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) };
+    if written.is_null() {
+        return Err(Error::Invalid("HOST_TUN_IFINDEX"));
+    }
+    // SAFETY: the kernel NUL-terminated the name inside the buffer.
+    let name = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
+    name.to_str()
+        .map(str::to_owned)
+        .map_err(|_| Error::Invalid("HOST_TUN_NAME"))
+}
+
+fn c_name(name: &str) -> Result<std::ffi::CString> {
+    if name.is_empty() || name.len() >= IF_NAME_MAX {
+        return Err(Error::Invalid("HOST_TUN_NAME"));
+    }
+    std::ffi::CString::new(name).map_err(|_| Error::Invalid("HOST_TUN_NAME"))
+}
+
+fn pin_ip() -> Result<File> {
+    // Linux opens the pinned ELF before applying CLOEXEC; the helper need not inherit its FD.
+    super::policy::executable(std::path::Path::new(IP))
+}
+
+/// Accepts only the fixed argv list, against the recorded device only. Membership of an added
+/// address or route in the last validated view is part of the check, so an argv that the view
+/// never contained can never reach the kernel.
+fn check_args(name: &str, args: &[String], accepted: Option<&Accepted>) -> Result<()> {
+    let text = args.iter().map(String::as_str).collect::<Vec<_>>();
+    // Matching a `&[&str]` slice binds `&&str` for each element; deref coercion covers the rest.
+    match text.as_slice() {
+        ["link", "set", "dev", device, "up"] => {
+            if *device == name {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        ["-6", "address", "add", prefix, "dev", device, "nodad"] => {
+            if *device != name {
+                return Err(refused());
+            }
+            address_add(host_prefix("-6", prefix)?, accepted)
+        }
+        [family, "address", operation, prefix, "dev", device] => {
+            let target = host_prefix(family, prefix)?;
+            if *device != name {
+                return Err(refused());
+            }
+            match (*family, *operation) {
+                ("-4", "add") => address_add(target, accepted),
+                // An IPv6 install is only ever issued with `nodad`, which the arm above covers.
+                ("-6", "add") => Err(refused()),
+                (_, "del") => Ok(()),
+                _ => Err(refused()),
+            }
+        }
+        [family, "route", operation, prefix, "dev", device] => {
+            let target = host_prefix(family, prefix)?;
+            if *device != name {
+                return Err(refused());
+            }
+            match *operation {
+                "add" => route_add(target, accepted),
+                "del" => Ok(()),
+                _ => Err(refused()),
+            }
+        }
+        _ => Err(refused()),
+    }
+}
+
+fn refused() -> Error {
+    Error::Invalid("HOST_COMMAND_REFUSED")
+}
+
+/// Whether this argv installs an address or a route, which requires the extra conflict re-check
+/// against the current host state. `link set ... up` and every deletion do not.
+fn installs(args: &[String]) -> bool {
+    let text = args.iter().map(String::as_str).collect::<Vec<_>>();
+    matches!(
+        text.as_slice(),
+        [_, "address", "add", ..] | [_, "route", "add", ..]
+    )
+}
+
+/// A single-host prefix whose family flag agrees with the address. Anything else, including
+/// `default`, a subnet prefix and a missing prefix length, is refused.
+fn host_prefix(family: &str, text: &str) -> Result<IpAddr> {
+    let (address, bits) = text.split_once('/').ok_or_else(refused)?;
+    let address = address.parse::<IpAddr>().map_err(|_| refused())?;
+    let host = match (family, &address) {
+        ("-4", IpAddr::V4(_)) => 32,
+        ("-6", IpAddr::V6(_)) => 128,
+        _ => return Err(refused()),
+    };
+    if bits.parse::<u8>().map_err(|_| refused())? != host {
+        return Err(refused());
+    }
+    Ok(address)
+}
+
+fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
+    let accepted = accepted.ok_or(Error::Invalid("HOST_VIEW_NOT_VALIDATED"))?;
+    if !accepted.addresses.contains(&address) {
+        return Err(Error::Invalid("HOST_ADDRESS_UNPLANNED"));
+    }
+    if accepted.endpoints.contains(&address) {
+        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+    }
+    Ok(())
+}
+
+fn route_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
+    let accepted = accepted.ok_or(Error::Invalid("HOST_VIEW_NOT_VALIDATED"))?;
+    if !accepted.routes.contains(&address) {
+        return Err(Error::Invalid("HOST_ROUTE_UNPLANNED"));
+    }
+    if accepted.endpoints.contains(&address) {
+        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+    }
+    Ok(())
+}
+
+/// Local addresses of every interface except the recorded one, which owns its own objects.
+fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>> {
+    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let links = value.as_array().ok_or_else(malformed)?;
+    let mut foreign = BTreeSet::new();
+    for link in links {
+        let link = link.as_object().ok_or_else(malformed)?;
+        let index = link
+            .get("ifindex")
+            .and_then(|value| value.as_u64())
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(malformed)?;
+        if link
+            .get("ifname")
+            .and_then(|value| value.as_str())
+            .is_none()
+        {
+            return Err(malformed());
+        }
+        let Some(entries) = link.get("addr_info") else {
+            continue;
+        };
+        let entries = entries.as_array().ok_or_else(malformed)?;
+        for entry in entries {
+            let entry = entry.as_object().ok_or_else(malformed)?;
+            let family = entry
+                .get("family")
+                .and_then(|value| value.as_str())
+                .ok_or_else(malformed)?;
+            let text = entry
+                .get("local")
+                .and_then(|value| value.as_str())
+                .ok_or_else(malformed)?;
+            let known_family = matches!(family, "inet" | "inet6");
+            let Ok(address) = text.parse::<IpAddr>() else {
+                // A non-IP family (`link`, the hardware address) carries no overlapping address;
+                // an unparsable `inet`/`inet6` entry is malformed.
+                if known_family {
+                    return Err(malformed());
+                }
+                continue;
+            };
+            let consistent = match family {
+                "inet" => address.is_ipv4(),
+                "inet6" => address.is_ipv6(),
+                // A family this module does not model may still own an IP address, so it is
+                // refused instead of being treated as unrelated.
+                _ => return Err(malformed()),
+            };
+            if !consistent {
+                return Err(malformed());
+            }
+            if index == ours {
+                continue;
+            }
+            foreign.insert(address);
+        }
+    }
+    Ok(foreign)
+}
+
+/// Every non-default prefix in the snapshot that does not belong to the recorded device. The
+/// snapshot covers every table, so policy-table routes of other interfaces are included. The
+/// `local` table holds addresses rather than forwarding prefixes; malformed entries fail closed.
+fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
+    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let entries = value.as_array().ok_or_else(malformed)?;
+    let mut prefixes = Vec::new();
+    for entry in entries {
+        let entry = entry.as_object().ok_or_else(malformed)?;
+        // The table is a name or a numeric id depending on the iproute2 release; only the `local`
+        // table is excluded, because it holds the addresses themselves.
+        if let Some(table) = entry.get("table") {
+            if table.as_str() == Some("local") {
+                continue;
+            }
+            if table.as_str().is_none() && table.as_u64().is_none() {
+                return Err(malformed());
+            }
+        }
+        if let Some(kind) = entry.get("type") {
+            let kind = kind.as_str().ok_or_else(malformed)?;
+            if address_derived(kind) {
+                // Reported by the address snapshot, not as a forwarding prefix.
+                continue;
+            }
+            if !forwarding(kind) {
+                return Err(malformed());
+            }
+        }
+        let destination = entry
+            .get("dst")
+            .and_then(|value| value.as_str())
+            .ok_or_else(malformed)?;
+        // Some iproute2 versions render the type in front of the destination as well.
+        let destination = match destination.split_once(' ') {
+            Some((kind, _)) if address_derived(kind) => continue,
+            Some((kind, rest)) if forwarding(kind) => rest,
+            Some(_) => return Err(malformed()),
+            None => destination,
+        };
+        let device = match entry.get("dev") {
+            None => None,
+            Some(device) => Some(device.as_str().ok_or_else(malformed)?),
+        };
+        // The default route is never itself an overlap; a prefix of length zero is the same route
+        // written differently.
+        if destination == "default" {
+            continue;
+        }
+        let prefix = prefix_of(destination, ipv6)?;
+        if prefix.1 == 0 {
+            continue;
+        }
+        if device == Some(ours) {
+            continue;
+        }
+        prefixes.push(prefix);
+    }
+    Ok(prefixes)
+}
+
+/// Route types that describe an address or a mapping, so they never describe a prefix.
+fn address_derived(kind: &str) -> bool {
+    matches!(kind, "local" | "broadcast" | "anycast" | "nat")
+}
+
+/// Route types that carry a destination prefix.
+fn forwarding(kind: &str) -> bool {
+    matches!(
+        kind,
+        "unicast" | "multicast" | "unreachable" | "blackhole" | "prohibit" | "throw"
+    )
+}
+
+/// `ip` omits the prefix length of a full-length host route, so a bare address is `/32` or `/128`.
+fn prefix_of(text: &str, ipv6: bool) -> Result<(IpAddr, u8)> {
+    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let (address, bits) = match text.split_once('/') {
+        Some((address, bits)) => (address, bits.parse::<u8>().map_err(|_| malformed())?),
+        None => (text, if ipv6 { 128 } else { 32 }),
+    };
+    let address = address.parse::<IpAddr>().map_err(|_| malformed())?;
+    let widest = if ipv6 { 128 } else { 32 };
+    if address.is_ipv6() != ipv6 || bits > widest {
+        return Err(malformed());
+    }
+    Ok((address, bits))
+}
+
+fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
+    let (network, bits) = prefix;
+    match (network, address) {
+        (IpAddr::V4(network), IpAddr::V4(address)) if bits <= 32 => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(bits))
+            };
+            u32::from(network) & mask == u32::from(address) & mask
+        }
+        (IpAddr::V6(network), IpAddr::V6(address)) if bits <= 128 => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(bits))
+            };
+            u128::from(network) & mask == u128::from(address) & mask
+        }
+        _ => false,
+    }
+}
+
+/// A requested address or route may not be an address of another interface, may not fall inside
+/// any other interface's non-default prefix (LAN, VPN, another TUN, any routing table) and may not
+/// be an endpoint.
+fn conflicts(
+    observation: &Observation,
+    addresses: &BTreeSet<IpAddr>,
+    routes: &BTreeSet<IpAddr>,
+    endpoints: &BTreeSet<IpAddr>,
+) -> Result<()> {
+    if addresses.iter().any(|address| endpoints.contains(address))
+        || routes.iter().any(|route| endpoints.contains(route))
+    {
+        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+    }
+    for address in addresses.iter().chain(routes.iter()) {
+        if observation.local.contains(address) {
+            return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
+        }
+        if observation
+            .routes
+            .iter()
+            .any(|&prefix| covers(prefix, *address))
+        {
+            return Err(Error::Invalid("HOST_ROUTE_CONFLICT"));
+        }
+    }
+    Ok(())
+}
+
+/// Waits for exit without reading any output, killing and reaping at the request deadline.
+fn supervise(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            // A child whose state cannot be observed is reclaimed instead of being left running.
+            Err(_) => return Err(abandon(child, "HOST_IP_WAIT")),
+        }
+        if Instant::now() >= deadline {
+            return Err(abandon(child, "HOST_IP_DEADLINE"));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Reads a snapshot with a bounded, non-blocking pipe so a full pipe cannot stall the deadline.
+fn collect(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
+    let Some(mut pipe) = child.stdout.take() else {
+        return Err(abandon(child, "HOST_IP_SPAWN"));
+    };
+    // A pipe that cannot be made non-blocking would stall the deadline, so it is refused here.
+    if set_nonblocking(&pipe).is_err() {
+        return Err(abandon(child, "HOST_IP_OUTPUT"));
+    }
+    let mut output = Vec::new();
+    loop {
+        // Every read failure is an unusable snapshot; the child is killed and reaped with it.
+        if read_bounded(&mut pipe, &mut output).is_err() {
+            return Err(abandon(child, "HOST_IP_OUTPUT"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Exit closed the write end, so one more pass reaches the end of the snapshot.
+                return match read_bounded(&mut pipe, &mut output) {
+                    Ok(()) => Ok((status, output)),
+                    // Already exited, but it still has to be reaped here.
+                    Err(_) => Err(abandon(child, "HOST_IP_OUTPUT")),
+                };
+            }
+            Ok(None) => {}
+            Err(_) => return Err(abandon(child, "HOST_IP_WAIT")),
+        }
+        if Instant::now() >= deadline {
+            return Err(abandon(child, "HOST_IP_DEADLINE"));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn set_nonblocking(pipe: &ChildStdout) -> Result<()> {
+    // SAFETY: fcntl on the live descriptor owned by `pipe`; both commands take no pointer.
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(Error::Invalid("HOST_IP_OUTPUT"));
+    }
+    // SAFETY: as above, with the non-blocking bit added to the current flags.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(Error::Invalid("HOST_IP_OUTPUT"));
+    }
+    Ok(())
+}
+
+/// Reads everything currently available. Output beyond the limit is refused by the caller, which
+/// also kills and reaps the child.
+fn read_bounded(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> Result<()> {
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(length) => {
+                if output.len().saturating_add(length) > SNAPSHOT_LIMIT {
+                    return Err(Error::Invalid("HOST_IP_OUTPUT"));
+                }
+                output.extend_from_slice(&chunk[..length]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(_) => return Err(Error::Invalid("HOST_IP_OUTPUT")),
+        }
+    }
+}
+
+/// Kills and reaps without leaving an unreaped child; the caller's reason is kept unless even the
+/// reap fails.
+fn abandon(child: &mut Child, primary: &'static str) -> Error {
+    let _ = child.kill();
+    match child.wait() {
+        Ok(_) => Error::Invalid(primary),
+        Err(_) => Error::Invalid("HOST_IP_REAP"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_elf_executes_without_inheriting_its_descriptor() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        // SAFETY: this scope owns the live file; F_GETFD takes no pointer argument.
+        assert_ne!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        let mut child = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .arg("--list")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(
+            supervise(&mut child, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<IpAddr> {
+        names
+            .iter()
+            .map(|name| name.parse::<IpAddr>().expect("test address"))
+            .collect()
+    }
+
+    fn words(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    fn accepted(addresses: &[&str], routes: &[&str], endpoints: &[&str]) -> Accepted {
+        Accepted {
+            addresses: set(addresses),
+            routes: set(routes),
+            endpoints: set(endpoints),
+        }
+    }
+
+    fn failure<T>(result: Result<T>) -> &'static str {
+        match result {
+            Err(Error::Invalid(code)) => code,
+            Err(other) => panic!("expected a stable invalid error, got {other:?}"),
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    fn frame(kind: u16, length: usize, index: Option<i32>) -> Vec<u8> {
+        let mut message = vec![0u8; length];
+        message[0..4].copy_from_slice(&(length as u32).to_ne_bytes());
+        message[4..6].copy_from_slice(&kind.to_ne_bytes());
+        if let Some(index) = index
+            && length >= NLMSG_HEADER + IFINFOMSG
+        {
+            message[NLMSG_HEADER + 4..NLMSG_HEADER + 8].copy_from_slice(&index.to_ne_bytes());
+        }
+        message
+    }
+
+    fn link_frame(kind: u16, index: i32) -> Vec<u8> {
+        frame(kind, NLMSG_HEADER + IFINFOMSG, Some(index))
+    }
+
+    fn control_frame(kind: u16) -> Vec<u8> {
+        frame(kind, NLMSG_HEADER, None)
+    }
+
+    #[test]
+    fn only_installs_need_the_extra_conflict_check() {
+        for install in [
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
+            vec![
+                "-6",
+                "address",
+                "add",
+                "fd00::1/128",
+                "dev",
+                "bee0",
+                "nodad",
+            ],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-6", "route", "add", "fd00::2/128", "dev", "bee0"],
+        ] {
+            assert!(installs(&words(&install)), "{install:?}");
+        }
+        for plain in [
+            vec!["link", "set", "dev", "bee0", "up"],
+            vec!["-4", "address", "del", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-6", "route", "del", "fd00::2/128", "dev", "bee0"],
+        ] {
+            assert!(!installs(&words(&plain)), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_fixed_single_host_argv_is_accepted() {
+        let name = "bee0";
+        let view = accepted(
+            &["10.7.0.1", "fd00::1"],
+            &["10.7.0.2", "fd00::2"],
+            &["10.7.0.3"],
+        );
+        for allowed in [
+            vec!["link", "set", "dev", "bee0", "up"],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
+            vec![
+                "-6",
+                "address",
+                "add",
+                "fd00::1/128",
+                "dev",
+                "bee0",
+                "nodad",
+            ],
+            vec!["-4", "address", "del", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-4", "route", "del", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-6", "route", "add", "fd00::2/128", "dev", "bee0"],
+            vec!["-6", "route", "del", "fd00::2/128", "dev", "bee0"],
+        ] {
+            assert!(
+                check_args(name, &words(&allowed), Some(&view)).is_ok(),
+                "{allowed:?}"
+            );
+        }
+        for refused in [
+            vec![],
+            vec!["link", "set", "dev", "bee0", "down"],
+            vec!["link", "set", "dev", "other0", "up"],
+            vec!["link", "set", "dev", "bee0", "up", "mtu", "1400"],
+            vec!["-4", "address", "replace", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "route", "replace", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-4", "address", "change", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "address", "flush", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "route", "append", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-4", "address", "add", "10.7.0.0/24", "dev", "bee0"],
+            vec!["-4", "route", "add", "10.7.0.0/24", "dev", "bee0"],
+            vec!["-4", "route", "add", "default", "dev", "bee0"],
+            vec!["-4", "route", "add", "0.0.0.0/0", "dev", "bee0"],
+            vec!["-6", "route", "add", "default", "dev", "bee0"],
+            vec!["-6", "route", "add", "fd00::/64", "dev", "bee0"],
+            vec!["-4", "address", "add", "10.7.0.1", "dev", "bee0"],
+            vec!["-6", "address", "add", "fd00::1", "dev", "bee0"],
+            vec![
+                "-4",
+                "route",
+                "add",
+                "10.7.0.2/32",
+                "dev",
+                "bee0",
+                "table",
+                "100",
+            ],
+            vec![
+                "-4",
+                "route",
+                "add",
+                "10.7.0.2/32",
+                "dev",
+                "bee0",
+                "metric",
+                "10",
+            ],
+            vec![
+                "-4",
+                "route",
+                "add",
+                "10.7.0.2/32",
+                "dev",
+                "bee0",
+                "via",
+                "10.7.0.9",
+            ],
+            vec!["-4", "rule", "add", "from", "all", "lookup", "100"],
+            vec!["rule", "add", "not", "lookup", "main"],
+            vec!["-4", "address", "add", "fd00::1/128", "dev", "bee0"],
+            vec!["-6", "address", "add", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-6", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+            vec!["-4", "address", "add", "fd00::1/64", "dev", "bee0"],
+            vec![
+                "-6",
+                "address",
+                "add",
+                "fd00::1/128",
+                "dev",
+                "bee0",
+                "nodad",
+                "preferred_lft",
+                "0",
+            ],
+            vec![
+                "-4",
+                "address",
+                "add",
+                "10.7.0.1/32",
+                "dev",
+                "bee0",
+                "nodad",
+            ],
+            vec!["-6", "route", "add", "fd00::2/128", "dev", "bee0", "nodad"],
+            vec![
+                "-6",
+                "address",
+                "del",
+                "fd00::1/128",
+                "dev",
+                "bee0",
+                "nodad",
+            ],
+            vec!["-4", "address", "add", "10.7.0.1/32"],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "other0"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "other0"],
+            vec!["-4", "address", "add", "10.7.0.1/32/8", "dev", "bee0"],
+        ] {
+            assert_eq!(
+                failure(check_args(name, &words(&refused), Some(&view))),
+                "HOST_COMMAND_REFUSED",
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adds_require_the_validated_view_and_never_an_endpoint() {
+        let name = "bee0";
+        // 10.7.0.3 is an endpoint that the view also claims as a local address.
+        let view = accepted(
+            &["10.7.0.1", "10.7.0.3"],
+            &["10.7.0.2", "10.7.0.4"],
+            &["10.7.0.3"],
+        );
+        assert_eq!(
+            failure(check_args(
+                name,
+                &words(&["-4", "address", "add", "10.7.0.9/32", "dev", "bee0"]),
+                Some(&view)
+            )),
+            "HOST_ADDRESS_UNPLANNED"
+        );
+        assert_eq!(
+            failure(check_args(
+                name,
+                &words(&["-4", "route", "add", "10.7.0.9/32", "dev", "bee0"]),
+                Some(&view)
+            )),
+            "HOST_ROUTE_UNPLANNED"
+        );
+        assert_eq!(
+            failure(check_args(
+                name,
+                &words(&["-4", "address", "add", "10.7.0.3/32", "dev", "bee0"]),
+                Some(&view)
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+        assert_eq!(
+            failure(check_args(
+                name,
+                &words(&["-6", "route", "add", "fd00::3/128", "dev", "bee0"]),
+                Some(&accepted(&[], &["fd00::3"], &["fd00::3"]))
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+        // A withdrawal may address anything from the previous view, but an install may not run
+        // before a view was validated at all.
+        assert!(
+            check_args(
+                name,
+                &words(&["-4", "route", "del", "10.7.0.1/32", "dev", "bee0"]),
+                None
+            )
+            .is_ok()
+        );
+        for install in [
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
+        ] {
+            assert_eq!(
+                failure(check_args(name, &words(&install), None)),
+                "HOST_VIEW_NOT_VALIDATED",
+                "{install:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_coverage_masks_host_and_bare_forms() {
+        let v4 = |text: &str| prefix_of(text, false).expect("ipv4 prefix");
+        let v6 = |text: &str| prefix_of(text, true).expect("ipv6 prefix");
+        assert_eq!(v4("10.9.9.9"), ("10.9.9.9".parse().unwrap(), 32));
+        assert_eq!(v6("fd00::1"), ("fd00::1".parse().unwrap(), 128));
+        assert_eq!(v4("10.0.0.0/8"), ("10.0.0.0".parse().unwrap(), 8));
+        assert!(covers(v4("10.0.0.0/8"), "10.1.2.3".parse().unwrap()));
+        assert!(!covers(v4("10.0.0.0/8"), "11.1.2.3".parse().unwrap()));
+        assert!(covers(v4("10.9.9.9"), "10.9.9.9".parse().unwrap()));
+        assert!(!covers(v4("10.9.9.9"), "10.9.9.8".parse().unwrap()));
+        assert!(covers(v6("fd00::/8"), "fd12::1".parse().unwrap()));
+        assert!(!covers(v6("fd00::/8"), "fe80::1".parse().unwrap()));
+        assert!(covers(v6("fd00::1"), "fd00::1".parse().unwrap()));
+        assert!(!covers(v6("fd00::1"), "fd00::2".parse().unwrap()));
+        // A zero-length prefix covers its family without shifting by the full width.
+        assert!(covers(v4("0.0.0.0/0"), "10.0.0.1".parse().unwrap()));
+        assert!(covers(v6("::/0"), "fd00::1".parse().unwrap()));
+        assert!(!covers(v4("10.0.0.0/8"), "fd00::1".parse().unwrap()));
+        for malformed in ["", "10.0.0.0/33", "10.0.0.0/x", "fd00::/8", "10.0.0.0/"] {
+            assert_eq!(
+                failure(prefix_of(malformed, false)),
+                "HOST_SNAPSHOT_MALFORMED",
+                "{malformed}"
+            );
+        }
+        for malformed in ["fd00::/129", "10.0.0.0/8"] {
+            assert_eq!(
+                failure(prefix_of(malformed, true)),
+                "HOST_SNAPSHOT_MALFORMED",
+                "{malformed}"
+            );
+        }
+    }
+
+    type Prefixes = Vec<(IpAddr, u8)>;
+
+    fn snapshot() -> (BTreeSet<IpAddr>, Prefixes, Prefixes) {
+        let links = serde_json::json!([
+            {
+                "ifindex": 1,
+                "ifname": "lo",
+                "addr_info": [
+                    {"family": "inet", "local": "127.0.0.1", "prefixlen": 8},
+                    {"family": "inet6", "local": "::1", "prefixlen": 128}
+                ]
+            },
+            {
+                "ifindex": 4,
+                "ifname": "bee0",
+                "addr_info": [{"family": "inet", "local": "10.7.0.1", "prefixlen": 32}]
+            },
+            {
+                "ifindex": 5,
+                "ifname": "lan0",
+                "addr_info": [{"family": "inet", "local": "192.168.1.5", "prefixlen": 24}]
+            }
+        ]);
+        let v4 = serde_json::json!([
+            {"dst": "default", "dev": "lan0", "gateway": "192.168.1.1"},
+            {"dst": "0.0.0.0/0", "dev": "vpn0"},
+            {"dst": "192.168.1.0/24", "dev": "lan0", "prefsrc": "192.168.1.5"},
+            {"dst": "10.7.0.0/32", "dev": "bee0"},
+            {"dst": "10.99.0.9", "dev": "wan0"},
+            // Other tables are listed by `table all` and are still coverage.
+            {"dst": "198.18.0.0/15", "dev": "vip0", "table": "100"},
+            // Address-derived entries describe no forwarding prefix.
+            {"type": "local", "dst": "192.168.1.5", "dev": "lan0"},
+            {"type": "broadcast", "dst": "192.168.1.255", "dev": "lan0"}
+        ]);
+        let v6 = serde_json::json!([
+            {"dst": "default", "dev": "lan0"},
+            {"dst": "fd00:99::/64", "dev": "vpn0"},
+            {"dst": "fdff::1/128", "dev": "bee0"}
+        ]);
+        let addresses = addresses_of(4, &links).expect("address snapshot");
+        (
+            addresses,
+            routes_of("bee0", &v4, false).expect("ipv4 route snapshot"),
+            routes_of("bee0", &v6, true).expect("ipv6 route snapshot"),
+        )
+    }
+
+    #[test]
+    fn snapshots_expose_foreign_objects_only() {
+        let (foreign, v4, v6) = snapshot();
+        assert_eq!(foreign, set(&["127.0.0.1", "::1", "192.168.1.5"]));
+        assert_eq!(
+            v4,
+            vec![
+                ("192.168.1.0".parse().unwrap(), 24u8),
+                ("10.99.0.9".parse().unwrap(), 32u8),
+                ("198.18.0.0".parse().unwrap(), 15u8),
+            ]
+        );
+        assert_eq!(v6, vec![("fd00:99::".parse().unwrap(), 64u8)]);
+        // The default route never counts as coverage, and the recorded device's own prefixes are
+        // never foreign.
+        assert!(!v4.iter().chain(v6.iter()).any(|prefix| prefix.1 == 0));
+        assert!(
+            !v4.iter()
+                .chain(v6.iter())
+                .any(|&prefix| covers(prefix, "10.7.0.1".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn conflicts_ignore_only_own_objects_and_refuse_everything_else() {
+        let (foreign, v4, v6) = snapshot();
+        let observation = Observation {
+            local: foreign,
+            routes: v4.into_iter().chain(v6).collect(),
+        };
+        let empty = BTreeSet::new();
+        assert!(
+            conflicts(
+                &observation,
+                &set(&["10.7.0.1", "fd00::1"]),
+                // fdff::1/128 is this instance's own host route on the recorded device.
+                &set(&["10.7.0.2", "fd00::2", "fdff::1"]),
+                &empty
+            )
+            .is_ok()
+        );
+        // An address of another interface, here the LAN address the default route uses.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &set(&["192.168.1.5"]),
+                &empty,
+                &empty
+            )),
+            "HOST_LOCAL_CONFLICT"
+        );
+        // A LAN prefix of another interface, another VPN's prefix and a policy-table prefix are
+        // all coverage.
+        for covered in ["192.168.1.60", "fd00:99::2", "198.18.1.1"] {
+            assert_eq!(
+                failure(conflicts(&observation, &set(&[covered]), &empty, &empty)),
+                "HOST_ROUTE_CONFLICT",
+                "{covered}"
+            );
+        }
+        // A foreign host route without an explicit prefix length still covers its own address.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &empty,
+                &set(&["10.99.0.9"]),
+                &empty
+            )),
+            "HOST_ROUTE_CONFLICT"
+        );
+        // A prefix in another routing table is still a coverage conflict.
+        let policy_table = Observation {
+            local: BTreeSet::new(),
+            routes: vec![("198.18.0.0".parse().unwrap(), 15u8)],
+        };
+        assert_eq!(
+            failure(conflicts(
+                &policy_table,
+                &set(&["198.18.1.1"]),
+                &empty,
+                &empty
+            )),
+            "HOST_ROUTE_CONFLICT"
+        );
+        // The endpoint snapshot is part of the same check.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &empty,
+                &set(&["10.7.0.2"]),
+                &set(&["10.7.0.2"])
+            )),
+            "HOST_ENDPOINT_CONFLICT"
+        );
+    }
+
+    #[test]
+    fn only_forwarding_routes_from_other_tables_are_coverage() {
+        // Address-derived types describe an address, not a prefix.
+        for kind in ["local", "broadcast", "anycast", "nat"] {
+            let value = serde_json::json!([{"type": kind, "dst": "10.7.0.9", "dev": "lan0"}]);
+            assert!(
+                routes_of("bee0", &value, false).expect(kind).is_empty(),
+                "{kind}"
+            );
+        }
+        // The local table is likewise an address view, never a forwarding prefix.
+        let local_table = serde_json::json!([{"dst": "10.7.0.9", "dev": "lan0", "table": "local"}]);
+        assert!(routes_of("bee0", &local_table, false).unwrap().is_empty());
+        // Every forwarding type is coverage, including the ones that drop traffic.
+        for kind in [
+            "unicast",
+            "multicast",
+            "unreachable",
+            "blackhole",
+            "prohibit",
+            "throw",
+        ] {
+            let value = serde_json::json!([{"type": kind, "dst": "10.7.0.0/24", "dev": "lan0"}]);
+            assert_eq!(
+                routes_of("bee0", &value, false).expect(kind),
+                vec![("10.7.0.0".parse().unwrap(), 24u8)],
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_snapshots_are_refused() {
+        let malformed = [
+            serde_json::json!({}),
+            serde_json::json!([1]),
+            serde_json::json!([{"ifname": "lan0", "addr_info": []}]),
+            serde_json::json!([{"ifindex": 5, "addr_info": []}]),
+            serde_json::json!([{"ifindex": 5, "ifname": "lan0", "addr_info": {}}]),
+            serde_json::json!([{
+                "ifindex": 5,
+                "ifname": "lan0",
+                "addr_info": [{"family": "inet", "local": "not-an-address"}]
+            }]),
+            serde_json::json!([{
+                "ifindex": 5,
+                "ifname": "lan0",
+                "addr_info": [{"family": "inet6", "local": "192.168.1.5"}]
+            }]),
+            serde_json::json!([{
+                "ifindex": 5,
+                "ifname": "lan0",
+                "addr_info": [{"family": "inet"}]
+            }]),
+        ];
+        for value in malformed {
+            assert_eq!(
+                failure(addresses_of(4, &value)),
+                "HOST_SNAPSHOT_MALFORMED",
+                "{value}"
+            );
+        }
+        // A hardware address of a non-IP family cannot overlap any IP prefix, so it is ignored
+        // instead of making the whole snapshot unusable.
+        let link_only = serde_json::json!([{
+            "ifindex": 5,
+            "ifname": "lan0",
+            "addr_info": [{"family": "link", "local": "aa:bb:cc:dd:ee:ff"}]
+        }]);
+        let addresses = addresses_of(4, &link_only).expect("link family is ignored");
+        assert!(addresses.is_empty());
+        let malformed_routes = [
+            serde_json::json!({"dst": "10.0.0.0/8"}),
+            serde_json::json!([{"dev": "lan0"}]),
+            serde_json::json!([{"dst": "10.0.0.0/8", "dev": 7}]),
+            serde_json::json!([{"dst": "fd00::/8", "dev": "lan0"}]),
+            serde_json::json!([{"dst": "10.0.0.0/33", "dev": "lan0"}]),
+            serde_json::json!([{"dst": "10.0.0.0/x", "dev": "lan0"}]),
+            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": 7}]),
+            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": "weird"}]),
+            serde_json::json!([{"dst": "weird 10.0.0.1", "dev": "lan0"}]),
+            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "table": {"id": 100}}]),
+        ];
+        for value in malformed_routes {
+            assert_eq!(
+                failure(routes_of("bee0", &value, false)),
+                "HOST_SNAPSHOT_MALFORMED",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn link_frames_refuse_removal_overflow_and_malformed_datagrams() {
+        let ours = 7u32;
+        assert!(scan_links(ours, &[]).is_ok());
+        assert!(scan_links(ours, &link_frame(RTM_NEWLINK, 7)).is_ok());
+        assert!(scan_links(ours, &link_frame(RTM_NEWLINK, 8)).is_ok());
+        assert!(scan_links(ours, &link_frame(RTM_DELLINK, 8)).is_ok());
+        assert!(scan_links(ours, &control_frame(NLMSG_NOOP)).is_ok());
+        assert!(scan_links(ours, &control_frame(NLMSG_DONE)).is_ok());
+        // Several messages in one datagram, with the padding a short frame needs.
+        let mut batch = frame(NLMSG_NOOP, 17, None);
+        batch.resize(20, 0);
+        batch.extend_from_slice(&link_frame(RTM_NEWLINK, 7));
+        batch.extend_from_slice(&control_frame(NLMSG_DONE));
+        assert!(scan_links(ours, &batch).is_ok());
+        // The recorded device is gone: never re-attach to a same-name replacement.
+        assert_eq!(
+            failure(scan_links(ours, &link_frame(RTM_DELLINK, 7))),
+            "HOST_LINK_REMOVED"
+        );
+        assert_eq!(
+            failure(scan_links(ours, &control_frame(NLMSG_OVERRUN))),
+            "HOST_LINK_OVERRUN"
+        );
+        assert_eq!(
+            failure(scan_links(ours, &control_frame(NLMSG_ERROR))),
+            "HOST_LINK_ERROR"
+        );
+        assert_eq!(
+            failure(scan_links(ours, &control_frame(99))),
+            "HOST_LINK_MALFORMED"
+        );
+        assert_eq!(
+            failure(scan_links(ours, &link_frame(RTM_DELLINK, -1))),
+            "HOST_LINK_MALFORMED"
+        );
+        // A message that claims more bytes than the datagram carries is never parsed as complete.
+        let mut overrun = link_frame(RTM_NEWLINK, 7);
+        overrun[0..4].copy_from_slice(&9_999u32.to_ne_bytes());
+        assert_eq!(failure(scan_links(ours, &overrun)), "HOST_LINK_TRUNCATED");
+        assert_eq!(failure(scan_links(ours, &[0u8; 8])), "HOST_LINK_TRUNCATED");
+        // A frame shorter than the header it names, and one too short to carry an ifinfomsg.
+        let mut short = link_frame(RTM_NEWLINK, 7);
+        short[0..4].copy_from_slice(&15u32.to_ne_bytes());
+        assert_eq!(failure(scan_links(ours, &short)), "HOST_LINK_MALFORMED");
+        let mut header_only = link_frame(RTM_NEWLINK, 7);
+        header_only.truncate(NLMSG_HEADER + IFINFOMSG - 4);
+        header_only[0..4].copy_from_slice(&((NLMSG_HEADER + IFINFOMSG - 4) as u32).to_ne_bytes());
+        assert_eq!(
+            failure(scan_links(ours, &header_only)),
+            "HOST_LINK_TRUNCATED"
+        );
+    }
+}

@@ -742,21 +742,38 @@ impl Proxy {
     /// A failed owned-namespace connect is never replaced by a host connection.
     #[cfg(target_os = "linux")]
     pub(crate) fn start_native(
-        mut listener: crate::native::tcp::GuardedListener,
+        listener: crate::native::tcp::GuardedListener,
         limits: Limits,
         backend_pid: u32,
         backend_inode: u64,
     ) -> io::Result<Self> {
-        limits.validate()?;
-        let listener_addr = listener.local_addr()?;
-        let inner = Inner::new(
+        Self::start_native_scoped(
+            listener,
             limits,
-            listener_addr,
             BackendScope::Owned {
                 pid: backend_pid,
                 inode: backend_inode,
             },
-        );
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_native_host(
+        listener: crate::native::tcp::GuardedListener,
+        limits: Limits,
+    ) -> io::Result<Self> {
+        Self::start_native_scoped(listener, limits, BackendScope::Host)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_native_scoped(
+        mut listener: crate::native::tcp::GuardedListener,
+        limits: Limits,
+        scope: BackendScope,
+    ) -> io::Result<Self> {
+        limits.validate()?;
+        let listener_addr = listener.local_addr()?;
+        let inner = Inner::new(limits, listener_addr, scope);
         schedule(&inner, accept_native_loop(inner.clone(), listener));
         Ok(start_monitors(&inner))
     }

@@ -4,7 +4,101 @@
 use super::{Bucket, Node};
 use mesh_core::{Error, Result, random, transport::NetScope};
 use mesh_wire::{FrameKind, classify_with_stun, stun as wire_stun};
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::{collections::BTreeMap, net::SocketAddr};
+
+/// Evidence from explicitly configured observers, grouped by one actual socket generation.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MappingSample {
+    pub source: &'static str,
+    pub observer: Option<mesh_core::NodeId>,
+    pub target: SocketAddr,
+    pub external: SocketAddr,
+    pub observed_at: u64,
+    pub expires_at: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MappingSummary {
+    pub socket: usize,
+    pub generation: u64,
+    pub local: SocketAddr,
+    pub state: &'static str,
+    pub distinct_target_ips: usize,
+    pub distinct_target_endpoints: usize,
+    pub samples: Vec<MappingSample>,
+}
+
+#[cfg(target_os = "linux")]
+impl Node {
+    /// Never sends IO, learns a destination, or authorizes a peer.
+    pub fn mapping_summaries(&mut self, now: u64) -> Vec<MappingSummary> {
+        let stun = self.stun_observations(now);
+        let reflection = self.bootstrap_observations(now);
+        self.sockets
+            .iter()
+            .enumerate()
+            .filter_map(|(socket, io)| {
+                let local = io.local_addr().ok()?;
+                let generation = io.generation();
+                let mut samples: Vec<_> = stun
+                    .iter()
+                    .filter(|s| {
+                        s.socket as usize == socket
+                            && s.generation == generation
+                            && s.local_addr == local
+                    })
+                    .map(|s| MappingSample {
+                        source: "stun",
+                        observer: None,
+                        target: s.server,
+                        external: s.external_addr,
+                        observed_at: s.observed_at,
+                        expires_at: s.expires_at,
+                    })
+                    .collect();
+                samples.extend(
+                    reflection
+                        .iter()
+                        .filter(|s| {
+                            s.socket == socket
+                                && s.generation == generation
+                                && s.local_addr == local
+                        })
+                        .map(|s| MappingSample {
+                            source: "bootstrap",
+                            observer: Some(s.bootstrap),
+                            target: s.server,
+                            external: s.external_addr,
+                            observed_at: s.observed_at,
+                            expires_at: s.expires_at,
+                        }),
+                );
+                let ips: BTreeSet<_> = samples.iter().map(|s| s.target.ip()).collect();
+                let endpoints: BTreeSet<_> = samples.iter().map(|s| s.target).collect();
+                let external: BTreeSet<_> = samples.iter().map(|s| s.external).collect();
+                Some(MappingSummary {
+                    socket,
+                    generation,
+                    local,
+                    state: if ips.len() < 2 {
+                        "insufficient_observations"
+                    } else if external.len() == 1 {
+                        "consistent_samples"
+                    } else {
+                        "target_dependent_samples"
+                    },
+                    distinct_target_ips: ips.len(),
+                    distinct_target_endpoints: endpoints.len(),
+                    samples,
+                })
+            })
+            .collect()
+    }
+}
 
 /// Both tables are bounded; a full table refuses instead of evicting a live entry.
 const MAX_PENDING: usize = 8;
@@ -22,6 +116,7 @@ const TRANSACTION_ATTEMPTS: usize = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StunObservation {
     pub socket: u32,
+    pub generation: u64,
     pub local_addr: SocketAddr,
     pub server: SocketAddr,
     pub external_addr: SocketAddr,
@@ -30,6 +125,7 @@ pub struct StunObservation {
 }
 
 struct Transaction {
+    generation: u64,
     id: [u8; wire_stun::TRANSACTION_LEN],
     local_addr: SocketAddr,
     started_at: u64,
@@ -38,6 +134,7 @@ struct Transaction {
 
 /// One outstanding transaction matched by its real `(socket, local, server, transaction)` tuple.
 struct Matched {
+    generation: u64,
     socket: u32,
     local_addr: SocketAddr,
     server: SocketAddr,
@@ -69,16 +166,17 @@ impl Collector {
 
     /// Expiry plus replaced socket addresses: an old local address makes its transaction and
     /// observation unusable, so neither stays as a hint about the previous binding.
-    pub(super) fn sweep(&mut self, now: u64, locals: &[Option<SocketAddr>]) {
+    pub(super) fn sweep(&mut self, now: u64, locals: &[Option<(u64, SocketAddr)>]) {
         let now = self.clock(now);
-        let live = |socket: u32, local: &SocketAddr| {
-            locals.get(socket as usize).copied().flatten() == Some(*local)
+        let live = |socket: u32, generation: u64, local: &SocketAddr| {
+            locals.get(socket as usize).copied().flatten() == Some((generation, *local))
         };
         self.pending.retain(|(socket, _), pending| {
-            pending.expires_at > now && live(*socket, &pending.local_addr)
+            pending.expires_at > now && live(*socket, pending.generation, &pending.local_addr)
         });
         self.observations.retain(|(socket, _), observation| {
-            observation.expires_at > now && live(*socket, &observation.local_addr)
+            observation.expires_at > now
+                && live(*socket, observation.generation, &observation.local_addr)
         });
     }
 
@@ -90,15 +188,20 @@ impl Collector {
     fn matched(
         &self,
         socket: u32,
+        generation: u64,
         local: SocketAddr,
         server: SocketAddr,
         now: u64,
     ) -> Option<Matched> {
         let pending = self.pending.get(&(socket, server))?;
-        if pending.local_addr != local || pending.expires_at <= now.max(self.now) {
+        if pending.generation != generation
+            || pending.local_addr != local
+            || pending.expires_at <= now.max(self.now)
+        {
             return None;
         }
         Some(Matched {
+            generation,
             socket,
             local_addr: local,
             server,
@@ -125,7 +228,8 @@ impl Collector {
         let Some(pending) = self.pending.get(&key) else {
             return Err(Error::Invalid("STUN_UNSOLICITED_RESPONSE"));
         };
-        if pending.id != matched.transaction
+        if pending.generation != matched.generation
+            || pending.id != matched.transaction
             || pending.local_addr != matched.local_addr
             || pending.expires_at <= now
         {
@@ -154,6 +258,7 @@ impl Collector {
         self.observations.insert(
             key,
             StunObservation {
+                generation: matched.generation,
                 socket: matched.socket,
                 local_addr: matched.local_addr,
                 server: matched.server,
@@ -262,6 +367,7 @@ impl Node {
         self.stun.pending.insert(
             key,
             Transaction {
+                generation: self.sockets[socket].generation(),
                 id: transaction,
                 local_addr: local,
                 started_at: now,
@@ -279,10 +385,15 @@ impl Node {
         self.stun.observations.values().copied().collect()
     }
 
-    pub(crate) fn local_addrs(&self) -> Vec<Option<SocketAddr>> {
+    pub(crate) fn local_addrs(&self) -> Vec<Option<(u64, SocketAddr)>> {
         self.sockets
             .iter()
-            .map(|socket| socket.local_addr().ok())
+            .map(|socket| {
+                socket
+                    .local_addr()
+                    .ok()
+                    .map(|local| (socket.generation(), local))
+            })
             .collect()
     }
 
@@ -301,7 +412,13 @@ impl Node {
             return None;
         }
         let local = self.sockets.get(socket)?.local_addr().ok()?;
-        let matched = self.stun.matched(socket as u32, local, source, now)?;
+        let matched = self.stun.matched(
+            socket as u32,
+            self.sockets[socket].generation(),
+            local,
+            source,
+            now,
+        )?;
         if classify_with_stun(bytes, Some(&matched.transaction)) != FrameKind::Stun {
             return None;
         }

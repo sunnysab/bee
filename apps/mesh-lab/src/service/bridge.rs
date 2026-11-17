@@ -5,7 +5,7 @@ use flow::ip_flow;
 use mesh_core::{EpochId, Error, NodeId, Result};
 use mesh_path::manager::FlowKey;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
@@ -134,11 +134,16 @@ impl SendQueue {
     }
 }
 
+type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
+
 pub struct Bridge {
     tun: Tun,
     reading: bool,
     queue: SendQueue,
     routes: Option<crate::management::routes::Routes>,
+    host: Option<super::host::Client>,
+    host_version: u64,
+    host_desired: Option<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)>,
     pub stats: Stats,
 }
 impl Bridge {
@@ -148,6 +153,9 @@ impl Bridge {
             reading: true,
             queue: SendQueue::default(),
             routes: None,
+            host: None,
+            host_version: 0,
+            host_desired: None,
             stats: Stats::default(),
         }
     }
@@ -156,6 +164,31 @@ impl Bridge {
         let mut bridge = Self::new(tun);
         bridge.routes = Some(routes);
         Ok(bridge)
+    }
+
+    pub(crate) fn host(tun: Tun, client: super::host::Client) -> Self {
+        let mut bridge = Self::new(tun);
+        bridge.host = Some(client);
+        bridge
+    }
+
+    /// Startup materialization must never consume or forward a business packet.
+    pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
+        Ok(Self::startup_ready(self.materialize(node, now)?))
+    }
+
+    fn startup_ready(materialized: Option<AddressView>) -> bool {
+        // Restored static claims are observed again before an own address becomes active.
+        materialized.is_some_and(|(local, _)| !local.is_empty())
+    }
+
+    pub(crate) async fn close_host(&mut self) -> Result<()> {
+        let result = match &mut self.host {
+            Some(host) => host.finish().await,
+            None => return Ok(()),
+        };
+        self.tun.close();
+        result
     }
 
     pub(crate) fn poll_ready(
@@ -255,23 +288,19 @@ impl Bridge {
             self.sync_queue_stats();
         }
     }
-    /// Configuration/addresses/routes stay with the owned namespace harness, not this bridge.
-    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        self.reading = false;
+    fn materialize(&mut self, node: &mut Node, now: u64) -> Result<Option<AddressView>> {
         let (local, addresses) = if node.management_state().is_some() {
             let Some(view) = node.address_view() else {
-                if let Some(routes) = &mut self.routes {
+                if let Some(host) = &mut self.host {
+                    if host.fence()? {
+                        node.protect_host_routes(BTreeSet::new(), false)?;
+                    }
+                } else if let Some(routes) = &mut self.routes {
                     routes.fence()?;
                 }
-                self.stats.dropped += self.queue.len() as u64;
-                self.queue = SendQueue::default();
-                self.sync_queue_stats();
-                return Ok(());
+                self.discard_queue();
+                return Ok(None);
             };
-            let routes = self
-                .routes
-                .as_mut()
-                .ok_or(Error::Invalid("M8_OWNED_ROUTES_REQUIRED"))?;
             let mut local = Vec::new();
             let mut addresses = BTreeMap::new();
             for entry in view
@@ -284,7 +313,7 @@ impl Bridge {
                     local.push(entry.address);
                 }
             }
-            routes.apply(&crate::management::routes::Desired {
+            let desired = crate::management::routes::Desired {
                 version: view.version,
                 addresses: local.iter().copied().collect(),
                 routes: addresses
@@ -292,9 +321,21 @@ impl Bridge {
                     .filter(|(_, owner)| **owner != node.id())
                     .map(|(ip, _)| *ip)
                     .collect(),
-            })?;
-            if routes.version() != Some(view.version) {
-                return Err(Error::Invalid("M8_ROUTES_NOT_MATERIALIZED"));
+            };
+            if self.host.is_some() {
+                if !self.materialize_host(node, &desired)? {
+                    self.discard_queue();
+                    return Ok(None);
+                }
+            } else {
+                let routes = self
+                    .routes
+                    .as_mut()
+                    .ok_or(Error::Invalid("M8_OWNED_ROUTES_REQUIRED"))?;
+                routes.apply(&desired)?;
+                if routes.version() != Some(view.version) {
+                    return Err(Error::Invalid("M8_ROUTES_NOT_MATERIALIZED"));
+                }
             }
             node.confirm_address_routes(view.version)?;
             (local, addresses)
@@ -313,7 +354,65 @@ impl Bridge {
                     }
                 }
             }
+            if self.host.is_some() {
+                let own: BTreeSet<_> = local.iter().copied().collect();
+                let remote: BTreeSet<_> = addresses
+                    .iter()
+                    .filter(|(_, id)| **id != node.id())
+                    .map(|(ip, _)| *ip)
+                    .collect();
+                if self.host_desired.as_ref() != Some(&(own.clone(), remote.clone())) {
+                    self.host_version = self
+                        .host_version
+                        .checked_add(1)
+                        .ok_or(Error::Invalid("HOST_ROUTES_VERSION_EXHAUSTED"))?;
+                    self.host_desired = Some((own.clone(), remote.clone()));
+                }
+                let desired = crate::management::routes::Desired {
+                    version: self.host_version,
+                    addresses: own,
+                    routes: remote,
+                };
+                if !self.materialize_host(node, &desired)? {
+                    self.discard_queue();
+                    return Ok(None);
+                }
+            }
             (local, addresses)
+        };
+        Ok(Some((local, addresses)))
+    }
+
+    fn discard_queue(&mut self) {
+        self.stats.dropped += self.queue.len() as u64;
+        self.queue = SendQueue::default();
+        self.sync_queue_stats();
+    }
+
+    fn materialize_host(
+        &mut self,
+        node: &mut Node,
+        desired: &crate::management::routes::Desired,
+    ) -> Result<bool> {
+        let protected: BTreeSet<_> = desired.addresses.union(&desired.routes).copied().collect();
+        node.protect_host_routes(protected.clone(), true)?;
+        let endpoints = node.host_endpoints()?;
+        let ready = self
+            .host
+            .as_mut()
+            .ok_or(Error::Invalid("HOST_HELPER_REQUIRED"))?
+            .apply(desired, &endpoints)?;
+        if ready {
+            node.protect_host_routes(protected, false)?;
+        }
+        Ok(ready)
+    }
+
+    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        self.reading = false;
+        node.check_host_routes()?;
+        let Some((local, addresses)) = self.materialize(node, now)? else {
+            return Ok(());
         };
         node.check_member_lease(node.id(), now, true)?;
         self.reading = true;
@@ -598,6 +697,19 @@ mod tests {
         v6[6] = 44;
         assert!(tcp_flow(&v6).is_err());
     }
+    #[test]
+    fn startup_waits_for_an_own_address_after_managed_state_restore() {
+        assert!(!Bridge::startup_ready(None));
+        let remote = BTreeMap::from([("172.29.1.2".parse().unwrap(), [2; 32])]);
+        assert!(!Bridge::startup_ready(Some((Vec::new(), remote))));
+        for own in ["172.29.1.1", "fd42:6::1"] {
+            assert!(Bridge::startup_ready(Some((
+                vec![own.parse().unwrap()],
+                BTreeMap::new(),
+            ))));
+        }
+    }
+
     #[test]
     fn node_and_service_prefixes_are_distinct_and_deterministic() {
         let (a, b) = node_ips([1; 32]);

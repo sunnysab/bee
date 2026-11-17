@@ -1,0 +1,1038 @@
+//! Static host policy for the ordinary-host member TUN entry.
+//!
+//! The privileged host side reads exactly one administrator-owned document, pins its own
+//! executable, and refuses anything outside that policy. This module checks policy only: it
+//! creates no device, installs no address or route, starts no process and speaks no parent/child
+//! protocol. Member identity, tickets and durable state stay with the unprivileged side, so
+//! `member_config` is validated as a path and never opened here.
+use mesh_core::{Error, Result};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    ffi::{CString, OsStr},
+    fs::{File, OpenOptions},
+    io::Read,
+    net::{IpAddr, Ipv4Addr},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::{Path, PathBuf},
+};
+
+/// `IFNAMSIZ` minus the NUL, the same bound the kernel interface name has.
+const NAME_MAX: usize = 15;
+/// Unchanged from the existing protected member configuration.
+const MAX_BYTES: usize = 64 * 1024;
+const MAX_PREFIXES: usize = 16;
+/// One link never needs more addresses, routes or endpoints than this.
+const MAX_ENTRIES: usize = 512;
+const ROOT_UID: u32 = 0;
+/// Directories may not be writable by group or other users.
+const SHARED_WRITE: u32 = 0o022;
+/// The only accepted mode for the configuration file itself.
+const CONFIG_MODE: u32 = 0o600;
+
+const HOST_CONFIG_PATH: &str = "HOST_CONFIG_PATH";
+const HOST_CONFIG_SYMLINK: &str = "HOST_CONFIG_SYMLINK";
+const HOST_CONFIG_DIRECTORY: &str = "HOST_CONFIG_DIRECTORY";
+const HOST_CONFIG_OPEN: &str = "HOST_CONFIG_OPEN";
+const HOST_CONFIG_READ: &str = "HOST_CONFIG_READ";
+const HOST_CONFIG_NOT_FILE: &str = "HOST_CONFIG_NOT_FILE";
+const HOST_CONFIG_OWNER: &str = "HOST_CONFIG_OWNER";
+const HOST_CONFIG_MODE: &str = "HOST_CONFIG_MODE";
+const HOST_CONFIG_SIZE: &str = "HOST_CONFIG_SIZE";
+const HOST_CONFIG_JSON: &str = "HOST_CONFIG_JSON";
+const HOST_MEMBER_CONFIG_PATH: &str = "HOST_MEMBER_CONFIG_PATH";
+const HOST_RUNTIME_UID: &str = "HOST_RUNTIME_UID";
+const HOST_RUNTIME_GID: &str = "HOST_RUNTIME_GID";
+const HOST_TUN_NAME: &str = "HOST_TUN_NAME";
+const HOST_PREFIX_COUNT: &str = "HOST_PREFIX_COUNT";
+const HOST_PREFIX_FORMAT: &str = "HOST_PREFIX_FORMAT";
+const HOST_PREFIX_HOST_BITS: &str = "HOST_PREFIX_HOST_BITS";
+const HOST_PREFIX_SCOPE: &str = "HOST_PREFIX_SCOPE";
+const HOST_PREFIX_OVERLAP: &str = "HOST_PREFIX_OVERLAP";
+const HOST_ADDRESS_LIMIT: &str = "HOST_ADDRESS_LIMIT";
+const HOST_ROUTE_LIMIT: &str = "HOST_ROUTE_LIMIT";
+const HOST_ENDPOINT_LIMIT: &str = "HOST_ENDPOINT_LIMIT";
+const HOST_VIEW_OVERLAP: &str = "HOST_VIEW_OVERLAP";
+const HOST_VIEW_OUTSIDE: &str = "HOST_VIEW_OUTSIDE";
+const HOST_ENDPOINT_CONFLICT: &str = "HOST_ENDPOINT_CONFLICT";
+const HOST_EXECUTABLE_PATH: &str = "HOST_EXECUTABLE_PATH";
+const HOST_EXECUTABLE_SYMLINK: &str = "HOST_EXECUTABLE_SYMLINK";
+const HOST_EXECUTABLE_DIRECTORY: &str = "HOST_EXECUTABLE_DIRECTORY";
+const HOST_EXECUTABLE_OPEN: &str = "HOST_EXECUTABLE_OPEN";
+const HOST_EXECUTABLE_NOT_FILE: &str = "HOST_EXECUTABLE_NOT_FILE";
+const HOST_EXECUTABLE_OWNER: &str = "HOST_EXECUTABLE_OWNER";
+const HOST_EXECUTABLE_MODE: &str = "HOST_EXECUTABLE_MODE";
+
+/// One canonical, administrator-approved private prefix from `allowed_prefixes`.
+///
+/// The address is stored with its host bits already cleared, so `contains` is a plain mask
+/// comparison and no caller can widen the administrator's choice by reusing this type.
+pub(super) struct Prefix {
+    address: IpAddr,
+    length: u8,
+}
+
+impl Prefix {
+    /// Strict textual form: lowercase, fully compressed (no `::`-vs-zero-run choice, no embedded
+    /// dotted quads, no leading zeros), no host bits, and wholly inside IPv4 RFC1918 or the IPv6
+    /// unique-local block. The address text must round-trip unchanged, so a canonical-looking but
+    /// differently spelled prefix (`fd42:0006::/32`, `10.064.0.0/16`) is refused instead of being
+    /// accepted as an equal prefix named another way.
+    fn parse(value: &str) -> Result<Self> {
+        if !value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b':' | b'/')
+        }) {
+            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
+        }
+        let (text, length) = value
+            .split_once('/')
+            .ok_or(Error::Invalid(HOST_PREFIX_FORMAT))?;
+        if length.is_empty()
+            || !length.bytes().all(|byte| byte.is_ascii_digit())
+            || (length.len() > 1 && length.starts_with('0'))
+        {
+            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
+        }
+        let length: u8 = length
+            .parse()
+            .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
+        let domain: IpAddr = text
+            .parse()
+            .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
+        if domain.to_string() != text {
+            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
+        }
+        let (address, maximum): (IpAddr, u8) = match domain {
+            IpAddr::V4(address) => (IpAddr::V4(address), 32),
+            IpAddr::V6(address) => (IpAddr::V6(address), 128),
+        };
+        // Zero is the default route and nothing else, so it is a format error here, not a scope.
+        if !(1..=maximum).contains(&length) {
+            return Err(Error::Invalid(HOST_PREFIX_FORMAT));
+        }
+        let canonical = match address {
+            IpAddr::V4(address) => u32::from(address) & !v4_mask(length) == 0,
+            IpAddr::V6(address) => u128::from(address) & !v6_mask(length) == 0,
+        };
+        if !canonical {
+            return Err(Error::Invalid(HOST_PREFIX_HOST_BITS));
+        }
+        let private = match address {
+            IpAddr::V4(address) => private_v4(address, length),
+            IpAddr::V6(address) => length >= 7 && address.octets()[0] & 0xfe == 0xfc,
+        };
+        if !private {
+            return Err(Error::Invalid(HOST_PREFIX_SCOPE));
+        }
+        Ok(Self { address, length })
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                u32::from(address) & v4_mask(self.length) == u32::from(network)
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                u128::from(address) & v6_mask(self.length) == u128::from(network)
+            }
+            _ => false,
+        }
+    }
+
+    /// Two canonical prefixes overlap exactly when one contains the other.
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self.address, other.address) {
+            (IpAddr::V4(left), IpAddr::V4(right)) => {
+                let length = self.length.min(other.length);
+                u32::from(left) & v4_mask(length) == u32::from(right) & v4_mask(length)
+            }
+            (IpAddr::V6(left), IpAddr::V6(right)) => {
+                let length = self.length.min(other.length);
+                u128::from(left) & v6_mask(length) == u128::from(right) & v6_mask(length)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// RFC1918 membership. A longer prefix inside the block is accepted, a shorter one is not: the
+/// administrator may hand out a part of a private range, never a supernet that crosses out of it.
+fn private_v4(address: Ipv4Addr, length: u8) -> bool {
+    let octets = address.octets();
+    (length >= 8 && octets[0] == 10)
+        || (length >= 12 && octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (length >= 16 && octets[0] == 192 && octets[1] == 168)
+}
+
+/// Network mask for a prefix length; a zero length is the only one that shifts the whole width
+/// out, so it yields an all-zero mask instead of a panic.
+fn v4_mask(length: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0)
+}
+
+fn v6_mask(length: u8) -> u128 {
+    u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0)
+}
+
+/// The administrator document. Every field is required and unknown or repeated fields are
+/// refused, so a mislabelled or extended file can never fall back to a default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    member_config: String,
+    runtime_uid: u32,
+    runtime_gid: u32,
+    tun_name: String,
+    allowed_prefixes: Vec<String>,
+}
+
+/// One parsed `HOST_CONFIG`.
+pub(super) struct Config {
+    pub(super) member_config: PathBuf,
+    pub(super) runtime_uid: u32,
+    pub(super) runtime_gid: u32,
+    pub(super) tun_name: String,
+    pub(super) allowed_prefixes: Vec<Prefix>,
+}
+
+impl Config {
+    /// Reads and checks the document at `path`. The path must already be canonical; each level is
+    /// opened with `O_NOFOLLOW` relative to the previously pinned descriptor, so a component that
+    /// is replaced between the check and the open cannot redirect the read.
+    pub(super) fn load(path: &Path) -> Result<Self> {
+        let (directory, name) = pin_parent(path, HOST_CONFIG_PATH)?;
+        // O_NONBLOCK keeps a FIFO or device from stalling the open; O_NOCTTY keeps a privileged
+        // process from accidentally acquiring a controlling terminal. The shape is checked next.
+        let file = open_at(
+            &directory,
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )?;
+        check_file(&file)?;
+        Self::parse(&read(file)?)
+    }
+
+    /// Pure policy check of one document body, usable without root or any file.
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::Invalid(HOST_CONFIG_SIZE));
+        }
+        let raw: Raw =
+            serde_json::from_slice(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        Ok(Self {
+            member_config: member_path(&raw.member_config)?,
+            runtime_uid: runtime_id(raw.runtime_uid, HOST_RUNTIME_UID)?,
+            runtime_gid: runtime_id(raw.runtime_gid, HOST_RUNTIME_GID)?,
+            tun_name: tun_name(&raw.tun_name)?,
+            allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
+        })
+    }
+
+    /// Trust boundary for one desired view: the parent checks the whole set before touching the
+    /// kernel, and never installs an address that is also a route or a real underlay endpoint.
+    pub(super) fn check_addresses(
+        &self,
+        addresses: &BTreeSet<IpAddr>,
+        routes: &BTreeSet<IpAddr>,
+        endpoints: &BTreeSet<IpAddr>,
+    ) -> Result<()> {
+        if addresses.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_ADDRESS_LIMIT));
+        }
+        if routes.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_ROUTE_LIMIT));
+        }
+        if endpoints.len() > MAX_ENTRIES {
+            return Err(Error::Invalid(HOST_ENDPOINT_LIMIT));
+        }
+        if !addresses.is_disjoint(routes) {
+            // Such an address would be local and remote at the same time.
+            return Err(Error::Invalid(HOST_VIEW_OVERLAP));
+        }
+        for address in addresses.iter().chain(routes.iter()) {
+            if !self
+                .allowed_prefixes
+                .iter()
+                .any(|prefix| prefix.contains(*address))
+            {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+            // A host route or address equal to the transport endpoint would steer the member's
+            // own underlying traffic into the TUN.
+            if endpoints.contains(address) {
+                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pins the parent of `path` level by level and returns it with the final plain name, so the
+/// caller opens the last entry inside an already verified directory.
+fn pin_parent<'a>(path: &'a Path, code: &'static str) -> Result<(File, &'a OsStr)> {
+    let mut components = canonical_components(path, code)?;
+    let name = components.pop().ok_or(Error::Invalid(code))?;
+    // O_PATH pins each ancestor for the next openat without granting read access to it.
+    let mut directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")
+        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+    check_directory(&directory)?;
+    for component in components {
+        directory = open_at(
+            &directory,
+            component,
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+        check_directory(&directory)?;
+    }
+    Ok((directory, name))
+}
+
+/// Pins one root-owned, group/other-immutable executable, with no path re-resolution afterwards.
+/// The descriptor is opened read-only with `O_NOFOLLOW`, `O_NONBLOCK` and `O_CLOEXEC`, so a
+/// symlink is refused instead of resolved, a FIFO or device can neither block nor be driven, and
+/// the caller can hand exactly this object to exec. The parent calls this only with the path it
+/// read from `/proc/self/exe` and still compares the descriptor's device and inode with its own
+/// running image.
+pub(super) fn executable(path: &Path) -> Result<File> {
+    let (directory, name) = pin_parent(path, HOST_EXECUTABLE_PATH).map_err(executable_error)?;
+    // The same flags as the document: no symlink is followed, nothing can block, and a privileged
+    // parent never acquires a terminal from the path it is about to exec.
+    let file = open_at(
+        &directory,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+    )
+    .map_err(executable_error)?;
+    check_executable(&file)?;
+    Ok(file)
+}
+
+/// The same refusal, named after the executable rather than the administrator document.
+fn executable_error(error: Error) -> Error {
+    match error {
+        Error::Invalid(code) => Error::Invalid(match code {
+            HOST_CONFIG_PATH => HOST_EXECUTABLE_PATH,
+            HOST_CONFIG_SYMLINK => HOST_EXECUTABLE_SYMLINK,
+            HOST_CONFIG_DIRECTORY => HOST_EXECUTABLE_DIRECTORY,
+            HOST_CONFIG_OPEN => HOST_EXECUTABLE_OPEN,
+            other => other,
+        }),
+        other => other,
+    }
+}
+
+/// A root-owned regular file nobody but root may replace: `0755` is fine, a group/other-writable
+/// mode or a file nobody may execute is refused. Unlike the document, `0600` is not required.
+/// The caller compares this pinned descriptor's device and inode with its own running image.
+fn check_executable(file: &File) -> Result<()> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| Error::Invalid(HOST_EXECUTABLE_OPEN))?;
+    executable_shape(metadata.is_file(), metadata.uid(), metadata.mode())
+}
+
+/// The executable rules without a descriptor, so they are checkable without root.
+fn executable_shape(is_file: bool, uid: u32, mode: u32) -> Result<()> {
+    if !is_file {
+        return Err(Error::Invalid(HOST_EXECUTABLE_NOT_FILE));
+    }
+    if uid != ROOT_UID {
+        return Err(Error::Invalid(HOST_EXECUTABLE_OWNER));
+    }
+    if mode & SHARED_WRITE != 0 || mode & 0o111 == 0 {
+        return Err(Error::Invalid(HOST_EXECUTABLE_MODE));
+    }
+    Ok(())
+}
+
+/// Splits an absolute path into plain names and refuses everything that is not already canonical.
+/// This is a lexical check only: a refused path never causes a file system call, which keeps the
+/// rule testable without root and keeps the member path unopened by the privileged side.
+fn canonical_components<'a>(path: &'a Path, code: &'static str) -> Result<Vec<&'a OsStr>> {
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() || raw[0] != b'/' || raw.last() == Some(&b'/') || raw.contains(&0) {
+        return Err(Error::Invalid(code));
+    }
+    let mut components = Vec::new();
+    for component in raw[1..].split(|byte| *byte == b'/') {
+        if component.is_empty() || component == b".".as_slice() || component == b"..".as_slice() {
+            return Err(Error::Invalid(code));
+        }
+        components.push(OsStr::from_bytes(component));
+    }
+    Ok(components)
+}
+
+fn member_path(value: &str) -> Result<PathBuf> {
+    let path = Path::new(value);
+    canonical_components(path, HOST_MEMBER_CONFIG_PATH)?;
+    Ok(path.to_path_buf())
+}
+
+/// Nobody may run the member as root, and `(uid_t) -1` is not a usable identity either.
+fn runtime_id(value: u32, code: &'static str) -> Result<u32> {
+    if (1..u32::MAX).contains(&value) {
+        Ok(value)
+    } else {
+        Err(Error::Invalid(code))
+    }
+}
+
+fn tun_name(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    let valid = (1..=NAME_MAX).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'));
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err(Error::Invalid(HOST_TUN_NAME))
+    }
+}
+
+fn prefixes(values: &[String]) -> Result<Vec<Prefix>> {
+    if values.is_empty() || values.len() > MAX_PREFIXES {
+        return Err(Error::Invalid(HOST_PREFIX_COUNT));
+    }
+    let mut prefixes: Vec<Prefix> = Vec::with_capacity(values.len());
+    for value in values {
+        let prefix = Prefix::parse(value)?;
+        if prefixes.iter().any(|known| known.overlaps(&prefix)) {
+            return Err(Error::Invalid(HOST_PREFIX_OVERLAP));
+        }
+        prefixes.push(prefix);
+    }
+    Ok(prefixes)
+}
+
+/// One `openat` relative to a pinned descriptor. `O_NOFOLLOW` makes the named entry itself the
+/// only possible target, so a symlink in any position is refused instead of resolved.
+fn open_at(directory: &File, name: &OsStr, flags: libc::c_int) -> Result<File> {
+    let name = CString::new(name.as_bytes()).map_err(|_| Error::Invalid(HOST_CONFIG_PATH))?;
+    // SAFETY: `directory` is a live descriptor, `name` is NUL-terminated and outlives the call,
+    // and `flags` is a plain integer. On success the result is a new descriptor owned below.
+    let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if descriptor < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::ELOOP) => Error::Invalid(HOST_CONFIG_SYMLINK),
+            Some(libc::ENOTDIR) => Error::Invalid(HOST_CONFIG_DIRECTORY),
+            Some(libc::ENAMETOOLONG) => Error::Invalid(HOST_CONFIG_PATH),
+            _ => Error::Invalid(HOST_CONFIG_OPEN),
+        });
+    }
+    // SAFETY: a non-negative openat result is a freshly created descriptor owned by this scope.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(descriptor) }))
+}
+
+/// Every ancestor of the document must be a real directory that only root can change.
+fn check_directory(directory: &File) -> Result<()> {
+    let metadata = directory
+        .metadata()
+        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+    // O_PATH|O_NOFOLLOW on a link opens the link itself, so this is the link, not its target.
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Invalid(HOST_CONFIG_SYMLINK));
+    }
+    if !metadata.is_dir() || metadata.uid() != ROOT_UID || metadata.mode() & SHARED_WRITE != 0 {
+        return Err(Error::Invalid(HOST_CONFIG_DIRECTORY));
+    }
+    Ok(())
+}
+
+/// The document itself: a root-owned, exactly `0600`, bounded regular file.
+fn check_file(file: &File) -> Result<()> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+    if !metadata.is_file() {
+        return Err(Error::Invalid(HOST_CONFIG_NOT_FILE));
+    }
+    if metadata.uid() != ROOT_UID {
+        return Err(Error::Invalid(HOST_CONFIG_OWNER));
+    }
+    if metadata.mode() & 0o7777 != CONFIG_MODE {
+        return Err(Error::Invalid(HOST_CONFIG_MODE));
+    }
+    if metadata.len() > MAX_BYTES as u64 {
+        return Err(Error::Invalid(HOST_CONFIG_SIZE));
+    }
+    Ok(())
+}
+
+/// Bounded read of the verified descriptor only; a file that grew after the metadata check is
+/// refused instead of being trusted to its new size.
+fn read(mut file: File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Invalid(HOST_CONFIG_READ))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::Invalid(HOST_CONFIG_SIZE));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn document(member: &str, uid: u32, gid: u32, name: &str, prefixes: &[&str]) -> Vec<u8> {
+        json!({
+            "member_config": member,
+            "runtime_uid": uid,
+            "runtime_gid": gid,
+            "tun_name": name,
+            "allowed_prefixes": prefixes,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn standard() -> Vec<u8> {
+        document(
+            "/etc/bee/member.json",
+            1000,
+            1000,
+            "m6host0",
+            &["10.64.0.0/16", "fd00::/8"],
+        )
+    }
+
+    fn single(prefix: &str) -> Vec<u8> {
+        document("/etc/bee/member.json", 1000, 1000, "tun0", &[prefix])
+    }
+
+    fn code<T>(result: Result<T>) -> &'static str {
+        match result {
+            Ok(_) => "OK",
+            Err(Error::Invalid(code)) => code,
+            Err(_) => "OTHER",
+        }
+    }
+
+    fn rejection(result: Result<()>) -> &'static str {
+        code(result)
+    }
+
+    fn set(values: &[&str]) -> BTreeSet<IpAddr> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_document_is_strict_and_complete() {
+        let config = Config::parse(&standard()).expect("a complete document parses");
+        assert_eq!(config.member_config, PathBuf::from("/etc/bee/member.json"));
+        assert_eq!((config.runtime_uid, config.runtime_gid), (1000, 1000));
+        assert_eq!(config.tun_name, "m6host0");
+        assert_eq!(config.allowed_prefixes.len(), 2);
+        let v4 = "10.64.7.9".parse().unwrap();
+        assert!(config.allowed_prefixes[0].contains(v4));
+        assert!(!config.allowed_prefixes[0].contains("10.65.0.1".parse().unwrap()));
+        let v6 = "fd00::1".parse().unwrap();
+        assert!(config.allowed_prefixes[1].contains(v6));
+        assert!(!config.allowed_prefixes[1].contains("fc00::1".parse().unwrap()));
+
+        let mut unknown: Value = serde_json::from_slice(&standard()).unwrap();
+        unknown["business_pid"] = json!(1);
+        assert_eq!(
+            code(Config::parse(unknown.to_string().as_bytes())),
+            HOST_CONFIG_JSON
+        );
+        for invalid in [b"{}".as_slice(), b"[]".as_slice(), b"".as_slice()] {
+            assert_eq!(code(Config::parse(invalid)), HOST_CONFIG_JSON);
+        }
+        // A repeated field is refused by the derived struct decoder, never resolved by "last wins".
+        let repeated = concat!(
+            "{\"member_config\":\"/etc/bee/member.json\",\"runtime_uid\":1000,",
+            "\"runtime_uid\":1001,\"runtime_gid\":1000,\"tun_name\":\"tun0\",",
+            "\"allowed_prefixes\":[\"10.0.0.0/8\"]}"
+        );
+        assert_eq!(code(Config::parse(repeated.as_bytes())), HOST_CONFIG_JSON);
+        // A document above the unchanged 64 KiB ceiling is refused before parsing.
+        let oversize = vec![b' '; MAX_BYTES + 1];
+        let full = vec![b' '; MAX_BYTES];
+        assert_eq!(code(Config::parse(&oversize)), HOST_CONFIG_SIZE);
+        assert_eq!(code(Config::parse(&full)), HOST_CONFIG_JSON);
+    }
+
+    #[test]
+    fn the_runtime_identity_is_never_root() {
+        let member = "/etc/bee/member.json";
+        assert_eq!(
+            code(Config::parse(&document(
+                member,
+                0,
+                1000,
+                "tun0",
+                &["10.0.0.0/8"]
+            ))),
+            HOST_RUNTIME_UID
+        );
+        assert_eq!(
+            code(Config::parse(&document(
+                member,
+                1000,
+                0,
+                "tun0",
+                &["10.0.0.0/8"]
+            ))),
+            HOST_RUNTIME_GID
+        );
+        for value in [0, u32::MAX] {
+            assert_eq!(
+                code(Config::parse(&document(
+                    member,
+                    value,
+                    value,
+                    "tun0",
+                    &["10.0.0.0/8"]
+                ))),
+                HOST_RUNTIME_UID
+            );
+        }
+        assert_eq!(
+            code(Config::parse(&document(
+                member,
+                1,
+                1,
+                "tun0",
+                &["10.0.0.0/8"]
+            ))),
+            "OK"
+        );
+        // JSON has no negative or fractional uid, so those documents never reach the field check.
+        for invalid in ["-1", "1.5", "\"1000\""] {
+            let body = String::from_utf8(standard()).unwrap().replace(
+                "\"runtime_uid\":1000",
+                &format!("\"runtime_uid\":{invalid}"),
+            );
+            assert_eq!(code(Config::parse(body.as_bytes())), HOST_CONFIG_JSON);
+        }
+    }
+
+    #[test]
+    fn the_interface_name_is_bounded_ascii() {
+        for name in ["t", "tun0", "m6_host-1", "0123456789abcde"] {
+            assert_eq!(
+                code(Config::parse(&document(
+                    "/etc/bee/member.json",
+                    1000,
+                    1000,
+                    name,
+                    &["10.0.0.0/8"]
+                ))),
+                "OK",
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "0123456789abcdef",
+            "tun 0",
+            "tun/0",
+            "tun.0",
+            "tun:0",
+            "tunnél",
+            "tun\n0",
+        ] {
+            assert_eq!(
+                code(Config::parse(&document(
+                    "/etc/bee/member.json",
+                    1000,
+                    1000,
+                    name,
+                    &["10.0.0.0/8"]
+                ))),
+                HOST_TUN_NAME,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefixes_are_canonical_private_and_disjoint() {
+        for prefix in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fd00::/8",
+            "fc00::/7",
+            "10.1.2.0/24",
+            "10.0.0.1/32",
+            "fd00::1/128",
+        ] {
+            // The accepted spelling is the one canonical form of that address, so it round-trips.
+            let (address, length) = prefix.split_once('/').expect("prefix form");
+            assert_eq!(address.parse::<IpAddr>().unwrap().to_string(), address);
+            assert!(length.parse::<u8>().is_ok(), "{prefix}");
+            assert_eq!(code(Config::parse(&single(prefix))), "OK", "{prefix}");
+        }
+        for prefix in [
+            "",
+            "10.0.0.0",
+            "/8",
+            "10.0.0.0/",
+            "10.0.0.0/33",
+            "0.0.0.0/0",
+            "10.0.0.0/08",
+            "10.0.0.0/+8",
+            "010.0.0.0/8",
+            "10.0.0.0/24/8",
+            "fd00::/129",
+            "FD00::/8",
+            "example/8",
+            // Canonical-looking but not the one spelling of that prefix.
+            "fd42:0006::/32",
+            "fd42:6:0:0:0:0:0:0/32",
+            "fd00:0:0:0::/8",
+            "10.064.0.0/16",
+        ] {
+            assert_eq!(
+                code(Config::parse(&single(prefix))),
+                HOST_PREFIX_FORMAT,
+                "{prefix}"
+            );
+        }
+        for prefix in [
+            "10.1.2.3/24",
+            "172.16.5.7/12",
+            "fd00::1/64",
+            "fd42::6/32",
+            // Canonically spelled, but the address does not sit on that boundary.
+            "10.0.0.1/8",
+        ] {
+            assert_eq!(
+                code(Config::parse(&single(prefix))),
+                HOST_PREFIX_HOST_BITS,
+                "{prefix}"
+            );
+        }
+        // Zero/default, public, and canonical supernets that cross out of a private block.
+        for prefix in [
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "0.0.0.0/4",
+            "0.0.0.0/8",
+            "12.0.0.0/6",
+            "172.0.0.0/8",
+            "192.0.0.0/8",
+            "192.168.0.0/15",
+            "8.8.8.0/24",
+            "172.32.0.0/16",
+            "192.169.0.0/16",
+            "::/1",
+            "f000::/4",
+            "fc00::/6",
+            "fe00::/7",
+            "fe80::/10",
+        ] {
+            assert_eq!(
+                code(Config::parse(&single(prefix))),
+                HOST_PREFIX_SCOPE,
+                "{prefix}"
+            );
+        }
+        for pair in [
+            ["10.0.0.0/8", "10.1.0.0/16"],
+            ["10.0.0.0/8", "10.0.0.0/8"],
+            ["fd00::/8", "fd00:1::/32"],
+            ["fc00::/7", "fd00::/8"],
+        ] {
+            assert_eq!(
+                code(Config::parse(&document(
+                    "/etc/bee/member.json",
+                    1000,
+                    1000,
+                    "tun0",
+                    &pair
+                ))),
+                HOST_PREFIX_OVERLAP,
+                "{pair:?}"
+            );
+        }
+        assert_eq!(
+            code(Config::parse(&document(
+                "/etc/bee/member.json",
+                1000,
+                1000,
+                "tun0",
+                &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+            ))),
+            "OK"
+        );
+    }
+
+    #[test]
+    fn the_prefix_count_is_bounded() {
+        assert_eq!(
+            code(Config::parse(&document(
+                "/etc/bee/member.json",
+                1000,
+                1000,
+                "tun0",
+                &[]
+            ))),
+            HOST_PREFIX_COUNT
+        );
+        let many: Vec<String> = (0..MAX_PREFIXES + 1)
+            .map(|index| format!("10.{index}.0.0/16"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            code(Config::parse(&document(
+                "/etc/bee/member.json",
+                1000,
+                1000,
+                "tun0",
+                &many
+            ))),
+            HOST_PREFIX_COUNT
+        );
+        let full: Vec<String> = (0..MAX_PREFIXES)
+            .map(|index| format!("10.{index}.0.0/16"))
+            .collect();
+        let full: Vec<&str> = full.iter().map(String::as_str).collect();
+        assert_eq!(
+            code(Config::parse(&document(
+                "/etc/bee/member.json",
+                1000,
+                1000,
+                "tun0",
+                &full
+            ))),
+            "OK"
+        );
+    }
+
+    /// `10.64.0.0/16` addresses, and `198.51.x.y` endpoints, both counted by index.
+    fn counted(first: u8, second: u8, count: usize) -> BTreeSet<IpAddr> {
+        (0..count)
+            .map(|index| {
+                let high = u8::try_from(index / 256).expect("fits one octet");
+                let low = u8::try_from(index % 256).expect("fits one octet");
+                IpAddr::V4(Ipv4Addr::new(first, second, high, low))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_requested_view_is_bounded_and_disjoint() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty = BTreeSet::new();
+        assert!(config.check_addresses(&empty, &empty, &empty).is_ok());
+        let addresses = counted(10, 64, MAX_ENTRIES);
+        let routes = counted(10, 64, MAX_ENTRIES);
+        let endpoints = counted(198, 51, MAX_ENTRIES);
+        assert!(config.check_addresses(&addresses, &empty, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &routes, &empty).is_ok());
+        assert!(config.check_addresses(&empty, &empty, &endpoints).is_ok());
+        assert_eq!(
+            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &empty, &empty)),
+            HOST_ADDRESS_LIMIT
+        );
+        assert_eq!(
+            rejection(config.check_addresses(&empty, &counted(10, 64, MAX_ENTRIES + 1), &empty)),
+            HOST_ROUTE_LIMIT
+        );
+        assert_eq!(
+            rejection(config.check_addresses(&empty, &empty, &counted(198, 51, MAX_ENTRIES + 1))),
+            HOST_ENDPOINT_LIMIT
+        );
+        let shared = set(&["10.64.0.1"]);
+        assert_eq!(
+            rejection(config.check_addresses(&shared, &shared, &empty)),
+            HOST_VIEW_OVERLAP
+        );
+    }
+
+    #[test]
+    fn the_view_stays_inside_the_administered_prefixes() {
+        let config = Config::parse(&standard()).unwrap();
+        let empty = BTreeSet::new();
+        for value in ["10.65.0.1", "11.0.0.1", "fc00::1", "2001:db8::1", "fe80::1"] {
+            assert_eq!(
+                rejection(config.check_addresses(&set(&[value]), &empty, &empty)),
+                HOST_VIEW_OUTSIDE,
+                "{value}"
+            );
+            assert_eq!(
+                rejection(config.check_addresses(&empty, &set(&[value]), &empty)),
+                HOST_VIEW_OUTSIDE,
+                "{value}"
+            );
+        }
+        assert!(
+            config
+                .check_addresses(
+                    &set(&["10.64.3.4", "fd00::abcd"]),
+                    &set(&["10.64.255.255"]),
+                    &empty
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn underlay_endpoints_cannot_be_installed_locally() {
+        let config = Config::parse(&standard()).unwrap();
+        let endpoints = set(&["10.64.9.9", "fd00::9"]);
+        let none = BTreeSet::new();
+        assert_eq!(
+            rejection(config.check_addresses(&set(&["10.64.9.9"]), &none, &endpoints)),
+            HOST_ENDPOINT_CONFLICT
+        );
+        assert_eq!(
+            rejection(config.check_addresses(&none, &set(&["fd00::9"]), &endpoints)),
+            HOST_ENDPOINT_CONFLICT
+        );
+        // An endpoint that is not installed is the normal case.
+        assert!(
+            config
+                .check_addresses(
+                    &set(&["10.64.9.8"]),
+                    &set(&["10.64.9.7"]),
+                    &set(&["192.0.2.7", "fd00::9"])
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_shared_executable_pin_uses_the_same_trusted_walk() {
+        for path in [
+            "",
+            "mesh-lab",
+            "./mesh-lab",
+            "/mesh-lab/",
+            "/usr/../mesh-lab",
+            "/usr//mesh-lab",
+            "/",
+        ] {
+            assert_eq!(
+                code(executable(Path::new(path))),
+                HOST_EXECUTABLE_PATH,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            code(executable(Path::new(OsStr::from_bytes(b"/mesh\0lab")))),
+            HOST_EXECUTABLE_PATH
+        );
+        // Only a canonical path reaches the pin, and a missing entry is a refused open.
+        let missing = code(executable(Path::new("/mesh-lab-absent-binary")));
+        assert!(
+            missing == HOST_EXECUTABLE_OPEN || missing == HOST_EXECUTABLE_DIRECTORY,
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn the_executable_must_be_unreplaceable_by_non_root() {
+        // Synthetic facts: a real 0755 root file cannot be created without root.
+        assert_eq!(code(executable_shape(true, 0, 0o100755)), "OK");
+        assert_eq!(code(executable_shape(true, 0, 0o100700)), "OK");
+        assert_eq!(code(executable_shape(true, 0, 0o100550)), "OK");
+        assert_eq!(
+            code(executable_shape(false, 0, 0o100755)),
+            HOST_EXECUTABLE_NOT_FILE
+        );
+        for uid in [1, 1000, u32::MAX] {
+            assert_eq!(
+                code(executable_shape(true, uid, 0o100755)),
+                HOST_EXECUTABLE_OWNER,
+                "{uid}"
+            );
+        }
+        for mode in [0o100775, 0o100757, 0o100777, 0o100664, 0o100644] {
+            assert_eq!(
+                code(executable_shape(true, 0, mode)),
+                HOST_EXECUTABLE_MODE,
+                "{mode:o}"
+            );
+        }
+        // Root's own mode is irrelevant: the document loader keeps its stricter 0600 rule.
+        assert_eq!(CONFIG_MODE, 0o600);
+    }
+
+    #[test]
+    fn the_configuration_path_is_checked_before_any_file_io() {
+        for path in [
+            "",
+            "host.json",
+            "./host.json",
+            "/host.json/",
+            "/",
+            "/./host.json",
+            "/../host.json",
+            "/etc/../host.json",
+            "/etc//host.json",
+            "/etc/./host.json",
+        ] {
+            assert_eq!(
+                code(Config::load(Path::new(path))),
+                HOST_CONFIG_PATH,
+                "{path}"
+            );
+        }
+        let nul = Path::new(OsStr::from_bytes(b"/host\0.json"));
+        assert_eq!(code(Config::load(nul)), HOST_CONFIG_PATH);
+        // Only a canonical path reaches the pin, and a missing component is a refused open, not a
+        // lexical refusal. A host whose `/` is not root-owned would report the directory rule.
+        let missing = code(Config::load(Path::new(
+            "/mesh-host-policy-absent/host.json",
+        )));
+        assert!(
+            missing == HOST_CONFIG_OPEN || missing == HOST_CONFIG_DIRECTORY,
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn the_member_configuration_is_only_a_canonical_path() {
+        for member in [
+            "",
+            "member.json",
+            "./member.json",
+            "/",
+            "/etc/member.json/",
+            "/etc/./member.json",
+            "/etc/../etc/member.json",
+            "/etc//member.json",
+        ] {
+            assert_eq!(
+                code(Config::parse(&document(
+                    member,
+                    1000,
+                    1000,
+                    "tun0",
+                    &["10.0.0.0/8"]
+                ))),
+                HOST_MEMBER_CONFIG_PATH,
+                "{member}"
+            );
+        }
+        assert!(
+            Config::parse(&document(
+                "/etc/bee/member.json",
+                1000,
+                1000,
+                "tun0",
+                &["10.0.0.0/8"]
+            ))
+            .is_ok()
+        );
+    }
+}

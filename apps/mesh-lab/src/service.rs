@@ -1,9 +1,11 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
 pub mod bridge;
+mod connectivity;
 mod control;
 pub mod exposure;
 pub mod fixture;
 mod guest;
+pub(crate) mod host;
 pub use guest::runtime::{
     create_key as create_guest_key, run as run_guest, run_async as run_guest_async,
     run_native as run_native_guest, run_native_async as run_native_guest_async,

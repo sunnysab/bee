@@ -123,6 +123,46 @@ fn the_managed_gate_denies_absent_off_and_unhealthy() {
 }
 
 #[test]
+fn full_prefix_budget_remains_closed_after_old_hint_ttl() {
+    let seeds = [[9u8; 32]];
+    let mut admission = Admission::new();
+    for index in 0..MAX_PREFIXES {
+        let address = format!("11.{index}.0.1:4000");
+        let batch = snapshot(index as u64 + 1, 1, &[&address]);
+        assert_eq!(
+            admission
+                .poll(&batch, &seeds, 1, index as u64 * 2_000)
+                .len(),
+            1
+        );
+    }
+    let fresh = snapshot(MAX_PREFIXES as u64 + 1, 1, &["12.0.0.1:4000"]);
+    let now = MAX_PREFIXES as u64 * 2_000 + HINT_TTL_MS + 1;
+    assert!(admission.poll(&fresh, &seeds, 1, now).is_empty());
+    assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
+}
+
+#[test]
+fn full_attempt_budget_remains_closed_after_old_hint_ttl() {
+    let seeds = [[9u8; 32]];
+    let mut admission = Admission::new();
+    for index in 0..MAX_CONTAINER {
+        let address = format!("11.{}.0.{}:4000", index % MAX_PREFIXES, index + 1);
+        let batch = snapshot(index as u64 + 1, 1, &[&address]);
+        assert_eq!(
+            admission
+                .poll(&batch, &seeds, 1, index as u64 * 2_000)
+                .len(),
+            1
+        );
+    }
+    let fresh = snapshot(MAX_CONTAINER as u64 + 1, 1, &["11.0.0.250:4000"]);
+    let now = MAX_CONTAINER as u64 * 2_000 + HINT_TTL_MS + 1;
+    assert!(admission.poll(&fresh, &seeds, 1, now).is_empty());
+    assert_eq!(admission.attempts.len(), MAX_CONTAINER);
+}
+
+#[test]
 fn a_query_that_outlives_its_generation_is_never_republished() {
     let seeds = [[3u8; 32]];
     let mut admission = Admission::new();
