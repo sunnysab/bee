@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import signal
@@ -107,6 +108,65 @@ def mode_records(text, mode):
     return values[0]
 
 
+def worker_lookup_records(text):
+    records = [json.loads(line.partition('DHT_LOOKUP_JSON ')[2])
+               for line in text.splitlines() if 'DHT_LOOKUP_JSON ' in line]
+    require(len(records) <= 16, 'WORKER_LOOKUP_RECORD_LIMIT')
+    for value in records:
+        require(all(type(value.get(key)) is int and value[key] > 0
+                    for key in ('generation', 'query_sequence', 'elapsed_ns')),
+                'WORKER_LOOKUP_TIMING_INVALID')
+        require(type(value.get('started_ns')) is int and value['started_ns'] >= 0
+                and type(value.get('returned_ns')) is int
+                and value['returned_ns'] > value['started_ns']
+                and value['elapsed_ns'] == value['returned_ns'] - value['started_ns'],
+                'WORKER_LOOKUP_CLOCK_INVALID')
+        require(type(value.get('hints')) is int and 0 <= value['hints'] <= 64
+                and (value.get('error') is None or isinstance(value['error'], str)),
+                'WORKER_LOOKUP_RESULT_INVALID')
+        require(type(value.get('discarded')) is bool and type(value.get('retained')) is bool,
+                'WORKER_LOOKUP_PUBLICATION_INVALID')
+        sequence = value.get('published_sequence')
+        require(sequence is None or type(sequence) is int and sequence > 0,
+                'WORKER_LOOKUP_SEQUENCE_INVALID')
+        require(not (value['discarded'] and (value['retained'] or sequence is not None))
+                and not (value['retained'] and (sequence is not None or value['hints'] != 0
+                                               or value['error'] is not None)),
+                'WORKER_LOOKUP_STALE_ASSOCIATION')
+    return records
+
+
+def attach_worker_lookup(value, records):
+    require(value['mode'] != 'OFF' or not records, 'OFF_RAN_WORKER_LOOKUP')
+    first = records[0] if records else None
+    value['worker_lookup_measurements'] = records
+    value['worker_lookup_latency_ns'] = None if first is None else first['elapsed_ns']
+    value['worker_lookup_status'] = ('OFF' if value['mode'] == 'OFF' else 'NOT_OBSERVED') if first is None else (
+        'DISCARDED' if first['discarded'] else 'COMPLETED_ERROR' if first['error'] is not None else 'COMPLETED')
+    if value.get('unresponsive_discovery') is True:
+        request = value.get('silent_first_request_ns')
+        received = value.get('data_after_request_received_ns')
+        post = value.get('post_lookup_data_received_ns')
+        require(request is None or type(request) is int and request >= 0,
+                'SILENT_REQUEST_TIME_INVALID')
+        require(isinstance(received, list) and len(received) <= 256
+                and all(type(at) is int and request is not None and at >= request for at in received)
+                and received == sorted(received), 'SILENT_DATA_TIME_INVALID')
+        require(post is None or type(post) is int and post >= 0, 'SILENT_POST_DATA_TIME_INVALID')
+        value['data_packets_during_lookup'] = None if first is None else sum(
+            first['started_ns'] <= at < first['returned_ns'] for at in received)
+    return value
+
+
+def worker_lookup_matches_batch(value):
+    records = value.get('worker_lookup_measurements', [])
+    batch = value.get('measurements', {}).get('worker_lookup_batch')
+    return bool(records and batch and value.get('worker_lookup_status') == 'COMPLETED'
+                and records[0]['generation'] == batch['generation']
+                and records[0]['published_sequence'] == batch['sequence']
+                and records[0]['hints'] == batch['hints'])
+
+
 def delta(before, after, hz):
     require(type(hz) is int and hz > 0, 'CLOCK_TICKS_INVALID')
     ticks = {key: after[key] - before[key] for key in ('user_ticks', 'system_ticks')}
@@ -183,6 +243,14 @@ def topology():
             'v6_default': checked(['ip', '-6', 'route', 'show', 'default'])}
 
 
+def topology_unchanged(before, after):
+    def configuration(snapshot):
+        # RA route lifetimes count down without changing the route's configuration.
+        return {**snapshot, 'v6_default': re.sub(r'\bexpires [0-9]+sec\b',
+                                                'expires <countdown>sec', snapshot['v6_default'])}
+    return configuration(before) == configuration(after)
+
+
 def fixture_module():
     spec = importlib.util.spec_from_file_location('perf_owned_fixture', ROOT / 'mesh-lab/harness/mesh-fixture.py')
     module = importlib.util.module_from_spec(spec)
@@ -217,14 +285,18 @@ def owned_pair(args, directory):
     permission_gate(args.allow_owned_perf, different and not problems)
     fixture = f.Fixture()
     client = daemon = holder = None
+    modes = ('ON',) if args.unresponsive_discovery else MODES
     report = {'status': 'INCOMPLETE', 'preflight': checks, 'modes': [],
+              'discovery_fault': 'RECEIVE_WITHOUT_REPLY' if args.unresponsive_discovery else 'NONE',
               'test_sha256': args.test_sha256, 'gateway_sha256': args.gateway_sha256,
               'namespace_reused_within_pair': True, 'public_network_tested': False,
-              'comparison_status': 'NOT_COMPARABLE_FAILED_MODE',
+              'comparison_status': ('NOT_APPLICABLE_SINGLE_FAULT_MODE' if args.unresponsive_discovery
+                                    else 'NOT_COMPARABLE_FAILED_MODE'),
               'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'),
               'not_measured': ['worker_lookup_latency', 'candidate_new_session_conversion',
                                'backend_per_request_failure_counts', 'public_reachability', 'production_slo']}
     before = topology()
+    report['isolated_parent_topology_before'] = before
     try:
         parent = f.netns_inode('self')
         client = f.start_netns(fixture, parent, 120)
@@ -290,7 +362,7 @@ def owned_pair(args, directory):
         input_dir.mkdir(mode=0o700)
         environment = ['env', 'BEE_PERF_ALLOW=owned', f'BEE_PERF_NETNS={client["inode"]}',
                        f'BEE_PERF_USERNS={os.stat("/proc/self/ns/user").st_ino}',
-                       f'BEE_PERF_INPUT={input_dir}', f'TMPDIR={input_dir}']
+                       f'BEE_PERF_INPUT={input_dir}']
         executable = directory / 'mesh-lab-tests'
 
         def test_argv(case, mode=None):
@@ -319,14 +391,14 @@ def owned_pair(args, directory):
 
         baseline = sockets()
         gateway_baseline = command(router, ['nft', 'list', 'table', 'inet', 'filter'])
-        for mode in MODES:
+        for mode in modes:
             require(holder.poll() is None and daemon.poll() is None, 'FIXTURE_PROCESS_EXITED')
             require(f.inspect(client['pid'])['default_routes'] == expected_default, 'OWNED_DEFAULT_ROUTE_MISMATCH')
             require(sockets() == baseline, 'PREVIOUS_MODE_SOCKET_LEAK')
             if mode == 'ON':
                 require(command(router, ['nft', 'list', 'table', 'inet', 'filter']) == gateway_baseline,
                         'OFF_CHANGED_GATEWAY_RULES')
-            argv = test_argv('owned_mode', mode)
+            argv = test_argv('owned_unresponsive_mode' if args.unresponsive_discovery else 'owned_mode', mode)
             entry = {'mode': mode, 'argv': argv, 'status': 'FAILED', 'result': None,
                      'data_progress': unobserved_progress('NO_MODE_REPORT')}
             report['modes'].append(entry)
@@ -340,8 +412,11 @@ def owned_pair(args, directory):
             entry['returncode'] = process.poll()
             text = (directory / (mode.lower() + '.log')).read_text()
             try:
-                result = mode_records(text, mode)
+                entry['worker_lookup_measurements'] = worker_lookup_records(text)
+                result = attach_worker_lookup(mode_records(text, mode), entry['worker_lookup_measurements'])
                 entry['result'] = result
+                if result['worker_lookup_latency_ns'] is not None:
+                    report['not_measured'] = [key for key in report['not_measured'] if key != 'worker_lookup_latency']
                 entry['data_progress'] = result['data_progress']
                 summarize(result, report['clock_ticks_per_second'])
                 measured = result['measurements']
@@ -351,7 +426,16 @@ def owned_pair(args, directory):
                         and progress['attempted'] == progress['sent'] == progress['received'] == progress['planned']
                         and progress['send_failure'] == 0 and result['total_resources'] is not None
                         and all(measured[phase + '_resources'] is not None for phase in ('connection', 'data', 'idle'))
-                        and (mode == 'OFF' or measured['mapping_successes'] == 1))
+                        and (mode == 'OFF' or measured['mapping_successes'] == 1)
+                        and (mode == 'OFF' or worker_lookup_matches_batch(result))
+                        and (not args.unresponsive_discovery or (
+                            result.get('unresponsive_discovery') is True
+                            and result.get('silent_worker_requests', 0) > 0
+                            and result.get('silent_fixture_replies') == 0
+                            and result.get('data_packets_during_lookup', 0) > 0
+                            and result.get('post_lookup_data_delivered') is True
+                            and result.get('post_lookup_data_received_ns', 0)
+                                > result['worker_lookup_measurements'][0]['returned_ns'])))
                 entry['status'] = 'RECORDED' if good else 'FAILED'
             except (ValueError, KeyError, TypeError, RuntimeError) as error:
                 entry.setdefault('error', repr(error))
@@ -396,14 +480,15 @@ def owned_pair(args, directory):
                     stop(holder)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report['holder_cleanup_error'] = repr(error)
-        report['planned_modes'] = len(MODES)
+        report['planned_modes'] = len(modes)
         report['attempted_modes'] = len(report['modes'])
-        report['unattempted_modes'] = len(MODES) - len(report['modes'])
+        report['unattempted_modes'] = len(modes) - len(report['modes'])
         report['successful_modes'] = sum(entry['status'] == 'RECORDED' for entry in report['modes'])
-        report['mode_success_rate'] = report['successful_modes'] / len(MODES)
+        report['mode_success_rate'] = report['successful_modes'] / len(modes)
         report['cleanup'] = f.cleanup(fixture, client)
         try:
-            report['isolated_parent_unchanged'] = topology() == before
+            report['isolated_parent_topology_after'] = topology()
+            report['isolated_parent_unchanged'] = topology_unchanged(before, report['isolated_parent_topology_after'])
         except (OSError, RuntimeError, subprocess.SubprocessError):
             report['isolated_parent_unchanged'] = False
         if not report['cleanup']['reaped'] or not report['isolated_parent_unchanged']:
@@ -422,6 +507,61 @@ def self_check():
         else:
             assert False, 'permission gate accepted unsafe input'
     permission_gate(True, True)
+    measured_lookup = {'generation': 1, 'query_sequence': 1, 'elapsed_ns': 123,
+                       'started_ns': 1000, 'returned_ns': 1123,
+                       'hints': 0, 'error': None, 'discarded': False,
+                       'published_sequence': 1, 'retained': False}
+    observed = worker_lookup_records('DHT_LOOKUP_JSON ' + json.dumps(measured_lookup))
+    attached = attach_worker_lookup({'mode': 'ON', 'measurements': {'worker_lookup_batch':
+                                    {'generation': 1, 'sequence': 1, 'hints': 0}}}, observed)
+    assert attached['worker_lookup_latency_ns'] == 123 and worker_lookup_matches_batch(attached)
+    assert attach_worker_lookup({'mode': 'OFF'}, [])['worker_lookup_latency_ns'] is None
+    assert attach_worker_lookup({'mode': 'ON'}, [])['worker_lookup_status'] == 'NOT_OBSERVED'
+    receptions = {'mode': 'ON', 'unresponsive_discovery': True, 'silent_first_request_ns': 900,
+                  'data_after_request_received_ns': [999, 1000, 1122, 1123, 1200],
+                  'post_lookup_data_received_ns': 1200}
+    assert attach_worker_lookup(receptions, observed)['data_packets_during_lookup'] == 2
+    assert attach_worker_lookup({**receptions, 'data_after_request_received_ns': [1123]}, observed)[
+        'data_packets_during_lookup'] == 0
+    assert attach_worker_lookup({**receptions, 'data_after_request_received_ns': [1124]}, observed)[
+        'data_packets_during_lookup'] == 0
+    for change, status in (({'error': 'DISCOVERY_LOOKUP_FAILED'}, 'COMPLETED_ERROR'),
+                           ({'discarded': True, 'published_sequence': None}, 'DISCARDED'),
+                           ({'retained': True, 'published_sequence': None}, 'COMPLETED')):
+        records = worker_lookup_records('DHT_LOOKUP_JSON ' + json.dumps({**measured_lookup, **change}))
+        value = attach_worker_lookup({'mode': 'ON'}, records)
+        assert value['worker_lookup_latency_ns'] == 123 and value['worker_lookup_status'] == status
+        assert not worker_lookup_matches_batch(value)
+    for change in ({'elapsed_ns': None}, {'elapsed_ns': 0}, {'generation': True},
+                   {'started_ns': 1123}, {'returned_ns': 1122},
+                   {'discarded': True}, {'retained': True}, {'hints': 65}):
+        try:
+            worker_lookup_records('DHT_LOOKUP_JSON ' + json.dumps({**measured_lookup, **change}))
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'invalid worker timing or batch association accepted'
+    try:
+        attach_worker_lookup({'mode': 'OFF'}, observed)
+    except RuntimeError:
+        pass
+    else:
+        assert False, 'OFF accepted a worker lookup'
+    topology_before = {'interfaces': 'lo eno1', 'v4_default': 'default via 192.0.2.1 dev eno1',
+                       'v6_default': 'default via fe80::1 dev eno1 metric 1024 expires 1745sec hoplimit 64\n'}
+    topology_after = {**topology_before,
+                      'v6_default': topology_before['v6_default'].replace('1745sec', '1737sec')}
+    assert topology_unchanged(topology_before, topology_after)
+    assert topology_before != topology_after, 'raw countdown evidence must remain unchanged'
+    for key, value in (
+            ('interfaces', 'lo'), ('v4_default', ''), ('v6_default', ''),
+            ('v6_default', topology_before['v6_default'] * 2),
+            ('v6_default', topology_before['v6_default'].replace('fe80::1', 'fe80::2')),
+            ('v6_default', topology_before['v6_default'].replace('eno1', 'eno2')),
+            ('v6_default', topology_before['v6_default'].replace('1024', '100')),
+            ('v6_default', topology_before['v6_default'].replace('expires 1745sec ', '')),
+            ('v6_default', topology_before['v6_default'].replace('hoplimit 64', 'hoplimit 63'))):
+        assert not topology_unchanged(topology_before, {**topology_after, key: value}), key
     from unittest.mock import patch
     pinned = hashlib.sha256(b'fixed-binary').hexdigest()
     pin_gate(pinned, pinned)
@@ -532,6 +672,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-check', action='store_true')
     parser.add_argument('--allow-owned-perf', action='store_true')
+    parser.add_argument('--unresponsive-discovery', action='store_true',
+                        help='run only the fixed ON case with a live receive-without-reply DHT fixture')
     parser.add_argument('--test-binary', type=Path)
     parser.add_argument('--test-sha256')
     parser.add_argument('--gateway-sha256')
@@ -560,10 +702,14 @@ def main():
                '--gateway-sha256', args.gateway_sha256,
                '--host-userns', os.readlink('/proc/self/ns/user'), '--host-netns', os.readlink('/proc/self/ns/net'),
                '--host-mountns', os.readlink('/proc/self/ns/mnt')]
-    manifest = {'status': 'INCOMPLETE', 'head': head, 'source_diff_sha256': hashlib.sha256(source_diff.encode()).hexdigest(),
+    if args.unresponsive_discovery:
+        command.append('--unresponsive-discovery')
+    manifest = {'status': 'INCOMPLETE', 'head': head, 'host_topology_before': before,
+                'source_diff_sha256': hashlib.sha256(source_diff.encode()).hexdigest(),
                 'test_sha256': args.test_sha256, 'gateway_sha256': args.gateway_sha256, 'argv': command,
                 'source_sha256': {str(path.relative_to(ROOT)): digest(path) for path in (
                     ROOT / 'apps/mesh-lab/src/connectivity/perf_tests.rs',
+                    ROOT / 'apps/mesh-lab/src/connectivity/discovery.rs',
                     ROOT / 'apps/mesh-lab/src/connectivity/join_tests.rs',
                     ROOT / 'apps/mesh-lab/src/connectivity/seed_tests.rs',
                     ROOT / 'apps/mesh-lab/Cargo.toml',
@@ -595,7 +741,8 @@ def main():
                 manifest['cleanup_error'] = 'OWNED_COORDINATOR_NOT_REAPED'
                 manifest['status'] = 'FAILED'
         try:
-            manifest['host_unchanged'] = topology() == before
+            manifest['host_topology_after'] = topology()
+            manifest['host_unchanged'] = topology_unchanged(before, manifest['host_topology_after'])
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             manifest['host_unchanged'] = False
             manifest['host_guard_error'] = repr(error)

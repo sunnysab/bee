@@ -20,6 +20,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import struct
@@ -51,10 +52,12 @@ STATE = {
     'lines': 0,
     'bounded': False,
     'member_pid': None,
+    'member_identity': None,
     'case_ok': True,
     'nft': None,
     'case_id': '',
     'stopping': False,
+    'profile': None,
 }
 
 
@@ -576,6 +579,7 @@ def read_cpu(pid):
         'clock_seconds': time.monotonic(),
         'page_size': os.sysconf('SC_PAGESIZE'),
         'pid': pid,
+        'parent_pid': int(rest[1]),
         'ticks': int(rest[11]) + int(rest[12]),
         'utime_ticks': int(rest[11]),
         'stime_ticks': int(rest[12]),
@@ -585,6 +589,178 @@ def read_cpu(pid):
         'fds': len(os.listdir(f'/proc/{pid}/fd')),
         'threads': threads,
     }
+
+
+def pin_member(row, owned_pid, case_id):
+    require(STATE['member_identity'] is None and row.get('case_id') == case_id, 'MEMBER_IDENTITY_OVERWRITE')
+    pid = row.get('member_pid')
+    require(type(pid) is int and pid > 1, 'MEMBER_IDENTITY_PID')
+    cpu = read_cpu(pid)
+    require(cpu['parent_pid'] == owned_pid and cpu['starttime_ticks'] == row.get('member_starttime_ticks'), 'MEMBER_IDENTITY_SOURCE')
+    STATE['member_pid'] = pid
+    STATE['member_identity'] = (pid, cpu['starttime_ticks'], cpu['parent_pid'])
+
+
+def profile_argv(tool, pid, work):
+    require(type(pid) is int and pid > 1, 'PROFILE_MEMBER_PID')
+    limit = 16 * 1024 * 1024 if tool == 'perf' else 128 * 1024
+    prefix = ['prlimit', '--core=0', '--cpu=15', f'--fsize={limit}', '--']
+    if tool == 'perf':
+        return prefix + [
+            'perf', 'record', '-e', 'cpu-clock', '-F', '99', '-g',
+            '--call-graph', 'fp', '--no-buildid-cache', '-m', '64',
+            '-p', str(pid), '-o', str(work / 'profile-perf.data'),
+        ]
+    require(tool == 'strace', 'PROFILE_TOOL')
+    return prefix + ['strace', '-f', '-c', '-S', 'time', '-o', str(work / 'profile-strace.txt'), '-p', str(pid)]
+
+
+def reap_profile(process):
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGINT)
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=2)
+    # The private process group may still contain a symbolizer after its parent exits.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    require(process.poll() is not None, 'PROFILE_NOT_REAPED')
+
+
+def profile_command(job, name, argv, seconds, sampling=True):
+    work = Path(job['cfg']['work_dir'])
+    environment = dict(os.environ, PERF_CONFIG='/dev/null', PERF_CONFIG_NOGLOBAL='1',
+                       PERF_CONFIG_NOSYSTEM='1', PERF_BUILDID_DIR=str(work / 'profile-buildids'))
+    row = {'tool': name, 'argv': argv, 'started': {'wall': time.time(), 'monotonic': time.monotonic()}}
+    if sampling:
+        row['cpu_before'] = read_cpu(job['pid'])
+        require((job['pid'], row['cpu_before']['starttime_ticks'], row['cpu_before']['parent_pid']) == STATE['member_identity'], 'PROFILE_PID_CHANGED')
+    process = None
+    handles = {}
+    selector = selectors.DefaultSelector()
+    try:
+        process = subprocess.Popen(argv, cwd=work, env=environment, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        job['processes'].append(process)
+        for label, pipe in [('stdout', process.stdout), ('stderr', process.stderr)]:
+            handle = (work / f'profile-{name}.{label}').open('xb')
+            handles[pipe.fileno()] = [handle, 0]
+            selector.register(pipe, selectors.EVENT_READ)
+        until = min(time.monotonic() + seconds, job['until'])
+        stopped = False
+        while selector.get_map():
+            must_stop = time.monotonic() >= until or (sampling and job['stop'].is_set())
+            if must_stop and not stopped:
+                stopped = True
+                reap_profile(process)
+            for key, _ in selector.select(timeout=0.05):
+                chunk = os.read(key.fd, 8192)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                handle, used = handles[key.fd]
+                available = max(0, 128 * 1024 - used)
+                handle.write(chunk[:available])
+                handles[key.fd][1] += len(chunk)
+                require(len(chunk) <= available, 'PROFILE_TEXT_BOUND')
+            if process.poll() is not None and not selector.get_map():
+                break
+        process.wait(timeout=2)
+        row['exit_code'] = process.returncode
+        require(process.returncode in (0, -signal.SIGINT), 'PROFILE_TOOL_FAILED')
+        if not sampling:
+            require(not stopped, 'PROFILE_REPORT_TIMEOUT')
+    finally:
+        if process is not None:
+            reap_profile(process)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        selector.close()
+        for handle, _ in handles.values():
+            handle.close()
+        row['finished'] = {'wall': time.time(), 'monotonic': time.monotonic()}
+        if sampling:
+            row['cpu_after'] = read_cpu(job['pid'])
+            require(row['cpu_after']['starttime_ticks'] == job['starttime'], 'PROFILE_PID_CHANGED')
+        job['result']['tools'].append(row)
+    return row
+
+
+def profile_work(job):
+    try:
+        for tool in ('perf', 'strace'):
+            if job['stop'].is_set() or time.monotonic() >= job['until']:
+                break
+            if shutil.which(tool) is None:
+                require(tool != 'perf', 'PROFILE_PERF_UNAVAILABLE')
+                job['result']['tools'].append({'tool': tool, 'status': 'UNAVAILABLE'})
+                continue
+            profile_command(job, tool, profile_argv(tool, job['pid'], Path(job['cfg']['work_dir'])), 5)
+        work = Path(job['cfg']['work_dir'])
+        data = work / 'profile-perf.data'
+        require(data.is_file() and 0 < data.stat().st_size <= 16 * 1024 * 1024, 'PROFILE_PERF_DATA')
+        profile_command(job, 'report', [
+            'prlimit', '--core=0', '--cpu=5', '--fsize=131072', '--',
+            'perf', 'report', '-i', str(data), '--stdio', '--no-children', '--percent-limit=0.5', '--show-nr-samples',
+        ], 5, sampling=False)
+        report = (work / 'profile-report.stdout').read_text()
+        samples = re.search(r'^# Samples:\s+([0-9]+)\s+of event', report, re.MULTILINE)
+        require(samples is not None and int(samples[1]) > 0, 'PROFILE_NO_CONFIRMED_SAMPLES')
+        job['result']['sample_count'] = int(samples[1])
+        job['result']['lost_samples_status'] = 'NOT_INDEPENDENTLY_COUNTED'
+        job['result']['ok'] = True
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        job['result']['error'] = type(error).__name__ + ':' + str(error)
+    finally:
+        job['result']['finished'] = {'wall': time.time(), 'monotonic': time.monotonic()}
+
+
+def start_profile(cfg, pid):
+    require(STATE['profile'] is None, 'PROFILE_ALREADY_STARTED')
+    require(type(pid) is int and pid > 1, 'PROFILE_MEMBER_PID')
+    require(shutil.which('perf') and shutil.which('prlimit'), 'PROFILE_TOOLS_UNAVAILABLE')
+    require(cfg['deadline'] - time.time() >= 20, 'PROFILE_DEADLINE')
+    require(os.getpid() == 1, 'PROFILE_PRIVATE_PID_NAMESPACE')
+    cpu = read_cpu(pid)
+    require((pid, cpu['starttime_ticks'], cpu['parent_pid']) == STATE['member_identity'], 'PROFILE_MEMBER_IDENTITY')
+    job = {'cfg': cfg, 'pid': pid, 'starttime': cpu['starttime_ticks'], 'processes': [],
+           'stop': threading.Event(), 'until': time.monotonic() + 20,
+           'result': {'ok': False, 'pid': pid, 'starttime_ticks': cpu['starttime_ticks'],
+                      'started': {'wall': time.time(), 'monotonic': time.monotonic()}, 'tools': []}}
+    job['thread'] = threading.Thread(target=profile_work, args=(job,), daemon=True)
+    STATE['profile'] = job
+    job['thread'].start()
+    return {'ok': True, 'pid': pid, 'starttime_ticks': cpu['starttime_ticks']}
+
+
+def stop_profile():
+    job = STATE['profile']
+    if job is None:
+        return None
+    job['stop'].set()
+    job['thread'].join(timeout=12)
+    require(not job['thread'].is_alive(), 'PROFILE_THREAD_NOT_REAPED')
+    for process in job['processes']:
+        require(process.poll() is not None, 'PROFILE_PROCESS_NOT_REAPED')
+        while True:
+            try:
+                waited, _ = os.waitpid(-process.pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if waited == 0:
+                break
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            continue
+        raise ValueError('PROFILE_PROCESS_GROUP_REMAINS')
+    return job['result']
 
 
 def host_snapshot(cfg, name):
@@ -645,7 +821,21 @@ def cleanup_root(cfg, child, captures, queue):
         'table_deleted': False,
         'child_exited': False,
     }
-    if child is not None and child.poll() is None:
+    abort_namespace = False
+    try:
+        profile = stop_profile()
+        if profile is not None:
+            result['profile'] = profile
+            if not profile['ok']:
+                STATE['case_ok'] = False
+                abort_namespace = True
+                result['private_pid_namespace_abort'] = True
+    except (OSError, ValueError) as error:
+        STATE['case_ok'] = False
+        result['profile_error'] = str(error)
+        abort_namespace = True
+        result['private_pid_namespace_abort'] = True
+    if not abort_namespace and child is not None and child.poll() is None:
         try:
             child.stdin.write(
                 json.dumps({'ctl': 'stop', 'id': 'cleanup', 'case_id': cfg['case_id']})
@@ -698,7 +888,13 @@ def cleanup_root(cfg, child, captures, queue):
         result['host_snapshot_error'] = str(error)
         STATE['case_ok'] = False
     result['ok'] = STATE['case_ok'] and result['child_exited']
-    emit(result)
+    try:
+        emit(result)
+    finally:
+        if abort_namespace:
+            # Never release a numeric target PID while a delayed sampler could still attach.
+            require(os.getpid() == 1, 'PROFILE_PRIVATE_PID_NAMESPACE')
+            os._exit(2)
     return result
 
 
@@ -738,17 +934,22 @@ def agent(cfg, config_path):
                 if bounded is not None:
                     try:
                         row = json.loads(bounded)
-                        if isinstance(row, dict) and row.get('member_pid'):
-                            STATE['member_pid'] = int(row['member_pid'])
+                        if isinstance(row, dict) and row.get('event') == 'member_started':
+                            pin_member(row, child.pid, cfg['case_id'])
                         if isinstance(row, dict) and (
                             row.get('ok') is False
                             or row.get('event')
                             in ('owned_failed', 'helper_failed', 'output_bound')
                         ):
                             STATE['case_ok'] = False
-                    except (json.JSONDecodeError, ValueError):
+                    except json.JSONDecodeError:
                         pass
+                    except ValueError as error:
+                        STATE['case_ok'] = False
+                        emit_locked({'event': 'agent_failed', 'case_id': cfg['case_id'], 'reason': str(error)})
                     emit_locked(bounded)
+                    if not STATE['case_ok']:
+                        break
                 continue
             if line is None:
                 if source == 'child':
@@ -834,6 +1035,17 @@ def agent(cfg, config_path):
                         }
                     )
                     break
+            elif ctl in ('profile_start', 'profile_stop'):
+                event = 'profile_started' if ctl == 'profile_start' else 'profile_complete'
+                try:
+                    require(set(control) <= {'ctl', 'id', 'case_id'}, 'PROFILE_CONTROL_FIELDS')
+                    row = start_profile(cfg, STATE.get('member_pid')) if ctl == 'profile_start' else stop_profile()
+                    require(row is not None, 'PROFILE_NOT_STARTED')
+                    emit_locked(dict(row, event=event, case_id=cfg['case_id'], id=cid))
+                except (OSError, ValueError) as error:
+                    STATE['case_ok'] = False
+                    emit_locked({'event': event, 'case_id': cfg['case_id'], 'id': cid,
+                                 'ok': False, 'reason': str(error)})
             elif ctl == 'cpu':
                 pid = STATE.get('member_pid')
                 try:
@@ -952,9 +1164,13 @@ def owned(cfg, config_path):
     own.mkdir(mode=0o700, exist_ok=True)
     os.chmod(own, 0o700)
     stop_signal = threading.Event()
+    member_release = threading.Event()
+    controls = Queue(128)
+    threading.Thread(target=reader, args=(sys.stdin, controls, 'ctl'), daemon=True).start()
 
     def terminate(_signal, _frame):
         stop_signal.set()
+        member_release.set()
 
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
@@ -974,6 +1190,20 @@ def owned(cfg, config_path):
         if cleaned:
             return
         cleaned = True
+        if member is not None and not member_release.is_set():
+            # Reserve even a dead member's PID until the root has stopped every profiler.
+            emit_locked({'event': 'owned_failed', 'case_id': cfg['case_id'], 'reason': 'MEMBER_REAP_WAITING_FOR_ROOT'})
+            while not member_release.is_set():
+                try:
+                    _, line = controls.get(timeout=0.2)
+                except Empty:
+                    continue
+                if line is None:
+                    member_release.set()
+                else:
+                    control = parse_control(line, cfg['case_id'])
+                    if control['ctl'] == 'stop':
+                        member_release.set()
         pids = []
         for proc in helpers:
             pids.append(finish_process(proc))
@@ -1047,31 +1277,30 @@ def owned(cfg, config_path):
                     log.flush()
                 emit_locked(bounded)
 
-        member_reader = threading.Thread(target=tee, daemon=True)
-        member_reader.start()
-        controls = Queue(128)
-        threading.Thread(
-            target=reader, args=(sys.stdin, controls, 'ctl'), daemon=True
-        ).start()
+        cpu = read_cpu(member.pid)
         emit_locked(
             {
                 'event': 'member_started',
                 'case_id': cfg['case_id'],
                 'member_pid': member.pid,
+                'member_starttime_ticks': cpu['starttime_ticks'],
                 'keeper_pid': keeper.pid,
                 'keeper_inode': inode,
             }
         )
+        member_reader = threading.Thread(target=tee, daemon=True)
+        member_reader.start()
         stop = False
         while not stop and not stop_signal.is_set():
-            if member.poll() is not None:
+            exited = os.waitid(os.P_PID, member.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if exited is not None:
                 STATE['case_ok'] = False
                 emit_locked(
                     {
                         'event': 'owned_failed',
                         'case_id': cfg['case_id'],
                         'reason': 'MEMBER_EXITED',
-                        'code': member.returncode,
+                        'code': exited.si_status,
                     }
                 )
                 break
@@ -1090,6 +1319,7 @@ def owned(cfg, config_path):
             except Empty:
                 continue
             if line is None:
+                member_release.set()
                 break
             try:
                 control = parse_control(line, cfg['case_id'])
@@ -1242,6 +1472,7 @@ def owned(cfg, config_path):
                         member.stdin.write(json.dumps({'op': 'status'}) + '\n')
                         member.stdin.flush()
                 elif ctl == 'stop':
+                    member_release.set()
                     stop = True
                 else:
                     emit_locked(
@@ -1495,6 +1726,83 @@ def client(cfg, job):
 
 
 def self_test():
+    from unittest.mock import Mock, patch
+
+    child = Mock(returncode=None)
+    child.poll.return_value = None
+    saved_case, saved_stopping = STATE['case_ok'], STATE['stopping']
+    try:
+        with patch(__name__ + '.stop_profile', side_effect=ValueError('PROFILE_THREAD_NOT_REAPED')), patch(__name__ + '.stop_captures', return_value=[]), patch(__name__ + '.delete_own_table', return_value=True), patch(__name__ + '.host_snapshot', return_value='x'), patch.object(Path, 'read_text', return_value='{"sha256":"x"}'), patch(__name__ + '.emit'), patch.object(os, 'getpid', return_value=1), patch.object(os, '_exit', side_effect=RuntimeError('namespace terminated')) as terminate_namespace:
+            try:
+                cleanup_root({'case_id': 'test', 'work_dir': '/tmp/owned-profile-test'}, child, [], Queue())
+            except RuntimeError as error:
+                require(str(error) == 'namespace terminated', 'SELFTEST_NAMESPACE_ABORT')
+            else:
+                raise AssertionError('profile timeout returned without namespace abort')
+            require(not child.stdin.write.called and not child.terminate.called and not child.kill.called, 'SELFTEST_NO_EARLY_MEMBER_RELEASE')
+            require(terminate_namespace.call_args.args == (2,), 'SELFTEST_NAMESPACE_EXIT')
+    finally:
+        STATE['case_ok'], STATE['stopping'] = saved_case, saved_stopping
+
+    work = Path('/tmp/owned-profile-test')
+    saved_identity, saved_pid = STATE['member_identity'], STATE['member_pid']
+    try:
+        STATE['member_identity'] = None
+        with patch(__name__ + '.read_cpu', return_value={'parent_pid': 2, 'starttime_ticks': 100}):
+            pin_member({'case_id': 'c', 'member_pid': 42, 'member_starttime_ticks': 100}, 2, 'c')
+            require(STATE['member_identity'] == (42, 100, 2), 'SELFTEST_MEMBER_IDENTITY')
+            try:
+                pin_member({'case_id': 'c', 'member_pid': 43, 'member_starttime_ticks': 100}, 2, 'c')
+            except ValueError as error:
+                require(str(error) == 'MEMBER_IDENTITY_OVERWRITE', 'SELFTEST_IDENTITY_OVERWRITE')
+            else:
+                raise AssertionError('member identity overwritten')
+        with patch.object(shutil, 'which', return_value='/fixed/tool'), patch.object(os, 'getpid', return_value=1), patch(__name__ + '.read_cpu', return_value={'parent_pid': 2, 'starttime_ticks': 101}):
+            try:
+                start_profile({'deadline': time.time() + 60}, 42)
+            except ValueError as error:
+                require(str(error) == 'PROFILE_MEMBER_IDENTITY', 'SELFTEST_REUSED_PID')
+            else:
+                raise AssertionError('reused PID accepted')
+    finally:
+        STATE['member_identity'], STATE['member_pid'] = saved_identity, saved_pid
+    require('--call-graph' in profile_argv('perf', 42, work), 'SELFTEST_PROFILE_STACK')
+    require('fp' in profile_argv('perf', 42, work) and not any('dwarf' in x for x in profile_argv('perf', 42, work)), 'SELFTEST_NO_RAW_STACK')
+    require(profile_argv('strace', 42, work)[-2:] == ['-p', '42'], 'SELFTEST_PROFILE_PID')
+    for pid in (None, 0, 1, True, '42'):
+        try:
+            profile_argv('perf', pid, work)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('bad profile PID accepted')
+    with patch.object(shutil, 'which', return_value=None):
+        try:
+            start_profile({'deadline': time.time() + 60}, 42)
+        except ValueError as error:
+            require(str(error) == 'PROFILE_TOOLS_UNAVAILABLE', 'SELFTEST_PROFILE_MISSING_TOOL')
+        else:
+            raise AssertionError('missing profiler accepted')
+    process = Mock(pid=42)
+    process.poll.side_effect = [None, -signal.SIGKILL]
+    process.wait.side_effect = [subprocess.TimeoutExpired('profile', 2), -signal.SIGKILL]
+    with patch.object(os, 'killpg') as killpg:
+        reap_profile(process)
+        require(killpg.call_args_list[0].args == (42, signal.SIGINT) and killpg.call_args_list[1].args == (42, signal.SIGKILL) and process.wait.call_count == 2, 'SELFTEST_PROFILE_REAP')
+    saved = STATE['profile']
+    try:
+        STATE['profile'] = {'stop': Mock(), 'thread': Mock(), 'processes': [], 'result': {'ok': False}}
+        STATE['profile']['thread'].is_alive.return_value = False
+        require(stop_profile() == {'ok': False}, 'SELFTEST_PROFILE_FAILED_STOP')
+        require(STATE['profile']['stop'].set.called and STATE['profile']['thread'].join.called, 'SELFTEST_PROFILE_JOIN')
+        try:
+            start_profile({}, 42)
+        except ValueError as error:
+            require(str(error) == 'PROFILE_ALREADY_STARTED', 'SELFTEST_PROFILE_REENTRY')
+        else:
+            raise AssertionError('profile reentry accepted')
+    finally:
+        STATE['profile'] = saved
     forwarded = io.StringIO()
     with contextlib.redirect_stdout(forwarded):
         emit_locked('{"event":"member_ready"}')

@@ -30,6 +30,11 @@ LAUNCH = {
         '--external-client',
         False,
     ),
+    'external-client-0': ('scripts/m6-native-campus.py', 'client0-config.json', '--external-client', False),
+    'external-client-1': ('scripts/m6-native-campus.py', 'client1-config.json', '--external-client', False),
+    'external-client-2': ('scripts/m6-native-campus.py', 'client2-config.json', '--external-client', False),
+    'external-client-3': ('scripts/m6-native-campus.py', 'client3-config.json', '--external-client', False),
+    'exposure-limits': ('limits-client.py', 'limits-config.json', '--run', False),
 }
 if not stage.is_absolute() or role not in LAUNCH:
     raise RuntimeError('BAD_ANCHOR_LAUNCH_ARGUMENT')
@@ -53,6 +58,8 @@ try:
         '--physical-netns-fd',
         str(fd),
     ]
+    command.extend({'external-client-2': ['--await-revocation']}.get(role, []))
+    assert ('--await-revocation' in command) == (role == 'external-client-2')
     if owned_user_namespace:
         command = ['/usr/bin/unshare', '--user', '--map-root-user', '--', *command]
     os.set_inheritable(fd, True)

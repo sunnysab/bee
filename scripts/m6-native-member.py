@@ -16,6 +16,19 @@ SDK itself reports, and runs the existing bounded TCP backends. stdin carries on
 existing management API: no STUN hint, neighbour, path, label or Trust value is injected,
 and SSH is only how the role is deployed, never the signalling under test.
 
+`exposure_listen` and `guest_bind` are the only optional sockets.
+`exposure_listen` opens the SDK's own Exposure gate and records the one literal socket
+the operator declared; the tuple that is really listened on comes from the authorized
+lease and the permit. `guest_bind` is handed to the SDK verbatim as its own Guest bind.
+Neither may be a wildcard or a hostname, and each must name the IP of a `bind` entry
+this config already declares, so a same-device IPv6 socket is listed there explicitly.
+The harness checks only that shape: it never binds either socket and never issues or
+renews a permit. The Exposure and Guest operations relayed here are the ones already in
+the shared whitelist; this file adds no operation, no argument and no bypass of the SDK
+parser or the Native permit. Both owned backends (`backend`/`backend6`) already run
+inside the keeper namespace, so the Guest leaf's dual-stack mapping reuses this harness
+instead of adding another network implementation.
+
 Reuse, not replacement: anchor validation, `path_field`/`hex32_field`/`address_field`/
 `count_field`, `chosen_anchor`, `require_user_namespace`, `anchor_netns`, `prepare`,
 `LineReader`, `run_commands`, `relay`, `forwardable`, `harness_status`,
@@ -50,8 +63,10 @@ base = driver.base
 require = driver.require
 
 # The only physical device names this harness will name. A loopback, an overlay such as
-# tailscale0, or any other interface is refused before a namespace is opened.
-DEVICES = ('eno1', 'enp6s0', 'wlp5s0', 'enp61s0f0np0')
+# tailscale0, or any other interface is refused before a namespace is opened. `ens18` is
+# the home hub used as a bootstrap and authenticated Mesh Relay; the
+# inherited physical anchor and the Native permit still validate the device themselves.
+DEVICES = ('eno1', 'enp6s0', 'wlp5s0', 'enp61s0f0np0', 'ens18')
 # The three-network plan owns these ports; a static bind may never reuse one.
 BLOCKED_PORT = 47818
 MAX_BIND = 2
@@ -91,6 +106,8 @@ MEMBER_KEYS = {
     'duration_seconds',
     'bootstraps',
     'tcp',
+    'exposure_listen',
+    'guest_bind',
 }
 MEMBER_REQUIRED = (
     'binary',
@@ -129,6 +146,32 @@ def bind_field(value):
         require(not address.is_unspecified, 'BIND_WILDCARD')
         require(0 < port <= 65535 and port != BLOCKED_PORT, 'BIND_PORT')
     return list(value)
+
+
+def listen_field(value, name, binds, taken):
+    """One exact literal listen socket whose IP the same config already binds.
+
+    Shape only: the `bind` list is the harness's own statement of this device's
+    addresses, so a cross-device tuple is refused here without this script ever opening
+    it. Whether the SDK may really listen there is decided by its parser and the Native
+    permit, and a Guest or Exposure lease may still narrow the declared tuple to nothing.
+    Returns the parsed tuple, which the caller records for the next conflict check; the
+    literal itself is passed through unchanged.
+    """
+    address, port = socket_address(value, name)
+    code = name.upper()
+    require(not address.is_unspecified, code + '_WILDCARD')
+    require(0 < port <= 65535 and port != BLOCKED_PORT, code + '_PORT')
+    require(
+        address in {bound for bound, _ in binds},
+        code + '_BIND_ADDRESS_REQUIRED',
+    )
+    require(
+        (address, port) not in binds
+        and all((address, port) != other for other in taken),
+        code + '_CONFLICT',
+    )
+    return address, port
 
 
 def endpoint_field(value, name):
@@ -193,8 +236,10 @@ def member_config(value):
     runtime_root = driver.path_field(value['runtime_root'], 'runtime_root')
     state_dir = driver.path_field(value['state_dir'], 'state_dir')
     require(state_dir.parent == runtime_root, 'STATE_OUTSIDE_RUNTIME_ROOT')
+    bind = bind_field(value['bind'])
+    parsed_binds = [socket_address(entry, 'bind') for entry in bind]
     tcp = value.get('tcp')
-    return {
+    config = {
         'binary': driver.path_field(value['binary'], 'binary'),
         'permit': driver.path_field(value['permit'], 'permit'),
         'identity_file': driver.path_field(value['identity_file'], 'identity_file'),
@@ -202,7 +247,7 @@ def member_config(value):
         'roots': [driver.hex32_field(root, 'roots') for root in roots],
         'runtime_root': runtime_root,
         'state_dir': state_dir,
-        'bind': bind_field(value['bind']),
+        'bind': bind,
         'device': value['device'],
         'duration_seconds': driver.count_field(
             value.get('duration_seconds', DEFAULT_DURATION),
@@ -213,6 +258,20 @@ def member_config(value):
         'bootstraps': bootstrap_field(value['bootstraps']),
         'tcp': None if tcp is None else tcp_field(tcp),
     }
+    # The two optional sockets are validated after every pre-existing field, so an
+    # already invalid config keeps its original refusal code.
+    taken = []
+    for name in ('exposure_listen', 'guest_bind'):
+        listen = value.get(name)
+        # A present-but-null socket is refused, not read as the absent field.
+        require(
+            listen is not None or name not in value,
+            name.upper() + '_LITERAL_REQUIRED',
+        )
+        config[name] = listen
+        if listen is not None:
+            taken.append(listen_field(listen, name, parsed_binds, taken))
+    return config
 
 
 def physical_record(config):
@@ -261,7 +320,7 @@ def native_ready(row, keeper):
 
 
 def member_json(config, keeper, duration):
-    """The unchanged SDK `member-native` config; the keeper facts are ours."""
+    """The SDK `member-native` config; keeper facts and the Exposure gate are ours."""
     require(
         config['duration_seconds'] < duration <= MAX_SDK_DURATION,
         'RUNTIME_DURATION',
@@ -277,9 +336,14 @@ def member_json(config, keeper, duration):
         'business_inode': keeper['inode'],
         'initialize': True,
         'duration_seconds': duration,
-        'exposure_enabled': False,
+        # The SDK's own Exposure gate opens only for a declared listen socket; absent,
+        # the previous closed gate is unchanged.
+        'exposure_enabled': config['exposure_listen'] is not None,
         'bootstraps': config['bootstraps'],
     }
+    if config['guest_bind'] is not None:
+        # The SDK parses, binds and authorizes its own Guest socket; we open nothing.
+        sdk['guest_bind'] = config['guest_bind']
     if config['tcp'] is not None:
         sdk['tcp'] = config['tcp']
     return sdk
@@ -358,6 +422,10 @@ def coordinate(config_path, anchor_fd=None):
         'bind': config['bind'],
         'bootstraps': len(config['bootstraps']),
         'tcp_configured': config['tcp'] is not None,
+        # Derived, never caller-supplied: the gate opens exactly for a declared socket.
+        'exposure_enabled': config['exposure_listen'] is not None,
+        'exposure_listen': config['exposure_listen'],
+        'guest_bind': config['guest_bind'],
         'runtime_root': str(config['runtime_root']),
         'state_dir': str(config['state_dir']),
         'keeper': None,
@@ -365,6 +433,8 @@ def coordinate(config_path, anchor_fd=None):
         'backend': None,
         'backend6': None,
         'member_command_errors': [],
+        'guest_transfers': [],
+        'transfer_errors': [],
         'cleanup': [],
     }
     actors = []
@@ -448,6 +518,9 @@ def coordinate(config_path, anchor_fd=None):
                 'backend6': report['backend6'],
                 'bootstraps': len(config['bootstraps']),
                 'tcp_configured': config['tcp'] is not None,
+                'exposure_enabled': report['exposure_enabled'],
+                'exposure_listen': config['exposure_listen'],
+                'guest_bind': config['guest_bind'],
                 'uid_map': Path('/proc/self/uid_map').read_text().split(),
                 'physical': {
                     'anchor_fd': resolved,
@@ -487,6 +560,11 @@ def coordinate(config_path, anchor_fd=None):
             operation = command.get('op')
             if operation == 'stop':
                 return 'stop'
+            if operation == 'guest_transfer':
+                if config['guest_bind'] is None:
+                    driver.emit({'event': 'member_harness_error', 'reason': 'GUEST_DISABLED'})
+                    return None
+                return driver.transfer(member, info, command, report, deadline)
             # `status` is the SDK's own status read and stays local; `member_status` is the
             # same command with its op renamed, so the SDK only ever receives `status`.
             # Every other op is the existing strict whitelist or refused locally: no shell,
@@ -537,7 +615,7 @@ def coordinate(config_path, anchor_fd=None):
         ) = driver.run_commands(reader, deadline, handler, check)
         # This harness never claims authentication or a business PASS of its own.
         report['status'] = driver.harness_status(
-            report['member_command_errors'], report['forwarded_commands']
+            report['member_command_errors'] + report['transfer_errors'], report['forwarded_commands']
         )
     except KeyboardInterrupt as error:
         report['status'] = 'FAIL_INTERRUPTED'
@@ -562,9 +640,14 @@ def coordinate(config_path, anchor_fd=None):
             'received_lines': report.get('received_lines'),
             'forwarded_commands': report.get('forwarded_commands'),
             'member_command_errors': report.get('member_command_errors'),
+            'guest_transfers': report.get('guest_transfers'),
+            'transfer_errors': report.get('transfer_errors'),
             'member_ready': report.get('member_ready'),
             'bootstraps': report['bootstraps'],
             'tcp_configured': report['tcp_configured'],
+            'exposure_enabled': report['exposure_enabled'],
+            'exposure_listen': report['exposure_listen'],
+            'guest_bind': report['guest_bind'],
             'physical_netns_fd_closed': report['physical_netns_fd_closed'],
             'authenticated': False,
         }
@@ -594,6 +677,8 @@ def self_test():
     ]
     assert config['tcp'] is None and config['duration_seconds'] == DEFAULT_DURATION
     assert config['device'] == DEVICES[3]
+    assert config['exposure_listen'] is None and config['guest_bind'] is None
+    assert MAX_DURATION == 90 and WORK_BOUND == base.DEADLINE == 180
     assert MAX_DURATION + RUNTIME_TAIL <= base.DEADLINE
     assert MAX_DURATION + RUNTIME_TAIL <= MAX_SDK_DURATION
 
@@ -634,7 +719,56 @@ def self_test():
     }
     without_tcp = member_json(config, {'pid': 4242, 'inode': 77}, 90)
     assert 'tcp' not in without_tcp and 'guest_bind' not in without_tcp
+    assert without_tcp['exposure_enabled'] is False
     assert without_tcp['duration_seconds'] == 90
+
+    # The work hub is now a permitted physical device; the anchor and the Native permit
+    # still decide independently whether that device is really usable.
+    assert 'ens18' in DEVICES
+    assert member_config({**canonical, 'device': 'ens18'})['device'] == 'ens18'
+
+    # The two optional sockets are exact literals on an IP that `bind` already names.
+    # The Exposure socket may be the device's own IPv6 address, but only when that IP is
+    # itself one of the configured binds; the Guest socket is handed to the SDK verbatim.
+    optional = member_config(
+        {
+            **canonical,
+            'bind': ['192.168.1.133:47821', '[240e:390:a84:2d20::3]:47821'],
+            'exposure_listen': '[240e:390:a84:2d20::3]:47822',
+            'guest_bind': '192.168.1.133:47823',
+        }
+    )
+    assert optional['exposure_listen'] == '[240e:390:a84:2d20::3]:47822'
+    assert optional['guest_bind'] == '192.168.1.133:47823'
+    optional_sdk = member_json(optional, {'pid': 4242, 'inode': 77}, 90)
+    assert optional_sdk['exposure_enabled'] is True
+    assert optional_sdk['guest_bind'] == '192.168.1.133:47823'
+    # A declared Exposure socket alone opens the same SDK gate and still leaves Guest
+    # closed.
+    exposure_only = member_json(
+        member_config({**canonical, 'exposure_listen': '172.29.64.98:47822'}),
+        {'pid': 4242, 'inode': 77},
+        90,
+    )
+    assert exposure_only['exposure_enabled'] is True
+    assert 'guest_bind' not in exposure_only
+    # A Guest bind on its own is passed through and leaves the Exposure gate closed.
+    guest_only = member_config({**canonical, 'guest_bind': '172.29.64.98:47823'})
+    assert guest_only['exposure_listen'] is None
+    assert guest_only['guest_bind'] == '172.29.64.98:47823'
+    guest_only_sdk = member_json(guest_only, {'pid': 4242, 'inode': 77}, 90)
+    assert guest_only_sdk['exposure_enabled'] is False
+    # Two different literal sockets on one device are accepted; the same tuple twice is
+    # not.
+    shared_ports = member_config(
+        {
+            **canonical,
+            'exposure_listen': '172.29.64.98:47822',
+            'guest_bind': '172.29.64.98:47823',
+        }
+    )
+    assert shared_ports['exposure_listen'] == '172.29.64.98:47822'
+    assert shared_ports['guest_bind'] == '172.29.64.98:47823'
     for bad in (DEFAULT_DURATION, MAX_SDK_DURATION + 1):
         try:
             member_json(config, {'pid': 4242, 'inode': 77}, bad)
@@ -653,7 +787,6 @@ def self_test():
         # The anchor is a CLI/inherited fd only; a config key would be a second source.
         {'physical_netns_fd': 9},
         {'exposure_enabled': True},
-        {'guest_bind': '172.29.64.98:47823'},
         {'scope': 'native'},
         {'binary': 'opt/mesh-lab'},
         {'permit': '/'},
@@ -697,6 +830,33 @@ def self_test():
         {'tcp': {'listen': [], 'dial': [], 'extra': []}},
         {'tcp': {'listen': [1], 'dial': []}},
         {'tcp': {'listen': ['172.29.64.98:47811'] * 5, 'dial': []}},
+        # The optional sockets stay exact literals on an already bound IP;
+        # `exposure_enabled` itself is never a caller key.
+        {'exposure_listen': ''},
+        {'exposure_listen': None},
+        {'guest_bind': None},
+        {'exposure_listen': '', 'exposure_enabled': True},
+        {'exposure_listen': '0.0.0.0:47822'},
+        {'exposure_listen': '[::]:47822'},
+        {'exposure_listen': 'campus.example:47822'},
+        {'exposure_listen': '172.29.64.99:47822'},
+        {'exposure_listen': '172.29.64.98:0'},
+        {'exposure_listen': '172.29.64.98:65536'},
+        {'exposure_listen': '172.29.64.98:47818'},
+        {'exposure_listen': '172.29.64.98'},
+        {'exposure_listen': '172.29.64.98:47821'},
+        {'exposure_listen': '172.29.64.98: 47822'},
+        {'exposure_listen': '172.29.64.98:47822 '},
+        {'exposure_listen': '[240e:390:a84:2d20::3]:47822'},
+        {'exposure_listen': ['172.29.64.98:47822']},
+        {'guest_bind': '[240e:390:a84:2d20::3]:47823'},
+        {'guest_bind': ''},
+        {'guest_bind': '[::]:47823'},
+        {'guest_bind': 'member.example:47823'},
+        {'guest_bind': '172.29.64.97:47823'},
+        {'guest_bind': '172.29.64.98:47821'},
+        {'guest_bind': '172.29.64.98:47823:1'},
+        {'exposure_listen': '172.29.64.98:47822', 'guest_bind': '172.29.64.98:47822'},
     ):
         try:
             member_config({**canonical, **change})
@@ -778,6 +938,17 @@ def self_test():
     ]
     # The SDK's own admin whitelist is reused, not re-declared here.
     assert driver.forwardable({'op': 'member_status'}) == 'status'
+    # The existing Exposure and Guest operations are already forwarded; the two optional
+    # sockets add neither a new operation nor a new argument.
+    for operation, event in (
+        ('exposure_lease', 'exposure_lease'),
+        ('expose', 'exposed'),
+        ('exposure_status', 'exposure_status'),
+        ('stop_exposure', 'exposure_stopped'),
+        ('guest_status', 'guest_host_status'),
+        ('guest_grant', 'guest_grant'),
+    ):
+        assert driver.forwardable({'op': operation}) == event
     for bad in ({'op': 'rm -rf /'}, {'op': 1}, [], 'status'):
         try:
             driver.forwardable(bad)
@@ -798,6 +969,24 @@ def self_test():
         ),
         'RUNTIME_ASSERT_CAN_BE_OPTIMIZED_AWAY',
     )
+    # The real nested handler delegates only an explicitly enabled Guest local flow.
+    from types import SimpleNamespace
+    tree = ast.parse(Path(__file__).read_text())
+    handler = next(node for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef) and node.name == 'handler')
+    calls, emitted = [], []
+    fake_driver = SimpleNamespace(transfer=lambda *args: calls.append(args),
+                                  emit=lambda row: emitted.append(row))
+    values = {'json': json, 'driver': fake_driver, 'config': {'guest_bind': None},
+              'member': object(), 'info': {'pid': 123}, 'report': {}, 'deadline': 99}
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), '<handler-self-test>', 'exec'), values)
+    transfer_command = {'op': 'guest_transfer', 'ipv6': True, 'bytes': 65536}
+    values['handler'](json.dumps(transfer_command))
+    assert not calls and emitted[-1]['reason'] == 'GUEST_DISABLED'
+    values['config']['guest_bind'] = '[::1]:47823'
+    values['handler'](json.dumps(transfer_command))
+    assert len(calls) == 1 and calls[0] == (values['member'], values['info'],
+                                          transfer_command, values['report'], 99)
     print('SELF_TEST PASS')
 
 

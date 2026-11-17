@@ -20,6 +20,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+TARGET = ROOT / 'target/m7-local'
+TOOLS = (
+    'scripts/m7-native.py',
+    'scripts/m7-native-remote.py',
+    'scripts/m7-native-capture.py',
+)
 DEVICE = 'enp61s0f0np0'
 HOSTS = {'a': 'root@100.111.170.110', 'b': 'root@100.125.228.11'}
 IP4 = {'a': '219.218.158.30', 'b': '219.218.158.31'}
@@ -63,13 +69,8 @@ def endpoint(ip, port):
 def ssh(side, command):
     if side == 'b':
         return [
-            'ssh',
-            *SSH_OPTIONS,
-            '-oHostKeyAlias=100.125.228.11',
-            '-J',
-            HOSTS['a'],
-            'root@219.218.158.31',
-            command,
+            'ssh', *SSH_OPTIONS, '-oHostKeyAlias=100.125.228.11',
+            '-J', HOSTS['a'], 'root@219.218.158.31', command,
         ]
     return ['ssh', *SSH_OPTIONS, HOSTS[side], command]
 
@@ -85,30 +86,53 @@ def checked(argv, timeout=60, **kwargs):
     return done.stdout
 
 
+def input_paths(root):
+    files = {root / 'Cargo.toml', root / 'Cargo.lock', *(root / name for name in TOOLS)}
+    for name in ('apps/mesh-lab', 'crates', 'vendor'):
+        require(not (root / name).is_symlink(), 'SOURCE_DIRECTORY_SYMLINK')
+        for parent, directories, names in os.walk(root / name, followlinks=False):
+            directories[:] = [d for d in directories if d not in ('target', '.git', '.tmp', '__pycache__')]
+            require(not any((Path(parent) / d).is_symlink() for d in directories), 'SOURCE_DIRECTORY_SYMLINK')
+            for filename in names:
+                if filename.endswith(('.rs', '.toml', '.lock')):
+                    path = Path(parent) / filename
+                    require(not path.is_symlink(), 'SOURCE_FILE_SYMLINK')
+                    files.add(path)
+    return sorted(files)
+
+
 def inputs():
-    files = checked(
-        ['git', 'ls-files', 'Cargo.toml', 'Cargo.lock', 'apps/mesh-lab', 'crates'],
-        text=True,
-    ).splitlines()
-    entries = {
-        name: sha((ROOT / name).read_bytes())
-        for name in sorted(files)
-        if name.endswith(('.rs', '.toml', '.lock'))
-    }
+    entries = {str(path.relative_to(ROOT)): sha(path.read_bytes()) for path in input_paths(ROOT)}
     require(bool(entries), 'EMPTY_SOURCE')
     return entries, sha(
         json.dumps(entries, sort_keys=True, separators=(',', ':')).encode()
     )
 
 
-def prepare(output, purpose):
+def build_environment(profile=False):
+    environment = {key: os.environ[key] for key in ('HOME', 'PATH') if key in os.environ}
+    environment.update(
+        CARGO_TARGET_DIR=str(TARGET),
+        CARGO_BUILD_JOBS='2',
+        TMPDIR=str(ROOT / '.tmp'),
+        TMP=str(ROOT / '.tmp'),
+        TEMP=str(ROOT / '.tmp'),
+        LANG='C',
+        LC_ALL='C',
+        RUSTC_WRAPPER='',
+        RUSTC_WORKSPACE_WRAPPER='',
+        RUSTFLAGS='',
+        CARGO_ENCODED_RUSTFLAGS='-C\x1fforce-frame-pointers=yes' if profile else '',
+    )
+    return environment
+
+
+def prepare(output, purpose, profile=False):
     staging = output / 'staging'
     staging.mkdir(mode=0o700)
     fixture = staging / 'fixture'
     entries, source = inputs()
-    generator_environment = {
-        key: os.environ[key] for key in ('HOME', 'PATH') if key in os.environ
-    }
+    generator_environment = build_environment()
     generator_build = subprocess.run(
         ['cargo', 'build', '--release', '-p', 'mesh-lab', '--offline', '--locked'],
         cwd=ROOT,
@@ -120,7 +144,7 @@ def prepare(output, purpose):
     (output / 'fixture-generator-build.stdout').write_bytes(generator_build.stdout)
     (output / 'fixture-generator-build.stderr').write_bytes(generator_build.stderr)
     require(generator_build.returncode == 0, 'FIXTURE_GENERATOR_BUILD_FAILED')
-    generator = ROOT / 'target/release/mesh-lab'
+    generator = TARGET / 'release/mesh-lab'
     generator_hash = sha(generator.read_bytes())
     checked([str(generator), 'fixture', str(fixture), '2'])
     public = json.loads((fixture / 'public.json').read_text())
@@ -205,20 +229,8 @@ def prepare(output, purpose):
         },
     )
     os.chmod(output / 'authorization.json', 0o600)
-    target = ROOT / 'target-m7-native'
-    (target / 'tmp').mkdir(parents=True, exist_ok=True)
-    environment = {
-        key: os.environ[key] for key in ('HOME', 'PATH') if key in os.environ
-    }
+    environment = build_environment(profile)
     environment.update(
-        CARGO_TARGET_DIR=str(target),
-        TMPDIR=str(target / 'tmp'),
-        LANG='C',
-        LC_ALL='C',
-        RUSTC_WRAPPER='',
-        RUSTC_WORKSPACE_WRAPPER='',
-        RUSTFLAGS='',
-        CARGO_ENCODED_RUSTFLAGS='',
         MESH_NATIVE_SOURCE_SHA256=source,
         MESH_NATIVE_REVIEW_SHA256=review,
         MESH_NATIVE_AUTHORIZATION_SHA256=authorization,
@@ -236,7 +248,7 @@ def prepare(output, purpose):
     (output / 'build.stdout').write_bytes(built.stdout)
     (output / 'build.stderr').write_bytes(built.stderr)
     require(built.returncode == 0, 'NATIVE_BUILD_FAILED')
-    binary = target / 'release/mesh-lab'
+    binary = TARGET / 'release/mesh-lab'
     require(inputs() == (entries, source), 'SOURCE_CHANGED_DURING_BUILD')
     for side, subject in subjects.items():
         permit = dict(subject)
@@ -264,14 +276,10 @@ def prepare(output, purpose):
             'review_sha256': review,
             'authorization_sha256': authorization,
             'head': checked(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-            'tools': {
-                name: sha((ROOT / name).read_bytes())
-                for name in (
-                    'scripts/m7-native.py',
-                    'scripts/m7-native-remote.py',
-                    'scripts/m7-native-capture.py',
-                )
-            },
+            'tools': {name: sha((ROOT / name).read_bytes()) for name in TOOLS},
+            'input_scope': 'workspace/vendor Rust and Cargo inputs plus fixed Native harnesses',
+            'profile_diagnostic_only': profile,
+            'encoded_rustflags': environment['CARGO_ENCODED_RUSTFLAGS'],
             'build_argv': command,
             'expires_at': expires,
         },
@@ -285,6 +293,7 @@ def prepare(output, purpose):
         'remote': remote,
         'expires': expires,
         'run_id': run_id,
+        'profile': profile,
     }
 
 
@@ -735,7 +744,7 @@ def collect(plan, side, case, folder):
 
 
 def cleanup_deployment(plan, sides, output):
-    rows = {}
+    rows, errors = {}, {}
     for side in sides:
         remote = plan['remote']
         code = (
@@ -753,19 +762,27 @@ def cleanup_deployment(plan, sides, output):
                 '(p/"identity.id").unlink(missing_ok=True); '
                 'print("EVIDENCE_RETAINED_PRIVATE_ID_REMOVED")'
             )
-        rows[side] = checked(
-            ssh(side, 'python3 -c ' + shlex.quote(code) + ' ' + remote), text=True
-        ).strip()
-    if plan['staging'].exists():
-        shutil.rmtree(plan['staging'])
+        try:
+            rows[side] = checked(
+                ssh(side, 'python3 -c ' + shlex.quote(code) + ' ' + remote), text=True
+            ).strip()
+        except (OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            errors[side] = type(error).__name__ + ':' + str(error)
+    try:
+        if plan['staging'].exists():
+            shutil.rmtree(plan['staging'])
+    except OSError as error:
+        errors['local_staging'] = type(error).__name__ + ':' + str(error)
     write(
         output / 'deployment-cleanup.json',
         {
             'remote_removed': rows,
+            'errors': errors,
             'evidence_retained_sides': sorted(plan['retain_evidence']),
             'local_private_staging_removed': not plan['staging'].exists(),
         },
     )
+    require(not errors, 'DEPLOYMENT_CLEANUP_FAILED:' + json.dumps(errors, sort_keys=True))
 
 
 def connection_kind(status, port):
@@ -1042,7 +1059,8 @@ def run_case(
         if recovery is not None:
             result['rounds'] = recover(agents, ready, folder, recovery)
         else:
-            agents['a'].send(
+            bulk_deadline = time.monotonic() + 100
+            marker = agents['a'].send(
                 'client',
                 job_id=case,
                 source_port=20000,
@@ -1050,11 +1068,33 @@ def run_case(
                 pace_bps=0,
                 family=4,
             )
+            if plan['profile']:
+                result['bulk_started'] = agents['a'].wait(
+                    'bulk_started', after=marker,
+                    timeout=max(0, min(15, bulk_deadline - time.monotonic())),
+                    predicate=lambda row: row.get('job_id') == case,
+                )
+                positions = {side: agent.send('profile_start') for side, agent in agents.items()}
+                for side, agent in agents.items():
+                    started = agent.wait(
+                        'profile_started', after=positions[side],
+                        timeout=max(0, min(10, bulk_deadline - time.monotonic())),
+                    )
+                    require(started.get('ok'), 'PROFILE_START_FAILED:' + side)
             result['client'] = agents['a'].wait(
-                'bulk_complete',
-                timeout=100,
+                'bulk_complete', after=marker,
+                timeout=max(0, bulk_deadline - time.monotonic()),
                 predicate=lambda row: row.get('job_id') == case,
             )
+            if plan['profile']:
+                for agent in agents.values():
+                    agent.send('profile_stop')
+                result['profiles'] = {
+                    side: agent.wait('profile_complete', timeout=15)
+                    for side, agent in agents.items()
+                }
+                require(all(row.get('ok') for row in result['profiles'].values()), 'PROFILE_FAILED')
+                result['profile_diagnostic_only'] = True
         if tcp:
             result['extra_ipv6_business'] = {}
             for side, agent in agents.items():
@@ -1127,6 +1167,44 @@ def run_case(
 
 
 def self_test():
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory(dir=ROOT / '.tmp', prefix='m7-cleanup-') as temporary:
+        out = Path(temporary)
+        staging = out / 'staging'
+        staging.mkdir()
+        plan = {'remote': '/tmp/bee-m7-' + 'a' * 16, 'retain_evidence': set(), 'staging': staging}
+        with patch(__name__ + '.checked', side_effect=[RuntimeError('first side failed'), 'True\n']) as command:
+            try:
+                cleanup_deployment(plan, ('a', 'b'), out)
+            except RuntimeError as error:
+                require(str(error).startswith('DEPLOYMENT_CLEANUP_FAILED:'), 'CLEANUP_FAILURE_REASON')
+            else:
+                raise AssertionError('failed cleanup accepted')
+            require(command.call_count == 2 and not staging.exists(), 'CLEANUP_SKIPPED_OTHER_SIDE')
+            report = json.loads((out / 'deployment-cleanup.json').read_text())
+            require('a' in report['errors'] and report['remote_removed']['b'] == 'True', 'CLEANUP_EVIDENCE')
+    with tempfile.TemporaryDirectory(dir=ROOT / '.tmp', prefix='m7-source-') as temporary:
+        root = Path(temporary)
+        source = root / 'apps/mesh-lab/src/new-module.rs'
+        source.parent.mkdir(parents=True)
+        source.write_text('pub fn untracked() {}\n')
+        require(source in input_paths(root), 'UNTRACKED_SOURCE_OMITTED')
+        source.unlink()
+        source.symlink_to(root / 'outside.rs')
+        try:
+            input_paths(root)
+        except RuntimeError as error:
+            require(str(error) == 'SOURCE_FILE_SYMLINK', 'SOURCE_SYMLINK_REASON')
+        else:
+            raise AssertionError('source symlink accepted')
+    for profile in (False, True):
+        environment = build_environment(profile)
+        require(all(environment[key] == str(ROOT / '.tmp') for key in ('TMPDIR', 'TMP', 'TEMP')), 'TMP_ROOT')
+        require(environment['CARGO_TARGET_DIR'] == str(TARGET), 'TARGET_ROOT')
+        require(bool(environment['CARGO_ENCODED_RUSTFLAGS']) == profile, 'PROFILE_FRAME_POINTERS')
+        if profile:
+            require(environment['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') == ['-C', 'force-frame-pointers=yes'], 'PROFILE_FLAGS')
     require(endpoint(IP6['a'], 48170) == '[' + IP6['a'] + ']:48170', 'IPV6_FORMAT')
     require(endpoint(IP4['b'], 48171) == '219.218.158.31:48171', 'IPV4_FORMAT')
     require(len(set(UDP.values()) | set(TCP.values())) == 4, 'DISTINCT_PORTS')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded physical same-campus native Guest coordinator; never three-network acceptance.
+"""Bounded physical native Guest coordinator; never three-network acceptance.
 
 One role and one pure `--self-test`; no role argument is silently defaulted:
 
@@ -14,9 +14,18 @@ One role and one pure `--self-test`; no role argument is silently defaulted:
   sysctl is touched; the Guest's own `m6guest0` TUN is created by the unchanged SDK
   `guest-native` role inside the same owned namespace.
 
-  `guest_coordinator_ready` reports the keeper, the already-closed physical anchor and
-  the backend window. It is readiness only: this harness never claims Guest
-  authentication or a business PASS, and only the parent may decide the component
+  The physical pair comes from exactly one of two fixed scopes, never from a caller
+  argument. Omitting `physical_scope` keeps the original same-campus pair: the external
+  host opens both carriers to the campus Guest relay port. `physical_scope=home-ipv6`
+  runs the Guest on the campus host and opens both carriers from the campus global IPv6
+  to the home hub's global IPv6, because the campus firewall refuses inbound carriers;
+  that is why every carrier is opened by the Guest in both scopes. Neither scope widens
+  the device, addresses, ports or directions, and neither changes a router, firewall,
+  route or default.
+
+  `guest_coordinator_ready` reports the keeper, the already-closed physical anchor, the
+  selected scope and the backend window. It is readiness only: this harness never claims
+  Guest authentication or a business PASS, and only the parent may decide the component
   outcome from the real SDK events, the application digests/FINs and the cleanup receipt.
 
 Reuse, not replacement: the anchor validation, bounded `LineReader`/`run_commands`,
@@ -46,15 +55,51 @@ _spec.loader.exec_module(driver)
 base = driver.base
 require = driver.require
 
-# Frozen physical scope, identical to the reused Member component.
+# Frozen physical scopes. The default stays the same-campus pair: the Guest's two
+# carriers start on the external host and every one of them ends on the campus host's
+# single Guest relay port. The cross-network scope runs the Guest on the campus host and
+# has it open both carriers to the home hub's global IPv6, because the campus firewall
+# refuses inbound carriers; no router, firewall or route is changed for either scope.
 DEVICE = driver.DEVICE
 EXTERNAL = driver.EXTERNAL
 EXTERNAL_IP = EXTERNAL
-# Only the same-campus pair is accepted: the Guest's two carriers start on the external
-# host and every one of them ends on the campus host's single Guest relay port.
 PEER = driver.GUEST_BIND
 SOURCE_FORWARD = EXTERNAL + ':47822'
 SOURCE_REVERSE = EXTERNAL + ':47824'
+# `LOCAL_ADDRESS` is the address this role's own physical device must actually have;
+# `HOME_PEER` is the peer both carriers are opened to, never a listener we open.
+LOCAL_ADDRESS = driver.CAMPUS_IPV6
+HOME_PEER = '[' + driver.HOME_IPV6 + ']:47823'
+HOME_SOURCE_FORWARD = '[' + LOCAL_ADDRESS + ']:47822'
+HOME_SOURCE_REVERSE = '[' + LOCAL_ADDRESS + ']:47824'
+SCOPE_CAMPUS = 'campus'
+SCOPE_HOME_IPV6 = 'home-ipv6'
+DEFAULT_SCOPE = SCOPE_CAMPUS
+# Each scope fixes its device, the one address that must be on that device, the single peer
+# and the two carrier sources in capability order. The Guest still opens every carrier
+# itself, and no scope accepts an arbitrary target.
+SCOPES = {
+    SCOPE_CAMPUS: {
+        'name': SCOPE_CAMPUS,
+        'device': DEVICE,
+        'address': EXTERNAL_IP,
+        'missing': 'EXTERNAL_ADDRESS_NOT_ON_DEVICE',
+        'peer': PEER,
+        'sources': (SOURCE_FORWARD, SOURCE_REVERSE),
+        'report': 'physical same-campus native Guest component, '
+        'not three-network A11-A15 acceptance',
+    },
+    SCOPE_HOME_IPV6: {
+        'name': SCOPE_HOME_IPV6,
+        'device': DEVICE,
+        'address': LOCAL_ADDRESS,
+        'missing': 'CAMPUS_IPV6_NOT_ON_DEVICE',
+        'peer': HOME_PEER,
+        'sources': (HOME_SOURCE_FORWARD, HOME_SOURCE_REVERSE),
+        'report': 'physical cross-network IPv6 native Guest component, '
+        'not three-network A11-A15 acceptance',
+    },
+}
 # `m6-guest.py` owns the local service id and the owned-leaf guards; this coordinator
 # never re-derives them. `guest-backend` there accepts only 127.0.0.1:8443.
 LOCAL = '73' * 16
@@ -62,7 +107,7 @@ BACKEND_IP = '127.0.0.1'
 BACKEND_PORT = 8443
 GUEST_BACKEND = f'{BACKEND_IP}:{BACKEND_PORT}'
 # The Guest's forward leaf reaches a Member application on the fixed Member port; its
-# reverse leaf's carrier ends on the Guest relay port 47823 via `PEER` above.
+# reverse leaf's carrier ends on the peer's Guest relay port 47823 via `PEER`/`HOME_PEER`.
 MEMBER_PORT = driver.BACKEND_PORT
 MAX_TRANSFER = driver.MAX_TRANSFER
 CAPABILITIES = 2
@@ -95,10 +140,13 @@ GUEST_KEYS = {
     'guest_id',
     'guest_public',
     'device',
+    'physical_scope',
     'duration_seconds',
     'physical_netns_fd',
 }
-GUEST_REQUIRED = tuple(GUEST_KEYS - {'duration_seconds', 'physical_netns_fd'})
+GUEST_REQUIRED = tuple(
+    GUEST_KEYS - {'physical_scope', 'duration_seconds', 'physical_netns_fd'}
+)
 # The only SDK commands this coordinator forwards. `policy` is included exactly so the
 # Guest's real `GUEST_COMMAND_NOT_ALLOWED` refusal can be observed, never faked here.
 GUEST_FORWARD = {
@@ -121,6 +169,20 @@ def harness_status(sdk_errors, transfer_errors, started):
     return 'STOPPED_HARNESS_NOT_ACCEPTED' if started else 'READY_ONLY_NOT_ACCEPTED'
 
 
+def scope_field(value):
+    """One explicit fixed scope name; the caller supplies the same-campus default."""
+    require(
+        isinstance(value, str) and value in SCOPES,
+        'PHYSICAL_SCOPE_REQUIRED',
+    )
+    return value
+
+
+def physical_scope(config):
+    """The one fixed scope descriptor the config selected."""
+    return SCOPES[config['physical_scope']]
+
+
 def guest_config(value):
     """The bounded Guest config; only the config keys the SDK work needs are parsed."""
     require(isinstance(value, dict), 'CONFIG_OBJECT_REQUIRED')
@@ -129,7 +191,17 @@ def guest_config(value):
         require(name in value, 'CONFIG_FIELD_REQUIRED:' + name)
     roots = value['roots']
     require(isinstance(roots, list) and 1 <= len(roots) <= 4, 'ROOT_COUNT')
-    require(value['device'] == DEVICE, 'PHYSICAL_DEVICE_REQUIRED')
+    # The scope, not the config, decides the device: an unknown name is refused here and
+    # a device outside the selected scope is refused before any namespace is opened.
+    scope = (
+        scope_field(value['physical_scope'])
+        if 'physical_scope' in value
+        else DEFAULT_SCOPE
+    )
+    require(
+        value['device'] == SCOPES[scope]['device'],
+        'PHYSICAL_DEVICE_REQUIRED',
+    )
     runtime_root = driver.path_field(value['runtime_root'], 'runtime_root')
     state_dir = driver.path_field(value['state_dir'], 'state_dir')
     require(state_dir.parent == runtime_root, 'STATE_OUTSIDE_RUNTIME_ROOT')
@@ -143,7 +215,8 @@ def guest_config(value):
         'roots': [driver.hex32_field(root, 'roots') for root in roots],
         'guest_id': driver.hex32_field(value['guest_id'], 'guest_id'),
         'guest_public': driver.hex32_field(value['guest_public'], 'guest_public'),
-        'device': DEVICE,
+        'device': SCOPES[scope]['device'],
+        'physical_scope': scope,
         'duration_seconds': driver.count_field(
             value.get('duration_seconds', DEFAULT_DURATION),
             30,
@@ -154,12 +227,13 @@ def guest_config(value):
     }
 
 
-def start_message(value):
-    """Exactly two capabilities with the frozen sources; `bundle` stays opaque proof JSON.
+def start_message(value, scope):
+    """Exactly two capabilities with the selected scope's frozen sources.
 
-    The order the parent sends is the order the SDK receives, and no field here can move a
-    source, endpoint or local service: only the two exact addresses of this component pair
-    are accepted, and only the reverse direction may name a local service and backend.
+    `bundle` stays opaque proof JSON. The order the parent sends is the order the SDK
+    receives, and no field here can move a source, endpoint or local service: only the two
+    exact addresses of the selected fixed scope are accepted, and only the reverse
+    direction may name a local service and backend.
     """
     require(
         isinstance(value, dict) and set(value) == {'op', 'capabilities'},
@@ -177,12 +251,18 @@ def start_message(value):
         require(set(item) == required, 'GUEST_CAP_SCHEMA')
         require(isinstance(item['bundle'], dict), 'GUEST_BUNDLE_SCHEMA')
         require(len(json.dumps(item['bundle'])) <= MAX_BUNDLE, 'GUEST_BUNDLE_BUDGET')
-        require(item['endpoint'] == PEER, 'FIXED_PHYSICAL_ENDPOINT_REQUIRED:endpoint')
-        expected = (SOURCE_FORWARD, SOURCE_REVERSE)[index]
-        require(item['source'] == expected, 'FIXED_PHYSICAL_ENDPOINT_REQUIRED:source')
+        require(
+            item['endpoint'] == scope['peer'],
+            'FIXED_PHYSICAL_ENDPOINT_REQUIRED:endpoint',
+        )
+        expected = scope['sources'][index]
+        require(
+            item['source'] == expected,
+            'FIXED_PHYSICAL_ENDPOINT_REQUIRED:source',
+        )
         entry = {
             'bundle': item['bundle'],
-            'endpoint': PEER,
+            'endpoint': scope['peer'],
             'source': expected,
         }
         if index:
@@ -333,9 +413,12 @@ def coordinate(config_path, anchor_fd=None):
     holder = str(Path(driver.base.__file__).resolve())
     guest_client = str(Path(driver.__file__).with_name('m6-guest.py'))
     duration = guest_duration(config)
+    scope = physical_scope(config)
     report = {
-        'scope': 'physical same-campus native Guest component, '
-        'not three-network A11-A15 acceptance',
+        'scope': scope['report'],
+        'physical_scope': scope['name'],
+        'peer': scope['peer'],
+        'sources': list(scope['sources']),
         'status': 'FAIL',
         'public_deployment_allowed': False,
         'authenticated': False,
@@ -383,7 +466,7 @@ def coordinate(config_path, anchor_fd=None):
     signal.alarm(driver.WORK_BOUND)
     try:
         report['physical'] = driver.physical_snapshot(
-            config, EXTERNAL_IP, 'EXTERNAL_ADDRESS_NOT_ON_DEVICE'
+            config, scope['address'], scope['missing']
         )
         keeper = base.Actor(
             ['unshare', '--net', '--', sys.executable, '-B', holder, '--hold'],
@@ -424,6 +507,7 @@ def coordinate(config_path, anchor_fd=None):
             {
                 'event': 'guest_coordinator_ready',
                 'scope': report['scope'],
+                'physical_scope': scope['name'],
                 'keeper': {'pid': info['pid'], 'inode': info['inode']},
                 'backend': report['guest_backend'],
                 'uid_map': Path('/proc/self/uid_map').read_text().split(),
@@ -433,8 +517,9 @@ def coordinate(config_path, anchor_fd=None):
                     'anchor_fd_closed': report['physical_netns_fd_closed'],
                     'netns_inode': report['physical']['netns_inode'],
                     'device': config['device'],
-                    'expected_source': EXTERNAL_IP,
-                    'expected_endpoint': PEER,
+                    'expected_source': scope['address'],
+                    'expected_peer': scope['peer'],
+                    'expected_sources': list(scope['sources']),
                 },
                 'runtime_root': str(config['runtime_root']),
                 'state_dir': str(config['state_dir']),
@@ -455,7 +540,7 @@ def coordinate(config_path, anchor_fd=None):
 
         def start(command):
             """Builds and starts the one SDK Guest, exactly once per session."""
-            capabilities = start_message(command)
+            capabilities = start_message(command, scope)
             sequence = config['state_dir'] / 'guest.sequence'
             sdk = {
                 'identity_file': str(config['identity_file']),
@@ -570,6 +655,7 @@ def coordinate(config_path, anchor_fd=None):
             'reason': report.get('reason'),
             'termination': report.get('termination'),
             'started': started['guest'],
+            'physical_scope': report.get('physical_scope'),
             'received_lines': report.get('received_lines'),
             'forwarded_commands': report.get('forwarded_commands'),
             'sdk_command_errors': report.get('sdk_command_errors'),
@@ -602,6 +688,90 @@ def self_test():
     assert config['duration_seconds'] == DEFAULT_DURATION
     assert config['roots'] == ['59' * 32] and config['device'] == DEVICE
     assert config['physical_netns_fd'] is None
+    # The default stays the same-campus scope; the new scope is an explicit opt-in with
+    # its own fixed device, address, peer and carrier sources.
+    assert config['physical_scope'] == SCOPE_CAMPUS == DEFAULT_SCOPE
+    assert physical_scope(config) is SCOPES[SCOPE_CAMPUS]
+    assert config['device'] == 'enp61s0f0np0'
+    # An explicit name for the default scope is identical to omitting it.
+    assert guest_config(
+        json.loads(json.dumps({**canonical, 'physical_scope': SCOPE_CAMPUS}))
+    ) == config
+    # The home peer is the home Guest relay port, not the home client destination.
+    assert driver.HOME_LISTEN.endswith(':47822') and HOME_PEER.endswith(':47823')
+    home_config = guest_config(
+        json.loads(json.dumps({**canonical, 'physical_scope': SCOPE_HOME_IPV6}))
+    )
+    home = physical_scope(home_config)
+    assert home_config['physical_scope'] == SCOPE_HOME_IPV6
+    assert home_config['device'] == DEVICE == 'enp61s0f0np0'
+    assert home_config['duration_seconds'] == DEFAULT_DURATION
+    assert home['device'] == DEVICE
+    assert home['peer'] == HOME_PEER == '[' + driver.HOME_IPV6 + ']:47823'
+    assert home['address'] == LOCAL_ADDRESS == driver.CAMPUS_IPV6
+    assert home['address'] == '2001:da8:7009:6100:7aaa:82ff:fe38:f0d8'
+    assert home['sources'] == (HOME_SOURCE_FORWARD, HOME_SOURCE_REVERSE)
+    assert home['sources'] == (
+        '[2001:da8:7009:6100:7aaa:82ff:fe38:f0d8]:47822',
+        '[2001:da8:7009:6100:7aaa:82ff:fe38:f0d8]:47824',
+    )
+    assert driver.HOME_IPV6 == '240e:b67:5919:5c01:be24:11ff:fe31:5d4c'
+    assert home['missing'] == 'CAMPUS_IPV6_NOT_ON_DEVICE'
+    # The two scopes differ in the physical facts the snapshot checks, not only in a label.
+    campus = SCOPES[SCOPE_CAMPUS]
+    assert home['peer'] != campus['peer']
+    assert home['address'] != campus['address']
+    assert home['missing'] != campus['missing']
+    assert home['report'] != campus['report']
+    assert set(home['sources']).isdisjoint(campus['sources'])
+    # The new scope sources from the campus global IPv6 and peers to the home global IPv6;
+    # the default scope stays the same-campus IPv4 pair.
+    assert driver.ipaddress.ip_address(home['address']).version == 6
+    assert driver.ipaddress.ip_address(driver.HOME_IPV6).version == 6
+    assert driver.ipaddress.ip_address(campus['address']).version == 4
+    # The selected address is a physical global one, never an owned overlay address.
+    home_address = driver.ipaddress.ip_address(home['address'])
+    for prefix in driver.NODE_PREFIXES:
+        network = driver.ipaddress.ip_network(prefix)
+        if network.version == home_address.version:
+            assert home_address not in network
+    assert set(SCOPES) == {SCOPE_CAMPUS, SCOPE_HOME_IPV6} and home is not campus
+    assert home['sources'][0] != campus['sources'][0]
+    # A scope name is an enum of exactly two values; every near miss and every
+    # arbitrary target name is refused before the device check runs.
+    for scope_name in (
+        'home',
+        'HOME-IPV6',
+        'home-ipv6 ',
+        ' home-ipv6',
+        'home_ipv6',
+        'same-campus',
+        'campus-ipv6',
+        '[240e:b67:5919:5c01:be24:11ff:fe31:5d4c]',
+        '',
+        None,
+        True,
+        1,
+        ['home-ipv6'],
+    ):
+        try:
+            guest_config({**canonical, 'physical_scope': scope_name})
+        except RuntimeError as caught:
+            assert 'PHYSICAL_SCOPE_REQUIRED' in str(caught), (scope_name, caught)
+        else:
+            raise AssertionError(f'accepted physical scope {scope_name!r}')
+    for change in (
+        {'physical_scope': SCOPE_HOME_IPV6, 'device': 'eno1'},
+        {'physical_scope': SCOPE_HOME_IPV6, 'device': 'ens18'},
+        {'physical_scope': SCOPE_HOME_IPV6, 'device': 'tailscale0'},
+        {'physical_scope': SCOPE_CAMPUS, 'device': 'ens18'},
+        {'physical_scope': SCOPE_CAMPUS, 'device': 'enp61s0f0np1'},
+    ):
+        try:
+            guest_config({**canonical, **change})
+        except RuntimeError:
+            continue
+        raise AssertionError(f'accepted guest config {change}')
     assert guest_config({**canonical, 'physical_netns_fd': 9})['physical_netns_fd'] == 9
     assert guest_duration({**config, 'duration_seconds': MAX_DURATION}) == (
         MAX_DURATION + 30
@@ -654,7 +824,8 @@ def self_test():
                     'backend': GUEST_BACKEND,
                 },
             ],
-        }
+        },
+        physical_scope(config),
     )
     assert [entry['source'] for entry in started] == [SOURCE_FORWARD, SOURCE_REVERSE]
     assert 'local_service' not in started[0] and 'backend' not in started[0]
@@ -668,6 +839,7 @@ def self_test():
         'local_service': LOCAL,
         'backend': GUEST_BACKEND,
     }
+    campus_start = {'op': 'start', 'capabilities': [good, reverse]}
     for change in (
         {'op': 'begin', 'capabilities': [good, reverse]},
         {'op': 'start'},
@@ -738,11 +910,96 @@ def self_test():
         },
     ):
         try:
-            start_message(change)
+            start_message(change, physical_scope(config))
         except RuntimeError:
             continue
         raise AssertionError(f'accepted start {sorted(change)}')
-    assert start_message({'op': 'start', 'capabilities': [good, reverse]})
+    assert start_message(
+        json.loads(json.dumps(campus_start)), physical_scope(config)
+    )
+
+    # The cross-network scope is a distinct fixed pair: the campus host sources both
+    # carriers from its own global IPv6 and the Guest opens both to the one home peer.
+    home_start = {
+        'op': 'start',
+        'capabilities': [
+            {'bundle': bundle, 'endpoint': HOME_PEER, 'source': HOME_SOURCE_FORWARD},
+            {
+                'bundle': bundle,
+                'endpoint': HOME_PEER,
+                'source': HOME_SOURCE_REVERSE,
+                'local_service': LOCAL,
+                'backend': GUEST_BACKEND,
+            },
+        ],
+    }
+    home_started = start_message(json.loads(json.dumps(home_start)), home)
+    assert [entry['source'] for entry in home_started] == list(home['sources'])
+    assert [entry['endpoint'] for entry in home_started] == [HOME_PEER, HOME_PEER]
+    assert 'local_service' not in home_started[0] and 'backend' not in home_started[0]
+    assert home_started[1]['local_service'] == LOCAL
+    assert home_started[1]['backend'] == GUEST_BACKEND
+    # A fixed scope pair is not interchangeable with the other scope's pair.
+    try:
+        start_message(json.loads(json.dumps(home_start)), physical_scope(config))
+    except RuntimeError as caught:
+        assert 'FIXED_PHYSICAL_ENDPOINT_REQUIRED' in str(caught), caught
+    else:
+        raise AssertionError('accepted the home pair in the campus scope')
+    try:
+        start_message(json.loads(json.dumps(campus_start)), home)
+    except RuntimeError as caught:
+        assert 'FIXED_PHYSICAL_ENDPOINT_REQUIRED' in str(caught), caught
+    else:
+        raise AssertionError('accepted the campus pair in the home scope')
+    for index, change in (
+        # Wrong scope pair: the same-campus endpoint and sources.
+        (0, {'endpoint': PEER}),
+        (0, {'source': SOURCE_FORWARD}),
+        (1, {'source': SOURCE_REVERSE}),
+        # The two fixed sources are ordered, so a swapped direction is refused.
+        (0, {'source': HOME_SOURCE_REVERSE}),
+        (1, {'source': HOME_SOURCE_FORWARD}),
+        # Wrong family and port: an IPv4 endpoint, an unbracketed IPv6 one, a wildcard,
+        # the client destination, the campus Guest relay bind and the client sources.
+        (0, {'endpoint': driver.EXTERNAL + ':47823'}),
+        (1, {'endpoint': driver.HOME_IPV6 + ':47823'}),
+        (0, {'endpoint': '0.0.0.0:47823'}),
+        (0, {'endpoint': '[::]:47823'}),
+        (0, {'endpoint': '[' + driver.HOME_IPV6 + ']:47822'}),
+        (0, {'endpoint': '[' + driver.CAMPUS_IPV6 + ']:47823'}),
+        (0, {'source': '[' + driver.CAMPUS_IPV6 + ']:47823'}),
+        (0, {'source': '[' + driver.CAMPUS_IPV6 + ']:47825'}),
+        (1, {'source': '[' + driver.CAMPUS_IPV6 + ']:47826'}),
+        # A scoped literal, another address and the home side as a source are refused.
+        (0, {'endpoint': HOME_PEER + '%enp61s0f0np0'}),
+        (0, {'endpoint': '[' + driver.HOME_IPV6.replace('5d4c', '5d4d') + ']:47823'}),
+        (0, {'source': '[' + driver.HOME_IPV6 + ']:47822'}),
+        # The cap schema, bundle budget and local-service/backend guards are unchanged.
+        (0, {'local_service': LOCAL, 'backend': GUEST_BACKEND}),
+        (0, {'bundle': 'x' * 9000}),
+        (0, {'argv': ['sh']}),
+        (1, {'local_service': '74' * 16}),
+        (1, {'backend': '127.0.0.1:22'}),
+    ):
+        changed = json.loads(json.dumps(home_start))
+        changed['capabilities'][index].update(change)
+        try:
+            start_message(changed, home)
+        except RuntimeError as caught:
+            assert any(
+                reason in str(caught)
+                for reason in (
+                    'FIXED_PHYSICAL_ENDPOINT_REQUIRED',
+                    'GUEST_CAP_SCHEMA',
+                    'GUEST_BUNDLE_SCHEMA',
+                    'GUEST_BUNDLE_BUDGET',
+                    'GUEST_LOCAL_SERVICE_REQUIRED',
+                    'GUEST_LOCAL_BACKEND_REQUIRED',
+                )
+            ), (index, change, caught)
+        else:
+            raise AssertionError(f'accepted home start {index} {change}')
     # The SDK's own readiness must agree with the config and the owned keeper; a Guest
     # that became an ordinary Member, or named another key, is refused.
     ready = {
@@ -760,6 +1017,11 @@ def self_test():
     verified = guest_ready(ready, config, keeper, started)
     assert verified['caps'] == CAPABILITIES
     assert verified['capabilities'][1]['source'] == SOURCE_REVERSE
+    # The same readiness cross-check carries the selected scope, unchanged otherwise.
+    assert guest_ready(ready, home_config, keeper, home_started)['capabilities'] == [
+        {'source': HOME_SOURCE_FORWARD, 'endpoint': HOME_PEER},
+        {'source': HOME_SOURCE_REVERSE, 'endpoint': HOME_PEER},
+    ]
     for change in (
         {'guest': 'ff' * 32},
         {'public': 'ff' * 32},
@@ -1065,6 +1327,61 @@ def self_test():
         assert ('NOT_ACCEPTED' in status) or ('ERRORS' in status), status
     assert set(GUEST_FORWARD) == {'status', 'stop_cap', 'policy'}
     assert 'transfer' not in GUEST_FORWARD and 'start' not in GUEST_FORWARD
+
+    # The scope must really travel through the role, not only into the report: the
+    # coordinator passes it to the physical snapshot and to the capability builder, and
+    # never substitutes a module-level constant for it.
+    tree = driver.ast.parse(Path(__file__).read_text())
+    coordinate_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, driver.ast.FunctionDef) and node.name == 'coordinate'
+    )
+    assigned = {
+        target.id
+        for node in driver.ast.walk(coordinate_node)
+        if isinstance(node, driver.ast.Assign)
+        for target in node.targets
+        if isinstance(target, driver.ast.Name)
+    }
+    assert 'scope' in assigned
+    calls = [
+        node
+        for node in driver.ast.walk(coordinate_node)
+        if isinstance(node, driver.ast.Call)
+        and isinstance(node.func, (driver.ast.Name, driver.ast.Attribute))
+        and (
+            getattr(node.func, 'id', None)
+            or getattr(node.func, 'attr', None)
+        )
+        in ('physical_snapshot', 'start_message')
+    ]
+    assert {getattr(call.func, 'id', None) or call.func.attr for call in calls} == {
+        'physical_snapshot',
+        'start_message',
+    }
+    for call in calls:
+        name = getattr(call.func, 'id', None) or call.func.attr
+        names = {
+            node.id
+            for node in driver.ast.walk(call)
+            if isinstance(node, driver.ast.Name)
+        }
+        assert 'scope' in names, (name, 'scope not threaded')
+    # Only the two fixed scope descriptors exist, and neither names a caller target.
+    assert set(SCOPES) == {SCOPE_CAMPUS, SCOPE_HOME_IPV6}
+    for descriptor in SCOPES.values():
+        assert set(descriptor) == {
+            'name',
+            'device',
+            'address',
+            'missing',
+            'peer',
+            'sources',
+            'report',
+        }
+        assert descriptor['device'] == DEVICE
+        assert len(descriptor['sources']) == CAPABILITIES
 
     source = driver.ast.parse(Path(__file__).read_text())
     limit = next(

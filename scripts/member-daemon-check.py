@@ -125,6 +125,22 @@ def inner(binary, outer_netns_fd):
             require(failed.process.wait(timeout=10) != 0, 'BAD_NAMESPACE_ACCEPTED')
             require(not Path(configs[0]['control_socket']).exists(), 'FAILED_START_SOCKET_LEAK')
             configs[0]['initialize'] = False
+            # A later startup failure must not activate optional network backends.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
+                stun.bind(('127.0.0.1', 0))
+                stun.setblocking(False)
+                invalid = dict(configs[0], guest_bind='invalid', connectivity={
+                    'stun': [{'socket': 0, 'server': '%s:%s' % stun.getsockname()}]})
+                failed, _ = start(0, invalid, ready=False)
+                require(failed.process.wait(timeout=10) != 0, 'BAD_GUEST_BIND_ACCEPTED')
+                try:
+                    stun.recv(128)
+                except BlockingIOError:
+                    pass
+                else:
+                    require(False, 'FAILED_START_CONNECTIVITY_IO')
+            require(not Path(configs[0]['control_socket']).exists(), 'FAILED_START_SOCKET_LEAK')
+            cases['failed_start_does_not_activate_connectivity'] = True
             a, ready_a = start(0)
             b, ready_b = start(1)
             configs[1]['initialize'] = False

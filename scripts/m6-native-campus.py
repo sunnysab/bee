@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded physical same-campus native Member/Exposure coordinator and external client.
+"""Bounded physical native Member/Exposure coordinator and external client.
 
 Two explicit roles, neither of which runs without a CONFIG file:
 
@@ -20,9 +20,15 @@ Two explicit roles, neither of which runs without a CONFIG file:
   host handle. An ordinary file, a non-netns namespace, a stale/foreign netns, or no anchor
   at all is refused; the failure is reported, never swallowed.
 
-  `--external-client CONFIG` runs on the same-campus external host in its original network
+  `--external-client CONFIG` runs on a frozen external host in its original network
   namespace and speaks to exactly one frozen physical address pair. It takes the same
-  anchor and nothing here relaxes the frozen device, address or port set.
+  anchor and nothing here relaxes the frozen device, address or port set. Three fixed
+  client families exist: the same-campus IPv4 pair, the campus-global IPv6 pair sourced
+  from `eno1`, and the home IPv6 pair where this script's own device sources one of eight
+  exact ports to the one home listener because the campus firewall refuses inbound
+  carriers. The eight home ports are two windows of four TCP attempts each, so a second
+  window never reuses the first window's TIME_WAIT tuples; a window uses only its own
+  four sources and the destination, device and address set never widens.
 
 Neither role is three-network mesh acceptance, and this harness never claims an Exposure
 result of its own: `--member` reports `READY_ONLY_NOT_ACCEPTED` or
@@ -48,6 +54,7 @@ mapping and runs the existing bounded client for that derived address only.
 
 import argparse
 import ast
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -81,6 +88,41 @@ LISTEN = CAMPUS + ':47822'
 GUEST_BIND = CAMPUS + ':47823'
 CLIENT_SOURCE = EXTERNAL + ':47823'
 CLIENT_DESTINATION = LISTEN
+IPV6_SOURCES = (
+    '[240e:390:a99:5330::2]:47823',
+    '[240e:390:a99:5330::2]:47824',
+    '[240e:390:a99:5330::2]:47825',
+    '[240e:390:a99:5330::2]:47826',
+)
+CAMPUS_IPV6 = '2001:da8:7009:6100:7aaa:82ff:fe38:f0d8'
+IPV6_LISTEN = '[' + CAMPUS_IPV6 + ']:47822'
+# The home-side global IPv6 peer of the cross-network component: the campus firewall
+# refuses inbound connections, so every carrier is opened from the campus host and the
+# home side only listens. No router, firewall or route is changed for it. Eight exact
+# source ports give two independent windows of four TCP attempts each, because the Member
+# keeps its original `max_connections` and lease timeout: 47825-47828 are the first
+# window and 47829-47832 the second, whose tuples never reuse the first's TIME_WAIT
+# tuples. A window uses only its own four sources; nothing here widens the scope.
+HOME_IPV6 = '240e:b67:5919:5c01:be24:11ff:fe31:5d4c'
+HOME_LISTEN = '[' + HOME_IPV6 + ']:47822'
+HOME_SOURCE_PORTS = (
+    47825,
+    47826,
+    47827,
+    47828,
+    47829,
+    47830,
+    47831,
+    47832,
+)
+HOME_IPV6_SOURCES = tuple(
+    '[' + CAMPUS_IPV6 + ']:' + str(port) for port in HOME_SOURCE_PORTS
+)
+CLIENT_SCOPES = (
+    (DEVICE, CLIENT_SOURCE, CLIENT_DESTINATION),
+    *(('eno1', source, IPV6_LISTEN) for source in IPV6_SOURCES),
+    *((DEVICE, source, HOME_LISTEN) for source in HOME_IPV6_SOURCES),
+)
 # Owned overlay prefixes; base.owned_child enforces the same ones for the backend.
 NODE_PREFIXES = ('172.29.0.0/16', 'fd42:6::/64')
 BACKEND_LABEL = 'backend-1'
@@ -242,9 +284,32 @@ def address_field(value, name, prefix):
 
 
 def fixed_endpoint(value, expected, name):
-    require(value == expected, 'FIXED_PHYSICAL_ENDPOINT_REQUIRED:' + name)
+    require(
+        expected in (
+            CLIENT_SOURCE,
+            CLIENT_DESTINATION,
+            *IPV6_SOURCES,
+            IPV6_LISTEN,
+            *HOME_IPV6_SOURCES,
+            HOME_LISTEN,
+        )
+        and value == expected,
+        'FIXED_PHYSICAL_ENDPOINT_REQUIRED:' + name,
+    )
     host, port = expected.rsplit(':', 1)
-    return (host, int(port))
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    require('%' not in host, 'FIXED_PHYSICAL_ENDPOINT_REQUIRED:' + name)
+    try:
+        address = ipaddress.ip_address(host)
+        number = int(port)
+    except ValueError:
+        raise RuntimeError('FIXED_PHYSICAL_ENDPOINT_REQUIRED:' + name)
+    require(
+        not address.is_unspecified and 1 <= number <= 65535,
+        'FIXED_PHYSICAL_ENDPOINT_REQUIRED:' + name,
+    )
+    return (str(address), number)
 
 
 def count_field(value, low, high, name):
@@ -291,7 +356,7 @@ def coordinator_config(value):
     require(binds == [BIND], 'FIXED_PHYSICAL_ENDPOINT_REQUIRED:bind')
     require(
         isinstance(value['exposure_listen'], str)
-        and value['exposure_listen'] == LISTEN,
+        and value['exposure_listen'] in (LISTEN, IPV6_LISTEN),
         'FIXED_PHYSICAL_ENDPOINT_REQUIRED:exposure_listen',
     )
     guest_bind = value.get('guest_bind')
@@ -315,7 +380,7 @@ def coordinator_config(value):
         'ipv4': address_field(value['ipv4'], 'ipv4', NODE_PREFIXES[0]),
         'ipv6': address_field(value['ipv6'], 'ipv6', NODE_PREFIXES[1]),
         'bind': [BIND],
-        'exposure_listen': LISTEN,
+        'exposure_listen': value['exposure_listen'],
         'duration_seconds': count_field(
             value.get('duration_seconds', DEFAULT_DURATION),
             30,
@@ -333,7 +398,8 @@ def client_config(value):
     require(set(value) <= CLIENT_KEYS, 'UNKNOWN_CONFIG_KEY')
     for name in CLIENT_REQUIRED:
         require(name in value, 'CONFIG_FIELD_REQUIRED:' + name)
-    require(value['device'] == DEVICE, 'PHYSICAL_DEVICE_REQUIRED')
+    scope = (value['device'], value['source'], value['destination'])
+    require(scope in CLIENT_SCOPES, 'FIXED_PHYSICAL_CLIENT_SCOPE_REQUIRED')
     payload = value.get('payload')
     if payload is None:
         data = DEFAULT_PAYLOAD
@@ -345,11 +411,11 @@ def client_config(value):
         data = payload.encode()
     output = value.get('output')
     return {
-        'device': DEVICE,
-        'source': fixed_endpoint(value['source'], CLIENT_SOURCE, 'source'),
-        'destination': fixed_endpoint(
-            value['destination'], CLIENT_DESTINATION, 'destination'
-        ),
+        'device': scope[0],
+        'source': fixed_endpoint(scope[1], scope[1], 'source'),
+        'destination': fixed_endpoint(scope[2], scope[2], 'destination'),
+        'source_text': scope[1],
+        'destination_text': scope[2],
         'payload': data,
         'rounds': count_field(value.get('rounds', 1), 1, MAX_ROUNDS, 'rounds'),
         'timeout_seconds': count_field(
@@ -902,8 +968,10 @@ def coordinate(config_path, anchor_fd=None):
     # the session instead of the Member's internal duration expiry.
     member_duration = min(config['duration_seconds'] + 30, BOUND)
     report = {
-        'scope': 'physical same-campus native Member/Exposure component, '
-        'not three-network N05 acceptance',
+        'scope': ('physical cross-network IPv6 native Member/Exposure component, '
+        if config['exposure_listen'] == IPV6_LISTEN else
+        'physical same-campus IPv4 native Member/Exposure component, ')
+        + 'not three-network N05 acceptance',
         'status': 'FAIL',
         'public_deployment_allowed': False,
         'driver_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -1049,9 +1117,8 @@ def coordinate(config_path, anchor_fd=None):
             'window_seconds': BACKEND_WINDOW,
             'event': backend_ready,
         }
-        if config['guest_bind'] is not None:
-            # The Guest leaf direction 3 maps to the Member Node's IPv6 address:8080, so the
-            # second backend lives in the same owned namespace next to the IPv4 one.
+        if config['guest_bind'] is not None or config['exposure_listen'] == IPV6_LISTEN:
+            # IPv6 Exposure selects the owned IPv6 backend without enabling Guest.
             backend6 = base.Actor(
                 base.ns_command(
                     info,
@@ -1201,9 +1268,70 @@ def coordinate(config_path, anchor_fd=None):
     return 0 if report['status'] in CLEAN_STATUSES else 1
 
 
-def bind_physical(device, source, destination, timeout):
+def socket_observation(stream, device, source, destination, attempt=None):
+    """Read back the actual binding and peer, including IPv6 flow and scope IDs."""
+    observed_device = stream.getsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, 256)
+    if attempt is not None:
+        attempt['device'] = observed_device.rstrip(b'\0').decode('utf-8', 'replace')
+    require(observed_device.rstrip(b'\0') == device.encode(), 'DEVICE_NOT_BOUND')
+    local = stream.getsockname()
+    if attempt is not None:
+        attempt['local'] = local
+    peer = stream.getpeername()
+    if attempt is not None:
+        attempt['peer'] = peer
+    family = ipaddress.ip_address(source[0]).version
+    for actual, expected, reason in (
+        (local, source, 'SOURCE_ADDRESS_NOT_BOUND'),
+        (peer, destination, 'DESTINATION_ADDRESS_MISMATCH'),
+    ):
+        require(
+            isinstance(actual, tuple)
+            and len(actual) == (4 if family == 6 else 2)
+            and (family != 6 or actual[2:] == (0, 0))
+            and actual[:2] == expected,
+            reason,
+        )
+    return {'device': observed_device.rstrip(b'\0').decode(), 'local': local, 'peer': peer}
+
+
+def attempt_event(attempt, name):
+    attempt['phase'] = name
+    attempt['events'][name] = {'unix': time.time(), 'monotonic': time.monotonic()}
+
+
+def classify_attempt(error, phase):
+    if isinstance(error, TimeoutError) or str(error) == 'CLIENT_TOTAL_DEADLINE':
+        return 'timeout'
+    if phase in ('socket_setup', 'socket_observation', 'configuration', 'await_arm'):
+        return 'local_error'
+    if isinstance(error, OSError):
+        if error.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.ENODEV,
+                           errno.EACCES, errno.EPERM):
+            return 'local_error'
+        if error.errno == errno.ECONNREFUSED:
+            return 'refused'
+        if error.errno in (errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED):
+            return 'reset'
+    if isinstance(error, IncompleteReceive):
+        return 'eof'
+    return 'other_error'
+
+
+class IncompleteReceive(RuntimeError):
+    """The peer returned EOF before the required bytes arrived."""
+
+
+def bind_physical(device, source, destination, timeout, attempt=None):
     """One explicit device, source and destination; no wildcard or default selection."""
-    stream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    allowed = tuple(
+        (item[0], fixed_endpoint(item[1], item[1], 'source'),
+         fixed_endpoint(item[2], item[2], 'destination'))
+        for item in CLIENT_SCOPES
+    )
+    require((device, source, destination) in allowed, 'FIXED_PHYSICAL_CLIENT_SCOPE_REQUIRED')
+    family = socket.AF_INET6 if ipaddress.ip_address(source[0]).version == 6 else socket.AF_INET
+    stream = socket.socket(family, socket.SOCK_STREAM)
     try:
         stream.settimeout(timeout)
         # Only the repeated round bind needs this; it relaxes nothing about the tuple.
@@ -1212,23 +1340,186 @@ def bind_physical(device, source, destination, timeout):
         # instead of being silently replaced by a default-route connection.
         stream.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, device.encode() + b'\0')
         stream.bind(source)
-        require(stream.getsockname()[:2] == source, 'SOURCE_ADDRESS_NOT_BOUND')
+        local = stream.getsockname()
+        require(
+            local == (source + (0, 0) if family == socket.AF_INET6 else source),
+            'SOURCE_ADDRESS_NOT_BOUND',
+        )
+        if attempt is not None:
+            attempt['bound_local'] = local
+            attempt_event(attempt, 'connect_start')
         stream.connect(destination)
+        if attempt is not None:
+            attempt_event(attempt, 'connected')
+            attempt['phase'] = 'socket_observation'
+        observed = socket_observation(stream, device, source, destination, attempt)
+        if attempt is not None:
+            attempt.update(observed)
+            attempt_event(attempt, 'socket_observed')
         return stream
     except BaseException:
         stream.close()
         raise
 
 
-def external_client(config_path, anchor_fd=None):
+def attempt_reason(error):
+    name = 'RuntimeError' if isinstance(error, IncompleteReceive) else type(error).__name__
+    return name + ':' + str(error)
+
+
+def receive_attempt(stream, count, attempt, field):
+    data = b''
+    while len(data) < count:
+        part = stream.recv(count - len(data))
+        if not part:
+            attempt[field + '_eof'] = True
+            attempt_event(attempt, field + '_eof')
+            raise IncompleteReceive(
+                'BACKEND_LABEL_MISSING' if field == 'label' else 'TCP_DIGEST_OR_FIN_MISMATCH'
+            )
+        data += part
+        attempt[field + '_bytes'] = len(data)
+    return data
+
+
+def wait_revocation_arm(timeout):
+    """Read exactly the short control line without an unbounded buffered read."""
+    deadline = time.monotonic() + timeout
+    fd = sys.stdin.fileno()
+    expected = b'arm\n'
+    received = b''
+    while len(received) < len(expected):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise TimeoutError('REVOCATION_ARM_TIMEOUT')
+        part = os.read(fd, 1)
+        require(part and part == expected[len(received):len(received) + 1],
+                'REVOCATION_ARM_INVALID_OR_EOF')
+        received += part
+
+
+def revocation_event(attempt, event, number, label=None):
+    attempt_event(attempt, event)
+    row = {
+        'event': event, 'round': number,
+        'device': attempt['device'], 'local': attempt['local'], 'peer': attempt['peer'],
+        **attempt['events'][event],
+    }
+    if label is not None:
+        row['label_hex'] = label.hex()
+    emit(row)
+
+
+def client_attempt(config, number, attempt, await_revocation=False):
+    if await_revocation:
+        attempt['phase'] = 'configuration'
+        require_revocation_config(config)
+    attempt_event(attempt, 'socket_setup')
+    stream = bind_physical(
+        config['device'], config['source'], config['destination'],
+        config['timeout_seconds'], attempt,
+    )
+    with stream:
+        attempt_event(attempt, 'label_receive')
+        label = receive_attempt(stream, 16, attempt, 'label')
+        attempt_event(attempt, 'label_received')
+        if await_revocation:
+            require(label == BACKEND_LABEL.encode().ljust(16, b' '), 'UNEXPECTED_BACKEND')
+            attempt['label_hex'] = label.hex()
+            revocation_event(attempt, 'client_backend_ready', number, label)
+            attempt_event(attempt, 'await_arm')
+            wait_revocation_arm(config['timeout_seconds'])
+            revocation_event(attempt, 'revocation_armed', number)
+            attempt_event(attempt, 'revocation_receive')
+            data = stream.recv(1)
+            attempt['revocation_bytes'] = len(data)
+            if not data:
+                attempt_event(attempt, 'revocation_eof')
+                raise IncompleteReceive('REVOCATION_EOF')
+            raise RuntimeError('UNEXPECTED_DATA_AFTER_REVOKE')
+        attempt_event(attempt, 'payload_send')
+        stream.sendall(config['payload'])
+        attempt_event(attempt, 'payload_sent')
+        attempt_event(attempt, 'shutdown_write_start')
+        stream.shutdown(socket.SHUT_WR)
+        attempt_event(attempt, 'shutdown_write')
+        attempt_event(attempt, 'reply_receive')
+        reply = receive_attempt(stream, 40, attempt, 'reply')
+        attempt_event(attempt, 'reply_received')
+        attempt_event(attempt, 'verify')
+        result = base.verify(label + reply, config['payload'])
+        require(result['backend'] == BACKEND_LABEL, 'UNEXPECTED_BACKEND')
+        attempt_event(attempt, 'fin_receive')
+        fin = stream.recv(1)
+        attempt['fin_bytes'] = len(fin)
+        attempt['fin_eof'] = not fin
+        if not fin:
+            attempt_event(attempt, 'fin_eof')
+        require(fin == b'', 'BACKEND_FIN_NOT_PROPAGATED')
+    attempt_event(attempt, 'complete')
+    return {
+        'round': number,
+        'backend': result['backend'],
+        'bytes': result['bytes'],
+        'sha256': result['sha256'],
+        'fin_propagated': True,
+        'device': attempt['device'],
+        'local': attempt['local'],
+        'peer': attempt['peer'],
+    }
+
+
+def require_revocation_config(config):
+    scope = (config['device'], config['source_text'], config['destination_text'])
+    require(
+        scope in (('eno1', IPV6_SOURCES[2], IPV6_LISTEN),
+                  (DEVICE, HOME_IPV6_SOURCES[2], HOME_LISTEN))
+        and config['rounds'] == 1 and config['timeout_seconds'] <= 20,
+        'REVOCATION_CLIENT_SCOPE_REQUIRED',
+    )
+
+
+def client_scope_class(config):
+    """The fixed client family this tuple belongs to; used only for reporting."""
+    if config['destination_text'] == HOME_LISTEN:
+        return 'home-ipv6'
+    if ipaddress.ip_address(config['source'][0]).version == 6:
+        return 'campus-ipv6'
+    return 'campus-ipv4'
+
+
+def client_window(config):
+    """Which of the two fixed home windows this source belongs to, or `None`.
+
+    The Member keeps its original `max_connections` and lease timeout, so one window is
+    four TCP attempts. The two windows use disjoint source ports, so a second window never
+    reuses the first window's TIME_WAIT tuples. Only the home destination has windows; the
+    port is already restricted to the eight fixed sources by `client_config`.
+    """
+    if config['destination_text'] != HOME_LISTEN:
+        return None
+    return (
+        'home-window-2'
+        if config['source'][1] in HOME_SOURCE_PORTS[4:]
+        else 'home-window-1'
+    )
+
+
+def external_client(config_path, anchor_fd=None, await_revocation=False):
     chosen = None
     try:
         config = load_config(config_path, client_config)
+        if await_revocation:
+            require_revocation_config(config)
         chosen = chosen_anchor(anchor_fd, config['physical_netns_fd'], allow_none=True)
         # Only the original host namespace: a fresh netns would silently lose the device.
         anchor, anchor_source = host_namespace_anchor(chosen)
     except (OSError, RuntimeError) as error:
-        emit({'status': 'FAIL', 'reason': type(error).__name__ + ':' + str(error)})
+        emit({
+            'status': 'FAIL', 'reason': type(error).__name__ + ':' + str(error),
+            'outcome': 'local_error', 'attempts': [],
+            'await_revocation': await_revocation,
+        })
         return 1
     # The anchor already proved the namespace; releasing it keeps the host handle from
     # staying open while this role runs. Errors here are non-fatal and disappear with exit.
@@ -1246,43 +1537,46 @@ def external_client(config_path, anchor_fd=None):
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(config['timeout_seconds'] * config['rounds'] + 5)
     rounds = []
+    attempts = []
     reason = None
+    outcome = 'success'
     try:
         for number in range(config['rounds']):
-            stream = bind_physical(
-                config['device'],
-                config['source'],
-                config['destination'],
-                config['timeout_seconds'],
-            )
-            with stream:
-                label = base.receive(stream, 16)
-                require(len(label) == 16, 'BACKEND_LABEL_MISSING')
-                stream.sendall(config['payload'])
-                stream.shutdown(socket.SHUT_WR)
-                result = base.verify(
-                    label + base.receive(stream, 40), config['payload']
-                )
-                require(result['backend'] == BACKEND_LABEL, 'UNEXPECTED_BACKEND')
-                require(stream.recv(1) == b'', 'BACKEND_FIN_NOT_PROPAGATED')
-            rounds.append(
-                {
-                    'round': number,
-                    'backend': result['backend'],
-                    'bytes': result['bytes'],
-                    'sha256': result['sha256'],
-                    'fin_propagated': True,
+            attempt = {
+                'round': number, 'phase': 'configuration', 'events': {},
+                'await_revocation': await_revocation,
+                'label_bytes': 0, 'label_eof': False,
+                'reply_bytes': 0, 'reply_eof': False,
+                'fin_bytes': 0, 'fin_eof': False,
+            }
+            attempts.append(attempt)
+            try:
+                rounds.append(client_attempt(config, number, attempt, await_revocation))
+            except (OSError, RuntimeError) as error:
+                attempt['outcome'] = classify_attempt(error, attempt['phase'])
+                attempt['reason'] = attempt_reason(error)
+                attempt['events']['failed'] = {
+                    'unix': time.time(), 'monotonic': time.monotonic(),
                 }
-            )
+                raise
+            attempt['outcome'] = 'success'
     except (OSError, RuntimeError) as error:
-        reason = type(error).__name__ + ':' + str(error)
+        reason = attempt_reason(error)
+        outcome = attempt['outcome']
     finally:
         signal.alarm(0)
     report = {
-        'scope': 'physical same-campus external client; the opaque payload carries TLS/SSH '
-        'markers and is not TLS or SSH authentication',
+        'scope': ('physical cross-network IPv6 external client; '
+        if ipaddress.ip_address(config['source'][0]).version == 6 else
+        'physical same-campus IPv4 external client; ')
+        + 'the opaque payload is not TLS or SSH authentication',
+        'scope_class': client_scope_class(config),
+        'window': client_window(config),
         'status': 'FAIL' if reason else 'PASS_CLIENT_PHYSICAL_TCP_NOT_ACCEPTED',
         'reason': reason,
+        'outcome': outcome,
+        'await_revocation': await_revocation,
+        'attempts': attempts,
         'authenticated': False,
         'mesh_started': False,
         'host_network_changed': False,
@@ -1292,8 +1586,8 @@ def external_client(config_path, anchor_fd=None):
         'physical_netns_fd_closed': chosen_closed,
         'physical_netns_inode': anchor,
         'physical_netns_source': anchor_source,
-        'source': CLIENT_SOURCE,
-        'destination': CLIENT_DESTINATION,
+        'source': config['source_text'],
+        'destination': config['destination_text'],
         'rounds': rounds,
         'elapsed_seconds': time.monotonic() - started,
     }
@@ -1327,6 +1621,9 @@ def self_test():
     assert config['bind'] == [BIND] and config['device'] == DEVICE
     assert config['duration_seconds'] == DEFAULT_DURATION
     assert config['guest_bind'] is None
+    assert coordinator_config({**canonical, 'exposure_listen': IPV6_LISTEN})[
+        'exposure_listen'
+    ] == IPV6_LISTEN
     assert (
         coordinator_config({**canonical, 'guest_bind': GUEST_BIND})['guest_bind']
         == GUEST_BIND
@@ -1404,6 +1701,405 @@ def self_test():
         except RuntimeError:
             continue
         raise AssertionError(f'accepted client without {missing}')
+
+    ipv6_client = {
+        'device': 'eno1', 'source': IPV6_SOURCES[0], 'destination': IPV6_LISTEN
+    }
+    parsed6 = client_config(ipv6_client)
+    assert parsed6['device'] == 'eno1'
+    assert parsed6['source'] == ('240e:390:a99:5330::2', 47823)
+    assert parsed6['destination'] == ('2001:da8:7009:6100:7aaa:82ff:fe38:f0d8', 47822)
+    assert parsed6['source_text'] == IPV6_SOURCES[0] and parsed6['destination_text'] == IPV6_LISTEN
+    for port, source in zip((47823, 47824, 47825, 47826), IPV6_SOURCES):
+        selected = client_config({**ipv6_client, 'source': source})
+        assert selected['source'] == ('240e:390:a99:5330::2', port)
+        assert selected['source_text'] == source
+    for change in (
+        {'device': DEVICE},
+        {'source': CLIENT_SOURCE},
+        {'destination': CLIENT_DESTINATION},
+        {'source': IPV6_SOURCES[0].replace('::2', '::3')},
+        {'source': IPV6_SOURCES[0].replace('47823', '47827')},
+        {'destination': IPV6_LISTEN.replace('47822', '47823')},
+        {'source': IPV6_SOURCES[0].replace('::2', '::2%eno1')},
+        {'destination': IPV6_LISTEN.replace('f0d8', 'f0d8%eno1')},
+        {'source': '[::]:47823'},
+    ):
+        try:
+            client_config({**ipv6_client, **change})
+        except RuntimeError:
+            continue
+        raise AssertionError(f'accepted IPv6 client config {change}')
+
+    # The fixed home IPv6 pair: the same campus device sources every carrier from the
+    # campus global address to the one home listener, so no campus inbound rule is needed.
+    home_client = {
+        'device': DEVICE,
+        'source': HOME_IPV6_SOURCES[0],
+        'destination': HOME_LISTEN,
+    }
+    parsed_home = client_config(home_client)
+    assert parsed_home['device'] == DEVICE == 'enp61s0f0np0'
+    assert parsed_home['source'] == (CAMPUS_IPV6, 47825)
+    assert parsed_home['destination'] == (HOME_IPV6, 47822)
+    assert parsed_home['source_text'] == HOME_IPV6_SOURCES[0]
+    assert (DEVICE, HOME_IPV6_SOURCES[0], HOME_LISTEN) in CLIENT_SCOPES
+    assert len(CLIENT_SCOPES) == 1 + len(IPV6_SOURCES) + len(HOME_IPV6_SOURCES)
+    assert len(HOME_IPV6_SOURCES) == 8 and len(CLIENT_SCOPES) == 13
+    for port, source in zip(HOME_SOURCE_PORTS, HOME_IPV6_SOURCES):
+        selected = client_config({**home_client, 'source': source})
+        assert selected['source'] == (CAMPUS_IPV6, port)
+        assert selected['source_text'] == source
+        assert (DEVICE, source, HOME_LISTEN) in CLIENT_SCOPES
+        assert selected['destination'] == (HOME_IPV6, 47822)
+    # Two independent windows of four exact sources; the second never repeats the first,
+    # so its four attempts cannot collide with the first window's TIME_WAIT tuples.
+    assert HOME_SOURCE_PORTS[:4] == (47825, 47826, 47827, 47828)
+    assert HOME_SOURCE_PORTS[4:] == (47829, 47830, 47831, 47832)
+    assert not set(HOME_SOURCE_PORTS[:4]) & set(HOME_SOURCE_PORTS[4:])
+    assert len(set(CLIENT_SCOPES)) == len(CLIENT_SCOPES)
+    # Only this device, this IP and this one destination may carry the home tuples.
+    assert {
+        scope for scope in CLIENT_SCOPES if scope[2] == HOME_LISTEN
+    } == {(DEVICE, source, HOME_LISTEN) for source in HOME_IPV6_SOURCES}
+    # Each tuple is reported as its own fixed family; a window-2 tuple is not a window-1
+    # tuple under another name.
+    assert client_scope_class(parsed_home) == 'home-ipv6'
+    assert client_scope_class(parsed6) == 'campus-ipv6'
+    assert client_scope_class(parsed) == 'campus-ipv4'
+    window2 = client_config({**home_client, 'source': HOME_IPV6_SOURCES[4]})
+    assert window2['source'] == (CAMPUS_IPV6, 47829)
+    assert client_scope_class(window2) == 'home-ipv6'
+    assert window2['source'] != parsed_home['source']
+    assert window2['destination'] == parsed_home['destination']
+    # The two windows are reported as two, and only a home tuple has a window at all.
+    assert client_window(parsed_home) == 'home-window-1'
+    assert client_window(window2) == 'home-window-2'
+    assert client_window(parsed6) is None and client_window(parsed) is None
+    windows = {
+        client_window(client_config({**home_client, 'source': source}))
+        for source in HOME_IPV6_SOURCES
+    }
+    assert windows == {'home-window-1', 'home-window-2'}
+    assert [
+        client_config({**home_client, 'source': source})['source'][1]
+        for source in HOME_IPV6_SOURCES[:4]
+    ] == [47825, 47826, 47827, 47828]
+    assert [
+        client_config({**home_client, 'source': source})['source'][1]
+        for source in HOME_IPV6_SOURCES[4:]
+    ] == [47829, 47830, 47831, 47832]
+    for change in (
+        {'device': 'eno1'},
+        {'device': 'enp61s0f0np1'},
+        {'source': CLIENT_SOURCE},
+        {'source': IPV6_SOURCES[0]},
+        {'source': '[' + CAMPUS_IPV6 + ']:47823'},
+        {'source': '[' + CAMPUS_IPV6 + ']:47824'},
+        {'source': '[' + CAMPUS_IPV6 + ']:47833'},
+        {'source': '[' + CAMPUS_IPV6 + ']:47829%enp61s0f0np0'},
+        {'source': '[' + CAMPUS_IPV6.replace('f0d8', 'f0d9') + ']:47825'},
+        {'source': '[' + CAMPUS_IPV6 + ']:47825%enp61s0f0np0'},
+        {'source': '[::]:47825'},
+        {'source': '[' + HOME_IPV6 + ']:47825'},
+        {'destination': LISTEN},
+        {'destination': IPV6_LISTEN},
+        {'destination': '[' + HOME_IPV6 + ']:47823'},
+        {'destination': '[' + HOME_IPV6.replace('5d4c', '5d4d') + ']:47822'},
+        {'destination': '[' + HOME_IPV6 + ']:47822%enp61s0f0np0'},
+    ):
+        try:
+            client_config({**home_client, **change})
+        except RuntimeError:
+            continue
+        raise AssertionError(f'accepted home IPv6 client config {change}')
+
+    # Exercise both families without creating a network socket.
+    class FakeSocket:
+        def __init__(self, family, kind, fault):
+            self.family, self.kind, self.fault = family, kind, fault
+            self.closed = False
+            self.connected = False
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def setsockopt(self, level, option, value):
+            if option == SO_BINDTODEVICE:
+                self.device = value
+
+        def getsockopt(self, level, option, length):
+            return b'wrong\0' if self.fault == 'device' else self.device
+
+        def bind(self, source):
+            self.source = source
+
+        def getsockname(self):
+            result = self.source + ((0, 0) if self.family == socket.AF_INET6 else ())
+            if self.fault == 'local':
+                return (result[0], result[1] + 1) + result[2:]
+            if self.fault == 'local_scope':
+                return result[:2] + (0, 1)
+            if self.fault == 'local_flow':
+                return result[:2] + (1, 0)
+            return result
+
+        def connect(self, destination):
+            self.destination = destination
+            self.connected = True
+
+        def getpeername(self):
+            result = self.destination + ((0, 0) if self.family == socket.AF_INET6 else ())
+            if self.fault == 'peer':
+                return (result[0], result[1] + 1) + result[2:]
+            if self.fault == 'peer_scope':
+                return result[:2] + (0, 1)
+            if self.fault == 'peer_flow':
+                return result[:2] + (1, 0)
+            return result
+
+        def close(self):
+            self.closed = True
+
+    original_socket = socket.socket
+    try:
+        cases = [(parsed, socket.AF_INET)] + [
+            (client_config({**ipv6_client, 'source': source}), socket.AF_INET6)
+            for source in IPV6_SOURCES
+        ] + [
+            (client_config({**home_client, 'source': source}), socket.AF_INET6)
+            for source in HOME_IPV6_SOURCES
+        ]
+        for selected, family in cases:
+            faults = [None, 'device', 'local', 'peer']
+            if family == socket.AF_INET6:
+                faults += ['local_scope', 'local_flow', 'peer_scope', 'peer_flow']
+            for fault in faults:
+                created = []
+
+                def fake_socket(actual_family, kind):
+                    result = FakeSocket(actual_family, kind, fault)
+                    created.append(result)
+                    return result
+
+                socket.socket = fake_socket
+                try:
+                    stream = bind_physical(
+                        selected['device'], selected['source'], selected['destination'], 20
+                    )
+                except RuntimeError:
+                    assert fault is not None and created[0].closed, fault
+                else:
+                    assert fault is None and stream.family == family
+                    assert stream.kind == socket.SOCK_STREAM and stream.connected
+                    observed = socket_observation(
+                        stream, selected['device'], selected['source'], selected['destination']
+                    )
+                    assert observed['device'] == selected['device']
+                    assert observed['local'][:2] == selected['source']
+                    assert observed['peer'][:2] == selected['destination']
+                    stream.close()
+        try:
+            bind_physical('eno1', parsed6['source'], parsed['destination'], 20)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('accepted mixed-family socket')
+        # The home tuples are bound to their own device and destination only: the campus
+        # IPv6 source with the home listener, a home source with the campus listener, the
+        # campus IPv4 client device and an unnamed port are all refused before any socket.
+        for (device, source, destination) in (
+            (DEVICE, parsed6['source'], parsed_home['destination']),
+            ('eno1', parsed_home['source'], parsed_home['destination']),
+            (DEVICE, parsed_home['source'], parsed6['destination']),
+            (DEVICE, parsed_home['source'], (HOME_IPV6, 47833)),
+            (DEVICE, parsed_home['source'], (HOME_IPV6, 47821)),
+            ('ens18', parsed_home['source'], parsed_home['destination']),
+            ('tailscale0', parsed_home['source'], parsed_home['destination']),
+        ):
+            try:
+                bind_physical(device, source, destination, 20)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(
+                    f'accepted unsigned scope {(device, source, destination)}'
+                )
+    finally:
+        socket.socket = original_socket
+
+    # Simulated client attempts retain actual partial reads, failure stages and timings.
+    class AttemptSocket(FakeSocket):
+        def __init__(self, family, kind, failure, reads):
+            super().__init__(family, kind, None)
+            self.failure = failure
+            self.reads = list(reads)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def bind(self, source):
+            if self.failure == 'bind':
+                raise OSError(errno.EADDRNOTAVAIL, 'bad source')
+            super().bind(source)
+
+        def connect(self, destination):
+            if self.failure == 'refused':
+                raise OSError(errno.ECONNREFUSED, 'refused')
+            if self.failure == 'timeout':
+                raise TimeoutError('timed out')
+            super().connect(destination)
+
+        def recv(self, count):
+            part = self.reads.pop(0)
+            if isinstance(part, BaseException):
+                raise part
+            return part
+
+        def sendall(self, payload):
+            pass
+
+        def shutdown(self, how):
+            pass
+
+    try:
+        for failure, reads, expected, phase in (
+            ('bind', [], 'local_error', 'socket_setup'),
+            ('refused', [], 'refused', 'connect_start'),
+            ('timeout', [], 'timeout', 'connect_start'),
+            (None, [b'abc', b''], 'eof', 'label_eof'),
+            (None, [OSError(errno.ECONNRESET, 'reset')], 'reset', 'label_receive'),
+            (None, [b'backend-1'.ljust(16, b' '), b'123', b''], 'eof', 'reply_eof'),
+        ):
+            socket.socket = lambda family, kind: AttemptSocket(family, kind, failure, reads)
+            attempt = {
+                'round': 0, 'phase': 'configuration', 'events': {},
+                'label_bytes': 0, 'label_eof': False,
+                'reply_bytes': 0, 'reply_eof': False,
+                'fin_bytes': 0, 'fin_eof': False,
+            }
+            try:
+                client_attempt(parsed6, 0, attempt)
+            except (RuntimeError, OSError) as error:
+                assert classify_attempt(error, attempt['phase']) == expected
+                assert attempt['phase'] == phase
+            else:
+                raise AssertionError(f'accepted simulated failure {failure}')
+            if expected in ('eof', 'reset'):
+                events = attempt['events']
+                assert events['connect_start']['monotonic'] <= events['connected']['monotonic']
+                assert events['connected']['monotonic'] <= events['socket_observed']['monotonic']
+                assert attempt['device'] == parsed6['device']
+                assert attempt['local'][:2] == parsed6['source']
+                assert attempt['peer'][:2] == parsed6['destination']
+            if phase == 'label_eof':
+                assert attempt['label_bytes'] == 3 and attempt['label_eof']
+            if phase == 'reply_eof':
+                assert attempt['label_bytes'] == 16 and attempt['reply_bytes'] == 3
+                assert attempt['reply_eof'] and 'shutdown_write' in attempt['events']
+        assert classify_attempt(OSError(errno.ECONNRESET, 'reset'), 'socket_observation') == 'local_error'
+        assert classify_attempt(TimeoutError(), 'connect_start') == 'timeout'
+    finally:
+        socket.socket = original_socket
+
+    # The revocation control path uses simulated stdin and sockets only.
+    revocation_config = client_config({**ipv6_client, 'source': IPV6_SOURCES[2]})
+    require_revocation_config(revocation_config)
+    home_revocation = client_config({**home_client, 'source': HOME_IPV6_SOURCES[2]})
+    require_revocation_config(home_revocation)
+    for invalid in (
+        parsed6,
+        parsed_home,
+        {**home_revocation, 'rounds': 2},
+        {**home_revocation, 'timeout_seconds': 21},
+        {**revocation_config, 'rounds': 2},
+        {**revocation_config, 'timeout_seconds': 21},
+    ):
+        try:
+            require_revocation_config(invalid)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('accepted invalid revocation scope')
+
+    class FakeInput:
+        def fileno(self):
+            return 123
+
+    original_stdin, original_select, original_read = sys.stdin, select.select, os.read
+    try:
+        for control, data, expected, expected_phase in (
+            (b'arm\n', b'', 'eof', 'revocation_eof'),
+            (b'bad\n', b'', 'local_error', 'await_arm'),
+            (b'', b'', 'local_error', 'await_arm'),
+            (None, b'', 'timeout', 'await_arm'),
+            (b'arm\n', b'x', 'other_error', 'revocation_receive'),
+            (b'arm\n', OSError(errno.ECONNRESET, 'reset'), 'reset', 'revocation_receive'),
+        ):
+            remaining = bytearray(control or b'')
+            sys.stdin = FakeInput()
+            select.select = lambda readers, writers, errors, timeout: (
+                [] if control is None else readers, [], []
+            )
+            os.read = lambda fd, count: bytes([remaining.pop(0)]) if remaining else b''
+            created = []
+
+            def revocation_socket(family, kind):
+                stream = AttemptSocket(
+                    family, kind, None, [b'backend-1'.ljust(16, b' '), data]
+                )
+                stream.sent = False
+                stream.shut = False
+                stream.sendall = lambda payload: setattr(stream, 'sent', True)
+                stream.shutdown = lambda how: setattr(stream, 'shut', True)
+                created.append(stream)
+                return stream
+
+            socket.socket = revocation_socket
+            attempt = {
+                'round': 0, 'phase': 'configuration', 'events': {},
+                'label_bytes': 0, 'label_eof': False,
+                'reply_bytes': 0, 'reply_eof': False,
+                'fin_bytes': 0, 'fin_eof': False,
+            }
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    client_attempt(revocation_config, 0, attempt, True)
+                except (RuntimeError, OSError) as error:
+                    assert classify_attempt(error, attempt['phase']) == expected
+                    assert attempt['phase'] == expected_phase
+                else:
+                    raise AssertionError('revocation attempt unexpectedly succeeded')
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            assert rows[0]['event'] == 'client_backend_ready'
+            assert rows[0]['label_hex'] == b'backend-1'.ljust(16, b' ').hex()
+            assert not created[0].sent and not created[0].shut
+            if control == b'arm\n':
+                assert rows[1]['event'] == 'revocation_armed'
+                assert rows[0]['monotonic'] <= rows[1]['monotonic']
+                assert rows[1]['local'][:2] == list(revocation_config['source'])
+                if expected == 'eof':
+                    assert attempt['revocation_bytes'] == 0
+                    assert attempt['events']['revocation_eof']['monotonic'] >= rows[1]['monotonic']
+            else:
+                assert len(rows) == 1
+
+        # The ordinary positive path must not consult stdin or select.
+        select.select = lambda *args: (_ for _ in ()).throw(AssertionError('unexpected stdin'))
+        os.read = lambda *args: (_ for _ in ()).throw(AssertionError('unexpected stdin'))
+        payload = parsed6['payload']
+        response = hashlib.sha256(payload).digest() + len(payload).to_bytes(8, 'big')
+        socket.socket = lambda family, kind: AttemptSocket(
+            family, kind, None, [b'backend-1'.ljust(16, b' '), response, b'']
+        )
+        positive = {'events': {}, 'label_bytes': 0, 'reply_bytes': 0}
+        assert client_attempt(parsed6, 0, positive)['fin_propagated']
+    finally:
+        sys.stdin, select.select, os.read = original_stdin, original_select, original_read
+        socket.socket = original_socket
 
     for malformed in ('', '0 0\n', '0 0 1 2\n', '0 x 1\n', '0 0 context\n'):
         try:
@@ -1965,6 +2661,7 @@ def main():
     parser.add_argument('--self-test', action='store_true')
     parser.add_argument('--member', type=Path, metavar='CONFIG')
     parser.add_argument('--external-client', type=Path, metavar='CONFIG')
+    parser.add_argument('--await-revocation', action='store_true')
     parser.add_argument(
         '--physical-netns-fd',
         type=int,
@@ -1972,6 +2669,10 @@ def main():
         help='inherited read-only netns fd opened before `unshare --user`',
     )
     args = parser.parse_args()
+    if args.await_revocation and (
+        args.external_client is None or args.member is not None or args.self_test
+    ):
+        parser.error('--await-revocation requires only --external-client')
     if args.self_test:
         self_test()
         return 0
@@ -1980,7 +2681,9 @@ def main():
     if args.member is not None:
         return coordinate(args.member, args.physical_netns_fd)
     if args.external_client is not None:
-        return external_client(args.external_client, args.physical_netns_fd)
+        return external_client(
+            args.external_client, args.physical_netns_fd, args.await_revocation
+        )
     parser.error(
         'explicit --member CONFIG, --external-client CONFIG or --self-test needed'
     )

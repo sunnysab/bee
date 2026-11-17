@@ -71,6 +71,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shutil
 import signal
@@ -195,11 +196,16 @@ def require(ok, code):
         raise RuntimeError(code)
 
 
-def selected_cases(process_restart, restart_fault, tcp_recovery, lifecycle_cycles=False):
+def selected_cases(process_restart, restart_fault, tcp_recovery, lifecycle_cycles=False,
+                   wan_mismatch=False):
     require(not (tcp_recovery and (process_restart or restart_fault)), 'CASE_MODES_CONFLICT')
     require(not (lifecycle_cycles and (process_restart or restart_fault or tcp_recovery)),
             'CASE_MODES_CONFLICT')
+    require(not (wan_mismatch and (process_restart or restart_fault or tcp_recovery or lifecycle_cycles)),
+            'CASE_MODES_CONFLICT')
     require(not restart_fault or process_restart, 'RESTART_FAULT_REQUIRES_RESTART')
+    if wan_mismatch:
+        return {'dht-wan-mismatch': CASES['dht-wan-mismatch']}
     if lifecycle_cycles:
         return LIFECYCLE_CASES
     if tcp_recovery:
@@ -1291,6 +1297,14 @@ def topology():
             'v6_default': checked(['ip', '-6', 'route', 'show', 'default'])}
 
 
+def topology_unchanged(before, after):
+    def configuration(snapshot):
+        # RA route lifetimes count down without changing the route's configuration.
+        return {**snapshot, 'v6_default': re.sub(r'\bexpires [0-9]+sec\b',
+                                                'expires <countdown>sec', snapshot['v6_default'])}
+    return configuration(before) == configuration(after)
+
+
 def remaining(started, budget=CASE_TIMEOUT):
     """The rest of this case's own budget, so readiness never opens a second window."""
     return max(1.0, budget - (time.monotonic() - started))
@@ -1486,7 +1500,7 @@ def run_case(args, case, binary):
         environment = ['env', 'BEE_PERF_ALLOW=owned',
                        'BEE_PERF_NETNS=' + str(holders['client']['inode']),
                        'BEE_PERF_USERNS=' + str(userns_inode()),
-                       'BEE_PERF_INPUT=' + str(input_dir), 'TMPDIR=' + str(input_dir),
+                       'BEE_PERF_INPUT=' + str(input_dir),
                        'BEE_NETWORK_NS_WITNESS=' + namespace_target(holders['witness']['fd'])]
 
         environment.extend(restart_environment(case, os.getpid()))
@@ -1498,7 +1512,8 @@ def run_case(args, case, binary):
                                    '--test-threads=1'])
 
         entry['argv'] = test_argv(selected_cases(args.process_restart, args.restart_fault,
-                                                 args.tcp_recovery, args.lifecycle_cycles)[case])
+                                                 args.tcp_recovery, args.lifecycle_cycles,
+                                                 args.wan_mismatch)[case])
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
         owner.wait(timeout=remaining(case_started, budget))
@@ -1514,7 +1529,7 @@ def run_case(args, case, binary):
                 ns_run(module, holders['router1'], ['nft', '-j', 'list', 'ruleset']))
         process = spawn_logged(module, fixture, holders['client'], entry['argv'],
                                directory / 'case.log')
-        if case in RESTART_CASES or case in (TCP_RECOVERY_CASE, LIFECYCLE_CASE):
+        if case in RESTART_CASES or case in (TCP_RECOVERY_CASE, LIFECYCLE_CASE) or args.wan_mismatch:
             entry['attempted'] = True
             record(directory / 'attempted.json', {'attempted': True})
         if case in RESTART_CASES:
@@ -1637,7 +1652,7 @@ def run_case(args, case, binary):
 def owned_matrix(args):
     binary = args.run / 'mesh-lab-tests'
     selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery,
-                              args.lifecycle_cycles)
+                              args.lifecycle_cycles, args.wan_mismatch)
     manifest = {'status': 'FAILED', 'cases': [], 'planned_cases': len(selected),
                 'attempted_cases': 0, 'recorded_cases': 0,
                 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
@@ -1664,7 +1679,7 @@ def owned_matrix(args):
                 break
         manifest['attempted_cases'] = (sum(entry.get('attempted') is True for entry in manifest['cases'])
                                        if args.process_restart or args.tcp_recovery or args.lifecycle_cycles
-                                       else len(manifest['cases']))
+                                       or args.wan_mismatch else len(manifest['cases']))
         manifest['recorded_cases'] = sum(entry['status'] == 'RECORDED' for entry in manifest['cases'])
         # The deliberate negative is its own line: it satisfies its case without being a pass.
         manifest['expected_failure_cases'] = expected_failure_cases(manifest['cases'])
@@ -1762,6 +1777,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--lifecycle-cycles', action='store_true',
                         help='run only the fixed mapping/discovery lifecycle case')
+    parser.add_argument('--wan-mismatch', action='store_true',
+                        help='run only the fixed DHT WAN mismatch case')
     parser.add_argument('--tcp-recovery', action='store_true',
                         help='run only the fixed TCP/DHT recovery case')
     parser.add_argument('--process-restart', action='store_true',
@@ -1782,7 +1799,7 @@ def main():
     parser.add_argument('--host-mountns', help=argparse.SUPPRESS)
     args = parser.parse_args()
     selected = selected_cases(args.process_restart, args.restart_fault, args.tcp_recovery,
-                              args.lifecycle_cycles)
+                              args.lifecycle_cycles, args.wan_mismatch)
     if args.self_check:
         return self_check()
     require(args.output is not None, 'OUTPUT_REQUIRED')
@@ -1812,6 +1829,7 @@ def main():
     before = topology()
     original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     manifest = {'status': 'FAILED', 'test_sha256': args.test_sha256, 'stock_sha256': STOCK_SHA,
+                'host_topology_before': before,
                 'planned_cases': len(selected), 'attempted_cases': 0, 'recorded_cases': 0,
                 'not_measured': ['packet_capture', 'public_reachability']}
     child = None
@@ -1832,6 +1850,8 @@ def main():
             command.append('--lifecycle-cycles')
         if args.tcp_recovery:
             command.append('--tcp-recovery')
+        if args.wan_mismatch:
+            command.append('--wan-mismatch')
         signal.signal(signal.SIGINT, interrupt)
         signal.signal(signal.SIGTERM, interrupt)
         manifest['argv'] = command
@@ -1840,7 +1860,8 @@ def main():
         try:
             observed_returncode = observe_coordinator(
                 child, RESTART_TIMEOUT if args.process_restart else
-                TCP_RECOVERY_TIMEOUT if args.tcp_recovery or args.lifecycle_cycles else OUTER_TIMEOUT)
+                TCP_RECOVERY_TIMEOUT if args.tcp_recovery or args.lifecycle_cycles
+                or args.wan_mismatch else OUTER_TIMEOUT)
         except subprocess.TimeoutExpired:
             manifest['error'] = 'OUTER_TIMEOUT'
             raise
@@ -1848,19 +1869,19 @@ def main():
         for case in selected:
             path = directory / 'matrix' / case / 'case.json'
             if path_kind(path) != 'file':
-                marker_exists = ((args.process_restart or args.tcp_recovery or args.lifecycle_cycles)
+                tracked = (args.process_restart or args.tcp_recovery or args.lifecycle_cycles
+                           or args.wan_mismatch)
+                marker_exists = (tracked
                                  and path_kind(directory / 'matrix' / case / 'attempted.json') == 'file')
-                manifest.setdefault('cases', []).append(
-                    missing_case_record(case, args.process_restart or args.tcp_recovery or args.lifecycle_cycles,
-                                        marker_exists))
-                if args.process_restart or args.tcp_recovery or args.lifecycle_cycles:
+                manifest.setdefault('cases', []).append(missing_case_record(case, tracked, marker_exists))
+                if tracked:
                     if marker_exists:
                         manifest['attempted_cases'] += 1
                     manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                 continue
             with path.open() as handle:
                 manifest.setdefault('cases', []).append(json.load(handle))
-            if not (args.process_restart or args.tcp_recovery or args.lifecycle_cycles) or manifest['cases'][-1].get('attempted') is True:
+            if not (args.process_restart or args.tcp_recovery or args.lifecycle_cycles or args.wan_mismatch) or manifest['cases'][-1].get('attempted') is True:
                 manifest['attempted_cases'] += 1
         manifest['recorded_cases'] = sum(entry.get('status') == 'RECORDED'
                                         for entry in manifest['cases'])
@@ -1888,8 +1909,8 @@ def main():
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     manifest['cleanup_error'] = repr(error)
                     manifest['status'] = 'FAILED'
-            if (args.tcp_recovery or args.lifecycle_cycles) and 'cases' not in manifest:
-                case = LIFECYCLE_CASE if args.lifecycle_cycles else TCP_RECOVERY_CASE
+            if (args.tcp_recovery or args.lifecycle_cycles or args.wan_mismatch) and 'cases' not in manifest:
+                case = next(iter(selected))
                 case_dir = directory / 'matrix' / case
                 marker = path_kind(case_dir / 'attempted.json') == 'file'
                 manifest['attempted_cases'] = int(marker)
@@ -1908,9 +1929,11 @@ def main():
                     manifest['attempted_cases_status'] = 'LOWER_BOUND_MISSING_CASE_RECORD'
                     manifest['cases'] = [missing_case_record(case, True, marker)]
             try:
-                manifest['host_unchanged'] = topology() == before
-            except (OSError, RuntimeError, subprocess.SubprocessError):
+                manifest['host_topology_after'] = topology()
+                manifest['host_unchanged'] = topology_unchanged(before, manifest['host_topology_after'])
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 manifest['host_unchanged'] = False
+                manifest['host_guard_error'] = repr(error)
             if not manifest['host_unchanged']:
                 manifest['status'] = 'FAILED'
             try:
@@ -1924,6 +1947,21 @@ def main():
 
 
 def self_check():
+    topology_before = {'interfaces': 'lo eno1', 'v4_default': 'default via 192.0.2.1 dev eno1',
+                       'v6_default': 'default via fe80::1 dev eno1 metric 1024 expires 1745sec hoplimit 64\n'}
+    topology_after = {**topology_before,
+                      'v6_default': topology_before['v6_default'].replace('1745sec', '1737sec')}
+    assert topology_unchanged(topology_before, topology_after)
+    assert topology_before != topology_after, 'raw countdown evidence must remain unchanged'
+    for key, value in (
+            ('interfaces', 'lo'), ('v4_default', ''), ('v6_default', ''),
+            ('v6_default', topology_before['v6_default'] * 2),
+            ('v6_default', topology_before['v6_default'].replace('fe80::1', 'fe80::2')),
+            ('v6_default', topology_before['v6_default'].replace('eno1', 'eno2')),
+            ('v6_default', topology_before['v6_default'].replace('1024', '100')),
+            ('v6_default', topology_before['v6_default'].replace('expires 1745sec ', '')),
+            ('v6_default', topology_before['v6_default'].replace('hoplimit 64', 'hoplimit 63'))):
+        assert not topology_unchanged(topology_before, {**topology_after, key: value}), key
     # Simulated exit, timeout and observation error all keep the leader unreaped until both signals.
     class FakeChild:
         pid = 4242
@@ -2014,6 +2052,20 @@ def self_check():
     assert tuple(selected_cases(True, None, False)) == tuple(RESTART_CASES)
     assert selected_cases(False, None, True) == TCP_RECOVERY_CASES
     assert selected_cases(False, None, False, True) == LIFECYCLE_CASES
+    assert selected_cases(False, None, False, False, True) == {
+        'dht-wan-mismatch': CASES['dht-wan-mismatch']}
+    assert case_budget('dht-wan-mismatch') == 75 < TCP_RECOVERY_TIMEOUT == 95
+    for restart, fault, tcp, lifecycle in ((True, None, False, False),
+                                           (True, 'parent', False, False),
+                                           (False, 'parent', False, False),
+                                           (False, None, True, False),
+                                           (False, None, False, True)):
+        try:
+            selected_cases(restart, fault, tcp, lifecycle, True)
+        except RuntimeError:
+            pass
+        else:
+            assert False, 'incompatible WAN mismatch mode accepted'
     assert case_budget(LIFECYCLE_CASE) == CASE_TIMEOUT
     assert tuple(LIFECYCLE_CASES.items()) == (
         ('lifecycle-cycles', 'owned_mapping_discovery_cycles_release_resources'),)
