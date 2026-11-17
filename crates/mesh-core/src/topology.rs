@@ -796,6 +796,13 @@ impl Topology {
         }
     }
 
+    /// One live signed Node record, without cloning the whole graph.
+    pub fn node_record(&self, id: &NodeId, wall: u64, now: u64) -> Option<&Record> {
+        let slot = self.nodes.get(id)?;
+        slot.live(wall, now).then_some(())?;
+        slot.record.as_ref()
+    }
+
     pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
         let mut out = Vec::new();
         for slot in self.nodes.values() {

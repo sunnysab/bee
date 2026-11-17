@@ -16,8 +16,11 @@ const TTL_MAX: u64 = 30;
 /// At most 128 candidate peers with at most 4 hints each.
 const MAX_PEERS: usize = 128;
 const MAX_HINTS: usize = 4;
-/// At most 3 automatic attempts per hint per signed version.
+/// At most 3 automatic attempts per tuple in a locally timed round.
 const HINT_ATTEMPTS: u8 = 3;
+const ROUND_MS: u64 = 24_000;
+const BACKOFF_MS: [u64; 5] = [2_000, 4_000, 8_000, 16_000, 30_000];
+const PEER_ATTEMPTS: u8 = MAX_HINTS as u8 * HINT_ATTEMPTS;
 /// At least 2000 ms between two automatic attempts towards the same peer.
 const PEER_COOLDOWN: u64 = 2_000;
 /// At most 8 automatic attempts per 1000 ms across all peers.
@@ -156,14 +159,19 @@ struct Peer {
     /// (exclusive).
     deadline: u64,
     hints: Vec<EndpointHint>,
-    /// Attempts per stored hint; only a new signed version resets them.
-    counts: Vec<u8>,
+    /// At most twelve attempted tuples, including withdrawn hints, per local round.
+    history: Vec<(SocketAddr, TransportKind, u8)>,
+    used: u8,
+    round_start: Option<u64>,
+    round: usize,
     /// Monotonic time of the last automatic attempt, `None` if never attempted.
     last_attempt: Option<u64>,
 }
 
 /// Best pending dial target during one `next_attempt` scan.
 struct Probe {
+    count: u8,
+    last_attempt: Option<u64>,
     priority: u16,
     address: SocketAddr,
     peer: NodeId,
@@ -269,7 +277,6 @@ impl Directory {
         }
         self.check_native()?;
         let deadline = now.saturating_add(remaining.saturating_mul(1000));
-        let counts = vec![0; hints.len()];
         if let Some(peer) = self.peers.get_mut(&update.peer) {
             match update.sequence.cmp(&peer.sequence) {
                 Ordering::Less => return Err(Error::Invalid("STALE_SEQUENCE")),
@@ -281,13 +288,11 @@ impl Directory {
                     return Ok(false);
                 }
                 Ordering::Greater => {
-                    // A new signed version replaces the hint list and its per-hint
-                    // credit; the peer cooldown keeps running across versions.
+                    // Freshness and ordering do not issue new local attempt credit.
                     peer.sequence = update.sequence;
                     peer.expires = update.expires;
                     peer.deadline = deadline;
                     peer.hints = hints;
-                    peer.counts = counts;
                     return Ok(true);
                 }
             }
@@ -302,7 +307,10 @@ impl Directory {
                 expires: update.expires,
                 deadline,
                 hints,
-                counts,
+                history: Vec::new(),
+                used: 0,
+                round_start: None,
+                round: 0,
                 last_attempt: None,
             },
         );
@@ -344,8 +352,24 @@ impl Directory {
             return None;
         }
         let mut best: Option<Probe> = None;
-        for (id, peer) in &self.peers {
+        for (id, peer) in &mut self.peers {
             if now >= peer.deadline || excluded.contains(id) {
+                continue;
+            }
+            if let Some(start) = peer.round_start {
+                let ready = start
+                    .saturating_add(ROUND_MS)
+                    .saturating_add(BACKOFF_MS[peer.round]);
+                if now >= ready {
+                    peer.history.clear();
+                    peer.used = 0;
+                    peer.round_start = None;
+                    peer.round = (peer.round + 1).min(BACKOFF_MS.len() - 1);
+                } else if now >= start.saturating_add(ROUND_MS) {
+                    continue;
+                }
+            }
+            if peer.used >= PEER_ATTEMPTS {
                 continue;
             }
             if let Some(last) = peer.last_attempt
@@ -354,8 +378,15 @@ impl Directory {
                 continue;
             }
             for (index, hint) in peer.hints.iter().enumerate() {
+                let count = peer
+                    .history
+                    .iter()
+                    .find(|(address, transport, _)| {
+                        *address == hint.address && *transport == hint.transport
+                    })
+                    .map_or(0, |(_, _, count)| *count);
                 if validated.contains(&(*id, hint.address.is_ipv6()))
-                    || peer.counts[index] >= HINT_ATTEMPTS
+                    || count >= HINT_ATTEMPTS
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                     || self
                         .native
@@ -365,11 +396,22 @@ impl Directory {
                     continue;
                 }
                 let better = match &best {
-                    Some(probe) => (hint.priority, hint.address) < (probe.priority, probe.address),
+                    Some(probe) => {
+                        (peer.last_attempt, count, hint.priority, hint.address, *id)
+                            < (
+                                probe.last_attempt,
+                                probe.count,
+                                probe.priority,
+                                probe.address,
+                                probe.peer,
+                            )
+                    }
                     None => true,
                 };
                 if better {
                     best = Some(Probe {
+                        count,
+                        last_attempt: peer.last_attempt,
                         priority: hint.priority,
                         address: hint.address,
                         peer: *id,
@@ -385,9 +427,33 @@ impl Directory {
             .get_mut(&probe.peer)
             .expect("peer iterated above");
         peer.last_attempt = Some(now);
-        peer.counts[probe.hint] += 1;
+        peer.round_start.get_or_insert(now);
+        peer.used += 1;
+        let hint = &peer.hints[probe.hint];
+        if let Some((_, _, count)) = peer.history.iter_mut().find(|(address, transport, _)| {
+            *address == hint.address && *transport == hint.transport
+        }) {
+            *count += 1;
+        } else {
+            peer.history.push((hint.address, hint.transport, 1));
+        }
         self.attempts.push_back(now);
         Some((probe.peer, probe.address))
+    }
+
+    /// Effective signed hints only; callers must still check identity, scope and IO budgets.
+    pub fn current(&self, peer: &NodeId, now: u64) -> Option<(u64, &[EndpointHint])> {
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.check().is_err())
+        {
+            return None;
+        }
+        self.peers
+            .get(peer)
+            .filter(|p| p.deadline > now.max(self.clock))
+            .map(|p| (p.sequence, p.hints.as_slice()))
     }
 
     pub fn remove(&mut self, peer: &NodeId) {
@@ -411,7 +477,17 @@ impl Directory {
             .map(|(id, _)| *id)
             .collect();
         for id in &dead {
-            self.peers.remove(id);
+            let peer = &self.peers[id];
+            // Retain a bounded tombstone until local credit could legitimately renew.
+            // Expiring or withdrawing a signed announcement cannot restart a round.
+            let retain = peer.round_start.is_some_and(|start| {
+                now < start
+                    .saturating_add(ROUND_MS)
+                    .saturating_add(BACKOFF_MS[peer.round])
+            });
+            if !retain {
+                self.peers.remove(id);
+            }
         }
         dead
     }
@@ -1012,7 +1088,29 @@ mod tests {
     }
 
     #[test]
-    fn a_new_version_resets_the_hint_budget_but_not_the_peer_cooldown() {
+    fn renewal_does_not_starve_fallback_candidates() {
+        let (members, peer) = join([9; 32]);
+        let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
+        let hints = vec![
+            hint("127.0.0.1:9000", TransportKind::Udp4, 1),
+            hint("127.0.0.1:9001", TransportKind::Udp4, 5),
+        ];
+        directory
+            .update(update(peer, 1, hints.clone()), &members, 1000, 0)
+            .unwrap();
+        assert_eq!(directory.next_attempt(0), Some((peer, hints[0].address)));
+        // A ten-second NeighborAuth timeout overlaps the next announcement.
+        directory
+            .update(update(peer, 2, hints.clone()), &members, 1010, 10_000)
+            .unwrap();
+        assert_eq!(
+            directory.next_attempt(10_000),
+            Some((peer, hints[1].address))
+        );
+    }
+
+    #[test]
+    fn a_new_version_preserves_credit_and_local_round_backoff() {
         let (members, peer) = join([9; 32]);
         let mut directory = Directory::new(NetScope::LoopbackLab).unwrap();
         let v1 = update(
@@ -1032,10 +1130,12 @@ mod tests {
             vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
         );
         assert!(directory.update(v2, &members, 1000, 5_000).unwrap());
-        // The budget is fresh, so only the 2000 ms cooldown holds the attempt back.
+        // Neither a new sequence nor expiry renewal resets local credit.
         assert!(directory.next_attempt(5_999).is_none());
+        assert!(directory.next_attempt(6_000).is_none());
+        assert!(directory.next_attempt(25_999).is_none());
         assert_eq!(
-            directory.next_attempt(6_000),
+            directory.next_attempt(26_000),
             Some((peer, "127.0.0.1:9000".parse().unwrap()))
         );
     }
@@ -1069,15 +1169,17 @@ mod tests {
         );
         let lower: SocketAddr = "127.0.0.1:9000".parse().unwrap();
         let higher: SocketAddr = "127.0.0.1:9001".parse().unwrap();
-        for at in [0, 2_000, 4_000] {
-            assert_eq!(directory.next_attempt(at), Some((peer, lower)));
+        for (at, address) in [
+            (0, lower),
+            (2_000, higher),
+            (4_000, lower),
+            (6_000, higher),
+            (8_000, lower),
+            (10_000, higher),
+        ] {
+            assert_eq!(directory.next_attempt(at), Some((peer, address)));
         }
-        assert!(directory.next_attempt(5_000).is_none());
-        assert_eq!(directory.next_attempt(6_000), Some((peer, higher)));
-        for at in [8_000, 10_000] {
-            assert_eq!(directory.next_attempt(at), Some((peer, higher)));
-        }
-        // Both hints are exhausted for this signed version.
+        // Both hints are exhausted for this local round.
         assert!(directory.next_attempt(12_000).is_none());
 
         // Fresh peers at 20_000 ms: the global budget is 8 attempts per 1000 ms, not
