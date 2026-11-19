@@ -22,6 +22,16 @@ import time
 from pathlib import Path
 
 MAX_LINE = 64 * 1024
+# Retained stdout is bounded per role: MAX_OUTPUT for ordinary rows plus one MAX_TERMINAL_LINE
+# closing row, so a role's retained text never exceeds MAX_OUTPUT + MAX_TERMINAL_LINE. The
+# closing `stopped`/`guest_stopped` row is both the largest row a role writes and the only
+# receipt of a clean shutdown, so it alone may draw on the smaller terminal allowance. The
+# reproduced field loss was a 258668-character prefix that dropped a 3749-character `stopped`
+# row; the allowance stays at 8 KiB, above that real row and far below one full MAX_LINE. Every
+# other overflow is recorded and refused instead of being cut into a clean run.
+MAX_OUTPUT = 256 * 1024
+MAX_TERMINAL_LINE = 8 * 1024
+TERMINAL_EVENTS = ('stopped', 'guest_stopped')
 DEADLINE = 180
 COMMAND_LOG = None
 
@@ -379,6 +389,8 @@ class Actor:
         self.name = name
         self.lines = queue.Queue(64)
         self.output = []
+        self.terminal_line = None
+        self.overflow = None
         self.stderr = (directory / (name + '.stderr.log')).open('w')
         self.process = subprocess.Popen(
             args,
@@ -392,6 +404,38 @@ class Actor:
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
+    @staticmethod
+    def _terminal_overflow(line):
+        """The refusal code for one over-budget row, or `None` when it is the terminal row.
+
+        Length and the terminating newline are checked before any parsing, so only a
+        complete row inside the terminal allowance is ever decoded. A malformed or
+        pathologically nested row is refused here rather than escaping into the reader
+        thread and letting a stopped child look clean.
+        """
+        if len(line) > MAX_TERMINAL_LINE:
+            return 'TERMINAL_LIMIT'
+        if not line.endswith('\n'):
+            return 'TERMINAL_INCOMPLETE'
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return 'TERMINAL_MALFORMED'
+        if not isinstance(row, dict) or row.get('event') not in TERMINAL_EVENTS:
+            return 'OUTPUT_LIMIT'
+        return None
+
+    def _retain_over_budget(self, line):
+        """Whether one final terminal row may exceed the ordinary retained-output budget."""
+        if self.terminal_line is not None:
+            self.overflow = 'TERMINAL_NOT_LAST'
+        else:
+            self.overflow = self._terminal_overflow(line)
+            if self.overflow is None:
+                self.terminal_line = line
+                return True
+        return False
+
     def _read(self):
         try:
             total = 0
@@ -399,32 +443,54 @@ class Actor:
                 line = self.process.stdout.readline(MAX_LINE + 1)
                 if not line:
                     break
-                total += len(line)
-                if len(line) > MAX_LINE or total > 256 * 1024:
+                if len(line) > MAX_LINE:
+                    self.overflow = 'LINE_LIMIT'
                     break
+                if total + len(line) > MAX_OUTPUT and not self._retain_over_budget(line):
+                    break
+                total += len(line)
                 self.output.append(line)
                 try:
                     self.lines.put(line, timeout=0.5)
                 except queue.Full:
+                    self.overflow = 'QUEUE_LIMIT'
                     break
+        except (OSError, ValueError, RecursionError):
+            # A reader that stops here must not look like a clean child: the EOF receipt
+            # below is still delivered, and `wait`/`stop` refuse the recorded overflow.
+            if self.overflow is None:
+                self.overflow = 'READER_ERROR'
         finally:
             try:
                 self.lines.put_nowait(None)
             except queue.Full:
                 pass
 
+    def _check_output(self):
+        """A cut, oversized or misplaced row is a failure, never a clean run."""
+        require(
+            self.overflow is None,
+            'OWNED_CHILD_OUTPUT_OVERFLOW:' + str(self.overflow),
+        )
+
     def wait(self, event=None, timeout=20):
         until = time.monotonic() + timeout
-        while time.monotonic() < until:
-            line = self.lines.get(timeout=max(0.01, until - time.monotonic()))
+        while True:
+            # A recorded overflow is reported as such before any queued row is trusted:
+            # a stopped reader must never look like a quiet deadline or a clean exit.
+            self._check_output()
+            left = until - time.monotonic()
+            if left <= 0:
+                raise RuntimeError('OWNED_CHILD_DEADLINE')
+            line = self.lines.get(timeout=max(0.01, left))
             if line is None:
+                self._check_output()
                 raise RuntimeError('OWNED_CHILD_EXITED')
             row = json.loads(line)
             if row.get('event') == 'command_error':
                 raise RuntimeError('MEMBER_COMMAND:' + row['reason'])
             if event is None or row.get('event') == event:
                 return row
-        raise RuntimeError('OWNED_CHILD_DEADLINE')
 
     def command(self, command, event):
         self.process.stdin.write(json.dumps(command) + '\n')
@@ -450,6 +516,7 @@ class Actor:
             if not self.reader.is_alive():
                 self.process.stdout.close()
         require(not self.reader.is_alive(), 'CHILD_READER_NOT_STOPPED')
+        self._check_output()
         return self.process.returncode
 
 
@@ -1141,6 +1208,203 @@ def self_test():
             cleanup([ExitFake(args)], role_fixture, role_work, role_output, role_report)
             require(role_report['status'] == ('FAIL_CLEANUP' if role == 'member' else 'PASS_TEST'),
                     'RUST_EXIT_AND_BACKEND_TERM_CONFUSED')
+    # The owned Member is the one role whose closing `stopped` row is both its largest output and
+    # the only receipt of a clean shutdown. These synthetic children prove exactly one such row
+    # survives the ordinary retained-output budget, and that every other overflow is an
+    # observable refusal instead of a child that merely looks clean.
+    child_head = (
+        "import json, select, sys\n"
+        "def emit(**fields):\n"
+        "    sys.stdout.write(json.dumps(fields) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "emit(event='ready')\n"
+    )
+    child_tail = (
+        "select.select([sys.stdin], [], [], 10)\n"
+        "if not sys.stdin.readline():\n"
+        "    raise SystemExit(97)\n"
+    )
+    ready_line = json.dumps({'event': 'ready'}) + '\n'
+    # The field `stopped` row the reproduction dropped was 3749 characters, so the synthetic
+    # terminal row has exactly that length instead of an arbitrary smaller one.
+    field_terminal_chars = 3749
+    terminal_shape = {'event': 'stopped', 'pad': '', 'last': True}
+    terminal_pad = field_terminal_chars - len(json.dumps(terminal_shape) + '\n')
+    terminal_line = json.dumps(
+        {'event': 'stopped', 'pad': 'x' * terminal_pad, 'last': True}
+    ) + '\n'
+    # Filler rows that consume the ordinary retained-output budget exactly, so every later row
+    # is decided by the over-budget path no matter how short it is. A short malformed row is
+    # exactly the case a looser fixture would miss.
+    fill_pad = MAX_LINE - 40
+    fill_overhead = len(json.dumps({'event': 'filler', 'pad': ''}) + '\n')
+    fill_row = fill_pad + fill_overhead
+    fill_pads = []
+    filled = len(ready_line)
+    while MAX_OUTPUT - filled >= fill_row:
+        fill_pads.append(fill_pad)
+        filled += fill_row
+    require(bool(fill_pads), 'SELF_TEST_OUTPUT_BUDGET_TOO_SMALL')
+    remainder = MAX_OUTPUT - filled
+    if remainder < fill_overhead:
+        # Borrow from the previous row so the closing filler row keeps a non-negative pad.
+        fill_pads[-1] -= fill_overhead - remainder
+        filled -= fill_overhead - remainder
+    fill_pads.append(MAX_OUTPUT - filled - fill_overhead)
+    fill_lines = [
+        json.dumps({'event': 'filler', 'pad': 'x' * pad}) + '\n' for pad in fill_pads
+    ]
+    fill_suffix = ''.join(
+        "emit(event='filler', pad='x' * " + str(pad) + ')\n' for pad in fill_pads
+    )
+    terminal_suffix = (
+        "emit(event='stopped', pad='x' * " + str(terminal_pad) + ', last=True)\n'
+    )
+    require(
+        len(ready_line) + sum(len(line) for line in fill_lines) == MAX_OUTPUT
+        and min(fill_pads) >= 0
+        and max(len(line) for line in fill_lines) <= MAX_LINE
+        and len(terminal_line) == field_terminal_chars
+        and len(terminal_line) <= MAX_TERMINAL_LINE,
+        'SELF_TEST_OUTPUT_BUDGET_SHAPE',
+    )
+    with tempfile.TemporaryDirectory(prefix='bee-m6-output-self-') as directory:
+        logs = Path(directory)
+
+        def synthetic(name, suffix):
+            return Actor(
+                [sys.executable, '-B', '-c', child_head + suffix + child_tail],
+                logs,
+                name,
+            )
+
+        def rejected(name, suffix, code):
+            actor = synthetic(name, suffix)
+            try:
+                until = time.monotonic() + 15
+                while actor.overflow is None and time.monotonic() < until:
+                    time.sleep(0.02)
+                require(
+                    actor.overflow == code,
+                    'SELF_TEST_OVERFLOW_CODE:' + code + ':' + str(actor.overflow),
+                )
+                # The child is reaped first so the refusal below is about the recorded
+                # overflow, not about a forced stop of a still-running writer.
+                actor.process.kill()
+                actor.process.wait(timeout=5)
+                try:
+                    actor.stop()
+                except RuntimeError as error:
+                    require(
+                        str(error) == 'OWNED_CHILD_OUTPUT_OVERFLOW:' + code,
+                        'SELF_TEST_OVERFLOW_REFUSAL:' + code + ':' + str(error),
+                    )
+                else:
+                    raise AssertionError('overflow accepted as a clean stop: ' + code)
+            finally:
+                if actor.process.poll() is None:
+                    actor.process.kill()
+                    actor.process.wait(timeout=5)
+                actor.reader.join(timeout=5)
+                actor.stderr.close()
+
+        terminal_actor = synthetic('actor-terminal', fill_suffix + terminal_suffix)
+        require(terminal_actor.wait()['event'] == 'ready', 'SELF_TEST_READY_ROW')
+        until = time.monotonic() + 10
+        while len(terminal_actor.output) < len(fill_lines) + 2 and time.monotonic() < until:
+            time.sleep(0.05)
+        retained = ''.join(terminal_actor.output)
+        require(
+            terminal_actor.overflow is None
+            and retained == ready_line + ''.join(fill_lines) + terminal_line
+            and json.loads(terminal_actor.output[-1])['event'] == 'stopped',
+            'SELF_TEST_TERMINAL_ROW_NOT_RETAINED',
+        )
+        require(
+            MAX_OUTPUT < len(retained) <= MAX_OUTPUT + MAX_TERMINAL_LINE,
+            'SELF_TEST_RETAINED_BOUND',
+        )
+        require(terminal_actor.stop() == 97, 'SELF_TEST_ACTOR_STOP_EXIT')
+        for name, suffix, code in (
+            (
+                'actor-line',
+                "sys.stdout.write('w' * "
+                + str(MAX_LINE + 1000)
+                + " + '\\n')\nsys.stdout.flush()\n",
+                'LINE_LIMIT',
+            ),
+            (
+                'actor-output',
+                fill_suffix + "emit(event='filler', pad='y' * 8000)\n",
+                'OUTPUT_LIMIT',
+            ),
+            (
+                'actor-terminal-limit',
+                fill_suffix
+                + "emit(event='stopped', pad='x' * "
+                + str(MAX_TERMINAL_LINE)
+                + ')\n',
+                'TERMINAL_LIMIT',
+            ),
+            (
+                'actor-terminal-malformed',
+                fill_suffix
+                + "sys.stdout.write('{' + '\"event\": \"stopped\", \"oops\"' + '\\n')\n"
+                + 'sys.stdout.flush()\n',
+                'TERMINAL_MALFORMED',
+            ),
+            (
+                'actor-terminal-not-last',
+                fill_suffix + terminal_suffix + terminal_suffix,
+                'TERMINAL_NOT_LAST',
+            ),
+            (
+                'actor-queue',
+                "for index in range(200):\n    emit(event='row', index=index)\n",
+                'QUEUE_LIMIT',
+            ),
+        ):
+            rejected(name, suffix, code)
+        # A row the reader cannot decode must be refused exactly like an oversized one; the
+        # depth limit is patched so this stays deterministic on any interpreter limit.
+        with patch.object(json, 'loads', side_effect=RecursionError('deep row')):
+            require(
+                Actor._terminal_overflow('[' * 4000 + ']' * 4000 + '\n')
+                == 'TERMINAL_MALFORMED',
+                'SELF_TEST_TERMINAL_DEPTH_REFUSAL',
+            )
+        require(
+            Actor._terminal_overflow(terminal_line) is None
+            and Actor._terminal_overflow(terminal_line[:-1]) == 'TERMINAL_INCOMPLETE',
+            'SELF_TEST_TERMINAL_LENGTH_ORDER',
+        )
+
+        # A reader that dies mid-stream keeps its EOF receipt, so a caller waiting on the
+        # closed queue sees the recorded overflow instead of a clean exit.
+        class BrokenStdout:
+            def readline(self, size):
+                raise OSError('owned stream closed')
+
+        from types import SimpleNamespace
+
+        broken = Actor.__new__(Actor)
+        broken.lines, broken.output = queue.Queue(4), []
+        broken.terminal_line, broken.overflow = None, None
+        broken.process = SimpleNamespace(stdout=BrokenStdout())
+        broken._read()
+        require(
+            broken.overflow == 'READER_ERROR' and broken.lines.get_nowait() is None,
+            'SELF_TEST_READER_ERROR_EOF_RECEIPT',
+        )
+        try:
+            broken._check_output()
+        except RuntimeError as error:
+            require(
+                str(error) == 'OWNED_CHILD_OUTPUT_OVERFLOW:READER_ERROR',
+                'SELF_TEST_READER_ERROR_REFUSAL',
+            )
+        else:
+            raise AssertionError('reader error accepted as a clean child')
     with tempfile.TemporaryDirectory(prefix='bee-m6-signal-self-') as directory:
         parent = Path(directory)
         work = parent / 'work'
