@@ -97,7 +97,7 @@ cargo build -p mesh-lab --locked --features connectivity-dht,connectivity-mappin
 
 **一般 Native 映射现可进入已有受控 Factory。** 有效 HostPermit 只是前置条件；还必须通过实际唯一 IPv4 Mesh socket、命名空间、设备、本地 tuple、声明网关／协议、当前成员及健康已确认 M8 mapping policy 检查。所有 Native 映射都使用受控 Client，没有普通网络 IO 回退；无 Native 的 ControlledPublic 仍拒绝，固定隔离夹具仍执行原精确 FD 检查。配置与源码放行不等于执行授权或映射成功，真实网关操作仍需精确限定本实例端口、协议、期限及回收。
 
-[原提案](adr/member-connectivity-runtime.md)中的完整模块预算、MST1 新准入和整体故障退出合同尚未全部实现。早期 Home／校园／work 实验只通过了私有中继；当前直连结果见[真实网络验收](#真实网络验收)。
+可选后端尚未提供统一模块预算、MST1 准入或后台任务硬退出保证。早期 Home／校园／work 实验只通过了私有中继；当前直连结果见[真实网络验收](#真实网络验收)。
 
 现有 SDK 的 PCP 请求租期为3600秒，NAT-PMP 为7200秒。实验进程的运行期限不等于网关映射租期；退出会尝试回收本实例拥有的映射，但删除失败必须报告，不能保证映射随短实验结束立即消失。实际执行前应将协议、Mesh UDP tuple、请求租期和删除失败风险纳入本次授权，不覆盖或删除其它实例的映射。
 
