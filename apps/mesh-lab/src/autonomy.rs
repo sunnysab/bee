@@ -1104,9 +1104,14 @@ impl Node {
             #[cfg(all(target_os = "linux", feature = "connectivity"))]
             if !self.peer_address_permitted(peer, address) {
                 // Signed hints use the existing dynamic discovery gate, never trusted add_peer.
-                let initiated = self
-                    .begin_discovered_neighbor(peer, address, wall, now)
-                    .is_ok();
+                let initiated = match self.begin_discovered_neighbor(peer, address, wall, now) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        self.stats.control_errors += 1;
+                        self.record_drop(error);
+                        false
+                    }
+                };
                 self.check_native()?;
                 if initiated {
                     self.enrollment.as_mut().expect("present").autonomy.dials += 1;
@@ -1136,7 +1141,14 @@ impl Node {
                     n.endpoints = BTreeMap::from([(address, 0)]);
                 }
             }
-            let initiated = self.begin_neighbor_at(peer, address, wall, now).is_ok();
+            let initiated = match self.begin_neighbor_at(peer, address, wall, now) {
+                Ok(_) => true,
+                Err(error) => {
+                    self.stats.control_errors += 1;
+                    self.record_drop(error);
+                    false
+                }
+            };
             self.check_native()?;
             if initiated {
                 self.enrollment.as_mut().expect("present").autonomy.dials += 1;
@@ -1207,6 +1219,15 @@ pub(crate) mod tests {
             } else {
                 vec!["127.0.0.1:0".parse().unwrap()]
             };
+            Self::with_bindings(count, relay_data, limits, |_| addresses.clone())
+        }
+
+        pub(super) fn with_bindings(
+            count: usize,
+            relay_data: bool,
+            limits: Limits,
+            addresses: impl Fn(usize) -> Vec<SocketAddr>,
+        ) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
             let dir =
@@ -1230,7 +1251,7 @@ pub(crate) mod tests {
                             sequence_file: dir.join(i.to_string()),
                             legacy_mode: None,
                         },
-                        &addresses,
+                        &addresses(i),
                         NetScope::LoopbackLab,
                         limits.clone(),
                         WALL,
@@ -1242,8 +1263,13 @@ pub(crate) mod tests {
             let rt = nodes[0].enrollment.as_ref().unwrap().own.clone();
             let addr = nodes[0].addresses().unwrap();
             for node in &mut nodes[1..] {
-                node.add_bootstrap(rt.clone(), addr.clone(), WALL, 0)
-                    .unwrap();
+                let local = node.addresses().unwrap();
+                let shared = addr
+                    .iter()
+                    .copied()
+                    .filter(|address| local.iter().any(|own| own.is_ipv6() == address.is_ipv6()))
+                    .collect();
+                node.add_bootstrap(rt.clone(), shared, WALL, 0).unwrap();
             }
             Self { nodes, root, dir }
         }
@@ -1437,6 +1463,102 @@ pub(crate) mod tests {
             lab.nodes[2].hop_keys[&(a, be)].hash
         );
     }
+    #[test]
+    fn dualstack_bootstrap_dead_first_ipv4_pin_still_validates_the_live_ipv6_pin() {
+        let mut lab = Lab::dual(2);
+        let root = lab.nodes[0].id();
+        let pinned = lab.nodes[1]
+            .enrollment
+            .as_ref()
+            .expect("enabled")
+            .autonomy
+            .seeds[&root]
+            .clone();
+        assert!(
+            pinned.iter().any(SocketAddr::is_ipv4) && pinned.iter().any(SocketAddr::is_ipv6),
+            "fixture pins both families, actual {pinned:?}"
+        );
+        // Keep the real IPv4 descriptor and its port alive but out of the poll list, so every
+        // IPv4 reply lands in a socket nothing ever reads.
+        let index = lab.nodes[0]
+            .sockets
+            .iter()
+            .position(|socket| socket.local_addr().is_ok_and(|local| local.is_ipv4()))
+            .expect("dual-stack lab binds one IPv4 socket per node");
+        let dead_v4 = lab.nodes[0].sockets.remove(index);
+        let end = 19_500;
+        lab.pump(0, 0);
+        assert!(lab.nodes[1].handshakes.values().any(|h| {
+            h.mode == Mode::NeighborAuth
+                && h.peer == root
+                && h.address.is_some_and(|address| address.is_ipv4())
+        }));
+        lab.pump(25, end);
+        let leaf = &lab.nodes[1];
+        let root_node = &lab.nodes[0];
+        let leaf_v6 = leaf.neighbors[&root]
+            .validated
+            .iter()
+            .filter(|(_, until)| **until > end)
+            .any(|((socket, address), _)| {
+                address.is_ipv6()
+                    && leaf.sockets[*socket]
+                        .local_addr()
+                        .is_ok_and(|local| local.is_ipv6())
+            });
+        let root_v6 = root_node.neighbors[&leaf.id()]
+            .validated
+            .iter()
+            .filter(|(_, until)| **until > end)
+            .any(|((socket, address), _)| {
+                address.is_ipv6()
+                    && root_node.sockets[*socket]
+                        .local_addr()
+                        .is_ok_and(|local| local.is_ipv6())
+            });
+        assert!(
+            leaf_v6 && root_v6,
+            "the live IPv6 pin never authenticated: leaf={leaf_v6} root={root_v6} half_open={} dials={:?} stats={:?}",
+            leaf.handshakes.values().filter(|h| h.peer == root).count(),
+            leaf.enrollment.as_ref().map(|e| e.autonomy.dials),
+            leaf.stats
+        );
+        // The existing busy guard is untouched: one NeighborAuth attempt per peer, ever.
+        assert!(
+            leaf.handshakes
+                .values()
+                .filter(|h| h.mode == Mode::NeighborAuth && h.peer == root)
+                .count()
+                <= 1
+        );
+        // An authenticated tuple, not merely a returned directory candidate.
+        let epoch = leaf
+            .neighbor_epoch(root)
+            .expect("an authenticated IPv6 tuple installs its Hop epoch");
+        assert!(leaf.hop_keys.contains_key(&(root, epoch)));
+        let mut buffer = [0u8; 1200];
+        assert!(
+            dead_v4.recv_from(&mut buffer).is_ok(),
+            "the IPv4 pin has to be a real attempt first: stats={:?}",
+            leaf.stats
+        );
+    }
+    #[test]
+    fn failed_bootstrap_dial_records_the_error_without_granting_new_attempts() {
+        let mut lab = Lab::dual(2);
+        let root = lab.nodes[0].id();
+        // Neither parked socket is polled: IPv4 times out, then IPv6 has no local socket.
+        let _dead_v4 = lab.nodes[0].sockets.remove(0);
+        let _missing_v6 = lab.nodes[1].sockets.remove(1);
+        lab.pump(0, 10_500);
+        let leaf = &lab.nodes[1];
+        assert_eq!(leaf.stats.control_errors, 1);
+        assert_eq!(leaf.stats.last_drop, Some("NO_SOCKET_FAMILY"));
+        assert_eq!(leaf.stats.drop_reasons.get("NO_SOCKET_FAMILY"), Some(&1));
+        assert_eq!(leaf.enrollment.as_ref().unwrap().autonomy.dials, 1);
+        assert!(!leaf.handshakes.values().any(|h| h.peer == root));
+    }
+
     #[test]
     fn cached_records_repair_a_lost_initial_node_flood_without_a_new_signed_version() {
         let mut lab = Lab::new(3);

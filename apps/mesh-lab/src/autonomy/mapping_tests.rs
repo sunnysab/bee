@@ -436,27 +436,49 @@ fn failed_replacement_blocks_residual_queue_and_topology_anti_entropy_with_bound
 #[test]
 fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     let runtime = test_runtime();
-    let mut lab = Lab::dual(3);
-    lab.pump(0, 1500);
-    // This fixture installs a specific IPv6 relay path, independent of discovery's family order.
-    for (source, destination) in [(0, 1), (1, 2)] {
-        let peer = lab.nodes[destination].id();
-        let address = lab.nodes[destination].addresses().unwrap()[1];
+    // Only the source needs IPv4 for the mapping under test. Keep both relay hops IPv6.
+    let mut lab = Lab::with_bindings(3, true, crate::Limits::default(), |index| {
+        let ipv6 = "[::1]:0".parse().unwrap();
+        if index == 0 {
+            vec!["127.0.0.1:0".parse().unwrap(), ipv6]
+        } else {
+            vec![ipv6]
+        }
+    });
+    let ids = [lab.nodes[0].id(), lab.nodes[1].id(), lab.nodes[2].id()];
+    for (source, destination) in [(0, 1), (1, 2), (2, 1)] {
+        let ticket = lab.nodes[destination]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .own
+            .clone();
+        let address = lab.nodes[destination].addresses().unwrap()[0];
         lab.nodes[source]
-            .reserve_discovery_tuple(peer, address)
-            .unwrap();
-        lab.nodes[source]
-            .begin_neighbor_on(peer, 1, address, WALL + 1, 1500)
+            .add_bootstrap(ticket, vec![address], WALL, 0)
             .unwrap();
     }
-    lab.pump(1500, 1550);
-    let target = lab.nodes[2].id();
+    lab.pump(0, 1500);
+    for (source, destination) in [(0, 1), (1, 2)] {
+        let epoch = lab.nodes[source].neighbor_epoch(ids[destination]);
+        assert!(
+            epoch.is_some(),
+            "missing NeighborAuth on {source}->{destination}"
+        );
+        assert_eq!(epoch, lab.nodes[destination].neighbor_epoch(ids[source]));
+    }
+    let target = ids[2];
     lab.nodes[0].begin_session(target, WALL + 1, 1550).unwrap();
     lab.pump(1550, 1700);
-    let hops = lab.nodes.iter().map(Node::id).collect();
-    let path = lab.nodes[0].install(hops, 60, WALL + 1, 1700).unwrap();
+    let path = lab.nodes[0]
+        .install(ids.to_vec(), 60, WALL + 1, 1700)
+        .unwrap();
     lab.pump(1700, 1900);
-    assert!(lab.nodes[0].is_active(path, 1900));
+    assert!(
+        lab.nodes[0].is_active(path, 1900),
+        "route at 1900ms: {:?}",
+        lab.nodes[0].paths.route(path, 1900 / 1000),
+    );
     assert_eq!(
         lab.nodes[0].path_transport(path, true, 1900).unwrap().kind,
         TransportKind::Udp6
@@ -467,24 +489,28 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
         .send_ip(path, &packet, 8, Some(true), 1900)
         .unwrap();
     lab.pump(1900, 1950);
-    assert_eq!(lab.nodes[2].receive_ip().unwrap().packet, packet);
+    let received = lab.nodes[2].receive_ip().unwrap();
+    assert_eq!((received.ingress, received.socket), (ids[1], 0));
+    assert_eq!(received.packet, packet);
     let local = local(&lab.nodes[0]);
     lab.nodes[0]
         .enable_port_mapping(binding(*local.ip()), runtime.handle())
         .unwrap();
     let answer = injected_watch(&mut lab.nodes[0], &runtime);
-    announced(
-        &answer,
-        local,
-        "127.0.0.8:40000".parse().unwrap(),
-        Some(Duration::from_millis(500)),
-    );
+    let external = "127.0.0.8:40000".parse().unwrap();
+    announced(&answer, local, external, Some(Duration::from_millis(500)));
     tick(&mut lab.nodes[0], 1950);
+    assert!(has_mapping(&lab.nodes[0], external, 1950));
     tick(&mut lab.nodes[0], 2450);
+    assert!(!has_mapping(&lab.nodes[0], external, 2450));
     runtime
         .block_on(lab.nodes[0].disable_port_mapping())
         .unwrap();
     assert_eq!(lab.nodes[0].session_epoch(target), epoch);
+    assert_eq!(
+        lab.nodes[0].path_transport(path, true, 2450).unwrap().kind,
+        TransportKind::Udp6
+    );
     let second = lab.nodes[0]
         .send_ip(path, &packet, 8, Some(true), 2450)
         .unwrap();
@@ -493,7 +519,9 @@ fn withdrawal_preserves_healthy_ipv6_multihop_session_labels_and_counter() {
     assert_eq!(second.counter, first.counter + 1);
     assert_eq!(second.label, first.label);
     lab.pump(2450, 2500);
-    assert_eq!(lab.nodes[2].receive_ip().unwrap().packet, packet);
+    let received = lab.nodes[2].receive_ip().unwrap();
+    assert_eq!((received.ingress, received.socket), (ids[1], 0));
+    assert_eq!(received.packet, packet);
     assert!(lab.nodes[1].stats.forwarded >= 2);
 }
 
