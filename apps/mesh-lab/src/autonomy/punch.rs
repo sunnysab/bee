@@ -5,11 +5,13 @@ use mesh_core::control::{Candidate, Envelope};
 
 const MAX_PEERS: usize = 128;
 const WINDOW: u64 = 24_000;
+const ANNOUNCEMENT_REJECTION_LIMIT: usize = 8;
 
 #[derive(Clone)]
 struct Round {
     id: [u8; 16],
     remote: Option<([u8; 16], u64)>,
+    announcement: Option<u64>,
     deadline: u64,
     requests: u8,
     replies: u8,
@@ -25,6 +27,7 @@ pub(super) struct Punches {
     bindings: Vec<(u64, SocketAddr)>,
     advertised: Vec<SocketAddr>,
     rounds: BTreeMap<NodeId, Round>,
+    announcement_rejections: VecDeque<PunchAnnouncementRejection>,
 }
 impl Punches {
     pub(super) fn contains(&self, peer: &NodeId) -> bool {
@@ -36,8 +39,11 @@ impl Punches {
     pub(super) fn remove(&mut self, peer: NodeId, own: NodeId) {
         if peer == own {
             self.rounds.clear();
+            self.announcement_rejections.clear();
         } else {
             self.rounds.remove(&peer);
+            self.announcement_rejections
+                .retain(|event| event.peer != peer && event.ingress != peer);
         }
     }
 }
@@ -48,8 +54,23 @@ impl Default for Punches {
             bindings: Vec::new(),
             advertised: Vec::new(),
             rounds: BTreeMap::new(),
+            announcement_rejections: VecDeque::new(),
         }
     }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct PunchAnnouncementRejection {
+    at_ms: u64,
+    peer: NodeId,
+    ingress: NodeId,
+    source: SocketAddr,
+    message_id: [u8; 16],
+    phase: u8,
+    referenced_sequence: u64,
+    directory_sequence: Option<u64>,
+    directory_candidates: Option<usize>,
+    node_sequence: Option<u64>,
 }
 
 /// Diagnostic projection only. No credentials, Cookie, Ticket or packet contents.
@@ -122,7 +143,7 @@ impl Node {
     }
 
     fn punch_payload(
-        &self,
+        &mut self,
         peer: NodeId,
         phase: u8,
         id: [u8; 16],
@@ -130,15 +151,20 @@ impl Node {
         now: u64,
         max: usize,
     ) -> Result<Payload> {
-        let (announcement, mut entries) = self
+        let (sequence, mut entries) = self
             .punch_entries(wall, now)
             .ok_or(Error::Invalid("PUNCH_NO_PUBLICATION"))?;
         entries.truncate(max);
-        let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
+        let p = &mut self.enrollment.as_mut().expect("enabled").autonomy.punch;
         let r = p
             .rounds
-            .get(&peer)
+            .get_mut(&peer)
             .ok_or(Error::Invalid("PUNCH_CANCELLED"))?;
+        // Keep this round's offer reference stable, but always use current signed endpoints.
+        let announcement = *r.announcement.get_or_insert(sequence);
+        if announcement > sequence {
+            return Err(Error::Invalid("PUNCH_NO_PUBLICATION"));
+        }
         Ok(Payload::Punch {
             id,
             generation: p.generation,
@@ -250,6 +276,7 @@ impl Node {
                 Round {
                     id,
                     remote: None,
+                    announcement: None,
                     deadline: now.saturating_add(WINDOW),
                     requests: 0,
                     replies: 0,
@@ -327,6 +354,7 @@ impl Node {
         &mut self,
         e: &Envelope,
         ingress: NodeId,
+        source: SocketAddr,
         raw: &[u8],
         wall: u64,
         now: u64,
@@ -371,7 +399,41 @@ impl Node {
             self.transmit(&packet, now)?;
             return Ok(Vec::new());
         }
-        self.punch_check_entries(e.origin, *announcement, entries, now)?;
+        let mut directory = None;
+        let check = self.punch_check_entries(
+            e.origin,
+            *announcement,
+            entries,
+            wall,
+            now,
+            Some(&mut directory),
+        );
+        if matches!(check, Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT")))
+            && let Some(enrollment) = &mut self.enrollment
+        {
+            let state = &mut enrollment.autonomy;
+            let node_sequence = state
+                .topology
+                .node_record(&e.origin, wall, now)
+                .map(|record| record.sequence);
+            let events = &mut state.punch.announcement_rejections;
+            if events.len() == ANNOUNCEMENT_REJECTION_LIMIT {
+                events.pop_front();
+            }
+            events.push_back(PunchAnnouncementRejection {
+                at_ms: now,
+                peer: e.origin,
+                ingress,
+                source,
+                message_id: e.id,
+                phase: *phase,
+                referenced_sequence: *announcement,
+                directory_sequence: directory.map(|(sequence, _)| sequence),
+                directory_candidates: directory.map(|(_, count)| count),
+                node_sequence,
+            });
+        }
+        check?;
         if !self.trust.member(&e.origin)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
@@ -396,6 +458,7 @@ impl Node {
                 Round {
                     id: mesh_core::random()?,
                     remote: None,
+                    announcement: None,
                     deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
                     requests: 0,
                     replies: 0,
@@ -437,23 +500,38 @@ impl Node {
         peer: NodeId,
         announcement: u64,
         entries: &[Candidate],
+        wall: u64,
         now: u64,
+        observed_directory: Option<&mut Option<(u64, usize)>>,
     ) -> Result<()> {
-        let (sequence, hints) = self
+        let current = self
             .enrollment
             .as_ref()
-            .and_then(|e| e.autonomy.directory.current(&peer, now))
-            .ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
-        if announcement > sequence {
+            .and_then(|e| e.autonomy.directory.current(&peer, now));
+        // Use the result of the original permit check, which also reads the real clock.
+        if let Some(observed) = observed_directory {
+            *observed = current.map(|(sequence, hints)| (sequence, hints.len()));
+        }
+        let (sequence, hints) = current.ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
+        if announcement > sequence || hints.is_empty() {
             return Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"));
         }
+        let record = self
+            .enrollment
+            .as_ref()
+            .and_then(|e| e.autonomy.topology.node_record(&peer, wall, now))
+            .filter(|record| announcement <= record.sequence)
+            .ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
+        let Body::Node { endpoints, .. } = &record.body else {
+            return Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"));
+        };
+        // Verify the signed offer; Directory and source-tuple guards separately restrict IO.
         for entry in entries {
             let address = crate::socket_address(entry.family, entry.port, entry.ip)?;
-            if !hints.iter().any(|hint| {
+            if !endpoints.iter().any(|hint| {
                 hint.address == address
                     && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
-            }) || !self.autonomy_udp_permitted(peer, address)
-            {
+            }) {
                 return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
             }
         }
@@ -539,7 +617,7 @@ impl Node {
         if !self.trust.member(&peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
-        self.punch_check_entries(peer, *announcement, entries, now)?;
+        self.punch_check_entries(peer, *announcement, entries, wall, now, None)?;
         let (_, hints) = self
             .enrollment
             .as_ref()
@@ -634,6 +712,13 @@ impl Node {
         Ok(())
     }
 
+    pub(crate) fn punch_announcement_rejections(&self) -> Vec<&PunchAnnouncementRejection> {
+        self.enrollment
+            .iter()
+            .flat_map(|e| &e.autonomy.punch.announcement_rejections)
+            .collect()
+    }
+
     pub fn punch_status(&self, now: u64) -> Vec<PunchStatus> {
         let Some(e) = &self.enrollment else {
             return Vec::new();
@@ -704,6 +789,538 @@ mod tests {
     use crate::autonomy::punch_tests::Sites;
     use mesh_core::control::ControlSender;
     use mesh_core::session::Handshake;
+
+    #[test]
+    fn delayed_same_endpoint_renewals_do_not_starve_a_bounded_punch_round() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        let (sender, receiver) = (1, 2);
+        let home = sites.lab.nodes[0].id();
+        let peer = sites.lab.nodes[receiver].id();
+        let origin = sites.lab.nodes[sender].id();
+        let state = &sites.lab.nodes[sender]
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy;
+        let old_deadline = state.punch.rounds[&peer].deadline;
+        // A warmup round need not have sent all three requests. Stop polling before either
+        // its Punch deadline or Directory's earliest possible reset (0 + 24000 + 2000).
+        let end = old_deadline.min(WINDOW + 2000) - 25;
+        sites.pump(7525, end);
+        // Any Directory round already started by 7500 is now beyond its original backoff.
+        // No poll in this gap can consume its fresh credit or open another transaction.
+        let start = 7500 + WINDOW + 2000;
+        let [body, receiver_body] = [sender, receiver].map(|index| {
+            let node = &sites.lab.nodes[index];
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            state
+                .topology
+                .node_record(&node.id(), 1000 + end / 1000, end)
+                .unwrap()
+                .body
+                .clone()
+        });
+        let Body::Node { endpoints, .. } = &body else {
+            unreachable!()
+        };
+        assert_eq!(endpoints.len(), 1, "only the signed gateway is offered");
+        let offered = endpoints[0].address;
+        let routes = sites.lab.nodes[receiver].routes.clone();
+        let excluded = BTreeSet::from([home]);
+        let mut publication: Option<Vec<u8>> = None;
+        let mut transaction = None;
+        let mut target = None;
+        let mut announcements = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut last_probe = None;
+
+        // Hypothesis: a still-valid offer seen one retry late must suffice for the same
+        // bounded transaction, even while its owner renews an unchanged signed endpoint.
+        // Deliver each publication exactly one 2000-ms attempt interval behind its request.
+        for offset in [0, 2000, 4000] {
+            let now = start + offset;
+            let wall = 1000 + now / 1000;
+            // Renew the reverse hint normally; a newer signed record preserves dial history.
+            let node = &mut sites.lab.nodes[receiver];
+            node.sync_punches(now);
+            node.publish_record(receiver_body.clone(), wall, now)
+                .unwrap();
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            let bytes = state
+                .topology
+                .node_record(&peer, wall, now)
+                .unwrap()
+                .encode()
+                .unwrap();
+            sites.lab.nodes[sender]
+                .receive_autonomy(home, &bytes, wall, now)
+                .unwrap();
+            if let Some(bytes) = publication.take() {
+                sites.lab.nodes[receiver]
+                    .receive_autonomy(home, &bytes, wall, now)
+                    .unwrap();
+            }
+            let node = &mut sites.lab.nodes[sender];
+            node.sync_punches(now);
+            node.publish_record(body.clone(), wall, now).unwrap();
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            let record = state.topology.node_record(&origin, wall, now).unwrap();
+            assert!(record.expires > wall + 4);
+            publication = Some(record.encode().unwrap());
+            let current_sequence = record.sequence;
+            let directory = &mut node.enrollment.as_mut().unwrap().autonomy.directory;
+            let granted = directory
+                .next_family_attempt(now, &excluded, &BTreeSet::new())
+                .expect("Directory grants each of the original three attempts");
+            assert_eq!(granted.0, peer);
+            if let Some(address) = target {
+                assert_eq!(granted.1, address, "renewal adds no alternative tuple");
+            } else {
+                target = Some(granted.1);
+            }
+            assert!(node.punch_candidate(peer, granted.1, wall, now).unwrap());
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            let round = &state.punch.rounds[&peer];
+            let current_transaction = (round.id, state.punch.generation, round.deadline);
+            if let Some(first) = transaction {
+                assert_eq!(current_transaction, first, "no replacement round is opened");
+            } else {
+                transaction = Some(current_transaction);
+                assert_eq!(round.deadline, start + WINDOW);
+            }
+            assert_eq!(u64::from(round.requests), offset / 2000 + 1);
+            assert_eq!(round.sent.len(), 1);
+            assert!(round.proved.is_empty());
+            let round_id = round.id;
+            let offers = [(0, 4), (2, 1)].map(|(phase, max)| {
+                node.punch_payload(peer, phase, round_id, wall, now, max)
+                    .unwrap()
+            });
+            let sequences = offers.each_ref().map(|payload| {
+                let Payload::Punch {
+                    announcement,
+                    entries,
+                    ..
+                } = payload
+                else {
+                    unreachable!()
+                };
+                assert_eq!(entries.len(), 1);
+                assert_eq!(
+                    crate::socket_address(entries[0].family, entries[0].port, entries[0].ip)
+                        .unwrap(),
+                    offered
+                );
+                *announcement
+            });
+            assert_eq!(sequences[0], sequences[1]);
+            announcements.push(sequences[0]);
+            // Re-sign the ordinary payload for controlled delivery, without polling Gossip
+            // and accidentally delivering the withheld newest NodeRecord first.
+            let frames = offers.map(|payload| {
+                ControlSender::default()
+                    .encode(&node.identity, node.trust.network, peer, &payload, wall)
+                    .unwrap()
+            });
+            let node = &mut sites.lab.nodes[receiver];
+            let state = &node.enrollment.as_ref().unwrap().autonomy;
+            let (seen, hints) = state.directory.current(&origin, now).unwrap();
+            assert!(
+                seen < current_sequence,
+                "the latest renewal is still in flight"
+            );
+            assert_eq!(hints.len(), 1);
+            assert_eq!(hints[0].address, offered);
+            let raw = state.topology.node_record(&origin, wall, now).unwrap();
+            assert_eq!(
+                raw.sequence, seen,
+                "both sequence boundaries remain in force"
+            );
+            if offset != 0 {
+                assert!(raw.expires > wall, "the delayed offer remains valid");
+                assert!(announcements[0] <= seen);
+            }
+            let envelope = Envelope::decode(&frames[0], &node.trust, wall).unwrap();
+            let source = node.endpoint(home, now, None).unwrap();
+            let result = node.receive_punch(&envelope, home, source, &frames[0], wall, now);
+            if offset == 0 {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+                ));
+            } else {
+                outcomes.push(result.err());
+            }
+            last_probe = Some((frames[1].clone(), wall, now));
+            assert_eq!(node.routes, routes);
+            assert!(!node.hop_preferred.contains_key(&origin));
+            assert!(
+                !node
+                    .handshakes
+                    .values()
+                    .any(|handshake| handshake.peer == origin)
+            );
+        }
+
+        let (id, generation, deadline) = transaction.unwrap();
+        let node = &mut sites.lab.nodes[sender];
+        let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+        assert_eq!(
+            (round.id, round.deadline, round.requests),
+            (id, deadline, 3)
+        );
+        assert_eq!(round.announcement, announcements.first().copied());
+        assert_eq!((round.tx, round.rx), (6, 0));
+        assert!(!node.hop_preferred.contains_key(&peer));
+        assert!(
+            !node
+                .handshakes
+                .values()
+                .any(|handshake| handshake.peer == peer)
+        );
+        let directory = &mut node.enrollment.as_mut().unwrap().autonomy.directory;
+        assert!(
+            directory
+                .next_family_attempt(start + 6000, &excluded, &BTreeSet::new())
+                .is_none(),
+            "same-tuple renewals do not grant a fourth attempt"
+        );
+        assert!(
+            outcomes.iter().all(Option::is_none),
+            "a valid transaction offer arrived before both remaining requests: {outcomes:?}"
+        );
+        let node = &mut sites.lab.nodes[receiver];
+        let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
+        assert_eq!(round.remote, Some((id, generation)));
+        assert_eq!(round.rx, 2);
+        assert!(
+            round.sent.is_empty(),
+            "control reception grants no dial credit"
+        );
+        assert!(round.proved.is_empty());
+        assert!(round.responses.is_empty());
+        let (bytes, wall, now) = last_probe.unwrap();
+        let envelope = Envelope::decode(&bytes, &node.trust, wall).unwrap();
+        let checks = node.stats.signature_checks;
+        assert!(matches!(
+            node.punch_direct(
+                Endpoint {
+                    socket: 0,
+                    address: "127.0.0.2:9".parse().unwrap(),
+                },
+                &bytes,
+                &envelope.payload,
+                wall,
+                now,
+            ),
+            Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
+        ));
+        assert_eq!(node.stats.signature_checks, checks);
+        assert_eq!(node.routes, routes);
+        assert!(!node.hop_preferred.contains_key(&origin));
+        assert!(
+            !node
+                .handshakes
+                .values()
+                .any(|handshake| handshake.peer == origin)
+        );
+        let node = &mut sites.lab.nodes[sender];
+        assert!(matches!(
+            node.punch_payload(peer, 2, id, wall + 30, now + 30_000, 1),
+            Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
+        ));
+        let (current, _) = node.punch_entries(wall, now).unwrap();
+        // Exercise rollback rejection against a real current record, not a forged publication.
+        node.enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .punch
+            .rounds
+            .get_mut(&peer)
+            .unwrap()
+            .announcement = Some(current + 1);
+        assert!(matches!(
+            node.punch_payload(peer, 0, id, wall, now, 4),
+            Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
+        ));
+    }
+
+    #[test]
+    fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_credit() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        let (wall, now) = (1007, 7500);
+        let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
+            1
+        } else {
+            2
+        };
+        let sender = 3 - victim;
+        let home = sites.lab.nodes[0].id();
+        let peer = sites.lab.nodes[sender].id();
+        // Wildcard fixture bindings normally hide this case. Keep a real local alias visible
+        // to receive_autonomy without changing the translator or omitting the offered entry.
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let excluded = socket.local_addr().unwrap();
+        sites.lab.nodes[victim]
+            .sockets
+            .push(crate::runtime::Io::new(socket));
+        sites.lab.nodes[victim].sync_punches(now);
+        sites.lab.nodes[victim]
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .autonomy
+            .directory
+            .remove(&peer);
+
+        let publisher = &mut sites.lab.nodes[sender];
+        let mut body = publisher
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .node_record(&peer, wall, now)
+            .unwrap()
+            .body
+            .clone();
+        let Body::Node { endpoints, .. } = &mut body else {
+            unreachable!()
+        };
+        assert_eq!(endpoints.len(), 1, "the fixture announces its gateway");
+        let usable = endpoints[0].address;
+        assert_ne!(usable, excluded);
+        endpoints.push(EndpointHint {
+            address: excluded,
+            transport: TransportKind::Udp4,
+            priority: 1,
+        });
+        // Use the ordinary signed local publication and candidate projection, not a Directory edit.
+        publisher.publish_record(body, wall, now).unwrap();
+        let (announcement, entries) = publisher.punch_entries(wall, now).unwrap();
+        assert_eq!(entries.len(), 2);
+        let publication = publisher
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .node_record(&peer, wall, now)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let id = [0x6d; 16];
+        let generation = 7;
+        let request = Payload::Punch {
+            id,
+            generation,
+            announcement,
+            expires: wall + 20,
+            phase: 0,
+            entries,
+        };
+        let mut future = request.clone();
+        if let Payload::Punch { announcement, .. } = &mut future {
+            *announcement += 1;
+        }
+        let mut unannounced = request.clone();
+        if let Payload::Punch { entries, .. } = &mut unannounced {
+            let (family, port, ip) = crate::address_fields("127.0.0.2:9".parse().unwrap());
+            entries.truncate(1);
+            entries[0].family = family;
+            entries[0].port = port;
+            entries[0].ip = ip;
+        }
+        let mut filtered_probe = request.clone();
+        if let Payload::Punch { phase, entries, .. } = &mut filtered_probe {
+            *phase = 2;
+            entries.remove(0);
+        }
+        let frames = [request, future, unannounced, filtered_probe].map(|payload| {
+            ControlSender::default()
+                .encode(
+                    &sites.lab.nodes[sender].identity,
+                    sites.lab.nodes[victim].trust.network,
+                    sites.lab.nodes[victim].id(),
+                    &payload,
+                    wall,
+                )
+                .unwrap()
+        });
+        let node = &mut sites.lab.nodes[victim];
+        let envelopes = frames
+            .each_ref()
+            .map(|raw| Envelope::decode(raw, &node.trust, wall).unwrap());
+        let arrival = Endpoint {
+            socket: 0,
+            address: node.endpoint(home, now, None).unwrap(),
+        };
+        let receive = |node: &mut Node, index: usize, ingress| {
+            node.control_at(
+                &envelopes[index],
+                ingress,
+                (arrival, true),
+                &frames[index],
+                wall,
+                now,
+            )
+        };
+        let sends = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
+        assert!(matches!(
+            receive(node, 0, peer),
+            Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"))
+        ));
+        assert!(
+            node.punch_announcement_rejections()
+                .iter()
+                .all(|event| event.message_id != envelopes[0].id)
+        );
+        assert!(matches!(
+            receive(node, 0, home),
+            Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+        ));
+        let snapshot = node.punch_announcement_rejections();
+        let unavailable = snapshot.last().unwrap();
+        assert_eq!((unavailable.peer, unavailable.ingress), (peer, home));
+        assert_eq!(unavailable.message_id, envelopes[0].id);
+        assert_eq!(unavailable.source, arrival.address);
+        assert_eq!((unavailable.at_ms, unavailable.phase), (now, 0));
+        assert_eq!(unavailable.referenced_sequence, announcement);
+        assert_eq!(unavailable.directory_sequence, None);
+        assert_eq!(unavailable.directory_candidates, None);
+        node.receive_autonomy(home, &publication, wall, now)
+            .unwrap();
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let raw = state.topology.node_record(&peer, wall, now).unwrap();
+        let Body::Node { endpoints, .. } = &raw.body else {
+            unreachable!()
+        };
+        assert_eq!(endpoints.len(), 2);
+        assert!(endpoints.iter().any(|hint| hint.address == excluded));
+        let (sequence, hints) = state.directory.current(&peer, now).unwrap();
+        assert_eq!(sequence, announcement);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].address, usable);
+        assert!(node.autonomy_udp_permitted(peer, usable));
+        for (index, reason) in [
+            (1, "PUNCH_NO_ANNOUNCEMENT"),
+            (2, "PUNCH_UNANNOUNCED_ENDPOINT"),
+        ] {
+            assert!(matches!(
+                receive(node, index, home),
+                Err(Error::Invalid(error)) if error == reason
+            ));
+        }
+        // Unrelated errors must not overwrite the signed sequence rejection.
+        let snapshot = serde_json::to_value(node.punch_announcement_rejections()).unwrap();
+        let lagging = snapshot.as_array().unwrap().last().unwrap();
+        assert_eq!(lagging["message_id"], serde_json::json!(envelopes[1].id));
+        assert_eq!(lagging["referenced_sequence"], announcement + 1);
+        assert_eq!(lagging["directory_sequence"], announcement);
+        assert_eq!(lagging["directory_candidates"], 1);
+        assert_eq!(lagging["node_sequence"], announcement);
+        for _ in 1..ANNOUNCEMENT_REJECTION_LIMIT {
+            assert!(matches!(
+                receive(node, 1, home),
+                Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+            ));
+        }
+        let snapshot = node.punch_announcement_rejections();
+        assert_eq!(snapshot.len(), ANNOUNCEMENT_REJECTION_LIMIT);
+        assert!(
+            snapshot
+                .iter()
+                .all(|event| event.message_id == envelopes[1].id)
+        );
+        assert_eq!(
+            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
+            sends
+        );
+        assert!(
+            !node
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .contains(&peer)
+        );
+        assert!(!node.hop_preferred.contains_key(&peer));
+        assert!(
+            !node
+                .handshakes
+                .values()
+                .any(|handshake| handshake.peer == peer)
+        );
+        let routes = node.routes.clone();
+        receive(node, 0, home)
+            .expect("a signed but locally filtered extra candidate must not veto rendezvous");
+        // Signed offer membership must not authorize a probe whose actual source was filtered.
+        let before = (
+            node.stats.signature_checks,
+            node.stats.udp_sent_frames,
+            node.stats.tcp_sent_frames,
+            node.signer.remaining(),
+        );
+        assert!(matches!(
+            node.punch_direct(
+                Endpoint {
+                    socket: 0,
+                    address: excluded,
+                },
+                &frames[3],
+                &envelopes[3].payload,
+                wall,
+                now,
+            ),
+            Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
+        ));
+        assert_eq!(
+            (
+                node.stats.signature_checks,
+                node.stats.udp_sent_frames,
+                node.stats.tcp_sent_frames,
+                node.signer.remaining(),
+            ),
+            before
+        );
+        assert!(
+            node.punch_announcement_rejections()
+                .iter()
+                .all(|event| event.message_id == envelopes[1].id)
+        );
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let round = &state.punch.rounds[&peer];
+        assert_eq!(round.remote, Some((id, generation)));
+        assert!(
+            round.sent.is_empty(),
+            "a remote proposal grants no tuple credit"
+        );
+        assert!(round.proved.is_empty());
+        assert!(round.responses.is_empty());
+        let (_, hints) = state.directory.current(&peer, now).unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].address, usable);
+        assert_eq!(node.routes, routes);
+        assert!(!node.hop_preferred.contains_key(&peer));
+        assert!(
+            !node
+                .handshakes
+                .values()
+                .any(|handshake| handshake.peer == peer)
+        );
+        assert!(node.neighbors.get(&peer).is_none_or(|neighbor| {
+            !neighbor.endpoints.contains_key(&excluded)
+                && !neighbor
+                    .validated
+                    .keys()
+                    .any(|(_, address)| *address == excluded)
+        }));
+    }
 
     #[test]
     fn proved_second_socket_is_preserved_by_neighbor_authentication() {
@@ -1023,6 +1640,7 @@ mod tests {
         let node = &sites.lab.nodes[1];
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         let old_local = round.id;
+        let old_announcement = round.announcement.unwrap();
         let (old_remote, generation) = round.remote.unwrap();
         let (announcement, _) = node
             .enrollment
@@ -1062,6 +1680,16 @@ mod tests {
                 .unwrap()
         });
         let node = &mut sites.lab.nodes[1];
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let body = state
+            .topology
+            .node_record(&node.id(), 1007, 7500)
+            .unwrap()
+            .body
+            .clone();
+        node.publish_record(body, 1007, 7500).unwrap();
+        let (renewed, _) = node.punch_entries(1007, 7500).unwrap();
+        assert!(renewed > old_announcement);
         node.enrollment
             .as_mut()
             .unwrap()
@@ -1082,31 +1710,33 @@ mod tests {
                 .next_family_attempt(7500, &excluded, &BTreeSet::new())
                 .is_none()
         );
+        let source = node.endpoint(home, 7500, None).unwrap();
         let old = Envelope::decode(&packets[0], &node.trust, 1007).unwrap();
         assert!(matches!(
-            node.receive_punch(&old, home, &packets[0], 1007, 7500),
+            node.receive_punch(&old, home, source, &packets[0], 1007, 7500),
             Err(Error::Invalid("PUNCH_EXPIRED"))
         ));
         let fresh = Envelope::decode(&packets[1], &node.trust, 1007).unwrap();
-        node.receive_punch(&fresh, home, &packets[1], 1007, 7500)
+        node.receive_punch(&fresh, home, source, &packets[1], 1007, 7500)
             .unwrap();
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         let (id, deadline) = (round.id, round.deadline);
         assert_ne!(id, old_local);
+        assert_eq!(round.announcement, Some(renewed));
         assert!(round.sent.is_empty());
         assert!(deadline <= 7500 + WINDOW);
         // Exercise idempotence even before the outer CONTROL replay cache filters duplicates.
         for _ in 0..5 {
-            node.receive_punch(&fresh, home, &packets[1], 1007, 7500)
+            node.receive_punch(&fresh, home, source, &packets[1], 1007, 7500)
                 .unwrap();
         }
         assert!(
-            node.receive_punch(&old, home, &packets[0], 1007, 7500)
+            node.receive_punch(&old, home, source, &packets[0], 1007, 7500)
                 .is_err()
         );
         let late = Envelope::decode(&packets[2], &node.trust, 1007).unwrap();
         assert!(
-            node.receive_punch(&late, home, &packets[2], 1007, 7500)
+            node.receive_punch(&late, home, source, &packets[2], 1007, 7500)
                 .is_err()
         );
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];

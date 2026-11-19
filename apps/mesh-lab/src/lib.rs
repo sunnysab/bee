@@ -4375,7 +4375,7 @@ impl Node {
                 {
                     return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
                 }
-                self.receive_punch(e, ingress, raw, wall, now)
+                self.receive_punch(e, ingress, address, raw, wall, now)
             }
             #[cfg(target_os = "linux")]
             Payload::Management { message } => {

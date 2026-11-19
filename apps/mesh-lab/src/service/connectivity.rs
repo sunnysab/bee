@@ -232,6 +232,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> Value {
     json!({"dht":discovery,"mapping":mapping,
         "mapping_samples":node.mapping_summaries(now),
         "punch":node.punch_status(now),
+        "punch_announcement_rejections":node.punch_announcement_rejections(),
         "stun":node.stun_observations(now).into_iter().map(|fact|json!({
             "socket":fact.socket,"generation":fact.generation,"local":fact.local_addr,"server":fact.server,
             "external":fact.external_addr,"observed_at":fact.observed_at,"expires_at":fact.expires_at,
