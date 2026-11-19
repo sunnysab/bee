@@ -1,6 +1,6 @@
 # 常驻成员与本地控制
 
-Linux 成员可以常驻前台运行，由终端或服务管理器监督。进程不 fork，不自行安装系统服务。当前业务接口仍要求协调器创建的自有 user/network namespace；本入口没有完成普通主机 TUN 接入，业务桥接支持双栈 TCP、UDP、ping 与限定 ICMP 错误报文。
+Linux 成员可以常驻前台运行，由终端或服务管理器监督。进程不 fork，不自行安装系统服务。本页的 `member-daemon` 业务接口使用协调器创建的自有 user/network namespace，支持双栈 TCP、UDP、ping 与限定 ICMP 错误报文。普通宿主 TUN 使用独立的 `member-host` 入口。Bootstrap、UDP 直连与可选连通性配置见[成员连通性](member-connectivity.md)。
 
 ## 配置与启动
 

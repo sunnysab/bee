@@ -12,6 +12,7 @@
 | 当前架构、风险和未实现能力 | [中期审计](audit/MIDTERM-AUDIT.md) |
 | 成员历史管理模式与旧格式兼容 | [模式决定](adr/member-management-history.md)、[014 验证](evidence/post-audit/014-member-management-history/validation.json)、[运维说明](operations.md) |
 | 常驻成员、本地查询与信号停止 | [操作说明](member-daemon.md)、[生命周期决定](adr/member-daemon-control.md) |
+| 成员自动发现、UDP 打洞、直连与中继 | [成员连通性：配置、诊断和三对实测结果](member-connectivity.md) |
 | 正式成员双栈 UDP、ping 与限定 ICMP | [桥接范围](member-daemon.md#ip-桥接范围)、[授权与解析决定](adr/member-ip-bridge.md)、[019 运行证据](evidence/post-audit/019-member-ip-bridge/validation.json) |
 | 设备本地生成身份、管理员按公钥签发票据 | [操作说明](node-provisioning.md)、[CLI 决定](adr/node-provisioning-cli.md) |
 | 损坏或丢失状态后的新身份重新入网 | [操作说明](member-rejoin.md)、[一次性挑战决定](adr/member-rejoin-fresh-identity.md)、[028 发布与签发错误边界](evidence/post-audit/028-member-rejoin-error-boundaries/README.md)、[030 真实旧成员与无继承基础验证](evidence/post-audit/030-member-rejoin-owned-state/README.md)、[034 隔离副本与新身份联合执行（限定合同完成）](evidence/post-audit/034-owned-rejoin-recovery/README.md) |

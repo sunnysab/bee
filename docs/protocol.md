@@ -1,6 +1,6 @@
 # 当前协议与兼容性
 
-本文是当前协议的唯一导航入口，约束本轮审计源码 `5050b66a42ff9a78f27b18bf9486af5cfeb74186`。不是新协议版本，不新增或重定义 ABI；具体编码以本文链接的实现补充、ADR 和对应黄金向量为准。早期设计草案用于了解动机，不能单独证明后续能力已经实现。
+本文索引当前协议格式与兼容性，不新增或重定义 ABI。具体编码以实现补充、ADR 和对应黄金向量为准；中期审计的结果仅约束其记录的源码。
 
 ## 1. 12 字节 DATA Header
 
@@ -27,7 +27,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 
 ## 3. CONTROL 与版本扩展
 
-25B CONTROL Header、签名信封、精确长度与有界严格 TLV 的基础定义在 [E4 ABI](e4-abi.md)。线上当前注册消息是 `0x01..0x14`：早期 17 类之外，`0x12` 为 Autonomy、`0x13` 为 ServiceObject、`0x14` 为 Management。注册 codec 不等于启用功能或获得授权。
+25B CONTROL Header、签名信封、精确长度与有界严格 TLV 的基础定义在 [E4 ABI](e4-abi.md)。线上当前注册消息是 `0x01..0x15`：早期 17 类之外，`0x12` 为 Autonomy、`0x13` 为 ServiceObject、`0x14` 为 Management、`0x15` 为 [Punch](member-connectivity.md#成员间-udp-打洞协调)。注册 codec 不等于启用功能或获得授权。
 
 - `0x8001`：READY 关联原 COMMIT/REFRESH MessageID。
 - `0x8002`：SIGNAL 绑定 SessionMode。

@@ -48,6 +48,8 @@ Payload 按 v0.2 迁移后的唯一定义编码，每条末尾均有 `Extensions
 |10 SERVICE_ANNOUNCE|service[16], instance[16], protocol:u8, port:u16, flags:u16, ttl:u32|
 |11 ERROR|message_id[16], path[16], reason:u16（1..10）|
 
+上述表格记录 E4 原始迁移范围。当前新增的 CONTROL 类型见[协议索引](protocol.md#3-control-与版本扩展)；`0x15` 的字段、阶段和准入约束见[成员 UDP 打洞](member-connectivity.md#成员间-udp-打洞协调)。
+
 REQUEST的generation在固定字段末尾；generation非0，PathID非0且每次重建随机新值。同PathID内容和generation不可变，旧世代不得替换已有事务。READY请求关联不再作为私有固定字段，见下方关键扩展注册。v0.1实验Payload不再接受，不尝试双格式解析。
 
 ## 路径事务
