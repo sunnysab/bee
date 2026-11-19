@@ -176,6 +176,7 @@ struct RawHost {
 #[serde(try_from = "String")]
 enum RawHostName {
     Local,
+    Dockers,
     Work,
     Archlinux30,
     Archlinux31,
@@ -185,6 +186,7 @@ impl TryFrom<String> for RawHostName {
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
         match value.as_str() {
             "local" => Ok(Self::Local),
+            "dockers" => Ok(Self::Dockers),
             "work" => Ok(Self::Work),
             "archlinux30" => Ok(Self::Archlinux30),
             "archlinux31" => Ok(Self::Archlinux31),
@@ -197,6 +199,7 @@ impl From<RawHostName> for Host {
     fn from(value: RawHostName) -> Self {
         match value {
             RawHostName::Local => Self::Local,
+            RawHostName::Dockers => Self::Dockers,
             RawHostName::Work => Self::Work,
             RawHostName::Archlinux30 => Self::Archlinux30,
             RawHostName::Archlinux31 => Self::Archlinux31,
@@ -207,6 +210,7 @@ impl From<RawHostName> for Host {
 #[serde(try_from = "String")]
 enum RawGroup {
     Local,
+    Home,
     Work,
     ArchlinuxLan,
 }
@@ -215,6 +219,7 @@ impl TryFrom<String> for RawGroup {
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
         match value.as_str() {
             "local" => Ok(Self::Local),
+            "home" => Ok(Self::Home),
             "work" => Ok(Self::Work),
             "archlinux-lan" => Ok(Self::ArchlinuxLan),
             _ => Err("NATIVE_ENUM_STRING"),
@@ -283,6 +288,7 @@ fn hosts(raw: Vec<RawHost>) -> Result<Vec<HostBinding>> {
                 public_key: hex(&h.public_key)?,
                 group: match h.network_group {
                     RawGroup::Local => Group::Local,
+                    RawGroup::Home => Group::Home,
                     RawGroup::Work => Group::Work,
                     RawGroup::ArchlinuxLan => Group::ArchlinuxLan,
                 },
@@ -1417,6 +1423,100 @@ pub(crate) mod tests {
     }
     fn mint(value: &Value, authority: &Spec) -> Result<NativePermit> {
         NativePermit::authorize(spec(value)?, authority)
+    }
+    #[test]
+    fn dockers_home_documents_load_and_enforce_scope() {
+        let (mut permit, mut auth, local) = fixture();
+        permit["hosts"] = json!([
+            {"name":"dockers", "public_key":encode(&[7; 32]), "network_group":"home"},
+            {"name":"work", "public_key":encode(&[8; 32]), "network_group":"work"},
+            {"name":"archlinux30", "public_key":encode(&[9; 32]), "network_group":"archlinux-lan"}
+        ]);
+        permit["interfaces"] = json!([{"name":"ens18", "index":2, "addresses":["192.168.2.5"]}]);
+        permit["allowed_endpoints"] = json!([
+            {"host":"dockers", "protocol":"udp", "address":"192.168.2.5:48100"},
+            {"host":"archlinux30", "protocol":"udp", "address":"219.218.158.30:48101"}
+        ]);
+        permit["listeners"] = json!([{"protocol":"udp", "address":"192.168.2.5:48100",
+            "sources":[{"network":"0.0.0.0", "prefix":0}]}]);
+        permit["gateway_mapping"] = json!({"gateway":"192.168.2.1", "mesh":"192.168.2.5:48100",
+            "protocols":["pcp", "nat-pmp"], "upnp_http_ports":[]});
+        permit["discovery_peers"] = json!(true);
+        auth["hosts"] = permit["hosts"].clone();
+        for field in [
+            "interfaces",
+            "allowed_endpoints",
+            "listeners",
+            "gateway_mapping",
+            "discovery_peers",
+        ] {
+            auth["subjects"][0][field] = permit[field].clone();
+        }
+        let document = auth.to_string();
+        permit["operator_authorization_sha256"] =
+            json!(encode(&Sha256::digest(document.as_bytes())));
+        let authority = expected(&document).authority([4; 32], local).unwrap();
+        let child = spec(&permit).unwrap();
+        assert_eq!(child.hosts[0].host, Host::Dockers);
+        assert_eq!(child.hosts[0].group, Group::Home);
+        assert_eq!(child.allowed_endpoints[0].host, Host::Dockers);
+        let native = mint(&permit, &authority).unwrap();
+        assert!(
+            native
+                .check_bind(Protocol::Udp, "192.168.2.5:48100".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            native
+                .check_mapping_target(
+                    MappingProtocol::Pcp,
+                    Protocol::Udp,
+                    "192.168.2.1:5351".parse().unwrap()
+                )
+                .is_ok()
+        );
+        let mut narrowed = permit.clone();
+        narrowed["allowed_endpoints"].as_array_mut().unwrap().pop();
+        assert!(mint(&narrowed, &authority).is_ok());
+        let mut wider = permit.clone();
+        wider["allowed_endpoints"][1]["address"] = json!("219.218.158.30:48102");
+        assert!(matches!(
+            mint(&wider, &authority),
+            Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
+        ));
+        for group in ["local", "work", "archlinux-lan"] {
+            let mut wrong = permit.clone();
+            wrong["hosts"][0]["network_group"] = json!(group);
+            assert!(matches!(
+                mint(&wrong, &authority),
+                Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            ));
+            let mut wrong = auth.clone();
+            wrong["hosts"][0]["network_group"] = json!(group);
+            assert!(matches!(
+                expected(&wrong.to_string()).authority([4; 32], local),
+                Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            ));
+        }
+        for (permit_pointer, auth_pointer, label) in [
+            ("/hosts/0/name", "/hosts/0/name", "docker"),
+            ("/hosts/0/network_group", "/hosts/0/network_group", "Home"),
+            (
+                "/allowed_endpoints/0/host",
+                "/subjects/0/allowed_endpoints/0/host",
+                "unknown",
+            ),
+        ] {
+            let mut wrong = permit.clone();
+            *wrong.pointer_mut(permit_pointer).unwrap() = json!(label);
+            assert!(matches!(spec(&wrong), Err(Error::Invalid("NATIVE_JSON"))));
+            let mut wrong = auth.clone();
+            *wrong.pointer_mut(auth_pointer).unwrap() = json!(label);
+            assert!(matches!(
+                expected(&wrong.to_string()).authority([4; 32], local),
+                Err(Error::Invalid("NATIVE_JSON"))
+            ));
+        }
     }
     #[test]
     fn authority_and_subsets_are_bound() {

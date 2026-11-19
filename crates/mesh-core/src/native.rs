@@ -22,6 +22,7 @@ pub struct Pins {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Host {
     Local,
+    Dockers,
     Work,
     Archlinux30,
     Archlinux31,
@@ -29,6 +30,7 @@ pub enum Host {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     Local,
+    Home,
     Work,
     ArchlinuxLan,
 }
@@ -396,6 +398,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     for host in &spec.hosts {
         let group = match host.host {
             Host::Local => Group::Local,
+            Host::Dockers => Group::Home,
             Host::Work => Group::Work,
             Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
         };
@@ -1228,6 +1231,34 @@ mod tests {
     }
     fn mint(s: Spec, a: &Spec) -> Result<NativePermit> {
         NativePermit::authorize_at(s, a, Duration::from_secs(1000), Instant::now())
+    }
+    #[test]
+    fn dockers_requires_home_group_without_aliasing_local() {
+        let mut home = fixture();
+        home.hosts[0].host = Host::Dockers;
+        home.hosts[0].group = Group::Home;
+        assert!(mint(home.clone(), &home).is_ok());
+        for group in [Group::Local, Group::Work, Group::ArchlinuxLan] {
+            let mut wrong = home.clone();
+            wrong.hosts[0].group = group;
+            assert!(matches!(
+                mint(wrong.clone(), &wrong),
+                Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            ));
+            assert!(matches!(
+                mint(home.clone(), &wrong),
+                Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            ));
+        }
+        let local = fixture();
+        assert!(mint(home.clone(), &local).is_err());
+        assert!(mint(local.clone(), &home).is_err());
+        let mut wrong = local;
+        wrong.hosts[0].group = Group::Home;
+        assert!(matches!(
+            mint(wrong.clone(), &wrong),
+            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+        ));
     }
     #[test]
     fn malformed_structures_and_authorities_fail() {
@@ -2695,6 +2726,7 @@ mod tests {
         for host in &mut normal.hosts {
             host.group = match host.host {
                 Host::Local => Group::Local,
+                Host::Dockers => Group::Home,
                 Host::Work => Group::Work,
                 Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
             };
