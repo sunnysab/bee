@@ -52,6 +52,7 @@ where
     let mapping_snapshot = service.snapshot_tx.subscribe();
     let active = service.active.clone();
     let tasks = service.tasks.clone();
+    let release_failed = service.release_failed.clone();
     let handle = tokio::spawn(main(service));
     Client {
         port_mapping,
@@ -65,6 +66,7 @@ where
             join: Mutex::new(Some(handle)),
             tasks,
             shutdown_failed: Default::default(),
+            release_failed,
             stop: Some(stop),
             control: Some(control),
             active,
@@ -496,6 +498,9 @@ struct MemoryFactory {
     sent: mpsc::UnboundedSender<Vec<u8>>,
     opened: AtomicUsize,
     dropped: AtomicUsize,
+    fail_cleanup: AtomicBool,
+    cleanup_attempts: AtomicUsize,
+    cleanup_attempted: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -541,6 +546,15 @@ impl Datagram for MemoryDatagram {
     }
     fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
         Box::pin(async move {
+            if self.factory.fail_cleanup.load(Ordering::Acquire)
+                && bytes.len() == 12
+                && bytes[8..12] == [0; 4]
+            {
+                assert_eq!(bytes, &[0, 1, 0, 0, 0xaf, 0xc8, 0, 0, 0, 0, 0, 0]);
+                self.factory.cleanup_attempts.fetch_add(1, Ordering::AcqRel);
+                self.factory.cleanup_attempted.notify_one();
+                return Err(io::Error::other("injected NAT-PMP cleanup send failure"));
+            }
             let response = match bytes {
                 [0, 0] => pmp_address_response(Ipv4Addr::new(203, 0, 113, 7)),
                 [0, 1, ..] if bytes.len() == 12 => pmp_map_response(
@@ -575,6 +589,9 @@ fn memory_factory() -> (Arc<MemoryFactory>, mpsc::UnboundedReceiver<Vec<u8>>) {
             sent,
             opened: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
+            fail_cleanup: AtomicBool::new(false),
+            cleanup_attempts: AtomicUsize::new(0),
+            cleanup_attempted: tokio::sync::Notify::new(),
         }),
         receiver,
     )
@@ -655,6 +672,72 @@ async fn real_create_renew_and_probe_spawns_register_before_pending_memory_io() 
     service.shutdown().await;
     assert_eq!(factory.opened.load(Ordering::Acquire), 4);
     assert_eq!(factory.dropped.load(Ordering::Acquire), 4);
+}
+
+#[tokio::test]
+async fn deactivate_cleanup_send_failure_must_make_bounded_shutdown_fail() {
+    let (factory, mut sent) = memory_factory();
+    factory.permits.add_permits(2);
+    factory.fail_cleanup.store(true, Ordering::Release);
+    let (installed, installed_rx) = oneshot::channel();
+    let client = bound_client({
+        let factory = factory.clone();
+        move |mut service| async move {
+            configure_mapping_service(&mut service, factory);
+            service.get_mapping(None);
+            let task = service.mapping_task.take().unwrap();
+            service.on_mapping_result(task.await).await;
+            assert!(service.current_mapping.current().is_some());
+            installed.send(()).unwrap();
+            service.run().await;
+        }
+    });
+    installed_rx.await.unwrap();
+    assert_eq!(sent.recv().await.unwrap().len(), 12);
+    assert_eq!(sent.recv().await.unwrap(), [0, 0]);
+    assert!(client.watch_mapping_info().borrow().is_some());
+
+    client.deactivate();
+    factory.cleanup_attempted.notified().await;
+    let clone = client.clone();
+    let result = client.shutdown().await;
+    assert_eq!(factory.cleanup_attempts.load(Ordering::Acquire), 1);
+    assert!(
+        sent.try_recv().is_err(),
+        "no deletion was accepted by the transport"
+    );
+    assert_eq!(factory.opened.load(Ordering::Acquire), 2);
+    assert_eq!(factory.dropped.load(Ordering::Acquire), 2);
+    assert!(client.service.tasks.as_ref().unwrap().is_empty());
+    assert!(
+        matches!(&result, Err(BindingError::ReleaseFailed { .. })),
+        "an attempted release failure must be reported, got {result:?}"
+    );
+    assert!(client.service.release_failed.load(Ordering::Acquire));
+    assert!(
+        !client.service.shutdown_failed.load(Ordering::Relaxed),
+        "the service itself stopped and joined normally"
+    );
+    // The definite release failure is sticky: the join is gone, so both waits only report it.
+    assert!(
+        matches!(
+            clone.shutdown_and_wait().await,
+            Err(BindingError::ReleaseFailed { .. })
+        ),
+        "the owned wait reports the same release failure"
+    );
+    assert!(
+        matches!(
+            client.shutdown().await,
+            Err(BindingError::ReleaseFailed { .. })
+        ),
+        "a later bounded stop cannot hide the release failure"
+    );
+    assert_eq!(
+        factory.cleanup_attempts.load(Ordering::Acquire),
+        1,
+        "the sticky error adds no retry"
+    );
 }
 
 #[tokio::test]

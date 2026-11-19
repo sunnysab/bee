@@ -789,6 +789,7 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
             join: tokio::sync::Mutex::new(Some(join)),
             tasks,
             shutdown_failed: Default::default(),
+            release_failed: Default::default(),
             stop: Some(stop),
             control: Some(control),
             active,

@@ -689,6 +689,7 @@ mod linux {
                     cleaning.await.unwrap();
                 }))),
                 shutdown_failed: Default::default(),
+                release_failed: Default::default(),
                 tasks: service.tasks.clone(),
                 stop: Some(stop),
                 control: Some(control),

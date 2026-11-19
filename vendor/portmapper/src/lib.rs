@@ -28,7 +28,7 @@ mod current_mapping;
 mod network;
 use igd_next::aio::RequestGuard;
 pub use network::BindingState;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // Run may only leave INACTIVE; STOPPED is terminal for every reader and work task.
 const ACTIVE: u8 = 0;
@@ -244,6 +244,8 @@ pub enum BindingError {
     NotBound {},
     #[error("the port mapping service did not stop in time")]
     ShutdownTimeout {},
+    #[error("an owned port mapping could not be released")]
+    ReleaseFailed {},
 }
 
 #[derive(derive_more::Debug)]
@@ -336,6 +338,11 @@ struct ServiceHandle {
     /// Control channel of a bound client.
     #[debug(skip)]
     control: Option<watch::Sender<Control>>,
+    /// Sticky record, shared with the service, of an owned mapping that was not released.
+    ///
+    /// The service sets it during an explicit deactivation or the terminal teardown. A caller
+    /// that then reported a clean stop would hide a lease that may still exist.
+    release_failed: Arc<AtomicBool>,
     active: Arc<AtomicU8>,
 }
 
@@ -387,6 +394,7 @@ impl Client {
 
         let binding_state = service.binding_tx.subscribe();
         let mapping_snapshot = service.snapshot_tx.subscribe();
+        let release_failed = service.release_failed.clone();
         let handle = AbortOnDropHandle::new(tokio::spawn(
             async move { service.run().await }.instrument(info_span!("portmapper.service")),
         ));
@@ -403,6 +411,7 @@ impl Client {
                 join: Mutex::new(None),
                 tasks: None,
                 shutdown_failed: Default::default(),
+                release_failed,
                 stop: None,
                 control: None,
                 active: Arc::new(AtomicU8::new(ACTIVE)),
@@ -483,6 +492,7 @@ impl Client {
         service.network_managed = true;
         let active = service.active.clone();
         let tasks = service.tasks.clone();
+        let release_failed = service.release_failed.clone();
         let handle = tokio::spawn(
             async move { service.run().await }.instrument(info_span!("portmapper.service.bound")),
         );
@@ -499,6 +509,7 @@ impl Client {
                 join: Mutex::new(Some(handle)),
                 tasks,
                 shutdown_failed: Default::default(),
+                release_failed,
                 stop: Some(stop),
                 control: Some(control),
                 active,
@@ -612,13 +623,27 @@ impl Client {
         self.mapping_snapshot.clone()
     }
 
+    fn shutdown_result(&self) -> Result<(), BindingError> {
+        let timed_out = self.service.shutdown_failed.load(Ordering::Relaxed);
+        let release_failed = self.service.release_failed.load(Ordering::Acquire);
+        if timed_out {
+            Err(e!(BindingError::ShutdownTimeout))
+        } else if release_failed {
+            // The service owned a mapping it could not release; a clean stop would hide it.
+            Err(e!(BindingError::ReleaseFailed))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Stops the service of a bound client and releases its mapping.
     ///
     /// Returns once the service task and its work have ended. Clones share the same service, so a
     /// call that arrives while the service is still being torn down waits for the same teardown
     /// instead of reporting a service that is still running as stopped. If the service does not
     /// end within its deadline it is aborted and an error is returned; the task is never detached
-    /// and `Ok` is never faked.
+    /// and `Ok` is never faked. A mapping the service owned but could not release is reported as
+    /// [`BindingError::ReleaseFailed`], also for every later stop.
     pub async fn shutdown(&self) -> Result<(), BindingError> {
         let Some(stop) = self.service.stop.as_ref() else {
             return Err(e!(BindingError::NotBound));
@@ -633,29 +658,13 @@ impl Client {
             .await
             .map_err(|_| e!(BindingError::ShutdownTimeout))?;
         let Some(handle) = join.as_mut() else {
-            return if self
-                .service
-                .shutdown_failed
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                Err(e!(BindingError::ShutdownTimeout))
-            } else {
-                Ok(())
-            };
+            return self.shutdown_result();
         };
 
         match tokio::time::timeout_at(deadline, &mut *handle).await {
             Ok(Ok(())) => {
                 join.take();
-                if self
-                    .service
-                    .shutdown_failed
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    Err(e!(BindingError::ShutdownTimeout))
-                } else {
-                    Ok(())
-                }
+                self.shutdown_result()
             }
             Ok(Err(err)) => {
                 debug!("the port mapping service ended with {err}");
@@ -682,9 +691,11 @@ impl Client {
     /// future leaves ownership with the shared client, so another call can continue waiting.
     ///
     /// Both success and a remembered shutdown error are returned only after the service task has
-    /// been joined and its tracked futures and unclaimed outputs have been destroyed. This is not
-    /// a join of each child task, proof of remote mapping deletion, or a guarantee that external
-    /// clients, I/O factories, or their main sockets have been released.
+    /// been joined and its tracked futures and unclaimed outputs have been destroyed. A mapping the
+    /// service could not release is reported as [`BindingError::ReleaseFailed`] here too.
+    ///
+    /// This is not a join of each child task, proof of remote mapping deletion, or a guarantee that
+    /// external clients, I/O factories, or their main sockets have been released.
     pub async fn shutdown_and_wait(&self) -> Result<(), BindingError> {
         let Some(stop) = self.service.stop.as_ref() else {
             return Err(e!(BindingError::NotBound));
@@ -708,15 +719,7 @@ impl Client {
             tasks.close();
             tasks.wait().await;
         }
-        if self
-            .service
-            .shutdown_failed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            Err(e!(BindingError::ShutdownTimeout))
-        } else {
-            Ok(())
-        }
+        self.shutdown_result()
     }
 
     /// Returns the metrics collected by the service.
@@ -986,6 +989,11 @@ pub struct Service {
     listener: Option<network::Listener>,
     network_managed: bool,
     active: Arc<AtomicU8>,
+    /// Shared with the client owner: an owned mapping was not released during stop.
+    ///
+    /// Only an explicit deactivation and the terminal teardown set it. A stale discard during
+    /// live operation keeps its existing recovery and is not reported as a stop failure.
+    release_failed: Arc<AtomicBool>,
     probe_task_revision: u64,
     probe_task_port: Option<NonZeroU16>,
     binding_revision: u64,
@@ -1085,6 +1093,7 @@ impl Service {
             listener: None,
             network_managed: false,
             active: Arc::new(AtomicU8::new(ACTIVE)),
+            release_failed: Arc::new(AtomicBool::new(false)),
             probe_task_revision: 0,
             probe_task_port: None,
             binding_revision: 0,
@@ -1192,7 +1201,7 @@ impl Service {
             // A new binding starts from a first creation; the old revision's port is no anchor.
             self.retry_external = None;
             self.full_probe = Probe::empty();
-            self.cancel_mapping(deadline).await;
+            self.cancel_mapping(deadline, false).await;
             if let Some((task, waiters)) = self.probing_task.take() {
                 task.abort_handle().abort();
                 let _ = task.await;
@@ -1228,7 +1237,7 @@ impl Service {
         }
     }
 
-    async fn cancel_mapping(&mut self, deadline: Instant) {
+    async fn cancel_mapping(&mut self, deadline: Instant, report_failures: bool) {
         self.mapping_task_port = None;
         self.mapping_task_kind = None;
         let result = if let Some(task) = self.mapping_task.take() {
@@ -1238,31 +1247,44 @@ impl Service {
             None
         };
         let pending = self.take_pending();
-        match result {
+        let released = match result {
             Some(Ok(Ok(mapping))) => self.release_discarded(mapping, deadline).await,
-            _ => {
-                if let Ok(Some(mapping)) = pending {
-                    self.release_discarded(mapping::Mapping::NatPmp(mapping), deadline)
-                        .await;
+            _ => match pending {
+                Ok(Some(mapping)) => {
+                    let provisional = mapping::Mapping::NatPmp(mapping);
+                    self.release_discarded(provisional, deadline).await
                 }
-            }
+                Ok(None) => true,
+                // A poisoned provisional slot may still hold a confirmed lease.
+                Err(()) => false,
+            },
+        };
+        if report_failures && !released {
+            self.release_failed.store(true, Ordering::Release);
         }
     }
 
     /// Releases a mapping that will not be used, with a deadline.
     ///
     /// Such a mapping already exists on the gateway, so it is released instead of leaking there
-    /// until its lease runs out.
-    async fn release_discarded(&self, mapping: mapping::Mapping, deadline: Instant) {
+    /// until its lease runs out. Returns `true` only when the release completed. A caller that ends
+    /// the client for good must report `false`; a live-operation discard keeps its own recovery.
+    async fn release_discarded(&self, mapping: mapping::Mapping, deadline: Instant) -> bool {
         if Instant::now() >= deadline {
             debug!("teardown budget exhausted before releasing unused mapping");
-            return;
+            return false;
         }
         let bound = self.bound.clone();
         match tokio::time::timeout_at(deadline.into(), mapping.release(bound.as_deref())).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => debug!("failed to release an unused mapping {e}"),
-            Err(_) => debug!("timed out releasing an unused mapping"),
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                debug!("failed to release an unused mapping {e}");
+                false
+            }
+            Err(_) => {
+                debug!("timed out releasing an unused mapping");
+                false
+            }
         }
     }
 
@@ -1363,7 +1385,7 @@ impl Service {
         }
 
         // Tracked request tasks must stay abortable async, or this join has no bound.
-        self.cancel_mapping(deadline).await;
+        self.cancel_mapping(deadline, self.bound.is_some()).await;
 
         if let Some((task, waiters)) = self.probing_task.take() {
             task.abort_handle().abort();
@@ -1375,7 +1397,12 @@ impl Service {
         }
 
         if let Some(old_mapping) = old_mapping {
-            self.release_discarded(old_mapping, deadline).await;
+            // The owned release is part of the teardown, so a failure must not look like a clean
+            // stop. A successful stop leaves the flag clear.
+            let released = self.release_discarded(old_mapping, deadline).await;
+            if self.bound.is_some() && !released {
+                self.release_failed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1720,10 +1747,17 @@ impl Service {
                 }
             }
 
-            self.cancel_mapping(deadline).await;
+            self.cancel_mapping(deadline, self.bound.is_some() && local_port.is_none())
+                .await;
 
+            let mut released = true;
             if let Some(old_mapping) = old_mapping {
-                self.release_discarded(old_mapping, deadline).await;
+                released = self.release_discarded(old_mapping, deadline).await;
+            }
+            // Explicit deactivation ends this mapping generation, so an owned lease that was not
+            // released must not be reported as a clean stop by a later shutdown.
+            if self.bound.is_some() && local_port.is_none() && !released {
+                self.release_failed.store(true, Ordering::Release);
             }
 
             // start a new mapping task to account for the new port if necessary
