@@ -342,7 +342,7 @@ fn failed_replacement_blocks_residual_queue_and_topology_anti_entropy_with_bound
         record_key(&cached),
         cached.encode().unwrap(),
         cached.expires,
-        None,
+        FloodSource::Repair,
         WALL + 1,
         1010,
     );
@@ -369,6 +369,7 @@ fn failed_replacement_blocks_residual_queue_and_topology_anti_entropy_with_bound
         targets: VecDeque::from([peer]),
         expires: old.expires,
         deadline: 30_000,
+        repair: true,
     });
     let sent = state.sent;
     node.autonomy_tick(WALL + 1, 1020).unwrap();

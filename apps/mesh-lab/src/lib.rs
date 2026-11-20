@@ -4375,7 +4375,13 @@ impl Node {
                 {
                     return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
                 }
-                self.receive_punch(e, ingress, address, raw, wall, now)
+                let result = self.receive_punch(e, ingress, address, raw, wall, now);
+                if e.recipient != self.id()
+                    && let Err(error) = &result
+                {
+                    self.record_relay_punch_error(e.id, now, error);
+                }
+                result
             }
             #[cfg(target_os = "linux")]
             Payload::Management { message } => {
@@ -4407,7 +4413,7 @@ impl Node {
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
-                let result = self.receive_autonomy(ingress, record, wall, now);
+                let result = self.receive_autonomy_message(ingress, record, wall, now, Some(e.id));
                 #[cfg(test)]
                 autonomy::boundary_tests::observe_record(record, &result);
                 result?;

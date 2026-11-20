@@ -6,6 +6,11 @@ use mesh_core::control::{Candidate, Envelope};
 const MAX_PEERS: usize = 128;
 const WINDOW: u64 = 24_000;
 const ANNOUNCEMENT_REJECTION_LIMIT: usize = 8;
+const DIRECT_PROBE_EVENT_LIMIT: usize = 4;
+const RELAY_PUNCH_EVENT_LIMIT: usize = 6;
+// Signed frames held until this relay receives and gossips the referenced version (or newer).
+// Count-bounded; each frame is at most one CONTROL datagram.
+const MAX_DEFERRED: usize = 8;
 
 #[derive(Clone)]
 struct Round {
@@ -14,6 +19,8 @@ struct Round {
     announcement: Option<u64>,
     deadline: u64,
     requests: u8,
+    acknowledged: bool,
+    last_probe: Option<Endpoint>,
     replies: u8,
     sent: BTreeSet<Endpoint>,
     proved: BTreeSet<Endpoint>,
@@ -22,16 +29,47 @@ struct Round {
     rx: u32,
 }
 
+impl Round {
+    fn both_ready(&self) -> bool {
+        self.acknowledged && self.remote.is_some()
+    }
+}
+
+/// One original signed frame, the ingress that authenticated it, and the exact record version it
+/// references. Never re-signed or truncated; every field is re-checked before a release.
+struct Deferred {
+    origin: NodeId,
+    ingress: NodeId,
+    epoch: mesh_core::EpochId,
+    recipient: NodeId,
+    id: [u8; 16],
+    generation: u64,
+    phase: u8,
+    sequence: u64,
+    expires: u64,
+    deadline: u64,
+    bytes: Vec<u8>,
+}
+
 pub(super) struct Punches {
     generation: u64,
     bindings: Vec<(u64, SocketAddr)>,
     advertised: Vec<SocketAddr>,
     rounds: BTreeMap<NodeId, Round>,
     announcement_rejections: VecDeque<PunchAnnouncementRejection>,
+    direct_probe_events: VecDeque<DirectProbeEvent>,
+    relay_punch_events: VecDeque<RelayPunchEvent>,
+    deferred: VecDeque<Deferred>,
+    #[cfg(test)]
+    pub(super) immediate_last_probe: bool,
 }
 impl Punches {
     pub(super) fn contains(&self, peer: &NodeId) -> bool {
         self.rounds.contains_key(peer)
+    }
+    pub(super) fn expire_deferred(&mut self, wall: u64, now: u64) {
+        self.deferred
+            .retain(|held| held.expires > wall && held.deadline > now);
     }
     pub(super) fn peer_count(&self) -> usize {
         self.rounds.len()
@@ -40,10 +78,17 @@ impl Punches {
         if peer == own {
             self.rounds.clear();
             self.announcement_rejections.clear();
+            self.direct_probe_events.clear();
+            self.relay_punch_events.clear();
+            self.deferred.clear();
         } else {
             self.rounds.remove(&peer);
             self.announcement_rejections
                 .retain(|event| event.peer != peer && event.ingress != peer);
+            self.direct_probe_events.retain(|event| event.peer != peer);
+            self.deferred.retain(|held| {
+                held.origin != peer && held.ingress != peer && held.recipient != peer
+            });
         }
     }
 }
@@ -55,6 +100,11 @@ impl Default for Punches {
             advertised: Vec::new(),
             rounds: BTreeMap::new(),
             announcement_rejections: VecDeque::new(),
+            direct_probe_events: VecDeque::new(),
+            relay_punch_events: VecDeque::new(),
+            deferred: VecDeque::new(),
+            #[cfg(test)]
+            immediate_last_probe: false,
         }
     }
 }
@@ -71,6 +121,25 @@ pub(crate) struct PunchAnnouncementRejection {
     directory_sequence: Option<u64>,
     directory_candidates: Option<usize>,
     node_sequence: Option<u64>,
+}
+
+/// The peer, message ID and phase are claims until the envelope check succeeds.
+#[derive(serde::Serialize)]
+pub(crate) struct DirectProbeEvent {
+    peer: NodeId,
+    message_id: [u8; 16],
+    phase: u8,
+    socket: usize,
+    at_ms: u64,
+    stage: &'static str,
+    verified: bool,
+    error: Option<&'static str>,
+}
+
+pub(crate) struct RelayPunchEvent {
+    pub(crate) message_id: [u8; 16],
+    pub(crate) at_ms: u64,
+    pub(crate) outcome: &'static str,
 }
 
 /// Diagnostic projection only. No credentials, Cookie, Ticket or packet contents.
@@ -217,6 +286,7 @@ impl Node {
         let p = &mut e.autonomy.punch;
         if denied || p.bindings != bindings || p.advertised != advertised {
             p.rounds.clear();
+            p.deferred.clear();
             p.generation = p
                 .generation
                 .checked_add(1)
@@ -227,6 +297,13 @@ impl Node {
         // Keep expired rounds as tombstones until Directory's local backoff grants another attempt.
         p.rounds
             .retain(|peer, r| !invalid.contains(peer) && now < r.deadline.saturating_add(30_000));
+        // A held frame never outlives its own window or a lost grant, even before release runs.
+        p.deferred.retain(|held| {
+            now < held.deadline
+                && !invalid.contains(&held.origin)
+                && !invalid.contains(&held.ingress)
+                && !invalid.contains(&held.recipient)
+        });
         for r in p.rounds.values_mut().filter(|r| r.deadline <= now) {
             r.sent.clear();
             r.proved.clear();
@@ -279,6 +356,8 @@ impl Node {
                     announcement: None,
                     deadline: now.saturating_add(WINDOW),
                     requests: 0,
+                    acknowledged: false,
+                    last_probe: None,
                     replies: 0,
                     sent: BTreeSet::new(),
                     proved: BTreeSet::new(),
@@ -318,7 +397,45 @@ impl Node {
         if !r.sent.contains(&endpoint) && r.sent.len() >= 4 {
             return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
-        self.reserve_discovery_tuple(peer, address)?;
+        // Spend one already charged repeat only after the relay has carried both sides' consent.
+        let wait = request && r.requests == 3 && !r.both_ready() && r.sent.contains(&endpoint);
+        #[cfg(test)]
+        let wait = wait
+            && !self
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .immediate_last_probe;
+        if wait {
+            self.enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get_mut(&peer)
+                .unwrap()
+                .last_probe = Some(endpoint);
+            return Ok(true);
+        }
+        self.send_punch_probe(peer, endpoint, id, wall, now)?;
+        Ok(true)
+    }
+
+    fn send_punch_probe(
+        &mut self,
+        peer: NodeId,
+        endpoint: Endpoint,
+        id: [u8; 16],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.reserve_discovery_tuple(peer, endpoint.address)?;
+        let payload = self.punch_payload(peer, 2, id, wall, now, 1)?;
+        let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
+        self.transmit(&packet, now)?;
         self.enrollment
             .as_mut()
             .unwrap()
@@ -329,11 +446,59 @@ impl Node {
             .unwrap()
             .sent
             .insert(endpoint);
-        let payload = self.punch_payload(peer, 2, id, wall, now, 1)?;
-        let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
-        self.transmit(&packet, now)?;
         self.punch_count(peer, true);
-        Ok(true)
+        Ok(())
+    }
+
+    pub(super) fn flush_last_probes(&mut self, wall: u64, now: u64) {
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let due: Vec<_> = e
+            .autonomy
+            .punch
+            .rounds
+            .iter_mut()
+            .filter_map(|(&peer, r)| {
+                let ep = r.last_probe?;
+                if r.deadline <= now || !r.proved.is_empty() {
+                    r.last_probe = None;
+                    return None;
+                }
+                if !r.both_ready() {
+                    return None;
+                }
+                r.last_probe = None;
+                Some((peer, ep, r.id))
+            })
+            .collect();
+        for (peer, ep, id) in due {
+            if !self.require_hop_auth
+                || self.tcp_only
+                || self.punch_relay(peer, now).is_none()
+                || self.check_member_lease(peer, now, false).is_err()
+                || self.check_member_lease(self.id(), now, false).is_err()
+                || ![peer, self.id()]
+                    .iter()
+                    .all(|p| self.trust.member(p).is_ok_and(|m| m.data))
+                || self.check_discovery_management(peer, wall, now).is_err()
+                || !self.autonomy_udp_permitted(peer, ep.address)
+                || !self
+                    .enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .directory
+                    .current(&peer, now)
+                    .is_some_and(|(_, hints)| hints.iter().any(|h| h.address == ep.address))
+                || self.udp_endpoint(peer, ep.address).ok() != Some(ep)
+            {
+                continue;
+            }
+            if self.send_punch_probe(peer, ep, id, wall, now).is_err() {
+                self.stats.control_errors += 1;
+            }
+        }
     }
 
     fn punch_count(&mut self, peer: NodeId, outgoing: bool) {
@@ -388,15 +553,17 @@ impl Node {
             if next == ingress {
                 return Err(Error::Invalid("CONTROL_LOOP"));
             }
-            let bytes = Envelope::forward(raw)?;
-            let target = self.udp_endpoint(next, self.endpoint(next, now, None)?)?;
-            let packet = Datagram {
-                next,
-                address: target.address,
-                socket: target.socket,
-                bytes,
-            };
-            self.transmit(&packet, now)?;
+            // Hold while this relay is missing the referenced version or still owes it to the peer.
+            if next == e.recipient
+                && let Some(reason) =
+                    self.relay_punch_wait(e.origin, *announcement, next, wall, now)
+            {
+                self.hold_punch(raw, e, ingress, wall, now)?;
+                self.record_relay_punch(e.id, now, reason);
+                return Ok(Vec::new());
+            }
+            self.forward_punch(raw, e.recipient, next, now)?;
+            self.record_relay_punch(e.id, now, "submitted");
             return Ok(Vec::new());
         }
         let mut directory = None;
@@ -461,6 +628,8 @@ impl Node {
                     announcement: None,
                     deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
                     requests: 0,
+                    acknowledged: false,
+                    last_probe: None,
                     replies: 0,
                     sent: BTreeSet::new(),
                     proved: BTreeSet::new(),
@@ -478,6 +647,7 @@ impl Node {
             if r.id != *id {
                 return Err(Error::Invalid("PUNCH_UNSOLICITED"));
             }
+            r.acknowledged = true;
         } else {
             if r.remote.is_some_and(|prior| prior != (*id, *generation)) {
                 return Err(Error::Invalid("PUNCH_CONFLICT"));
@@ -493,6 +663,198 @@ impl Node {
         }
         self.punch_count(e.origin, false);
         Ok(Vec::new())
+    }
+
+    /// A newer request may arrive before its own publication reaches this relay. If the relay
+    /// already knows the version, only ordinary gossip still queued to this peer delays it.
+    fn relay_punch_wait(
+        &self,
+        origin: NodeId,
+        announcement: u64,
+        next: NodeId,
+        wall: u64,
+        now: u64,
+    ) -> Option<&'static str> {
+        let autonomy = &self.enrollment.as_ref()?.autonomy;
+        if autonomy
+            .topology
+            .node_record(&origin, wall, now)
+            .is_none_or(|record| record.sequence < announcement)
+        {
+            return Some("waiting_for_announcement");
+        }
+        autonomy
+            .queue
+            .iter()
+            .any(|flood| {
+                flood.key == Key::Node(origin)
+                    && !flood.repair
+                    && flood.expires > wall
+                    && flood.deadline > now
+                    && flood.targets.contains(&next)
+                    && Record::decode(&flood.bytes).is_ok_and(|record| {
+                        matches!(record.body, Body::Node { .. })
+                            && record.id() == origin
+                            && record.sequence >= announcement
+                    })
+            })
+            .then_some("announcement_queued")
+    }
+
+    /// Keep the original signed frame. Nothing is re-signed, re-parameterized or replayed here.
+    fn hold_punch(
+        &mut self,
+        raw: &[u8],
+        e: &Envelope,
+        ingress: NodeId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if e.hop_limit <= 1 {
+            return Err(Error::Invalid("CONTROL_TTL"));
+        }
+        let epoch = self
+            .neighbor_epoch(ingress)
+            .ok_or(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"))?;
+        let Payload::Punch {
+            id,
+            generation,
+            announcement,
+            expires,
+            phase,
+            ..
+        } = &e.payload
+        else {
+            unreachable!()
+        };
+        let p = &mut self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .autonomy
+            .punch;
+        p.expire_deferred(wall, now);
+        // Only retransmissions of the same leg may replace a held frame.
+        if let Some(index) = p.deferred.iter().position(|held| {
+            held.origin == e.origin
+                && held.ingress == ingress
+                && held.recipient == e.recipient
+                && (held.id, held.generation, held.phase) == (*id, *generation, *phase)
+        }) {
+            p.deferred.remove(index);
+        }
+        // Refuse instead of evicting an already accepted frame; the sender retries on its own credit.
+        if p.deferred.len() >= MAX_DEFERRED {
+            return Err(Error::Invalid("PUNCH_RELAY_LIMITED"));
+        }
+        let expires = e.expires.min(*expires);
+        p.deferred.push_back(Deferred {
+            origin: e.origin,
+            ingress,
+            epoch,
+            recipient: e.recipient,
+            id: *id,
+            generation: *generation,
+            phase: *phase,
+            sequence: *announcement,
+            expires,
+            deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
+            bytes: raw.to_vec(),
+        });
+        Ok(())
+    }
+
+    /// The only relay path. Deferred releases reuse it, so both cases pass the same authorization.
+    fn forward_punch(
+        &mut self,
+        raw: &[u8],
+        recipient: NodeId,
+        expected: NodeId,
+        now: u64,
+    ) -> Result<()> {
+        if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
+            return Err(Error::Invalid("RELAY_DENIED"));
+        }
+        if self.route_next(recipient)? != expected {
+            return Err(Error::Invalid("NO_CONTROL_ROUTE"));
+        }
+        let bytes = Envelope::forward(raw)?;
+        let target = self.udp_endpoint(expected, self.endpoint(expected, now, None)?)?;
+        let packet = Datagram {
+            next: expected,
+            address: target.address,
+            socket: target.socket,
+            bytes,
+        };
+        self.transmit(&packet, now)
+    }
+
+    /// Release only frames whose referenced version already left towards the same next hop. Every
+    /// stored field is re-derived: membership, relay and discovery grants, the ingress Hop epoch,
+    /// the current next hop, the original signature and both deadlines. A failed check discards.
+    pub(super) fn release_held_punches(
+        &mut self,
+        origin: NodeId,
+        sequence: u64,
+        next: NodeId,
+        wall: u64,
+        now: u64,
+    ) {
+        let held = {
+            let Some(enrollment) = self.enrollment.as_mut() else {
+                return;
+            };
+            let mut release = Vec::new();
+            let mut keep = VecDeque::new();
+            for frame in std::mem::take(&mut enrollment.autonomy.punch.deferred) {
+                if frame.origin == origin && frame.recipient == next && frame.sequence <= sequence {
+                    release.push(frame);
+                } else {
+                    keep.push_back(frame);
+                }
+            }
+            enrollment.autonomy.punch.deferred = keep;
+            release
+        };
+        for frame in held {
+            if frame.deadline <= now || frame.expires <= wall {
+                continue;
+            }
+            if self.neighbor_epoch(frame.ingress) != Some(frame.epoch)
+                || !self.live(now).contains(&frame.ingress)
+            {
+                continue;
+            }
+            if self.check_member_lease(frame.origin, now, false).is_err()
+                || self.check_member_lease(frame.ingress, now, false).is_err()
+                || self
+                    .check_member_lease(frame.recipient, now, false)
+                    .is_err()
+                || self.check_member_lease(self.id(), now, false).is_err()
+                || self
+                    .check_discovery_management(frame.origin, wall, now)
+                    .is_err()
+                || self.trust.member(&self.id()).is_err()
+                || self.trust.member(&frame.origin).is_err()
+                || self.trust.member(&frame.recipient).is_err()
+            {
+                continue;
+            }
+            let Ok(envelope) = Envelope::decode(&frame.bytes, &self.trust, wall) else {
+                continue;
+            };
+            if envelope.origin != frame.origin || envelope.recipient != frame.recipient {
+                continue;
+            }
+            match self.forward_punch(&frame.bytes, frame.recipient, next, now) {
+                Ok(()) => self.record_relay_punch(envelope.id, now, "submitted"),
+                Err(error) => {
+                    self.record_relay_punch_error(envelope.id, now, &error);
+                    self.stats.control_errors += 1;
+                    self.record_drop(error);
+                }
+            }
+        }
     }
 
     fn punch_check_entries(
@@ -563,7 +925,47 @@ impl Node {
             return None;
         }
         self.sync_punches(now);
-        Some(self.punch_direct(endpoint, bytes, &payload, wall, now))
+        let mut stage = "round";
+        let result = self.punch_direct(endpoint, bytes, &payload, wall, now, &mut stage);
+        let peer = mesh_core::identity::node_id(frame.origin_public);
+        if frame.network == &self.trust.network
+            && frame.recipient == &self.id()
+            && self.trust.member(&peer).is_ok()
+            && let Some(e) = self.enrollment.as_mut()
+            && e.autonomy
+                .directory
+                .current(&peer, now)
+                .is_some_and(|(_, hints)| {
+                    hints.iter().any(|hint| {
+                        hint.address == endpoint.address
+                            && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                    })
+                })
+        {
+            let events = &mut e.autonomy.punch.direct_probe_events;
+            if events.len() == DIRECT_PROBE_EVENT_LIMIT {
+                events.pop_front();
+            }
+            let error = match &result {
+                Ok(()) => None,
+                Err(Error::Invalid(reason)) => Some(*reason),
+                Err(Error::Wire(_)) => Some("wire"),
+                Err(Error::Control(_)) => Some("control"),
+                Err(Error::Noise(_)) => Some("noise"),
+                Err(Error::Io(_)) => Some("io"),
+            };
+            events.push_back(DirectProbeEvent {
+                peer,
+                message_id: frame.header.message_id,
+                phase,
+                socket: endpoint.socket,
+                at_ms: now,
+                stage,
+                verified: matches!(stage, "neighbor_budget" | "replay" | "probe" | "response"),
+                error,
+            });
+        }
+        Some(result)
     }
 
     fn punch_direct(
@@ -573,6 +975,7 @@ impl Node {
         payload: &Payload,
         wall: u64,
         now: u64,
+        stage: &mut &'static str,
     ) -> Result<()> {
         let Payload::Punch {
             id,
@@ -597,26 +1000,41 @@ impl Node {
             .rounds
             .get(&peer)
             .ok_or(Error::Invalid("PUNCH_UNSOLICITED"))?;
-        if frame.network != &self.trust.network
-            || frame.recipient != &self.id()
-            || r.deadline <= now
-            || *expires <= wall
-            || *expires > wall.saturating_add(24)
-            || (*phase == 2 && r.remote != Some((*id, *generation)))
-            || (*phase == 3 && (r.id != *id || !r.sent.contains(&endpoint)))
-            || !p.bindings.contains(&(
-                self.sockets[endpoint.socket].generation(),
-                self.sockets[endpoint.socket].local_addr()?,
-            ))
-        {
+        *stage = "scope";
+        if frame.network != &self.trust.network || frame.recipient != &self.id() {
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
         }
+        *stage = "deadline";
+        if r.deadline <= now || *expires <= wall || *expires > wall.saturating_add(24) {
+            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+        }
+        if *phase == 2 && r.remote != Some((*id, *generation)) {
+            *stage = match r.remote {
+                None => "remote_absent",
+                Some((remote_id, _)) if remote_id != *id => "id_mismatch",
+                Some(_) => "generation_mismatch",
+            };
+            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+        }
+        if *phase == 3 && (r.id != *id || !r.sent.contains(&endpoint)) {
+            *stage = "transaction";
+            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+        }
+        *stage = "binding";
+        if !p.bindings.contains(&(
+            self.sockets[endpoint.socket].generation(),
+            self.sockets[endpoint.socket].local_addr()?,
+        )) {
+            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+        }
+        *stage = "authorization";
         self.check_member_lease(peer, now, false)?;
         self.check_member_lease(self.id(), now, false)?;
         self.check_discovery_management(peer, wall, now)?;
         if !self.trust.member(&peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
+        *stage = "announcement";
         self.punch_check_entries(peer, *announcement, entries, wall, now, None)?;
         let (_, hints) = self
             .enrollment
@@ -631,22 +1049,27 @@ impl Node {
         {
             return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
         }
+        *stage = "resource";
         if !r.sent.contains(&endpoint) && r.sent.len() >= 4 {
             return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
         }
         // One peer's unvalidated probe cannot consume unbounded public-key work.
         self.admission.signature(now)?;
         self.stats.signature_checks += 1;
+        *stage = "envelope";
         let envelope = Envelope::decode(bytes, &self.trust, wall)?;
+        *stage = "neighbor_budget";
         if let Some(n) = self.neighbors.get_mut(&envelope.origin)
             && (!n.input.take(bytes.len(), now) || !n.signatures.take(1, now))
         {
             return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
         }
+        *stage = "replay";
         if !self.replay.check(&envelope, bytes, wall)? {
             return Ok(());
         }
         self.punch_count(peer, false);
+        *stage = if *phase == 2 { "probe" } else { "response" };
         if *phase == 2 {
             let r = self
                 .enrollment
@@ -683,15 +1106,14 @@ impl Node {
                 .unwrap()
                 .proved
                 .insert(endpoint);
-            if self.id() < peer
-                // Reachability alone must not suppress the Noise chain a missing or expired HopAuth
-                // still needs: only a completed epoch plus this exact live tuple makes it redundant.
-                && !(self.neighbor_epoch(peer).is_some()
-                    && self
-                        .neighbors
-                        .get(&peer)
-                        .and_then(|n| n.validated.get(&(endpoint.socket, endpoint.address)))
-                        .is_some_and(|until| *until > now))
+            // Either side can get the only proof. Resolve crossed attempts in NeighborAuth.
+            // Only a completed epoch plus this exact live tuple makes authentication redundant.
+            if !(self.neighbor_epoch(peer).is_some()
+                && self
+                    .neighbors
+                    .get(&peer)
+                    .and_then(|n| n.validated.get(&(endpoint.socket, endpoint.address)))
+                    .is_some_and(|until| *until > now))
                 && !self
                     .handshakes
                     .values()
@@ -717,6 +1139,47 @@ impl Node {
             .iter()
             .flat_map(|e| &e.autonomy.punch.announcement_rejections)
             .collect()
+    }
+
+    pub(crate) fn direct_probe_events(&self) -> impl Iterator<Item = &DirectProbeEvent> {
+        self.enrollment
+            .iter()
+            .flat_map(|e| &e.autonomy.punch.direct_probe_events)
+    }
+
+    pub(crate) fn relay_punch_events(&self) -> impl Iterator<Item = &RelayPunchEvent> {
+        self.enrollment
+            .iter()
+            .flat_map(|e| &e.autonomy.punch.relay_punch_events)
+    }
+
+    pub(crate) fn record_relay_punch_error(
+        &mut self,
+        message_id: [u8; 16],
+        now: u64,
+        error: &Error,
+    ) {
+        let outcome = match error {
+            Error::Invalid(reason) => reason,
+            Error::Io(_) => "IO_ERROR",
+            _ => "RELAY_ERROR",
+        };
+        self.record_relay_punch(message_id, now, outcome);
+    }
+
+    fn record_relay_punch(&mut self, message_id: [u8; 16], now: u64, outcome: &'static str) {
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let events = &mut e.autonomy.punch.relay_punch_events;
+        if events.len() == RELAY_PUNCH_EVENT_LIMIT {
+            events.pop_front();
+        }
+        events.push_back(RelayPunchEvent {
+            message_id,
+            at_ms: now,
+            outcome,
+        });
     }
 
     pub fn punch_status(&self, now: u64) -> Vec<PunchStatus> {
@@ -786,12 +1249,304 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autonomy::punch_tests::Sites;
+    use crate::autonomy::{punch_tests::Sites, tests::Lab};
+
+    #[test]
+    fn relayed_punch_waits_for_the_queued_node_announcement_without_extending_expiry() {
+        assert_relay_punch_wait(true);
+    }
+
+    #[test]
+    fn request_cannot_overtake_an_announcement_the_relay_has_not_seen() {
+        assert_relay_punch_wait(false);
+    }
+
+    fn assert_relay_punch_wait(record_first: bool) {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let (home, leaves) = lab.nodes.split_first_mut().unwrap();
+        let (sender, receivers) = leaves.split_first_mut().unwrap();
+        let receiver = &mut receivers[0];
+        let (relay, origin, target) = (home.id(), sender.id(), receiver.id());
+        let (wall, now) = (1005, 5000);
+        let known = |node: &Node, now| {
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .directory
+                .current(&origin, now)
+                .map(|(sequence, _)| sequence)
+        };
+        let old = known(receiver, now).expect("receiver knows the old signed announcement");
+        let state = &mut home.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        state.next_publish = now + 10_000;
+        state.next_entropy = now + 10_000;
+        state.output = crate::Bucket::new(2, 2);
+        assert!(state.output.take(2, now));
+
+        let body = sender
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .node_record(&origin, wall, now)
+            .unwrap()
+            .body
+            .clone();
+        sender.publish_record(body, wall, now).unwrap();
+        let (sequence, entries) = sender.punch_entries(wall, now).unwrap();
+        assert!(sequence > old);
+        let record = sender
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .topology
+            .node_record(&origin, wall, now)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let deliver_record = |sender: &mut Node, home: &mut Node| {
+            sender
+                .send_new(
+                    relay,
+                    relay,
+                    &Payload::Autonomy {
+                        record: record.clone(),
+                    },
+                    wall,
+                    now,
+                )
+                .unwrap();
+            home.poll(wall, now).unwrap();
+            assert_eq!(known(home, now), Some(sequence));
+            let state = &home.enrollment.as_ref().unwrap().autonomy;
+            let pending = state
+                .queue
+                .iter()
+                .find(|flood| flood.key == Key::Node(origin) && flood.targets.contains(&target))
+                .expect("the exact target is still queued");
+            assert_eq!(Record::decode(&pending.bytes).unwrap().sequence, sequence);
+        };
+        if record_first {
+            deliver_record(sender, home);
+        } else {
+            assert!(known(home, now).is_some_and(|s| s < sequence));
+        }
+
+        let transaction = [1; 16];
+        let mut message_ids = Vec::new();
+        for (phase, expires) in [(0, wall + 20), (1, wall + 1), (0, wall + 25)] {
+            let packet = sender
+                .send_new(
+                    relay,
+                    target,
+                    &Payload::Punch {
+                        id: transaction,
+                        generation: 1,
+                        announcement: sequence,
+                        expires,
+                        phase,
+                        entries: entries.clone(),
+                    },
+                    wall,
+                    now,
+                )
+                .unwrap();
+            message_ids.push(
+                Envelope::decode(&packet.bytes, &home.trust, wall)
+                    .unwrap()
+                    .id,
+            );
+        }
+        home.poll(wall, now).unwrap();
+        let wait_reason = if record_first {
+            "announcement_queued"
+        } else {
+            "waiting_for_announcement"
+        };
+        assert_eq!(
+            home.relay_punch_events()
+                .filter(|event| message_ids.contains(&event.message_id))
+                .map(|event| (event.message_id, event.at_ms, event.outcome))
+                .collect::<Vec<_>>(),
+            [
+                (message_ids[0], now, wait_reason),
+                (message_ids[1], now, wait_reason),
+                (message_ids[2], now, "PUNCH_EXPIRED"),
+            ]
+        );
+        assert_eq!(
+            home.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .deferred
+                .len(),
+            2
+        );
+        receiver.poll(wall, now).unwrap();
+        assert_eq!(known(receiver, now), Some(old));
+        assert!(
+            !receiver
+                .punch_announcement_rejections()
+                .iter()
+                .any(|event| message_ids.contains(&event.message_id))
+        );
+        if !record_first {
+            deliver_record(sender, home);
+        }
+        let endpoint = Endpoint {
+            socket: 0,
+            address: sender.sockets[0].local_addr().unwrap(),
+        };
+        assert!(
+            receiver
+                .punch_candidate(origin, endpoint.address, wall, now)
+                .unwrap()
+        );
+        let probe = sender
+            .sign_packet(
+                target,
+                target,
+                &Payload::Punch {
+                    id: transaction,
+                    generation: 1,
+                    announcement: sequence,
+                    expires: wall + 20,
+                    phase: 2,
+                    entries,
+                },
+                wall,
+                now,
+                Some(Endpoint {
+                    socket: 0,
+                    address: receiver.sockets[0].local_addr().unwrap(),
+                }),
+            )
+            .unwrap();
+        let checks = receiver.stats.signature_checks;
+        let mut other = transaction;
+        other[0] ^= 1;
+        for (remote, expected) in [
+            (Some((other, 1)), "id_mismatch"),
+            (Some((transaction, 2)), "generation_mismatch"),
+            (None, "remote_absent"),
+        ] {
+            receiver
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get_mut(&origin)
+                .unwrap()
+                .remote = remote;
+            assert!(matches!(
+                receiver.punch_datagram(endpoint, &probe.bytes, wall, now),
+                Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            ));
+            let rejected = receiver.direct_probe_events().last().unwrap();
+            assert_eq!(rejected.stage, expected);
+            assert!(!rejected.verified);
+            assert_eq!(receiver.stats.signature_checks, checks);
+        }
+
+        home.autonomy_tick(1006, 6000).unwrap();
+        assert!(
+            home.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .deferred
+                .is_empty()
+        );
+        // Inspect the original signed messages before letting the receiver process them.
+        let mut observed = Vec::new();
+        let mut bytes = [0; 2048];
+        while let Ok((size, addr)) = receiver.sockets[0].recv_from(&mut bytes) {
+            if let Ok(e) = Envelope::decode(&bytes[..size], &receiver.trust, 1006) {
+                match e.payload {
+                    Payload::Autonomy { record }
+                        if Record::decode(&record)
+                            .is_ok_and(|r| r.id() == origin && r.sequence == sequence) =>
+                    {
+                        observed.push("announcement")
+                    }
+                    Payload::Punch { .. } if e.id == message_ids[0] => {
+                        assert_eq!(known(receiver, 6000), Some(sequence));
+                        assert!(matches!(
+                            receiver.punch_datagram(endpoint, &probe.bytes, 1006, 6000),
+                            Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+                        ));
+                        assert_eq!(
+                            receiver.direct_probe_events().last().unwrap().stage,
+                            "remote_absent"
+                        );
+                        observed.push("punch");
+                    }
+                    Payload::Punch { .. } if message_ids[1..].contains(&e.id) => {
+                        panic!("expired Punch was sent")
+                    }
+                    _ => {}
+                }
+            }
+            receiver
+                .datagram_at_from(
+                    0,
+                    addr,
+                    &mut bytes[..size],
+                    1006,
+                    6000,
+                    (true, Some(TransportKind::Udp4)),
+                )
+                .unwrap();
+        }
+        assert_eq!(observed, ["announcement", "punch"]);
+        assert_eq!(
+            home.relay_punch_events()
+                .filter(
+                    |event| event.outcome == "submitted" && message_ids.contains(&event.message_id)
+                )
+                .map(|event| (event.message_id, event.at_ms))
+                .collect::<Vec<_>>(),
+            [(message_ids[0], 6000)]
+        );
+        assert_eq!(known(receiver, 6000), Some(sequence));
+        assert_eq!(
+            receiver.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin].remote,
+            Some((transaction, 1))
+        );
+        receiver
+            .punch_datagram(endpoint, &probe.bytes, 1006, 6000)
+            .unwrap()
+            .unwrap();
+        let accepted = receiver.direct_probe_events().last().unwrap();
+        assert_eq!(accepted.stage, "probe");
+        assert!(accepted.verified);
+        assert_eq!(accepted.error, None);
+    }
     use mesh_core::control::ControlSender;
     use mesh_core::session::Handshake;
 
     #[test]
     fn delayed_same_endpoint_renewals_do_not_starve_a_bounded_punch_round() {
+        assert_delayed_punch_renewals(2000);
+        assert_delayed_punch_renewals(4000);
+    }
+
+    #[test]
+    fn announcement_after_the_last_attempt_does_not_admit_an_unaccepted_probe() {
+        assert_delayed_punch_renewals(6000);
+    }
+
+    fn assert_delayed_punch_renewals(first_delivery: u64) {
         let mut sites = Sites::new();
         sites.pump(0, 7500);
         let (sender, receiver) = (1, 2);
@@ -832,12 +1587,11 @@ mod tests {
         let mut transaction = None;
         let mut target = None;
         let mut announcements = Vec::new();
-        let mut outcomes = Vec::new();
+        let mut accepted = 0;
         let mut last_probe = None;
 
-        // Hypothesis: a still-valid offer seen one retry late must suffice for the same
-        // bounded transaction, even while its owner renews an unchanged signed endpoint.
-        // Deliver each publication exactly one 2000-ms attempt interval behind its request.
+        // Keep each publication one attempt behind its offer. When the first delivery
+        // is at 4000 ms, the referenced version never arrives, only a signed successor.
         for offset in [0, 2000, 4000] {
             let now = start + offset;
             let wall = 1000 + now / 1000;
@@ -856,7 +1610,7 @@ mod tests {
             sites.lab.nodes[sender]
                 .receive_autonomy(home, &bytes, wall, now)
                 .unwrap();
-            if let Some(bytes) = publication.take() {
+            if let Some(bytes) = publication.take().filter(|_| offset >= first_delivery) {
                 sites.lab.nodes[receiver]
                     .receive_autonomy(home, &bytes, wall, now)
                     .unwrap();
@@ -937,20 +1691,25 @@ mod tests {
                 raw.sequence, seen,
                 "both sequence boundaries remain in force"
             );
-            if offset != 0 {
-                assert!(raw.expires > wall, "the delayed offer remains valid");
-                assert!(announcements[0] <= seen);
+            assert!(raw.expires > wall);
+            assert_eq!(announcements[0] <= seen, offset >= first_delivery);
+            if first_delivery == 4000 && offset == first_delivery {
+                assert!(
+                    announcements[0] < seen,
+                    "the referenced version was skipped"
+                );
             }
             let envelope = Envelope::decode(&frames[0], &node.trust, wall).unwrap();
             let source = node.endpoint(home, now, None).unwrap();
             let result = node.receive_punch(&envelope, home, source, &frames[0], wall, now);
-            if offset == 0 {
+            if offset < first_delivery {
                 assert!(matches!(
                     result,
                     Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
                 ));
             } else {
-                outcomes.push(result.err());
+                result.unwrap();
+                accepted += 1;
             }
             last_probe = Some((frames[1].clone(), wall, now));
             assert_eq!(node.routes, routes);
@@ -965,13 +1724,34 @@ mod tests {
 
         let (id, generation, deadline) = transaction.unwrap();
         let node = &mut sites.lab.nodes[sender];
+        let ready_at = start + 5000;
+        for (ack, remote) in [(false, None), (true, None), (false, Some((id, generation)))] {
+            let round = node
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .get_mut(&peer)
+                .unwrap();
+            round.acknowledged = ack;
+            round.remote = remote;
+            node.flush_last_probes(1000 + ready_at / 1000, ready_at);
+            let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+            assert!(
+                round.last_probe.is_some(),
+                "one-sided readiness must not send"
+            );
+            assert_eq!(round.tx, 5);
+        }
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         assert_eq!(
             (round.id, round.deadline, round.requests),
             (id, deadline, 3)
         );
         assert_eq!(round.announcement, announcements.first().copied());
-        assert_eq!((round.tx, round.rx), (6, 0));
+        assert_eq!((round.tx, round.rx), (5, 0));
         assert!(!node.hop_preferred.contains_key(&peer));
         assert!(
             !node
@@ -986,14 +1766,89 @@ mod tests {
                 .is_none(),
             "same-tuple renewals do not grant a fourth attempt"
         );
+        node.flush_last_probes(1000 + deadline / 1000, deadline);
+        let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+        assert_eq!(round.tx, 5);
         assert!(
-            outcomes.iter().all(Option::is_none),
-            "a valid transaction offer arrived before both remaining requests: {outcomes:?}"
+            round.last_probe.is_none(),
+            "expiry discards the reserved probe"
         );
+        assert_eq!(accepted, 3 - first_delivery / 2000);
         let node = &mut sites.lab.nodes[receiver];
+        if accepted == 0 {
+            let now = start + first_delivery;
+            let wall = 1000 + now / 1000;
+            let bytes = publication.expect("the final signed publication is still in flight");
+            let sequence = Record::decode(&bytes).unwrap().sequence;
+            node.receive_autonomy(home, &bytes, wall, now).unwrap();
+            assert_eq!(
+                node.enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .directory
+                    .current(&origin, now)
+                    .map(|(seq, _)| seq),
+                Some(sequence)
+            );
+            let (probe, _, _) = last_probe.unwrap();
+            let id = mesh_wire::envelope::SignedFrame::decode(&probe, mesh_core::control::UDP_MAX)
+                .unwrap()
+                .header
+                .message_id;
+            let checks = node.stats.signature_checks;
+            assert!(matches!(
+                node.punch_datagram(
+                    Endpoint {
+                        socket: 0,
+                        address: "127.0.0.2:9".parse().unwrap(),
+                    },
+                    &probe,
+                    wall,
+                    now,
+                ),
+                Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            ));
+            assert_eq!(node.direct_probe_events().count(), 0);
+            let endpoint = Endpoint {
+                socket: 0,
+                address: offered,
+            };
+            assert!(matches!(
+                node.punch_datagram(endpoint, &probe, wall, now),
+                Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            ));
+            let event = node.direct_probe_events().next().unwrap();
+            assert_eq!(event.message_id, id);
+            assert_eq!(event.stage, "deadline");
+            assert!(!event.verified);
+            node.enrollment
+                .as_mut()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .remove(&origin)
+                .unwrap();
+            for _ in 0..=DIRECT_PROBE_EVENT_LIMIT {
+                assert!(matches!(
+                    node.punch_datagram(endpoint, &probe, wall, now),
+                    Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+                ));
+            }
+            assert_eq!(node.stats.signature_checks, checks);
+            assert_eq!(node.direct_probe_events().count(), DIRECT_PROBE_EVENT_LIMIT);
+            assert!(node.direct_probe_events().all(|event| event.peer == origin
+                && event.message_id == id
+                && event.stage == "round"
+                && !event.verified
+                && event.error == Some("PUNCH_UNSOLICITED")));
+            assert!(!node.hop_preferred.contains_key(&origin));
+            return;
+        }
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
         assert_eq!(round.remote, Some((id, generation)));
-        assert_eq!(round.rx, 2);
+        assert_eq!(u64::from(round.rx), accepted);
         assert!(
             round.sent.is_empty(),
             "control reception grants no dial credit"
@@ -1013,6 +1868,7 @@ mod tests {
                 &envelope.payload,
                 wall,
                 now,
+                &mut "round",
             ),
             Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
         ));
@@ -1276,6 +2132,7 @@ mod tests {
                 &envelopes[3].payload,
                 wall,
                 now,
+                &mut "round",
             ),
             Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
         ));
@@ -1322,26 +2179,13 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn proved_second_socket_is_preserved_by_neighbor_authentication() {
-        let mut sites = Sites::new();
-        let victim = if sites.lab.nodes[1].id() < sites.lab.nodes[2].id() {
-            1
-        } else {
-            2
-        };
+    fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize) -> Endpoint {
         let sender = 3 - victim;
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        socket.set_nonblocking(true).unwrap();
-        sites.lab.nodes[victim]
-            .sockets
-            .push(crate::runtime::Io::new(socket));
-        sites.pump(0, 7500);
         let peer = sites.lab.nodes[sender].id();
         let node = &sites.lab.nodes[victim];
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         let endpoint = Endpoint {
-            socket: 1,
+            socket,
             address: round.sent.iter().next().unwrap().address,
         };
         let (announcement, _) = node
@@ -1371,7 +2215,7 @@ mod tests {
             )
             .unwrap();
         let node = &mut sites.lab.nodes[victim];
-        // Unit-level handoff: arrange the recorded probe on the second live binding.
+        // The proof is admissible only on a tuple already probed on this binding.
         node.enrollment
             .as_mut()
             .unwrap()
@@ -1382,16 +2226,78 @@ mod tests {
             .unwrap()
             .sent
             .insert(endpoint);
-        node.punch_direct(endpoint, &bytes, &payload, 1007, 7500)
+        node.punch_direct(endpoint, &bytes, &payload, 1007, 7500, &mut "round")
             .unwrap();
+        let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
+        assert!(round.proved.contains(&endpoint));
+        assert_eq!(node.neighbor_epoch(peer), None);
+        endpoint
+    }
+
+    fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
+        let mut sites = Sites::new();
+        let victim = if (sites.lab.nodes[1].id() < sites.lab.nodes[2].id()) == lower_id {
+            1
+        } else {
+            2
+        };
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        sites.lab.nodes[victim]
+            .sockets
+            .push(crate::runtime::Io::new(socket));
+        sites.pump(0, 7500);
+        let endpoint = deliver_probe_ack(&mut sites, victim, 1);
+        let peer = sites.lab.nodes[3 - victim].id();
+        let node = &sites.lab.nodes[victim];
         let handshake = node
             .handshakes
             .values()
             .find(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
-            .unwrap();
+            .expect("one-sided signed proof should start NeighborAuth");
         assert_eq!(handshake.socket, 1);
         assert_eq!(handshake.address, Some(endpoint.address));
         assert!(!node.hop_preferred.contains_key(&peer));
+    }
+
+    #[test]
+    fn proved_second_socket_is_preserved_by_neighbor_authentication() {
+        assert_proved_second_socket_starts_neighbor_authentication(true);
+    }
+
+    #[test]
+    fn higher_id_with_the_only_proof_starts_neighbor_authentication() {
+        assert_proved_second_socket_starts_neighbor_authentication(false);
+    }
+
+    #[test]
+    fn crossed_proofs_converge_on_one_neighbor_epoch() {
+        let mut sites = Sites::new();
+        sites.pump(0, 7500);
+        // Both endpoints have started the real handshake before either receives the other's INIT.
+        for (local, remote) in [(1, 2), (2, 1)] {
+            deliver_probe_ack(&mut sites, local, 0);
+            let peer = sites.lab.nodes[remote].id();
+            assert!(
+                sites.lab.nodes[local]
+                    .handshakes
+                    .values()
+                    .any(|h| h.peer == peer && h.initiator && h.mode == Mode::NeighborAuth)
+            );
+        }
+        sites.direct = true;
+        sites.pump(7525, 15_000);
+        let [a, b] = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
+        let epoch = sites.lab.nodes[1]
+            .neighbor_epoch(b)
+            .expect("crossed NeighborAuth completes");
+        assert_eq!(sites.lab.nodes[2].neighbor_epoch(a), Some(epoch));
+        for (node, peer) in [(&sites.lab.nodes[1], b), (&sites.lab.nodes[2], a)] {
+            assert_eq!(
+                node.hop_keys.keys().filter(|(id, _)| *id == peer).count(),
+                1
+            );
+        }
     }
 
     /// A phase-3 probe ACK on the exact tuple this Node already authenticated must not open a second
@@ -1555,7 +2461,7 @@ mod tests {
         );
         let checks = node.stats.signature_checks;
         let received = node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer].rx;
-        node.punch_direct(endpoint, &frames[0], &payload, wall, now)
+        node.punch_direct(endpoint, &frames[0], &payload, wall, now, &mut "round")
             .unwrap();
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         assert!(
@@ -1588,7 +2494,7 @@ mod tests {
             .unwrap()
             .validated
             .insert((endpoint.socket, endpoint.address), now);
-        node.punch_direct(endpoint, &frames[1], &payload, wall, later)
+        node.punch_direct(endpoint, &frames[1], &payload, wall, later, &mut "round")
             .unwrap();
         assert!(
             node.handshakes
@@ -1619,7 +2525,7 @@ mod tests {
             .unwrap()
             .validated
             .insert((endpoint.socket, endpoint.address), later + 30_000);
-        node.punch_direct(endpoint, &frames[2], &payload, wall, later)
+        node.punch_direct(endpoint, &frames[2], &payload, wall, later, &mut "round")
             .unwrap();
         let opened = node
             .handshakes

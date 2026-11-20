@@ -25,6 +25,7 @@ use std::{
 // 64 queued objects*(1KiB object + 64 targets*64B) + scratch < 4MiB.
 pub(crate) const MEMORY_BOUND: usize = 4 << 20;
 const QUEUE: usize = 64;
+const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
 const MAX_LOCAL_LINKS: usize = 16;
 
@@ -36,13 +37,30 @@ enum Key {
     Node(NodeId),
     Link(NodeId, NodeId, TransportKind),
 }
+enum FloodSource {
+    Local,
+    Peer(NodeId),
+    Repair,
+}
 struct Flood {
     key: Key,
     bytes: Vec<u8>,
     targets: VecDeque<NodeId>,
     expires: u64,
     deadline: u64,
+    repair: bool,
 }
+#[derive(Clone)]
+pub(crate) struct NodeGossipEvent {
+    pub message_id: Option<[u8; 16]>,
+    pub origin: NodeId,
+    pub neighbor: NodeId,
+    pub sequence: u64,
+    pub at_ms: u64,
+    pub stage: &'static str,
+    pub error: Option<&'static str>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MappingFingerprint {
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
@@ -76,6 +94,10 @@ pub(crate) struct State {
     observed_hops: BTreeMap<NodeId, mesh_core::EpochId>,
     dial_after: BTreeMap<NodeId, u64>,
     queue: VecDeque<Flood>,
+    node_gossip: VecDeque<NodeGossipEvent>,
+    local_node_gossip: VecDeque<NodeGossipEvent>,
+    prefer_repair: bool,
+    prefer_node: bool,
     output: Bucket,
     next_publish: u64,
     next_entropy: u64,
@@ -86,6 +108,23 @@ pub(crate) struct State {
     queue_dropped: u64,
 }
 impl State {
+    fn observe_local_node(&mut self, event: NodeGossipEvent) {
+        let history = &mut self.local_node_gossip;
+        if let Some(index) = history
+            .iter()
+            .position(|prior| prior.neighbor == event.neighbor)
+        {
+            if event.stage == "queued" && history[index].sequence == event.sequence {
+                return;
+            }
+            history.remove(index);
+        }
+        if history.len() == NODE_GOSSIP_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(event);
+    }
+
     pub(crate) fn request_refresh(&mut self) {
         self.next_publish = 0;
     }
@@ -142,6 +181,10 @@ impl State {
             observed_hops: BTreeMap::new(),
             dial_after: BTreeMap::new(),
             queue: VecDeque::new(),
+            node_gossip: VecDeque::new(),
+            local_node_gossip: VecDeque::new(),
+            prefer_repair: false,
+            prefer_node: true,
             output: Bucket::new(32, 32),
             next_publish: 0,
             next_entropy: 0,
@@ -501,9 +544,51 @@ impl Node {
             .autonomy
             .tickets
             .insert(id, ticket);
-        self.flood(Key::Ticket(id), bytes, expires, ingress, wall, now);
+        self.flood(
+            Key::Ticket(id),
+            bytes,
+            expires,
+            ingress.map_or(FloodSource::Local, FloodSource::Peer),
+            wall,
+            now,
+        );
         Ok(())
     }
+    pub(crate) fn node_gossip_events(&self) -> impl Iterator<Item = &NodeGossipEvent> {
+        self.enrollment.iter().flat_map(|e| &e.autonomy.node_gossip)
+    }
+
+    pub(crate) fn local_node_gossip_events(
+        &self,
+        sequence: Option<u64>,
+    ) -> impl Iterator<Item = &NodeGossipEvent> {
+        self.enrollment
+            .iter()
+            .flat_map(|e| &e.autonomy.local_node_gossip)
+            .filter(move |event| Some(event.sequence) == sequence)
+    }
+
+    pub(crate) fn local_node_gossip_pending(&self) -> impl Iterator<Item = &NodeId> {
+        let own = Key::Node(self.id());
+        self.enrollment
+            .iter()
+            .flat_map(|e| &e.autonomy.queue)
+            .filter(move |entry| entry.key == own)
+            .flat_map(|entry| &entry.targets)
+            .take(NODE_GOSSIP_HISTORY)
+    }
+
+    fn record_node_gossip(&mut self, event: NodeGossipEvent) {
+        if let Some(e) = self.enrollment.as_mut() {
+            let history = &mut e.autonomy.node_gossip;
+            if history.len() == NODE_GOSSIP_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(event);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn receive_autonomy(
         &mut self,
         ingress: NodeId,
@@ -511,12 +596,52 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        self.receive_autonomy_message(ingress, bytes, wall, now, None)
+    }
+
+    pub(crate) fn receive_autonomy_message(
+        &mut self,
+        ingress: NodeId,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+        message_id: Option<[u8; 16]>,
+    ) -> Result<()> {
         self.check_member_lease(ingress, now, false)?;
         if bytes.starts_with(b"MTK1") {
             return self.accept_authority_ticket(Ticket::decode(bytes)?, Some(ingress), wall, now);
         }
         let record = Record::decode(bytes)?;
         record.verify_origin(self.trust.network, wall)?;
+        let fact = message_id
+            .filter(|_| matches!(record.body, Body::Node { .. }))
+            .map(|id| (id, record.id(), record.sequence));
+        let result = self.accept_autonomy_record(ingress, bytes, record, wall, now);
+        if let Some((message_id, origin, sequence)) = fact {
+            self.record_node_gossip(NodeGossipEvent {
+                message_id: Some(message_id),
+                origin,
+                neighbor: ingress,
+                sequence,
+                at_ms: now,
+                stage: "received",
+                error: result.as_ref().err().map(|error| match error {
+                    Error::Invalid(reason) => *reason,
+                    _ => "RECORD_ERROR",
+                }),
+            });
+        }
+        result
+    }
+
+    fn accept_autonomy_record(
+        &mut self,
+        ingress: NodeId,
+        bytes: &[u8],
+        record: Record,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
         let id = record.id();
         if id == self.id() {
             return Ok(());
@@ -661,7 +786,7 @@ impl Node {
             record_key(&record),
             bytes.to_vec(),
             record.expires,
-            Some(ingress),
+            FloodSource::Peer(ingress),
             wall,
             now,
         );
@@ -682,15 +807,18 @@ impl Node {
         key: Key,
         bytes: Vec<u8>,
         expires: u64,
-        skip: Option<NodeId>,
+        source: FloodSource,
         wall: u64,
         now: u64,
     ) {
         if !self.current_local_record(&key, &bytes, now) {
             return;
         }
+        let repair = matches!(source, FloodSource::Repair);
         let mut targets = self.gossip_peers(now);
-        targets.retain(|peer| Some(*peer) != skip);
+        if let FloodSource::Peer(ingress) = source {
+            targets.retain(|peer| *peer != ingress);
+        }
         if targets.is_empty() {
             return;
         }
@@ -700,20 +828,22 @@ impl Node {
         };
         let s = &mut e.autonomy;
         // Coalesce a newer signed version; identical anti-entropy must not reset an in-flight cursor.
-        if let Some(f) = s.queue.iter_mut().find(|f| f.key == key) {
+        let replace = s.queue.iter().position(|f| f.key == key);
+        if let Some(index) = replace {
+            let f = &mut s.queue[index];
             if f.bytes == bytes {
+                f.repair &= repair;
                 return;
             }
-            *f = Flood {
-                key,
-                bytes,
-                targets,
-                expires,
-                deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
-            };
-            return;
-        }
-        if s.queue.len() >= QUEUE {
+            if matches!(key, Key::Node(_) | Key::Link(..)) {
+                // A refresh must not move unsent neighbors behind ones already served.
+                let mut pending = std::mem::take(&mut f.targets);
+                pending.retain(|peer| targets.contains(peer));
+                targets.retain(|peer| !pending.contains(peer));
+                pending.append(&mut targets);
+                targets = pending;
+            }
+        } else if s.queue.len() >= QUEUE {
             s.queue_dropped += 1;
             let local = |key: &Key| matches!(key,Key::Node(id)|Key::Link(id,_,_) if *id==own);
             if local(&key) {
@@ -726,13 +856,34 @@ impl Node {
                 return;
             }
         }
-        s.queue.push_back(Flood {
+        if key == Key::Node(own)
+            && let Some((sequence, _, _)) = s.own_node
+        {
+            for &peer in &targets {
+                s.observe_local_node(NodeGossipEvent {
+                    message_id: None,
+                    origin: own,
+                    neighbor: peer,
+                    sequence,
+                    at_ms: now,
+                    stage: "queued",
+                    error: None,
+                });
+            }
+        }
+        let entry = Flood {
             key,
             bytes,
             targets,
             expires,
             deadline: now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
-        });
+            repair,
+        };
+        if let Some(index) = replace {
+            s.queue[index] = entry;
+        } else {
+            s.queue.push_back(entry);
+        }
     }
     fn publish_record(&mut self, body: Body, wall: u64, now: u64) -> Result<()> {
         let sequence = self.next_record_sequence()?;
@@ -763,12 +914,20 @@ impl Node {
                 now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
             ));
         }
-        self.flood(record_key(&record), bytes, expires, None, wall, now);
+        self.flood(
+            record_key(&record),
+            bytes,
+            expires,
+            FloodSource::Local,
+            wall,
+            now,
+        );
         Ok(())
     }
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.sync_mapping_publication(now);
         self.sync_punches(now);
+        self.flush_last_probes(wall, now);
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
         } else {
@@ -783,6 +942,7 @@ impl Node {
         };
         e.autonomy.topology.expire(wall, now);
         e.autonomy.directory.expire(now);
+        e.autonomy.punch.expire_deferred(wall, now);
         e.autonomy
             .queue
             .retain(|f| f.expires > wall && f.deadline > now && !f.targets.is_empty());
@@ -849,26 +1009,56 @@ impl Node {
                     Key::Ticket(mesh_core::identity::node_id(&t.claims.subject)),
                     t.encode()?,
                     t.claims.expires,
-                    None,
+                    FloodSource::Repair,
                     wall,
                     now,
                 );
             }
             if let Some(r) = record {
-                self.flood(record_key(&r), r.encode()?, r.expires, None, wall, now);
+                self.flood(
+                    record_key(&r),
+                    r.encode()?,
+                    r.expires,
+                    FloodSource::Repair,
+                    wall,
+                    now,
+                );
             }
         }
+        let s = &mut self.enrollment.as_mut().expect("present").autonomy;
+        let pending_targets = s.queue.iter().map(|f| f.targets.len()).sum();
+        let congested = !s.output.can_take(pending_targets, now);
         for _ in 0..32 {
             let s = &mut self.enrollment.as_mut().expect("present").autonomy;
             if s.queue.is_empty() || !s.output.take(1, now) {
                 break;
             }
-            let f = s.queue.front_mut().expect("nonempty");
+            // Keep FIFO without pressure. In the fresh share, give Node announcements
+            // and other changes turns so link refreshes cannot delay candidate discovery.
+            let index = if congested {
+                s.queue
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, f)| {
+                        let other_fresh_class =
+                            !f.repair && s.prefer_node != matches!(f.key, Key::Node(_));
+                        (f.repair != s.prefer_repair, other_fresh_class)
+                    })
+                    .map(|(index, _)| index)
+                    .expect("nonempty")
+            } else {
+                0
+            };
+            let f = &mut s.queue[index];
+            s.prefer_repair = !f.repair;
+            if !f.repair {
+                s.prefer_node = !matches!(f.key, Key::Node(_));
+            }
             let peer = f.targets.pop_front().expect("pruned");
             let key = f.key.clone();
             let bytes = f.bytes.clone();
             if f.targets.is_empty() {
-                s.queue.pop_front();
+                s.queue.remove(index);
             }
             // Never flush stale local provenance or force-validate withdrawn recipients.
             if !self.current_local_record(&key, &bytes, now)
@@ -876,9 +1066,51 @@ impl Node {
             {
                 continue;
             }
-            match self.send_new(peer, peer, &Payload::Autonomy { record: bytes }, wall, now) {
+            let node_record = match key {
+                Key::Node(origin) => Record::decode(&bytes).ok().map(|r| (origin, r.sequence)),
+                _ => None,
+            };
+            let result = self.send_new(peer, peer, &Payload::Autonomy { record: bytes }, wall, now);
+            match &result {
                 Ok(_) => self.enrollment.as_mut().expect("present").autonomy.sent += 1,
                 Err(_) => self.stats.control_errors += 1,
+            }
+            if let Some((origin, sequence)) = node_record {
+                let (message_id, stage, error) = match &result {
+                    Ok(packet) => (
+                        Some(packet.bytes[9..25].try_into().expect("signed header")),
+                        if self.tcp.contains_key(&(packet.socket, packet.address)) {
+                            "tcp_enqueued"
+                        } else {
+                            "udp_sent"
+                        },
+                        None,
+                    ),
+                    Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
+                    Err(_) => (None, "send_failed", Some("SEND_ERROR")),
+                };
+                let event = NodeGossipEvent {
+                    message_id,
+                    origin,
+                    neighbor: peer,
+                    sequence,
+                    at_ms: now,
+                    stage,
+                    error,
+                };
+                if origin == self.id() {
+                    self.enrollment
+                        .as_mut()
+                        .expect("present")
+                        .autonomy
+                        .observe_local_node(event.clone());
+                }
+                if result.is_ok() {
+                    self.record_node_gossip(event);
+                }
+                if stage == "udp_sent" {
+                    self.release_held_punches(origin, sequence, peer, wall, now);
+                }
             }
             self.check_native()?;
         }
@@ -1228,14 +1460,27 @@ pub(crate) mod tests {
             limits: Limits,
             addresses: impl Fn(usize) -> Vec<SocketAddr>,
         ) -> Self {
+            Self::with_identities_and_bindings(
+                (0..count).map(|_| Identity::generate().unwrap()),
+                relay_data,
+                limits,
+                addresses,
+            )
+        }
+
+        pub(super) fn with_identities_and_bindings(
+            identities: impl IntoIterator<Item = Identity>,
+            relay_data: bool,
+            limits: Limits,
+            addresses: impl Fn(usize) -> Vec<SocketAddr>,
+        ) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
             let dir =
                 std::env::temp_dir().join(format!("bee-m5-live-{}-{n:x}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let mut nodes = Vec::new();
-            for i in 0..count {
-                let identity = Identity::generate().unwrap();
+            for (i, identity) in identities.into_iter().enumerate() {
                 let mut ticket = grant(&root, identity.public(), 1, false);
                 if i == 0 && !relay_data {
                     let mut claims = ticket.claims;
@@ -1311,15 +1556,327 @@ pub(crate) mod tests {
         let peer = lab.nodes[1].id();
         let node = &mut lab.nodes[0];
         node.enrollment.as_mut().unwrap().autonomy.queue.clear();
-        node.flood(Key::Ticket(peer), vec![1], u64::MAX, None, WALL + 1, 1000);
+        node.flood(
+            Key::Ticket(peer),
+            vec![1],
+            u64::MAX,
+            FloodSource::Local,
+            WALL + 1,
+            1000,
+        );
         let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].deadline, u64::MAX);
-        node.flood(Key::Ticket(peer), vec![2], u64::MAX, None, WALL + 1, 1000);
+        node.flood(
+            Key::Ticket(peer),
+            vec![2],
+            u64::MAX,
+            FloodSource::Local,
+            WALL + 1,
+            1000,
+        );
         let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].bytes, [2]);
         assert_eq!(queue[0].deadline, u64::MAX);
+    }
+
+    #[test]
+    fn new_signed_announcement_overtakes_cached_repairs_without_more_gossip_slots() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let tickets: Vec<_> = lab
+            .nodes
+            .iter()
+            .map(|node| node.enrollment.as_ref().unwrap().own.clone())
+            .collect();
+        let mut nodes = lab.nodes.iter_mut();
+        let relay = nodes.next().unwrap();
+        let subject = nodes.next().unwrap();
+        let recipients: Vec<_> = nodes.collect();
+        let now = 5000;
+        let wall = WALL + now / 1000;
+        let id = subject.id();
+        assert_eq!(relay.hop_preferred.len(), 3);
+        let state = &mut relay.enrollment.as_mut().unwrap().autonomy;
+        state.next_publish = now + 10_000;
+        state.next_entropy = now;
+        state.ticket_cursor = 0;
+        state.queue.clear();
+        for ticket in tickets {
+            state.restore_authority(ticket).unwrap();
+        }
+        state.output = Bucket::new(2, 2);
+        assert!(state.output.take(2, now));
+        for tick in [5000, 5100, 5200] {
+            relay.autonomy_tick(wall, tick).unwrap();
+        }
+        let state = &mut relay.enrollment.as_mut().unwrap().autonomy;
+        assert!(state.queue.len() >= 3);
+        state.next_entropy = now + 10_000;
+        let before = state.sent;
+        let previous = state.topology.node_record(&id, wall, now).unwrap();
+        let sequence = previous.sequence + 1;
+        let bytes = Record::sign(
+            previous.body.clone(),
+            &subject.identity,
+            subject.trust.network,
+            sequence,
+            wall,
+            wall + 30,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        relay.receive_autonomy(id, &bytes, wall, 5300).unwrap();
+        for tick in [5500, 6000, 6500, 7000] {
+            relay.autonomy_tick(WALL + tick / 1000, tick).unwrap();
+        }
+        let relay_state = &relay.enrollment.as_ref().unwrap().autonomy;
+        assert_eq!(relay_state.sent - before, 4);
+        for recipient in recipients {
+            recipient.poll(WALL + 7, 7000).unwrap();
+            let observed = recipient
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_record(&id, WALL + 7, 7000)
+                .unwrap()
+                .sequence;
+            assert_eq!(
+                observed, sequence,
+                "latest signed announcement missed a recipient"
+            );
+            let sent = relay
+                .node_gossip_events()
+                .find(|event| {
+                    event.stage == "udp_sent"
+                        && event.neighbor == recipient.id()
+                        && event.origin == id
+                        && event.sequence == sequence
+                })
+                .expect("sent signed Node announcement");
+            let mut events = recipient.node_gossip_events();
+            assert!(events.any(|event| {
+                event.stage == "received"
+                    && event.neighbor == relay.id()
+                    && event.origin == id
+                    && event.sequence == sequence
+                    && event.message_id == sent.message_id
+                    && event.error.is_none()
+            }));
+            assert!(recipient.node_gossip_events().count() <= NODE_GOSSIP_HISTORY);
+        }
+    }
+
+    #[test]
+    fn refreshing_local_announcement_does_not_starve_pending_neighbors() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let (relay, recipients) = lab.nodes.split_first_mut().unwrap();
+        let own = relay.id();
+        assert_eq!(relay.gossip_peers(5000).len(), 3);
+        let state = &mut relay.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        state.output = Bucket::new(64, 64);
+        let before = state.sent;
+        let advertised = state.topology.node_record(&own, WALL + 5, 5000).unwrap();
+        let original = advertised.sequence;
+        let body = advertised.body.clone();
+        for now in [5000, 6000, 7000] {
+            let wall = WALL + now / 1000;
+            relay.publish_record(body.clone(), wall, now).unwrap();
+            relay.autonomy_tick(wall, now).unwrap();
+        }
+        // Repairs share the budget, so only the lower bound is deterministic here.
+        assert!(relay.enrollment.as_ref().unwrap().autonomy.sent >= before + 3);
+        for node in recipients {
+            node.poll(WALL + 7, 7000).unwrap();
+            assert!(
+                node.node_gossip_events().any(|event| {
+                    event.stage == "received"
+                        && event.origin == own
+                        && event.sequence > original
+                        && event.error.is_none()
+                }),
+                "neighbor {:?} missed every newly signed version",
+                node.id()
+            );
+        }
+    }
+
+    #[test]
+    fn refreshing_a_signed_link_does_not_starve_pending_neighbors() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let (origin, recipients) = lab.nodes.split_first_mut().unwrap();
+        let id = origin.id();
+        let targets = origin.gossip_peers(5000);
+        assert_eq!(targets.len(), 3);
+        let state = &mut origin.enrollment.as_mut().unwrap().autonomy;
+        let prior = state
+            .topology
+            .records(WALL + 5, 5000)
+            .into_iter()
+            .find(|record| record.id() == id && matches!(record.body, Body::Link { up: true, .. }))
+            .expect("authenticated link");
+        let key = record_key(&prior);
+        state.queue.clear();
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        state.output = Bucket::new(1, 1);
+        let before = state.sent;
+        for (now, target) in [5000, 6000, 7000].into_iter().zip(targets) {
+            let wall = WALL + now / 1000;
+            origin
+                .publish_record(prior.body.clone(), wall, now)
+                .unwrap();
+            let state = &origin.enrollment.as_ref().unwrap().autonomy;
+            assert_eq!(state.queue.len(), 1);
+            assert!(state.queue[0].key == key);
+            assert_eq!(state.queue[0].targets.front(), Some(&target));
+            origin.autonomy_tick(wall, now).unwrap();
+        }
+        assert_eq!(
+            origin.enrollment.as_ref().unwrap().autonomy.sent,
+            before + 3
+        );
+        for recipient in recipients {
+            recipient.poll(WALL + 7, 7000).unwrap();
+            assert!(
+                recipient
+                    .enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .topology
+                    .records(WALL + 7, 7000)
+                    .iter()
+                    .any(|record| record_key(record) == key && record.sequence > prior.sequence),
+                "neighbor {:?} missed every refreshed link record",
+                recipient.id()
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_a_forwarded_announcement_keeps_pending_recipients_first() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let [relay, origin, first, second] = lab.nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let peer = origin.id();
+        assert_eq!(relay.gossip_peers(5000).len(), 3);
+        let state = &mut relay.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        state.output = Bucket::new(1, 1);
+        let before = state.sent;
+        let old = state.topology.node_record(&peer, WALL + 5, 5000).unwrap();
+        let (sequence, body) = (old.sequence, old.body.clone());
+        for (increment, now) in [(1, 5000), (2, 6000)] {
+            let wall = WALL + now / 1000;
+            let bytes = Record::sign(
+                body.clone(),
+                &origin.identity,
+                origin.trust.network,
+                sequence + increment,
+                wall,
+                wall + 30,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            relay.receive_autonomy(peer, &bytes, wall, now).unwrap();
+            relay.autonomy_tick(wall, now).unwrap();
+        }
+        assert_eq!(relay.enrollment.as_ref().unwrap().autonomy.sent, before + 2);
+        for recipient in [first, second] {
+            recipient.poll(WALL + 6, 6000).unwrap();
+            assert!(
+                recipient.node_gossip_events().any(|event| {
+                    event.stage == "received"
+                        && event.origin == peer
+                        && event.neighbor == relay.id()
+                        && event.sequence > sequence
+                        && event.error.is_none()
+                }),
+                "neighbor {:?} missed both forwarded versions",
+                recipient.id()
+            );
+        }
+    }
+
+    #[test]
+    fn own_announcement_status_distinguishes_a_pending_target_from_a_udp_send() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 5000);
+        let [node, peer] = lab.nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let own = node.id();
+        let destination = peer.id();
+        let now = 5000;
+        let wall = WALL + now / 1000;
+        let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        let body = state
+            .topology
+            .node_record(&own, wall, now)
+            .unwrap()
+            .body
+            .clone();
+        node.publish_record(body.clone(), wall, now).unwrap();
+        let sequence = node.current_local_publication(now).unwrap();
+        assert!(node.local_node_gossip_pending().eq([&destination]));
+        let mut peers = node.local_node_gossip_events(Some(sequence));
+        let queued = peers.next().unwrap();
+        assert_eq!(
+            (queued.neighbor, queued.stage, queued.message_id),
+            (destination, "queued", None)
+        );
+        assert_eq!(peers.count(), 0);
+
+        node.autonomy_tick(wall, now).unwrap();
+        assert_eq!(node.local_node_gossip_pending().count(), 0);
+        let sent = node
+            .local_node_gossip_events(Some(sequence))
+            .next()
+            .unwrap();
+        assert_eq!((sent.neighbor, sent.stage), (destination, "udp_sent"));
+        assert!(sent.message_id.is_some());
+        peer.poll(wall, now).unwrap();
+        assert!(peer.node_gossip_events().any(|event| {
+            event.stage == "received"
+                && event.message_id == sent.message_id
+                && event.error.is_none()
+        }));
+
+        // The fixture marks a live address with no matching socket family. No packet is sent.
+        node.neighbors.get_mut(&destination).unwrap().endpoints =
+            BTreeMap::from([("[::1]:1".parse().unwrap(), now + 1000)]);
+        node.publish_record(body, wall, now).unwrap();
+        let before = node.stats.udp_sent_frames;
+        let fresh = node.current_local_publication(now).unwrap();
+        assert_ne!(fresh, sequence);
+        node.autonomy_tick(wall, now).unwrap();
+        assert_eq!(node.stats.udp_sent_frames, before);
+        assert_eq!(node.local_node_gossip_pending().count(), 0);
+        let mut events = node.local_node_gossip_events(Some(fresh));
+        let failed = events.next().unwrap();
+        assert_eq!(failed.neighbor, destination);
+        assert_eq!(failed.stage, "send_failed");
+        assert_eq!(failed.error, Some("NO_SOCKET_FAMILY"));
+        assert_eq!(failed.message_id, None);
+        assert_eq!(events.count(), 0);
     }
 
     #[test]
@@ -1404,6 +1961,7 @@ pub(crate) mod tests {
             targets: VecDeque::from([peer, peer]),
             expires: WALL + 30,
             deadline: 30_000,
+            repair: false,
         });
         let before = state.sent;
         crate::permit::tests::with_synthetic_native(node, &[public], |node| {

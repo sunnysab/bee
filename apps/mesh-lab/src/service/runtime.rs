@@ -469,8 +469,27 @@ fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
             "sent": r.sent,
         })
     });
+    let node_event = |event: &crate::autonomy::NodeGossipEvent| {
+        json!({
+            "message_id": event.message_id.map(|id| hex(&id)),
+            "origin": hex(&event.origin),
+            "neighbor": hex(&event.neighbor),
+            "sequence": event.sequence,
+            "at_ms": event.at_ms,
+            "stage": event.stage,
+            "error": event.error,
+        })
+    };
+    let local_sequence = node.current_local_publication(now);
     Ok(json!({
         "autonomy": autonomy,
+        "recent_node_gossip": node.node_gossip_events().map(node_event).collect::<Vec<_>>(),
+        "local_node_gossip": {
+            "sequence": local_sequence,
+            "pending": local_sequence.into_iter().flat_map(|_| node.local_node_gossip_pending())
+                .map(|peer| hex(peer)).collect::<Vec<_>>(),
+            "peers": node.local_node_gossip_events(local_sequence).map(node_event).collect::<Vec<_>>(),
+        },
         "nodes": graph.nodes.iter().map(|(id, view)| json!({
             "node": hex(id),
             "relay": view.relay,
@@ -1352,7 +1371,10 @@ async fn serve_config(
                     },
                     "statistics"=>{
                         keys(&v,&["op"])?;
-                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
+                        let relay_punch_events: Vec<_> = node.relay_punch_events().map(|event| {
+                            json!({"message_id":hex(&event.message_id),"at_ms":event.at_ms,"outcome":event.outcome})
+                        }).collect();
+                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"],"public_deployment_allowed":false}))
                     },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;

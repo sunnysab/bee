@@ -3,8 +3,13 @@
 //! Missing adjacency and an undersized carrier are two different local faults. Every relevant
 //! Neighbor is resolved first, so an unknown Neighbor can never be reported as an MTU violation,
 //! and the budget comparison happens only on Neighbors that really exist.
-use crate::experiment::{WALL, session, setup_hop};
-use mesh_core::{Error, NodeId, control::Request};
+use crate::experiment::{WALL, ipv4, path, pump, session, setup_hop};
+use mesh_core::{
+    Error, NodeId,
+    control::{Payload, Request},
+    transport::TransportKind,
+};
+use mesh_wire::{FrameKind, classify, envelope::SignedFrame};
 
 fn request(hops: Vec<NodeId>, frame_budget: u16) -> Request {
     Request {
@@ -36,6 +41,95 @@ fn session_ready_through_the_relay_does_not_create_a_direct_neighbor() {
     assert_eq!(nodes[0].resources().paths, 0);
     assert_eq!(nodes[0].resources().labels, 0);
     assert_eq!(nodes[0].stats.udp_sent_frames, before);
+}
+
+/// Receiving the transport ACK is not the same as installing a mutually confirmed epoch.
+#[test]
+fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    let [a, b] = [nodes[0].id(), nodes[1].id()];
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let old = nodes[1].session_epoch(a).unwrap();
+    let hop = nodes[0].neighbor_epoch(b).unwrap();
+    let handshake = nodes[0].begin_session(b, WALL + 1, 1000).unwrap();
+
+    let mut held = None;
+    let mut bytes = [0; 2048];
+    for _ in 0..32 {
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let Ok((size, source)) = node.sockets[0].recv_from(&mut bytes) else {
+                continue;
+            };
+            let wire = &mut bytes[..size];
+            if index == 1 && classify(wire) == FrameKind::Control {
+                let frame = SignedFrame::decode(wire, crate::UDP_MAX).unwrap();
+                let payload = Payload::decode(frame.header.message_type, frame.payload).unwrap();
+                if matches!(payload, Payload::SessionReady { id, .. } if id == handshake) {
+                    assert!(held.replace((source, wire.to_vec())).is_none());
+                    continue;
+                }
+            }
+            node.datagram_at_from(
+                0,
+                source,
+                wire,
+                WALL + 1,
+                1000,
+                (true, Some(TransportKind::Udp4)),
+            )
+            .unwrap();
+        }
+    }
+    let (source, mut ready) = held.expect("final SessionReady reached the receiver socket");
+    let fresh = nodes[0].session_epoch(b).unwrap();
+    assert_ne!(fresh, old);
+    assert_eq!(nodes[1].session_epoch(a), Some(old));
+    assert_eq!(nodes[1].neighbor_epoch(a), Some(hop));
+    assert_eq!(nodes[0].neighbor_epoch(b), Some(hop));
+
+    let rejected = nodes[0].install(vec![a, b], 60, WALL + 1, 1000).unwrap();
+    let (size, from) = nodes[1].sockets[0].recv_from(&mut bytes).unwrap();
+    let frame = SignedFrame::decode(&bytes[..size], crate::UDP_MAX).unwrap();
+    assert!(matches!(
+        Payload::decode(frame.header.message_type, frame.payload).unwrap(),
+        Payload::Request(request) if request.path == rejected && request.epoch == fresh
+    ));
+    assert!(matches!(
+        nodes[1].datagram_at_from(
+            0,
+            from,
+            &mut bytes[..size],
+            WALL + 1,
+            1000,
+            (true, Some(TransportKind::Udp4))
+        ),
+        Err(Error::Invalid("NO_SESSION_EPOCH"))
+    ));
+    assert_eq!(nodes[1].resources().labels, 0);
+    assert!(!nodes[0].is_active(rejected, 1000));
+
+    nodes[1]
+        .datagram_at_from(
+            0,
+            source,
+            &mut ready,
+            WALL + 1,
+            1000,
+            (true, Some(TransportKind::Udp4)),
+        )
+        .unwrap();
+    assert_eq!(nodes[1].session_epoch(a), Some(fresh));
+    for (from, to) in [(0, 1), (1, 0)] {
+        let installed = path(&mut nodes, &[from, to], 1000).unwrap();
+        let packet = ipv4(&[0x42; 512]);
+        nodes[from]
+            .send_ip(installed, &packet, 8, None, 1000)
+            .unwrap();
+        pump(&mut nodes, 1000).unwrap();
+        let received = nodes[to].receive_ip().unwrap();
+        assert_eq!(received.packet, packet);
+        assert_eq!(received.epoch, fresh);
+    }
 }
 
 /// A configured, validated Neighbor keeps its 1200B local budget: only an oversized request is

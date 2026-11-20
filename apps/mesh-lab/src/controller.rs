@@ -662,7 +662,12 @@ impl Node {
                     .collect()
             };
             for family in families {
-                if target.paths.len() >= 2 {
+                // Only replace a relay when the planner ranks direct first.
+                let replace_relay = target.paths.len() >= 2
+                    && family.is_none()
+                    && plan.hops.len() == 2
+                    && target.paths.iter().all(|p| p.hops.len() > 2);
+                if target.paths.len() >= 2 && !replace_relay {
                     break 'plans;
                 }
                 if target.paths.iter().any(|p| {
@@ -697,6 +702,24 @@ impl Node {
                 }
                 target.next_attempt = now.saturating_add(2000);
                 let path = self.install(plan.hops.clone(), LEASE, wall, now)?;
+                if replace_relay {
+                    // Admission uses the ordinary Installer bounds. Keep both fallbacks if it
+                    // fails locally, and never register more than two managed paths per target.
+                    let (index, _) = target
+                        .paths
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, p)| (p.transport(self, now).is_err(), p.cost))
+                        .expect("two relay paths");
+                    let removed = target.paths.remove(index);
+                    self.enrollment
+                        .as_mut()
+                        .expect("enabled")
+                        .controller
+                        .manager
+                        .invalidate(removed.id, now);
+                    let _ = self.release(removed.id, wall, now);
+                }
                 target.paths.push(Managed {
                     id: path,
                     hops: plan.hops.clone(),
@@ -1133,6 +1156,62 @@ mod tests {
         assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_400), 1);
         assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_400), 1);
     }
+    #[test]
+    fn a_failed_direct_upgrade_keeps_both_ready_relay_paths() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let a = lab.nodes[1].id();
+        let b = lab.nodes[2].id();
+        lab.nodes[1].begin_session(b, WALL + 5, 5000).unwrap();
+        lab.pump(5025, 5500);
+        let mut fallback = Vec::new();
+        for relay in [0, 3] {
+            let hops = vec![a, lab.nodes[relay].id(), b];
+            let id = lab.nodes[1]
+                .install(hops.clone(), 60, WALL + 5, 5500)
+                .unwrap();
+            fallback.push((id, hops));
+        }
+        let now = 6000;
+        let wall = WALL + now / 1000;
+        lab.pump(5525, now);
+        let node = &mut lab.nodes[1];
+        for (id, _) in &fallback {
+            node.path_transport(*id, false, now).unwrap();
+        }
+        let graph = node.mesh_topology(wall, now).unwrap();
+        let edges = graph.links.iter().map(|l| (l.a, l.b)).collect();
+        let epoch = node.session_epoch(b).unwrap();
+        let mut target = Target {
+            paths: fallback
+                .iter()
+                .map(|(id, hops)| Managed {
+                    id: *id,
+                    hops: hops.clone(),
+                    epoch,
+                    cost: 2,
+                    family: None,
+                })
+                .collect(),
+            next_attempt: 0,
+            rekey_from: None,
+            last_used: BTreeMap::new(),
+        };
+        let result = crate::install_fault::with(
+            crate::install_fault::Stage::PathRandom,
+            |_, _| Err(Error::Invalid("TEST_DIRECT_INSTALL_FAILED")),
+            || node.reconcile(b, &mut target, &graph, &edges, wall, now),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("TEST_DIRECT_INSTALL_FAILED"))
+        ));
+        assert_eq!(target.paths.len(), 2);
+        for (id, _) in &fallback {
+            node.path_transport(*id, false, now).unwrap();
+        }
+    }
+
     #[test]
     fn a_full_pending_queue_cannot_allocate_an_untracked_path() {
         use mesh_core::control::Payload;
