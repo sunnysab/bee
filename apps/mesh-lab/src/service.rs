@@ -11,6 +11,7 @@ pub use guest::runtime::{
     run_native as run_native_guest, run_native_async as run_native_guest_async,
 };
 pub mod guest_admission;
+mod member_config;
 mod output;
 mod persistence;
 pub mod proxy;

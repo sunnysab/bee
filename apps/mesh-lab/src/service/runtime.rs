@@ -921,8 +921,7 @@ async fn serve(
     signals: Option<Signals>,
     host: Option<super::host::Client>,
 ) -> Result<()> {
-    let cfg: Value =
-        serde_json::from_slice(&protected(config_path, MAX_JSON)?).map_err(|_| bad())?;
+    let cfg = super::member_config::parse_json(&protected(config_path, MAX_JSON)?)?;
     keys(
         &cfg,
         &[
