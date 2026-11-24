@@ -211,6 +211,17 @@ impl<'a> Field<'a> {
     }
 }
 
+// DHT 相关的两处路径校验共用同一形状：secret 必填，seeds 可选，都必须是绝对路径。
+#[cfg(feature = "connectivity-dht")]
+fn dht_seeds_path(dht: &Field<'_>) -> Result<()> {
+    dht.child("secret_file").absolute_path()?;
+    // 可选：声明后 daemon 只用该文件列出的票据作 DHT 种子；未声明时保持旧行为。
+    if let Some(seeds_file) = dht.optional("seeds_file") {
+        seeds_file.absolute_path()?;
+    }
+    Ok(())
+}
+
 // 传输和连通性各自的解析器仍是唯一的语义检查入口。其通用错误缺少字段，
 // 只在拒绝时检查形状以补充诊断，不改变 native 和 feature 拒绝的优先级。
 fn tcp_fields(tcp: &Field<'_>) -> Result<()> {
@@ -249,11 +260,12 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
     if let Some(dht) = connectivity.optional("dht") {
         dht.keys(&[
             "secret_file",
+            "seeds_file",
             "bootstrap",
             "announce",
             "allow_unverified_announce",
         ])?;
-        dht.child("secret_file").absolute_path()?;
+        dht_seeds_path(&dht)?;
         for item in dht.child("bootstrap").array(1..=4)? {
             item.parse::<std::net::SocketAddrV4>()?;
         }
@@ -617,7 +629,7 @@ impl Config {
         // 实际打开 DHT 密钥会创建锁，只能由后端启动负责。这里仅校验路径格式。
         #[cfg(feature = "connectivity-dht")]
         if let Some(dht) = cfg.child("connectivity").optional("dht") {
-            dht.child("secret_file").absolute_path()?;
+            dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let mut bootstraps = Vec::new();
@@ -758,5 +770,34 @@ mod tests {
             assert!(!error.contains("hidden") && !error.contains("another value"));
         }
         assert!(parse_json(br#"{"nested":[{"key":true},{"key":false}]}"#).is_ok());
+    }
+
+    // 只校验 DHT 路径形状：不建 Node、不联网、不建 TUN，也不读取任何真实文件。
+    #[test]
+    #[cfg(feature = "connectivity-dht")]
+    fn dht_seeds_file_is_optional_and_absolute() {
+        let check = |dht: Value| {
+            dht_seeds_path(&Field {
+                value: &dht,
+                path: "$.connectivity.dht".into(),
+            })
+        };
+
+        // 未声明 seeds_file 时保持旧行为。
+        assert!(check(serde_json::json!({"secret_file": "/var/lib/mesh/dht-secret"})).is_ok());
+        assert!(
+            check(serde_json::json!({
+                "secret_file": "/var/lib/mesh/dht-secret",
+                "seeds_file": "/var/lib/mesh/dht-seeds",
+            }))
+            .is_ok()
+        );
+        assert!(
+            check(serde_json::json!({
+                "secret_file": "/var/lib/mesh/dht-secret",
+                "seeds_file": "dht-seeds",
+            }))
+            .is_err()
+        );
     }
 }

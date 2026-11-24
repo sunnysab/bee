@@ -439,16 +439,14 @@ pub fn join(
         let secret_file = directory.join("discovery.secret");
         DiscoverySecret::load(&secret_file, profile.network)
             .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
-        DiscoverySeeds::load(
-            &directory.join("discovery.seeds"),
-            profile.network,
-            device.id(),
-        )
-        .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
+        let seeds_file = directory.join("discovery.seeds");
+        DiscoverySeeds::load(&seeds_file, profile.network, device.id())
+            .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
         // `announce` 恒为 false：成员只查询钉住的受信 bootstrap，不向公开 DHT 公告自己。
         Some(json!({
             "dht": {
                 "secret_file": path_text(&secret_file),
+                "seeds_file": path_text(&seeds_file),
                 "bootstrap": profile
                     .dht_bootstrap
                     .iter()

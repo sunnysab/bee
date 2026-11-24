@@ -17,6 +17,7 @@ pub(super) struct Config {
 #[cfg(feature = "connectivity-dht")]
 struct Dht {
     secret_file: std::path::PathBuf,
+    seeds_file: Option<std::path::PathBuf>,
     bootstrap: Vec<std::net::SocketAddrV4>,
     announce: bool,
     allow_unverified_announce: bool,
@@ -107,6 +108,7 @@ impl Config {
                     dht,
                     &[
                         "secret_file",
+                        "seeds_file",
                         "bootstrap",
                         "announce",
                         "allow_unverified_announce",
@@ -115,6 +117,15 @@ impl Config {
                 let secret_file = std::path::PathBuf::from(text(dht, "secret_file")?);
                 if !secret_file.is_absolute() {
                     return Err(bad());
+                }
+                // 可选。声明后启动只允许该文件里的票据作种子；未声明时沿用全部受信成员。
+                let mut seeds_file = None;
+                if let Some(value) = dht.get("seeds_file") {
+                    let path = std::path::PathBuf::from(value.as_str().ok_or_else(bad)?);
+                    if !path.is_absolute() {
+                        return Err(bad());
+                    }
+                    seeds_file = Some(path);
                 }
                 let bootstrap = dht
                     .get("bootstrap")
@@ -129,6 +140,7 @@ impl Config {
                     .collect::<Result<Vec<_>>>()?;
                 config.dht = Some(Dht {
                     secret_file,
+                    seeds_file,
                     bootstrap,
                     announce: flag(dht, "announce")?,
                     allow_unverified_announce: flag(dht, "allow_unverified_announce")?,
@@ -157,27 +169,45 @@ impl Config {
         }
         #[cfg(feature = "connectivity-dht")]
         if let Some(dht) = self.dht.take() {
-            use crate::connectivity::{DiscoverySecret, discovery};
+            use crate::connectivity::{DiscoverySecret, DiscoverySeeds, discovery};
+            let Dht {
+                secret_file,
+                seeds_file,
+                bootstrap,
+                announce,
+                allow_unverified_announce,
+            } = dht;
             // All members must receive the same protected discovery secret; never invent one here.
-            drop(DiscoverySecret::load(&dht.secret_file, node.trust.network)?);
-            let seeds = node
-                .trust
-                .members
-                .keys()
-                .copied()
-                .filter(|id| *id != node.id())
-                .collect();
-            node.enable_discovery(
-                discovery::Config {
-                    secret: dht.secret_file,
-                    seeds,
-                    bootstrap: dht.bootstrap,
-                    bootstrap_names: Vec::new(),
-                    announce: dht.announce,
-                    allow_unverified_announce: dht.allow_unverified_announce,
-                },
-                &tokio::runtime::Handle::current(),
-            )?;
+            drop(DiscoverySecret::load(&secret_file, node.trust.network)?);
+            let config = discovery::Config {
+                secret: secret_file,
+                // 声明了 `seeds_file` 时由文件票据填充，见下面的两个分支。
+                seeds: Vec::new(),
+                bootstrap,
+                bootstrap_names: Vec::new(),
+                announce,
+                allow_unverified_announce,
+            };
+            let runtime = tokio::runtime::Handle::current();
+            match seeds_file {
+                // 声明了 `seeds_file`：钉子只来自文件，加载失败直接向上返回，不回退到全部成员。
+                Some(path) => {
+                    let seeds = DiscoverySeeds::load(&path, node.trust.network, node.id())?;
+                    let wall = crate::service::runtime::wall()?;
+                    node.enable_discovery_with_seeds(seeds, config, &runtime, wall, now)?;
+                }
+                // 未声明 `seeds_file` 时沿用旧行为：每个受信成员都可能被当作种子。
+                None => {
+                    let seeds = node
+                        .trust
+                        .members
+                        .keys()
+                        .copied()
+                        .filter(|id| *id != node.id())
+                        .collect();
+                    node.enable_discovery(discovery::Config { seeds, ..config }, &runtime)?;
+                }
+            }
         }
         self.poll(node, now)
     }

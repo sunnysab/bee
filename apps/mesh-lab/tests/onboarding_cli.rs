@@ -572,6 +572,16 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
         dht["secret_file"],
         json!(lab.device.join("discovery.secret").to_string_lossy())
     );
+    // 声明 `seeds_file` 后启动只允许该文件里的票据作种子；缺了它会回落到全部受信成员。
+    let seeds_file = lab.device.join("discovery.seeds");
+    assert_eq!(dht["seeds_file"], json!(seeds_file.to_string_lossy()));
+    assert!(Path::new(dht["seeds_file"].as_str().unwrap()).is_absolute());
+    assert_eq!(
+        Path::new(dht["seeds_file"].as_str().unwrap()).parent(),
+        Some(lab.device.as_path()),
+        "seeds_file 指向状态目录下的 discovery.seeds"
+    );
+    assert!(seeds_file.is_file());
     assert_eq!(dht["bootstrap"], json!([DHT_BOOTSTRAP]));
     assert_eq!(
         config["connectivity"].as_object().unwrap().len(),
