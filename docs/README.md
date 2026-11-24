@@ -9,7 +9,8 @@
 1. [身份与成员票据](node-provisioning.md)：创建 Authority、生成设备身份、签发和撤销票据。
 2. [常驻成员与本地控制](member-daemon.md)：普通宿主或隔离环境启动、本地控制命令、状态查询与停止。
 3. [自动发现、直连与中继](member-connectivity.md)：bootstrap、可选 STUN、端口映射和 DHT，以及如何判断连接实际走哪条路径。
-4. [受限 Guest 运行时](guest-runtime.md)：只访问指定服务而不授予正式成员资格。
+4. [双节点快速开始](two-member-quickstart.md)：隔离双节点脚本、两份票据对应的镜像配置、成员配置字段参考与 fixture 边界。
+5. [受限 Guest 运行时](guest-runtime.md)：只访问指定服务而不授予正式成员资格。
 
 ## 运维
 

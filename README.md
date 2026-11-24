@@ -25,7 +25,7 @@ target/debug/mesh-lab direct
 ## 接入多台机器
 
 1. 在每台设备上生成身份，由管理员签发票据：[身份与成员票据](docs/node-provisioning.md)。
-2. 配置并启动成员：[常驻成员与本地控制](docs/member-daemon.md)。需要普通宿主 TUN 时使用同一文档中的宿主入口。
+2. 配置并启动成员：[常驻成员与本地控制](docs/member-daemon.md)。需要普通宿主 TUN 时使用同一文档中的宿主入口。从两份票据到两个成员完成业务往返的最短路径和配置字段参考见[双节点快速开始](docs/two-member-quickstart.md)。
 3. 配置 bootstrap 并确认实际承载路径：[自动发现、直连与中继](docs/member-connectivity.md)。
 4. 只访问指定服务而不授予成员资格：[受限 Guest 运行时](docs/guest-runtime.md)。
 5. 原身份的持久状态无法恢复：[使用新身份重新入网](docs/member-rejoin.md)。
