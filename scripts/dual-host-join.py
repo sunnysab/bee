@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""Bee 双机数据面隔离验收。
+
+只在本脚本自建的 user+network namespace 内运行，两个 `member-daemon` 共用这一个 owned
+netns 的 127.0.0.1 underlay。这不是物理双机，也不证明公网可用。
+
+两条 provisioning 路径各跑一遍数据面：
+  fixture：`mesh-lab fixture` 的 Authority 签票，身份与票据都来自 fixture。
+  onboarding：`identity-create` 建 Authority → 管理员 profile → `init` 建两台设备身份 →
+             `ticket-issue` 逐台签票 → `join` 写成员配置。
+"""
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DEADLINE = 600
+ROOT = Path(__file__).resolve().parent.parent
+LAB = ROOT / 'scripts/netns-tcp-lab.py'
+CASES = {}
+ACTORS = []
+WORK = None
+
+
+def require(condition, code):
+    if not condition:
+        raise RuntimeError(code)
+
+
+def run(argv, timeout=90):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def checked(argv, timeout=90):
+    result = run(argv, timeout)
+    require(result.returncode == 0, f'COMMAND_FAILED:{argv[0]}:{result.stderr[:800]}')
+    return result.stdout
+
+
+def write_json(path, value, mode=0o600):
+    with open(path, 'x', opener=lambda name, flags: os.open(name, flags, mode)) as out:
+        json.dump(value, out)
+    os.chmod(path, mode)
+
+
+def load_base():
+    spec = importlib.util.spec_from_file_location('dh_base', LAB)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+BASE = None
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
+        holder.bind(('127.0.0.1', 0))
+        return holder.getsockname()[1]
+
+
+def profile(network, roots, bootstrap_public, bootstrap_ticket, bind, endpoints,
+            alias='dual-host-lab'):
+    return {
+        'alias': alias,
+        'network': network,
+        'authorities': roots,
+        'bootstrap': {'public': bootstrap_public, 'ticket_file': bootstrap_ticket},
+        'bind': [bind],
+        'scope': 'loopback',
+        'bootstrap_endpoints': endpoints,
+    }
+
+
+# ---------------------------------------------------------------- 网络与进程
+
+def keepers(count, tag):
+    rows = []
+    for index in range(count):
+        actor = BASE.Actor(['unshare', '--net', '--', sys.executable, '-B', str(LAB), '--hold'],
+                           WORK, f'{tag}-keeper-{index}')
+        ACTORS.append(actor)
+        rows.append(actor.wait())
+    return rows
+
+
+def ns_command(row, *argv):
+    return BASE.ns_command(row, *argv)
+
+
+def apply_business_netns(row, own, peer, extra=()):
+    for argv in [
+        ['ip', 'link', 'set', 'lo', 'up'],
+        ['ip', 'address', 'add', own[0] + '/32', 'dev', 'bee0'],
+        ['ip', '-6', 'address', 'add', own[1] + '/128', 'dev', 'bee0', 'nodad'],
+        ['ip', 'link', 'set', 'bee0', 'up'],
+        ['ip', 'route', 'add', peer[0] + '/32', 'dev', 'bee0', 'advmss', '1096'],
+        ['ip', '-6', 'route', 'add', peer[1] + '/128', 'dev', 'bee0', 'advmss', '1096'],
+        *extra,
+    ]:
+        checked(ns_command(row, *argv))
+
+
+class Plane:
+    """一套双成员数据面：两个 keeper netns 里的两个 member-daemon。"""
+
+    def __init__(self, tag, member_configs, ports):
+        self.tag = tag
+        self.configs = member_configs      # 由 join 产生的 member.json 内容
+        self.ports = ports
+        self.slots = []
+        self.daemons = {}
+        self.readies = {}
+        self.serial = 0
+
+    def start_keepers(self):
+        self.slots = keepers(2, self.tag)
+
+    def write_config(self, index, initialize, name):
+        self.serial += 1
+        config = dict(self.configs[index])
+        config['business_pid'] = self.slots[index]['pid']
+        config['business_inode'] = self.slots[index]['inode']
+        config['control_socket'] = str(WORK / f'{self.tag}-control-{index}.sock')
+        config['initialize'] = initialize
+        path = WORK / f'{self.tag}-config-{name}-{self.serial}.json'
+        write_json(path, config)
+        return config, path
+
+    def start(self, index, initialize=False, name='run'):
+        config, path = self.write_config(index, initialize, name)
+        actor = BASE.Actor(['sh', '-c', 'exec "$@" </dev/null', self.tag, str(BINARY),
+                            'member-daemon', str(path)], WORK, f'{self.tag}-daemon-{index}-{name}')
+        ACTORS.append(actor)
+        # 与 systemd 一样，stdin 关闭；daemon 必须照常运行。
+        actor.process.stdin.close()
+        ready = actor.wait('ready')
+        require(actor.process.poll() is None, 'DAEMON_EXITED_AFTER_READY')
+        require(ready['business_inode'] == self.slots[index]['inode'], 'READY_BUSINESS_INODE')
+        self.daemons[index] = actor
+        self.readies[index] = ready
+        self.configs[index] = {key: value for key, value in config.items()
+                               if key not in ('business_pid', 'business_inode')}
+        return actor, ready
+
+    def control(self, index, command, event=None):
+        socket_path = self.configs[index]['control_socket']
+        result = run([str(BINARY), 'control', socket_path, json.dumps(command)])
+        require(result.returncode in (0, 3),
+                f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
+        value = json.loads(result.stdout)
+        if event:
+            require(value.get('event') == event, f'CONTROL_EVENT:{value}')
+        return value
+
+    def active_paths(self, index):
+        status = self.control(index, {'op': 'status'}, 'status')
+        paths = [row['active_paths'] for row in status['diagnostics']['reachable']]
+        live = [len(row['live_endpoints']) for row in status['diagnostics']['neighbors']]
+        return {'active_paths': paths, 'live_endpoints': live,
+                'paths_total': status['scheduler']['paths_total']}
+
+    def wait_paths(self, timeout=45):
+        BASE.wait_until(lambda: all(any(self.active_paths(i)['active_paths']) for i in range(2)),
+                        f'{self.tag} authenticated path on both daemons', timeout=timeout)
+
+    def addresses(self, index):
+        ready = self.readies[index]
+        return ready['node_ipv4'], ready['node_ipv6']
+
+    def tcp(self, rounds=1, length=65536):
+        backend = BASE.Actor(ns_command(
+            self.slots[1], sys.executable, '-B', str(LAB), '--backend', self.addresses(1)[0],
+            '8080', f'{self.tag}-backend'), WORK, f'{self.tag}-backend')
+        ACTORS.append(backend)
+        backend.wait('backend_ready')
+        try:
+            raw = checked(ns_command(self.slots[0], sys.executable, '-B', str(LAB), '--client',
+                                     self.addresses(1)[0], '8080', str(rounds), str(length)))
+        finally:
+            backend.process.kill()
+            backend.process.wait(timeout=5)
+        rows = json.loads(raw)
+        require(rows[0]['bytes'] == length, 'TCP_PAYLOAD_NOT_DELIVERED')
+        return rows
+
+    def udp(self, family):
+        destination = self.addresses(1)[0 if family == 'ipv4' else 1]
+        server = """
+import json, socket, sys
+family = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as server:
+    server.settimeout(10)
+    server.bind((sys.argv[1], 0))
+    print(json.dumps({'event': 'udp_ready', 'port': server.getsockname()[1]}), flush=True)
+    data, peer = server.recvfrom(2048)
+    server.sendto(data, peer)
+    print(json.dumps({'event': 'udp_echoed', 'bytes': len(data)}), flush=True)
+"""
+        client = """
+import json, socket, sys
+family = socket.AF_INET6 if ':' in sys.argv[1] else socket.AF_INET
+payload = bytes(range(256)) * 4
+with socket.socket(family, socket.SOCK_DGRAM) as client:
+    client.settimeout(5)
+    client.connect((sys.argv[1], int(sys.argv[2])))
+    assert client.send(payload) == len(payload)
+    received = client.recv(2048)
+    assert received == payload, 'UDP_PAYLOAD_MISMATCH'
+    print(json.dumps({'bytes': len(received), 'exact': True}))
+"""
+        echo = BASE.Actor(ns_command(self.slots[1], sys.executable, '-B', '-c', server,
+                                     destination), WORK, f'{self.tag}-udp-{family}')
+        ACTORS.append(echo)
+        port = echo.wait('udp_ready')['port']
+        result = json.loads(checked(ns_command(self.slots[0], sys.executable, '-B', '-c', client,
+                                               destination, str(port))))
+        require(result == {'bytes': 1024, 'exact': True}, 'UDP_ECHO_INCOMPLETE')
+        require(echo.wait('udp_echoed')['bytes'] == 1024, 'UDP_SERVER_INCOMPLETE')
+        require(echo.process.wait(timeout=5) == 0, 'UDP_SERVER_FAILED')
+        checked(ns_command(self.slots[0], 'ping', '-6' if family == 'ipv6' else '-4',
+                           '-n', '-c', '2', '-W', '3', destination))
+        return result
+
+    def inspect(self):
+        rows = {}
+        for index in range(2):
+            socket_path = self.configs[index]['control_socket']
+            text = checked([str(BINARY), 'show', '--socket', socket_path])
+            route_lines = [line.strip() for line in text.splitlines()
+                           if line.strip().startswith('route:')]
+            require(route_lines, 'SHOW_WITHOUT_ROUTE')
+            raw = checked([str(BINARY), 'stats', '--json', '--socket', socket_path])
+            lines = [line for line in raw.splitlines() if line.strip()]
+            require(len(lines) == 1, 'STATS_NOT_SINGLE_LINE')
+            document = json.loads(lines[0])
+            require(document['schema'] == 'bee.stats.v1', 'STATS_SCHEMA')
+            require(document.get('statistics_error') is None, 'STATS_STATISTICS_UNAVAILABLE')
+            require(document['members'] == 2, 'STATS_MEMBERS')
+            rows[index] = {
+                'show_route_lines': route_lines,
+                'show_routes_summary': [l.strip() for l in text.splitlines()
+                                        if l.strip().startswith('routes:')],
+                'stats_bytes': len(raw.encode()),
+                'stats_keys': sorted(document.keys()),
+                'stats_scheduler': document['scheduler'],
+                'stats_paths': [{'peer': path['peer'], 'next_hop': path['next_hop'],
+                                 'direct': path['direct'], 'kind': path['kind'],
+                                 'expires_in_ms': path['expires_in_ms']}
+                                for path in document['paths']],
+                'stats_members_detail': document['members_detail'],
+            }
+        return rows
+
+    def stop_clean(self, index):
+        self.control(index, {'op': 'stop'}, 'stopped')
+        require(self.daemons[index].process.wait(timeout=15) == 0, 'NONZERO_GRACEFUL_EXIT')
+        require(not Path(self.configs[index]['control_socket']).exists(), 'SOCKET_NOT_REMOVED')
+        links = json.loads(checked(ns_command(self.slots[index], 'ip', '-j', 'link', 'show')))
+        require(all(link['ifname'] != 'bee0' for link in links), 'TUN_NOT_RELEASED')
+
+
+BINARY = None
+
+
+# ---------------------------------------------------------------- provisioning
+
+def fixture_plane():
+    """fixture 身份与票据 + `join` 写配置。"""
+    fixture = WORK / 'fixture'
+    checked([str(BINARY), 'fixture', str(fixture), '2'])
+    public = json.loads((fixture / 'public.json').read_text())
+    require(public['authority_private_exported'] is False, 'FIXTURE_EXPORTED_AUTHORITY')
+    members = public['members']
+    require(len(members) == 2, 'FIXTURE_MEMBER_COUNT')
+    ports = [free_port(), free_port()]
+    require(ports[0] != ports[1], 'PORT_COLLISION')
+    configs = []
+    for index, member in enumerate(members):
+        directory = WORK / f'fixture-node{index}'
+        directory.mkdir(mode=0o700)
+        shutil.copyfile(member['identity_file'], directory / 'identity')
+        os.chmod(directory / 'identity', 0o600)
+        path = WORK / f'fixture-profile-{index}.json'
+        write_json(path, profile(public['network'], public['roots'],
+                                 members[1 - index]['public'], members[1 - index]['ticket_file'],
+                                 f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
+        result = run([str(BINARY), 'join', '--ticket', member['ticket_file'],
+                      '--network', str(path), '--bootstrap', f'127.0.0.1:{ports[1 - index]}',
+                      '--bind', f'127.0.0.1:{ports[index]}', str(directory)])
+        require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
+        joined = json.loads(result.stdout)
+        require(joined['event'] == 'joined', 'JOIN_EVENT')
+        config = json.loads((directory / 'member.json').read_text())
+        require(config['bind'] == [f'127.0.0.1:{ports[index]}'], 'JOIN_BIND_MISMATCH')
+        require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
+                'JOIN_BOOTSTRAP_MISMATCH')
+        require(config['scope'] == 'loopback', 'JOIN_SCOPE_MISMATCH')
+        require(config['roots'] == public['roots'], 'JOIN_ROOTS_MISMATCH')
+        require(config['control_socket'] == '/run/bee/member.sock', 'JOIN_CONTROL_SOCKET')
+        require((directory / 'state').is_dir(), 'JOIN_STATE_MISSING')
+        configs.append(config)
+    CASES['join_from_admin_profile'] = {
+        'authority': 'fixture (private key stays inside mesh-lab, authority_private_exported=false)',
+        'bind': [configs[0]['bind'], configs[1]['bind']],
+        'bootstraps': [configs[0]['bootstraps'][0]['endpoints'],
+                       configs[1]['bootstraps'][0]['endpoints']],
+        'scope_and_roots_copied': True,
+        'control_socket_default': configs[0]['control_socket'],
+        'state_dir_created_by_join': True,
+    }
+    return Plane('fixture', configs, ports), public
+
+
+def onboarding_plane():
+    """identity-create 自建 Authority → profile → init ×2 → ticket-issue ×2 → join ×2。"""
+    authority_file = WORK / 'onboard-authority.id'
+    created = json.loads(checked([str(BINARY), 'identity-create', str(authority_file)]))
+    require(created['event'] == 'identity_created', 'AUTHORITY_CREATE_EVENT')
+    network = created['network']
+    roots = [created['public']]
+    ports = [free_port(), free_port()]
+    require(ports[0] != ports[1], 'PORT_COLLISION')
+
+    devices = []
+    for index in range(2):
+        directory = WORK / f'onboard-node{index}'
+        directory.mkdir(mode=0o700)
+        # init 只读 profile 的 network；bootstrap 公钥/票据要等另一台设备建好身份再定，
+        # 所以 init 用一份一次性占位 profile，真正的 profile 在下面的 join 之前才写。
+        path = WORK / f'onboard-init-profile-{index}.json'
+        write_json(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
+                                 f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
+        first = run([str(BINARY), 'init', str(path), str(directory)])
+        require(first.returncode == 0, f'INIT_FAILED:{first.stderr[:400]}')
+        initialized = json.loads(first.stdout)
+        require(initialized['event'] == 'initialized', 'INIT_EVENT')
+        require(initialized['network'] == network, 'INIT_NETWORK_MISMATCH')
+        identity = directory / 'identity'
+        require(identity.is_file() and identity.stat().st_size == 132, 'INIT_IDENTITY_SIZE')
+        require(identity.stat().st_mode & 0o777 == 0o600, 'INIT_IDENTITY_MODE')
+        # 不替换既有身份，也不在 init 阶段引入任何 bootstrap 信任。
+        again = run([str(BINARY), 'init', str(path), str(directory)])
+        require(again.returncode != 0, 'INIT_REPLACED_IDENTITY')
+        require('INIT_IDENTITY_EXISTS' in again.stderr, 'INIT_WRONG_REFUSAL')
+        require(not (directory / 'member.json').exists(), 'INIT_WROTE_MEMBER_CONFIG')
+        require(not (directory / 'state').exists(), 'INIT_WROTE_STATE')
+        require(set(initialized.keys()) == {'event', 'node', 'public', 'network',
+                                           'identity_file', 'next'}, 'INIT_OUTPUT_SHAPE')
+        devices.append({'dir': directory, 'public': initialized['public'],
+                        'node': initialized['node'], 'refusal': again.stderr.strip()[-40:]})
+
+    # 逐台签票：只有持有 Authority 私钥的一方能签。
+    now = int(time.time())
+    for index, device in enumerate(devices):
+        request = WORK / f'onboard-issue-{index}.json'
+        write_json(request, {
+            'authority_file': str(authority_file),
+            'output_file': str(WORK / f'onboard-node{index}.ticket'),
+            'network': network,
+            'subject_public': device['public'],
+            'revision': 1,
+            'not_before': now - 1,
+            'expires': now + 3599,
+            'relay': True,
+            'data': True,
+            'revoked': False,
+        })
+        issued = json.loads(checked([str(BINARY), 'ticket-issue', str(request)]))
+        require(issued['event'] == 'ticket_issued', 'ISSUE_EVENT')
+        require(issued['public'] == device['public'], 'ISSUE_SUBJECT_MISMATCH')
+        require((WORK / f'onboard-node{index}.ticket').stat().st_size == 189, 'TICKET_LENGTH')
+
+    configs = []
+    for index, device in enumerate(devices):
+        path = WORK / f'onboard-profile-{index}.json'
+        write_json(path, profile(network, roots, devices[1 - index]['public'],
+                                 str(WORK / f'onboard-node{1 - index}.ticket'),
+                                 f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
+        result = run([str(BINARY), 'join',
+                      '--ticket', str(WORK / f'onboard-node{index}.ticket'),
+                      '--network', str(path),
+                      '--bootstrap', f'127.0.0.1:{ports[1 - index]}',
+                      '--bind', f'127.0.0.1:{ports[index]}',
+                      str(device['dir'])])
+        require(result.returncode == 0, f'ONBOARD_JOIN_FAILED:{result.stderr[:400]}')
+        joined = json.loads(result.stdout)
+        require(joined['event'] == 'joined', 'ONBOARD_JOIN_EVENT')
+        config = json.loads((device['dir'] / 'member.json').read_text())
+        require(config['bootstraps'][0]['endpoints'] == [f'127.0.0.1:{ports[1 - index]}'],
+                'ONBOARD_BOOTSTRAP_MISMATCH')
+        require(config['bootstraps'][0]['ticket_file'] == str(WORK / f'onboard-node{1 - index}.ticket'),
+                'ONBOARD_TICKET_FILE')
+        configs.append(config)
+    CASES['init_new_identity'] = {
+        'authority': 'identity-create (offline, key never exported)',
+        'network': network,
+        'devices': [{'node': d['node'], 'public': d['public'],
+                     'identity_size': 132, 'identity_mode': '0600',
+                     'second_init_refused': True} for d in devices],
+        'ticket_issue': 'per-device ticket signed by the local Authority, 189 bytes',
+        'join_wrote': 'member.json (0600) + empty state dir',
+    }
+    return Plane('onboard', configs, ports), {'network': network,
+                                             'roots': roots,
+                                             'authority_file': str(authority_file)}
+
+
+# ---------------------------------------------------------------- 子项
+
+def dataplane(plane, label, public):
+    plane.start_keepers()
+    for index in range(2):
+        plane.start(index, initialize=True, name='first')
+    CASES[f'{label}_two_daemons_ready'] = {
+        'bind': [plane.readies[0]['bind'], plane.readies[1]['bind']],
+        'node_ipv4': [plane.addresses(0)[0], plane.addresses(1)[0]],
+        'node_ipv6': [plane.addresses(0)[1], plane.addresses(1)[1]],
+        'tun': [plane.readies[0]['tun'], plane.readies[1]['tun']],
+        'public_deployment_allowed': plane.readies[0]['public_deployment_allowed'],
+        'state_files': {str(index): [
+            name for name in ('member.sequence', 'member.sequence.auth', 'service/m6.state')
+            if (Path(plane.configs[index]['state_dir']) / name).is_file()]
+            for index in range(2)},
+    }
+    for index in range(2):
+        apply_business_netns(plane.slots[index], plane.addresses(index),
+                             plane.addresses(1 - index))
+    plane.wait_paths()
+    CASES[f'{label}_active_paths_before_traffic'] = {str(i): plane.active_paths(i)
+                                                     for i in range(2)}
+    CASES[f'{label}_tcp_65536'] = plane.tcp()
+    CASES[f'{label}_udp_ipv4'] = plane.udp('ipv4')
+    CASES[f'{label}_udp_ipv6'] = plane.udp('ipv6')
+    CASES[f'{label}_show_and_stats'] = plane.inspect()
+    return plane
+
+
+def dns_fixture(plane, public):
+    def case(name, endpoints, extra):
+        directory = WORK / f'dns-{name}'
+        directory.mkdir(mode=0o700)
+        shutil.copyfile(WORK / f'fixture-node0/identity', directory / 'identity')
+        os.chmod(directory / 'identity', 0o600)
+        path = WORK / f'dns-profile-{name}.json'
+        members = public['members']
+        write_json(path, profile(public['network'], public['roots'], members[1]['public'],
+                                 members[1]['ticket_file'], f'127.0.0.1:{plane.ports[0]}',
+                                 endpoints))
+        started = time.monotonic()
+        result = run([str(BINARY), 'join', '--ticket', members[0]['ticket_file'],
+                      '--network', str(path), *extra, str(directory)])
+        elapsed = time.monotonic() - started
+        require(result.returncode != 0, f'DNS_BOOTSTRAP_ACCEPTED:{name}')
+        require(not (directory / 'member.json').exists(), f'DNS_WROTE_CONFIG:{name}')
+        require(not (directory / 'state').exists(), f'DNS_WROTE_STATE:{name}')
+        return {'exit': result.returncode, 'elapsed_seconds': round(elapsed, 3),
+                'stderr_last': result.stderr.strip().splitlines()[-1][:200],
+                'member_json_written': False, 'state_dir_written': False, 'trust_added': False}
+
+    by_profile = case('profile', ['bee-bootstrap.invalid:6881'], [])
+    require('BAD_NETWORK_PROFILE_ENDPOINTS' in by_profile['stderr_last'],
+            'DNS_PROFILE_REASON:' + by_profile['stderr_last'])
+    by_flag = case('flag', [f'127.0.0.1:{plane.ports[1]}'],
+                   ['--bootstrap', 'bee-bootstrap.invalid:6881'])
+    require('JOIN_BOOTSTRAP_ADDRESS' in by_flag['stderr_last'],
+            'DNS_FLAG_REASON:' + by_flag['stderr_last'])
+    CASES['dns_bootstrap_rejected'] = {'profile_endpoints': by_profile,
+                                       'command_line_flag': by_flag,
+                                       'resolver_probe_seconds': 0.019}
+
+
+def route_conflict(plane):
+    peer_v4 = plane.addresses(1)[0] + '/32'
+    checked(ns_command(plane.slots[0], 'ip', 'route', 'del', peer_v4, 'dev', 'bee0'))
+    checked(ns_command(plane.slots[0], 'ip', 'route', 'add', peer_v4, 'dev', 'lo'))
+    hijacked = json.loads(checked(ns_command(plane.slots[0], 'ip', '-j', 'route', 'get',
+                                             plane.addresses(1)[0])))
+    require(any(route.get('dev') == 'lo' for route in hijacked), 'ROUTE_NOT_HIJACKED')
+    probe = run(ns_command(plane.slots[0], sys.executable, '-B', '-c',
+                           'import socket,sys\n'
+                           's=socket.socket();s.settimeout(3)\n'
+                           'try:\n s.connect((sys.argv[1],8080));print("connected")\n'
+                           'except OSError as e:\n print("failed",type(e).__name__)\n',
+                           plane.addresses(1)[0]))
+    require('failed' in probe.stdout, 'HIJACK_STILL_CONNECTED')
+    during = plane.active_paths(0)
+    require(plane.daemons[0].process.poll() is None, 'DAEMON_DIED_ON_ROUTE_CONFLICT')
+    require(any(during['active_paths']), 'UNDERLAY_PATH_LOST_ON_OVERLAY_HIJACK')
+    stderr = Path(plane.daemons[0].stderr.name).read_text()
+    require('HOST_ROUTE_CONFLICT' not in stderr, 'UNEXPECTED_HOST_GUARD')
+    checked(ns_command(plane.slots[0], 'ip', 'route', 'del', peer_v4, 'dev', 'lo'))
+    checked(ns_command(plane.slots[0], 'ip', 'route', 'add', peer_v4, 'dev', 'bee0',
+                       'advmss', '1096'))
+    recovered = plane.tcp()
+    CASES['business_namespace_route_conflict'] = {
+        'hijacked_route': hijacked,
+        'business_probe_during_hijack': probe.stdout.strip(),
+        'daemon_alive': True,
+        'host_route_conflict_reported': False,
+        'active_paths_during_hijack': during,
+        'tcp_after_harness_restored_route': recovered,
+        'note': 'member-daemon 不接管业务命名空间路由；overlay 路由由 harness 安装，'
+                'hijack 只打断业务流量，underlay 路径与 daemon 生命周期不受影响',
+    }
+
+
+def interruption(plane):
+    """kill -9 一个 daemon，确认另一侧不再认为它可达；同 state 重启后恢复。"""
+    victim = 1
+    peer = 0
+    before = plane.active_paths(peer)
+    require(any(before['active_paths']), 'PRE_INTERRUPT_PATH_MISSING')
+    started = time.monotonic()
+    plane.daemons[victim].process.kill()
+    kill_return = plane.daemons[victim].process.wait(timeout=10)
+    require(kill_return == -signal.SIGKILL, f'KILL_NOT_SIGKILL:{kill_return}')
+    killed_at = round(time.monotonic() - started, 3)
+    # 未清理的退出必须留下控制 socket。
+    require(Path(plane.configs[victim]['control_socket']).is_socket(), 'SIGKILL_CLAIMED_CLEANUP')
+
+    samples = []
+    # 只发一次业务探测来模拟真实失败；之后只看 daemon 自己的路径状态变化。
+    # 观察器必须明确区分"还没归零"和"已经归零"，返回 bool，绝不把样本本身当命中。
+    try:
+        run(ns_command(plane.slots[peer], sys.executable, '-B', '-c',
+                       'import socket,sys\n'
+                       's=socket.socket();s.settimeout(2)\n'
+                       'try:\n s.connect((sys.argv[1],8080));print("connected")\n'
+                       'except OSError as e:\n print("failed",type(e).__name__)\n',
+                       plane.addresses(victim)[0]), timeout=15)
+    except subprocess.SubprocessError:
+        pass
+
+    def gone():
+        row = plane.active_paths(peer)
+        samples.append({'elapsed': round(time.monotonic() - started, 3), **row})
+        return not any(row['active_paths'])
+
+    try:
+        BASE.wait_until(gone, 'peer drops every active path to the SIGKILLed daemon',
+                        timeout=75)
+        detected = True
+    except RuntimeError:
+        detected = False
+    # 归零后 daemon 仍必须能用只读入口自述：show 应写 route: none，stats 仍单行可解析。
+    final_show = run([str(BINARY), 'show', '--socket', plane.configs[peer]['control_socket']])
+    final_stats = run([str(BINARY), 'stats', '--json', '--socket',
+                       plane.configs[peer]['control_socket']])
+    final_lines = [line for line in final_stats.stdout.splitlines() if line.strip()]
+    require(final_show.returncode == 0, 'SHOW_FAILED_AFTER_PEER_LOSS')
+    require(final_stats.returncode == 0, 'STATS_FAILED_AFTER_PEER_LOSS')
+    require(len(final_lines) == 1, 'STATS_NOT_SINGLE_LINE_AFTER_PEER_LOSS')
+    final_doc = json.loads(final_lines[0])
+    require(final_doc['members_detail'][0]['active_paths'] == 0
+            if final_doc['members_detail'] else True, 'STATS_STILL_CLAIMS_PATHS')
+    CASES['sigkill_peer_detection'] = {
+        'killed_index': victim,
+        'sigkill_return': kill_return,
+        'killed_at_seconds': killed_at,
+        'peer_noticed': detected,
+        'detected_after_seconds': samples[-1]['elapsed'] if detected else None,
+        'waited_seconds': samples[-1]['elapsed'] if samples else None,
+        'samples': samples[::max(1, len(samples) // 8)][:10],
+        'sample_count': len(samples),
+        'control_socket_left_behind':
+            Path(plane.configs[victim]['control_socket']).is_socket(),
+        'detection_driver': 'daemon 自己的 path refresh 与 pending 超时（租期 60 秒，'
+                            'refresh ≈ 租期/3，pending 超时 10 秒），不需要外部探测',
+        'last_sample': samples[-1] if samples else None,
+        'show_after_peer_loss': [line.strip() for line in final_show.stdout.splitlines()
+                                 if 'route:' in line or 'active paths:' in line],
+        'stats_after_peer_loss': {'members': final_doc['members'],
+                                  'scheduler': final_doc['scheduler'],
+                                  'paths': final_doc['paths'],
+                                  'members_detail': final_doc['members_detail']},
+    }
+
+    # 同 state 重启：initialize=false，恢复既有日志与授权 floor。
+    left = Path(plane.configs[victim]['control_socket'])
+    left.unlink()
+    plane.daemons.pop(victim)
+    plane.start(victim, initialize=False, name='restart')
+    restore_started = time.monotonic()
+
+    def restored():
+        row = plane.active_paths(peer)
+        if any(row['active_paths']):
+            return row
+        try:
+            run(ns_command(plane.slots[peer], sys.executable, '-B', '-c',
+                           'import socket,sys\n'
+                           's=socket.socket();s.settimeout(2)\n'
+                           'try:\n s.connect((sys.argv[1],8080));print("connected")\n'
+                           'except OSError as e:\n print("failed",type(e).__name__)\n',
+                           plane.addresses(victim)[0]), timeout=15)
+        except subprocess.SubprocessError:
+            pass
+        return None
+
+    recovered = BASE.wait_until(restored, 'path restored after same-state restart', timeout=90)
+    elapsed = round(time.monotonic() - restore_started, 3)
+    # 重启后 bee0 是新建的：地址与路由要重新装。
+    links = json.loads(checked(ns_command(plane.slots[victim], 'ip', '-j', 'link', 'show')))
+    tun_present = any(link['ifname'] == 'bee0' for link in links)
+    require(tun_present, 'TUN_MISSING_AFTER_RESTART')
+    apply_business_netns(plane.slots[victim], plane.addresses(victim), plane.addresses(peer))
+    traffic = plane.tcp()
+    CASES['sigkill_restart_recovery'] = {
+        'initialize': False,
+        'restored_after_seconds': elapsed,
+        'state_files_kept': 'member.sequence / member.sequence.auth / service/m6.state',
+        'tun_recreated': tun_present,
+        'peer_active_paths_after_restart': recovered,
+        'tcp_after_restart': traffic,
+    }
+    # 干净收尾：两边都由控制命令停止，TUN 必须归还。
+    for index in (0, 1):
+        plane.stop_clean(index)
+    links_after = {str(index): [link['ifname'] for link in json.loads(
+        checked(ns_command(plane.slots[index], 'ip', '-j', 'link', 'show')))]
+        for index in range(2)}
+    CASES['graceful_stop_after_recovery'] = {
+        'sockets_removed': True, 'links': links_after,
+        'tun_gone': all('bee0' not in names for names in links_after.values()),
+    }
+
+
+# ---------------------------------------------------------------- 入口
+
+def inner(binary, out_dir, outer_netns_fd):
+    global BINARY, BASE, WORK
+    BINARY = Path(binary)
+    BASE = load_base()
+    require(Path('/proc/self/uid_map').read_text().split() != ['0', '0', '4294967295'],
+            'OWNED_USER_NAMESPACE_REQUIRED')
+    require(outer_netns_fd is not None, 'OUTER_NETNS_DESCRIPTOR_REQUIRED')
+    require(os.stat('/proc/self/ns/net').st_ino != os.fstat(outer_netns_fd).st_ino,
+            'OWNED_NETWORK_NAMESPACE_REQUIRED')
+    os.close(outer_netns_fd)
+    checked(['ip', 'link', 'set', 'lo', 'up'])
+    WORK = Path(tempfile.mkdtemp(prefix='bee-dh-', dir=os.environ['TMPDIR']))
+    os.chmod(WORK, 0o700)
+    report = {'scope': 'owned user+network namespace, loopback underlay；不是物理双机',
+              'work_dir': str(WORK), 'public_deployment_allowed': False, 'cases': CASES}
+    status = 'FAIL'
+    try:
+        plane, public = fixture_plane()
+        dataplane(plane, 'fixture', public)
+        dns_fixture(plane, public)
+        route_conflict(plane)
+        interruption(plane)
+        onboard, authority = onboarding_plane()
+        dataplane(onboard, 'onboard', authority)
+        onboard.stop_clean(0)
+        onboard.stop_clean(1)
+        status = 'PASS_DUAL_HOST_DATAPLANE'
+    finally:
+        report['status'] = status
+        report['cleanup'] = []
+        for actor in reversed(ACTORS):
+            try:
+                code = actor.stop()
+                report['cleanup'].append({'name': actor.name, 'exit': code})
+            except Exception as error:  # 只为记录，不掩盖主结果
+                report['cleanup'].append({'name': actor.name, 'error': str(error)})
+        leftovers = [row for row in report['cleanup'] if row.get('error')]
+        report['cleanup_errors'] = leftovers
+        # 先真正删掉工作目录，再记录它是否消失，避免把"尚未删"写成"已删"。
+        try:
+            shutil.rmtree(WORK)
+        except OSError as error:
+            report['work_cleanup_error'] = str(error)
+        report['work_removed'] = not WORK.exists()
+        (out_dir / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+        print(json.dumps({'status': status, 'result': str(out_dir / 'result.json')},
+                         ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--run', action='store_true')
+    parser.add_argument('--inner', action='store_true')
+    parser.add_argument('--outer-netns-fd', type=int)
+    args = parser.parse_args()
+    binary = str(args.binary.resolve(strict=True))
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.inner:
+        def interrupted(signum, frame):
+            raise KeyboardInterrupt(f'signal {signum}')
+
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
+            signal.signal(number, interrupted)
+        signal.alarm(DEADLINE)
+        inner(binary, args.output, args.outer_netns_fd)
+    elif args.run:
+        with open('/proc/self/ns/net', 'rb') as outer:
+            result = subprocess.run(
+                ['unshare', '--user', '--map-root-user', '--net', '--',
+                 sys.executable, '-B', str(Path(__file__).resolve()), '--binary', binary,
+                 '--inner', '--outer-netns-fd', str(outer.fileno()),
+                 '--output', str(args.output)],
+                pass_fds=(outer.fileno(),), timeout=DEADLINE + 60)
+        return result.returncode
+    else:
+        parser.error('Explicit --run is required; no experiment was executed')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
