@@ -32,7 +32,8 @@ impl Managed {
 }
 struct Target {
     paths: Vec<Managed>,
-    next_attempt: u64,
+    next_session_attempt: u64,
+    next_path_attempt: u64,
     rekey_from: Option<EpochId>,
     /// The last DATA path each flow really used; telemetry only, never a selection input.
     last_used: BTreeMap<FlowKey, (PathId, Vec<NodeId>)>,
@@ -170,7 +171,8 @@ impl Node {
             peer,
             Target {
                 paths: Vec::new(),
-                next_attempt: 0,
+                next_session_attempt: 0,
+                next_path_attempt: 0,
                 rekey_from: None,
                 last_used: BTreeMap::new(),
             },
@@ -584,13 +586,13 @@ impl Node {
                 .map(|(id, _)| *id)
                 .collect();
             self.discard_initial_handshakes(&expired);
-            if now >= target.next_attempt
+            if now >= target.next_session_attempt
                 && !self
                     .handshakes
                     .values()
                     .any(|h| h.peer == peer && h.mode == Mode::EndToEnd)
             {
-                target.next_attempt = now.saturating_add(2000);
+                target.next_session_attempt = now.saturating_add(2000);
                 self.set_route(peer, plans[0].hops[1])?;
                 self.begin_session(peer, wall, now)?;
             }
@@ -636,7 +638,8 @@ impl Node {
                     .withdraw(p.id);
             }
         }
-        if now < target.next_attempt {
+        // A successful session handshake must not postpone its first path attempt.
+        if now < target.next_path_attempt {
             return Ok(());
         }
         let mode = self
@@ -700,7 +703,7 @@ impl Node {
                         continue;
                     }
                 }
-                target.next_attempt = now.saturating_add(2000);
+                target.next_path_attempt = now.saturating_add(2000);
                 let path = self.install(plan.hops.clone(), LEASE, wall, now)?;
                 if replace_relay {
                     // Admission uses the ordinary Installer bounds. Keep both fallbacks if it
@@ -815,6 +818,35 @@ mod tests {
             },
             packet,
         )
+    }
+
+    #[test]
+    fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_path() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 4975);
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        assert!(node.session_epoch(peer).is_none());
+        node.connect_mesh(peer).unwrap();
+        node.controller_tick(WALL + 5, 5000).unwrap();
+        let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
+        assert_eq!(target.next_session_attempt, 7000);
+        assert_eq!(target.next_path_attempt, 0);
+        lab.pump(5025, 5750);
+        let node = &lab.nodes[0];
+        assert!(
+            node.session_epoch(peer).is_some(),
+            "session must already be complete"
+        );
+        assert!(
+            node.mesh_path_views(5750)
+                .iter()
+                .any(|p| p.peer == peer && p.next_hop == peer),
+            "first path must not wait for the successful session's two-second retry"
+        );
+        let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
+        assert_eq!(target.next_session_attempt, 7000);
+        assert!((7000..=7750).contains(&target.next_path_attempt));
     }
 
     #[test]
@@ -1193,7 +1225,8 @@ mod tests {
                     family: None,
                 })
                 .collect(),
-            next_attempt: 0,
+            next_session_attempt: 0,
+            next_path_attempt: 0,
             rekey_from: None,
             last_used: BTreeMap::new(),
         };
