@@ -1,5 +1,9 @@
 //! Opt-in native TCP fallback. TCP tuples never create Mesh discovery or identity.
-use super::runtime::{decode, emit, keys, text};
+//!
+//! 这里的三类事件（监听、附加成功、附加失败）都是观测：日志通道关闭只能丢掉这一行，
+//! 不能再被当成握手或重试的失败。
+use super::output::emit_best_effort;
+use super::runtime::{decode, keys, text};
 use crate::{Bucket, Node, permit::HostPermit, stream};
 use mesh_core::{Error, NodeId, Result, control::Payload, native::Protocol};
 use serde_json::{Value, json};
@@ -287,7 +291,8 @@ impl Transport {
         for local in &transport.config.listen {
             let listener = stream::native_listener(&transport.permit, *local)?;
             transport.listeners.push(listener);
-            emit(json!({"event":"tcp_listening","local":local}))?;
+            // 监听已建立：这是一条观测，不能因日志通道关闭而让传输启动失败。
+            emit_best_effort(json!({"event":"tcp_listening","local":local}));
         }
         Ok(transport)
     }
@@ -351,8 +356,11 @@ impl Transport {
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
                     Err(_) => "other".to_string(),
                 };
-                let _ = emit(json!({"event":"udp_probe",
-                    "peer":super::runtime::hex(&peer),"result":classification}));
+                emit_best_effort(json!({
+                    "event":"udp_probe",
+                    "peer":super::runtime::hex(&peer),
+                    "result":classification,
+                }));
                 attempt.observe_probe(probed, now);
             }
         }
@@ -385,10 +393,16 @@ impl Transport {
             node.attach_native_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
         })?;
         self.authenticating.insert(peer, now.saturating_add(WINDOW));
-        emit(
-            json!({"event":"tcp_attached","peer":super::runtime::hex(&peer),
-            "local":local,"remote":remote,"udp_slot":mapping.socket,"logical":mapping.logical}),
-        )
+        // 附加已经成功。这一行只是观测：写不出去不能把它反成附加失败，也不能引发重试。
+        emit_best_effort(json!({
+            "event":"tcp_attached",
+            "peer":super::runtime::hex(&peer),
+            "local":local,
+            "remote":remote,
+            "udp_slot":mapping.socket,
+            "logical":mapping.logical,
+        }));
+        Ok(())
     }
 
     pub(super) fn poll_ready(
@@ -470,8 +484,11 @@ impl Transport {
                 }
             };
             if let Err(reason) = outcome {
-                emit(json!({"event":"tcp_attach_failed",
-                    "peer":super::runtime::hex(&peer),"reason":reason}))?;
+                emit_best_effort(json!({
+                    "event":"tcp_attach_failed",
+                    "peer":super::runtime::hex(&peer),
+                    "reason":reason,
+                }));
                 self.attempts.entry(peer).or_default().retry(now);
             }
         }

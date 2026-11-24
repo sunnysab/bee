@@ -107,6 +107,31 @@ def inner(binary, outer_netns_fd):
                             'DAEMON_STDIN_NOT_DEVNULL')
                 return actor, event
 
+            def start_without_stdout(index):
+                # stdout 直接接到管道，读端随后关闭：daemon 每次都自己拿到 EPIPE，
+                # 不依赖任何日志消费者。沿用同一个隔离环境与 fixture，不新建网络。
+                # 用同 PID 的 Python 做 dup2+execv，而不是 `sh -c 1>&FD`：
+                # 部分 /bin/sh 不认高编号 FD。stdin 同时指向 /dev/null，
+                # 与其它用例一样验证关闭 stdin 不影响运行。
+                nonlocal serial
+                serial += 1
+                path = work / f'config-{serial}.json'
+                write(path, configs[index])
+                read, write_end = os.pipe()
+                driver = ('import os,sys; null=os.open(os.devnull,os.O_RDONLY); os.dup2(null,0); '
+                          'os.close(null); os.dup2(int(sys.argv[1]),1); os.close(int(sys.argv[1])); '
+                          'os.execv(sys.argv[2],sys.argv[2:])')
+                try:
+                    actor = base.Actor([sys.executable, '-B', '-c', driver, str(write_end),
+                                        binary, 'member-daemon', str(path)],
+                                       work, f'member-{serial}', pass_fds=(write_end,))
+                    actors.append(actor)
+                    actor.process.stdin.close()
+                finally:
+                    os.close(write_end)
+                    os.close(read)
+                return actor
+
             def control(index, command, event=None):
                 result = subprocess.run([binary, 'control', configs[index]['control_socket'],
                                          json.dumps(command)], capture_output=True, text=True,
@@ -275,6 +300,31 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
                 a, _ = start(0)
                 clean_exit(a, 0, how)
             cases['stop_sigint_sigterm_cleanup_and_restart'] = True
+
+            # 日志消费者坏掉不能让常驻进程退出：stdout 唯一写端直接指向已关读端的管道，
+            # 每次写日志都得到 EPIPE。控制 socket 仍是唯一的状态与停止通道。
+            a = start_without_stdout(0)
+
+            def answered_without_stdout():
+                # 进程先退出就立即失败，不把“还没就绪”和“因日志断开退出”混为一谈。
+                require(a.process.poll() is None, 'DAEMON_EXITED_ON_CLOSED_STDOUT')
+                try:
+                    return control(0, {'op': 'status'}, 'status')
+                except (RuntimeError, ValueError):
+                    # 仅本用例：命令未完成时重新询问，不推测它已接纳或已提交。
+                    return None
+
+            # 应答本身就是就绪证据：ready 行同样拿不到读者，不能当可靠信号。
+            first = base.wait_until(answered_without_stdout, 'status with a closed stdout',
+                                    timeout=20)
+            require(first['members'] == 2, 'CLOSED_STDOUT_MEMBERS_MISMATCH')
+            # 再跑一段维护轮询：日志写失败不能累积成退出，也不能停止应答。
+            time.sleep(1)
+            require(a.process.poll() is None, 'DAEMON_EXITED_ON_CLOSED_STDOUT')
+            again = control(0, {'op': 'status'}, 'status')
+            require(again['members'] == first['members'], 'CLOSED_STDOUT_STATE_CHANGED')
+            clean_exit(a, 0, 'stop')
+            cases['closed_stdout_logs_do_not_stop_daemon'] = True
 
             # A real unclean exit must leave the control socket, never be called graceful.
             a, _ = start(0)

@@ -1,4 +1,5 @@
-//! Bounded stdout delivery; a stalled reader must not stall the Mesh executor.
+//! 有界 stdout 交付；读者停止读不能阻塞 Mesh executor。
+//! 这里的失败只是一种观测结果，是否参与返回值由调用方（常驻或一次性）决定。
 use mesh_core::{Error, Result};
 use serde_json::Value;
 use std::{io::Write, sync::LazyLock};
@@ -48,14 +49,10 @@ pub(super) fn emit(value: Value) -> Result<()> {
         })
 }
 
-pub(super) fn check() -> Result<()> {
-    if sender().is_closed() {
-        Err(Error::Invalid("OUTPUT_CLOSED"))
-    } else if sender().capacity() == 0 {
-        Err(Error::Invalid("OUTPUT_BACKPRESSURE"))
-    } else {
-        Ok(())
-    }
+/// 仅作为观测：读者关闭或通道满时只丢掉这一行，不改变业务与清理结果。
+/// 交付仍是有界的，这里不重试。
+pub(super) fn emit_best_effort(value: Value) {
+    let _ = emit(value);
 }
 
 pub(super) async fn flush() -> Result<()> {

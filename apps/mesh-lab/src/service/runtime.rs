@@ -778,6 +778,7 @@ pub fn run(config_path: &Path) -> Result<()> {
 
 pub async fn run_async(config_path: &Path) -> Result<()> {
     let result = serve(config_path, None, None, None).await;
+    // 一次性 member 的主要响应仍是交付条件：flush 失败照旧让进程非零退出。
     let flushed = super::output::flush().await;
     result.and(flushed)
 }
@@ -793,6 +794,12 @@ pub async fn run_native_async(config_path: &Path, permit_path: &Path) -> Result<
     result.and(flushed)
 }
 
+/// 常驻入口的收尾：日志交付不参与返回值，控制 socket 才是权威的状态与停止通道。
+async fn finish_resident(result: Result<()>) -> Result<()> {
+    let _ = super::output::flush().await;
+    result
+}
+
 /// Explicit process entry: owns SIGINT/SIGTERM handlers, unlike the embedded SDK runtime.
 pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     crate::runtime::handle().block_on(async {
@@ -803,8 +810,7 @@ pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> 
             terminate: signal(SignalKind::terminate())?,
         };
         let result = serve(config_path, permit_path, Some(signals), None).await;
-        let flushed = super::output::flush().await;
-        result.and(flushed)
+        finish_resident(result).await
     })
 }
 
@@ -838,7 +844,7 @@ pub(super) fn run_host_child(
             terminate: signal(SignalKind::terminate())?,
         };
         let result = serve(config_path, permit_path, Some(signals), Some(client)).await;
-        result.and(super::output::flush().await)
+        finish_resident(result).await
     })
 }
 
@@ -1016,6 +1022,16 @@ async fn serve_config(
 ) -> Result<()> {
     let daemon = signals.is_some();
     let host_mode = host.is_some();
+    // 常驻入口（member-daemon、含 native 的变体、降权后的宿主子进程）都把 stdout 当日志与
+    // 观测通道，只有控制 socket 决定业务与停止结果；一次性 member 仍把响应写出去当成交付条件。
+    let log = move |value: Value| {
+        if daemon {
+            let _ = emit(value);
+            Ok(())
+        } else {
+            emit(value)
+        }
+    };
     let (statistics_mode, statistics_endpoint) = statistics_config(cfg.get("statistics"))?;
     let path_mode = parse_path_mode(cfg.get("path_mode"))?;
     let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
@@ -1291,15 +1307,15 @@ async fn serve_config(
     let result: Result<()> = async {
     // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
     connectivity.start(&mut node, start.elapsed().as_millis() as u64)?;
-    emit(
-        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"public_deployment_allowed":false}),
-    )?;
+    let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"public_deployment_allowed":false});
+    // 常驻入口已建好 TUN、transport 与持久状态：ready 行写不出去不能把这些变成启动失败，
+    // 调用方本来就该用控制 socket 确认就绪。一次性 member 的响应仍然要交出去。
+    log(ready)?;
     inputs.start();
 
         while !stop && duration.is_none_or(|duration| start.elapsed() < duration) {
             if daemon {
                 inputs.check().await?;
-                super::output::check()?;
                 tokio::select! { biased; _ = stop_signal(&mut signals) => break, _ = std::future::ready(()) => {} }
             }
             retiring.reap(false).await?;
@@ -1332,10 +1348,10 @@ async fn serve_config(
                 && let Err(error) = active.pump(&mut node, wall, now)
             {
                 if let Err(cleanup) = active.close(&mut node, wall, now) {
-                    emit(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}))?;
+                    log(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}))?;
                 }
                 guest = None;
-                emit(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
+                log(json!({"event":"guest_host_disabled","reason":error.to_string()}))?;
             }
 
             if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
@@ -1594,7 +1610,7 @@ async fn serve_config(
         .and(connectivity_cleanup)
         .and(management_cleanup)?;
     if let Some(event) = stopped_event {
-        emit(event)?;
+        log(event)?;
     }
     Ok(())
 }

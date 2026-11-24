@@ -16,7 +16,7 @@ cargo build -p mesh-lab --locked
 target/debug/mesh-lab member-daemon /absolute/device/member.json
 ```
 
-它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，看到 `ready` 才表示启动完成。查询和停止从另一个终端进行：
+它不读取 stdin，关闭 stdin 不会退出；stdout 输出有界 JSON 事件，正常情况下看到 `ready` 即进入业务循环。stdout 只是日志与观测通道：读端关闭、管道断开或写满都不会让 `member-daemon` 退出，也不影响转发、命令执行和收尾；这类行直接丢弃，不重试，也不会延长或阻塞业务循环（既有的一次有界日志 writer 仍然存在）。`ready` 行本身也可能在这种情况下丢失，所以不要把 stdout 当作就绪或存活依据，判断进程状态与停止服务始终用控制 socket。查询和停止从另一个终端进行：
 
 ```bash
 target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"status"}'
@@ -54,7 +54,9 @@ Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许
 
 ## 停止与恢复
 
-`stop`、SIGINT、SIGTERM 均先停止接纳，再清理 Guest、Exposure、TCP transport、代理任务和持久化 worker。`stop` 仅在收尾成功后回复 `stopped`，错误使进程非零退出。停止回复交付之后若控制连接任务异常，进程仍非零退出，已发出的结果无法撤回。慢磁盘操作依赖内核返回，5 秒客户端期限不保证停止已经失败或完成。
+`stop`、SIGINT、SIGTERM 均先停止接纳，再清理 Guest、Exposure、TCP transport、代理任务和持久化 worker。`stop` 仅在收尾成功后回复 `stopped`，收尾失败使进程非零退出；`stopped` 日志行写不出去只是少一条观测，不改变这个结果。停止回复交付之后若控制连接任务异常，进程仍非零退出，已发出的结果无法撤回。慢磁盘操作依赖内核返回，5 秒客户端期限不保证停止已经失败或完成。
+
+`ready` 与 `stopped` 行同样是观测：进入业务循环之后 stdout 才断，进程继续运转，调用方用控制 socket 确认状态。一次性 `member`、`member-native` 与 Guest 入口相反，自己的主要响应和最终 flush 仍是交付条件，写失败即非零退出。
 
 SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出并核对该路径确属本实例后，由操作方删除残留；程序拒绝猜测和自动删除。状态文件按[运行、持久状态与恢复](operations.md)处理，不删除或回退序号和授权 floor。
 
@@ -135,7 +137,7 @@ cargo build -p mesh-lab --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例，还包括 stdout 无读端时 daemon 不退出、仍能应答 `status` 并正常 `stop`。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
 
 宿主 TUN 入口另有自有命名空间检查，只在该脚本创建并回收的 mount/pid/net namespace 内配置 veth、地址和 TUN，不修改宿主路由或防火墙。`--run` 需要 root 以及 `unshare`、`nsenter`、`setpriv`、`mount`、`ip`、`ping`；`--self-test` 只用 mock 和临时目录，不需要 root。
 
