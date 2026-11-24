@@ -28,6 +28,7 @@ bash scripts/check.sh
 | 单元、属性与固定向量 | 各 crate 的 `tests` 与 `#[cfg(test)]` | 编解码、签名域、重放窗口、路径状态机回归 |
 | CLI 行为 | [apps/mesh-lab/tests/cli.rs](../apps/mesh-lab/tests/cli.rs) | 帮助与版本的前置退出、退出码、一次性命令的输出完整性 |
 | 隔离集成测试 | `unshare` 创建的 user/network namespace | 真实 socket、命名空间内路由和进程协作 |
+| 双机数据面 | [scripts/dual-host-join.py](../scripts/dual-host-join.py) | 自建 user/network namespace 内两个成员的两条 provisioning 路径、认证后双栈 TCP/UDP 往返、`show`／`stats`、SIGKILL 后对端发现与同 state 恢复 |
 | 集成工具 | [mesh-lab/README.md](../mesh-lab/README.md) | NAT、直连、中继、故障切换和观测工具 |
 | 模糊测试 | [fuzz/README.md](../fuzz/README.md) | 报文编解码和状态机的定向输入 |
 | 多机验证 | 见[成员连通性](member-connectivity.md#多机直连验证) | 多台真实主机上的路径与业务回显，需要物理网络和对端配合 |
@@ -40,9 +41,13 @@ target/debug/mesh-lab --help     # 全部子命令与全局选项
 target/debug/mesh-lab direct -h  # 单个子命令的帮助
 target/debug/mesh-lab --version  # 版本、构建期提交和 tracked 改动状态
 target/debug/mesh-lab direct     # 只使用 loopback，不创建 TUN，不改路由
+python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
+python3 -B scripts/dual-host-join.py --run --binary target/debug/mesh-lab --output <dir>
 ```
 
 不带参数时只显示顶层帮助。`-h`/`--help` 支持全部已知子命令和实验场景，帮助先于配置读取、权限检查和 socket 创建；未知子命令带 `--help` 仍以 2 退出。要执行全部本机实验，请显式运行 `mesh-lab all`。
+
+两个隔离脚本都要显式 `--run`，否则只报错退出；它们自建 user/network namespace，不修改宿主路由。
 
 `--json` 只用于 `mesh-lab --json <scenario>` 或 `mesh-lab --json all`，必须放在实验名称前。可以用 `mesh-lab --json direct --help` 查看实验帮助；`--json` 不接受运维命令，也不能和顶层 `--help` 或 `--version` 组合。运维命令的既有 JSON 输出不受影响。
 
