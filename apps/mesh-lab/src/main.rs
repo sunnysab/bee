@@ -96,10 +96,15 @@ const COMMANDS: &[CommandHelp] = &[
 ];
 
 const GLOBAL_OPTIONS: &str = "Options:
-  --json                 Print machine-readable experiment evidence
   -h, --help             Show help for this command or subcommand
   --version              Show build version and source identity
 ";
+const EXPERIMENT_OPTION: &str =
+    "  --json                 Print machine-readable loopback results\n";
+
+fn is_scenario(name: &str) -> bool {
+    name == "all" || SCENARIOS.contains(&name)
+}
 
 /// 顶层帮助由 `COMMANDS` 和 `SCENARIOS` 生成，不另维护一份命令清单。
 fn help_text() -> String {
@@ -114,7 +119,9 @@ fn help_text() -> String {
     for (name, _, summary) in COMMANDS {
         text.push_str(&format!("  {name:<22}{summary}\n"));
     }
-    text.push_str(&format!("\n{GLOBAL_OPTIONS}\nScenarios:\n"));
+    text.push_str(&format!(
+        "\n{GLOBAL_OPTIONS}{EXPERIMENT_OPTION}\nScenarios:\n"
+    ));
     for scenario in SCENARIOS {
         text.push_str(&format!("  {scenario}\n"));
     }
@@ -129,32 +136,29 @@ enum Early {
     UnknownHelp,
 }
 
-/// `-h`/`--help` 出现在任意位置都算请求帮助，`--json` 前缀不影响判定。
+/// `-h`/`--help` 出现在任意位置都算请求帮助。
 /// 未知名字带帮助时仍按未知参数失败。
 fn early_request(args: &[String]) -> Option<Early> {
     // 内部子进程的参数由父进程控制，不参与面向用户的帮助判定。
     if args.first().is_some_and(|arg| arg == "__member-host-child") {
         return None;
     }
-    let tokens: Vec<&str> = args
+    let wants_help = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
+    let subject = args
         .iter()
         .map(String::as_str)
-        .filter(|token| *token != "--json")
-        .collect();
-    let wants_help = tokens.iter().any(|token| matches!(*token, "-h" | "--help"));
-    let subject = tokens
-        .iter()
-        .copied()
-        .find(|token| !matches!(*token, "-h" | "--help"));
+        .find(|arg| !matches!(*arg, "-h" | "--help"));
     if wants_help {
         return Some(match subject {
             None => Early::Help(help_text()),
             Some(name) => command_help(name).map_or(Early::UnknownHelp, Early::Help),
         });
     }
-    match (subject, tokens.len()) {
+    match (subject, args.len()) {
         (Some("--version"), 1) => Some(Early::Version),
-        (Some("help"), 1) => Some(Early::Help(help_text())),
+        (None, 0) | (Some("help"), 1) => Some(Early::Help(help_text())),
         _ => None,
     }
 }
@@ -162,13 +166,18 @@ fn early_request(args: &[String]) -> Option<Early> {
 /// 子命令帮助从同一张 `COMMANDS` 表生成；场景帮助复用 `SCENARIOS`。
 fn command_help(name: &str) -> Option<String> {
     if let Some((_, usage, summary)) = COMMANDS.iter().find(|(known, _, _)| *known == name) {
+        let options = if is_scenario(name) {
+            EXPERIMENT_OPTION
+        } else {
+            ""
+        };
         return Some(format!(
-            "Bee Mesh\n\nUsage:\n  {usage}\n\n{summary}.\n\n{GLOBAL_OPTIONS}"
+            "Bee Mesh\n\nUsage:\n  {usage}\n\n{summary}.\n\n{GLOBAL_OPTIONS}{options}"
         ));
     }
     SCENARIOS.contains(&name).then(|| {
         format!(
-            "Bee Mesh\n\nUsage:\n  mesh-lab [--json] {name}\n\nRun the {name} loopback scenario.\n\n{GLOBAL_OPTIONS}"
+            "Bee Mesh\n\nUsage:\n  mesh-lab [--json] {name}\n\nRun the {name} loopback scenario.\n\n{GLOBAL_OPTIONS}{EXPERIMENT_OPTION}"
         )
     })
 }
@@ -222,6 +231,14 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let structured = args.first().is_some_and(|arg| arg == "--json");
+    if structured {
+        if !args.get(1).is_some_and(|name| is_scenario(name)) {
+            eprintln!("--json requires a loopback scenario or all");
+            return std::process::ExitCode::from(2);
+        }
+        args.remove(0);
+    }
     // 帮助与版本先于读取配置、检查 root、建 socket 和输出实验结果。
     match early_request(&args) {
         Some(Early::Version) => {
@@ -276,10 +293,6 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
-    }
-    let structured = args.first().is_some_and(|arg| arg == "--json");
-    if structured {
-        args.remove(0);
     }
     #[cfg(target_os = "linux")]
     if let [mode, socket, command] = args.as_slice()
@@ -453,18 +466,12 @@ fn main() -> std::process::ExitCode {
         };
     }
     let name = match args.as_slice() {
-        [] => "all",
-        [name] => name.as_str(),
-        // 多余参数维持原来的失败行为：打印帮助并按未知参数退出。
+        [name] if is_scenario(name) => name.as_str(),
         _ => {
             eprint!("{}", help_text());
             return std::process::ExitCode::from(2);
         }
     };
-    if name != "all" && !SCENARIOS.contains(&name) {
-        eprint!("{}", help_text());
-        return std::process::ExitCode::from(2);
-    }
     let scenarios: Vec<_> = if name == "all" {
         SCENARIOS.to_vec()
     } else {

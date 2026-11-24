@@ -42,7 +42,9 @@ target/debug/mesh-lab --version  # 版本、构建期提交和 tracked 改动状
 target/debug/mesh-lab direct     # 只使用 loopback，不创建 TUN，不改路由
 ```
 
-`-h`/`--help` 接受全部已知子命令和实验场景，位置不限，`--json` 前缀不影响判定；帮助在这些命令读取配置、检查 root、创建 socket 之前就输出并以 0 退出。未知子命令带 `--help` 仍然按未知参数以 2 退出，并在 stderr 打印顶层帮助。运行 `mesh-lab` 不带参数的行为不变。
+不带参数时只显示顶层帮助。`-h`/`--help` 支持全部已知子命令和实验场景，帮助先于配置读取、权限检查和 socket 创建；未知子命令带 `--help` 仍以 2 退出。要执行全部本机实验，请显式运行 `mesh-lab all`。
+
+`--json` 只用于 `mesh-lab --json <scenario>` 或 `mesh-lab --json all`，必须放在实验名称前。可以用 `mesh-lab --json direct --help` 查看实验帮助；`--json` 不接受运维命令，也不能和顶层 `--help` 或 `--version` 组合。运维命令的既有 JSON 输出不受影响。
 
 `--version` 和 `--json` 实验结果共用 `apps/mesh-lab/build.rs` 在编译期写入的标识：包版本、`rustc --version` 输出、提交号以及 tracked 文件是否有改动。运行时不再执行 `git`，所以换工作目录、清空 `PATH` 或有源码无 `.git` 都不影响这一行；构建时取不到的字段为空，`--version` 会写明没有可识别的构建期 Git 来源，实验 JSON 中的 `commit`/`source_dirty` 相应为 `null`。dirty 状态只记录“有无 tracked 改动”，不记录文件名或内容哈希。
 

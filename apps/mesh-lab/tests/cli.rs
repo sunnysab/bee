@@ -102,16 +102,57 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
     }
 }
 
-/// `--json` 是全局选项，不改变帮助与版本的判定。
 #[test]
-fn json_prefix_keeps_help_and_version_available() {
-    let help = run_in(Path::new("/"), &["--json", "--help"]);
+fn no_arguments_print_top_level_help() {
+    let run = |args: &[&str]| run_in(Path::new("/"), args);
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, run(&["--help"]).stdout);
+}
+
+#[test]
+fn json_prefix_requires_a_loopback_scenario() {
+    let run = |args: &[&str]| run_in(Path::new("/"), args);
+    for args in [
+        &["--json"][..],
+        &["--json", "--help"],
+        &["--json", "--version"],
+        &["--json", "identity-show", "/nonexistent/bee/identity"],
+        &["--json", "control", "/nonexistent/bee/socket", "{}"],
+        &["--json", "member-host", "--help"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    let help = run(&["--json", "all", "--help"]);
     assert_eq!(help.status.code(), Some(0));
-    assert!(String::from_utf8(help.stdout).unwrap().contains("Usage:"));
-    let version = run_in(Path::new("/"), &["--json", "--version"]);
-    assert_eq!(version.status.code(), Some(0));
-    let line = String::from_utf8(version.stdout).unwrap();
-    assert!(line.starts_with("mesh-lab "), "{line}");
+    assert!(String::from_utf8(help.stdout).unwrap().contains("--json"));
+    let help = run(&["identity-show", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(!String::from_utf8(help.stdout).unwrap().contains("--json"));
+}
+
+#[test]
+fn explicit_loopback_scenarios_still_report_json() {
+    for (command, expected) in [
+        ("direct", &["direct"][..]),
+        ("all", mesh_lab::experiment::SCENARIOS),
+    ] {
+        let output = run_in(Path::new("/"), &["--json", command]);
+        assert!(output.status.success(), "{command}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let scenarios: Vec<_> = stdout
+            .lines()
+            .map(|line| {
+                let result: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(result["status"], "passed");
+                result["scenario_id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(scenarios, expected);
+    }
 }
 
 /// 未知参数仍然失败；带 `--help` 也不会把未知名字当成已知子命令。
