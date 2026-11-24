@@ -119,18 +119,28 @@ fn main() -> std::process::ExitCode {
     if let [mode, socket, command] = args.as_slice()
         && mode == "control"
     {
+        use std::io::Write;
+        // 退出码区分明确拒绝、结果未知与本地失败，调用方不会重放可能已提交的变更。
         return match mesh_lab::service::runtime::control(std::path::Path::new(socket), command) {
             Ok(value) => {
-                use std::io::Write;
-                if writeln!(std::io::stdout().lock(), "{value}").is_ok() {
-                    std::process::ExitCode::SUCCESS
-                } else {
-                    std::process::ExitCode::FAILURE
+                let rejected =
+                    value.get("event").and_then(|event| event.as_str()) == Some("command_error");
+                match writeln!(std::io::stdout().lock(), "{value}") {
+                    Ok(()) => std::process::ExitCode::from(if rejected { 3 } else { 0 }),
+                    // 结果已拿到但没能交付：只报告标识和 IO 原因，结果本身不能另存到 stderr。
+                    Err(error) => {
+                        eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
+                        std::process::ExitCode::from(4)
+                    }
                 }
             }
             Err(error) => {
                 eprintln!("CONTROL_FAILED: {error}");
-                std::process::ExitCode::FAILURE
+                if matches!(error, mesh_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
+                    std::process::ExitCode::from(4)
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
             }
         };
     }

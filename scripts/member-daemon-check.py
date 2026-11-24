@@ -19,6 +19,11 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+# `control` 退出码：0 接受，3 明确拒绝（配 command_error 结果），4 结果未知。
+# 4 由 daemon_cli 测试覆盖，这里一律不重试。
+CONTROL_REFUSED = 3
+
+
 def checked(argv, timeout=20):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                             stdin=subprocess.DEVNULL)
@@ -103,8 +108,16 @@ def inner(binary, outer_netns_fd):
                 return actor, event
 
             def control(index, command, event=None):
-                value = json.loads(checked([binary, 'control', configs[index]['control_socket'],
-                                           json.dumps(command)]))
+                result = subprocess.run([binary, 'control', configs[index]['control_socket'],
+                                         json.dumps(command)], capture_output=True, text=True,
+                                        timeout=20, stdin=subprocess.DEVNULL)
+                # 退出码必须跟着交付的 JSON：拒绝为 3，其余为 0。
+                require(result.returncode in (0, CONTROL_REFUSED),
+                        f'CONTROL_EXIT_CODE:{result.returncode}:{result.stderr[:1024]}')
+                value = json.loads(result.stdout)
+                refused = value.get('event') == 'command_error'
+                require(result.returncode == (CONTROL_REFUSED if refused else 0),
+                        f'CONTROL_EXIT_CODE_MISMATCH:{result.returncode}:{value}')
                 if event:
                     require(value.get('event') == event, f'UNEXPECTED_RESPONSE:{value}')
                 return value
@@ -304,7 +317,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
                 elif changed['event'] != 'result_unknown':
                     require(changed == {'event': 'command_error', 'reason': 'CONTROL_STOPPING'},
                             'CONCURRENT_RESULT_MISDELIVERED')
-                # Missing delivery never proves owner admission or a committed command.
+                # 缺失交付不能推断 owner 已接纳或命令已提交。
                 cases['persistent_request_with_concurrent_stop'] = {
                     'delivery': changed['event'], 'persisted': persisted}
 

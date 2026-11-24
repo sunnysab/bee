@@ -25,7 +25,7 @@ target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"confi
 target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"stop"}'
 ```
 
-`config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，调用方应检查 `event`，不能只根据 CLI 退出码判断命令成功。
+`config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，对应的退出码是 3，见[退出码](#退出码)。
 
 带原生网络许可的入口为 `mesh-lab member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
 
@@ -36,6 +36,21 @@ Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许
 最多同时处理 8 条连接，每条只接受一个换行结束的 JSON。输入上限 64 KiB，响应上限 256 KiB；客户端和服务端分别使用覆盖 IO、排队和回复的 5 秒单调期限。无自动重试。
 
 命令提交后，如果连接中断、超时或结果无法完整交付，客户端报告 `CONTROL_RESULT_UNKNOWN`，即操作可能已经执行并落盘。查询实际状态再决定后续动作，不能直接重放变更。`config_queued` 仍只代表排队，`committed: false` 不表示治理已完成。
+
+### 退出码
+
+`control` 用退出码区分四种结果，JSON 协议本身不变：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 拿到结果，且不是 `command_error` |
+| 3 | 拿到结果，内容是 `command_error`，即命令被明确拒绝 |
+| 4 | 命令可能已经提交，但结果未知或未能交付 |
+| 1 | 连接、socket 权限、命令格式等本地失败，命令没有提交 |
+
+只有 3 是确定的拒绝；4 不能重试，先查询实际状态。`CONTROL_STOPPING` 也在 `command_error` 之列，停止过程中被拒绝的排队命令同样以 3 退出。
+
+成功时 stdout 只有那一行 JSON 结果。结果已经拿到却写 stdout 失败（例如管道提前关闭）也以 4 退出，stderr 只给出 `CONTROL_RESULT_UNDELIVERED: <IO 原因>`，不重复结果内容；命令已经执行，只是没有交到调用方的 stdout。本地失败则以 `CONTROL_FAILED: <原因>` 写到 stderr，stdout 为空。
 
 ## 停止与恢复
 
@@ -112,7 +127,7 @@ MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头；IPv6 仅接�
 
 ## 验证
 
-普通回归覆盖真实 socket 的并发、权限、大小上限、慢连接、断开和停止行为。业务验证需要 Linux user/network namespace、`/dev/net/tun`、`unshare`、`nsenter`、`ip`、`ping` 及 Python 3：
+普通回归覆盖真实 socket 的并发、权限、大小上限、慢连接、断开和停止行为，以及 CLI 退出码 0／3／4 与结果一致、stdout 写失败时的提示。业务验证需要 Linux user/network namespace、`/dev/net/tun`、`unshare`、`nsenter`、`ip`、`ping` 及 Python 3：
 
 ```bash
 set -euo pipefail
@@ -120,7 +135,7 @@ cargo build -p mesh-lab --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI 的 0／3 退出码、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
 
 宿主 TUN 入口另有自有命名空间检查，只在该脚本创建并回收的 mount/pid/net namespace 内配置 veth、地址和 TUN，不修改宿主路由或防火墙。`--run` 需要 root 以及 `unshare`、`nsenter`、`setpriv`、`mount`、`ip`、`ping`；`--self-test` 只用 mock 和临时目录，不需要 root。
 
