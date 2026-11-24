@@ -12,7 +12,7 @@ struct Temp(std::path::PathBuf);
 impl Temp {
     fn new() -> Self {
         let id = u64::from_be_bytes(mesh_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!("bee-m8-ipam-{}-{id:x}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bee-ipam-{}-{id:x}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -78,7 +78,7 @@ fn missing_lock_context_and_permission_policy() {
     let image = vec![1u8; 64];
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("M8_IPAM_STATE_REQUIRED"))
+        Err(Error::Invalid("IPAM_STATE_REQUIRED"))
     ));
     for context in [
         Context {
@@ -100,25 +100,25 @@ fn missing_lock_context_and_permission_policy() {
     ] {
         assert!(matches!(
             Store::open(&temp.path(), context, true, &image),
-            Err(Error::Invalid("BAD_M8_IPAM_CONTEXT"))
+            Err(Error::Invalid("BAD_IPAM_CONTEXT"))
         ));
     }
     // An oversized seed is rejected before the file (or any byte) exists.
     let oversize = vec![1u8; MAX_IMAGE + 1];
     assert!(matches!(
         open(&temp, CONTEXT, true, &oversize),
-        Err(Error::Invalid("M8_IPAM_IMAGE_TOO_LARGE"))
+        Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"))
     ));
     assert!(!temp.path().exists());
 
     let store = open(&temp, CONTEXT, true, &image).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, true, &image),
-        Err(Error::Invalid("M8_IPAM_EXISTS"))
+        Err(Error::Invalid("IPAM_EXISTS"))
     ));
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("M8_IPAM_LOCKED"))
+        Err(Error::Invalid("IPAM_LOCKED"))
     ));
     drop(store);
 
@@ -146,7 +146,7 @@ fn missing_lock_context_and_permission_policy() {
     ] {
         assert!(matches!(
             Store::open(&temp.path(), context, false, &[]),
-            Err(Error::Invalid("M8_IPAM_CONTEXT"))
+            Err(Error::Invalid("IPAM_CONTEXT"))
         ));
     }
 
@@ -156,7 +156,7 @@ fn missing_lock_context_and_permission_policy() {
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("UNSAFE_M8_IPAM"))
+        Err(Error::Invalid("UNSAFE_IPAM"))
     ));
 }
 
@@ -205,7 +205,7 @@ fn resealed_padding_generation_gap_and_bad_length_are_still_rejected() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("M8_IPAM_CORRUPT"))
+        Err(Error::Invalid("IPAM_CORRUPT"))
     ));
 
     // A resealed newer slot must still sit exactly one generation above the older one.
@@ -215,7 +215,7 @@ fn resealed_padding_generation_gap_and_bad_length_are_still_rejected() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("M8_IPAM_CORRUPT"))
+        Err(Error::Invalid("IPAM_CORRUPT"))
     ));
 
     // An empty or impossible length is rejected before any body slice is trusted.
@@ -236,12 +236,12 @@ fn validation_errors_change_nothing_but_the_capacity_holds() {
     let generation = store.generation();
     assert!(matches!(
         store.commit(&[]),
-        Err(Error::Invalid("M8_IPAM_IMAGE_EMPTY"))
+        Err(Error::Invalid("IPAM_IMAGE_EMPTY"))
     ));
     let oversize = vec![1u8; MAX_IMAGE + 1];
     assert!(matches!(
         store.commit(&oversize),
-        Err(Error::Invalid("M8_IPAM_IMAGE_TOO_LARGE"))
+        Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"))
     ));
     assert!(store.ensure_healthy().is_ok());
     assert_eq!(store.generation(), generation);
@@ -271,14 +271,14 @@ fn write_failure_poisons_and_keeps_the_published_slots() {
     assert!(store.commit(&third).is_err());
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("M8_IPAM_POISONED"))
+        Err(Error::Invalid("IPAM_POISONED"))
     ));
     assert_eq!(store.generation(), generation);
     assert_eq!(store.images(), images);
     let fourth = vec![4u8; 64];
     assert!(matches!(
         store.commit(&fourth),
-        Err(Error::Invalid("M8_IPAM_POISONED"))
+        Err(Error::Invalid("IPAM_POISONED"))
     ));
     drop(store);
 
@@ -297,11 +297,11 @@ fn generation_exhaustion_poisons_without_writing() {
     let next = vec![2u8; 64];
     assert!(matches!(
         store.commit(&next),
-        Err(Error::Invalid("M8_IPAM_GENERATION_EXHAUSTED"))
+        Err(Error::Invalid("IPAM_GENERATION_EXHAUSTED"))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("M8_IPAM_POISONED"))
+        Err(Error::Invalid("IPAM_POISONED"))
     ));
     assert_eq!(std::fs::read(temp.path()).unwrap(), before);
     drop(store);

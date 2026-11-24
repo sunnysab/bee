@@ -535,8 +535,8 @@ def hold():
 
 
 def vip_module():
-    script = Path(__file__).resolve().with_name('m6-vip.py')
-    require(script.is_file(), 'M6_VIP_MISSING')
+    script = Path(__file__).resolve().with_name('netns-tcp-lab.py')
+    require(script.is_file(), 'SERVICE_VIP_MISSING')
     spec = importlib.util.spec_from_file_location('owned_vip', script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1016,7 +1016,7 @@ def coordinator(binary, expected_sha256, outer_fd):
         report['cases']['authenticated_hop_path'] = True
 
         # Match the established daemon fixture: TCP creates Mesh demand before one-shot UDP.
-        script = str(Path(__file__).resolve().with_name('m6-vip.py'))
+        script = str(Path(__file__).resolve().with_name('netns-tcp-lab.py'))
 
         def tcp(family):
             destination = configs[1]['member'][family]

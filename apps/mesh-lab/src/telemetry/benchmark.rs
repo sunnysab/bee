@@ -23,7 +23,7 @@ fn cpu_seconds(usage: &libc::rusage) -> f64 {
 #[test]
 #[ignore = "explicit three-mode performance evidence only"]
 fn three_mode_measurement() {
-    let mode = std::env::var("M8_STATISTICS_MODE").expect("explicit mode");
+    let mode = std::env::var("MESH_TEST_STATISTICS_MODE").expect("explicit mode");
     assert!(["off", "builtin", "otel"].contains(&mode.as_str()));
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     for node in &mut nodes {
@@ -39,7 +39,7 @@ fn three_mode_measurement() {
             exporters.push(
                 super::otel::Exporter::start(
                     node.statistics_registry(),
-                    &std::env::var("M8_OTEL_ENDPOINT").expect("explicit collector"),
+                    &std::env::var("MESH_TEST_OTEL_ENDPOINT").expect("explicit collector"),
                 )
                 .unwrap(),
             );
@@ -102,7 +102,7 @@ fn three_mode_measurement() {
     let percentile = |percent: usize| samples[(samples.len() - 1) * percent / 100];
     let cpu = cpu_seconds(&after) - cpu_seconds(&before);
     println!(
-        "M8_STATISTICS_RESULT {}",
+        "MANAGEMENT_STATISTICS_RESULT {}",
         serde_json::json!({"mode":mode,"scope":"loopback_udp_to_receive_ip","feature_otel":cfg!(feature="otel"),"seconds":elapsed,"packets":delivered,"attempted_packets":attempted,"sent_packets":sent_ok,"send_rejected":rejected,"receiver_dropped":nodes[1].stats.dropped,"receiver_drop_reasons":nodes[1].stats.drop_reasons,"node_io_budget_bytes":crate::NODE_IO_BUDGET_BYTES,"peer_io_budget_bytes":crate::PEER_IO_BUDGET_BYTES,"payload_bytes":packet.len(),"pps":delivered as f64/elapsed,"cpu_seconds":cpu,"cpu_percent_one_core":cpu/elapsed*100.0,"peak_rss_kib":after.ru_maxrss,"peak_retained_packet_bytes":max_retained,"latency_sample_count":samples.len(),"latency_sampling":"one_in_16_bounded_ring_8192","one_way_delivery_us":{"p50":percentile(50),"p95":percentile(95),"p99":percentile(99)},"public_deployment_allowed":false})
     );
     #[cfg(feature = "otel")]

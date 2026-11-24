@@ -29,14 +29,14 @@ MAX_LINE = 64 * 1024
 # BUNDLE_PREFIX (6 + PROOF_LEN 374 + TICKET_LEN 189 + 4) + MAX_SNAPSHOT
 # (4 * 1024 * 1024 + 154), matching the pinned Rust wire layout exactly.
 MAX_BUNDLE = 4_195_031
-CASES = ('stale_s0', 'missing_ipam', 'corrupt_m8', 'mixed')
+CASES = ('stale_s0', 'missing_ipam', 'corrupt_management', 'mixed')
 FILES = frozenset((
     'identity', 'ticket', 'member.sequence', 'member.sequence.auth',
     'member.sequence.m8-mode', 'm8.state', 'm8.state.ipam',
     'service/m6.sequence', 'service/m6.state',
 ))
 SOURCES = (
-    'scripts/rejoin-recovery.py', 'scripts/recovery-drill.py', 'scripts/m6-vip.py',
+    'scripts/rejoin-recovery.py', 'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
     'apps/mesh-lab/src/rejoin.rs', 'apps/mesh-lab/src/rejoin/tests.rs',
     'apps/mesh-lab/src/rejoin/tests/owned_recovery.rs',
     'apps/mesh-lab/src/rejoin/persist.rs', 'apps/mesh-lab/src/rejoin/issuer.rs',
@@ -52,10 +52,10 @@ SOURCES = (
 )
 JOB_KEYS = frozenset(('role', 'private', 'case', 'parent_ns', 'work_end_ns',
                       'cleanup_end_ns', 'case_end_ns'))
-VERDICTS = dict(zip(CASES, ('stale', 'missing_ipam', 'corrupt_m8',
+VERDICTS = dict(zip(CASES, ('stale', 'missing_ipam', 'corrupt_management',
                            'mixed_manifest_rejected')))
-ERRORS = {'stale_s0': None, 'missing_ipam': 'M8_IPAM_STATE_REQUIRED',
-          'corrupt_m8': 'M8_STATE_CORRUPT', 'mixed': None}
+ERRORS = {'stale_s0': None, 'missing_ipam': 'IPAM_STATE_REQUIRED',
+          'corrupt_management': 'MANAGEMENT_STATE_CORRUPT', 'mixed': None}
 EVENT_KEYS = {
     'old_s0_closed': ('head', 'service_count'), 'old_s1_closed': ('head',),
     'serving': (), 'stopped': (),
@@ -270,12 +270,12 @@ def validate_injection(case, rows, expected, s0):
     require(type(case) is str and case in CASES, 'UNKNOWN_CASE')
     missing = case == 'missing_ipam'
     validate_entries(rows, missing=missing)
-    target = {'missing_ipam': 'm8.state.ipam', 'corrupt_m8': 'm8.state',
+    target = {'missing_ipam': 'm8.state.ipam', 'corrupt_management': 'm8.state',
               'mixed': 'member.sequence'}.get(case)
     for name, row in rows.items():
         if name != target:
             require(row == expected[name], 'UNINTENDED_CASE_MUTATION')
-        elif case == 'corrupt_m8':
+        elif case == 'corrupt_management':
             require(row['size'] == expected[name]['size']
                     and row['sha256'] != expected[name]['sha256'], 'INJECTION_NOT_PRESENT')
         elif case == 'mixed':
@@ -320,7 +320,7 @@ def prepare_copy(private, case, expected):
     copy_snapshot(private / 'snapshots' / snapshot, live, expected[snapshot])
     if case == 'missing_ipam':
         (live / 'm8.state.ipam').unlink()
-    elif case == 'corrupt_m8':
+    elif case == 'corrupt_management':
         with (live / 'm8.state').open('r+b') as stream:
             stream.seek(120)
             byte = stream.read(1)
@@ -337,7 +337,7 @@ def prepare_copy(private, case, expected):
             os.fsync(outgoing.fileno())
     rows = manifest(live, missing=case == 'missing_ipam')
     validate_injection(case, rows, expected[snapshot], expected['S0'])
-    if case == 'corrupt_m8':
+    if case == 'corrupt_management':
         verify_corruption(live / 'm8.state', private / 'snapshots/S1/m8.state')
     return case_dir
 
@@ -598,7 +598,7 @@ def case_child(job_path):
         A.validate_copy_identity(intended, before)
         rows = manifest(live, missing=case == 'missing_ipam')
         validate_injection(case, rows, expected[snapshot], expected['S0'])
-        if case == 'corrupt_m8':
+        if case == 'corrupt_management':
             verify_corruption(live / 'm8.state', private / 'snapshots/S1/m8.state')
         for name in rows:
             A.validate_copy_identity((live / name).lstat(), (original / name).lstat())
@@ -1053,7 +1053,7 @@ def selfcheck():
                  'UNEXPECTED_CHILD_TEXT')
         rejected('exact_sdk_error', lambda: validate_event({
             'event': 'old_checked', 'case': 'missing_ipam', 'verdict': 'missing_ipam',
-            'old_runtime_started': False, 'observed_error': 'M8_STATE_REQUIRED', 'head': None}),
+            'old_runtime_started': False, 'observed_error': 'MANAGEMENT_STATE_REQUIRED', 'head': None}),
             'OLD_CHECK_MISMATCH')
         rejected('selfcheck_as_execution', lambda: validate_event({**done,
                                                                   'experiment_executed': False}),

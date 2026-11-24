@@ -1,4 +1,4 @@
-//! Bounded durable M8 governance state (`m8.state`): two 8 MiB slots, one complete
+//! Bounded durable governance state (`m8.state`): two 8 MiB slots, one complete
 //! `M8L1` image each, committed as an inactive-slot transaction.
 //!
 //! The store never authorizes. It persists a state the core already validated and
@@ -43,7 +43,7 @@ fn checksum(prefix: &[u8; PREFIX], bytes: &[u8]) -> [u8; HASH] {
 
 fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<Vec<u8>> {
     if image.len() > MAX_IMAGE {
-        return Err(Error::Invalid("M8_STATE_IMAGE_TOO_LARGE"));
+        return Err(Error::Invalid("MANAGEMENT_STATE_IMAGE_TOO_LARGE"));
     }
     let mut bytes = vec![0; SLOT];
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
@@ -62,7 +62,7 @@ fn decode_slot(
     epoch: u64,
     bytes: &[u8],
 ) -> Result<(u64, State)> {
-    let corrupt = || Error::Invalid("M8_STATE_CORRUPT");
+    let corrupt = || Error::Invalid("MANAGEMENT_STATE_CORRUPT");
     if bytes.len() != SLOT || checksum(prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..] {
         return Err(corrupt());
     }
@@ -93,7 +93,7 @@ fn read_slot(
 
 impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
-    /// otherwise a missing file is `M8_STATE_REQUIRED` and an existing one is loaded.
+    /// otherwise a missing file is `MANAGEMENT_STATE_REQUIRED` and an existing one is loaded.
     pub fn open(
         path: &Path,
         network: NetworkId,
@@ -103,7 +103,7 @@ impl Store {
         initialize: bool,
     ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] || root == [0; 32] || epoch == 0 {
-            return Err(Error::Invalid("BAD_M8_STATE_CONTEXT"));
+            return Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"));
         }
         let options = || {
             let mut options = OpenOptions::new();
@@ -118,7 +118,7 @@ impl Store {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Invalid("M8_STATE_EXISTS"));
+                    return Err(Error::Invalid("MANAGEMENT_STATE_EXISTS"));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -126,13 +126,13 @@ impl Store {
             match options().open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("M8_STATE_REQUIRED"));
+                    return Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"));
                 }
                 Err(error) => return Err(error.into()),
             }
         };
         file.try_lock()
-            .map_err(|_| Error::Invalid("M8_STATE_LOCKED"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
         let uid = unsafe { libc::geteuid() };
@@ -140,7 +140,7 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_M8_STATE"));
+            return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(b"M8F1");
@@ -163,13 +163,13 @@ impl Store {
             .sync_all()?;
         }
         if file.metadata()?.len() != LENGTH as u64 {
-            return Err(Error::Invalid("M8_STATE_CORRUPT"));
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
         }
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
         if stored != prefix {
-            return Err(Error::Invalid("M8_STATE_CONTEXT"));
+            return Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"));
         }
         let mut buffer = vec![0; SLOT];
         let first = read_slot(&mut file, &prefix, network, root, epoch, 0, &mut buffer)?;
@@ -180,12 +180,12 @@ impl Store {
             (1, second, first)
         };
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("M8_STATE_CORRUPT"));
+            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
         }
         newer
             .1
             .ensure_successor(&older.1)
-            .map_err(|_| Error::Invalid("M8_STATE_CORRUPT"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
         Ok(Self {
             file,
             prefix,
@@ -198,7 +198,7 @@ impl Store {
 
     pub fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("M8_STATE_POISONED"));
+            return Err(Error::Invalid("MANAGEMENT_STATE_POISONED"));
         }
         Ok(())
     }
@@ -226,7 +226,7 @@ impl Store {
             Some(generation) => generation,
             None => {
                 self.poisoned = true;
-                return Err(Error::Invalid("M8_STATE_GENERATION_EXHAUSTED"));
+                return Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"));
             }
         };
         let image = candidate.encode_store()?;

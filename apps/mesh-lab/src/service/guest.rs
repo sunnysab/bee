@@ -50,7 +50,7 @@ impl Plane {
                 if let Ok(lease) = self.address_lease(row.record.id()?, index, members, wall, now) {
                     leases.insert(lease.proof(), lease);
                     if leases.len() > 128 {
-                        return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+                        return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
                     }
                 }
             }
@@ -74,7 +74,7 @@ impl Plane {
         }
         Ok(result)
     }
-    /// Narrows the caller's expiry to every capability ceiling. Missing M8 authorization is
+    /// Narrows the caller's expiry to every capability ceiling. Missing management authorization is
     /// an error and never a clamp: a clamp must not create eligibility.
     fn guest_lease(
         &self,
@@ -93,11 +93,11 @@ impl Plane {
             let scope = Scope::Resource(cap.resource);
             let issuer = state
                 .permission_expiry(principal, MANAGE_ACL, scope, wall)
-                .ok_or(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
             let policy = state
                 .guest_policy(&cap.resource)
                 .filter(|policy| policy.enabled)
-                .ok_or(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
             ceiling = ceiling
                 .min(issuer)
                 .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
@@ -167,18 +167,18 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let r = p.issue_guest(&self.identity, &e.members, grant, expires, wall, now)?;
         let id = r.id()?;
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
-    /// Retiring a Grant, Guest identity or Exposure identity needs the matching M8 scope;
-    /// without an M8 ceiling any current FullMember keeps the legacy behaviour.
+    /// Retiring a Grant, Guest identity or Exposure identity needs the matching management scope;
+    /// without a management limit any current FullMember keeps the legacy behaviour.
     pub async fn publish_guest_revocation(
         &mut self,
         revoke: Revocation,
@@ -205,11 +205,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let r = p.make_record(
             &self.identity,
             &e.members,
@@ -235,11 +235,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         p.guests
             .capability(id, index, &e.members, &mut p.policy, wall, now)

@@ -1,12 +1,12 @@
 # ADR：Portmapper 本地任务退出完成
 
-Status: implemented — 窄 SDK 能力已实现；正式接线与总预算仍待批准
+状态：已实现（窄 SDK 能力）；正式接线与总预算需单独批准。
 
 ## 问题
 
-旧 `Client::shutdown` 有既有总截止，超时会请求 abort 主 Service 并保留 handle，历史失败保持 sticky，等锁超时不改 sticky。它不能单独证明异常路径中子任务 future 与已完成未领取的结果均已析构：只 join 主任务、或只等待 TaskTracker future 计数，都会遗漏仍由子任务输出持有的资源。
+`Client::shutdown` 有既有总截止，超时会请求 abort 主 Service 并保留 handle，历史失败保持 sticky，等锁超时不改 sticky。它不能单独证明异常路径中子任务 future 与已完成未领取的结果均已析构：只 join 主任务、或只等待 TaskTracker future 计数，都会遗漏仍由子任务输出持有的资源。
 
-正式 Connectivity 运行入口需要一个本地完成判据，它必须保留 owner，不能把取消等待当作释放资源，也不能把历史错误改写成成功。
+Connectivity 运行入口需要一个本地完成判据，它必须保留 owner，不能把取消等待当作释放资源，也不能把历史错误改写成成功。
 
 ## 范围
 
@@ -32,7 +32,7 @@ bound 调用返回时，主任务已 join，已登记子 future 与未转交结�
 
 没有新的总截止。调用方必须持续驱动等待 future 与 runtime；不合作的本地任务可能使等待一直持续。该语义是 owner 选择的方向，不以假成功或全局隔离替代。
 
-tracker/token 的固定开销仍须计入后续模块预算；API 完成不使 Mapping/Discovery 总额或正式接线自动获批。
+tracker/token 的固定开销须计入模块预算；API 存在本身不批准 Mapping/Discovery 总额或正式接线。
 
 ## 未采用
 

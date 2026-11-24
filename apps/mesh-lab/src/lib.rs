@@ -55,8 +55,6 @@ pub mod joint;
 #[cfg(target_os = "linux")]
 pub mod journal;
 #[cfg(target_os = "linux")]
-pub mod l3;
-#[cfg(target_os = "linux")]
 pub mod management;
 pub mod metrics;
 #[cfg(test)]
@@ -772,7 +770,7 @@ impl Node {
 
     fn check_management_available(&self) -> Result<()> {
         if self.management_failed {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         Ok(())
     }
@@ -909,7 +907,7 @@ impl Node {
     #[cfg(target_os = "linux")]
     fn check_discovery_management(&self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
         if self.management_plane.is_some() && self.management_view.is_none() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         if let Some(view) = &self.management_view {
             let wall = view.wall_at(Some(now)).max(wall);
@@ -917,7 +915,7 @@ impl Node {
                 || view.state.member(&self.id(), wall).is_none()
                 || view.state.member(&peer, wall).is_none()
             {
-                return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
             }
         }
         Ok(())
@@ -2850,23 +2848,23 @@ impl Node {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         if hops.len() < 2 {
-            return Err(Error::Invalid("M8_UNKNOWN_PATH"));
+            return Err(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"));
         }
         let wall = view.wall_at(Some(now));
         for (index, hop) in hops.iter().enumerate() {
             let member = view
                 .state
                 .member(hop, wall)
-                .ok_or(Error::Invalid("M8_PATH_MEMBER_DENIED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_PATH_MEMBER_DENIED"))?;
             if if index == 0 || index + 1 == hops.len() {
                 !member.data
             } else {
                 !member.relay
             } {
-                return Err(Error::Invalid("M8_PATH_ROLE_DENIED"));
+                return Err(Error::Invalid("MANAGEMENT_PATH_ROLE_DENIED"));
             }
         }
         Ok(())
@@ -2883,7 +2881,7 @@ impl Node {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         let wall = view.wall_at(now);
         if !view
@@ -2895,7 +2893,7 @@ impl Node {
                 .member(&peer, wall)
                 .is_some_and(|member| member.data)
         {
-            return Err(Error::Invalid("M8_MEMBER_DATA_DENIED"));
+            return Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"));
         }
         let (subject, destination) = if outgoing {
             (self.id(), peer)
@@ -2908,7 +2906,7 @@ impl Node {
             wall,
         ) != mesh_core::management::Access::Allow
         {
-            return Err(Error::Invalid("M8_ACL_DENIED"));
+            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
         }
         Ok(())
     }
@@ -2924,7 +2922,7 @@ impl Node {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         mesh_core::session::validate_ip(packet)?;
         let (source, destination) = if packet[0] >> 4 == 4 {
@@ -2955,7 +2953,7 @@ impl Node {
         let source_owner = view.addresses.owner_at(source, &view.state, wall);
         let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
         if source_owner != Some(from) || destination_owner != Some(to) {
-            return Err(Error::Invalid("M8_ADDRESS_DENIED"));
+            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
         }
         Ok(())
     }
@@ -3000,7 +2998,7 @@ impl Node {
             self.check_management_hops(
                 self.paths
                     .hops(path)
-                    .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?,
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
                 now,
             )?;
         }
@@ -3082,7 +3080,8 @@ impl Node {
                     return Ok(Some(packet));
                 }
                 node.stats.dropped += 1;
-                node.telemetry.record_drop("M8_QUEUED_ACCESS_REJECTED");
+                node.telemetry
+                    .record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
             }
             Ok(None)
         })
@@ -3306,7 +3305,7 @@ impl Node {
         self.check_native_sockets()?;
         self.paths.observe_time(wall, now / 1000);
         #[cfg(target_os = "linux")]
-        // shortcut: M5 durable floors still commit inline; isolate them before latency-sensitive deployment.
+        // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
         let enrollment = self.enrollment_tick(wall, now);
         #[cfg(all(
             target_os = "linux",
@@ -3322,7 +3321,7 @@ impl Node {
         enrollment?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
-            && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
+            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
         {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -3477,7 +3476,7 @@ impl Node {
         self.maintain(wall, now)?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_tick(wall, now)
-            && !matches!(error, Error::Invalid("M6_COMMIT_BUSY"))
+            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
         {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -3874,7 +3873,7 @@ impl Node {
                     self.check_management_hops(
                         self.paths
                             .hops(path)
-                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?,
+                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
                         now,
                     )?;
                 }
@@ -3885,7 +3884,7 @@ impl Node {
                         ..
                     } => {
                         if !self.management_relay_allowed(now) {
-                            return Err(Error::Invalid("M8_RELAY_DENIED"));
+                            return Err(Error::Invalid("MANAGEMENT_RELAY_DENIED"));
                         }
                         let target = self.endpoint(next, now, None)?;
                         match outbound {
@@ -4024,7 +4023,7 @@ impl Node {
                 #[cfg(not(target_os = "linux"))]
                 let (envelope, retired_membership) =
                     (Envelope::decode(bytes, &self.trust, wall)?, false);
-                // Registering the codec must not activate M6 handling or transit by itself.
+                // Registering the codec must not activate service handling or transit by itself.
                 #[cfg(target_os = "linux")]
                 let service_enabled = self.service_plane.is_some();
                 #[cfg(not(target_os = "linux"))]
@@ -4032,10 +4031,10 @@ impl Node {
                 if matches!(envelope.payload, Payload::Management { .. })
                     && self.management_view.is_none()
                 {
-                    return Err(Error::Invalid("M8_NOT_ENABLED"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
                 }
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
-                    return Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"));
+                    return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
                 }
                 // The old validated tuple admitted this exact signed introduction before its
                 // new Authority revision retired the old context. Rebuild, never reuse, it.
@@ -4102,18 +4101,18 @@ impl Node {
                         let source = request
                             .hops
                             .first()
-                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?;
+                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
                         let target = request
                             .hops
                             .last()
-                            .ok_or(Error::Invalid("M8_UNKNOWN_PATH"))?;
+                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
                         if view.state.acl(
                             source,
                             &mesh_core::management::node_resource(target),
                             view.wall_at(Some(now)),
                         ) != mesh_core::management::Access::Allow
                         {
-                            return Err(Error::Invalid("M8_ACL_DENIED"));
+                            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
                         }
                     }
                 }
@@ -4395,7 +4394,7 @@ impl Node {
                     })
                     || !self.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("M8_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Invalid("MANAGEMENT_REQUIRES_DIRECT_NEIGHBOR"));
                 }
                 self.receive_management(ingress, message, wall, now)?;
                 Ok(Vec::new())
@@ -4433,7 +4432,7 @@ impl Node {
                     })
                     || !self.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("M6_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Invalid("SERVICE_REQUIRES_DIRECT_NEIGHBOR"));
                 }
                 self.receive_service_record(
                     ingress,
@@ -5530,7 +5529,7 @@ impl Node {
     /// Diagnostic output deliberately includes the security limitation.
     pub fn diagnose(&self) -> String {
         format!(
-            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} safety_level=G_S0_INITIAL controlled_public_relay_test_allowed={} public_deployment_allowed={}",
+            "node={:02x?} neighbors={} sessions={} paths={} labels={} data(sent/forwarded/delivered)={}/{}/{} dropped={} retries={} control_errors={} last_drop={:?} per_packet_ingress_auth={} trusted_udp_only={} controlled_public_relay_test_allowed={} public_deployment_allowed={}",
             &self.id()[..4],
             self.neighbors.len(),
             self.sessions.len(),
@@ -5634,7 +5633,7 @@ mod durable_actor;
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn durable_process_actor() {
-    if let Some(dir) = std::env::var_os("MESH_M5_BOUNDARY_FACTORY_DIR") {
+    if let Some(dir) = std::env::var_os("MESH_TEST_BOUNDARY_FACTORY_DIR") {
         autonomy::boundary_tests::factory(std::path::Path::new(&dir));
         return;
     }

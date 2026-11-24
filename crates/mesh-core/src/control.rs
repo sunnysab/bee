@@ -563,7 +563,7 @@ mod punch_contract_tests {
 mod autonomy_carrier_tests {
     use super::*;
     #[test]
-    fn m5_record_carrier_keeps_signed_unicast_and_udp_budget() {
+    fn record_carrier_keeps_signed_unicast_and_udp_budget() {
         let identity = Identity::generate().unwrap();
         let mut trust = Trust::new([1; 32]);
         trust.add(identity.public(), false, false);

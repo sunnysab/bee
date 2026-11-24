@@ -40,7 +40,7 @@ def inner(binary, outer_netns_fd):
             'OWNED_NETWORK_NAMESPACE_REQUIRED')
     os.close(outer_netns_fd)
     checked(['ip', 'link', 'set', 'lo', 'up'])
-    script = Path(__file__).resolve().with_name('m6-vip.py')
+    script = Path(__file__).resolve().with_name('netns-tcp-lab.py')
     spec = importlib.util.spec_from_file_location('owned_vip', script)
     base = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(base)
@@ -117,7 +117,7 @@ def inner(binary, outer_netns_fd):
                 require(actor.process.wait(timeout=10) == 0, 'NONZERO_GRACEFUL_EXIT')
                 require(not Path(configs[index]['control_socket']).exists(), 'SOCKET_NOT_REMOVED')
                 links = json.loads(checked(base.ns_command(keepers[index], 'ip', '-j', 'link', 'show')))
-                require(all(link['ifname'] != 'm6tun0' for link in links), 'TUN_NOT_RELEASED')
+                require(all(link['ifname'] != 'bee0' for link in links), 'TUN_NOT_RELEASED')
 
             # Fail after service startup, then reuse its state: no leaked socket or store lock.
             invalid = dict(configs[0], business_inode=0)
@@ -151,7 +151,7 @@ def inner(binary, outer_netns_fd):
                 replies = list(pool.map(lambda op: control(0, {'op': op}), operations))
             expected = ['status', 'statistics', 'guest_host_status', 'status', 'statistics', 'command_error']
             require([r['event'] for r in replies] == expected, 'REPLIES_CROSSED')
-            require(replies[-1]['reason'] == 'M8_NOT_ENABLED', 'M8_AUTHORIZATION_CHANGED')
+            require(replies[-1]['reason'] == 'MANAGEMENT_NOT_ENABLED', 'MANAGEMENT_AUTHORIZATION_CHANGED')
             cases['concurrent_cli_reply_ownership'] = True
 
             def reachable():
@@ -161,14 +161,14 @@ def inner(binary, outer_netns_fd):
             for index, ready in enumerate([ready_a, ready_b]):
                 for argv in [
                     ['ip', 'link', 'set', 'lo', 'up'],
-                    ['ip', 'address', 'add', ready['node_ipv4'] + '/32', 'dev', 'm6tun0'],
+                    ['ip', 'address', 'add', ready['node_ipv4'] + '/32', 'dev', 'bee0'],
                     ['ip', '-6', 'address', 'add', members[index]['ipv6'] + '/128',
-                     'dev', 'm6tun0', 'nodad'],
-                    ['ip', 'link', 'set', 'm6tun0', 'up'],
-                    ['ip', 'route', 'add', members[1-index]['ipv4'] + '/32', 'dev', 'm6tun0',
+                     'dev', 'bee0', 'nodad'],
+                    ['ip', 'link', 'set', 'bee0', 'up'],
+                    ['ip', 'route', 'add', members[1-index]['ipv4'] + '/32', 'dev', 'bee0',
                      'advmss', '1096'],
                     ['ip', '-6', 'route', 'add', members[1-index]['ipv6'] + '/128',
-                     'dev', 'm6tun0', 'advmss', '1096'],
+                     'dev', 'bee0', 'advmss', '1096'],
                 ]:
                     checked(base.ns_command(keepers[index], *argv))
             backend = base.Actor(base.ns_command(keepers[1], sys.executable, '-B', str(script),

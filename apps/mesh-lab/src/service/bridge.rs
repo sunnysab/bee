@@ -1,4 +1,4 @@
-//! Complete member IP packets between an owned business TUN and existing M5 E2E paths.
+//! Complete member IP packets between an owned business TUN and existing authenticated end-to-end paths.
 mod flow;
 use crate::{Node, tun::Tun};
 use flow::ip_flow;
@@ -331,10 +331,10 @@ impl Bridge {
                 let routes = self
                     .routes
                     .as_mut()
-                    .ok_or(Error::Invalid("M8_OWNED_ROUTES_REQUIRED"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_OWNED_ROUTES_REQUIRED"))?;
                 routes.apply(&desired)?;
                 if routes.version() != Some(view.version) {
-                    return Err(Error::Invalid("M8_ROUTES_NOT_MATERIALIZED"));
+                    return Err(Error::Invalid("MANAGEMENT_ROUTES_NOT_MATERIALIZED"));
                 }
             }
             node.confirm_address_routes(view.version)?;
@@ -350,7 +350,7 @@ impl Bridge {
                 let pair = node_ips(*id);
                 for ip in [pair.0, pair.1] {
                     if addresses.insert(ip, *id).is_some_and(|old| old != *id) {
-                        return Err(Error::Invalid("M6_NODE_IP_CONFLICT"));
+                        return Err(Error::Invalid("SERVICE_NODE_IP_CONFLICT"));
                     }
                 }
             }

@@ -17,7 +17,7 @@ struct Temp(std::path::PathBuf);
 impl Temp {
     fn new() -> Self {
         let id = u64::from_be_bytes(mesh_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!("bee-m8-state-{}-{id:x}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bee-state-{}-{id:x}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -175,7 +175,7 @@ fn revocation_floor_survives_reopen_and_stale_candidate_is_rejected() {
             vec![grant],
             add_member([5; 32])
         ),
-        Err(Error::Invalid("M8_REVOKED_CAPABILITY"))
+        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
     ));
     // A candidate from before the revocation cannot drop the local floor.
     let generation = store.generation();
@@ -310,7 +310,7 @@ fn adjacent_generations_cannot_restore_an_older_signed_state() {
     std::fs::write(temp.path(), file).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("M8_STATE_CORRUPT"))
+        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
     ));
 }
 
@@ -320,19 +320,19 @@ fn context_binding_initialization_lock_and_permission_policy() {
     let root = Identity::generate().unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("M8_STATE_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
     ));
     assert!(matches!(
         Store::open(&temp.path(), NET, [0; 32], root.public(), EPOCH, true),
-        Err(Error::Invalid("BAD_M8_STATE_CONTEXT"))
+        Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"))
     ));
     assert!(matches!(
         Store::open(&temp.path(), NET, OWNER, [0; 32], EPOCH, true),
-        Err(Error::Invalid("BAD_M8_STATE_CONTEXT"))
+        Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"))
     ));
     assert!(matches!(
         Store::open(&temp.path(), NET, OWNER, root.public(), 0, true),
-        Err(Error::Invalid("BAD_M8_STATE_CONTEXT"))
+        Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"))
     ));
     let store = open(&temp, &root, true).unwrap();
     let metadata = std::fs::metadata(temp.path()).unwrap();
@@ -340,11 +340,11 @@ fn context_binding_initialization_lock_and_permission_policy() {
     assert_eq!(metadata.permissions().mode() & 0o077, 0);
     assert!(matches!(
         open(&temp, &root, true),
-        Err(Error::Invalid("M8_STATE_EXISTS"))
+        Err(Error::Invalid("MANAGEMENT_STATE_EXISTS"))
     ));
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("M8_STATE_LOCKED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_LOCKED"))
     ));
     drop(store);
     for (network, owner, governance, epoch) in [
@@ -355,7 +355,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     ] {
         assert!(matches!(
             Store::open(&temp.path(), network, owner, governance, epoch, false),
-            Err(Error::Invalid("M8_STATE_CONTEXT"))
+            Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"))
         ));
     }
     let link = temp.0.join("link");
@@ -364,7 +364,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("UNSAFE_M8_STATE"))
+        Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))
     ));
 }
 
@@ -386,16 +386,16 @@ fn generation_exhaustion_poisons_without_publishing() {
     store.generation = u64::MAX;
     assert!(matches!(
         store.commit(candidate),
-        Err(Error::Invalid("M8_STATE_GENERATION_EXHAUSTED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
     ));
     assert!(!store.is_healthy());
     assert!(matches!(
         store.state(),
-        Err(Error::Invalid("M8_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("M8_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
     ));
     drop(store);
     let store = open(&temp, &root, false).unwrap();
@@ -435,11 +435,11 @@ fn write_failure_poisons_and_never_publishes_the_candidate() {
     assert!(store.commit(second).is_err());
     assert!(matches!(
         store.state(),
-        Err(Error::Invalid("M8_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("M8_STATE_POISONED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_POISONED"))
     ));
     drop(store);
     let store = open(&temp, &root, false).unwrap();

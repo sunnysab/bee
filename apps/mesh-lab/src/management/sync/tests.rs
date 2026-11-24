@@ -79,7 +79,7 @@ fn receive_snapshot(
     for (_, bytes) in effects.outbound {
         let Packet { message, .. } = Packet::decode(&bytes)?;
         let Message::SnapshotFetch { id, index } = message else {
-            return Err(Error::Invalid("M8_UNEXPECTED_TEST_PACKET"));
+            return Err(Error::Invalid("MANAGEMENT_UNEXPECTED_TEST_PACKET"));
         };
         let start = index as usize * MAX_CHUNK;
         let end = (start + MAX_CHUNK).min(snapshot.len());
@@ -135,14 +135,14 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
     assert_eq!(candidate.head(), state.head());
     assert_eq!(
         candidate.diagnostics().last().unwrap().code,
-        "M8_AUTHOR_EQUIVOCATION"
+        "MANAGEMENT_AUTHOR_EQUIVOCATION"
     );
     let image = candidate.encode_store().unwrap();
     let restored = State::decode_store(&image, NET, root.public(), EPOCH).unwrap();
     let next = Op::signed(&root, claims(2), add_member([56; 32])).unwrap();
     assert!(matches!(
         restored.prepare(next, &root, NOW),
-        Err(Error::Invalid("M8_AUTHOR_ISOLATED"))
+        Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"))
     ));
 }
 
@@ -513,10 +513,10 @@ fn relayed_seals_verify_and_a_digest_claim_never_disables() {
         .unwrap();
     assert!(effects.candidate.is_none());
 
-    // IPAM is not enabled in M8-03, so a claim is refused instead of faked.
+    // IPAM is not enabled in this test, so a claim is refused instead of faked.
     let claim = packet(Message::Claim(vec![3; CLAIM_LEN]));
     assert!(matches!(
         sync.receive(PEER_B, &claim, &state, NOW, NOW, true),
-        Err(Error::Invalid("M8_IPAM_NOT_ENABLED"))
+        Err(Error::Invalid("IPAM_NOT_ENABLED"))
     ));
 }

@@ -157,7 +157,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     let current = state.compact(&root()).unwrap();
     assert!(matches!(
         state.install_snapshot(&old),
-        Err(Error::Invalid("M8_STALE_SNAPSHOT"))
+        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
     ));
     let mut peer = fresh();
     peer.install_snapshot(&current).unwrap();
@@ -186,7 +186,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     .unwrap();
     assert!(matches!(
         peer.prepare(op, &root(), NOW + 100),
-        Err(Error::Invalid("M8_REVOKED_CAPABILITY"))
+        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
     ));
     let mut bad = current;
     let end = bad.len() - 1;
@@ -238,12 +238,15 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
     let fork = Commit::signed(&root(), first.op, 1, [0; 32], NOW + 20).unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("M8_ROOT_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
     ));
     assert!(state.is_unavailable());
     let image = state.encode_store().unwrap();
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert!(restored.is_unavailable());
     assert!(restored.member(&[5; 32], NOW + 100).is_none());
-    assert_eq!(restored.diagnostics()[0].code, "M8_ROOT_EQUIVOCATION");
+    assert_eq!(
+        restored.diagnostics()[0].code,
+        "MANAGEMENT_ROOT_EQUIVOCATION"
+    );
 }

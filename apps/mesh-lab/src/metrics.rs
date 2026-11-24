@@ -1,4 +1,4 @@
-//! M7-00 per-path accounting types. These are passive snapshots: callers decide
+//! Per-path accounting types. These are passive snapshots: callers decide
 //! when a path is authorized and fill queue/time fields from their own state.
 use mesh_core::transport::TransportKind;
 

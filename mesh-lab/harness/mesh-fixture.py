@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Isolated-lab fixture smoke: two anonymous child netns, one veth pair, one UDP round trip.
 
-This proves the plumbing of the M3 isolation fixture only. It does not exercise
+This proves the plumbing of the isolation fixture only. It does not exercise
 the mesh protocol, the NAT axes, latency or throughput; those stay null until the
 parent wires the real matrix on top of a trusted fixture.
 

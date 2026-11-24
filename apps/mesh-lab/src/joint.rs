@@ -1,4 +1,4 @@
-//! M6-06C joint SDK/kernel fixture. Test-only; no production path reaches this module.
+//! Joint SDK/kernel fixture. Test-only; no production path reaches this module.
 //!
 //! Roles, in creation order:
 //! - `coordinator`: run by the outer harness under `unshare --user --map-root-user --net` with the
@@ -1994,8 +1994,8 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         json!({"status":"ACTOR_STAGE", "role":"actor", "pid":std::process::id(),
         "stage":"paths_ready_data_begin", "monotonic_ms":clock.elapsed_ms()})
     );
-    let inspector_packet = packet(family, b"m6-06c joint inspector data");
-    let relayed_packet = packet(family, b"m6-06c joint relayed data");
+    let inspector_packet = packet(family, b"joint inspector data");
+    let relayed_packet = packet(family, b"joint relayed data");
     require(
         inspector_packet.len() + relayed_packet.len() <= BUSINESS_LIMIT,
         "BUSINESS_LIMIT",

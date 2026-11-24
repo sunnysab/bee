@@ -326,7 +326,7 @@ impl Framed<crate::runtime::Io<TcpStream>> {
         if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
             return Err(error(
                 io::ErrorKind::PermissionDenied,
-                "M6_GUEST_REAL_NETWORK_PERMIT_REQUIRED",
+                "SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED",
             ));
         }
         socket.set_nonblocking(true)?;

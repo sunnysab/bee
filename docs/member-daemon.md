@@ -8,7 +8,7 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 
 1. 删除 `duration_seconds`；常驻配置禁止出现该字段。
 2. 增加 `control_socket`，使用当前用户拥有的可信 0700 目录中的绝对路径，例如 `/absolute/device/control/member.sock`。父目录必须已存在，采用无符号链接的规范路径。
-3. 首次创建状态才用 `initialize: true`，恢复必须用 `false`，不得重建缺失状态来绕过恢复检查。受管网络仍需原 M8 授权、ACL 和地址分配。
+3. 首次创建状态才用 `initialize: true`，恢复必须用 `false`，不得重建缺失状态来绕过恢复检查。受管网络仍需既有的治理授权、ACL 和地址分配。
 
 ```bash
 set -euo pipefail
@@ -25,9 +25,9 @@ target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"confi
 target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"stop"}'
 ```
 
-`config_status` 要求已启用 M8。原签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，调用方应检查 `event`，不能只根据 CLI 退出码判断命令成功。
+`config_status` 要求该成员已启用治理管理面。签名治理、Service、Guest 与 Exposure 命令沿用同一分派和授权检查；控制通道不会把本地同用户身份转换成远端成员权限。一次调用只提交一条 JSON，结果中的 `command_error` 表示命令执行被拒绝，调用方应检查 `event`，不能只根据 CLI 退出码判断命令成功。
 
-Native 入口为 `mesh-lab member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
+带原生网络许可的入口为 `mesh-lab member-daemon-native CONFIG PERMIT`，配置 `scope` 必须为 `native`。它只消费既有明确指定的许可，不延长许可；许可到期或关闭后清理并非零退出。没有长期原生网络许可，也没有解除公网限制。
 
 ## 控制权限与结果
 
@@ -41,13 +41,13 @@ Socket 为 0600，服务端和客户端均检查实际 Unix peer uid；只允许
 
 `stop`、SIGINT、SIGTERM 均先停止接纳，再清理 Guest、Exposure、TCP transport、代理任务和持久化 worker。`stop` 仅在收尾成功后回复 `stopped`，错误使进程非零退出。停止回复交付之后若控制连接任务异常，进程仍非零退出，已发出的结果无法撤回。慢磁盘操作依赖内核返回，5 秒客户端期限不保证停止已经失败或完成。
 
-SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出并核对该路径确属本实例后，由操作方删除残留；程序拒绝猜测和自动删除。状态文件按[运维说明](operations.md)恢复，不删除或回退序号和授权 floor。
+SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出并核对该路径确属本实例后，由操作方删除残留；程序拒绝猜测和自动删除。状态文件按[运行、持久状态与恢复](operations.md)处理，不删除或回退序号和授权 floor。
 
-原 `member` 和 `member-native` 继续使用 stdin、1～900 秒期限，且拒绝 `control_socket`。
+另外的 `member`、`member-native` 入口仍使用 stdin、1～900 秒期限，并拒绝 `control_socket`。
 
 ## 宿主 TUN 入口
 
-`member-host HOST_CONFIG` 建普通宿主 TUN，`member-host-native HOST_CONFIG PERMIT` 在既有 Native 许可下做同样的事。入口需要完整的两份配置：宿主配置（管理员持有，0600）和它指向的成员配置。
+`member-host HOST_CONFIG` 建普通宿主 TUN，`member-host-native HOST_CONFIG PERMIT` 在既有原生网络许可下做同样的事。入口需要完整的两份配置：宿主配置（管理员持有，0600）和它指向的成员配置。
 
 宿主进程必须以 root（euid 0）启动，因为独占创建 TUN、在宿主命名空间添加地址和宿主路由都需要该特权；随后它把实际协议子进程降权到配置指定的 `runtime_uid`／`runtime_gid`。非 root 启动在任何 TUN 创建前就被拒绝。
 
@@ -56,9 +56,9 @@ SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出�
 ```bash
 set -euo pipefail
 cargo build -p mesh-lab --locked
-# 无 Native 许可：成员配置 scope 为 isolated 或 loopback
+# 无原生网络许可：成员配置 scope 为 isolated 或 loopback
 sudo target/debug/mesh-lab member-host /absolute/device/host.json
-# 有 Native 许可：成员配置 scope 必须为 native
+# 有原生网络许可：成员配置 scope 必须为 native
 sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolute/device/permit
 ```
 
@@ -83,7 +83,7 @@ sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolu
 }
 ```
 
-`identity_file`、`ticket_file`、`state_dir`、`control_socket` 必须是绝对路径；`roots`、`bind` 非空，`bootstraps` 可为空数组；首次创建状态用 `initialize: true`，恢复用 `false`。成员配置不允许出现 `duration_seconds`、`business_pid`、`business_inode` 或 `guest_bind`，后者由入口自己创建和管理。使用 native 许可时把 `scope` 改成 `"native"`，其余字段不变。
+`identity_file`、`ticket_file`、`state_dir`、`control_socket` 必须是绝对路径；`roots`、`bind` 非空，`bootstraps` 可为空数组；首次创建状态用 `initialize: true`，恢复用 `false`。成员配置不允许出现 `duration_seconds`、`business_pid`、`business_inode` 或 `guest_bind`，后者由入口自己创建和管理。使用原生网络许可时把 `scope` 改成 `"native"`，其余字段不变。
 
 宿主配置与成员配置分离：
 
@@ -106,7 +106,7 @@ sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolu
 
 ## IP 桥接范围
 
-正式成员的 TCP 继续接受原 Service 权限检查。UDP 与 ICMP 按节点 L3 权限授权，受管网络仍检查成员、节点 ACL、地址归属和有效租约；没有 UDP 端口级 ACL，TCP Service 端口规则不限制同数字的 UDP 端口。往返通信需要双向节点 ACL。Guest 与 Exposure 的范围不变。
+正式成员的 TCP 继续接受 Service 权限检查。UDP 与 ICMP 按节点 L3 权限授权，受管网络仍检查成员、节点 ACL、地址归属和有效租约；没有 UDP 端口级 ACL，TCP Service 端口规则不限制同数字的 UDP 端口。往返通信需要双向节点 ACL。Guest 与 Exposure 的范围不变。
 
 MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头；IPv6 仅接受直接 TCP、UDP 或 ICMPv6，不遍历扩展头。ICMP 接受 echo、destination unreachable、time exceeded、parameter problem，以及 IPv6 packet too big。不接收 redirect、邻居发现或路由器公告。该范围还不能视作任意 IP 协议透传。
 
@@ -120,7 +120,7 @@ cargo build -p mesh-lab --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/mesh-lab
 ```
 
-脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行新 Native 实验，不修改宿主网络，不代替三网络或通用 IP 验收。不同 uid 的实际连接拒绝与 Native 许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
+脚本创建全新测试身份和自有 namespace，仅在这些 namespace 中设置地址与路由；验证实际认证路径、64 KiB TCP、双栈 1024B UDP 原样往返与 ping、持久化回复、并发 CLI、活动代理停止、受管成员查询、启动失败清理、三种正常停止、重启和 SIGKILL 残留负例。持久请求与停止并发时，分别记录回复交付和最终落盘，不从结果未知推断已经接纳或提交。它不执行原生网络实验，不修改宿主网络，不代替跨网络或通用 IP 验证。不同 uid 的实际连接拒绝与原生网络许可退休尚需相应执行环境；同 uid 的恶意进程不属于此控制通道的隔离边界。
 
 宿主 TUN 入口另有自有命名空间检查，只在该脚本创建并回收的 mount/pid/net namespace 内配置 veth、地址和 TUN，不修改宿主路由或防火墙。`--run` 需要 root 以及 `unshare`、`nsenter`、`setpriv`、`mount`、`ip`、`ping`；`--self-test` 只用 mock 和临时目录，不需要 root。
 
@@ -131,4 +131,4 @@ sudo python3 -B scripts/member-host-check.py --run \
   --binary target/debug/mesh-lab --binary-sha256 "$(sha256sum target/debug/mesh-lab | cut -d' ' -f1)"
 ```
 
-不带 `--run` 时脚本不执行任何动作，`--self-test` 只跑钩子断言。`--run` 要求初始 user namespace 的 root 身份，校验二进制摘要后在自有命名空间内验证宿主配置拒绝、TUN 独占创建、协议子进程降权、双栈 TCP／UDP 与 ping、`stop`／SIGINT／SIGTERM 收尾及 SIGKILL 后的 TUN 回收，并保留残留 socket 作为异常结果。环境禁止非特权 ICMP 时，ping 用例记为 `blocked` 而不调整 sysctl，整轮状态为 PARTIAL。PASS 只表示自有命名空间内的权限与清理结果，不表示宿主或 Native 验收。
+不带 `--run` 时脚本不执行任何动作，`--self-test` 只跑钩子断言。`--run` 要求初始 user namespace 的 root 身份，校验二进制摘要后在自有命名空间内验证宿主配置拒绝、TUN 独占创建、协议子进程降权、双栈 TCP／UDP 与 ping、`stop`／SIGINT／SIGTERM 收尾及 SIGKILL 后的 TUN 回收，并保留残留 socket 作为异常结果。环境禁止非特权 ICMP 时，ping 用例记为 `blocked` 而不调整 sysctl，整轮状态为 PARTIAL。PASS 只表示自有命名空间内的权限与清理结果，不表示宿主或原生网络验收。

@@ -75,11 +75,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         let mut context = GuestVerifier::new(&mut p.guests, &e.members, &mut p.policy).authorize(
             grant,
@@ -104,7 +104,7 @@ impl Node {
     ) -> Result<Initial> {
         self.check_member_lease(self.id(), now, true)?;
         if self.service_plane.is_none() {
-            return Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"));
+            return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
         }
         self.admission.packet(peer.ip(), now, &self.limits)?;
         self.stats.unverified_input_bytes = self

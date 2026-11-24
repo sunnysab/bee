@@ -358,7 +358,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if !(1..=900).contains(&duration) {
         return Err(bad());
     }
-    let mut tun = Tun::open_in_owned_namespace(pid, inode, "m6guest0")?;
+    let mut tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
     let values = cfg
         .get("capabilities")
         .and_then(Value::as_array)
@@ -432,7 +432,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             if matches!(endpoint.port(), 0 | 47818)
                 || (permit_path.is_none() && !endpoint.ip().is_loopback())
             {
-                return Err(Error::Invalid("M6_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
+                return Err(Error::Invalid("SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
             }
             #[cfg(target_os = "linux")]
             let connecting_permit = permit.clone();
@@ -562,7 +562,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         }
     }
     emit(
-        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"m6guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"public_deployment_allowed":false}),
+        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"public_deployment_allowed":false}),
     )?;
     let mut input = commands();
     let mut queued_command = None;

@@ -1,4 +1,4 @@
-//! Owned-namespace address and route convergence for the M8 overlay TUN.
+//! Owned-namespace address and route convergence for the management overlay TUN.
 //!
 //! Every mutation is one `ip` invocation run on a fresh thread inside the exact sibling network
 //! namespace that [`crate::tun::in_owned_namespace`] re-verifies, so a recycled pid, a stale inode

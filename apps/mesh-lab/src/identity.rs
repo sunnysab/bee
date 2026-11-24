@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn creation_is_explicit_and_reopening_keeps_identity_without_unsafe_file_fallbacks() {
         let dir = std::env::temp_dir().join(format!(
-            "bee-m5-identity-{}-{:x}",
+            "bee-identity-{}-{:x}",
             std::process::id(),
             u64::from_be_bytes(mesh_core::random().unwrap())
         ));

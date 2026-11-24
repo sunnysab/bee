@@ -126,7 +126,7 @@ impl Installer {
         }
     }
 
-    /// Opt-in M5 policy; legacy M4 tombstones and wire/state transitions remain unchanged.
+    /// Opt-in extended retirement policy; existing tombstones and wire/state transitions remain unchanged.
     pub fn enable_churn_policy(&mut self, source_limit: usize) -> Result<()> {
         if !self.paths.is_empty()
             || self.churn.is_some()

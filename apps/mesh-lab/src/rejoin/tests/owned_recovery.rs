@@ -26,7 +26,7 @@ const METADATA_LIMIT: usize = 64 * 1024;
 const CASES: [Case; 4] = [
     Case::StaleS0,
     Case::MissingIpam,
-    Case::CorruptM8,
+    Case::CorruptManagement,
     Case::Mixed,
 ];
 
@@ -42,7 +42,7 @@ fn invalid() -> io::Error {
 enum Case {
     StaleS0,
     MissingIpam,
-    CorruptM8,
+    CorruptManagement,
     Mixed,
 }
 impl Case {
@@ -50,7 +50,7 @@ impl Case {
         match self {
             Self::StaleS0 => "stale_s0",
             Self::MissingIpam => "missing_ipam",
-            Self::CorruptM8 => "corrupt_m8",
+            Self::CorruptManagement => "corrupt_management",
             Self::Mixed => "mixed",
         }
     }
@@ -58,7 +58,7 @@ impl Case {
         match self {
             Self::StaleS0 => "stale",
             Self::MissingIpam => "missing_ipam",
-            Self::CorruptM8 => "corrupt_m8",
+            Self::CorruptManagement => "corrupt_management",
             Self::Mixed => "mixed_manifest_rejected",
         }
     }
@@ -1078,7 +1078,7 @@ fn verify_new(
     assert_eq!(count, 0);
     assert!(matches!(
         publication,
-        Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
     ));
     assert!(candidates.is_empty());
     let resources = resources.ok_or_else(invalid)?;
@@ -1113,11 +1113,11 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
             assert_ne!(head, facts.s1_head);
             Some(head)
         }
-        Case::MissingIpam | Case::CorruptM8 => {
+        Case::MissingIpam | Case::CorruptManagement => {
             let expected = if case == Case::MissingIpam {
-                "M8_IPAM_STATE_REQUIRED"
+                "IPAM_STATE_REQUIRED"
             } else {
-                "M8_STATE_CORRUPT"
+                "MANAGEMENT_STATE_CORRUPT"
             };
             let outcome = load_at(
                 existing_context_published(&context, &old, context.old_node),
@@ -1152,8 +1152,8 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     clock.wall()?;
     job.check()?;
     let observed_error = match case {
-        Case::MissingIpam => Some("M8_IPAM_STATE_REQUIRED"),
-        Case::CorruptM8 => Some("M8_STATE_CORRUPT"),
+        Case::MissingIpam => Some("IPAM_STATE_REQUIRED"),
+        Case::CorruptManagement => Some("MANAGEMENT_STATE_CORRUPT"),
         _ => None,
     };
     event(

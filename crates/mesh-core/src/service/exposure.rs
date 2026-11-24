@@ -1,4 +1,4 @@
-//! Pure ExposureLease body codec (ADR M6, sections 3a, 5 and 7).
+//! Pure ExposureLease body codec.
 //!
 //! Structural validity grants no permission: callers still check signatures, current
 //! membership, policy heads, lease lifetime, local configuration and bind permits.
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn pinned_exposure_round_trip() {
-        let line = include_str!("../../tests/data/m6-objects.txt")
+        let line = include_str!("../../tests/data/service-objects.txt")
             .lines()
             .find(|line| line.starts_with("exposure "))
             .unwrap();

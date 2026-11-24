@@ -212,7 +212,7 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
         assert_eq!(DropReason::classify(code), DropReason::Other);
     }
     assert_eq!(
-        DropReason::classify("M8_QUEUED_ACCESS_REJECTED"),
+        DropReason::classify("MANAGEMENT_QUEUED_ACCESS_REJECTED"),
         DropReason::Unauthorized
     );
 }

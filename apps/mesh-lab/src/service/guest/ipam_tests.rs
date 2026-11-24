@@ -32,7 +32,7 @@ const NET: [u8; 32] = [0x5a; 32];
 const WALL: u64 = 1_700_000_000;
 
 fn fixture(name: &str) -> Record {
-    let line = include_str!("../../../../../crates/mesh-core/tests/data/m6-objects.txt")
+    let line = include_str!("../../../../../crates/mesh-core/tests/data/service-objects.txt")
         .lines()
         .find(|line| line.starts_with(&format!("{name} ")))
         .unwrap();
@@ -82,11 +82,17 @@ fn seal(state: &mut management::State, root: &Identity, sequence: &mut u64, acti
 }
 
 #[test]
-#[ignore = "requires scripts/m8-owned.py inside an owned user/network namespace"]
+#[ignore = "requires scripts/owned-netns-test.py inside an owned user/network namespace"]
 fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
-    assert_eq!(std::env::var("M8_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("M8_BUSINESS_PID").unwrap().parse().unwrap();
-    let inode = std::env::var("M8_BUSINESS_INODE").unwrap().parse().unwrap();
+    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+        .unwrap()
+        .parse()
+        .unwrap();
     let owner = owner();
     let root = Identity::generate().unwrap();
     let member_root = Identity::generate().unwrap();
@@ -258,24 +264,26 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
             .member(&node_id(&grant.guest_public), WALL)
             .is_none()
     );
-    let _tun = tun::Tun::open_in_owned_namespace(pid, inode, "m6guest0").unwrap();
+    let _tun = tun::Tun::open_in_owned_namespace(pid, inode, "bee-guest0").unwrap();
     let mut first_network = Some(Network::open(pid, inode, mappings[0], Endpoint::Guest).unwrap());
     let _second_network = Network::open(pid, inode, mappings[1], Endpoint::Guest).unwrap();
     let inspect = || {
         tun::in_owned_namespace(pid, inode, move || {
             let output = Command::new("timeout")
-                .args(["5s", "ip", "-j", "address", "show", "dev", "m6guest0"])
+                .args(["5s", "ip", "-j", "address", "show", "dev", "bee-guest0"])
                 .output()?;
             if !output.status.success() {
-                return Err(mesh_core::Error::Invalid("M8_GUEST_KERNEL_INSPECTION"));
+                return Err(mesh_core::Error::Invalid(
+                    "MANAGEMENT_GUEST_KERNEL_INSPECTION",
+                ));
             }
             serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .map_err(|_| mesh_core::Error::Invalid("M8_GUEST_KERNEL_JSON"))
+                .map_err(|_| mesh_core::Error::Invalid("MANAGEMENT_GUEST_KERNEL_JSON"))
         })
         .unwrap()
     };
     let before = inspect();
-    println!("M8_GUEST_KERNEL_BOTH:{before}");
+    println!("MANAGEMENT_GUEST_KERNEL_BOTH:{before}");
     let locals: Vec<IpAddr> = before[0]["addr_info"]
         .as_array()
         .unwrap()
@@ -298,7 +306,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
     );
     drop(first_network.take());
     let after = inspect();
-    println!("M8_GUEST_KERNEL_FIRST_RETIRED:{after}");
+    println!("MANAGEMENT_GUEST_KERNEL_FIRST_RETIRED:{after}");
     let locals: Vec<IpAddr> = after[0]["addr_info"]
         .as_array()
         .unwrap()

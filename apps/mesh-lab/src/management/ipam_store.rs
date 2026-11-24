@@ -1,4 +1,4 @@
-//! Bounded durable M8 IPAM pool image (`m8.ipam`): two fixed 1 MiB slots, one complete
+//! Bounded durable IPAM pool image (`m8.ipam`): two fixed 1 MiB slots, one complete
 //! `M8P1` image each, committed as an older-slot transaction.
 //!
 //! This layer only guarantees byte integrity, file context binding and durability. It
@@ -58,10 +58,10 @@ fn encode_prefix(context: &Context) -> [u8; PREFIX] {
 
 fn check_image(image: &[u8]) -> Result<()> {
     if image.is_empty() {
-        return Err(Error::Invalid("M8_IPAM_IMAGE_EMPTY"));
+        return Err(Error::Invalid("IPAM_IMAGE_EMPTY"));
     }
     if image.len() > MAX_IMAGE {
-        return Err(Error::Invalid("M8_IPAM_IMAGE_TOO_LARGE"));
+        return Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"));
     }
     Ok(())
 }
@@ -90,7 +90,7 @@ fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<V
 
 /// Structural checks only; any failure is a rejected slot, never an older fallback.
 fn decode_slot(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, Vec<u8>)> {
-    let corrupt = || Error::Invalid("M8_IPAM_CORRUPT");
+    let corrupt = || Error::Invalid("IPAM_CORRUPT");
     if bytes.len() != SLOT {
         return Err(corrupt());
     }
@@ -123,7 +123,7 @@ fn read_slot(
 impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file
     /// and seeds generation 1 and 2 with the same `initial_image`; otherwise a missing
-    /// file is `M8_IPAM_STATE_REQUIRED` and an existing one must verify completely.
+    /// file is `IPAM_STATE_REQUIRED` and an existing one must verify completely.
     pub(crate) fn open(
         path: &Path,
         context: Context,
@@ -135,7 +135,7 @@ impl Store {
             || context.root == [0; 32]
             || context.epoch == 0
         {
-            return Err(Error::Invalid("BAD_M8_IPAM_CONTEXT"));
+            return Err(Error::Invalid("BAD_IPAM_CONTEXT"));
         }
         let prefix = encode_prefix(&context);
         if initialize {
@@ -155,7 +155,7 @@ impl Store {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Invalid("M8_IPAM_EXISTS"));
+                    return Err(Error::Invalid("IPAM_EXISTS"));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -163,13 +163,12 @@ impl Store {
             match options().open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("M8_IPAM_STATE_REQUIRED"));
+                    return Err(Error::Invalid("IPAM_STATE_REQUIRED"));
                 }
                 Err(error) => return Err(error.into()),
             }
         };
-        file.try_lock()
-            .map_err(|_| Error::Invalid("M8_IPAM_LOCKED"))?;
+        file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
         let uid = unsafe { libc::geteuid() };
@@ -177,7 +176,7 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_M8_IPAM"));
+            return Err(Error::Invalid("UNSAFE_IPAM"));
         }
         if initialize {
             let older = encode_slot(&prefix, 1, initial_image)?;
@@ -194,13 +193,13 @@ impl Store {
             .sync_all()?;
         }
         if file.metadata()?.len() != LENGTH as u64 {
-            return Err(Error::Invalid("M8_IPAM_CORRUPT"));
+            return Err(Error::Invalid("IPAM_CORRUPT"));
         }
         let mut stored = [0; PREFIX];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
         if stored != prefix {
-            return Err(Error::Invalid("M8_IPAM_CONTEXT"));
+            return Err(Error::Invalid("IPAM_CONTEXT"));
         }
         let mut buffer = vec![0; SLOT];
         let first = read_slot(&mut file, &prefix, 0, &mut buffer)?;
@@ -212,7 +211,7 @@ impl Store {
         };
         // Both slots stay verified and exactly one generation apart, always.
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("M8_IPAM_CORRUPT"));
+            return Err(Error::Invalid("IPAM_CORRUPT"));
         }
         let generation = newer.0;
         Ok(Self {
@@ -228,7 +227,7 @@ impl Store {
     /// longer known to match the file.
     pub(crate) fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("M8_IPAM_POISONED"));
+            return Err(Error::Invalid("IPAM_POISONED"));
         }
         Ok(())
     }
@@ -261,7 +260,7 @@ impl Store {
             Some(generation) => generation,
             None => {
                 self.poisoned = true;
-                return Err(Error::Invalid("M8_IPAM_GENERATION_EXHAUSTED"));
+                return Err(Error::Invalid("IPAM_GENERATION_EXHAUSTED"));
             }
         };
         // Encoding rejects an empty or oversized image before any byte reaches disk.

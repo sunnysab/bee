@@ -1,4 +1,4 @@
-//! Non-blocking Linux TUN handle for the M4 overlay lab.
+//! Non-blocking Linux TUN handle for the isolated overlay.
 //!
 //! One real `IFF_TUN | IFF_NO_PI` device with MTU 1280 and no persistence: `TUNSETPERSIST` is
 //! never called, so closing the `File` destroys the device. This module never configures

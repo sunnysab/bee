@@ -196,7 +196,7 @@ def start_environment(fixture, holders, started, traces):
 def source_hashes():
     paths = [Path(__file__), HERE / 'failover-witness.py', HERE / 'relay-witness.py', HERE / 'mesh-hidden-fixture.py',
              HERE / 'mesh-fixture.py', HERE / 'mesh-nat-fixture.py', HERE / 'usernat.py',
-             ROOT / 'apps/mesh-lab/src/failover.rs']
+             ROOT / 'apps/mesh-lab/examples/network-fixture/failover.rs']
     return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in paths}
 
 

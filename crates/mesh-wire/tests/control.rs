@@ -1233,7 +1233,7 @@ fn authenticated_context_extensions_are_required_and_strict() {
 }
 
 #[test]
-fn m4_capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
+fn capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
     let ready = Payload::SessionReady {
         id: [1; 16],
         epoch: [2; 16],
@@ -1265,7 +1265,7 @@ fn m4_capability_and_budget_tlvs_are_signed_payload_facts_not_fixed_fields() {
 }
 
 #[test]
-fn m4_tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
+fn tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
     let ready = Payload::SessionReady {
         id: [1; 16],
         epoch: [2; 16],
@@ -1305,7 +1305,7 @@ fn m4_tlvs_reject_duplicate_wrong_placement_and_truncated_capability() {
 }
 
 #[test]
-fn m5_record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
+fn record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
     let p = Payload::Autonomy {
         record: b"M5R1".to_vec(),
     };
@@ -1337,7 +1337,7 @@ fn m5_record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
 }
 
 #[test]
-fn m5_membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
+fn membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
     let payload = Payload::Signal {
         mode: SessionMode::NeighborAuth,
         id: [1; 16],

@@ -298,8 +298,7 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             let id = u64::from_be_bytes(mesh_core::random().unwrap());
-            let p =
-                std::env::temp_dir().join(format!("bee-m5-journal-{}-{id:x}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("bee-journal-{}-{id:x}", std::process::id()));
             std::fs::create_dir(&p).unwrap();
             Self(p)
         }

@@ -1,4 +1,4 @@
-//! The mapping gate against a real M8 plane: root-signed policies, the real persist worker, real
+//! The mapping gate against a real management plane: root-signed policies, the real persist worker, real
 //! loopback UDP and the backend's own client. No `ManagementView` is built by hand here, so every
 //! verdict comes from a root-confirmed commit.
 //!
@@ -87,7 +87,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     for (i, node) in lab.nodes.iter_mut().enumerate() {
         node.enable_management(
             Config {
-                state_file: lab.dir.join(format!("m8-mapping-{i}.state")),
+                state_file: lab.dir.join(format!("management-mapping-{i}.state")),
                 governance_public: public,
                 epoch: 1,
                 realm: [1; 16],
@@ -301,7 +301,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     for (index, node) in lab.nodes.iter_mut().enumerate() {
         node.enable_management(
             Config {
-                state_file: lab.dir.join(format!("m8-dht-{index}.state")),
+                state_file: lab.dir.join(format!("management-dht-{index}.state")),
                 governance_public: public,
                 epoch: 1,
                 realm: [1; 16],
@@ -422,7 +422,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         .expect("announce B's real mesh tuple");
     publisher.close().expect("publisher closes");
 
-    // Local announcement opt-ins are deliberately on. The committed M8 Lookup mode is therefore
+    // Local announcement opt-ins are deliberately on. The committed management Lookup mode is therefore
     // the only announcement restriction, while lookups remain authorized.
     lab.nodes[0]
         .enable_discovery(

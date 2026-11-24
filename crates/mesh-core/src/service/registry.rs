@@ -1,12 +1,12 @@
-//! Bounded ServiceDefinition/ServiceInstance bodies and the pure M6 Registry state
-//! (ADR M6, section 4).
+//! Bounded ServiceDefinition/ServiceInstance bodies and the pure Service Registry state
+//! machine.
 //!
 //! What this module is: exact body codecs, deterministic ServiceID/VIP derivation, and
 //! bounded accepted-fact state with per-key sequence floors, same-sequence conflicts,
 //! revocations and snapshot/restore of public facts.
 //!
 //! What this module is not: it does not probe backends, pick by health or load, bind
-//! VIPs, touch TCP, Gossip, the filesystem, ACLs or M6 store durability. A candidate
+//! VIPs, touch TCP, Gossip, the filesystem, ACLs or service store durability. A candidate
 //! list is not a health verdict and grants no business permission; the caller must
 //! still check Policy/Path and the live connection. `decode_body` validates bytes only,
 //! never membership, ownership or authority.

@@ -1,4 +1,4 @@
-//! Bounded single-chain anti-entropy for M8 governance state.
+//! Bounded single-chain anti-entropy for governance state.
 //!
 //! Nothing here writes a file, sends a datagram or sleeps: every clock value is passed in
 //! by the host. The host persists a returned candidate before publishing it and only then
@@ -124,20 +124,20 @@ impl Message {
             Self::Ack { head } => point(&mut out, *head)?,
             Self::Checkpoint(bytes) => {
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(Error::Invalid("M8_BAD_CHECKPOINT_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_LENGTH"));
                 }
                 blob(&mut out, bytes, CHECKPOINT_LEN)?;
             }
             Self::Claim(bytes) => {
                 if bytes.len() != CLAIM_LEN {
-                    return Err(Error::Invalid("M8_BAD_CLAIM_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
                 }
                 blob(&mut out, bytes, CLAIM_LEN)?;
             }
             Self::Proposal(op) => blob(&mut out, &op.encode()?, MAX_OP)?,
             Self::SnapshotManifest { id, length } => {
                 if *length < 154 || *length as usize > MAX_SNAPSHOT {
-                    return Err(Error::Invalid("M8_BAD_SNAPSHOT_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
                 }
                 out.extend(*id);
                 out.extend(length.to_be_bytes());
@@ -148,12 +148,12 @@ impl Message {
             }
             Self::SnapshotChunk { id, index, bytes } => {
                 if bytes.len() > MAX_CHUNK {
-                    return Err(Error::Invalid("M8_BAD_CHUNK_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CHUNK_LENGTH"));
                 }
                 out.extend(*id);
                 out.extend(index.to_be_bytes());
-                let length =
-                    u16::try_from(bytes.len()).map_err(|_| Error::Invalid("M8_BAD_LENGTH"))?;
+                let length = u16::try_from(bytes.len())
+                    .map_err(|_| Error::Invalid("MANAGEMENT_BAD_LENGTH"))?;
                 out.extend(length.to_be_bytes());
                 out.extend(bytes.iter().copied());
             }
@@ -188,14 +188,14 @@ impl Message {
             6 => {
                 let bytes = r.bytes(CHECKPOINT_LEN)?;
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(Error::Invalid("M8_BAD_CHECKPOINT_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_LENGTH"));
                 }
                 Self::Checkpoint(bytes.to_vec())
             }
             7 => {
                 let bytes = r.bytes(CLAIM_LEN)?;
                 if bytes.len() != CLAIM_LEN {
-                    return Err(Error::Invalid("M8_BAD_CLAIM_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
                 }
                 Self::Claim(bytes.to_vec())
             }
@@ -204,7 +204,7 @@ impl Message {
                 let id = r.array()?;
                 let length = r.u32()?;
                 if length < 154 || length as usize > MAX_SNAPSHOT {
-                    return Err(Error::Invalid("M8_BAD_SNAPSHOT_LENGTH"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
                 }
                 Self::SnapshotManifest { id, length }
             }
@@ -222,7 +222,7 @@ impl Message {
                     bytes: bytes.to_vec(),
                 }
             }
-            _ => return Err(Error::Invalid("M8_BAD_MESSAGE_TYPE")),
+            _ => return Err(Error::Invalid("MANAGEMENT_BAD_MESSAGE_TYPE")),
         })
     }
 }
@@ -231,13 +231,13 @@ impl Packet {
     /// Length and value gates run before any body allocation.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.epoch == 0 {
-            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
         }
         if self.round == 0 {
-            return Err(Error::Invalid("M8_ZERO_ROUND"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_ROUND"));
         }
         let body = self.message.encode()?;
         let mut out = Vec::with_capacity(HEADER + body.len());
@@ -248,34 +248,34 @@ impl Packet {
         out.extend(self.round.to_be_bytes());
         out.extend(body);
         if out.len() > MAX_MESSAGE {
-            return Err(Error::Invalid("M8_MESSAGE_TOO_LONG"));
+            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TOO_LONG"));
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER {
-            return Err(Error::Invalid("M8_MESSAGE_TRUNCATED"));
+            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TRUNCATED"));
         }
         if bytes.len() > MAX_MESSAGE {
-            return Err(Error::Invalid("M8_MESSAGE_TOO_LONG"));
+            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TOO_LONG"));
         }
         let mut r = Reader(bytes);
         let tag = r.array::<1>()?[0];
         if r.u16()? != SCHEMA {
-            return Err(Error::Invalid("M8_BAD_SCHEMA"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_SCHEMA"));
         }
         let network: NetworkId = r.array()?;
         if network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         let epoch = r.u64()?;
         if epoch == 0 {
-            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
         }
         let round = r.u64()?;
         if round == 0 {
-            return Err(Error::Invalid("M8_ZERO_ROUND"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_ROUND"));
         }
         let message = Message::decode(tag, &mut r)?;
         r.done()?;
@@ -290,7 +290,7 @@ impl Packet {
 
 fn point(out: &mut Vec<u8>, value: (u64, CommitId)) -> Result<()> {
     if (value.0 == 0) != (value.1 == [0; 32]) {
-        return Err(Error::Invalid("M8_BAD_HEAD"));
+        return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
     }
     out.extend(value.0.to_be_bytes());
     out.extend(value.1);
@@ -299,9 +299,9 @@ fn point(out: &mut Vec<u8>, value: (u64, CommitId)) -> Result<()> {
 
 fn blob(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<()> {
     if bytes.len() > max {
-        return Err(Error::Invalid("M8_BAD_LENGTH"));
+        return Err(Error::Invalid("MANAGEMENT_BAD_LENGTH"));
     }
-    let length = u16::try_from(bytes.len()).map_err(|_| Error::Invalid("M8_BAD_LENGTH"))?;
+    let length = u16::try_from(bytes.len()).map_err(|_| Error::Invalid("MANAGEMENT_BAD_LENGTH"))?;
     out.extend(length.to_be_bytes());
     out.extend(bytes.iter().copied());
     Ok(())
@@ -309,7 +309,7 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<()> {
 
 fn bounded_range(start: u64, count: u8) -> Result<()> {
     if start == 0 || !(1..=MAX_RECORDS as u8).contains(&count) {
-        return Err(Error::Invalid("M8_BAD_RANGE"));
+        return Err(Error::Invalid("MANAGEMENT_BAD_RANGE"));
     }
     Ok(())
 }
@@ -326,7 +326,7 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(Error::Invalid("M8_MESSAGE_TRUNCATED"));
+            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TRUNCATED"));
         }
         let (head, tail) = self.0.split_at(n);
         self.0 = tail;
@@ -347,7 +347,7 @@ impl<'a> Reader<'a> {
     fn point(&mut self) -> Result<(u64, CommitId)> {
         let point = (self.u64()?, self.array()?);
         if (point.0 == 0) != (point.1 == [0; 32]) {
-            return Err(Error::Invalid("M8_BAD_HEAD"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
         }
         Ok(point)
     }
@@ -355,7 +355,7 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self, max: usize) -> Result<&'a [u8]> {
         let length = usize::from(self.u16()?);
         if length > max {
-            return Err(Error::Invalid("M8_BAD_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_LENGTH"));
         }
         self.take(length)
     }
@@ -363,7 +363,7 @@ impl<'a> Reader<'a> {
         if self.0.is_empty() {
             Ok(())
         } else {
-            Err(Error::Invalid("M8_TRAILING_BYTES"))
+            Err(Error::Invalid("MANAGEMENT_TRAILING_BYTES"))
         }
     }
 }
@@ -408,10 +408,10 @@ pub struct Sync {
 impl Sync {
     pub fn new(network: NetworkId, epoch: u64) -> Result<Self> {
         if network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if epoch == 0 {
-            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
         }
         Ok(Self {
             network,
@@ -457,10 +457,10 @@ impl Sync {
     ) -> Result<Effects> {
         let packet = Packet::decode(packet)?;
         if packet.network != self.network {
-            return Err(Error::Invalid("M8_BAD_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
         }
         if packet.epoch != self.epoch {
-            return Err(Error::Invalid("M8_BAD_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"));
         }
         match packet.message {
             Message::Hello { base, head, digest } => {
@@ -532,7 +532,7 @@ impl Sync {
                 }
                 Ok(Effects::default())
             }
-            Message::Claim(_) => Err(Error::Invalid("M8_IPAM_NOT_ENABLED")),
+            Message::Claim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
             Message::Proposal(op) => {
                 op.verify(self.network, self.epoch, wall)?;
                 Ok(Effects {
@@ -699,7 +699,7 @@ impl Sync {
                     candidate: Some(probe),
                     ..Default::default()
                 }),
-                Err(_) => Err(Error::Invalid("M8_BAD_RECORD")),
+                Err(_) => Err(Error::Invalid("MANAGEMENT_BAD_RECORD")),
             };
         }
         if let Some(known) = self.waiting.get(&seq) {
@@ -807,7 +807,7 @@ impl Sync {
                     self.remove(sequence);
                     return Ok(Some(probe));
                 }
-                Err(_) => return Err(Error::Invalid("M8_BAD_RECORD")),
+                Err(_) => return Err(Error::Invalid("MANAGEMENT_BAD_RECORD")),
             }
             self.remove(sequence);
         }
@@ -827,7 +827,7 @@ impl Sync {
             };
             if let Err(error) = candidate.accept(commit) {
                 if candidate.is_unavailable()
-                    || matches!(error, Error::Invalid("M8_AUTHOR_EQUIVOCATION"))
+                    || matches!(error, Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
                 {
                     self.remove(next);
                     return Ok(Some(candidate));
@@ -938,7 +938,7 @@ impl Sync {
         self.round = self
             .round
             .checked_add(1)
-            .ok_or(Error::Invalid("M8_ROUND_EXHAUSTED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_ROUND_EXHAUSTED"))?;
         Packet {
             network: self.network,
             epoch: self.epoch,

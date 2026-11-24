@@ -186,7 +186,7 @@ fn cap(index: usize) -> OpId {
     guest_proof(NET, GUEST_GRANT, index).unwrap()
 }
 
-/// The lease fact the Core Guest state mints after the full M6 and M8 checks.
+/// The lease fact the Core Guest state mints after the full service and management checks.
 fn guest_lease(index: usize, node: NodeId, expires: u64) -> GuestLease {
     GuestLease::from_verified(NET, node, allocator(), GUEST_RESOURCE, expires, cap(index)).unwrap()
 }
@@ -225,14 +225,14 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
     trailing.push(0);
     assert!(matches!(
         Claim::decode(&trailing),
-        Err(Error::Invalid("M8_BAD_CLAIM_LENGTH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"))
     ));
     assert!(Claim::decode(&bytes[..CLAIM_LEN - 1]).is_err());
     let mut schema = bytes.clone();
     schema[5] ^= 2;
     assert!(matches!(
         Claim::decode(&schema),
-        Err(Error::Invalid("M8_BAD_CLAIM_SCHEMA"))
+        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"))
     ));
     let mut tampered = bytes.clone();
     tampered[120] ^= 1;
@@ -241,13 +241,13 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
     family[102] = 5;
     assert!(matches!(
         Claim::decode(&family),
-        Err(Error::Invalid("M8_BAD_FAMILY"))
+        Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
     ));
     let mut static_kind = bytes.clone();
     static_kind[119] = ClaimKind::Static as u8;
     assert!(matches!(
         Claim::decode(&static_kind),
-        Err(Error::Invalid("M8_BAD_CLAIM_KIND"))
+        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"))
     ));
 
     let mut bad = claim.fields();
@@ -289,7 +289,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     let stolen = Claim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(stolen, &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_CLAIM_AUTHOR"))
+        Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"))
     ));
     // The proof must be the author's own grant of allocate_addresses on this pool.
     let mut claimed = base;
@@ -298,7 +298,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     let foreign = Claim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(foreign, &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_PROOF_SUBJECT"))
+        Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"))
     ));
     // Unknown pool, wrong pool kind, stale policy epoch, address outside the pool.
     let mut claimed = base;
@@ -307,7 +307,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_UNKNOWN_POOL"))
+        Err(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))
     ));
     let mut claimed = base;
     claimed.pool = POOL_GUEST;
@@ -316,7 +316,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_POOL_KIND"))
+        Err(Error::Invalid("MANAGEMENT_POOL_KIND"))
     ));
     let mut claimed = base;
     claimed.policy_epoch = EPOCH;
@@ -324,7 +324,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_STALE_POLICY_EPOCH"))
+        Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"))
     ));
     let mut claimed = base;
     claimed.address = "10.0.5.7".parse().unwrap();
@@ -332,13 +332,13 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_OUT_OF_POOL"))
+        Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
     ));
     // A claim of one realm never enters another realm's view.
     let mut other = State::new(NET, host().id(), [0x13; 16]).unwrap();
     assert!(matches!(
         other.accept(good, &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_BAD_REALM"))
+        Err(Error::Invalid("MANAGEMENT_BAD_REALM"))
     ));
 }
 
@@ -465,7 +465,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
     );
     assert!(matches!(
         state.tick(&lab.gov, NOW, OBSERVE_MS + 1),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(state.active().is_empty());
     assert_eq!(state.floors.len(), floors);
@@ -476,7 +476,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
     let image = state.encode_store().unwrap();
     assert!(matches!(
         State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
 }
 
@@ -557,7 +557,7 @@ fn a_confirmed_static_pins_its_owner_and_replay_cannot_restore_dynamic() {
             NOW,
             OBSERVE_MS + 1
         ),
-        Err(Error::Invalid("M8_STATIC_PINNED"))
+        Err(Error::Invalid("MANAGEMENT_STATIC_PINNED"))
     ));
     state.tick(&lab.gov, NOW, 2 * OBSERVE_MS + 1).unwrap();
     assert_eq!(state.owner("10.0.0.62".parse().unwrap()), Some(host().id()));
@@ -690,7 +690,7 @@ fn expiry_and_generation_floors_never_revive() {
     rewrite.valid_until = NOW + 600;
     assert!(matches!(
         state.accept(Claim::signed(&host(), rewrite).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_GENERATION_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"))
     ));
     // A higher generation replaces the lineage; the old generation is stale forever.
     let mut renew = short;
@@ -704,7 +704,7 @@ fn expiry_and_generation_floors_never_revive() {
     stale.valid_until = NOW + 600;
     assert!(matches!(
         state.accept(Claim::signed(&host(), stale).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_STALE_GENERATION"))
+        Err(Error::Invalid("MANAGEMENT_STALE_GENERATION"))
     ));
 }
 
@@ -740,7 +740,7 @@ fn local_image_restores_floors_and_restarts_observation() {
     assert!(expired.ensure_successor(&restored).is_ok());
     assert!(matches!(
         restored.ensure_successor(&expired),
-        Err(Error::Invalid("M8_FLOOR_REGRESSION"))
+        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
     ));
 }
 
@@ -790,7 +790,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
     claimed.authority_proof = cap(0);
     assert!(matches!(
         state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
     ));
     assert!(matches!(
         state.propose(
@@ -801,7 +801,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             0
         ),
-        Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
     ));
     let lease = guest_lease(0, guest().id(), NOW + 200);
     assert_eq!((lease.node(), lease.proof()), (guest().id(), cap(0)));
@@ -812,12 +812,12 @@ fn guest_lease_is_minted_locally_and_bounded() {
     let mut foreign = State::new([0x5b; 32], host().id(), REALM).unwrap();
     assert!(matches!(
         foreign.set_guest_leases(vec![lease]),
-        Err(Error::Invalid("M8_BAD_GUEST_LEASE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
     ));
     // One Guest never keeps two leases under the same cap reference.
     assert!(matches!(
         state.set_guest_leases(vec![lease, guest_lease(0, guest().id(), NOW + 300)]),
-        Err(Error::Invalid("M8_BAD_GUEST_LEASE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
     ));
 
     state.set_guest_leases(vec![lease]).unwrap();
@@ -841,7 +841,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
     // One family alone is no dual-stack pair yet.
     assert!(matches!(
         state.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
     ));
 
     let mut longer = claimed;
@@ -854,7 +854,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Invalid("M8_GUEST_LEASE_EXCEEDED"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"))
     ));
     // A Guest is never a formal member, and a member never becomes one by claiming.
     state
@@ -871,7 +871,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Invalid("M8_GUEST_IS_MEMBER"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"))
     ));
 }
 
@@ -882,15 +882,15 @@ fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
     // The cap reference is bounded and domain separated from every grant OpId.
     assert!(matches!(
         guest_proof(NET, GUEST_GRANT, MAX_CAP_INDEX),
-        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
     ));
     assert!(matches!(
         guest_proof([0; 32], GUEST_GRANT, 0),
-        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
     ));
     assert!(matches!(
         guest_proof(NET, [0; 32], 0),
-        Err(Error::Invalid("M8_BAD_GUEST_PROOF"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
     ));
     assert_ne!(cap(0), cap(1));
     state
@@ -955,7 +955,7 @@ fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
     ] {
         assert!(matches!(
             state.guest_addresses(proof, node, signer, &lab.gov, NOW),
-            Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
         ));
     }
 }
@@ -998,7 +998,7 @@ fn withdrawing_one_cap_lease_keeps_the_other_cap() {
     );
     assert!(matches!(
         state.guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
     ));
     let withdrawn: Vec<Phase> = state
         .entries()
@@ -1025,7 +1025,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
     // Only the lease's allocator may sign for this cap reference.
     assert!(matches!(
         state.accept(Claim::signed(&peer(), base).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_GUEST_ALLOCATOR"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"))
     ));
     assert!(matches!(
         state.propose(
@@ -1036,19 +1036,19 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("M8_GUEST_ALLOCATOR"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"))
     ));
     // An unknown cap reference is no authority even for the real allocator.
     let mut unknown = base;
     unknown.authority_proof = cap(2);
     assert!(matches!(
         state.accept(Claim::signed(&host(), unknown).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_GUEST_LEASE_MISSING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
     ));
-    // A signer outside the current M8 member set never gets Guest authority.
+    // A signer outside the current managed member set never gets Guest authority.
     assert!(matches!(
         state.accept(Claim::signed(&admin(), base).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_NOT_A_MEMBER"))
+        Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"))
     ));
     // A data member without allocate_addresses on this pool is refused as well.
     seal(
@@ -1060,7 +1060,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
     );
     assert!(matches!(
         state.accept(Claim::signed(&third(), base).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     ));
     assert!(matches!(
         state.propose(
@@ -1071,14 +1071,14 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     ));
     // The ordinary Dynamic path still needs its own exact Root grant.
     let mut dynamic = fields(&lab.gov, POOL4, peer().id(), "10.0.0.9");
     dynamic.authority_proof = cap(0);
     assert!(matches!(
         state.accept(Claim::signed(&peer(), dynamic).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Invalid("M8_BAD_PROOF"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
     ));
 }
 
@@ -1116,7 +1116,7 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
     legacy[..4].copy_from_slice(b"M8I1");
     assert!(matches!(
         State::decode_store(&legacy, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("M8_STORE_LEGACY"))
+        Err(Error::Invalid("MANAGEMENT_STORE_LEGACY"))
     ));
     let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0).unwrap();
     assert_eq!(floor_proofs(&restored), expected);
@@ -1129,7 +1129,7 @@ fn image_rejects_legacy_magic_and_restores_proof_scoped_floors() {
     );
     assert!(matches!(
         restored.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
     ));
 
     restored.set_guest_leases(leases()).unwrap();
@@ -1200,7 +1200,7 @@ fn renumbering_attempts_are_bounded_and_fail_closed() {
             NOW,
             OBSERVE_MS * 2
         ),
-        Err(Error::Invalid("M8_ATTEMPTS"))
+        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
     ));
     state.tick(&lab.gov, NOW, OBSERVE_MS * 3).unwrap();
     assert_eq!(state.active().len(), 2);
@@ -1251,27 +1251,27 @@ fn root_offline_and_admin_revocation_keep_a_confirmed_static() {
 fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     assert!(matches!(
         validate_pool(REALM, "198.18.0.0".parse().unwrap(), 16),
-        Err(Error::Invalid("M8_VIP_OVERLAP"))
+        Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
     ));
     assert!(matches!(
         validate_pool(REALM, "2001:db8::".parse().unwrap(), 64),
-        Err(Error::Invalid("M8_BAD_ADDRESS"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"))
     ));
     assert!(matches!(
         validate_pool(REALM, "fd6e:6d36::".parse().unwrap(), 64),
-        Err(Error::Invalid("M8_VIP_OVERLAP"))
+        Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
     ));
     assert!(matches!(
         validate_pool(REALM, "10.0.0.1".parse().unwrap(), 24),
-        Err(Error::Invalid("M8_BAD_PREFIX"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
     assert!(matches!(
         validate_pool([0; 16], "10.0.0.0".parse().unwrap(), 24),
-        Err(Error::Invalid("M8_ZERO_REALM"))
+        Err(Error::Invalid("MANAGEMENT_ZERO_REALM"))
     ));
     assert!(matches!(
         validate_pool(REALM, "fd00:1::".parse().unwrap(), 40),
-        Err(Error::Invalid("M8_BAD_PREFIX"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
     assert!(validate_pool(REALM, "fd00:1::".parse().unwrap(), 64).is_ok());
     assert!(validate_pool(REALM, "10.0.0.0".parse().unwrap(), 31).is_ok());
@@ -1302,6 +1302,6 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     pools.push(overlapping);
     assert!(matches!(
         validate_pools(&pools),
-        Err(Error::Invalid("M8_POOL_OVERLAP"))
+        Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"))
     ));
 }

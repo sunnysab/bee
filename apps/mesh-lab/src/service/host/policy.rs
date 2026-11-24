@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn the_interface_name_is_bounded_ascii() {
-        for name in ["t", "tun0", "m6_host-1", "0123456789abcde"] {
+        for name in ["t", "tun0", "member_host-1", "0123456789abcde"] {
             assert_eq!(
                 code(Config::parse(&document(
                     "/etc/bee/member.json",

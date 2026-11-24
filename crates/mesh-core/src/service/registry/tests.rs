@@ -8,7 +8,7 @@ const OTHER_NET: NetworkId = [0x5b; 32];
 const WALL: u64 = 1_800_000_000;
 
 fn fixture(name: &str) -> Record {
-    for line in include_str!("../../../tests/data/m6-objects.txt").lines() {
+    for line in include_str!("../../../tests/data/service-objects.txt").lines() {
         let mut fields = line.split(' ');
         if fields.next() != Some(name) {
             continue;

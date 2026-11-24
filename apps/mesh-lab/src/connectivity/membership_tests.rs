@@ -37,7 +37,7 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
 
 #[cfg(unix)]
 #[test]
-fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Result<()> {
+fn native_member_fence_expires_with_management_member_before_enrollment_ticket() -> Result<()> {
     use crate::{Node, enrollment, management};
     use mesh_core::{
         management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy},
@@ -185,7 +185,7 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     assert!(snapshot.current_at(snapshot.sampled));
     assert!(
         !snapshot.current_at(snapshot.sampled + Duration::from_secs(3)),
-        "the production fence must not outlive the confirmed M8 member"
+        "the production fence must not outlive the confirmed managed member"
     );
 
     assert!(node.discovery.is_none());
@@ -193,19 +193,19 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     assert!(node.discovery.is_none());
     let resampled = node.native_member_fence(0, WALL)?;
     assert_eq!(resampled.revision, snapshot.revision);
-    assert_eq!(resampled.m8_head, snapshot.m8_head);
+    assert_eq!(resampled.management_head, snapshot.management_head);
     assert!(
         resampled.deadline <= snapshot.deadline,
         "same-ticket ceiling must survive workerless resampling"
     );
     assert!(
-        resampled.m8_deadline.unwrap() <= snapshot.m8_deadline.unwrap(),
-        "same-head M8 ceiling must survive workerless resampling"
+        resampled.management_deadline.unwrap() <= snapshot.management_deadline.unwrap(),
+        "same-head management limit must survive workerless resampling"
     );
     let _cleanup = node.stop_discovery();
     let after_stop = node.native_member_fence(0, WALL)?;
     assert!(after_stop.deadline <= snapshot.deadline);
-    assert!(after_stop.m8_deadline.unwrap() <= snapshot.m8_deadline.unwrap());
+    assert!(after_stop.management_deadline.unwrap() <= snapshot.management_deadline.unwrap());
 
     assert!(
         after_stop.current_at(Instant::now()),
@@ -218,7 +218,7 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     );
     assert!(
         node.native_member_fence(0, WALL).is_err(),
-        "expired M8 observation must not be revived by wall rollback"
+        "expired management observation must not be revived by wall rollback"
     );
 
     node.submit_config(operations.next().unwrap(), WALL + 3, 3000)?;
@@ -249,12 +249,12 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     assert_eq!(snapshot.revision, 1);
     assert_eq!(renewed.revision, snapshot.revision);
     assert!(renewed.deadline <= snapshot.deadline);
-    assert!(renewed.m8_head.0 > snapshot.m8_head.0);
+    assert!(renewed.management_head.0 > snapshot.management_head.0);
     assert!(renewed.current_at(renewed.sampled));
-    assert!(renewed.m8_deadline.unwrap() > snapshot.m8_deadline.unwrap());
+    assert!(renewed.management_deadline.unwrap() > snapshot.management_deadline.unwrap());
     assert!(renewed.current_at(renewed.sampled + Duration::from_secs(3)));
 
-    // A signed ticket renewal can extend its own ceiling, never the unchanged M8 head's ceiling.
+    // A signed ticket renewal can extend its own ceiling, never the unchanged management head's ceiling.
     let old_ticket = node.enrollment.as_ref().unwrap().own.clone();
     let mut claims = old_ticket.claims.clone();
     claims.revision += 1;
@@ -264,9 +264,9 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     let ticket_renewed = node.native_member_fence(3000, WALL + 3)?;
     assert_eq!(ticket_renewed.revision, 2);
     assert!(ticket_renewed.deadline > renewed.deadline);
-    assert_eq!(ticket_renewed.m8_head, renewed.m8_head);
-    assert!(ticket_renewed.m8_deadline.unwrap() <= renewed.m8_deadline.unwrap());
-    assert!(!ticket_renewed.current_at(renewed.m8_deadline.unwrap()));
+    assert_eq!(ticket_renewed.management_head, renewed.management_head);
+    assert!(ticket_renewed.management_deadline.unwrap() <= renewed.management_deadline.unwrap());
+    assert!(!ticket_renewed.current_at(renewed.management_deadline.unwrap()));
     assert!(matches!(
         node.admit_member_ticket(old_ticket, WALL + 3, 3000),
         Err(Error::Invalid("STALE_REVISION"))
@@ -277,12 +277,17 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
     let retained = node.native_member_anchor.lock().unwrap().fence.unwrap();
     assert_eq!(retained.revision, ticket_renewed.revision);
     assert_eq!(retained.deadline, ticket_renewed.deadline);
-    assert_eq!(retained.m8_head, ticket_renewed.m8_head);
-    assert_eq!(retained.m8_deadline, ticket_renewed.m8_deadline);
+    assert_eq!(retained.management_head, ticket_renewed.management_head);
+    assert_eq!(
+        retained.management_deadline,
+        ticket_renewed.management_deadline
+    );
     let after_stale = node.native_member_fence(3000, WALL + 3)?;
     assert_eq!(after_stale.revision, ticket_renewed.revision);
     assert!(after_stale.deadline <= ticket_renewed.deadline);
-    assert!(after_stale.m8_deadline.unwrap() <= ticket_renewed.m8_deadline.unwrap());
+    assert!(
+        after_stale.management_deadline.unwrap() <= ticket_renewed.management_deadline.unwrap()
+    );
 
     let guard = node.native_member_anchor.lock().unwrap();
     assert!(node.native_member_fence(3000, WALL + 3).is_err());
@@ -297,7 +302,7 @@ fn native_member_fence_expires_with_m8_member_before_enrollment_ticket() -> Resu
 
 #[cfg(all(unix, feature = "connectivity-mapping"))]
 #[test]
-fn ipam_materialization_stales_unapproved_cycle_at_same_m8_head() -> Result<()> {
+fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Result<()> {
     use super::{TestAnnounceOutcome, TestApproval, Woke};
     use crate::{Node, enrollment, management};
     use mesh_core::{
@@ -491,7 +496,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_m8_head() -> Result<()> 
         let view = node.management_view.as_ref().unwrap();
         assert!(
             view.state.head() == head,
-            "IPAM must not change the M8 head"
+            "IPAM must not change the management head"
         );
         assert!(!view.active());
         assert!(!view.ready.load(Ordering::Acquire));
@@ -550,7 +555,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_m8_head() -> Result<()> 
         assert!(view.active());
         assert!(
             view.state.head() == head,
-            "IPAM must not change the M8 head"
+            "IPAM must not change the management head"
         );
         assert_eq!(view.now, now);
         assert!(view.addresses.revision() > revision);
@@ -582,7 +587,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_m8_head() -> Result<()> 
 }
 
 #[test]
-fn native_participation_refuses_expired_ticket_despite_live_m8_policy() -> Result<()> {
+fn native_participation_refuses_expired_ticket_despite_live_management_policy() -> Result<()> {
     let (_, subject, members, _) = member()?;
     for mode in [DhtMode::Lookup, DhtMode::Announce] {
         let gate = Some((true, Some(mode)));
@@ -599,7 +604,7 @@ fn native_participation_refuses_expired_ticket_despite_live_m8_policy() -> Resul
 }
 
 #[test]
-fn native_participation_refuses_signed_revocation_despite_live_m8_policy() -> Result<()> {
+fn native_participation_refuses_signed_revocation_despite_live_management_policy() -> Result<()> {
     let (authority, subject, mut members, ticket) = member()?;
     let mut claims = ticket.claims;
     claims.revision += 1;
@@ -639,8 +644,8 @@ fn member_fence_has_exclusive_monotonic_deadline() {
     let fence = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(1),
-        m8_head: (1, [1; 32]),
-        m8_deadline: None,
+        management_head: (1, [1; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -658,8 +663,8 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let member = Arc::new(Mutex::new(MemberFence {
         revision: 1,
         deadline: now - Duration::from_secs(1),
-        m8_head: (1, [1; 32]),
-        m8_deadline: None,
+        management_head: (1, [1; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     }));
@@ -671,8 +676,8 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let same = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
-        m8_head: (1, [1; 32]),
-        m8_deadline: None,
+        management_head: (1, [1; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -699,7 +704,7 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
 fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
     use std::sync::mpsc;
 
-    for m8_renewal in [true, false] {
+    for management_renewal in [true, false] {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
@@ -709,25 +714,25 @@ fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
             let old_deadline = now + Duration::from_millis(1500);
             let original = MemberFence {
                 revision: 1,
-                deadline: if m8_renewal {
+                deadline: if management_renewal {
                     now + Duration::from_secs(30)
                 } else {
                     old_deadline
                 },
-                m8_head: (2, [2; 32]),
-                m8_deadline: m8_renewal.then_some(old_deadline),
+                management_head: (2, [2; 32]),
+                management_deadline: management_renewal.then_some(old_deadline),
                 wall: 1000,
                 sampled: now,
             };
             let next = MemberFence {
-                revision: if m8_renewal { 1 } else { 2 },
+                revision: if management_renewal { 1 } else { 2 },
                 deadline: now + Duration::from_secs(30),
-                m8_head: if m8_renewal {
+                management_head: if management_renewal {
                     (3, [3; 32])
                 } else {
-                    original.m8_head
+                    original.management_head
                 },
-                m8_deadline: m8_renewal.then_some(now + Duration::from_secs(30)),
+                management_deadline: management_renewal.then_some(now + Duration::from_secs(30)),
                 ..original
             };
             let member = Arc::new(Mutex::new(original));
@@ -824,8 +829,8 @@ fn guard_rechecks_generation_after_member_sample() {
     let member = Some(Arc::new(Mutex::new(MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
-        m8_head: (1, [1; 32]),
-        m8_deadline: None,
+        management_head: (1, [1; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     })));
@@ -854,23 +859,23 @@ fn guard_rechecks_generation_after_member_sample() {
 }
 
 #[test]
-fn refresh_withdraws_for_infinite_m8_extension_but_not_narrowing() {
+fn refresh_withdraws_for_infinite_management_extension_but_not_narrowing() {
     let now = Instant::now();
     for (next_deadline, withdraw) in [(None, true), (Some(now + Duration::from_secs(5)), false)] {
         let (mut discovery, _worker) = diagnostic_fixture();
         let original = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(30),
-            m8_head: (1, [1; 32]),
-            m8_deadline: Some(now + Duration::from_secs(10)),
+            management_head: (1, [1; 32]),
+            management_deadline: Some(now + Duration::from_secs(10)),
             wall: 1000,
             sampled: now,
         };
         discovery.member = Some(Arc::new(Mutex::new(original)));
         let generation = discovery.generation.load(Ordering::Acquire);
         assert!(discovery.refresh_member(MemberFence {
-            m8_head: (2, [2; 32]),
-            m8_deadline: next_deadline,
+            management_head: (2, [2; 32]),
+            management_deadline: next_deadline,
             ..original
         }));
         assert_eq!(discovery.allowed.load(Ordering::Acquire), !withdraw);
@@ -882,14 +887,14 @@ fn refresh_withdraws_for_infinite_m8_extension_but_not_narrowing() {
 }
 
 #[test]
-fn refresh_m8_renewal_with_same_ticket_withdraws_before_recovery() {
+fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     let (mut discovery, _worker) = diagnostic_fixture();
     let now = Instant::now();
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(20),
-        m8_head: (2, [2; 32]),
-        m8_deadline: Some(now - Duration::from_secs(1)),
+        management_head: (2, [2; 32]),
+        management_deadline: Some(now - Duration::from_secs(1)),
         wall: 1000,
         sampled: now,
     };
@@ -900,8 +905,8 @@ fn refresh_m8_renewal_with_same_ticket_withdraws_before_recovery() {
     let epoch = discovery.permit_epoch.load(Ordering::Acquire);
     let renewed = MemberFence {
         deadline: now + Duration::from_secs(40),
-        m8_head: (3, [3; 32]),
-        m8_deadline: Some(now + Duration::from_secs(30)),
+        management_head: (3, [3; 32]),
+        management_deadline: Some(now + Duration::from_secs(30)),
         ..original
     };
     assert!(discovery.refresh_member(renewed));
@@ -914,20 +919,23 @@ fn refresh_m8_renewal_with_same_ticket_withdraws_before_recovery() {
         discovery.generation.load(Ordering::Acquire)
     ));
     assert_eq!(lock(&member).deadline, original.deadline);
-    assert_eq!(lock(&member).m8_deadline, renewed.m8_deadline);
+    assert_eq!(
+        lock(&member).management_deadline,
+        renewed.management_deadline
+    );
     discovery.allow();
     assert!(member_fence_current(&discovery.member));
 }
 
 #[test]
-fn new_m8_head_cannot_revive_expired_same_ticket() {
+fn new_management_head_cannot_revive_expired_same_ticket() {
     let (mut discovery, _worker) = diagnostic_fixture();
     let now = Instant::now();
     let original = MemberFence {
         revision: 1,
         deadline: now - Duration::from_secs(1),
-        m8_head: (2, [2; 32]),
-        m8_deadline: None,
+        management_head: (2, [2; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -935,7 +943,7 @@ fn new_m8_head_cannot_revive_expired_same_ticket() {
     discovery.member = Some(Arc::clone(&member));
     assert!(!discovery.refresh_member(MemberFence {
         deadline: now + Duration::from_secs(30),
-        m8_head: (3, [3; 32]),
+        management_head: (3, [3; 32]),
         ..original
     }));
     assert_eq!(lock(&member).deadline, original.deadline);
@@ -943,14 +951,14 @@ fn new_m8_head_cannot_revive_expired_same_ticket() {
 }
 
 #[test]
-fn same_m8_head_never_extends_its_ceiling_even_with_new_ticket() {
+fn same_management_head_never_extends_its_ceiling_even_with_new_ticket() {
     let (mut discovery, _worker) = diagnostic_fixture();
     let now = Instant::now();
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(20),
-        m8_head: (2, [2; 32]),
-        m8_deadline: Some(now + Duration::from_secs(5)),
+        management_head: (2, [2; 32]),
+        management_deadline: Some(now + Duration::from_secs(5)),
         wall: 1000,
         sampled: now,
     };
@@ -959,23 +967,23 @@ fn same_m8_head_never_extends_its_ceiling_even_with_new_ticket() {
     assert!(discovery.refresh_member(MemberFence {
         revision: 2,
         deadline: now + Duration::from_secs(40),
-        m8_deadline: None,
+        management_deadline: None,
         ..original
     }));
     let current = *lock(&member);
-    assert_eq!(current.m8_deadline, original.m8_deadline);
+    assert_eq!(current.management_deadline, original.management_deadline);
     assert_eq!(current.deadline, now + Duration::from_secs(40));
     assert!(!current.current_at(now + Duration::from_secs(5)));
 }
 
 #[test]
-fn m8_head_rollback_and_same_sequence_fork_fail_closed() {
+fn management_head_rollback_and_same_sequence_fork_fail_closed() {
     let now = Instant::now();
     let original = MemberFence {
         revision: 2,
         deadline: now + Duration::from_secs(20),
-        m8_head: (2, [2; 32]),
-        m8_deadline: None,
+        management_head: (2, [2; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     };
@@ -985,12 +993,12 @@ fn m8_head_rollback_and_same_sequence_fork_fail_closed() {
         discovery.member = Some(Arc::clone(&member));
         let generation = discovery.generation.load(Ordering::Acquire);
         assert!(!discovery.refresh_member(MemberFence {
-            m8_head: head,
+            management_head: head,
             ..original
         }));
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
-        assert_eq!(lock(&member).m8_head, original.m8_head);
+        assert_eq!(lock(&member).management_head, original.management_head);
     }
 }
 
@@ -1002,8 +1010,8 @@ fn worker_member_lock_poison_and_contention_withdraw() {
         let original = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(30),
-            m8_head: (1, [1; 32]),
-            m8_deadline: None,
+            management_head: (1, [1; 32]),
+            management_deadline: None,
             wall: 1000,
             sampled: now,
         };
@@ -1036,8 +1044,8 @@ fn member_fence_same_ticket_never_extends_original_ceiling() {
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(10),
-        m8_head: (1, [1; 32]),
-        m8_deadline: None,
+        management_head: (1, [1; 32]),
+        management_deadline: None,
         wall: 1000,
         sampled: now,
     };

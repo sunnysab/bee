@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed-engine runner for the frozen 18-cell M3 hidden-relay matrix.
+"""Fixed-engine runner for the frozen 18-cell NAT hidden-relay matrix.
 
 The engine (`mesh-hidden-fixture.py`, written separately, a fixed sibling) owns
 every namespace, child, NAT judgement and both business legs. This file owns
@@ -38,7 +38,7 @@ SOURCE_PATHS = {'mesh-matrix.py': DRIVER_PATH, 'mesh-nat-fixture.py': NAT_FIXTUR
 FORBIDDEN_MODULES = frozenset(('subprocess', 'socket'))
 
 SCENARIO_ID = 'hidden_relay'
-MATRIX_SCENARIO_ID = 'm3_matrix'
+MATRIX_SCENARIO_ID = 'hidden_relay_matrix'
 RELAY_PROFILE = 'EIM-EIF-sequential'
 PACKETS = 16  # 8 + 8 HopAuth DATA packets per cell, one direction each
 REASON_MAX = 512  # one bounded reason line; a trace belongs in the engine, not stdout
@@ -742,7 +742,7 @@ def direct_record(profile):
         'cleanup': {'registered': 7, 'peak_concurrent': 7, 'still_running': 0,
                     'complete': True},
         'source_sha256': {'mesh-hidden-fixture.py': 'a' * 64},
-        'binary': {'path': 'target/debug/mesh-lab', 'sha256': 'b' * 64, 'size': 4096},
+        'binary': {'path': 'target/debug/examples/network-fixture', 'sha256': 'b' * 64, 'size': 4096},
         'connection_established_ms': 42,
         'witness_verdict': None,
         'controlled_public_relay_test_allowed': False,
@@ -1126,7 +1126,7 @@ def input_checks(failures):
            ['--matrix', '--cell', 'EIM-EIF-sequential-extra'],
            ['--matrix', '--cell', 'build/src/mesh-lab'],
            ['--matrix', '--self-test'], ['--run'],
-           ['--matrix', '--program', 'target/debug/mesh-lab'],
+           ['--matrix', '--program', 'target/debug/examples/network-fixture'],
            ['--matrix', '--engine', ENGINE_PATH],
            ['--matrix', '--relay', '192.0.2.1'])
     rejected = 0
@@ -1196,7 +1196,7 @@ def self_test():
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description='frozen 18-cell M3 hidden-relay matrix')
+    parser = argparse.ArgumentParser(description='frozen 18-cell NAT hidden-relay matrix')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--self-test', action='store_true',
                       help='check the pure guards and the report schema only')

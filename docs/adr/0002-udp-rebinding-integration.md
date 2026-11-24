@@ -1,6 +1,6 @@
-# ADR-0002：B1 的 UDP 集成边界与固定接口
+# ADR-0002：UDP 重绑定集成边界与固定接口
 
-状态：接口已接受；UDP重绑定未验收。沿用[ADR-0001](0001-transport-path-ownership.md)，不新增线上消息、TLV或密码学域。
+沿用[ADR-0001](0001-transport-path-ownership.md)，不新增线上消息、TLV或密码学域。
 
 ## 冻结接口
 
@@ -23,7 +23,6 @@
 7. 只有commit成功才原子发布Neighbor新传输。旧tuple在此之前保持可用；失败/超时保留旧选择。替换同一local socket的旧验证对，不覆盖另一族/另一local socket。初始配置最多2个remote、Active最多每socket1个，相关endpoint/缓存表必须有界，不能留下每次port churn的零期限条目。
 8. 切换不Noise重握手、不改A-B Session/Epoch/Counter、Path/Label或业务密文。已有packet触发过候选的Counter不算已接收；未来从验证tuple正常DATA仍走原replay事务。
 9. mark_down/revoke、Label失效和Neighbor rekey必须清pending候选/探测缓存；旧Epoch不能迁移，旧ACK不能重开transport。forget_peer仅在无pending/Active时使用。不能为通过测试放宽这些检查。
-
 
 ## 备选与风险
 

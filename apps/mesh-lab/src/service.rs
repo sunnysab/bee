@@ -68,7 +68,7 @@ pub(crate) fn initialize_rejoin(
     std::fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
-/// Read-only M8 ceiling over the legacy M6 plane; never serialized into the M6 store.
+/// Read-only management limit over the legacy service plane; never serialized into the service store.
 #[derive(Clone)]
 pub(crate) struct Management {
     state: Arc<management::State>,
@@ -78,7 +78,7 @@ pub(crate) struct Management {
 impl Management {
     fn active(&self) -> Result<&management::State> {
         if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         Ok(self.state.as_ref())
     }
@@ -164,20 +164,20 @@ impl Plane {
             || md.uid() != uid
             || md.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_M6_DIRECTORY"));
+            return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
         }
         let seq = path.join("m6.sequence");
         let state = path.join("m6.state");
         let existing = (seq.try_exists()?, state.try_exists()?);
         if initialize && existing != (false, false) {
-            return Err(Error::Invalid("M6_STATE_PAIR_MISMATCH"));
+            return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
         }
         if !initialize && existing != (true, true) {
-            return Err(Error::Invalid("M6_STATE_REQUIRED"));
+            return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
         }
         let mut journal = Journal::open(&seq, network, owner)?;
         if journal.was_created() != initialize {
-            return Err(Error::Invalid("M6_STATE_PAIR_MISMATCH"));
+            return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
         }
         let store = store::Store::open(&state, network, owner, roots.clone(), initialize)?;
         let mut snapshots = Vec::new();
@@ -194,7 +194,7 @@ impl Plane {
                     ticket: row
                         .ticket
                         .clone()
-                        .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?,
+                        .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?,
                     expired: row.expired,
                     historical: row.historical,
                 });
@@ -211,7 +211,7 @@ impl Plane {
                     ticket: row
                         .ticket
                         .clone()
-                        .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?,
+                        .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?,
                     expired: row.expired,
                 };
                 match row.record.claims.kind {
@@ -231,7 +231,7 @@ impl Plane {
                     expired: row.expired,
                 });
             } else {
-                return Err(Error::Invalid("M6_STATE_KIND_NOT_ENABLED"));
+                return Err(Error::Invalid("SERVICE_STATE_KIND_NOT_ENABLED"));
             }
         }
         let policy =
@@ -279,7 +279,7 @@ impl Plane {
     fn persist(&mut self, candidate: policy::State) -> Result<()> {
         self.persist_all(candidate, self.guests.clone())
     }
-    /// Binds the current M8 view as a read-only ceiling for this plane and its Guest facts.
+    /// Binds the current management view as a read-only ceiling for this plane and its Guest facts.
     /// The shared handles make later publication and failure visible without a re-bind.
     pub(crate) fn set_management_limit(
         &mut self,
@@ -378,7 +378,7 @@ impl Plane {
                 let candidate = self
                     .pending
                     .take()
-                    .ok_or(Error::Invalid("M6_COMMIT_CONTEXT"))?;
+                    .ok_or(Error::Invalid("SERVICE_COMMIT_CONTEXT"))?;
                 self.policy = candidate.policy;
                 self.guests = candidate.guests;
                 self.registry = candidate.registry;
@@ -403,7 +403,7 @@ impl Plane {
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
         self.advance_state(wall, now)?;
         if !self.incoming.is_empty() {
-            return Err(Error::Invalid("M6_COMMIT_BUSY"));
+            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
         }
         Ok(())
     }
@@ -412,7 +412,7 @@ impl Plane {
         self.complete()?;
         self.store.ensure_healthy()?;
         if self.store.unavailable()? {
-            return Err(Error::Invalid("M6_STATE_UNAVAILABLE"));
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
         }
         let mut next = self.policy.clone();
         next.tick(wall, now);
@@ -447,11 +447,11 @@ impl Plane {
         self.advance_state(wall, now)?;
         self.governance(&r, wall)?;
         if !self.input.take(1, now) {
-            return Err(Error::Invalid("M6_RECORD_RATE_LIMITED"));
+            return Err(Error::Invalid("SERVICE_RECORD_RATE_LIMITED"));
         }
         if r.claims.kind != Kind::Policy {
             if ticket.is_some() {
-                return Err(Error::Invalid("M6_HISTORICAL_CONTEXT"));
+                return Err(Error::Invalid("SERVICE_HISTORICAL_CONTEXT"));
             }
             if matches!(
                 r.claims.kind,
@@ -480,7 +480,7 @@ impl Plane {
         }
         Ok(result)
     }
-    /// The M8 ceiling for every legacy M6 governance write and reception. `None` keeps
+    /// The management limit for every legacy service governance write and reception. `None` keeps
     /// the unmanaged behaviour; a record that can only withdraw access stays acceptable.
     fn governance(&self, r: &Record, wall: u64) -> Result<()> {
         let Some(management) = &self.management else {
@@ -493,7 +493,7 @@ impl Plane {
         {
             return Ok(());
         }
-        Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
     }
     /// Exact (mask, scope) proof for this record, derived from its typed body only.
     fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
@@ -538,7 +538,7 @@ impl Plane {
                 }
             }),
             // A Guest consent is the Guest's own limited agreement to an existing Grant;
-            // the Grant's M8 ceiling is re-checked where the capability is used.
+            // the Grant's management limit is re-checked where the capability is used.
             Kind::GuestConsent => true,
         }
     }
@@ -644,12 +644,12 @@ impl Plane {
         let member = members.get(&identity.id(), wall, now)?;
         if self.sequence.is_empty() {
             self.store.reserve(64)?;
-            return Err(Error::Invalid("M6_COMMIT_BUSY"));
+            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
         }
         let sequence = self
             .sequence
             .next()
-            .ok_or(Error::Invalid("M6_SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED"))?;
         let r = Record::signed(
             identity,
             Claims {
@@ -805,7 +805,7 @@ impl Plane {
                 || self.registry.unavailable()
                 || self.store.unavailable().unwrap_or(true),
             healthy: match self.store.ensure_healthy() {
-                Ok(()) | Err(Error::Invalid("M6_COMMIT_BUSY")) => true,
+                Ok(()) | Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => true,
                 Err(_) => false,
             },
             pending: self.store.busy() || !self.incoming.is_empty(),
@@ -824,13 +824,13 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         if self.service_plane.is_some() {
-            return Err(Error::Invalid("M6_ALREADY_ENABLED"));
+            return Err(Error::Invalid("SERVICE_ALREADY_ENABLED"));
         }
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let bound = self
             .memory_bound
             .checked_add(MEMORY_BOUND)
@@ -869,7 +869,7 @@ impl Node {
             self.flush_service().await?;
             match self.service_advance(wall, now) {
                 Ok(()) => {}
-                Err(Error::Invalid("M6_COMMIT_BUSY")) => {}
+                Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {}
                 Err(error) => return Err(error),
             }
             if !self.service_pending() {
@@ -923,7 +923,7 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         Ok(plane.store.rows()?.len())
     }
 
@@ -973,11 +973,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let r = p.sign(&self.identity, &e.members, event, expires, wall, now)?;
         let id = r.id()?;
         p.enqueue(id, &peers, None)?;
@@ -995,11 +995,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         Ok(p.policy.authorize(key, &e.members, wall, now))
     }
@@ -1008,14 +1008,14 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.store.ensure_healthy()?;
         if p.store.unavailable()? {
-            return Err(Error::Invalid("M6_STATE_UNAVAILABLE"));
+            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
         }
         Ok(p.policy.frontier(key, &e.members, wall, now))
     }
@@ -1036,16 +1036,16 @@ impl Node {
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         if p.store.busy() || !p.incoming.is_empty() {
             if p.incoming.len() >= QUEUE {
-                return Err(Error::Invalid("M6_RECEIVE_QUEUE_FULL"));
+                return Err(Error::Invalid("SERVICE_RECEIVE_QUEUE_FULL"));
             }
             p.incoming.push_back((ingress, r, ticket));
             return Ok(());
         }
         match self.accept_service_record(ingress, r.clone(), ticket.clone(), wall, now) {
-            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
                 self.service_plane
                     .as_mut()
                     .expect("checked service")
@@ -1071,11 +1071,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let accepted = p.accept(r, ticket, &e.members, wall, now)?;
         if accepted != Apply::Duplicate {
             p.enqueue(id, &peers, Some(ingress))?;
@@ -1097,7 +1097,7 @@ impl Node {
                 break;
             };
             match self.accept_service_record(ingress, record.clone(), ticket.clone(), wall, now) {
-                Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+                Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
                     self.service_plane
                         .as_mut()
                         .expect("checked service")
@@ -1185,7 +1185,7 @@ impl Node {
                             f.row
                                 .ticket
                                 .as_ref()
-                                .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?
+                                .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?
                                 .encode()?,
                         )
                     } else {

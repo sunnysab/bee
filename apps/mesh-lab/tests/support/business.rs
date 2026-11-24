@@ -106,11 +106,11 @@ impl Bridge {
         if role != "a" && role != "b" {
             return Err(Error::Invalid("BUSINESS_ROLE"));
         }
-        let pid = std::env::var("MESH_M5_BUSINESS_PID")
+        let pid = std::env::var("MESH_TEST_BUSINESS_PID")
             .ok()
             .and_then(|v| v.parse().ok())
             .ok_or(Error::Invalid("BUSINESS_PID_REQUIRED"))?;
-        let inode = std::env::var("MESH_M5_BUSINESS_INODE")
+        let inode = std::env::var("MESH_TEST_BUSINESS_INODE")
             .ok()
             .and_then(|v| v.parse().ok())
             .ok_or(Error::Invalid("BUSINESS_INODE_REQUIRED"))?;

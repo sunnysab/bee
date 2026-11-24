@@ -1637,8 +1637,7 @@ pub(crate) mod tests {
         ) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
-            let dir =
-                std::env::temp_dir().join(format!("bee-m5-live-{}-{n:x}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("bee-live-{}-{n:x}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let mut nodes = Vec::new();
             for (i, identity) in identities.into_iter().enumerate() {

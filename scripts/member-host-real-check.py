@@ -91,11 +91,11 @@ def peer(config_path, anchor):
         h.require((ready['node_ipv4'], ready['node_ipv6']) == tuple(config['own']), 'PEER_NODE_IP')
         ip = h.program('ip')
         for args in [('link', 'set', 'lo', 'up'),
-                     ('address', 'add', config['own'][0] + '/32', 'dev', 'm6tun0'),
-                     ('-6', 'address', 'add', config['own'][1] + '/128', 'dev', 'm6tun0', 'nodad'),
-                     ('link', 'set', 'm6tun0', 'up'),
-                     ('route', 'add', config['other'][0] + '/32', 'dev', 'm6tun0', 'advmss', '1096'),
-                     ('-6', 'route', 'add', config['other'][1] + '/128', 'dev', 'm6tun0', 'advmss', '1096')]:
+                     ('address', 'add', config['own'][0] + '/32', 'dev', 'bee0'),
+                     ('-6', 'address', 'add', config['own'][1] + '/128', 'dev', 'bee0', 'nodad'),
+                     ('link', 'set', 'bee0', 'up'),
+                     ('route', 'add', config['other'][0] + '/32', 'dev', 'bee0', 'advmss', '1096'),
+                     ('-6', 'route', 'add', config['other'][1] + '/128', 'dev', 'bee0', 'advmss', '1096')]:
             h.checked(h.ns(info['pid'], ip, *args), timeout=5)
         emit({'event': 'peer_ready', 'pid': os.getpid(), 'business': info,
               'protocol_pid': member.process.pid, 'ready': ready})
@@ -114,7 +114,7 @@ def peer(config_path, anchor):
             address = config['own'][0 if family == 'ipv4' else 1]
             if op == 'backend':
                 actor = h.spawn(actors, base, h.ns(info['pid'], sys.executable, '-B', '-c',
-                                 h.BACKEND_DRIVER, str(HERE.with_name('m6-vip.py')), address,
+                                 h.BACKEND_DRIVER, str(HERE.with_name('netns-tcp-lab.py')), address,
                                  str(h.TCP_PORT), 'host-peer'), directory, 'tcp-' + family)
                 actor.wait('backend_ready')
                 emit({'event': 'backend_ready', 'family': family})
@@ -260,7 +260,7 @@ def inner(binary, digest, anchor):
             if start_backend:
                 runner.command({'op': 'backend', 'family': family}, 'backend_ready')
             rows = json.loads(h.checked(h.demoted(sys.executable, '-B', '-c', h.CLIENT_DRIVER,
-                                  str(HERE.with_name('m6-vip.py')), other[index], str(h.TCP_PORT),
+                                  str(HERE.with_name('netns-tcp-lab.py')), other[index], str(h.TCP_PORT),
                                   '1', str(h.TCP_BYTES)), timeout=20))
             import hashlib
             h.require(len(rows) == 1 and rows[0]['bytes'] == h.TCP_BYTES

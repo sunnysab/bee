@@ -141,7 +141,10 @@ fn an_unknown_legacy_mode_refuses_before_creating_or_updating_authorization() {
     let pristine = fs::read(fixture.sequence()).unwrap();
     for (mode, error) in [
         (None, "MEMBER_MODE_REQUIRED"),
-        (Some(LegacyMemberMode::Managed), "M8_BINDING_REQUIRED"),
+        (
+            Some(LegacyMemberMode::Managed),
+            "MANAGEMENT_BINDING_REQUIRED",
+        ),
     ] {
         fixture.reject(mode, error);
         assert_eq!(fs::read(fixture.sequence()).unwrap(), pristine);
@@ -162,7 +165,10 @@ fn an_unknown_legacy_mode_refuses_before_creating_or_updating_authorization() {
     assert_ne!(sequence, pristine);
     for (mode, error) in [
         (None, "MEMBER_MODE_REQUIRED"),
-        (Some(LegacyMemberMode::Managed), "M8_BINDING_REQUIRED"),
+        (
+            Some(LegacyMemberMode::Managed),
+            "MANAGEMENT_BINDING_REQUIRED",
+        ),
     ] {
         fixture.reject(mode, error);
         assert_eq!(fs::read(fixture.sequence()).unwrap(), sequence);
@@ -262,15 +268,15 @@ fn a_failed_live_promotion_blocks_business_even_when_disk_remains_unmanaged() {
     ));
     assert!(matches!(
         node.poll(WALL, 0),
-        Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
     ));
     assert!(matches!(
         node.next_record_sequence(),
-        Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
     ));
     assert!(matches!(
         node.enable_management(config, None, WALL, 0),
-        Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
     ));
     assert_eq!(fs::read(fixture.sequence()).unwrap(), before);
     assert!(!fixture.directory.join("state").exists());
@@ -326,7 +332,7 @@ fn a_legacy_unmanaged_member_cannot_enable_management_without_migration() {
     assert!(!fixture.directory.join("state").exists());
     assert!(matches!(
         node.poll(WALL, 0),
-        Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
     ));
 }
 
@@ -404,7 +410,10 @@ fn an_existing_legacy_managed_binding_restores_but_never_overrides_a_conflicting
     assert_eq!(fs::read(fixture.authorization()).unwrap(), auth);
     fs::remove_file(fixture.directory.join("sequence.m8-mode")).unwrap();
     fixture.reject(None, "MEMBER_MODE_REQUIRED");
-    fixture.reject(Some(LegacyMemberMode::Managed), "M8_BINDING_REQUIRED");
+    fixture.reject(
+        Some(LegacyMemberMode::Managed),
+        "MANAGEMENT_BINDING_REQUIRED",
+    );
     assert_eq!(fs::read(fixture.sequence()).unwrap(), before);
     assert_eq!(fs::read(fixture.authorization()).unwrap(), auth);
 }

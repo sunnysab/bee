@@ -27,24 +27,24 @@ Run it only from a fresh user+mount+net namespace:
     unshare --user --map-root-user --mount --net \
       python3 mesh-lab/harness/mesh-nat-fixture.py --matrix [--cell EIM-EIF-sequential]
 
-`--node-stun` additionally runs the built `mesh-lab --json nat_stun` artifact once
+`--node-stun` additionally runs the built `network-fixture --json nat_stun` artifact once
 per cell, inside the client holder's namespace and only after that cell's Python
 client exited: one real Node socket asks all four observer listeners, and the four
 mapped addresses are judged against the mapping the cell already proved. It is
 still not mesh traversal (`mesh_protocol_tested` stays false). The artifact path is
-`$CARGO_TARGET_DIR/debug/mesh-lab` or `target/debug/mesh-lab`; when it is missing
+`$CARGO_TARGET_DIR/debug/examples/network-fixture` or `target/debug/examples/network-fixture`; when it is missing
 the run is BLOCKED before any child exists.
 
 `--matrix --mesh-pair` swaps the Node stage for the frozen single-NAT
 routed-peer experiment: after the same Python four-axis client exits, the lab must
 prove itself again from a live observer snapshot plus the NAT trace, and only then
-do two `mesh-lab --json nat_peer` Actors join the client and observer namespaces,
+do two `network-fixture --json nat_peer` Actors join the client and observer namespaces,
 exchange their bootstrap public keys in memory and carry 8+8 HopAuth DATA packets.
 It is mutually exclusive with `--node-stun`. `mesh_protocol_tested` on a cell is
 true only when both Actors really started, the scope is fixed to
-`single_nat_routed_peer_only`, full M3 stays NOT_TESTED and both public
+`single_nat_routed_peer_only`, the full NAT suite stays NOT_TESTED and both public
 permissions stay false. The artifact is the same fixed
-`$CARGO_TARGET_DIR/debug/mesh-lab`; a missing one is BLOCKED before any child.
+`$CARGO_TARGET_DIR/debug/examples/network-fixture`; a missing one is BLOCKED before any child.
 
 `--self-test` checks the pure gates, the report schema, the strict STUN/judging
 helpers, the Node artifact gate, the mesh-pair judges and the allocator against
@@ -81,7 +81,6 @@ AXIS_PATH = os.path.join(HERE, 'axis-selfcheck.py')
 STUN_PATH = os.path.join(HERE, 'stun-server.py')
 NATSELF_PATH = os.path.join(HERE, 'nat-selfcheck.py')
 LAB_PATH = os.path.join(HERE, 'usernat-lab.sh')
-DOC_PATH = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir, 'docs', 'm3-implementation.md'))
 
 
 def load_module(path, name):
@@ -133,7 +132,7 @@ WORKER_ALARM = 19  # hard lifetime of every worker, so nothing outlives a dead p
 NODE_STUN_ALARM = 6  # the Node bounds itself to a 3s STUN deadline inside this alarm
 NODE_RESULT_TIMEOUT = 7  # outlives the Node's own alarm so a partial run is still read
 NODE_OUTPUT_MAX = 64 << 10  # one JSON line plus stderr chatter fits easily
-NODE_BINARY_NAME = 'mesh-lab'
+NODE_BINARY_NAME = 'network-fixture'
 NODE_BINARY_MAX = 64 << 20  # generous ceiling; the debug binary is far smaller
 NODE_SOCKET = 0  # the one Node socket every observation must come from
 NODE_CHECKS = ('four_servers_observed', 'same_socket', 'same_local_addr',
@@ -227,7 +226,9 @@ NODE_AUTH_STATE = ('neighbors', 'handshakes', 'sessions', 'hop_epochs', 'paths',
 SOURCE_FILES = (
     'mesh-fixture.py', 'usernat.py', 'usernat-lab.sh', 'axis-selfcheck.py',
     'nat-selfcheck.py', 'stun-server.py', 'mesh-nat-fixture.py',
-    'docs/m3-implementation.md',
+    'apps/mesh-lab/examples/network-fixture/main.rs',
+    'apps/mesh-lab/examples/network-fixture/probe.rs',
+    'apps/mesh-lab/examples/network-fixture/peer.rs',
 )
 SOURCE_PATHS = {
     'mesh-fixture.py': FIXTURE_PATH,
@@ -237,7 +238,12 @@ SOURCE_PATHS = {
     'nat-selfcheck.py': NATSELF_PATH,
     'stun-server.py': STUN_PATH,
     'mesh-nat-fixture.py': DRIVER_PATH,
-    'docs/m3-implementation.md': DOC_PATH,
+    'apps/mesh-lab/examples/network-fixture/main.rs':
+        os.path.join(REPO_ROOT, 'apps/mesh-lab/examples/network-fixture/main.rs'),
+    'apps/mesh-lab/examples/network-fixture/probe.rs':
+        os.path.join(REPO_ROOT, 'apps/mesh-lab/examples/network-fixture/probe.rs'),
+    'apps/mesh-lab/examples/network-fixture/peer.rs':
+        os.path.join(REPO_ROOT, 'apps/mesh-lab/examples/network-fixture/peer.rs'),
 }
 
 # One worker entry point runs inside a child netns and calls back into this file,
@@ -508,14 +514,14 @@ def allocation_summary(observations, allocator):
 
 
 def node_binary_path(env=None):
-    """The one fixed artifact path: $CARGO_TARGET_DIR/debug/mesh-lab or repo/target.
+    """The one fixed artifact path: $CARGO_TARGET_DIR/debug/examples/network-fixture or repo/target equivalent.
 
     Only an explicitly supplied CARGO_TARGET_DIR is honoured; no command, IP or
     other file is accepted from the environment, and nothing is searched for.
     """
     env = os.environ if env is None else env
     target = env.get('CARGO_TARGET_DIR') or os.path.join(REPO_ROOT, 'target')
-    return os.path.join(target, 'debug', NODE_BINARY_NAME)
+    return os.path.join(target, 'debug', 'examples', NODE_BINARY_NAME)
 
 
 def artifact_stat_check(mode, size):
@@ -578,7 +584,7 @@ def node_observation_ports(node):
 
 
 def node_verdict(record, expected_mapping, expected_ip):
-    """Judge one `mesh-lab --json nat_stun` stdout record against the real lab.
+    """Judge one `network-fixture --json nat_stun` stdout record against the real lab.
 
     Everything is re-derived here instead of trusting the child's own `status`:
     exit code, the four real server tuples, the actual socket and local address,
@@ -2840,7 +2846,7 @@ def run_matrix(selected, node_stun=False, mesh_pair=False):
             scope=PAIR_SCOPE,
             limits={'single_nat': True, 'dual_nat': False, 'relay': False,
                     'ipv6': False, 'latency': None, 'throughput': None,
-                    'full_m3': 'NOT_TESTED',
+                    'full_nat_suite': 'NOT_TESTED',
                     'public_deployment_allowed': False,
                     'controlled_public_relay_test_allowed': False})
     # `mesh_protocol_tested` answers "was the protocol really attempted in every
@@ -3299,7 +3305,7 @@ def build_parser():
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument('--node-stun', action='store_true',
                        help='after each cell\'s Python client exits, run the built '
-                            'mesh-lab artifact for four same-socket STUN observations')
+                            'network-fixture example for four same-socket STUN observations')
     stage.add_argument('--mesh-pair', action='store_true',
                        help='after each cell\'s Python client exits, prove the lab again '
                             'and run two nat_peer Actors (A behind the NAT, B routed) '
@@ -3369,10 +3375,10 @@ def input_checks(failures):
 def node_checks(failures):
     """Pure Node gate: artifact path/validation and the re-derived pass judgement."""
     fixed_default = node_binary_path({})
-    if fixed_default != os.path.join(REPO_ROOT, 'target', 'debug', NODE_BINARY_NAME):
+    if fixed_default != os.path.join(REPO_ROOT, 'target', 'debug', 'examples', 'network-fixture'):
         failures.append(f'the default Node artifact path is {fixed_default!r}')
     explicit = node_binary_path({'CARGO_TARGET_DIR': '/tmp/one-target'})
-    if explicit != '/tmp/one-target/debug/' + NODE_BINARY_NAME:
+    if explicit != '/tmp/one-target/debug/examples/network-fixture':
         failures.append(f'an explicit CARGO_TARGET_DIR was not honoured: {explicit!r}')
     for ignored in ({'MESH_LAB_NODE': '/bin/sh'}, {'MESH_LAB_NODE_STUN': '--matrix'}):
         if node_binary_path(ignored) != fixed_default:
@@ -3938,7 +3944,7 @@ def trace_checks(failures):
     early = {'event': 'result', 'scenario_id': 'nat_peer', 'role': 'A', 'status': 'BLOCKED',
              'reason': 'guard refusal ' * 100}
     with mock.patch.dict(globals(), {'read_marker': lambda *_: json.dumps(early) + '\n'}):
-        blocked, _process = pair_actor_start('A', held, 7, {'path': '/fixed/mesh-lab'},
+        blocked, _process = pair_actor_start('A', held, 7, {'path': '/fixed/network-fixture'},
                                             lambda *_args, **_kw: FakeProcess(returncode=None))
     if not pair_guard_blocked(blocked) or blocked['result'] != early:
         failures.append('pre-ready guard refusal was misclassified as protocol failure')
@@ -4053,7 +4059,7 @@ def pair_report_checks(report, failures):
 
 
 def self_test():
-    failures = []
+    failures = [f'missing source: {name}' for name, digest in source_hashes().items() if digest is None]
     for name, check in (('stun', stun_checks), ('judging', judging_checks),
                         ('report', report_checks), ('topology', topology_checks),
                         ('input', input_checks), ('node', node_checks),

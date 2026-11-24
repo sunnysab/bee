@@ -70,7 +70,7 @@ fn config_submit_rejection_is_counted_without_management() {
     .unwrap();
     assert!(matches!(
         nodes[0].submit_config(operation, WALL, 0),
-        Err(mesh_core::Error::Invalid("M8_NOT_ENABLED"))
+        Err(mesh_core::Error::Invalid("MANAGEMENT_NOT_ENABLED"))
     ));
     assert_eq!(
         nodes[0].statistics_snapshot(WALL, 0).counters[Counter::ConfigSubmitRejected as usize],

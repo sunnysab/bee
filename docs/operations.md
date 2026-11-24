@@ -1,50 +1,50 @@
-# 运维说明：实验定位、时钟、持久状态与容量
+# 运行、持久状态与恢复
 
-本文汇总当前仍然生效的运维约束。项目是受控实验实现，不构成生产运行手册。
+本文列出成员运行时的约束：进程形态、时钟要求、持久文件与上限、备份与恢复、退出语义和容量耗尽行为。项目是受控网络实现，不构成生产运行手册。
 
-## 1. 实验定位
+## 1. 运行形态
 
-- 成员入口为 `member-daemon CONFIG`、`member-daemon-native CONFIG PERMIT`，通过同用户 Unix socket 控制，SIGINT/SIGTERM 进入收尾；进程仍运行在前台，不安装 systemd 单元。配置与限制见[常驻成员](member-daemon.md)。需要普通宿主 TUN 时使用 `member-host`／`member-host-native`，它们以 root 启动并把协议子进程降权。
-- CLI 的 JSON 上下文与结束横幅、`service/runtime.rs` 的 `ready` 事件都输出 `public_deployment_allowed=false`，受控公网 Relay 许可同样为 `false`。不要据此部署公网 Relay 或对外服务。
-- 原 `member`、`guest`、`fixture` 和实验入口保留。`member`／`guest` 的运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。
-- 没有生产验证。本文不涉及查看或导出凭据、密钥文件内容，也不建议改动宿主网络配置。
+- 常驻入口为 `member-daemon CONFIG`、`member-daemon-native CONFIG PERMIT`，通过同用户 Unix socket 控制，SIGINT/SIGTERM 进入收尾；进程运行在前台，不安装 systemd 单元。配置与限制见[常驻成员](member-daemon.md)。需要普通宿主 TUN 时使用 `member-host`／`member-host-native`，它们以 root 启动并把协议子进程降权。
+- 非常驻的 `member`、`member-native`、`guest`、`fixture` 入口仍可用。`member`／`guest` 的运行期查询与命令走 stdin 的 JSON 行，例如 `{"op":"status"}`、`{"op":"statistics"}`、`{"op":"stop"}`；配置里的 `duration_seconds` 上限 900 秒。这些入口不安装 SIGTERM 处理器，见第 7 节。
+- 所有入口的 JSON 上下文、`ready` 事件与结束横幅都输出 `public_deployment_allowed=false`，公网 Relay 许可同样为 `false`。不要据此部署公网 Relay 或对外服务。
+- 本文不涉及查看或导出凭据、密钥文件内容，也不建议改动宿主网络配置。
 
-## 2. 实验资料与编译缓存
+## 2. 工作目录与编译缓存
 
-- `target/` 只放可再生编译产物；实验状态、日志、授权、抓包、crash artifact、固定二进制与虚拟机磁盘放 `.artifacts/`。临时源码 worktree 不放在 `target/`。
-- 历史记录里的旧绝对路径是来源信息，不是新的运行入口；不要创建符号链接让编译缓存重新指向证据。
-- 清理 Cargo 缓存不会删除 `.artifacts`、授权消费账本、crash 输入或含未提交内容的 worktree。历史冻结工具要迁移运行路径时，必须重新准备其源码与授权绑定，不改旧 pins 求通过。
+- `target/` 只放可再生的编译产物；运行状态、日志、授权材料、抓包与虚拟机磁盘放 `.artifacts/`。临时源码 worktree 不放在 `target/`。
+- 不要把 `target/` 里的缓存路径当作运行入口，也不要为了复用旧产物创建符号链接指回旧位置。
+- 清理 Cargo 缓存不会删除 `.artifacts`、授权消费账本或含未提交内容的 worktree。迁移这些材料时要重新准备源码与授权绑定，不要修改旧材料让检查通过。
 
 ## 3. 时钟与证书窗口
 
 - 每次握手重新生成证书（`crates/mesh-core/src/session.rs`）：`not_before = 当前 wall clock − 1` 秒，`not_after = 当前 wall clock + 7200` 秒。
 - 接收侧（`crates/mesh-core/src/identity.rs::verify_certificate`）在 `begin > now` 或 `end <= now` 时拒绝，错误为 `CERT_EXPIRED_OR_STATIC_MISMATCH`。
 - 因此两端 wall clock 需要在约 1 秒内一致；对端时钟快 2 秒以上即可导致握手失败。上线前先确认时间同步，不要在节点运行期间手工改表。
-- ticket 与 Policy 同样按 wall clock 过期：`authorization` 的 `expire(wall)` 会把过期条目标记为 `denied`，该标记不可清除，只能由更高 revision 的新 ticket 恢复。时钟大幅前跳等价于一次性作废当前授权。
+- 票据与 Policy 同样按 wall clock 过期：`authorization` 的 `expire(wall)` 会把过期条目标记为 `denied`，该标记不可清除，只能由更高 revision 的新票据恢复。时钟大幅前跳等价于一次性作废当前授权。
 
 ## 4. 持久文件、双槽与备份
 
-| 文件 | 结构与已知上限 | 打开失败时的错误 |
+| 文件 | 结构与已知上限 | 常见错误 |
 |---|---|---|
-| M8 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `M8_STATE_CORRUPT`、`M8_STATE_CONTEXT`、`M8_STATE_GENERATION_EXHAUSTED` |
-| M8 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `M8_IPAM_CORRUPT`、`M8_IPAM_CONTEXT`、`M8_IPAM_STATE_REQUIRED` |
-| M6 事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `M6_STATE_REQUIRED`、`M6_STATE_PAIR_MISMATCH`、`M6_STATE_CORRUPT`、`M6_STATE_FULL`、`M6_STATE_FACT_DROPPED` |
-| 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 新成员为 MSQ2、固定 166 字节，保留不可降级的 managed 位；旧成员与 M6/Guest 为 MSQ1、固定 164 字节；分别预留成员 CONTROL 和 M6 事实的序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员恢复）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
+| 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `MANAGEMENT_STATE_CORRUPT`、`MANAGEMENT_STATE_CONTEXT`、`MANAGEMENT_STATE_GENERATION_EXHAUSTED` |
+| 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `IPAM_CORRUPT`、`IPAM_CONTEXT`、`IPAM_STATE_REQUIRED` |
+| 服务事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `SERVICE_STATE_REQUIRED`、`SERVICE_STATE_PAIR_MISMATCH`、`SERVICE_STATE_CORRUPT`、`SERVICE_STATE_FULL`、`SERVICE_STATE_FACT_DROPPED` |
+| 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 新成员为 MSQ2、固定 166 字节，保留不可降级的 managed 位；旧成员与 Guest／服务为 MSQ1、固定 164 字节；分别预留成员 CONTROL 和事实序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员恢复）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
 | 接收侧授权 floor | 512 条条目上限 | `AUTHORIZATION_STORE_REQUIRED`、`AUTHORIZATION_STORE_CORRUPT`、`AUTHORIZATION_STORE_FULL` |
-| M8 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `M8_BINDING_REQUIRED`、`M8_BINDING_INVALID`、`M8_BINDING_CONFLICT` |
+| 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `MANAGEMENT_BINDING_REQUIRED`、`MANAGEMENT_BINDING_INVALID`、`MANAGEMENT_BINDING_CONFLICT` |
 
-- 表中 M8/M6 状态、序号日志和授权 floor 采用双槽，新槽的 generation 为旧槽加 1；打开时两槽都完整解码，任一槽损坏、长度不符、末尾多余字节或跨槽回滚都拒绝，不会退回旧槽。`member.sequence.m8-mode` 是单份不可变绑定，不是双槽存储。
+- 表中治理状态、服务事实、序号日志和授权 floor 采用双槽，新槽的 generation 为旧槽加 1；打开时两槽都完整解码，任一槽损坏、长度不符、末尾多余字节或跨槽回滚都拒绝，不会退回旧槽。`member.sequence.m8-mode` 是单份不可变绑定，不是双槽存储。
 - 备份必须整套、在停止写入之后进行：先停进程，再复制 `state_dir`、`management.state_file` **及其追加 `.ipam` 的地址状态文件**，并记录每个文件的 SHA-256。不能假定治理状态文件一定位于 `state_dir` 内；管理状态和地址状态缺一不可。不要只取单个文件，也不要从不同时刻的备份里各取一半。混用可能触发 `*_CONTEXT` 或配对错误，但同一身份下跨时刻的文件组合**不保证被拒绝**：文件之间没有共同快照代号，成功加载不能证明一致或新鲜。
 - 上表不涵盖配置另外指向的身份、票据与治理凭据。恢复必须仍能提供与状态一致的原身份和经核对的授权；凭据备份需要另行明确授权与访问保护，不能因为复制了 `state_dir` 就假定身份也已备份，更不能为核验而输出秘密内容。
-- 不承诺在线、无停机备份：双槽存储在进程存活期间持有独占锁（`M8_STATE_LOCKED`、`M6_STATE_LOCKED`、`AUTHORIZATION_STORE_LOCKED`、`SEQUENCE_JOURNAL_LOCKED`），运行中复制可能得到跨代字节。不可变的 `m8-mode` 绑定没有这种常驻独占锁，也应作为整套状态保留。
-- 恢复后的文件必须仍是普通文件、属主为运行用户、权限 0600、不是符号链接；M8 还要求配置里的 `state_file` 与绑定记录中的绝对路径一致，换路径会 `M8_BINDING_CONFLICT`。
-- 显式配置 management 且 `initialize=false` 时，缺少 `.m8-mode` 返回 `M8_BINDING_REQUIRED`，不会从配置重建绑定。CLI 在创建成员状态与网络资源前拒绝，直接 SDK 恢复在打开治理状态前拒绝。新 MSQ2 未受管成员可首次 `initialize=true` 启用管理；旧 MSQ1 缺绑定不能首次启用，返回 `MEMBER_MODE_MIGRATION_REQUIRED`，当前不提供迁移工具。
-- 已有有效 `.m8-mode` 时，成员序号日志及其 `.auth` 必须存在；缺序号为 `SEQUENCE_JOURNAL_REQUIRED`，缺授权 floor 为 `AUTHORIZATION_STORE_REQUIRED`。即使两者同时缺失，或序号日志看似 pristine，也不得为该受管身份重新初始化。该拒绝先于成员序号预留和成员 socket 创建；保留文件的字节不变，缺失文件不补齐。这不代表 M6/Guest 的其它日志入口已采用同样策略，也不证明另一份合法旧文件足够新鲜。
-- 新成员使用 MSQ2。Journal 为 managed 而 `.m8-mode` 缺失时，即使省略 management 配置也返回 `M8_BINDING_REQUIRED`；Journal 为 unmanaged 却存在绑定则返回 `MEMBER_MODE_CONFLICT`。这些检查先于授权文件更新、序号预留和成员 socket 创建。不要删除文件后用 `initialize=true` 补建。
+- 不承诺在线、无停机备份：双槽存储在进程存活期间持有独占锁（`MANAGEMENT_STATE_LOCKED`、`SERVICE_STATE_LOCKED`、`AUTHORIZATION_STORE_LOCKED`、`SEQUENCE_JOURNAL_LOCKED`），运行中复制可能得到跨代字节。不可变的模式绑定没有这种常驻独占锁，也应作为整套状态保留。
+- 恢复后的文件必须仍是普通文件、属主为运行用户、权限 0600、不是符号链接；治理状态还要求配置里的 `state_file` 与绑定记录中的绝对路径一致，换路径会 `MANAGEMENT_BINDING_CONFLICT`。
+- 显式配置管理面且 `initialize=false` 时，缺少 `.m8-mode` 返回 `MANAGEMENT_BINDING_REQUIRED`，不会从配置重建绑定。CLI 在创建成员状态与网络资源前拒绝，直接 SDK 恢复在打开治理状态前拒绝。新 MSQ2 未受管成员可首次 `initialize=true` 启用管理；旧 MSQ1 缺绑定不能首次启用，返回 `MEMBER_MODE_MIGRATION_REQUIRED`，当前不提供迁移工具。
+- 已有有效绑定文件时，成员序号日志及其 `.auth` 必须存在；缺序号为 `SEQUENCE_JOURNAL_REQUIRED`，缺授权 floor 为 `AUTHORIZATION_STORE_REQUIRED`。即使两者同时缺失，或序号日志看似 pristine，也不得为该受管身份重新初始化。该拒绝先于成员序号预留和成员 socket 创建；保留文件的字节不变，缺失文件不补齐。这不代表 Guest 与服务侧的其它日志入口已采用同样策略，也不证明另一份合法旧文件足够新鲜。
+- 新成员使用 MSQ2。日志为 managed 而绑定文件缺失时，即使省略管理配置也返回 `MANAGEMENT_BINDING_REQUIRED`；日志为 unmanaged 却存在绑定则返回 `MEMBER_MODE_CONFLICT`。这些检查先于授权文件更新、序号预留和成员 socket 创建。不要删除文件后用 `initialize=true` 补建。
 - 旧 MSQ1 不自动迁移。有有效绑定可按原管理配置恢复；无绑定时默认 `MEMBER_MODE_REQUIRED`。仅在操作方核实该身份原本未受管后，CLI 可设置顶层 `legacy_management_mode: "unmanaged"`，SDK 设置 `enrollment::Config.legacy_mode = Some(LegacyMemberMode::Unmanaged)`；旧格式每次启动都需要保留该声明。`managed` 声明仍须原绑定，不能修复绑定丢失。错误声明旧模式无法靠 MSQ1 字节识别。
-- SDK 必须先调用 `enable_management`，成功后再创建 Service/Guest/Exposure 工作对象。已启用 Service 时首次启用管理返回 `M8_ENABLE_REQUIRES_SERVICE_STOPPED`，不提升 Journal。CLI 已按此顺序执行。
-- 开始持久提升后，Journal 写入、治理 Plane 打开或绑定保存任一步失败，当前 Node 实例永久拒绝业务，返回 `M8_VIEW_UNAVAILABLE`，不能忽略错误继续使用或同实例重试。销毁 Node，保留状态再核对恢复条件。若提升在任何写入之前失败、磁盘仍是完整 unmanaged，新进程仍可合法按 unmanaged 启动；已经持久化 managed 的实例缺绑定则拒绝启动。
-- M6 有独立的配对规则：在权限有效的既有目录中，`initialize=false` 时，`m6.state`、`m6.sequence` 缺任一或同时缺失均为 `M6_STATE_REQUIRED`；不能把 `initialize=true` 当作丢失状态的修复手段。回归只覆盖目录不被并发修改的情形，不保证合法旧文件的新鲜性。
+- SDK 必须先调用 `enable_management`，成功后再创建 Service／Guest／Exposure 工作对象。已启用 Service 时首次启用管理返回 `MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED`，不提升日志。CLI 已按此顺序执行。
+- 开始持久提升后，日志写入、治理 Plane 打开或绑定保存任一步失败，当前 Node 实例永久拒绝业务，返回 `MANAGEMENT_VIEW_UNAVAILABLE`，不能忽略错误继续使用或同实例重试。销毁 Node，保留状态再核对恢复条件。若提升在任何写入之前失败、磁盘仍是完整 unmanaged，新进程仍可合法按 unmanaged 启动；已经持久化 managed 的实例缺绑定则拒绝启动。
+- 服务事实有独立的配对规则：在权限有效的既有目录中，`initialize=false` 时，`m6.state`、`m6.sequence` 缺任一或同时缺失均为 `SERVICE_STATE_REQUIRED`；不能把 `initialize=true` 当作丢失状态的修复手段。回归只覆盖目录不被并发修改的情形，不保证合法旧文件的新鲜性。
 - 历史管理模式判据只覆盖仍保有 MSQ2 的成员；旧 MSQ1 缺绑定默认拒绝，由操作方核实旧模式。整套状态回滚无法仅靠这些文件判新鲜，恢复前必须核对 manifest、治理与撤销事实，启动后确认 `config_status` 可用，不能只看 `ready`。
 
 ## 5. 只读诊断
@@ -55,29 +55,29 @@
 
 ## 6. 容量上限与耗尽行为
 
-- 治理状态镜像超过 8,388,564 字节拒绝提交（`M8_STATE_IMAGE_TOO_LARGE`）；generation 用尽后存储被标记为 poisoned，不再发布候选状态。
-- M6 事实存储满 4096 行后拒绝新增（`M6_STATE_FULL`）；Policy、GuestGrant、Revocation 属于不可变事实，不能被删除；`unavailable` 标志一旦置位不可回退。
-- 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的 ticket 只更新自身条目。
-- Policy 平面（`crates/mesh-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`M6_STATE_UNAVAILABLE_STICKY`），没有回收接口。
+- 治理状态镜像超过 8,388,564 字节拒绝提交（`MANAGEMENT_STATE_IMAGE_TOO_LARGE`）；generation 用尽后存储被标记为 poisoned，不再发布候选状态。
+- 服务事实存储满 4096 行后拒绝新增（`SERVICE_STATE_FULL`）；Policy、GuestGrant、Revocation 属于不可变事实，不能被删除；`unavailable` 标志一旦置位不可回退。
+- 授权 floor 满 512 条后拒绝新节点（`AUTHORIZATION_STORE_FULL`），既有条目不会被驱逐；新 revision 的票据只更新自身条目。
+- Policy 平面（`crates/mesh-core/src/service/policy.rs`）全局 1024 事件、每 key 128 事件、每条最多 16 个父事件。超限时置 `unavailable` 并返回 `CapacityDenied`，此后写入得到 `POLICY_UNAVAILABLE`；该标志在存储层同样粘滞（`SERVICE_STATE_UNAVAILABLE_STICKY`），没有回收接口。
 - 运行时并发项：roots、binds、bootstraps 各不超过 4；proxy 与 exposure 各不超过 16；stdin 单行 JSON 不超过 64 KiB；命令体不超过 1250 个十六进制字符；状态报告只列 64 条路径、128 条流。
 - 容量耗尽时先停止继续消耗并保留状态；降低负载不能清除已经粘滞的 unavailable/poisoned 状态。需要新的治理域、身份或容量方案时必须走明确授权流程，不能删除状态文件或驱逐 live replay/dedup 条目来恢复服务，否则会解除反回滚保护。
 
 ## 7. 退出语义
 
-下列 stdin、运行期限和默认 SIGTERM 行为适用于原 `member`／`guest` 入口，不适用于 `member-daemon`／`member-daemon-native`，也不规定 SDK 宿主的信号或整体退出策略。
+下列 stdin、运行期限和默认 SIGTERM 行为适用于非常驻的 `member`／`guest` 入口，不适用于 `member-daemon`／`member-daemon-native`，也不规定 SDK 宿主的信号或整体退出策略。
 
-- 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、退休 Native 能力、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
-- SIGTERM：原 `member`／`guest` 入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务 join 或远端资源释放。`member-daemon`／`member-daemon-native` 已处理 SIGINT/SIGTERM 并进入收尾，边界见[常驻成员](member-daemon.md)。
+- 正常退出：stdin 关闭、发送 `{"op":"stop"}`，或 `duration_seconds` 到期。此时依次关闭 TCP 承载、释放原生网络许可、关闭 Guest、取消 exposure 代理、`shutdown_service`，最后输出 `stopped` 事件。
+- SIGTERM：非常驻的 `member`／`guest` 入口未安装信号处理器，默认直接终止，不执行上述异步收尾，因此不保证日志落盘、任务 join 或远端资源释放。`member-daemon`／`member-daemon-native` 已处理 SIGINT/SIGTERM 并进入收尾，边界见[常驻成员](member-daemon.md)。
 - SIGKILL：不可捕获，必然跳过全部收尾。
-- 正常退出按各模块执行本地停止与释放尝试；存储系统调用依赖内核返回，不承诺 SDK 整体有硬退出上限。daemon 还显式等待管理 writer 关闭，不能把所有入口的 `stopped`、返回或 future 取消统一解释为所有 worker 已退出。也不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约，只有经授权的独立网关状态核验才能确认远端结果。
-- bound SDK 提供 `Client::shutdown_and_wait(&self) -> Result<(), BindingError>`，旧 `shutdown` 方法体保持不变。新方法持有主任务 owner 等待 join，再等待同一 tracker 中已登记的子任务 future 及未领取结果完成析构；空 handle 重入仍继续等待，历史 `Err` 不改写成 `Ok`。它没有硬退出期限，调用方必须持续驱动等待 future 和 runtime；unbound 返回 `NotBound`。返回不证明远端删除、外部 Client/Factory 或 Node 主 socket 已释放，也不等于逐个 child join。该 API 尚未接入 Node、正式 run 或 Discovery。
+- 正常退出按各模块执行本地停止与释放尝试；存储系统调用依赖内核返回，不承诺整体有硬退出上限。daemon 还显式等待管理 writer 关闭，不能把所有入口的 `stopped`、返回或 future 取消统一解释为所有 worker 已退出。也不保证远端网关已删除映射。SIGKILL、响应丢失或网关拒绝可能遗留租约，只有经授权的独立网关状态核验才能确认远端结果。
+- bound SDK 提供 `Client::shutdown_and_wait(&self) -> Result<(), BindingError>`，`shutdown` 方法保持不变。新方法持有主任务 owner 等待 join，再等待同一 tracker 中已登记的子任务 future 及未领取结果完成析构；空 handle 重入仍继续等待，历史 `Err` 不改写成 `Ok`。它没有硬退出期限，调用方必须持续驱动等待 future 和 runtime；unbound 返回 `NotBound`。返回不证明远端删除、外部 Client/Factory 或 Node 主 socket 已释放，也不等于逐个 child join。Node、正式运行入口和 Discovery 未使用该 API。
 - 前台进程异常退出后，先确认进程已消失再动状态目录，避免与残留进程的文件锁冲突。
 
 ## 8. 复验与恢复步骤
 
-1. 停止写入：原 `member`／`guest` 优先通过 stdin 发送 `{"op":"stop"}` 并等待 `stopped`；daemon 使用[本地控制 socket](member-daemon.md)停止。无响应时按第 7 节理解残留，不要在进程仍存活时改文件。
+1. 停止写入：非常驻的 `member`／`guest` 优先通过 stdin 发送 `{"op":"stop"}` 并等待 `stopped`；daemon 使用[本地控制 socket](member-daemon.md)停止。无响应时按第 7 节理解残留，不要在进程仍存活时改文件。
 2. 保留原字节：整目录复制到新位置并记录 SHA-256；原件不修改、不删除。
-3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `mesh-lab member <config>` 前台启动。management 的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `M8_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
+3. 在副本上核验：使用单独配置，明确设置 `initialize=false`；恢复核验不得使用初始化模式。状态文件或配对缺失时停止并标记 BLOCKED，不能初始化补齐。再把 `state_dir` 指向副本，用 `mesh-lab member <config>` 前台启动。管理面的 `state_file` 还受绑定文件中的绝对路径约束，换路径会报 `MANAGEMENT_BINDING_CONFLICT`，需在隔离主机保持同一绝对路径才可核验。启动仍会写文件、创建网络资源，只能在隔离环境的副本上做，不对原目录执行。
 4. 判断结果：能 `ready` 且 `status` 正常，只证明副本满足本地加载条件，**不证明它是最新状态，也不证明可以安全重新加入原网络**。整份旧快照可能内部一致，但丢失后来的撤销和序号预留；未经权威端及其他可信状态核对，不得把它作为可上线的回退点。报 `*_CORRUPT`、generation 不连续或跨槽回滚，则连本地加载条件也不成立。
 5. 当前没有旧身份损坏状态修复实现：不存在重建损坏槽、回退到旧槽或重算校验的受支持流程。这种情况把状态标记为 BLOCKED，保留全部原字节与哈希作为证据，不要手改字节、不要清空目录、不要删文件来解除 floor 或腾容量。
 6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续。

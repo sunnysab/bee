@@ -1,4 +1,4 @@
-//! Typed bodies for `M6R1` GuestGrant, GuestConsent and Revocation (ADR M6, section 5).
+//! Typed bodies for `M6R1` GuestGrant, GuestConsent and Revocation.
 //!
 //! These codecs validate bytes and structural invariants only. They do **not** verify
 //! signatures, issuer membership/revision, ACL or PolicyHead freshness, Grant/Consent
@@ -339,7 +339,7 @@ impl Revocation {
 /// Pinned fixture record by name; public test seed only.
 #[cfg(test)]
 fn fixture(name: &str) -> super::Record {
-    for line in include_str!("../../tests/data/m6-objects.txt").lines() {
+    for line in include_str!("../../tests/data/service-objects.txt").lines() {
         let mut fields = line.split(' ');
         if fields.next() != Some(name) {
             continue;

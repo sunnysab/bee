@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::mpsc;
 const MAX_JSON: usize = 64 * 1024;
 fn bad() -> Error {
-    Error::Invalid("BAD_M6_CONFIG_OR_COMMAND")
+    Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND")
 }
 pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k).and_then(Value::as_str).ok_or_else(bad)
@@ -58,7 +58,7 @@ pub(crate) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
         || m.permissions().mode() & 0o077 != 0
         || m.len() > max as u64
     {
-        return Err(Error::Invalid("UNSAFE_M6_CONFIG_FILE"));
+        return Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
     }
     let mut b = Vec::new();
     Read::by_ref(&mut f)
@@ -321,7 +321,7 @@ fn maintain_proxies(
             Ok(plan) if !plan.backends.is_empty() => {
                 managed.apply(plan, Instant::now() + Duration::from_secs(2));
             }
-            Err(Error::Invalid("M6_COMMIT_BUSY")) => managed.proxy.pause(),
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => managed.proxy.pause(),
             _ => managed.proxy.disable(),
         }
     }
@@ -374,7 +374,7 @@ fn maintain_exposures(
             Ok(()) => {
                 entries.insert(id, entry);
             }
-            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
                 entry.proxy.pause();
                 entries.insert(id, entry);
             }
@@ -404,9 +404,9 @@ fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
         ("loopback", false) => Ok(Some(crate::NetScope::LoopbackLab)),
         ("isolated", false) => Ok(Some(crate::NetScope::IsolatedLab)),
         ("native", true) => Ok(None),
-        ("native", false) => Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
-        (_, true) => Err(Error::Invalid("M6_NATIVE_SCOPE_REQUIRED")),
-        _ => Err(Error::Invalid("M6_REAL_NETWORK_PERMIT_REQUIRED")),
+        ("native", false) => Err(Error::Invalid("SERVICE_REAL_NETWORK_PERMIT_REQUIRED")),
+        (_, true) => Err(Error::Invalid("SERVICE_NATIVE_SCOPE_REQUIRED")),
+        _ => Err(Error::Invalid("SERVICE_REAL_NETWORK_PERMIT_REQUIRED")),
     }
 }
 
@@ -436,7 +436,9 @@ fn exposure_proxy(
         });
     }
     if !plan.lease.listen.ip().is_loopback() {
-        return Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"));
+        return Err(Error::Invalid(
+            "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED",
+        ));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;
     Ok(if node.host_guard.is_some() {
@@ -607,7 +609,7 @@ fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
             // The transaction id never leaves the Node, and nothing is marked as authenticated.
             Ok(json!({"event":"stun_started","socket":socket,"server":server}))
         }
-        _ => Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
+        _ => Err(Error::Invalid("SERVICE_COMMAND_NOT_ALLOWED")),
     }
 }
 
@@ -1065,7 +1067,7 @@ async fn serve_config(
             && std::fs::canonicalize(&requested.state_file)? != stored.state_file
         {
             // Preserve the CLI's path check before any member persistence is opened.
-            return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+            return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
         }
     }
     // Resolve Native authorization before the additional Journal format precheck.
@@ -1184,7 +1186,7 @@ async fn serve_config(
         None => {
             let pid = u32::try_from(number(cfg, "business_pid")?).map_err(|_| bad())?;
             let inode = number(cfg, "business_inode")?;
-            (pid, inode, Tun::open_in_owned_namespace(pid, inode, "m6tun0")?)
+            (pid, inode, Tun::open_in_owned_namespace(pid, inode, "bee0")?)
         }
     };
     if let Some(permit) = &node.native {
@@ -1383,7 +1385,7 @@ async fn serve_config(
                         let proposal=mesh_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
                         Ok(json!({"event":"config_queued","id":hex(&id),"committed":false}))
                     },
-                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("M8_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
+                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":hex(&state.head().1),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"business_materialized":node.managed_business_ready(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":hex(&entry.id),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),
                     // Local intent only: drops this node's own demand so the same controller and
                     // path machinery must rebuild it. No peer state, grant or Trust is edited.
@@ -1401,7 +1403,7 @@ async fn serve_config(
                     "proxy"=>{
                         keys(&v,&["op","service","ipv6"])?;
                         let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
-                        if proxies.len()>=16 || retiring.full() || proxies.contains_key(&service){return Err(Error::Invalid("M6_PROXY_RESOURCE_OR_DUPLICATE"));}
+                        if proxies.len()>=16 || retiring.full() || proxies.contains_key(&service){return Err(Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE"));}
                         let plan=node.service_proxy_plan(service,family6,wall,now)?;
                         if proxies.values().any(|p|p.plan.listen==plan.listen){return Err(Error::Invalid("VIP_CONFLICT"));}
                         let listen=plan.listen;
@@ -1446,7 +1448,7 @@ async fn serve_config(
                     "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
                     "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
-                    _=>Err(Error::Invalid("M6_COMMAND_NOT_ALLOWED")),
+                    _=>Err(Error::Invalid("SERVICE_COMMAND_NOT_ALLOWED")),
                 }
             });
                 if node.management_pending() || node.service_pending() {
@@ -1454,7 +1456,7 @@ async fn serve_config(
                     next_proxy_refresh = now;
                 }
                 if node.service_pending() {
-                    if matches!(&command, Err(Error::Invalid("M6_COMMIT_BUSY"))) {
+                    if matches!(&command, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))) {
                         queued_command = Some(Some(CommandInput { bytes, reply }));
                     } else {
                         deferred_response = Some((command, reply));
@@ -1525,7 +1527,7 @@ async fn serve_config(
     if let Some((response, reply)) = deferred_response {
         let response = match &service_cleanup {
             Ok(()) => response,
-            Err(_) => Err(Error::Invalid("M6_PERSISTENCE_FAILED")),
+            Err(_) => Err(Error::Invalid("SERVICE_PERSISTENCE_FAILED")),
         };
         reply_to(reply, response)?;
     }
@@ -1773,7 +1775,9 @@ mod tests {
         };
         assert!(matches!(
             exposure_proxy(&nodes[0], &plan, 0, 0),
-            Err(Error::Invalid("M6_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"))
+            Err(Error::Invalid(
+                "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"
+            ))
         ));
         let unrelated = crate::permit::tests::with_synthetic_native(&mut nodes[1], &[], |node| {
             node.native.as_ref().unwrap().clone()
@@ -1803,7 +1807,7 @@ mod tests {
     impl Dir {
         fn new() -> Self {
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
-            let name = format!("bee-m6-native-{}-{n:x}", std::process::id());
+            let name = format!("bee-native-{}-{n:x}", std::process::id());
             let path = std::env::temp_dir().join(name);
             std::fs::create_dir(&path).unwrap();
             Self(path)
@@ -1833,7 +1837,7 @@ mod tests {
         let started = Instant::now();
         assert!(matches!(
             protected(&fifo, 189),
-            Err(Error::Invalid("UNSAFE_M6_CONFIG_FILE"))
+            Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
@@ -1946,7 +1950,7 @@ mod tests {
             }
             assert!(matches!(
                 run(&path),
-                Err(Error::Invalid("M8_BINDING_REQUIRED"))
+                Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
             ));
             assert!(!state.join("member.sequence.m8-mode").exists());
             assert!(!state.join("service").exists());
@@ -1991,7 +1995,7 @@ mod tests {
         write_protected(&path, automatic.to_string().as_bytes());
         assert!(matches!(
             run(&path),
-            Err(Error::Invalid("M8_BINDING_REQUIRED"))
+            Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
         ));
         assert_eq!(
             std::fs::read(state.join("member.sequence")).unwrap(),
@@ -2042,7 +2046,7 @@ mod tests {
         std::os::unix::fs::symlink(&relocated, &governance).unwrap();
         let result = run(&path);
         assert!(
-            matches!(result, Err(Error::Invalid("M8_BINDING_CONFLICT"))),
+            matches!(result, Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))),
             "{result:?}"
         );
         assert_eq!(
@@ -2063,7 +2067,7 @@ mod tests {
         write_protected(&path, br#"{"tcp":{"listen":[],"dial":[]}}"#);
         assert!(matches!(
             run(&path),
-            Err(Error::Invalid("M6_TCP_NATIVE_REQUIRED"))
+            Err(Error::Invalid("SERVICE_TCP_NATIVE_REQUIRED"))
         ));
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());

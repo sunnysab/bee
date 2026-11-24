@@ -1,4 +1,4 @@
-//! Core positive and negative cases for the M8 governance chain; no network, no files.
+//! Core positive and negative cases for the governance chain; no network, no files.
 
 use super::*;
 use crate::identity::{Identity, node_id};
@@ -204,12 +204,12 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     assert_eq!(state.head(), head);
     assert_eq!(state.acl(&[3; 32], &[10; 16], NOW), Access::Deny);
@@ -233,12 +233,12 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     assert_eq!(state.head(), head);
     assert_eq!(state.claims()[0].pool, [10; 16]);
@@ -264,7 +264,7 @@ fn regression_prepare_rejects_author_sequence_conflicts_without_signing() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("M8_AUTHOR_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
     ));
     assert_eq!(state.head(), head);
     assert!(!state.is_unavailable());
@@ -292,7 +292,7 @@ fn regression_same_op_with_a_different_seal_is_a_root_fork() {
     let fork = Commit::signed(&root(), first.op, 1, [0; 32], NOW + 1).unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("M8_ROOT_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
     ));
     assert!(state.is_unavailable());
 }
@@ -358,14 +358,14 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     .unwrap();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(!state.is_unavailable());
     let head = state.head();
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(state.is_unavailable());
     assert_eq!(state.head(), head);
@@ -394,7 +394,7 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     .unwrap();
     assert!(matches!(
         state.merge_history(&old),
-        Err(Error::Invalid("M8_STALE_SNAPSHOT"))
+        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
     ));
     assert!(state.capability(&proof, NOW).is_none());
     let history = state.commits();
@@ -404,13 +404,13 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     assert!(restarted.capability(&proof, NOW).is_none());
     assert!(matches!(
         restarted.merge_history(&old),
-        Err(Error::Invalid("M8_STALE_SNAPSHOT"))
+        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
     ));
     let mut changed = history;
     changed[0].signature[0] ^= 1;
     assert!(matches!(
         restarted.merge_history(&changed),
-        Err(Error::Invalid("M8_SNAPSHOT_CONFLICT"))
+        Err(Error::Invalid("MANAGEMENT_SNAPSHOT_CONFLICT"))
     ));
     assert!(restarted.capability(&proof, NOW).is_none());
 }
@@ -541,7 +541,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     bare.signature = author.sign(&unsigned);
     assert!(matches!(
         bare.verify(NET, EPOCH, NOW),
-        Err(Error::Invalid("M8_BAD_SIGNATURE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
     ));
 
     let mut state = fresh();
@@ -560,7 +560,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     bare_commit.signature = root().sign(&body);
     assert!(matches!(
         bare_commit.verify(&root().public(), NET, EPOCH),
-        Err(Error::Invalid("M8_BAD_SIGNATURE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
     ));
 
     // Ops and seals both hash their signatures.
@@ -609,13 +609,13 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     magic[3] = b'2';
     assert!(matches!(
         Op::decode(&magic),
-        Err(Error::Invalid("M8_BAD_OP_MAGIC"))
+        Err(Error::Invalid("MANAGEMENT_BAD_OP_MAGIC"))
     ));
     let mut schema = bytes.clone();
     schema[5] = 2;
     assert!(matches!(
         Op::decode(&schema),
-        Err(Error::Invalid("M8_BAD_OP_SCHEMA"))
+        Err(Error::Invalid("MANAGEMENT_BAD_OP_SCHEMA"))
     ));
     let mut count = bytes.clone();
     count[134] = 5;
@@ -624,7 +624,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     unsorted[135..167].copy_from_slice(&[9; 32]);
     assert!(matches!(
         Op::decode(&unsorted),
-        Err(Error::Invalid("M8_BAD_PARENTS"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"))
     ));
     let mut duplicate = bytes.clone();
     duplicate[135..167].copy_from_slice(&[2; 32]);
@@ -637,26 +637,26 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     zero_epoch[38..46].fill(0);
     assert!(matches!(
         Op::decode(&zero_epoch),
-        Err(Error::Invalid("M8_ZERO_EPOCH"))
+        Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"))
     ));
     // Author sequences start at one.
     let mut zero_seq = bytes.clone();
     zero_seq[78..86].fill(0);
     assert!(matches!(
         Op::decode(&zero_seq),
-        Err(Error::Invalid("M8_ZERO_AUTHOR_SEQ"))
+        Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR_SEQ"))
     ));
     let mut tag = bytes.clone();
     tag[action_at] = 12;
     assert!(matches!(
         Op::decode(&tag),
-        Err(Error::Invalid("M8_BAD_ACTION_TAG"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG"))
     ));
     let mut action_length = bytes.clone();
     action_length[action_at - 1] = 0;
     assert!(matches!(
         Op::decode(&action_length),
-        Err(Error::Invalid("M8_BAD_ACTION_LENGTH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
     ));
 
     // Booleans are only 0 or 1.
@@ -673,7 +673,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     bad_flag[41] = 2;
     assert!(matches!(
         Action::decode(&bad_flag),
-        Err(Error::Invalid("M8_BAD_FLAG"))
+        Err(Error::Invalid("MANAGEMENT_BAD_FLAG"))
     ));
     // IPv4 lives in the low four bytes of the 16-byte address, family is 4 or 6.
     let pool = Action::SetIpPool(SetIpPool {
@@ -691,13 +691,13 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     bad_family[33] = 5;
     assert!(matches!(
         Action::decode(&bad_family),
-        Err(Error::Invalid("M8_BAD_FAMILY"))
+        Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
     ));
     let mut bad_v4 = pool.clone();
     bad_v4[34] = 1;
     assert!(matches!(
         Action::decode(&bad_v4),
-        Err(Error::Invalid("M8_BAD_IPV4"))
+        Err(Error::Invalid("MANAGEMENT_BAD_IPV4"))
     ));
     // A pool prefix holds no host bits; the same validation covers Rust values.
     let host_bits = Action::SetIpPool(SetIpPool {
@@ -710,13 +710,13 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     });
     assert!(matches!(
         host_bits.encode(),
-        Err(Error::Invalid("M8_BAD_PREFIX"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
     // Empty or unknown permission bits, zero identifiers, empty roles.
     for mask in [0u16, 0x80] {
         assert!(matches!(
             grant_principal(PrincipalId([1; 32]), mask, Scope::Network, PERMANENT).encode(),
-            Err(Error::Invalid("M8_BAD_PERMISSION"))
+            Err(Error::Invalid("MANAGEMENT_BAD_PERMISSION"))
         ));
     }
     assert!(
@@ -731,7 +731,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
             max_lease_secs: 0,
         })
         .encode(),
-        Err(Error::Invalid("M8_BAD_GUEST_LEASE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
     ));
     assert!(
         Action::SetGuestPolicy(SetGuestPolicy {
@@ -762,18 +762,18 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         op.verify(NET, EPOCH, NOW),
-        Err(Error::Invalid("M8_BAD_NETWORK"))
+        Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"))
     ));
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("M8_BAD_NETWORK"))
+        Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"))
     ));
     let mut crossed = claims(1, NOW, [0; 32], vec![]);
     crossed.epoch = 2;
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("M8_BAD_EPOCH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"))
     ));
 
     let mut tampered = Op::signed(
@@ -786,7 +786,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let sealed = Commit::signed(&root(), tampered, 1, [0; 32], NOW).unwrap();
     assert!(matches!(
         state.accept(sealed),
-        Err(Error::Invalid("M8_BAD_SIGNATURE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
     ));
 
     // A root seal never substitutes for the op's own authorization.
@@ -805,7 +805,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     .unwrap();
     assert!(matches!(
         state.accept(unauthorized),
-        Err(Error::Invalid("M8_PROOF_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"))
     ));
     assert_eq!(state.head(), (0, [0; 32]));
     assert!(state.member(&[0x21; 32], NOW).is_none());
@@ -836,7 +836,7 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(late, &root(), NOW - 10),
-        Err(Error::Invalid("M8_TIME_REGRESSION"))
+        Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"))
     ));
     // Only the configured root may append.
     let next = Op::signed(
@@ -847,7 +847,7 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(next, &admin(), NOW + 1),
-        Err(Error::Invalid("M8_BAD_ROOT"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ROOT"))
     ));
 }
 
@@ -903,7 +903,7 @@ fn an_administrator_commits_without_being_a_mesh_member() {
     );
     assert!(matches!(
         state.accept(denied),
-        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     ));
 }
 
@@ -941,7 +941,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(wider_mask),
-        Err(Error::Invalid("M8_MASK_ESCALATION"))
+        Err(Error::Invalid("MANAGEMENT_MASK_ESCALATION"))
     ));
     let wider_scope = forge(
         &state,
@@ -952,7 +952,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(wider_scope),
-        Err(Error::Invalid("M8_SCOPE_ESCALATION"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"))
     ));
     // A one-hour grant cannot be delegated for two hours.
     let limited = seal(
@@ -978,7 +978,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(longer),
-        Err(Error::Invalid("M8_TERM_ESCALATION"))
+        Err(Error::Invalid("MANAGEMENT_TERM_ESCALATION"))
     ));
     // An explicit short authorization really expires; nothing renews it implicitly.
     assert!(state.capability(&limited_proof, NOW + 3601).is_none());
@@ -1041,7 +1041,7 @@ fn proof_chain_depth_is_bounded() {
     );
     assert!(matches!(
         state.accept(fifth),
-        Err(Error::Invalid("M8_PROOF_DEPTH"))
+        Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))
     ));
 }
 
@@ -1103,7 +1103,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(foreign),
-        Err(Error::Invalid("M8_NOT_ANCESTOR"))
+        Err(Error::Invalid("MANAGEMENT_NOT_ANCESTOR"))
     ));
 
     // Root revocation kills new writes on the chain and keeps the committed member.
@@ -1127,7 +1127,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(after),
-        Err(Error::Invalid("M8_REVOKED_CAPABILITY"))
+        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
     ));
     // The tombstone is permanent and cannot be revoked twice.
     let again = forge(
@@ -1139,7 +1139,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(again),
-        Err(Error::Invalid("M8_CAPABILITY_REVOKED"))
+        Err(Error::Invalid("MANAGEMENT_CAPABILITY_REVOKED"))
     ));
     assert_eq!(state.head().0, 5);
 }
@@ -1156,7 +1156,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("M8_MISSING_DEPS"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
     ));
     let sealed = Commit::signed(
         &root(),
@@ -1173,7 +1173,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.accept(sealed),
-        Err(Error::Invalid("M8_MISSING_DEPS"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
     ));
     // A gap in the root chain is a missing predecessor, not a new sequence.
     let first = seal(
@@ -1199,7 +1199,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.accept(jump),
-        Err(Error::Invalid("M8_MISSING_DEPS"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
     ));
     assert_eq!(state.head().0, 1);
 }
@@ -1225,7 +1225,7 @@ fn one_hundred_replays_apply_once() {
         Commit::signed(&root(), commit.op.clone(), 2, commit.id().unwrap(), NOW + 1).unwrap();
     assert!(matches!(
         state.accept(resubmitted),
-        Err(Error::Invalid("M8_OP_RESUBMITTED"))
+        Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"))
     ));
     assert_eq!(state.commits().len(), 1);
 }
@@ -1261,10 +1261,13 @@ fn author_equivocation_isolates_only_that_author() {
     );
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("M8_AUTHOR_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
     ));
     assert_eq!(state.diagnostics().len(), 1);
-    assert_eq!(state.diagnostics()[0].code, "M8_AUTHOR_EQUIVOCATION");
+    assert_eq!(
+        state.diagnostics()[0].code,
+        "MANAGEMENT_AUTHOR_EQUIVOCATION"
+    );
     assert_eq!(state.head().0, 2);
     let later = forge(
         &state,
@@ -1275,7 +1278,7 @@ fn author_equivocation_isolates_only_that_author() {
     );
     assert!(matches!(
         state.accept(later),
-        Err(Error::Invalid("M8_AUTHOR_ISOLATED"))
+        Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"))
     ));
     // An independent administrator is unaffected.
     let peer = other();
@@ -1333,10 +1336,10 @@ fn root_equivocation_fails_closed() {
     .unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("M8_ROOT_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(state.diagnostics()[0].code, "M8_ROOT_EQUIVOCATION");
+    assert_eq!(state.diagnostics()[0].code, "MANAGEMENT_ROOT_EQUIVOCATION");
     assert_eq!(state.head().0, 2);
     // Once unavailable, not even the genuine next commit is applied.
     assert!(state.accept(second).is_err());
@@ -1355,7 +1358,7 @@ fn root_equivocation_fails_closed() {
     .unwrap();
     assert!(matches!(
         state.accept(next),
-        Err(Error::Invalid("M8_UNAVAILABLE"))
+        Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"))
     ));
 }
 
@@ -1419,7 +1422,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(stale),
-        Err(Error::Invalid("M8_STALE_RULE_EXPECTED"))
+        Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"))
     ));
     let unmotivated = forge(
         &state,
@@ -1433,7 +1436,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(unmotivated),
-        Err(Error::Invalid("M8_RULE_EXPECTED_NOT_PARENT"))
+        Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
     ));
     seal(
         &mut state,
@@ -1474,7 +1477,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(twice),
-        Err(Error::Invalid("M8_RULE_REMOVED"))
+        Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"))
     ));
 }
 
@@ -1509,7 +1512,7 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
     );
     assert!(matches!(
         state.accept(foreign),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     seal(
         &mut state,
@@ -1596,7 +1599,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     );
     assert!(matches!(
         state.accept(twice),
-        Err(Error::Invalid("M8_MEMBER_REMOVED"))
+        Err(Error::Invalid("MANAGEMENT_MEMBER_REMOVED"))
     ));
 }
 
@@ -1672,7 +1675,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(outside),
-        Err(Error::Invalid("M8_OUT_OF_POOL"))
+        Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
     ));
     let stranger = forge(
         &state,
@@ -1692,7 +1695,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(stranger),
-        Err(Error::Invalid("M8_NOT_A_MEMBER"))
+        Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"))
     ));
     // Releasing an unknown claim cannot borrow any pool scope.
     let unknown = forge(
@@ -1704,7 +1707,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(unknown),
-        Err(Error::Invalid("M8_UNKNOWN_CLAIM"))
+        Err(Error::Invalid("MANAGEMENT_UNKNOWN_CLAIM"))
     ));
     let released = seal(
         &mut state,

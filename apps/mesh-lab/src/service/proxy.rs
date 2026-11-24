@@ -21,11 +21,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         for service in p.registry.endpoint_services(own, port) {
             if self.management_view.as_ref().is_some_and(|view| {
@@ -81,16 +81,16 @@ impl Node {
         let policy_head = match self.service_policy(key, wall, now)? {
             Decision::Absent => None,
             Decision::Allow(id) => Some(id),
-            _ => return Err(Error::Invalid("M6_SERVICE_ACL_DENIED")),
+            _ => return Err(Error::Invalid("SERVICE_ACL_DENIED")),
         };
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let (_, definition) = p
             .registry
             .definition(&service, &e.members, wall, now)
@@ -139,7 +139,7 @@ impl Node {
                     .insert(address, candidate.target)
                     .is_some_and(|old| old != candidate.target)
             {
-                return Err(Error::Invalid("M6_PROXY_ADDRESS_CONFLICT"));
+                return Err(Error::Invalid("SERVICE_PROXY_ADDRESS_CONFLICT"));
             }
             backends.push(SocketAddr::new(address, candidate.port));
         }

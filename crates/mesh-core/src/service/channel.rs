@@ -1,7 +1,7 @@
 //! Opaque Guest-only Noise and DATA adapters, never ordinary membership credentials.
 //!
 //! Callers must remint authorization before every operation. A snapshot lasts at most
-//! 500ms and never across an M8 configuration version change. Only a completed
+//! 500ms and never across a management configuration version change. Only a completed
 //! Noise exchange proves possession; metadata alone does not. The Member leaf must
 //! enforce IP/TCP capability tuples before TUN delivery, forbid transit, and charge
 //! bytes against its durable ledger. Labels belong to the parent's shared allocator.
@@ -62,10 +62,10 @@ pub struct VerifiedGuestContext {
     wall: u64,
     deadline: u64,
     expires: u64,
-    /// M8 ceiling at mint time; `None` is the unmanaged behaviour.
+    /// management limit at mint time; `None` is the unmanaged behaviour.
     management: Option<Management>,
     version: u64,
-    /// Opaque M8 IP pair; private so no caller can inject an unverified address.
+    /// Opaque managed address pair; private so no caller can inject an unverified address.
     addresses: Option<(Ipv4Addr, Ipv6Addr)>,
 }
 impl VerifiedGuestContext {
@@ -111,12 +111,12 @@ impl VerifiedGuestContext {
     pub fn byte_share(&self) -> u64 {
         self.bytes
     }
-    /// The verified M8 IP pair, never a routing or access permission of its own.
+    /// The verified managed address pair, never a routing or access permission of its own.
     pub fn guest_addresses(&self) -> Option<(Ipv4Addr, Ipv6Addr)> {
         self.addresses
     }
 
-    /// True when a published M8 ceiling caps this context.
+    /// True when a published management limit caps this context.
     pub fn managed(&self) -> bool {
         self.management.is_some()
     }
@@ -134,7 +134,7 @@ impl VerifiedGuestContext {
         let management = self
             .management
             .as_ref()
-            .ok_or(Error::Invalid("GUEST_M8_REQUIRED"))?;
+            .ok_or(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"))?;
         let current = management.current()?;
         if current.network() != governance.network()
             || current.root() != governance.root()
@@ -178,9 +178,9 @@ impl VerifiedGuestContext {
         now_ms: u64,
     ) -> Result<(NetworkId, NodeId, PrincipalId, [u8; 16], u64)> {
         self.check(self.binding, wall, now_ms)?;
-        // Only a managed context carries verified M8 facts; an unmanaged one must not mint them.
+        // Only a managed context carries verified management facts; an unmanaged one must not mint them.
         if self.management.is_none() {
-            return Err(Error::Invalid("GUEST_M8_REQUIRED"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"));
         }
         Ok((
             self.binding.network,
@@ -206,7 +206,7 @@ impl VerifiedGuestContext {
             // A published configuration or a failed persist must never wait out the 500ms lease.
             management.current()?;
             if management.version() != self.version {
-                return Err(Error::Invalid("GUEST_CONTEXT_M8_STALE"));
+                return Err(Error::Invalid("GUEST_CONTEXT_MANAGEMENT_STALE"));
             }
         }
         Ok(())

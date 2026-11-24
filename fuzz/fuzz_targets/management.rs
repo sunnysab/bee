@@ -1,5 +1,5 @@
 #![no_main]
-//! M8 parsers and recovery images; fixtures contain public keys and invalid zero signatures.
+//! management parsers and recovery images; fixtures contain public keys and invalid zero signatures.
 use libfuzzer_sys::fuzz_target;
 use mesh_core::{
     identity::node_id,

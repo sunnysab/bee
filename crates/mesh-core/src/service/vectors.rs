@@ -196,5 +196,5 @@ fn signed_object_layout_vectors() {
             hex(&bytes)
         ));
     }
-    assert_eq!(actual, include_str!("../../tests/data/m6-objects.txt"));
+    assert_eq!(actual, include_str!("../../tests/data/service-objects.txt"));
 }

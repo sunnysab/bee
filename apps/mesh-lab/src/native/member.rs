@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 pub(crate) struct MemberFence {
     pub(crate) revision: u64,
     pub(crate) deadline: Instant,
-    pub(crate) m8_head: (u64, [u8; 32]),
-    pub(crate) m8_deadline: Option<Instant>,
+    pub(crate) management_head: (u64, [u8; 32]),
+    pub(crate) management_deadline: Option<Instant>,
     pub(crate) wall: u64,
     pub(crate) sampled: Instant,
 }
 
 impl MemberFence {
     pub(crate) fn current_at(&self, now: Instant) -> bool {
-        now < self.deadline && self.m8_deadline.is_none_or(|deadline| now < deadline)
+        now < self.deadline
+            && self
+                .management_deadline
+                .is_none_or(|deadline| now < deadline)
     }
 
     pub(crate) fn wall_at(&self, now: Instant) -> u64 {
@@ -26,8 +29,9 @@ impl MemberFence {
     /// Merge independently established facts at one explicit monotonic comparison point.
     pub(crate) fn merge(self, next: Self, at: Instant) -> Result<Self> {
         if next.revision < self.revision
-            || next.m8_head.0 < self.m8_head.0
-            || (next.m8_head.0 == self.m8_head.0 && next.m8_head.1 != self.m8_head.1)
+            || next.management_head.0 < self.management_head.0
+            || (next.management_head.0 == self.management_head.0
+                && next.management_head.1 != self.management_head.1)
         {
             return Err(Error::Invalid("NOT_AUTHORIZED"));
         }
@@ -42,14 +46,14 @@ impl MemberFence {
             } else {
                 next.deadline
             },
-            m8_deadline: if next.m8_head == self.m8_head {
-                match (self.m8_deadline, next.m8_deadline) {
+            management_deadline: if next.management_head == self.management_head {
+                match (self.management_deadline, next.management_deadline) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, deadline) => deadline,
                 }
             } else {
-                next.m8_deadline
+                next.management_deadline
             },
             wall,
             sampled,
@@ -101,16 +105,16 @@ impl Node {
         let view = self
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("M8_VIEW_UNAVAILABLE"))?;
-        let m8_member = view
+            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+        let management_member = view
             .active()
             .then(|| view.state.member(&self.id(), wall))
             .flatten()
             .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
-        let m8_deadline = if m8_member.expires == mesh_core::management::PERMANENT {
+        let management_deadline = if management_member.expires == mesh_core::management::PERMANENT {
             None
         } else {
-            let millis = m8_member
+            let millis = management_member
                 .expires
                 .checked_sub(wall)
                 .and_then(|seconds| seconds.checked_mul(1000))
@@ -151,8 +155,8 @@ impl Node {
         let next = MemberFence {
             revision: ticket.claims.revision,
             deadline,
-            m8_head: view.state.head(),
-            m8_deadline,
+            management_head: view.state.head(),
+            management_deadline,
             wall: anchor_wall,
             sampled: anchor_sampled,
         };
@@ -192,33 +196,33 @@ mod tests {
         let old = MemberFence {
             revision: 1,
             deadline: at + Duration::from_secs(10),
-            m8_head: (2, [2; 32]),
-            m8_deadline: Some(at + Duration::from_secs(5)),
+            management_head: (2, [2; 32]),
+            management_deadline: Some(at + Duration::from_secs(5)),
             wall: 1000,
             sampled: at,
         };
         let next = MemberFence {
             deadline: at + Duration::from_secs(20),
-            m8_deadline: None,
+            management_deadline: None,
             wall: 999,
             sampled: at,
             ..old
         };
         let same = old.merge(next, at).unwrap();
         assert_eq!(same.deadline, old.deadline);
-        assert_eq!(same.m8_deadline, old.m8_deadline);
+        assert_eq!(same.management_deadline, old.management_deadline);
         assert_eq!((same.wall, same.sampled), (old.wall, old.sampled));
         let renewed = old
             .merge(
                 MemberFence {
-                    m8_head: (3, [3; 32]),
+                    management_head: (3, [3; 32]),
                     ..next
                 },
                 at,
             )
             .unwrap();
         assert_eq!(renewed.deadline, old.deadline);
-        assert_eq!(renewed.m8_deadline, None);
+        assert_eq!(renewed.management_deadline, None);
         let ticket = old
             .merge(
                 MemberFence {
@@ -229,13 +233,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ticket.deadline, next.deadline);
-        assert_eq!(ticket.m8_deadline, old.m8_deadline);
-        assert!(!old.current_at(old.m8_deadline.unwrap()));
+        assert_eq!(ticket.management_deadline, old.management_deadline);
+        assert!(!old.current_at(old.management_deadline.unwrap()));
         assert!(old.merge(MemberFence { revision: 0, ..old }, at).is_err());
         assert!(
             old.merge(
                 MemberFence {
-                    m8_head: (1, [1; 32]),
+                    management_head: (1, [1; 32]),
                     ..old
                 },
                 at
@@ -245,7 +249,7 @@ mod tests {
         assert!(
             old.merge(
                 MemberFence {
-                    m8_head: (2, [3; 32]),
+                    management_head: (2, [3; 32]),
                     ..old
                 },
                 at
@@ -253,17 +257,17 @@ mod tests {
             .is_err()
         );
         let finite = MemberFence {
-            m8_deadline: None,
+            management_deadline: None,
             ..old
         }
         .merge(
             MemberFence {
-                m8_deadline: Some(at),
+                management_deadline: Some(at),
                 ..old
             },
             at,
         )
         .unwrap();
-        assert_eq!(finite.m8_deadline, Some(at));
+        assert_eq!(finite.management_deadline, Some(at));
     }
 }

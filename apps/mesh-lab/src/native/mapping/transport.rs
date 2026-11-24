@@ -397,8 +397,8 @@ fn http_deadline(
     if purpose == Purpose::Live {
         let fence = fence?;
         deadline = deadline.min(fence.deadline);
-        if let Some(m8) = fence.m8_deadline {
-            deadline = deadline.min(m8);
+        if let Some(management_limit) = fence.management_deadline {
+            deadline = deadline.min(management_limit);
         }
     }
     Some(deadline)
@@ -482,7 +482,7 @@ fn management_allowed(
     let now = Instant::now();
     view.active()
         && member.current_at(now)
-        && member.m8_head == view.state.head()
+        && member.management_head == view.state.head()
         && view
             .state
             .connectivity_policy(&node, member.wall_at(now))
@@ -882,7 +882,7 @@ impl MappingFence {
         Some(
             state
                 .member
-                .m8_deadline
+                .management_deadline
                 .map_or(deadline, |member| member.min(deadline)),
         )
     }
@@ -1995,8 +1995,8 @@ impl Datagram {
                 .fence
                 .ok_or_else(|| deny("NATIVE_MAPPING_NOT_CURRENT"))?;
             deadline = deadline.min(member.deadline);
-            if let Some(m8) = member.m8_deadline {
-                deadline = deadline.min(m8);
+            if let Some(management_limit) = member.management_deadline {
+                deadline = deadline.min(management_limit);
             }
         }
         Ok(deadline.into())
@@ -2699,8 +2699,8 @@ mod tests {
         let member = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            m8_head: (1, [1; 32]),
-            m8_deadline: Some(now + Duration::from_secs(30)),
+            management_head: (1, [1; 32]),
+            management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,
         };
@@ -2751,8 +2751,8 @@ mod tests {
         let member = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            m8_head: (1, [1; 32]),
-            m8_deadline: Some(now + Duration::from_secs(30)),
+            management_head: (1, [1; 32]),
+            management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,
         };
@@ -2848,8 +2848,8 @@ mod tests {
         MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            m8_head: (1, [1; 32]),
-            m8_deadline: Some(now + Duration::from_secs(30)),
+            management_head: (1, [1; 32]),
+            management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,
         }
@@ -3397,7 +3397,7 @@ mod tests {
         );
         let tight = MemberFence {
             deadline: now + Duration::from_secs(3),
-            m8_deadline: Some(now + Duration::from_secs(2)),
+            management_deadline: Some(now + Duration::from_secs(2)),
             ..fence_at(now)
         };
         assert_eq!(

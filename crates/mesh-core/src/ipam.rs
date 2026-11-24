@@ -1,4 +1,4 @@
-//! M8A1 address claims and the bounded, pure IPAM view (ADR M8).
+//! M8A1 address claims and the bounded, pure IPAM view.
 //!
 //! What this is: the canonical Node-signed claim, its signature and authority checks, a
 //! pure observation/conflict/renumbering machine scoped to exactly one
@@ -62,7 +62,7 @@ pub const OBSERVE_MS: u64 = 2000;
 /// Hard cap for one local image.
 pub const MAX_STORE: usize = 512 * 1024;
 
-/// VIP space owned by M6 Registry ServiceIDs; a normal pool never overlaps it.
+/// VIP space owned by Service Registry ServiceIDs; a normal pool never overlaps it.
 const VIP4: Cidr = Cidr {
     address: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 0)),
     prefix_len: 16,
@@ -143,22 +143,22 @@ impl Claim {
     /// Exact 272 bytes; trailing, truncated or unknown-schema input is rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CLAIM_LEN || bytes[..4] != CLAIM_MAGIC {
-            return Err(Error::Invalid("M8_BAD_CLAIM_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
         }
         if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
-            return Err(Error::Invalid("M8_BAD_CLAIM_SCHEMA"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"));
         }
         let address = match bytes[102] {
             4 => {
                 if bytes[103..115].iter().any(|byte| *byte != 0) {
-                    return Err(Error::Invalid("M8_BAD_IPV4"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_IPV4"));
                 }
                 IpAddr::V4(Ipv4Addr::new(
                     bytes[115], bytes[116], bytes[117], bytes[118],
                 ))
             }
             6 => IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[103..119]))),
-            _ => return Err(Error::Invalid("M8_BAD_FAMILY")),
+            _ => return Err(Error::Invalid("MANAGEMENT_BAD_FAMILY")),
         };
         let claim = Self {
             network: fixed(&bytes[6..38]),
@@ -187,11 +187,11 @@ impl Claim {
     /// Structural validity plus the author signature over the exact signed bytes.
     pub fn verify(&self) -> Result<()> {
         let key = VerifyingKey::from_bytes(&self.author_public)
-            .map_err(|_| Error::Invalid("M8_BAD_AUTHOR_KEY"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_AUTHOR_KEY"))?;
         let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("M8_BAD_CLAIM_SIGNATURE"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_CLAIM_SIGNATURE"))?;
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("M8_BAD_CLAIM_SIGNATURE"))
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_CLAIM_SIGNATURE"))
     }
 
     /// BLAKE3 over the id domain and the complete signed claim, signature included.
@@ -229,31 +229,31 @@ impl Claim {
 
     fn check(&self) -> Result<()> {
         if self.network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.realm == [0; 16] {
-            return Err(Error::Invalid("M8_ZERO_REALM"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
         }
         if self.pool == [0; 16] {
-            return Err(Error::Invalid("M8_ZERO_POOL"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_POOL"));
         }
         if self.node == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NODE"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NODE"));
         }
         if self.author_public == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_AUTHOR"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
         }
         if self.authority_proof == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_PROOF"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_PROOF"));
         }
         if !matches!(self.kind, ClaimKind::Dynamic | ClaimKind::Guest) {
-            return Err(Error::Invalid("M8_BAD_CLAIM_KIND"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"));
         }
         if self.generation == 0 {
-            return Err(Error::Invalid("M8_ZERO_GENERATION"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_GENERATION"));
         }
         if self.valid_until == 0 {
-            return Err(Error::Invalid("M8_BAD_CLAIM_TERM"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM"));
         }
         validate_address(self.address)
     }
@@ -265,7 +265,7 @@ fn kind(byte: u8) -> Result<ClaimKind> {
         2 => Ok(ClaimKind::Dynamic),
         3 => Ok(ClaimKind::Guest),
         4 => Ok(ClaimKind::Vip),
-        _ => Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+        _ => Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
     }
 }
 
@@ -325,7 +325,7 @@ impl Cidr {
             prefix_len,
         };
         if !cidr.canonical() {
-            return Err(Error::Invalid("M8_BAD_PREFIX"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
         }
         Ok(cidr)
     }
@@ -387,7 +387,7 @@ impl Cidr {
 
     /// Deterministic mapping inside the usable span; never walks the address space.
     fn candidate(&self, digest: &[u8; 32]) -> Result<IpAddr> {
-        let (start, count) = self.span().ok_or(Error::Invalid("M8_BAD_PREFIX"))?;
+        let (start, count) = self.span().ok_or(Error::Invalid("MANAGEMENT_BAD_PREFIX"))?;
         let offset = start + u128::from_be_bytes(fixed::<16>(&digest[..16])) % count;
         match self.address {
             IpAddr::V4(_) => Ok(IpAddr::V4(Ipv4Addr::from(offset as u32))),
@@ -456,25 +456,25 @@ pub struct Allocation {
 /// at least `/48` for IPv6. Rejection is the caller's proposal pre-check.
 pub fn validate_pool(realm: RealmId, address: IpAddr, prefix_len: u8) -> Result<Cidr> {
     if realm == [0; 16] {
-        return Err(Error::Invalid("M8_ZERO_REALM"));
+        return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
     }
     let cidr = Cidr::new(address, prefix_len)?;
     validate_address(address)?;
     match address {
         IpAddr::V4(_) => {
             if cidr.overlaps(&VIP4) {
-                return Err(Error::Invalid("M8_VIP_OVERLAP"));
+                return Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"));
             }
         }
         IpAddr::V6(v6) => {
             if prefix_len < 48 {
-                return Err(Error::Invalid("M8_BAD_PREFIX"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
             }
             if !ula(&v6) {
-                return Err(Error::Invalid("M8_NOT_ULA"));
+                return Err(Error::Invalid("MANAGEMENT_NOT_ULA"));
             }
             if cidr.overlaps(&VIP6) {
-                return Err(Error::Invalid("M8_VIP_OVERLAP"));
+                return Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"));
             }
         }
     }
@@ -490,7 +490,7 @@ pub fn validate_pools(pools: &[PoolView]) -> Result<()> {
             .iter()
             .any(|(realm, other)| *realm == pool.realm && other.overlaps(&cidr))
         {
-            return Err(Error::Invalid("M8_POOL_OVERLAP"));
+            return Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"));
         }
         seen.push((pool.realm, cidr));
     }
@@ -519,12 +519,12 @@ fn validate_address(address: IpAddr) -> Result<()> {
                 || v4.is_loopback()
                 || v4.is_link_local()
             {
-                return Err(Error::Invalid("M8_BAD_ADDRESS"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"));
             }
         }
         IpAddr::V6(v6) => {
             if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || !ula(&v6) {
-                return Err(Error::Invalid("M8_BAD_ADDRESS"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"));
             }
         }
     }
@@ -535,7 +535,7 @@ fn validate_address(address: IpAddr) -> Result<()> {
 /// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
 pub fn guest_proof(network: NetworkId, grant: OpId, index: usize) -> Result<OpId> {
     if network == [0; 32] || grant == [0; 32] || index >= MAX_CAP_INDEX {
-        return Err(Error::Invalid("M8_BAD_GUEST_PROOF"));
+        return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"));
     }
     let mut hash = blake3::Hasher::new();
     hash.update(GUEST_PROOF_DOMAIN);
@@ -588,7 +588,7 @@ impl Phase {
             6 => Ok(Self::Renumbering),
             7 => Ok(Self::Released),
             8 => Ok(Self::Expired),
-            _ => Err(Error::Invalid("M8_BAD_PHASE")),
+            _ => Err(Error::Invalid("MANAGEMENT_BAD_PHASE")),
         }
     }
 }
@@ -697,7 +697,7 @@ impl GuestLease {
         Self::from_verified(network, node, principal, resource, expires, proof)
     }
 
-    /// Crate-private: only the Core Guest state mints this, after the complete M6 and M8
+    /// Crate-private: only the Core Guest state mints this, after the complete service and management
     /// capability checks, so bare fields can never pass for a Root Guest authority.
     pub(crate) fn from_verified(
         network: NetworkId,
@@ -715,7 +715,7 @@ impl GuestLease {
             || expires == 0
             || expires == u64::MAX
         {
-            return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
         }
         Ok(Self {
             network,
@@ -771,13 +771,13 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId, owner: NodeId, realm: RealmId) -> Result<Self> {
         if network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if owner == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_OWNER"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_OWNER"));
         }
         if realm == [0; 16] {
-            return Err(Error::Invalid("M8_ZERO_REALM"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
         }
         Ok(Self {
             network,
@@ -883,21 +883,21 @@ impl State {
     /// cap reference or a lease of another network is rejected whole.
     pub fn set_guest_leases(&mut self, leases: Vec<GuestLease>) -> Result<()> {
         if leases.len() > MAX_LEASES {
-            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
         let mut replaced = BTreeMap::new();
         let mut nodes = BTreeSet::new();
         for lease in leases {
             if lease.network != self.network || lease.expires == 0 {
-                return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
             }
             nodes.insert(lease.node);
             if replaced.insert(lease.proof, lease).is_some() {
-                return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
             }
         }
         if nodes.len() > MAX_ACTIVE_GUEST {
-            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
         if replaced != self.leases {
             self.revision = self.revision.wrapping_add(1);
@@ -938,7 +938,7 @@ impl State {
         }
         match (v4.as_slice(), v6.as_slice()) {
             ([v4], [v6]) => Ok((*v4, *v6)),
-            _ => Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING")),
+            _ => Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")),
         }
     }
 
@@ -952,13 +952,13 @@ impl State {
         now: u64,
     ) -> Result<()> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         self.wall = self.wall.max(wall);
         self.clock = self.clock.max(self.clock_base.saturating_add(now));
         claim.verify()?;
         if claim.network != self.network || claim.network != governance.network() {
-            return Err(Error::Invalid("M8_BAD_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
         }
         self.authority(&claim, governance, self.wall)?;
         let id = claim.id()?;
@@ -966,7 +966,7 @@ impl State {
             return if known.claim == claim {
                 Ok(())
             } else {
-                Err(Error::Invalid("M8_CLAIM_CONFLICT"))
+                Err(Error::Invalid("MANAGEMENT_CLAIM_CONFLICT"))
             };
         }
         let key = Key::of(&claim);
@@ -976,26 +976,26 @@ impl State {
                 && entry.pool == claim.pool
                 && entry.valid_until > self.wall
         }) {
-            return Err(Error::Invalid("M8_STATIC_PINNED"));
+            return Err(Error::Invalid("MANAGEMENT_STATIC_PINNED"));
         }
         let floor = self.floors.get(&key).copied();
         if let Some(floor) = floor {
             if claim.generation < floor.generation {
-                return Err(Error::Invalid("M8_STALE_GENERATION"));
+                return Err(Error::Invalid("MANAGEMENT_STALE_GENERATION"));
             }
             if claim.generation == floor.generation && floor.id != id {
-                return Err(Error::Invalid("M8_GENERATION_EQUIVOCATION"));
+                return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
             }
         }
         // Bounded total: one retained payload plus, for a new key, its safety floor.
         let added = 1 + usize::from(!self.floors.contains_key(&key));
         if self.claims.len() + self.floors.len() + added > MAX_CLAIMS {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.live_owner(claim.node, claim.kind)
             && self.live_keys(claim.kind) >= limit_of(claim.kind)
         {
-            return Err(Error::Invalid("M8_ACTIVE_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_ACTIVE_CAPACITY"));
         }
         // A successor on a new address or under a new pool policy withdraws the old route
         // first; an unchanged renewal keeps serving until the new generation is ACTIVE.
@@ -1039,7 +1039,7 @@ impl State {
     /// Recomputes statics, expiry, withdrawal, conflicts and the ACTIVE view.
     pub fn tick(&mut self, governance: &management::State, wall: u64, now: u64) -> Result<()> {
         if governance.network() != self.network {
-            return Err(Error::Invalid("M8_BAD_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
         }
         if let Err(error) = validate_pools(&governance.pools()) {
             let ids: Vec<_> = self.claims.keys().copied().collect();
@@ -1063,15 +1063,15 @@ impl State {
         now: u64,
     ) -> Result<Claim> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         let wall = wall.max(self.wall);
         let now = now.max(self.clock.saturating_sub(self.clock_base));
         let pool = governance
             .pool(&allocation.pool)
-            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
         if pool.realm != self.realm {
-            return Err(Error::Invalid("M8_REALM_MISMATCH"));
+            return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
         }
         let kind = if guest.is_some() {
             ClaimKind::Guest
@@ -1079,7 +1079,7 @@ impl State {
             ClaimKind::Dynamic
         };
         if (kind == ClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
-            return Err(Error::Invalid("M8_POOL_KIND"));
+            return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
         }
         let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
         let author = management::principal_id(&identity.public());
@@ -1089,15 +1089,15 @@ impl State {
             None => {
                 let grant = governance
                     .capability(&allocation.authority_proof, wall)
-                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 if grant.subject != author {
-                    return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+                    return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
                 }
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+                    return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
                 if !covers(grant.scope, Scope::Resource(allocation.pool)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
@@ -1112,7 +1112,7 @@ impl State {
                     .member(&author_node, wall)
                     .is_none_or(|member| !member.data)
                 {
-                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
                 limit
             }
@@ -1123,7 +1123,7 @@ impl State {
                     .member(&author_node, wall)
                     .is_none_or(|member| !member.data)
                 {
-                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
                 governance
                     .permission_expiry(
@@ -1132,7 +1132,7 @@ impl State {
                         Scope::Resource(allocation.pool),
                         wall,
                     )
-                    .ok_or(Error::Invalid("M8_MISSING_PERMISSION"))?
+                    .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
             }
         };
         expires = expires.min(wall.saturating_add(u64::from(pool.lease_secs)));
@@ -1142,17 +1142,17 @@ impl State {
                 let lease = *self
                     .leases
                     .get(&allocation.authority_proof)
-                    .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))?;
                 if lease.node != node || lease.principal != author || lease.expires <= wall {
-                    return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"));
                 }
                 if governance.member(&node, wall).is_some() {
-                    return Err(Error::Invalid("M8_GUEST_IS_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"));
                 }
                 let policy = governance
                     .guest_policy(&lease.resource)
                     .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Invalid("M8_GUEST_POLICY_DENIED"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_POLICY_DENIED"))?;
                 expires = expires
                     .min(lease.expires)
                     .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
@@ -1160,7 +1160,7 @@ impl State {
             }
         };
         if expires <= wall {
-            return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
+            return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
         }
         let proof = if kind == ClaimKind::Guest {
             allocation.authority_proof
@@ -1200,7 +1200,7 @@ impl State {
         };
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
-            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
         let claim = Claim::signed(
             identity,
             ClaimFields {
@@ -1256,7 +1256,7 @@ impl State {
             out.extend_from_slice(&slot.deadline.to_be_bytes());
         }
         if out.len() > MAX_STORE {
-            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         Ok(out)
     }
@@ -1273,30 +1273,30 @@ impl State {
         now: u64,
     ) -> Result<Self> {
         if bytes.len() < 4 + 2 + 32 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
-            return Err(Error::Invalid("M8_BAD_STORE"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
         }
         if bytes[..4] == LEGACY_STORE_MAGIC {
             // The M8I1 key had no Guest proof; rewriting it would drop per-cap floors.
-            return Err(Error::Invalid("M8_STORE_LEGACY"));
+            return Err(Error::Invalid("MANAGEMENT_STORE_LEGACY"));
         }
         if bytes[..4] != STORE_MAGIC {
-            return Err(Error::Invalid("M8_BAD_STORE_MAGIC"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"));
         }
         if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
-            return Err(Error::Invalid("M8_BAD_STORE_SCHEMA"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"));
         }
         let network: NetworkId = fixed(&bytes[6..38]);
         let stored_owner: NodeId = fixed(&bytes[38..70]);
         let mut state = Self::new(network, stored_owner, fixed(&bytes[70..86]))?;
         if network != governance.network() || state.owner != owner || state.realm != realm {
-            return Err(Error::Invalid("M8_STORE_CONTEXT"));
+            return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
         }
         state.wall = u64::from_be_bytes(fixed(&bytes[86..94]));
         state.clock = u64::from_be_bytes(fixed(&bytes[94..102]));
         let mut at = 102;
         let floors = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
         if floors > MAX_CLAIMS {
-            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         for _ in 0..floors {
             let key = Key {
@@ -1315,7 +1315,7 @@ impl State {
                 || id == [0; 32]
                 || attempt > MAX_ATTEMPTS
             {
-                return Err(Error::Invalid("M8_BAD_STORE"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
             }
             if state
                 .floors
@@ -1329,19 +1329,19 @@ impl State {
                 )
                 .is_some()
             {
-                return Err(Error::Invalid("M8_BAD_STORE"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
             }
         }
         let records = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
         if records > MAX_CLAIMS || floors + records > MAX_CLAIMS {
-            return Err(Error::Invalid("M8_STORE_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         let mut restored = Vec::with_capacity(records);
         for _ in 0..records {
             let claim = Claim::decode(take(bytes, &mut at, CLAIM_LEN)?)?;
             claim.verify()?;
             if claim.network != network || claim.realm != realm {
-                return Err(Error::Invalid("M8_STORE_CONTEXT"));
+                return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
             }
             let phase = Phase::decode(take(bytes, &mut at, 1)?[0])?;
             let deadline = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
@@ -1352,16 +1352,16 @@ impl State {
                 .floors
                 .get(&Key::of(&claim))
                 .copied()
-                .ok_or(Error::Invalid("M8_BAD_STORE"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
             if claim.generation > floor.generation
                 || (claim.generation == floor.generation && floor.id != id)
             {
-                return Err(Error::Invalid("M8_GENERATION_EQUIVOCATION"));
+                return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
             }
             restored.push((claim, phase, deadline));
         }
         if at != bytes.len() {
-            return Err(Error::Invalid("M8_BAD_STORE"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
         }
         state.wall = state.wall.max(wall);
         state.clock = state.clock.max(now);
@@ -1409,21 +1409,21 @@ impl State {
             || self.owner != previous.owner
             || self.realm != previous.realm
         {
-            return Err(Error::Invalid("M8_IPAM_CONTEXT"));
+            return Err(Error::Invalid("IPAM_CONTEXT"));
         }
         if self.wall < previous.wall || self.clock < previous.clock {
-            return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+            return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
         }
         for (key, floor) in &previous.floors {
             let current = self
                 .floors
                 .get(key)
-                .ok_or(Error::Invalid("M8_FLOOR_REGRESSION"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))?;
             if current.generation < floor.generation
                 || current.attempt < floor.attempt
                 || (current.generation == floor.generation && current.id != floor.id)
             {
-                return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
             }
         }
         for (id, slot) in &previous.claims {
@@ -1433,7 +1433,7 @@ impl State {
                     .get(id)
                     .is_some_and(|current| !current.phase.terminal())
             {
-                return Err(Error::Invalid("M8_FLOOR_REGRESSION"));
+                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
             }
         }
         Ok(())
@@ -1539,7 +1539,7 @@ impl State {
                 continue;
             }
             if self.claims.len() + self.floors.len() >= MAX_CLAIMS {
-                return Err(Error::Invalid("M8_CAPACITY"));
+                return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
             }
             self.claims.insert(
                 id,
@@ -1800,19 +1800,19 @@ impl State {
 
     fn authority(&self, claim: &Claim, governance: &management::State, wall: u64) -> Result<()> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if claim.network != self.network {
-            return Err(Error::Invalid("M8_BAD_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
         }
         if claim.realm != self.realm {
-            return Err(Error::Invalid("M8_BAD_REALM"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_REALM"));
         }
         let pool = governance
             .pool(&claim.pool)
-            .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
         if pool.realm != self.realm {
-            return Err(Error::Invalid("M8_REALM_MISMATCH"));
+            return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
         }
         let kind_matches = match claim.kind {
             ClaimKind::Dynamic => pool.kind == PoolKind::Member,
@@ -1820,17 +1820,17 @@ impl State {
             _ => false,
         };
         if !kind_matches {
-            return Err(Error::Invalid("M8_POOL_KIND"));
+            return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
         }
         if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
-            return Err(Error::Invalid("M8_STALE_POLICY_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"));
         }
         let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
         if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
-            return Err(Error::Invalid("M8_OUT_OF_POOL"));
+            return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
         }
         if claim.valid_until <= wall {
-            return Err(Error::Invalid("M8_CLAIM_EXPIRED"));
+            return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
         }
         let principal = management::principal_id(&claim.author_public);
         // A Guest cap reference is not a Root grant: the signing host must still hold
@@ -1841,7 +1841,7 @@ impl State {
                     .member(&node_id(&claim.author_public), wall)
                     .is_some_and(|member| member.data)
                 {
-                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
                 governance
                     .permission_expiry(
@@ -1850,20 +1850,20 @@ impl State {
                         Scope::Resource(claim.pool),
                         wall,
                     )
-                    .ok_or(Error::Invalid("M8_MISSING_PERMISSION"))?
+                    .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
             }
             _ => {
                 let grant = governance
                     .capability(&claim.authority_proof, wall)
-                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 if grant.subject != principal {
-                    return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+                    return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
                 }
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Invalid("M8_MISSING_PERMISSION"));
+                    return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
                 if !covers(grant.scope, Scope::Resource(claim.pool)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
@@ -1879,46 +1879,46 @@ impl State {
         };
         limit = limit.min(wall.saturating_add(u64::from(pool.lease_secs)));
         if claim.valid_until > limit {
-            return Err(Error::Invalid("M8_CLAIM_TERM"));
+            return Err(Error::Invalid("MANAGEMENT_CLAIM_TERM"));
         }
         match claim.kind {
             ClaimKind::Dynamic => {
                 if node_id(&claim.author_public) != claim.node {
-                    return Err(Error::Invalid("M8_CLAIM_AUTHOR"));
+                    return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
                 }
                 if !governance
                     .member(&claim.node, wall)
                     .is_some_and(|member| member.data)
                 {
-                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
             }
             ClaimKind::Guest => {
                 let lease = self
                     .leases
                     .get(&claim.authority_proof)
-                    .ok_or(Error::Invalid("M8_GUEST_LEASE_MISSING"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))?;
                 if lease.network != self.network
                     || lease.node != claim.node
                     || lease.principal != principal
                 {
-                    return Err(Error::Invalid("M8_GUEST_ALLOCATOR"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"));
                 }
                 if claim.valid_until > lease.expires {
-                    return Err(Error::Invalid("M8_GUEST_LEASE_EXCEEDED"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"));
                 }
                 if governance.member(&claim.node, wall).is_some() {
-                    return Err(Error::Invalid("M8_GUEST_IS_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"));
                 }
                 let policy = governance
                     .guest_policy(&lease.resource)
                     .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Invalid("M8_GUEST_POLICY_DENIED"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_POLICY_DENIED"))?;
                 if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
-                    return Err(Error::Invalid("M8_GUEST_LEASE_EXCEEDED"));
+                    return Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"));
                 }
             }
-            _ => return Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+            _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
         }
         Ok(())
     }
@@ -2022,7 +2022,7 @@ impl State {
                 return Ok((address, attempt));
             }
         }
-        Err(Error::Invalid("M8_ATTEMPTS"))
+        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
     }
 
     fn policy_epoch(&self, governance: &management::State, pool: PoolId) -> Option<u64> {
@@ -2033,8 +2033,12 @@ impl State {
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = at.checked_add(len).ok_or(Error::Invalid("M8_BAD_STORE"))?;
-    let slice = bytes.get(*at..end).ok_or(Error::Invalid("M8_BAD_STORE"))?;
+    let end = at
+        .checked_add(len)
+        .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
+    let slice = bytes
+        .get(*at..end)
+        .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
     *at = end;
     Ok(slice)
 }

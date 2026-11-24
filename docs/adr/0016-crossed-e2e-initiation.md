@@ -1,23 +1,21 @@
-# ADR-0016：M5 双向初始 E2E Noise 的确定性消解
-
-状态：真实失败与本地红绿回归已核验，限定代码补审PASS_COMPONENT、P0/P1=0；物理重启验收仍失败，不能代记 PASS。M4 正式结项不重开。
+# ADR-0016：双向初始 E2E Noise 的确定性消解
 
 ## 问题与事实
 
-三物理机的 TUN/Relay/十轮直连黑洞恢复已经 source-bound PASS，但新同身份进程重启验收在第 3 轮等待业务 Path 时失败（此前 2 轮 PASS 保留）。父未补跑凑数；先在 owned user/net namespace 加本地 lo netem 60ms/20ms 抖动，用 3 个真实进程最小 3 重启复现：两端图/当前直邻 Hop 一致，各只有 1 个业务 Session，却 preferred E2E Epoch 不同，Path0、NO_SESSION_EPOCH。
+两端应用同时 `connect_mesh` 时，原 SIGNAL1 EndToEnd 路径允许两个相互交叉的 initiator。两套 Noise 都可真实完成，但 SESSION_READY 到达次序不同，双方分别保留另一套 preferred；随后原维护 GC 删除未被 Path/Label/handshake/preferred 引用的旧 Session，留下不可互用的 Epoch，业务 Path 停在 NO_SESSION_EPOCH。直接延长 timeout 或重复新 Noise 都不能保证消解。
 
-两端应用同时 connect_mesh 时，原 SIGNAL1 EndToEnd 路径允许两个相互交叉的 initiator。两套 Noise 都可真实完成，但 SESSION_READY 到达次序不同，双方分别保留另一套 preferred；随后原维护 GC 删除未被 Path/Label/handshake/preferred 引用的旧 Session，留下不可互用的 Epoch。直接延长 timeout 或重复新 Noise 都不能保证消解。
+在本地 netem 抖动与多进程条件下，两端图与当前直邻 Hop 一致、各只有 1 个业务 Session，却持有不同的 preferred E2E Epoch，可观察到上述失效。
 
 ## 决定
 
-只在 Linux M5 enrollment opt-in 的 EndToEnd SIGNAL1 做确定性冲突消解；NodeID 较小者保留自己的出向初始握手，较大者只撤销自身尚未 split 的 initiator/S1 pending，转为正常响应对方初始 Noise。
+只在启用 enrollment opt-in 的 EndToEnd SIGNAL1 做确定性冲突消解；NodeID 较小者保留自己的出向初始握手，较大者只撤销自身尚未 split 的 initiator/S1 pending，转为正常响应对方初始 Noise。
 
 - 只可撤销 `initiator && expected_epoch.is_none()`；不得取消 responder、已 split、已 READY 或有业务 Counter 的上下文。
 - 若仍存在同 Peer 同 Mode 的 responder/split 上下文，返回 E2E_HANDSHAKE_BUSY，不创建第二套会话。
 - 单边应用 demand 不受 NodeID 发起方限制：没有交叉握手就正常发起/响应，不能永久互等。
 - 原外层签名、membership/replay/实际 ingress、认证返回路由预检、32B 非零 Noise 检查均在新分支之前；E2E 允许原合法多跳 origin，绝不加“origin 必须等于直接 ingress”的邻接限制。
 - 复用原 discard_initial_handshakes，仅清选中初始握手及其 S1 pending；不复制 Session/Counter、不回退 nonce、不改 Noise/KDF/Epoch 推导或 12B DATA。
-- 默认 M4 enrollment=None 和 NeighborAuth 逻辑完全不变。
+- 未启用 enrollment opt-in 时 NeighborAuth 逻辑完全不变。
 
 ## 备选与后果
 

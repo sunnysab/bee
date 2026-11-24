@@ -1,8 +1,8 @@
-# ADR 0012：持久化接收授权水位
+# ADR-0012：持久化接收授权水位
 
-## 状态与范围
+## 范围
 
-采用。此组件独立于 Node，父集成负责注册模块、验证 Authority 签名、连接接收路径与重启恢复流程。本决策补齐 MSQ1 出站序号日志不能覆盖的接收授权 revision、过期和本地撤权水位。
+此组件独立于 Node，由宿主负责注册模块、验证 Authority 签名、连接接收路径与重启恢复流程。本决策补齐 MSQ1 出站序号日志不能覆盖的接收授权 revision、过期和本地撤权水位。
 
 只保存已由宿主验证的公开 Ticket 及授权状态标志，不保存私钥、业务密钥、Session、Label、Counter，也不恢复活邻接。epoch 与 boot 在启动时重建；重启后可从经Authority重新验签且proven的行恢复身份公钥授权，但不能把持久Ticket/proven直接当活跃连接；所有邻接、业务Session与Path仍必须重新Cookie/Noise/READY。pending行只恢复floor，须新的Subject证明才授予角色。proven还包含显式operator配置的Bootstrap公钥授权这一可信宿主例外；它不是远程可下发的准入配置，不证明活邻接，后续通信依旧必须Cookie/Noise。
 
@@ -54,7 +54,7 @@
 5. 由组件直接恢复信任或接入 Node：越过边界；接收 floor 查询、签名验证及 PoP 恢复由宿主接线。
 
 
-## 宿主实际接线
+## 宿主接线
 
 Node将接收文件固定为sequence文件名追加`.auth`，不使用替换extension以免不同journal碰撞。journal仅未发过租约时允许首次初始化接收文件；若journal是此次新创建而auth已存在，或journal已释放过范围却缺auth，均失败关闭，不静默重建。所有保留Ticket在载入时按固定Authority集合及其原NotBefore重新验签，时效过期的行仍保留floor且标记denied；墙钟回拨不清denied。
 

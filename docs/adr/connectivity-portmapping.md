@@ -20,7 +20,7 @@
 - 首次读取的下界：`enable` 没有自己的时钟，槽继承 Node 最近一次 poll 时刻与已发布管理视图 `now` 的最大值（`port_mapping_epoch`）；`port_mapping_polled_at` 是 Node 私有字段，当前没有槽也每 tick 记录。它只要求“值不可能晚于读取才出现”，所以没有 tick ≤30s 的上界。`observed_ms` 是消费通知时的读取时刻，deadline 用此前可信下界，逻辑时刻 0 合法。
 - 冷启动或旧下界可能保守丢掉一条真正新鲜的值，必须等下一次 SDK 通知；不能宣传为持续已验证。
 - 重复读到同一旧 watch 值不续命；同值但新的通知（如续租后外部端口不变）算新事实，可重新验证。
-- 未发布或 M8 `Pending`/`suspend` 的每个 tick 都非阻塞消费并丢弃 watch 变更（`discard`）；`looked_at` 照旧前进，恢复时不会给悬挂的旧值一个新租期，必须等恢复后的新有效通知才发布。
+- 未发布或管理面 `Pending`/`suspend` 的每个 tick 都非阻塞消费并丢弃 watch 变更（`discard`）；`looked_at` 照旧前进，恢复时不会给悬挂的旧值一个新租期，必须等恢复后的新有效通知才发布。
 - 撤回或暂停后若后端不再发新的 watch 事实，恢复也不会重新发布，可能一直等到 SDK 下一次续租。未知 lease 的 30s 到期只撤回本机观测，不伪造再验证。
 - 到期只在下一 Node tick 撤回观测并推进 `generation`；不关闭正常 lease，不动健康 Session/Counter/Path/Label。
 - 失效粒度是 tick，快照消费者必须自己校验 `validation_deadline_ms`；getter 不读系统时钟。
@@ -35,7 +35,7 @@
 
 ## 4 门闩与平台限制
 
-- 启用条件是 `compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 的交集；默认关闭。
+- 启用条件是 `compile feature ∩ 本地 opt-in ∩ 管理面 allow ∩ 实验授权` 的交集；默认关闭。
 - 禁止公共外网操作，但显式 fixture 授权的隔离网关必须可测（`LoopbackLab`/`IsolatedLab` 不等于“永远 disabled”；fixture 授权不覆盖公共地址或生产许可）。
 - native 部署保持静态白名单（`NativePermit::check_peer`）；动态映射在 native 返回明确错误，不放宽 permit。
 - 单 IPv4 网关闭环：网关或出口不唯一、不一致时拒绝（`PORT_MAPPING_MULTI_WAN_UNSUPPORTED`），不跨 WAN 串用映射。多个 IPv4 socket 或无法确定唯一可信 WAN 时同样拒绝，不能自动检测相同本地 IP 下的网关变化。
@@ -82,12 +82,12 @@ TCP carrier 的首字节 fence：仅本地可选 own Node sequence 标记，普�
 - `portmapper` 固定 0.20.0（含已批准补丁），`igd-next` 固定 0.18.0，均在 `vendor/` 与 lockfile 中。`Config` 只有协议开关，不能注入接口、网关或本地地址，因此当前只支持单默认网关。
 - 上游 `on_probe_result` 留有 TODO：网关变化后当前 mapping 仍被视为有效或活动。宿主必须及时撤销旧候选并重新验证；无法与 socket/出口绑定时不通过，不能靠等旧租期到期替代。
 - 租期只有后端报告的 `Option<Duration>`；路由器不报告就是 `None`，没有租期回调，所以未知时必须用本地保守窗口。
-- UPnP 经 portmapper 库路径时请求 7200 秒，SOAP action schema 必须包含 `NewLeaseDuration`；网关可能忽略请求租期，丢失响应可能留下未知映射。Native 受控路径的租期为 exact60，见[Native UPnP 事务](native-upnp-transactions.md)。永久租约 opt-in 已撤回。
+- UPnP 经 portmapper 库路径时请求 7200 秒，SOAP action schema 必须包含 `NewLeaseDuration`；网关可能忽略请求租期，丢失响应可能留下未知映射。Native 受控路径的租期为 exact60，见[Native UPnP 事务](native-upnp-transactions.md)。不支持永久租约。
 - 没有释放确认，也没有按请求的失败分类；关闭时只能尽力释放。
-- 无人值守的故障恢复、双 WAN、真实 CGNAT 与完整网关兼容尚未覆盖；CGNAT 下本地映射成功不等于公网可达。
-- 供应链漏洞扫描尚未做；版本或 API 漂移靠 `vendor/` 与 lockfile 固定。
-- 尚未定值：续租提前量与 jitter、单次 drain 上限（当前宿主 poll 无独立 drain）。
-- 错误码全集、managed 判定点位置、native 下映射的显式拒绝错误码尚未收敛；库选型与补丁策略仍按“先验证适配层，补不了才谈上游”处理。
+- 无人值守的故障恢复、双 WAN、真实 CGNAT 均未实现；CGNAT 下本地映射成功不等于公网可达。
+- 版本或 API 漂移靠 `vendor/` 与 lockfile 固定；供应链漏洞扫描不在当前覆盖范围内。
+- 续租提前量与 jitter、单次 drain 上限由宿主策略决定（当前宿主 poll 无独立 drain）。
+- 错误码全集、managed 判定点位置、native 下映射的显式拒绝错误码由接入方约定；库选型与补丁策略以适配层能力为准。
 
 ## 10 网络绑定事件
 
@@ -97,7 +97,7 @@ bound SDK Service 独占一个 Linux RTNETLINK 事件 fd 与受管 listener。LI
 
 状态机会：`ACTIVE`/`INACTIVE`/`STOPPED`。`Run` 只做 `INACTIVE → ACTIVE` 的 CAS；`shutdown` 与 owner 退出进入不可逆 `STOPPED`，`deactivate` 不得降级；getter、网络验证完成与每 RPC guard 只认 `ACTIVE`。
 
-SDK 接口：`watch_mapping_snapshot()` 原子关联请求 revision 与 `MappingInfo`；`binding_state()` 无 I/O 读取当前累计 fence；`watch_binding_state()` 可 clone 现有 live 只读 watch 且不持有 Service owner。每个实际逻辑请求及其协议下一阶段前都重读 live/closed/valid/expected revision/active 守卫；检查通过是该次已开始请求的线性化边界，不能召回在途包。失效后只允许原 bounded-owned release，发布前再次核 active 与期望 revision。
+SDK 接口：`watch_mapping_snapshot()` 原子关联请求 revision 与 `MappingInfo`；`binding_state()` 无 I/O 读取当前累计 fence；`watch_binding_state()` 可 clone 现有 live 只读 watch 且不持有 Service owner。每个实际逻辑请求及其协议状态推进前都重读 live/closed/valid/expected revision/active 守卫；检查通过是该次已开始请求的线性化边界，不能召回在途包。失效后只允许原 bounded-owned release，发布前再次核 active 与期望 revision。
 
 公告后台每次 PUT 前必须直接核对 live watcher 未关闭、valid 且 revision 等于批准时 epoch，不能只依赖 Node poll 刷新批准样本或旧 lease deadline。Node getter 遇到已知无效或新修订立即返回 `None`；tick 先清 observation、推进 generation 并保留旧读取时间下界，这一 tick 不发布合并后的新 `Some`；后续只消费有效同 epoch 的快照。旧 RPC 成功不会回灌。
 

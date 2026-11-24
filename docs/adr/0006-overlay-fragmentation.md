@@ -1,4 +1,4 @@
-# ADR-0006：M4 双栈包长、加密分片与有界重组
+# ADR-0006：双栈包长、加密分片与有界重组
 
 业务 TUN 的 MTU 为 1280。默认 UDP 负载上限 1200 字节，扣除 DATA 头、AEAD 和 HopTag 后，完整内层包最多 1156 字节（TrustedLab 为 1172 字节）。超过单帧预算时使用加密分片，不降低 TUN MTU。
 
@@ -24,7 +24,7 @@ FragmentID:u64 || TotalLen:u16 || Offset:u16 || Chunk[1..]
 
 CONTROL 的1200B限制保持不变。DATA 本地绝对上限1472B（IPv4 MTU1500的基础UDP载荷）；IPv6 MTU1500预算1452B。未显式证明的link和path统一1200B。预算包含HopTag、不含外层UDP/IP；IPv4 subtract28、IPv6 subtract48，承载存在IP options/extension/额外隧道时配置的有效MTU必须先扣除其开销。不凭内层地址族推断underlay族。
 
-本MVP使用可信隔离拓扑提供的静态有效 link MTU，不宣称动态PMTUD已实现。每条Path的签名REQUEST携带源提出的固定预算，路径上各节点在分配/激活前对本地相关link逐一检查；任一不满足即拒绝，不在中继拆片、降预算或转发超长包。源端应以全链最小值提案；信息不足使用1200。切换新Path重新验证预算；切换到较小预算时重新packetize新发送IP，不重用旧密文Counter。Underlay预算突然下降且无新Path时安全丢弃/失败，不能自动涨MTU或靠外层IP分片过关。
+静态有效 link MTU 来自可信隔离拓扑，动态 PMTUD 未实现。每条Path的签名REQUEST携带源提出的固定预算，路径上各节点在分配/激活前对本地相关link逐一检查；任一不满足即拒绝，不在中继拆片、降预算或转发超长包。源端应以全链最小值提案；信息不足使用1200。切换新Path重新验证预算；切换到较小预算时重新packetize新发送IP，不重用旧密文Counter。Underlay预算突然下降且无新Path时安全丢弃/失败，不能自动涨MTU或靠外层IP分片过关。
 
 IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预算1452（双族保守值），inner1280整包为1324B，无需分片。mixed1500/1280全链最多1200B。
 
@@ -33,9 +33,9 @@ IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预�
 复用现有有界、有序、签名TLV，不增固定字段。注册：
 
 - `0x8004`：仅 E2E SESSION_READY，可选但发送Type2前双方必须支持；Value=`version:u8=1 || max_inner:u16=65535 || max_frame:u16=1472`（5B）。缺失表示只支持Type1。运行时必须在现有双方READY/hash/Epoch验证后才发布能力；Neighbor模式不得授予业务能力。未知/畸形关键项直接拒绝，不猜旧格式。响应方声明本地能力，发起方基于本地支持与该声明求交集后重新构造自己的确认（禁止盲目回显对端能力），响应方检查确认是自己声明的子集；按E2E Epoch冻结交集，重传不得改值。它是同一经过Noise认证身份的签名READY协商，不改Noise Split或prologue。
-- `0x8005`：仅 PATH_REQUEST，Value=`frame_budget:u16`（2B），范围1200..1472；缺失表示旧1200策略。请求原签名贯穿每跳，预算是同一Path/generation不可变的一部分。READY现有request_id关联对预算一起提供绑定，不另造ACK成功语义。
+- `0x8005`：仅 PATH_REQUEST，Value=`frame_budget:u16`（2B），范围1200..1472；缺失表示1200默认策略。请求原签名贯穿每跳，预算是同一Path/generation不可变的一部分。READY现有request_id关联对预算一起提供绑定，不另造ACK成功语义。
 
-支持Type2的节点默认声明能力；旧节点遇到未知关键项失败关闭，不承诺与裸v0.2互通。旧Type1加密向量与旧无扩展Codec向量必须保持不变。
+支持Type2的节点默认声明能力；不支持该关键项的节点必须失败关闭，不承诺互通。Type1加密向量与无扩展Codec向量保持不变。
 
 ## 重组资源、安全与时序
 
@@ -47,17 +47,12 @@ IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预�
 
 ## 接口与所有权
 
-本次为multi-seam工作：
-
-| Lane | 独立worktree | 唯一写文件/契约 | 验收与交接 |
-|---|---|---|---|
-| A | `/tmp/bee-m4-packetizer` | wire/fragment.rs、core/packetizer.rs：常量、FragmentHeader、MTU预算和纯Packetizer | 字节向量、1280/1500/mixed、最大长度/片数；父注册模块/执行测试并提交 |
-| B | `/tmp/bee-m4-reassembler` | core/fragment.rs：认证token、有界全局Reassembler | 乱序/重复/冲突/恶意/超时/配额/Epoch清理；父注册/测试并提交 |
-| C | `/tmp/bee-m4-tun` | apps/mesh-lab/src/tun.rs：Linux非阻塞TUN句柄与IP校验 | 初始1280、IFF_TUN/NO_PI、畸形/超长无崩溃；父负责路由/真实应用集成 |
-| D | `/tmp/bee-m4-review` | 只读ADR、组件与集成审查 | 具体漏洞/矩阵/内存分析，禁止修改源码 |
-| Parent | 当前仓库 | Session/控制扩展/Path/Node注册与集成、harness、Gate/证据/提交 | 单一核心状态机写者，逐阶段PASS/FAIL，不开放公网 |
-
-子代理只可读取明确文件；file-worker工具仅read/edit/write，file-reviewer仅read；不允许搜索、shell或嵌套代理。父仅在当前仓库与以上明确worktree搜索，代跑命令/提交，保留operator未跟踪文件。TCP/TLS待分片稳定另行独占文件分配。
+| 组件 | 唯一写文件/契约 | 必须满足 |
+|---|---|---|
+| 分片编码与打包 | wire/fragment.rs、core/packetizer.rs：常量、FragmentHeader、MTU预算和纯Packetizer | 字节向量、1280/1500/mixed、最大长度与片数 |
+| 认证重组 | core/fragment.rs：认证token、有界全局Reassembler | 乱序/重复/冲突/恶意/超时/配额/Epoch清理 |
+| TUN 句柄 | apps/mesh-lab/src/tun.rs：Linux非阻塞TUN句柄与IP校验 | 初始1280、IFF_TUN/NO_PI、畸形/超长不崩溃 |
+| 集成 | Session/控制扩展/Path/Node注册、harness | 单一核心状态机写者，不改冻结契约 |
 
 ## 备选与后果
 
@@ -65,6 +60,6 @@ IPv6 underlay1280、预算1200：inner1280必须2片；underlay1500的全链预�
 - 把TUN MTU改1156无新协议，违反IPv6最低1280语义，拒绝。
 - 整个IP先加密后切密文减少Tag开销，但中间片无法独立认证，资源攻击与丢包处理更复杂，拒绝。
 - 在固定Header加FragmentID或分割Counter字段便于中继读，但破坏冻结ABI/nonce语义，拒绝。
-- 动态PMTUD/ICMP PTB可处理未知链路变化，但超出本MVP的受控静态预算；不得将本阶段PASS标为动态PMTUD通过。TUN超过1280的报文由接口MTU和严格入口拒绝，不 silently truncate。
+- 动态PMTUD/ICMP PTB可处理未知链路变化，但当前只有受控静态预算，不能把静态预算通过记为动态PMTUD通过。TUN超过1280的报文由接口MTU和严格入口拒绝，不静默截断。
 
-收益是完整双栈1280与端到端安全边界；代价是每片额外12B头/16B Tag和有界状态。性能/内存以实测或明确静态界报告，不能从M3小包推导。公网两个许可始终false，旧G-S1/M3安全回归失败立即停止推进；每阶段独立证据不等于完整M4通过。
+收益是完整双栈1280与端到端安全边界；代价是每片额外12B头/16B Tag和有界状态。性能/内存以实测或明确静态界报告，不从其他规模的小包结果推导。公网许可始终false。

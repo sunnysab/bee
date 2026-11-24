@@ -2,7 +2,7 @@
 
 状态：现行契约参考。默认关闭，禁止公共部署（`PUBLIC_DEPLOYMENT_ALLOWED = false`），也禁止受控公网 relay 试验（`CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED = false`）。
 
-本文定发现侧的接口、状态、信任与清理边界；观测类型、后台交接、`DiscoverySecret` 文件布局与 M8 动作见[跨模块契约](connectivity-contracts.md)，公告所用的映射期限见[端口映射](connectivity-portmapping.md)。
+本文定发现侧的接口、状态、信任与清理边界；观测类型、后台交接、`DiscoverySecret` 文件布局与管理面策略动作见[跨模块契约](connectivity-contracts.md)，公告所用的映射期限见[端口映射](connectivity-portmapping.md)。
 
 ## 1 基本定位
 
@@ -22,7 +22,7 @@ DHT 只提供不可信地址提示。
 
 1. feature、实验 scope 等既有门闩已开；
 2. 本地 `announce` opt-in 与显式 `allow_unverified_announce`；
-3. 当前成员资格有效，managed 网络还要求 M8 已提交视图健康且策略为 `Announce`；
+3. 当前成员资格有效，managed 网络还要求管理面已提交视图健康且策略为 `Announce`；
 4. 实际 Mesh UDP socket 的映射新鲜未过期；
 5. DHT 出站 socket 的出口 IPv4 与映射外网 IPv4 吻合；
 6. 当前 generation 与 permit epoch 一致；
@@ -32,7 +32,7 @@ DHT 只提供不可信地址提示。
 
 策略面只有 `dht_allow = Announce` 构成公告许可，`Lookup` 与 `Off` 都不足；不把“不等于 `Off`”当成可公告。lookup 与公告权限独立；`discoverable`（≠ relay/admin）是独立标记。
 
-门闩：`compile feature ∩ 本地 opt-in ∩ M8 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询与公告，除非另行授权；私有 DHT testnet 与隔离网关可在显式 fixture 授权下测试。
+门闩：`compile feature ∩ 本地 opt-in ∩ 管理面 allow ∩ 实验授权` 相交才启用。禁止对公共 DHT 的真实查询与公告，除另行授权；私有 DHT testnet 与隔离网关可在显式 fixture 授权下测试。
 
 ## 3 撤销与稳定期限
 
@@ -98,7 +98,7 @@ MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189]
 
 `config` 沿用宿主原有 `discovery::Config`（包括独立 secret 路径、显式私有 DHT routers 及公告选项），入口只替换 `seeds`，不自动打开 `announce` 或 `allow_unverified_announce`；普通 lookup 构造明确将两者设为 `false`。不传任何 Mesh endpoint，不调用 `add_bootstrap`，也不启动 Bootstrap。
 
-应用时在 cloned `Members` 上完整预检全部票据，并在任何准入前复用纯 `validate_discovery_start` 校验宿主、实验 scope、IPv4、secret 路径、配置与 M8 lookup 资格，再逐张走原 `Node::admit_member_ticket`，最后调用 `enable_discovery`，只启动一次 worker。实际 secret 加载仍在 worker，seed 文件加载仍在 poll 外；严格 M8 `Announce`、本地双开关、真实 mesh tuple/WAN/期限等动态公告门闩沿用 tick/worker 路径，不因 seed 加载变为默认许可。
+应用时在 cloned `Members` 上完整预检全部票据，并在任何准入前复用纯 `validate_discovery_start` 校验宿主、实验 scope、IPv4、secret 路径、配置与管理面 lookup 资格，再逐张走原 `Node::admit_member_ticket`，最后调用 `enable_discovery`，只启动一次 worker。实际 secret 加载仍在 worker，seed 文件加载仍在 poll 外；严格 `Announce`、本地双开关、真实 mesh tuple/WAN/期限等动态公告门闩沿用 tick/worker 路径，不因 seed 加载变为默认许可。
 
 预检重验 roots/签名、有效期、revision/conflict、成员容量和本地 deny；自身须为当前成员，managed 网络还须经 `authorized_config` 的当前成员视图与原 discovery policy gate。不把诊断 `management_state` 当授权，不直接写 `trust.add`，不预建 Peer/Path/Session。任一预检失败不写成员、不启 DHT；若逐张持久化期间发生 IO 或授权存储容量故障，之前已合法授权的成员可能保留，但不会启动 DHT，也不会留下未授权种子。这不是跨票据磁盘事务，不回滚或重建原授权库。
 
@@ -109,6 +109,6 @@ MST1[4] || raw NetworkId[32] || host NodeId[32] || count[1] || count * MTK1[189]
 - 投毒与放大：接入仍依赖既有 Cookie、准入与 ACL，但候选过滤失败会变成对内的端口探测面，必须限速并拒绝内网地址。
 - 困难 NAT 双方无 rendezvous 时 DHT 无法保证连通，必须显式报错而非无限重试。
 - 上游默认 Adaptive 会在未被判定 firewalled 时自动成为服务端应答第三方请求；本地补丁提供 `client_only()`，接入必须测试未漏设该标志。
-- 库内 flume 通道无界；有效上限由适配层的在途查询数量与响应消费速率约束，完整峰值容量未证明。
-- 公共查询与公告仅在显式门闩齐全时启用；`PUBLIC_DEPLOYMENT_ALLOWED = false` 不改。
-- 公告频率、双 key 公告顺序、每 Network 配额尚未冻结成契约；已落地的结构常量见跨模块契约 §2。
+- 库内 flume 通道无界；有效上限由适配层的在途查询数量与响应消费速率约束，完整峰值容量未作保证。
+- 公共查询与公告仅在显式门闩齐全时启用；`PUBLIC_DEPLOYMENT_ALLOWED = false` 不变。
+- 公告频率、双 key 公告顺序与每 Network 配额不作为稳定契约；已定型的结构常量见跨模块契约 §2。

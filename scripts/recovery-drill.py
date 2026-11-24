@@ -20,11 +20,11 @@ import traceback
 ROOT = Path(__file__).absolute().parent.parent
 BASE = ROOT / '.artifacts/recovery-drill-qa'
 SCRIPT = ROOT / 'scripts/recovery-drill.py'
-HOLD = ROOT / 'scripts/m6-vip.py'
+HOLD = ROOT / 'scripts/netns-tcp-lab.py'
 SOURCES = (
-    'scripts/recovery-drill.py', 'scripts/m6-vip.py',
-    'docs/recovery-drill.md', 'docs/operations.md',
-    'docs/adr/offline-recovery-drill.md',
+    'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
+    'docs/operations.md',
+    'apps/mesh-lab/src/service/persistence.rs', 'apps/mesh-lab/src/service/store.rs',
     'apps/mesh-lab/src/service/runtime.rs', 'apps/mesh-lab/src/tun.rs',
     'apps/mesh-lab/src/management/mode.rs', 'apps/mesh-lab/src/management/store.rs',
     'apps/mesh-lab/src/journal.rs',
@@ -36,18 +36,18 @@ REQUIRED_FILES = frozenset((
     'state/service/m6.sequence', 'management.state', 'management.state.ipam',
 ))
 DIRECTORIES = frozenset(('.', 'state', 'state/service'))
-# M8 store.rs: PREFIX=108, slot HEADER=12; byte 120 is inside the
+# Management store.rs: PREFIX=108, slot HEADER=12; byte 120 is inside the
 # first slot image, not the context prefix, and is covered by its SHA-256.
 INJECTIONS = {
-    'missing_ipam': ('management.state.ipam', 'M8_IPAM_STATE_REQUIRED',
+    'missing_ipam': ('management.state.ipam', 'IPAM_STATE_REQUIRED',
                      'remove_case_copy_file', None),
-    'corrupt_m8': ('management.state', 'M8_STATE_CORRUPT',
+    'corrupt_management': ('management.state', 'MANAGEMENT_STATE_CORRUPT',
                    'flip_checksummed_image_byte', 120),
     'corrupt_sequence': ('state/member.sequence', 'SEQUENCE_JOURNAL_CORRUPT',
                          'flip_slot_checksum_byte', 84),
     'corrupt_floor': ('state/member.sequence.auth', 'AUTHORIZATION_STORE_CORRUPT',
                       'append_byte_case_copy', None),
-    'corrupt_m6': ('state/service/m6.state', 'M6_STATE_CORRUPT', 'flip_slot_byte', 68),
+    'corrupt_service': ('state/service/m6.state', 'SERVICE_STATE_CORRUPT', 'flip_slot_byte', 68),
 }
 IO_DEADLINE = None
 ENV = {**os.environ, 'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
@@ -772,7 +772,7 @@ def case_child(job_path):
         require((mounted.st_dev, mounted.st_ino) == (intended.st_dev, intended.st_ino),
                 'CASE_BIND_INODE_MISMATCH')
         result['bind_target_is_case_copy'] = True
-        # canonicalize() used by m8-mode still sees the original absolute live path.
+        # canonicalize() used by the management binding still sees the original absolute live path.
         require((private / 'live/management.state').resolve()
                 == private / 'live/management.state', 'LIVE_REALPATH_CHANGED')
         plan = read_private(private / 'fixture/recovery-plan.json')

@@ -1,5 +1,5 @@
-//! M8 governance objects: signed proposals, root-sealed commits and the single
-//! root-confirmed chain per (Network, Epoch) (ADR M8 and its config ABI).
+//! governance objects: signed proposals, root-sealed commits and the single
+//! root-confirmed chain per (Network, Epoch).
 //!
 //! Nothing here writes a file, sends a message or installs a route. A decoded [`Op`] is
 //! only a proposal; a [`Commit`] is `COMMITTED` once [`State::accept`] verified and kept

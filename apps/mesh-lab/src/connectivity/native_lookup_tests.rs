@@ -258,7 +258,7 @@ fn owned_native_dht_lookup_filters_poison_and_releases_socket() -> Result<()> {
 
 #[test]
 #[ignore = "requires fixed build authorization and a parent-owned isolated namespace"]
-fn owned_native_node_worker_uses_healthy_m8_and_cleans_up() -> Result<()> {
+fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()> {
     use super::{Scratch, protected_key, protected_seeds};
     use crate::Node;
     use crate::connectivity::DiscoverySeeds;

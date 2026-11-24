@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M3-05A single cell: EIM/EIF/sequential dual NAT in front of one routed relay.
+"""Single cell: EIM/EIF/sequential dual NAT in front of one routed relay.
 
 Five anonymous, owned holder namespaces carry the whole cell; nothing is named,
 nothing has a default route and no host service is touched:
@@ -17,7 +17,7 @@ NAT's public /24 via its own NAT.
 The cell proves its environment first (both NATs are really EIM/EIF/sequential,
 each side's four STUN listeners and three filter sources are really served, each
 NAT trace corroborates its own side) and reaps the observer. Then three
-`mesh-lab --json nat_relay` Actors (A and B behind their NATs, R routed with two
+`network-fixture --json nat_relay` Actors (A and B behind their NATs, R routed with two
 bound sockets) and one independent AF_PACKET witness inside R's namespace run
 together. The witness never sees a key, a HopTag value or a raw payload; the
 harness re-derives every pair from its 32 records and crosses its totals with the
@@ -53,8 +53,6 @@ USERNAT_PATH = os.path.join(HERE, 'usernat.py')
 AXIS_PATH = os.path.join(HERE, 'axis-selfcheck.py')
 STUN_PATH = os.path.join(HERE, 'stun-server.py')
 WITNESS_PATH = os.path.join(HERE, 'relay-witness.py')
-DOC_PATH = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir, 'docs',
-                                        'm3-implementation.md'))
 DRIVER_PATH = os.path.abspath(__file__)
 
 
@@ -188,12 +186,16 @@ RELAY_RESULT_ENDPOINT = ('session_epoch', 'session_count', 'path_active', 'sent'
 EXIT = dict(MATRIX.EXIT)  # PASS 0, FAIL 1, BLOCKED 2, NOT_TESTED 3
 SOURCE_FILES = ('mesh-fixture.py', 'mesh-nat-fixture.py', 'usernat.py',
                 'axis-selfcheck.py', 'stun-server.py', 'relay-witness.py',
-                'mesh-relay-fixture.py', 'docs/m3-implementation.md')
+                'mesh-relay-fixture.py', 'apps/mesh-lab/examples/network-fixture/main.rs',
+                'apps/mesh-lab/examples/network-fixture/relay.rs')
 SOURCE_PATHS = {'mesh-fixture.py': FIXTURE_PATH, 'mesh-nat-fixture.py': NAT_PATH,
                 'usernat.py': USERNAT_PATH, 'axis-selfcheck.py': AXIS_PATH,
                 'stun-server.py': STUN_PATH, 'relay-witness.py': WITNESS_PATH,
                 'mesh-relay-fixture.py': DRIVER_PATH,
-                'docs/m3-implementation.md': DOC_PATH}
+                'apps/mesh-lab/examples/network-fixture/main.rs':
+                    os.path.join(REPO_ROOT, 'apps/mesh-lab/examples/network-fixture/main.rs'),
+                'apps/mesh-lab/examples/network-fixture/relay.rs':
+                    os.path.join(REPO_ROOT, 'apps/mesh-lab/examples/network-fixture/relay.rs')}
 REPORT_KEYS = ('status', 'mode', 'scenario_id', 'scope', 'preflight', 'source_sha256',
                'binary', 'witness_script', 'namespaces', 'setup', 'env', 'witness',
                'actors', 'cross', 'witness_verdict', 'witness_cross', 'budget',
@@ -1517,7 +1519,7 @@ def base_report(mode):
             'recovery': False,
             'latency_measured': False,
             'throughput_measured': False,
-            'full_m3': 'NOT_TESTED',
+            'full_nat_suite': 'NOT_TESTED',
             'public_network_used': False,
         },
         'preflight': {},
@@ -1623,8 +1625,8 @@ def validate_report(report):
                 errors.append(f'scope claims {key} was tested')
         if scope.get('relay_kernel_forwarding') is not False:
             errors.append('scope does not record the relay forwarding state')
-        if scope.get('full_m3') != 'NOT_TESTED':
-            errors.append('scope must leave full M3 NOT_TESTED')
+        if scope.get('full_nat_suite') != 'NOT_TESTED':
+            errors.append('scope must leave the full NAT suite NOT_TESTED')
     if not isinstance(report.get('source_sha256'), dict):
         errors.append('source_sha256 must be an object')
     status = report.get('status')
@@ -2257,10 +2259,10 @@ def io_checks(checks):
     if network_id == MATRIX.pair_network_id():
         checks.append('two cells would share one network id')
     default = MATRIX.node_binary_path({})
-    if default != os.path.join(REPO_ROOT, 'target', 'debug', 'mesh-lab'):
+    if default != os.path.join(REPO_ROOT, 'target', 'debug', 'examples', 'network-fixture'):
         checks.append(f'the default artifact path is {default!r}')
     if MATRIX.node_binary_path({'CARGO_TARGET_DIR': '/tmp/t'}) \
-            != '/tmp/t/debug/mesh-lab':
+            != '/tmp/t/debug/examples/network-fixture':
         checks.append('an explicit CARGO_TARGET_DIR was not honoured')
     if MATRIX.node_binary_path({'MESH_LAB_RELAY': '/bin/sh'}) != default:
         checks.append('the artifact path honoured an unrelated environment variable')
@@ -2386,7 +2388,7 @@ def recovery_checks(checks):
 
 
 def self_test():
-    checks = []
+    checks = [f'missing source: {name}' for name, digest in source_hashes().items() if digest is None]
     for name, check in (('report', self_check), ('setup', setup_checks),
                         ('budget', budget_checks), ('gate', gate_checks),
                         ('actor', actor_checks), ('witness', witness_checks),

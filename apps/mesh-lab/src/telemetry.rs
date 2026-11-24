@@ -1,4 +1,4 @@
-//! M8-04 fixed-shape local telemetry (ADR M8): bounded counters, gauges, drop classes, claim
+//! Fixed-shape local telemetry: bounded counters, gauges, drop classes, claim
 //! phases and fixed-bucket histograms behind relaxed atomics, plus an immutable snapshot.
 //!
 //! Every label is one of six closed enums, so no Node, Path, Session, Op, token, Cookie,
@@ -253,7 +253,7 @@ impl DropReason {
                 Self::Malformed
             }
             "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
-            "M8_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
+            "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
             _ if code.starts_with("REPLAY") => Self::Replay,
             _ if ["COOKIE", "UNAUTHORIZED", "FORBIDDEN"]
                 .iter()

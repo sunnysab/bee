@@ -199,11 +199,11 @@ impl Host {
         initialize: bool,
     ) -> Result<Self> {
         if !bind.ip().is_loopback() || bind.port() == 47818 {
-            return Err(Error::Invalid("M6_GUEST_LOOPBACK_BIND_REQUIRED"));
+            return Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"));
         }
         let listener = TcpListener::bind(bind)?;
         if listener.local_addr()?.port() == 47818 {
-            return Err(Error::Invalid("M6_GUEST_RESERVED_PORT"));
+            return Err(Error::Invalid("SERVICE_GUEST_RESERVED_PORT"));
         }
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -227,7 +227,7 @@ impl Host {
     ) -> Result<Self> {
         Self::native_context(node, permit)?;
         if matches!(bind.port(), 0 | 47818) {
-            return Err(Error::Invalid("M6_GUEST_RESERVED_PORT"));
+            return Err(Error::Invalid("SERVICE_GUEST_RESERVED_PORT"));
         }
         let mut listener = crate::stream::native_listener(permit, bind)?;
         let address = listener.local_addr()?;
@@ -354,7 +354,7 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         let initial = match node.guest_initial(client.peer, frame, wall, now) {
-            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
                 client.pending_initial = Some(frame.to_vec());
                 return Ok(());
             }
@@ -687,7 +687,7 @@ impl Host {
             };
             let mut client = self.clients.remove(index);
             match operation(self, &mut client, node, wall, now) {
-                Ok(()) | Err(Error::Invalid("M6_COMMIT_BUSY")) => self.clients.push(client),
+                Ok(()) | Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => self.clients.push(client),
                 Err(error) => {
                     self.failure(&error);
                     self.retire(&mut client, node, wall, now);
@@ -758,7 +758,7 @@ impl Host {
             active.drain(node, &mut client.io, wall, now)
         })();
         let result = match result {
-            Err(Error::Invalid("M6_COMMIT_BUSY")) => {
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
                 self.clients.insert(index, client);
                 self.pause_pending(node);
                 Ok(())
@@ -926,7 +926,7 @@ mod tests {
             "clients must be available for revalidation after commit"
         );
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         })
         .unwrap();
         assert_eq!(
@@ -960,7 +960,7 @@ mod tests {
                     [2; 32],
                     true
                 ),
-                Err(Error::Invalid("M6_GUEST_LOOPBACK_BIND_REQUIRED"))
+                Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"))
             ));
         }
     }

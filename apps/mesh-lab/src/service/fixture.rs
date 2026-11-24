@@ -26,7 +26,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 pub fn create(directory: &Path, count: usize) -> Result<()> {
     if !directory.is_absolute() || !(2..=4).contains(&count) {
-        return Err(Error::Invalid("BAD_M6_FIXTURE_REQUEST"));
+        return Err(Error::Invalid("BAD_SERVICE_FIXTURE_REQUEST"));
     }
     DirBuilder::new().mode(0o700).create(directory)?;
     let authority = Identity::generate()?;
@@ -68,7 +68,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         &owner_public.expect("nonempty fixture"),
         &namespace,
     );
-    write(&directory.join("public.json"),&(json!({"scope":"fresh local test fixture, not M6 acceptance","network":hex(&network),"roots":[hex(&authority.public())],"members":members,"service":{"namespace":hex(&namespace),"id":hex(&service),"vip4":mesh_core::service::registry::vip4(&service),"vip6":mesh_core::service::registry::vip6(&service),"port":8443},"authority_private_exported":false,"public_deployment_allowed":crate::PUBLIC_DEPLOYMENT_ALLOWED}).to_string()+"\n").into_bytes())?;
+    write(&directory.join("public.json"),&(json!({"scope":"fresh local test fixture, not cross-host validation","network":hex(&network),"roots":[hex(&authority.public())],"members":members,"service":{"namespace":hex(&namespace),"id":hex(&service),"vip4":mesh_core::service::registry::vip4(&service),"vip6":mesh_core::service::registry::vip6(&service),"port":8443},"authority_private_exported":false,"public_deployment_allowed":crate::PUBLIC_DEPLOYMENT_ALLOWED}).to_string()+"\n").into_bytes())?;
     fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn fixture_requires_new_absolute_directory_and_exports_no_authority_secret() {
         let path = std::env::temp_dir().join(format!(
-            "bee-m6-fixture-{}-{:x}",
+            "bee-fixture-{}-{:x}",
             std::process::id(),
             u64::from_be_bytes(mesh_core::random().unwrap())
         ));

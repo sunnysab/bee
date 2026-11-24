@@ -46,7 +46,7 @@ fn pair_changes(v6: bool, local: &str, peer: &str) -> Vec<Change> {
         "add".to_owned(),
         format!("{local}/{width}"),
         "dev".to_owned(),
-        "m6guest0".to_owned(),
+        "bee-guest0".to_owned(),
     ]);
     let mut undo = add.clone();
     undo[family.len() + 1] = "del".to_owned();
@@ -60,7 +60,7 @@ fn pair_changes(v6: bool, local: &str, peer: &str) -> Vec<Change> {
         "add".to_owned(),
         format!("{peer}/{width}"),
         "dev".to_owned(),
-        "m6guest0".to_owned(),
+        "bee-guest0".to_owned(),
     ]);
     let mut undo = add.clone();
     let offset = usize::from(v6) + 1;
@@ -185,7 +185,7 @@ impl Network {
             command(&[
                 "link".to_owned(),
                 "set".to_owned(),
-                "m6guest0".to_owned(),
+                "bee-guest0".to_owned(),
                 "up".to_owned(),
             ])?;
             let mut undos: Vec<Vec<String>> = Vec::new();
@@ -249,7 +249,7 @@ mod tests {
             let changes = pair_changes(v6, local, peer);
             assert_eq!(changes.len(), 2);
             for change in &changes {
-                assert!(change.add.iter().any(|a| a == "m6guest0"));
+                assert!(change.add.iter().any(|a| a == "bee-guest0"));
                 assert!(!change.add.iter().any(|a| a == "default" || a == "replace"));
                 assert!(change.undo.iter().any(|a| a == "del"));
             }

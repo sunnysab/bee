@@ -567,7 +567,7 @@ fn rss() -> Option<usize> {
         })
 }
 #[test]
-fn g_s0_pressure() {
+fn admission_under_pressure() {
     let (mut node, client, socket) = fixture(Limits::default());
     let mut frame = signal(&node, &client, [1; 16], [0; 16], vec![1; 32]);
     let mut max_ips = 0;
@@ -610,7 +610,7 @@ fn g_s0_pressure() {
     );
     assert!(node.stats.unverified_response_bytes <= 3 * node.stats.unverified_input_bytes);
     println!(
-        "G_S0_PRESSURE={}",
+        "ADMISSION_PRESSURE={}",
         json!({"packets":100000,"clock":"simulated_monotonic_ms","duration_ms":1000000,"cookie_key_rotations":node.stats.cookie_key_rotations,"source_injection":"in_process_loopback_only_not_raw_ip_spoofing","unverified_input_bytes":node.stats.unverified_input_bytes,"unverified_response_bytes":node.stats.unverified_response_bytes,"max_source_entries":max_ips,"max_prefix_entries":max_prefixes,"source_limit":node.limits.ip_entries,"prefix_limit":node.limits.prefix_entries,"signature_checks":node.stats.signature_checks,"noise_started":node.stats.noise_started,"persistent_neighbors":node.neighbors.len(),"handshakes":node.handshakes.len(),"queued_packet_bytes":node.resources().retained_packet_bytes,"memory_bound_bytes":node.memory_bound,"memory_budget_bytes":node.limits.memory_bytes,"midpoint_rss_bytes":midpoint_rss,"final_rss_bytes":rss()})
     );
 }

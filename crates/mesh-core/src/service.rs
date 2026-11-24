@@ -1,10 +1,10 @@
-//! Signed M6 objects (`M6R1`): the byte and signature seam only (ADR M6, section 2).
+//! Signed service objects (`M6R1`): the byte and signature seam only.
 //!
 //! `decode` and `verify_signature` check bytes and the Ed25519 signature. They do not
 //! check FullMember eligibility, Proof of Possession, Guest grants, ACL/Policy
 //! semantics, or the meaning of the body, and never return an "authorized" result.
 //! Replay floors, issuer revision anchoring, revocation tombstones and renewal belong
-//! to the M6 store, not to this codec. Typed body validation belongs to the M6-01 policy/registry layer.
+//! to the service store, not to this codec. Typed body validation belongs to the service policy and registry.
 pub mod channel;
 pub mod exposure;
 pub mod grant;
@@ -68,13 +68,13 @@ impl Kind {
     }
 }
 
-/// Signed claims. `issuer_revision` is the M5 membership revision of the signer, and is
+/// Signed claims. `issuer_revision` is the membership revision of the signer, and is
 /// exactly zero only for `GuestConsent`, which no FullMember may issue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
     pub kind: Kind,
     pub network: NetworkId,
-    /// M5 membership revision at issue time; `0` only for `GuestConsent`.
+    /// membership revision at issue time; `0` only for `GuestConsent`.
     pub issuer_revision: u64,
     /// Per-issuer anti-replay sequence; non-zero.
     pub sequence: u64,
@@ -128,7 +128,7 @@ pub struct Record {
     pub claims: Claims,
     /// Ed25519 public key that signed this object; the same key must verify it.
     pub origin: [u8; 32],
-    /// Opaque type body, 1..=625 bytes; its layout and meaning are M6-01 work.
+    /// Opaque type body, 1..=625 bytes; its format depends on the object kind.
     pub body: Vec<u8>,
     /// Ed25519 signature over the signing domain, prefix and body.
     pub signature: [u8; 64],

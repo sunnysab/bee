@@ -220,7 +220,7 @@ pub fn run(name: &str) -> Report {
         let forward = path(&mut nodes, &chain, 0)?;
         let reverse: Vec<_> = chain.iter().rev().copied().collect();
         let backward = path(&mut nodes, &reverse, 0)?;
-        let packet = ipv4(b"mesh E4: complete encrypted IP packet");
+        let packet = ipv4(b"mesh test: complete encrypted IP packet");
         let first = nodes[0].send_ip(forward, &packet, 8, Some(false), 0)?;
         pump(&mut nodes, 0)?;
         ensure(
@@ -710,7 +710,7 @@ mod evidence_tests {
         assert_eq!(report.evidence["drop_reason_counts"]["AEAD_INVALID"], 2);
         assert!(report.evidence["failover_ms"].is_null());
         let encoded = serde_json::to_string(&report.evidence).unwrap();
-        assert!(!encoded.contains("mesh E4"));
+        assert!(!encoded.contains("mesh test"));
         assert!(!encoded.contains("private"));
     }
 

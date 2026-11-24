@@ -22,7 +22,7 @@ pub const FRAME_BUDGET_TLV: u16 = 0x8005;
 pub const AUTONOMY_RECORD_MAX: usize = 800;
 pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
 pub const MEMBERSHIP_TICKET_LEN: usize = 189;
-/// M6 opaque signed objects; cryptographic and role checks belong to the receiver.
+/// service opaque signed objects; cryptographic and role checks belong to the receiver.
 pub const SERVICE_OBJECT_MIN: usize = 176;
 pub const SERVICE_OBJECT_MAX: usize = 800;
 pub const SERVICE_PAYLOAD_MAX: usize = 989;

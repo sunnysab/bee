@@ -1,21 +1,20 @@
 # 受限 Guest 运行时
 
-同一 `mesh-lab` 二进制提供 Member GuestHost 与独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口；业务是内核 TCP，经私有双 Noise、SessionReady 与 deliver-only Label 承载在原 IP DATA/HopAuth 上。协议规则见[协议与兼容性](protocol.md)，授权模型见 [M6 服务 ADR](adr/m6-service-and-guest.md) 与 [Guest runtime ADR](adr/m6-guest-runtime.md)。
+同一 `mesh-lab` 二进制提供 Member GuestHost 与独立 Guest 角色。Guest 不创建普通 Member Node，不加入普通 Trust、Gossip、路由或管理接口；业务是内核 TCP，经私有双 Noise、SessionReady 与 deliver-only Label 承载在原 IP DATA/HopAuth 上。协议规则见[协议与兼容性](protocol.md)，授权模型见[服务与 Guest](adr/service-and-guest.md)和 [Guest 运行时](adr/guest-runtime.md)。
 
-## 当前限制
+## 限制
 
-- 完整 M6 与原生网络未通过验收，`public_deployment_allowed=false`。必要的原生 Underlay、独立外部 Client、Guest 双向与物理故障多轮属 M6-06，尚未执行。
-- Guest carrier 仅支持 loopback TCP。非 loopback 需要独立的 RealNetworkTestPermit 设计与审查，不能用组件结果代替。
+- 普通 `guest` 入口只连接 loopback TCP。受控实网可使用 `guest-native <config> <permit>`，连接地址必须符合原生网络许可；它不开放公网部署，也不放宽 Guest 的资源和方向限制。
 - 每个身份只允许一个当前 Grant，至多四个不重复 cap；每个 cap 的两个方向分别授权。
 - Guest 无普通成员权限：不参与准入、Trust、Gossip、路径与管理，不产生 Transit，其私有 crypto 投影不作为 Member 身份。
 - 不提供 Guest VIP 前端，也不授予任意三层路由。
-- 关闭错误必须上报，timeout 不算受控终止。
+- 关闭错误必须上报，超时不等于受控终止。
 
 ## 环境要求
 
-- Linux 支持本次用户及网络 namespace 与 TUN；需要 `ip`、`ss`（支持 owned netns 的 socket destroy）、`nsenter`、`unshare` 和 Python。不重挂载 `/proc`，不增加宿主权限。
+- Linux 需要用户命名空间、网络命名空间和 TUN 支持，以及 `ip`、`ss`（支持在自有命名空间内销毁 socket）、`nsenter`、`unshare` 和 Python。不重挂载 `/proc`，不增加宿主权限。
 - Member 与业务 namespace keeper 是同一协调器创建的存活兄弟进程，处于同一 user namespace；目标 PID、netns inode 与 UID 映射会重新核验。
-- 配置文件为同 UID、0600、非符号链接 JSON，最多 64KiB，路径使用绝对路径。成员身份与服务控制面必须先按既有流程初始化。
+- 配置文件为同 UID、0600、非符号链接 JSON，最多 64KiB，路径使用绝对路径。成员身份与服务控制面必须先按[身份与成员票据](node-provisioning.md)、[常驻成员](member-daemon.md)完成初始化。
 
 ## Member 侧配置
 
@@ -98,13 +97,17 @@ Member→Guest 必须同时具备成员 ACL、Grant 与 Guest 本地显式映射
 
 ## 资源与清理
 
-- 仅在专属非持久 `m6guest0` 安装本端 /32 与 /128、精确对端路由，preferred source 为本端 leaf，MSS 1096。不新增 default 路由，不修改宿主接口或防火墙。
+- 仅在专属非持久 `bee-guest0` 安装本端 /32 与 /128、精确对端路由，preferred source 为本端 leaf，MSS 1096。不新增 default 路由，不修改宿主接口或防火墙。
 - 只登记成功添加的地址与路由用于逆向删除，冲突失败项不删除。每条 `ip` 子进程上限 500ms，原命令与错误写入角色 stderr。
 - 至多 32 个 pending/active 载体、64 个活动 TCP tuple；单 cap 另受签名连接份额限制。承载发送队列 64 帧，明文待交付队列 32 包。
 - Cookie/CONTROL 沿用原分层额度；Guest DATA 有独立的全进程 4096 帧/秒额度，不消耗普通未认证来源预算。IP 字节的速率与总量按 cap 保守拆分。
-- M6B1 ledger 在发送载体或交付 TUN 前持久预留，计入双向 IP 字节与 TCP 控制开销；以 64KiB 块预留，重启烧掉未用 credit，不能靠重连清零。I/O poison 关闭 Guest，不让普通 M5 继续使用受损授权。
-- 关闭顺序：撤销本实例 Label，停止 Proxy，在已验证的 owned namespace 内精确销毁本 cap 地址对与 service port 的内核 TCP socket，再退役地址与路由。不匹配宿主、其它 cap 或 NodeIP backend。退出关闭非持久 TUN；实验结束后还需独立检查 PID、namespace、listener、工作目录与宿主路由，不能只看退出码。
+- Guest 字节账本在发送载体或交付 TUN 前持久预留，计入双向 IP 字节与 TCP 控制开销；以 64KiB 块预留，重启烧掉未用 credit，不能靠重连清零。I/O poison 关闭 Guest，不让普通成员继续使用受损授权。
+- 关闭顺序：撤销本实例 Label，停止 Proxy，在已验证的 owned namespace 内精确销毁本 cap 地址对与 service port 的内核 TCP socket，再退役地址与路由。不匹配宿主、其它 cap 或 NodeIP backend。退出关闭非持久 TUN；结束后还需独立检查 PID、namespace、listener、工作目录与宿主路由，不能只看退出码。
 
-## 验证入口
+## 自检
 
-`scripts/m6-guest.py --self-test` 不执行网络。实验必须显式 `--execute`、使用绝对 binary 与全新 output，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。
+```bash
+python3 -B scripts/guest-kernel-lab.py --self-test
+```
+
+自检不执行网络。实际实验必须显式 `--execute`、使用绝对路径的二进制与全新输出目录，并在执行前完成角色、端口、来源、期限、资源与恢复通道登记。

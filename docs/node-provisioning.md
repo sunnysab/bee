@@ -1,6 +1,6 @@
 # 创建设备身份与签发成员票据
 
-设备在自己机器上生成私钥，管理员只接收公钥并签发成员票据。设备私钥不需要交给管理员。本流程使用原身份文件和 MTK1 票据，命令只在 Linux 上可用。
+设备在自己机器上生成私钥，管理员只接收公钥并签发成员票据。设备私钥不需要交给管理员。本流程使用身份文件（MKI1）和 MTK1 票据，命令只在 Linux 上可用。
 
 ## 准备
 
@@ -74,9 +74,9 @@ mesh-lab ticket-issue /absolute/admin/issue.json
 
 ## 4. 接到成员运行入口
 
-设备使用已有成员配置中的 `identity_file`、`ticket_file`、`roots` 和 `bootstraps`。运行入口和状态要求见[运维说明](operations.md)，配置细节见[常驻成员](member-daemon.md)。票据只证明 Authority 授权，实际连接仍要完成 Cookie、Noise 和 READY。
+设备使用已有成员配置中的 `identity_file`、`ticket_file`、`roots` 和 `bootstraps`。运行入口和状态要求见[运行、持久状态与恢复](operations.md)，配置细节见[常驻成员](member-daemon.md)。票据只证明 Authority 授权，实际连接仍要完成 Cookie、Noise 和 READY。
 
-受管网络还必须由有权限的管理员通过 M8 提交 AddMember，并按需配置 ACL 和地址池。这三个命令不会替代该治理提交，也不会自动建立主机 TUN 或路由。常驻运行业务 namespace 由协调器准备；需要普通宿主 TUN 时使用 `member-host`。
+受管网络还必须由有权限的管理员通过管理端提交 AddMember，并按需配置 ACL 和地址池。这三个命令不会替代该治理提交，也不会自动建立主机 TUN 或路由。常驻运行业务 namespace 由协调器准备；需要普通宿主 TUN 时使用 `member-host`。
 
 ## 出错和重试
 

@@ -1,4 +1,4 @@
-//! M8 host plane. Only durable, complete states reach the data-path view.
+//! Management host plane. Only durable, complete states reach the data-path view.
 mod ipam_store;
 pub(crate) mod mode;
 pub(crate) mod routes;
@@ -141,13 +141,13 @@ impl Plane {
         telemetry: Arc<crate::telemetry::Registry>,
     ) -> Result<Self> {
         if config.realm == [0; 16] {
-            return Err(Error::Invalid("M8_ZERO_REALM"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
         }
         if signer
             .as_ref()
             .is_some_and(|key| key.public() != config.governance_public)
         {
-            return Err(Error::Invalid("M8_SIGNER_CONTEXT"));
+            return Err(Error::Invalid("MANAGEMENT_SIGNER_CONTEXT"));
         }
         let mut store = store::Store::open(
             &config.state_file,
@@ -187,7 +187,7 @@ impl Plane {
             }
             restored = Some(next);
         }
-        let addresses = Arc::new(restored.ok_or(Error::Invalid("M8_IPAM_STATE_REQUIRED"))?);
+        let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
@@ -257,7 +257,7 @@ impl Plane {
         self.round = self
             .round
             .checked_add(1)
-            .ok_or(Error::Invalid("M8_SYNC_ROUND_EXHAUSTED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_SYNC_ROUND_EXHAUSTED"))?;
         Packet {
             network: self.state.network(),
             epoch: self.state.epoch(),
@@ -298,14 +298,14 @@ impl Plane {
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
         if self.busy {
-            return Err(Error::Invalid("M8_COMMIT_BUSY"));
+            return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
         }
         self.ready.store(false, Ordering::Release);
         let result = match self.sender.as_ref() {
             Some(sender) => sender
                 .try_send(candidate)
-                .map_err(|_| Error::Invalid("M8_WORKER_BUSY_OR_STOPPED")),
-            None => Err(Error::Invalid("M8_WORKER_STOPPED")),
+                .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_BUSY_OR_STOPPED")),
+            None => Err(Error::Invalid("MANAGEMENT_WORKER_STOPPED")),
         };
         if let Err(error) = result {
             self.disabled = true;
@@ -350,7 +350,7 @@ impl Plane {
         }
         if matches!(&op.action,mesh_core::management::Action::ReserveAddress(claim) if claim.kind!=mesh_core::management::ClaimKind::Static)
         {
-            return Err(Error::Invalid("M8_RESERVATION_KIND"));
+            return Err(Error::Invalid("MANAGEMENT_RESERVATION_KIND"));
         }
         Ok(())
     }
@@ -366,7 +366,7 @@ impl Plane {
             return Ok(());
         }
         if self.proposals.len() == QUEUE {
-            return Err(Error::Invalid("M8_PROPOSAL_QUEUE_FULL"));
+            return Err(Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL"));
         }
         self.proposals.push_back(op.clone());
         if self.signer.is_none() {
@@ -384,12 +384,12 @@ impl Plane {
         now: u64,
     ) -> Result<()> {
         if !self.input.take(1, now) {
-            return Err(Error::Invalid("M8_INPUT_RATE_LIMITED"));
+            return Err(Error::Invalid("MANAGEMENT_INPUT_RATE_LIMITED"));
         }
         self.clock = (wall, now);
         let packet = Packet::decode(bytes)?;
         if packet.network != self.state.network() || packet.epoch != self.state.epoch() {
-            return Err(Error::Invalid("M8_SYNC_CONTEXT"));
+            return Err(Error::Invalid("MANAGEMENT_SYNC_CONTEXT"));
         }
         if let Message::Claim(bytes) = packet.message {
             let claim = Claim::decode(&bytes)?;
@@ -421,7 +421,7 @@ impl Plane {
                     .count()
                     >= 8
             {
-                return Err(Error::Invalid("M8_CLAIM_QUEUE_FULL"));
+                return Err(Error::Invalid("MANAGEMENT_CLAIM_QUEUE_FULL"));
             }
             self.claims.push_back((peer, claim));
             return Ok(());
@@ -664,12 +664,12 @@ impl Plane {
             Err(TryRecvError::Disconnected) => {
                 self.disabled = true;
                 self.ready.store(false, Ordering::Release);
-                return Err(Error::Invalid("M8_WORKER_STOPPED"));
+                return Err(Error::Invalid("MANAGEMENT_WORKER_STOPPED"));
             }
             Err(TryRecvError::Empty) => {}
         }
         if self.disabled {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if !self.busy
             && now >= self.proposal_at
@@ -720,14 +720,14 @@ impl Node {
     ) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_some() || self.management_view.is_some() {
-            return Err(Error::Invalid("M8_ALREADY_ENABLED"));
+            return Err(Error::Invalid("MANAGEMENT_ALREADY_ENABLED"));
         }
         if self.service_plane.is_some() {
-            return Err(Error::Invalid("M8_ENABLE_REQUIRES_SERVICE_STOPPED"));
+            return Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"));
         }
         self.check_member_lease(self.id(), now, false)?;
         if self.enrollment.is_none() {
-            return Err(Error::Invalid("M8_REQUIRES_ENROLLMENT"));
+            return Err(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"));
         }
         if !config.initialize {
             let stored = mode::load(
@@ -839,7 +839,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         let mut needed = plane.guest_requests.clone();
         for claim in plane
             .addresses
@@ -867,7 +867,7 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M8_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"))?;
         let mut leases = service.address_leases(&needed, &enrollment.members, wall, now)?;
         let previous: std::collections::BTreeSet<_> = plane
             .guest_leases
@@ -903,11 +903,11 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M8_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"))?;
         let service = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         let lease = service.address_lease(grant, index, &enrollment.members, wall, now)?;
         if lease.allocator() != principal {
             return Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"));
@@ -915,14 +915,14 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         if plane.owner != owner || plane.disabled {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if plane.guest_requests.len() >= ipam::MAX_LEASES
             && !plane.guest_requests.contains(&lease.proof())
         {
-            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
         let owners: std::collections::BTreeSet<_> = plane
             .guest_leases
@@ -931,7 +931,7 @@ impl Node {
             .map(ipam::GuestLease::node)
             .collect();
         if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
-            return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
         }
         plane.guest_requests.insert(lease.proof());
         if !plane
@@ -940,12 +940,12 @@ impl Node {
             .any(|known| known.proof() == lease.proof())
         {
             if plane.guest_leases.len() >= ipam::MAX_LEASES {
-                return Err(Error::Invalid("M8_GUEST_CAPACITY"));
+                return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
             }
             plane.guest_leases.push(lease);
         }
         if plane.busy {
-            return Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"));
+            return Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"));
         }
         plane
             .addresses
@@ -967,7 +967,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_ref()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         context.bind_ipam(&plane.addresses, &plane.state, wall, now)
     }
     pub(crate) fn management_pending(&self) -> bool {
@@ -989,10 +989,10 @@ impl Node {
                 plane
                     .completed
                     .recv()
-                    .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"))?
+                    .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
                     .map(|_| ())
             } else if plane.disabled {
-                Err(Error::Invalid("M8_UNAVAILABLE"))
+                Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"))
             } else {
                 Ok(())
             };
@@ -1002,17 +1002,17 @@ impl Node {
                 .take()
                 .map(|worker| worker.join())
                 .transpose()
-                .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"));
+                .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"));
             persisted.and(joined.map(|_| ()))
         })
         .await
-        .map_err(|_| Error::Invalid("M8_WORKER_STOPPED"))?
+        .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
     }
 
     pub fn require_address_routes(&mut self) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_none() {
-            return Err(Error::Invalid("M8_NOT_ENABLED"));
+            return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
         }
         #[cfg(feature = "connectivity-mapping")]
         if self
@@ -1025,7 +1025,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         plane.routes_required = true;
         if let Some(view) = &mut self.management_view {
             view.routes_required = true;
@@ -1060,10 +1060,10 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version
         {
-            return Err(Error::Invalid("M8_STALE_ROUTE_VIEW"));
+            return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
         plane.routes_version = version;
         if let Some(view) = &mut self.management_view {
@@ -1109,12 +1109,12 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         if signer.public() != plane.state.root() {
-            return Err(Error::Invalid("M8_SIGNER_CONTEXT"));
+            return Err(Error::Invalid("MANAGEMENT_SIGNER_CONTEXT"));
         }
         if plane.signer.is_some() {
-            return Err(Error::Invalid("M8_SIGNER_ALREADY_ATTACHED"));
+            return Err(Error::Invalid("MANAGEMENT_SIGNER_ALREADY_ATTACHED"));
         }
         plane.signer = Some(signer);
         Ok(())
@@ -1132,7 +1132,7 @@ impl Node {
         let result = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))
             .and_then(|plane| plane.submit(op, &peers, wall));
         self.telemetry.add(
             if result.is_ok() {
@@ -1149,9 +1149,9 @@ impl Node {
         let view = self
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() {
-            return Err(Error::Invalid("M8_VIEW_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         Ok(view.state.as_ref())
     }
@@ -1259,7 +1259,7 @@ impl Node {
         let mut plane = self
             .management_plane
             .take()
-            .ok_or(Error::Invalid("M8_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         let result = plane.receive(peer, bytes, &peers, wall, now);
         self.publish_management_view(&plane, wall, now);
         self.management_plane = Some(plane);

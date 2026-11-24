@@ -1,4 +1,4 @@
-//! M6-06C joint experiment entry point.
+//! Joint experiment entry point.
 //!
 //! The outer harness puts this process inside a fresh user+net namespace and passes the pre-unshare
 //! namespace descriptors it measured itself. Only `coordinator` is started from outside; it

@@ -1,4 +1,4 @@
-//! Bounded durable M6 persistence.
+//! Bounded durable service persistence.
 //!
 //! One dedicated OS thread owns the [`Store`] and the [`Journal`]. Callers submit at most
 //! one request at a time and only see the new mirror after the worker reported a durable
@@ -96,7 +96,7 @@ impl Persistence {
         let (requests, receiver) = mpsc::sync_channel::<Request>(CAPACITY);
         let (finished, completions) = tokio::sync::mpsc::channel::<Reply>(CAPACITY);
         let worker = thread::Builder::new()
-            .name("mesh-m6-store".into())
+            .name("mesh-service-store".into())
             .spawn(move || {
                 let health = flag;
                 #[cfg(test)]
@@ -176,28 +176,28 @@ impl Persistence {
     fn enqueue(&mut self, request: Request) -> Result<()> {
         self.ensure_healthy()?;
         let Some(sender) = self.requests.as_ref() else {
-            return Err(Error::Invalid("M6_COMMIT_STOPPED"));
+            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
         };
         match sender.try_send(request) {
             Ok(()) => {
                 self.busy = true;
                 Ok(())
             }
-            Err(TrySendError::Full(_)) => Err(Error::Invalid("M6_COMMIT_BUSY")),
-            Err(TrySendError::Disconnected(_)) => Err(Error::Invalid("M6_COMMIT_STOPPED")),
+            Err(TrySendError::Full(_)) => Err(Error::Invalid("SERVICE_COMMIT_BUSY")),
+            Err(TrySendError::Disconnected(_)) => Err(Error::Invalid("SERVICE_COMMIT_STOPPED")),
         }
     }
 
     /// A busy worker hides the mirror too: an old generation must not authorize anything.
     pub(super) fn ensure_healthy(&self) -> Result<()> {
         if self.busy {
-            return Err(Error::Invalid("M6_COMMIT_BUSY"));
+            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
         }
         if self.poisoned {
-            return Err(Error::Invalid("M6_STATE_POISONED"));
+            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
         }
         if !self.healthy.load(Ordering::Acquire) {
-            return Err(Error::Invalid("M6_COMMIT_STOPPED"));
+            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
         }
         Ok(())
     }
@@ -224,12 +224,12 @@ impl Persistence {
     /// Non-blocking reply intake; `None` while the worker is still busy.
     fn take_reply(&mut self) -> Result<Option<Reply>> {
         let Some(receiver) = self.completions.as_mut() else {
-            return Err(Error::Invalid("M6_COMMIT_STOPPED"));
+            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
         };
         match receiver.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) if !receiver.is_closed() => Ok(None),
-            Err(_) => Err(Error::Invalid("M6_COMMIT_STOPPED")),
+            Err(_) => Err(Error::Invalid("SERVICE_COMMIT_STOPPED")),
         }
     }
 
@@ -302,12 +302,12 @@ impl Persistence {
         let (reply, result) = mpsc::sync_channel(1);
         self.requests
             .as_ref()
-            .ok_or(Error::Invalid("M6_COMMIT_STOPPED"))?
+            .ok_or(Error::Invalid("SERVICE_COMMIT_STOPPED"))?
             .try_send(Request::FailWrites(path.to_path_buf(), reply))
-            .map_err(|_| Error::Invalid("M6_COMMIT_STOPPED"))?;
+            .map_err(|_| Error::Invalid("SERVICE_COMMIT_STOPPED"))?;
         result
             .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| Error::Invalid("M6_COMMIT_STOPPED"))?
+            .map_err(|_| Error::Invalid("SERVICE_COMMIT_STOPPED"))?
     }
 
     /// Drains the single in-flight reply so the bounded reply channel can never pin the
@@ -331,11 +331,11 @@ impl Persistence {
             crate::runtime::handle()
                 .spawn_blocking(move || worker.join())
                 .await
-                .map_err(|_| Error::Invalid("M6_COMMIT_WORKER_PANIC"))?
-                .map_err(|_| Error::Invalid("M6_COMMIT_WORKER_PANIC"))?;
+                .map_err(|_| Error::Invalid("SERVICE_COMMIT_WORKER_PANIC"))?
+                .map_err(|_| Error::Invalid("SERVICE_COMMIT_WORKER_PANIC"))?;
         }
         if self.poisoned {
-            return Err(Error::Invalid("M6_STATE_POISONED"));
+            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
         }
         Ok(())
     }
@@ -396,7 +396,7 @@ mod tests {
         fn new() -> Self {
             let id = u64::from_be_bytes(mesh_core::random().unwrap());
             let path =
-                std::env::temp_dir().join(format!("bee-m6-persist-{}-{id:x}", std::process::id()));
+                std::env::temp_dir().join(format!("bee-persist-{}-{id:x}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -478,27 +478,27 @@ mod tests {
         assert!(persistence.busy());
         assert!(matches!(
             persistence.rows(),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         assert!(matches!(
             persistence.unavailable(),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         assert!(matches!(
             persistence.ensure_healthy(),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         assert!(matches!(
             persistence.generation(),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         assert!(matches!(
             persistence.submit(vec![fact.clone()], false),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         assert!(matches!(
             persistence.reserve(8),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         persistence.gate.release();
         assert!(matches!(
@@ -557,19 +557,19 @@ mod tests {
         assert!(!persistence.busy());
         assert!(matches!(
             persistence.ensure_healthy(),
-            Err(Error::Invalid("M6_STATE_POISONED"))
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
         ));
         assert!(matches!(
             persistence.rows(),
-            Err(Error::Invalid("M6_STATE_POISONED"))
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
         ));
         assert!(matches!(
             persistence.generation(),
-            Err(Error::Invalid("M6_STATE_POISONED"))
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
         ));
         assert!(matches!(
             persistence.submit(vec![fact.clone()], false),
-            Err(Error::Invalid("M6_STATE_POISONED"))
+            Err(Error::Invalid("SERVICE_STATE_POISONED"))
         ));
         // A poisoned worker still closes the files and only then reports the failure.
         assert!(persistence.shutdown().await.is_err());

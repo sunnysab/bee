@@ -143,7 +143,7 @@ fn apply(
         .head()
         .0
         .checked_add(1)
-        .ok_or(Error::Invalid("M8_HEAD_SEQUENCE_EXHAUSTED"))?;
+        .ok_or(Error::Invalid("MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED"))?;
     let claims = Claims {
         network: state.network(),
         epoch: state.epoch(),

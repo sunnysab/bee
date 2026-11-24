@@ -1188,18 +1188,18 @@ impl Discovery {
         REFRESH_PAUSE.with(|slot| {
             if let Some((entered, release)) = slot.borrow_mut().take() {
                 let deadline = fence
-                    .m8_deadline
+                    .management_deadline
                     .map_or(fence.deadline, |m8| m8.min(fence.deadline));
                 let _ = entered.send((expired, deadline));
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }
         });
-        let extends_m8 = match (fence.m8_deadline, merged.m8_deadline) {
+        let extends_management = match (fence.management_deadline, merged.management_deadline) {
             (Some(old), Some(new)) => new > old,
             (Some(_), None) => true,
             _ => false,
         };
-        if expired || merged.deadline > fence.deadline || extends_m8 {
+        if expired || merged.deadline > fence.deadline || extends_management {
             drop(fence);
             if self.allowed.load(Ordering::Acquire) {
                 self.withdraw();
@@ -3404,7 +3404,7 @@ mod wait_tests {
         );
     }
 
-    // Mechanism-only lifecycle fixtures; real M8 policy coverage remains unchanged.
+    // Mechanism-only lifecycle fixtures; real management policy coverage remains unchanged.
     fn failed_worker_node() -> Result<(tokio::runtime::Runtime, Vec<Node>, NodeId)> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

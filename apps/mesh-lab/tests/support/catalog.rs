@@ -1,4 +1,4 @@
-//! Offline catalogue of fake, publicly signed M5 test objects.
+//! Offline catalogue of fake, publicly signed member test objects.
 //!
 //! Everything here is generated in the trusted parent process memory: one throwaway
 //! Authority-signed MTK1 ticket per fake Subject plus the Node/Link records a real

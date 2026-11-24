@@ -22,7 +22,7 @@ struct Binding {
     state_file: PathBuf,
 }
 fn bad() -> Error {
-    Error::Invalid("M8_BINDING_INVALID")
+    Error::Invalid("MANAGEMENT_BINDING_INVALID")
 }
 fn hash(bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -90,14 +90,14 @@ pub(crate) fn check_config(config: &Config, stored: Option<&Config>) -> Result<(
         return if config.initialize {
             Ok(())
         } else {
-            Err(Error::Invalid("M8_BINDING_REQUIRED"))
+            Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
         };
     };
     if config.governance_public != stored.governance_public
         || config.epoch != stored.epoch
         || config.realm != stored.realm
     {
-        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+        return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
     }
     let state_file = match std::fs::canonicalize(&config.state_file) {
         Ok(path) => path,
@@ -112,7 +112,7 @@ pub(crate) fn check_config(config: &Config, stored: Option<&Config>) -> Result<(
         Err(error) => return Err(error.into()),
     };
     if state_file != stored.state_file {
-        return Err(Error::Invalid("M8_BINDING_CONFLICT"));
+        return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
     }
     Ok(())
 }
@@ -120,7 +120,7 @@ pub(crate) fn check_config(config: &Config, stored: Option<&Config>) -> Result<(
 pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: NodeId) -> Result<()> {
     let previous = read(path)?;
     if previous.is_none() && !config.initialize {
-        return Err(Error::Invalid("M8_BINDING_REQUIRED"));
+        return Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"));
     }
     let binding = Binding {
         network,
@@ -134,7 +134,7 @@ pub(crate) fn save(path: &Path, config: &Config, network: NetworkId, owner: Node
         return if previous == binding {
             Ok(())
         } else {
-            Err(Error::Invalid("M8_BINDING_CONFLICT"))
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
         };
     }
     let json = serde_json::to_vec(&binding).map_err(|_| bad())?;

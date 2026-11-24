@@ -317,7 +317,7 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
 }
 
 #[test]
-fn m6_codec_registration_does_not_enable_service_admission_or_transit() {
+fn service_codec_registration_does_not_enable_service_admission_or_transit() {
     use mesh_core::service::{Claims, Kind, Record};
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let source = nodes[0].addresses().unwrap()[0];
@@ -366,7 +366,7 @@ fn m6_codec_registration_does_not_enable_service_admission_or_transit() {
             .unwrap();
         assert!(matches!(
             nodes[1].datagram(source, &mut frame, WALL, 0, true),
-            Err(Error::Invalid("M6_SERVICE_NOT_ENABLED"))
+            Err(Error::Invalid("SERVICE_NOT_ENABLED"))
         ));
         assert_eq!(snapshot(&nodes[1]), before);
         assert_eq!(nodes[1].routes, routes);

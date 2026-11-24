@@ -91,13 +91,13 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
         if network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if root == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_ROOT"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_ROOT"));
         }
         if epoch == 0 {
-            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
         }
         Ok(Self {
             network,
@@ -153,7 +153,7 @@ impl State {
             .and_then(|sequences| sequences.last_key_value().map(|(sequence, _)| *sequence))
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or(Error::Invalid("M8_AUTHOR_SEQUENCE_EXHAUSTED"))
+            .ok_or(Error::Invalid("MANAGEMENT_AUTHOR_SEQUENCE_EXHAUSTED"))
     }
 
     pub fn permits(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> bool {
@@ -271,21 +271,21 @@ impl State {
     /// Checkpoint decoding/persistence belongs to the host; this verifies the history itself.
     pub fn merge_history(&mut self, history: &[Commit]) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if history.len() > MAX_COMMITS {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if history.len() < self.head.0 as usize {
-            return Err(Error::Invalid("M8_STALE_SNAPSHOT"));
+            return Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"));
         }
         for (index, commit) in history.iter().enumerate() {
             if commit.seq != index as u64 + 1 {
-                return Err(Error::Invalid("M8_BAD_HISTORY_ORDER"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_HISTORY_ORDER"));
             }
             if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?)
             {
-                return Err(Error::Invalid("M8_SNAPSHOT_CONFLICT"));
+                return Err(Error::Invalid("MANAGEMENT_SNAPSHOT_CONFLICT"));
             }
         }
         let mut candidate = self.clone();
@@ -312,10 +312,10 @@ impl State {
     /// publishing it or advancing this state. Persist the returned commit elsewhere.
     pub fn prepare(&self, op: Op, root: &Identity, at: u64) -> Result<Commit> {
         if self.unavailable {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if root.public() != self.root {
-            return Err(Error::Invalid("M8_BAD_ROOT"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_ROOT"));
         }
         self.validate_proposal(&op, at)?;
         Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
@@ -324,12 +324,12 @@ impl State {
     /// Nodes may check a proposal before relaying it; this does not confirm or apply it.
     pub fn validate_proposal(&self, op: &Op, at: u64) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         op.verify(self.network, self.epoch, at)?;
         let id = op.id()?;
         if self.ops.contains_key(&id) {
-            return Err(Error::Invalid("M8_OP_RESUBMITTED"));
+            return Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"));
         }
         self.check_author(op, &id)?;
         self.check(op, at)?;
@@ -338,10 +338,10 @@ impl State {
 
     /// Valid equivocation and capacity failures retain fail-closed diagnostics;
     /// ordinary invalid input changes nothing and no partial view is published.
-    /// A missing dependency returns `M8_MISSING_DEPS` for the caller's bounded retry wait.
+    /// A missing dependency returns `MANAGEMENT_MISSING_DEPS` for the caller's bounded retry wait.
     pub fn accept(&mut self, commit: Commit) -> Result<Apply> {
         if self.unavailable {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         commit.verify(&self.root, self.network, self.epoch)?;
         let id = commit.op.id()?;
@@ -351,28 +351,28 @@ impl State {
                 return Ok(Apply::Duplicate);
             }
             self.unavailable = true;
-            self.diagnose("M8_ROOT_EQUIVOCATION", commit_id);
-            return Err(Error::Invalid("M8_ROOT_EQUIVOCATION"));
+            self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", commit_id);
+            return Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"));
         }
         if self.ops.contains_key(&id) {
-            return Err(Error::Invalid("M8_OP_RESUBMITTED"));
+            return Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"));
         }
         if commit.seq > self.head.0 + 1 {
-            return Err(Error::Invalid("M8_MISSING_DEPS"));
+            return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
         }
         if commit.previous != self.head.1 {
-            return Err(Error::Invalid("M8_PREVIOUS_MISMATCH"));
+            return Err(Error::Invalid("MANAGEMENT_PREVIOUS_MISMATCH"));
         }
         if let Err(error) = self.check_author(&commit.op, &id) {
             self.isolated.insert(commit.op.principal());
-            self.diagnose("M8_AUTHOR_EQUIVOCATION", id);
+            self.diagnose("MANAGEMENT_AUTHOR_EQUIVOCATION", id);
             return Err(error);
         }
         self.check(&commit.op, commit.committed_at)?;
         if self.capacity(&commit.op, &id).is_err() {
             // A valid, authorized record that cannot be retained is persisting-unavailable.
             self.unavailable = true;
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         Ok(self.apply(commit, id, commit_id))
     }
@@ -530,13 +530,13 @@ impl State {
         let proof = op.claims.capability_proof;
         if proof == [0; 32] {
             if author != principal_id(&self.root) {
-                return Err(Error::Invalid("M8_PROOF_REQUIRED"));
+                return Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"));
             }
             return Ok((PERMISSIONS, Scope::Network));
         }
         let grant = self.active_capability(&proof, at)?;
         if grant.grant.subject != author {
-            return Err(Error::Invalid("M8_PROOF_SUBJECT"));
+            return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
         }
         Ok((grant.grant.mask, grant.grant.scope))
     }
@@ -544,27 +544,29 @@ impl State {
     fn active_capability(&self, grant: &OpId, at: u64) -> Result<&Capability> {
         let target = match self.capabilities.get(grant) {
             Some(entry) => entry,
-            None if self.ops.contains_key(grant) => return Err(Error::Invalid("M8_BAD_PROOF")),
-            None => return Err(Error::Invalid("M8_MISSING_DEPS")),
+            None if self.ops.contains_key(grant) => {
+                return Err(Error::Invalid("MANAGEMENT_BAD_PROOF"));
+            }
+            None => return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS")),
         };
         let mut cursor = *grant;
         for _ in 0..MAX_PROOF_DEPTH {
             let entry = self
                 .capabilities
                 .get(&cursor)
-                .ok_or(Error::Invalid("M8_PROOF_DEPTH"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))?;
             if entry.revoked.is_some() {
-                return Err(Error::Invalid("M8_REVOKED_CAPABILITY"));
+                return Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"));
             }
             if at < entry.grant.not_before || at >= entry.grant.expires {
-                return Err(Error::Invalid("M8_EXPIRED_CAPABILITY"));
+                return Err(Error::Invalid("MANAGEMENT_EXPIRED_CAPABILITY"));
             }
             if entry.proof == [0; 32] {
                 return Ok(target);
             }
             cursor = entry.proof;
         }
-        Err(Error::Invalid("M8_PROOF_DEPTH"))
+        Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))
     }
 
     fn chain_len(&self, grant: &OpId) -> usize {
@@ -589,7 +591,7 @@ impl State {
             let entry = self
                 .capabilities
                 .get(&cursor)
-                .ok_or(Error::Invalid("M8_UNKNOWN_CAPABILITY"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CAPABILITY"))?;
             if entry.author == author {
                 return Ok(true);
             }
@@ -614,7 +616,7 @@ impl State {
             .and_then(|sequences| sequences.get(&op.claims.author_seq))
             .is_some_and(|known| known != id)
         {
-            return Err(Error::Invalid("M8_AUTHOR_EQUIVOCATION"));
+            return Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"));
         }
         Ok(())
     }
@@ -622,14 +624,14 @@ impl State {
     /// Permission, dependency and causality checks against pre-commit state at `at`.
     fn check(&self, op: &Op, at: u64) -> Result<()> {
         if at < self.head_at {
-            return Err(Error::Invalid("M8_TIME_REGRESSION"));
+            return Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"));
         }
         if self.isolated.contains(&op.principal()) {
-            return Err(Error::Invalid("M8_AUTHOR_ISOLATED"));
+            return Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"));
         }
         for parent in &op.claims.parents {
             if !self.ops.contains_key(parent) {
-                return Err(Error::Invalid("M8_MISSING_DEPS"));
+                return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
             }
         }
         let (mask, scope) = self.authority(op, at)?;
@@ -637,24 +639,24 @@ impl State {
             Action::GrantCapability(grant) => {
                 require(mask, DELEGATE_ADMIN)?;
                 if !covers(scope, grant.scope) {
-                    return Err(Error::Invalid("M8_SCOPE_ESCALATION"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"));
                 }
                 let proof = op.claims.capability_proof;
                 if proof != [0; 32] {
                     let parent = self
                         .capabilities
                         .get(&proof)
-                        .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                        .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                     if grant.mask & !parent.grant.mask != 0 {
-                        return Err(Error::Invalid("M8_MASK_ESCALATION"));
+                        return Err(Error::Invalid("MANAGEMENT_MASK_ESCALATION"));
                     }
                     if grant.not_before < parent.grant.not_before
                         || grant.expires > parent.grant.expires
                     {
-                        return Err(Error::Invalid("M8_TERM_ESCALATION"));
+                        return Err(Error::Invalid("MANAGEMENT_TERM_ESCALATION"));
                     }
                     if self.chain_len(&proof) + 1 > MAX_PROOF_DEPTH {
-                        return Err(Error::Invalid("M8_PROOF_DEPTH"));
+                        return Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"));
                     }
                 }
             }
@@ -662,38 +664,38 @@ impl State {
                 let target = self
                     .capabilities
                     .get(&revoke.grant)
-                    .ok_or(Error::Invalid("M8_UNKNOWN_CAPABILITY"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CAPABILITY"))?;
                 if target.revoked.is_some() {
-                    return Err(Error::Invalid("M8_CAPABILITY_REVOKED"));
+                    return Err(Error::Invalid("MANAGEMENT_CAPABILITY_REVOKED"));
                 }
                 if op.principal() != principal_id(&self.root) {
                     require(mask, DELEGATE_ADMIN)?;
                     if !covers(scope, target.grant.scope) {
-                        return Err(Error::Invalid("M8_SCOPE_ESCALATION"));
+                        return Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"));
                     }
                     if !self.ancestor_issuer(revoke.grant, op.principal())? {
-                        return Err(Error::Invalid("M8_NOT_ANCESTOR"));
+                        return Err(Error::Invalid("MANAGEMENT_NOT_ANCESTOR"));
                     }
                 }
             }
             Action::AddMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
                 if !matches!(scope, Scope::Network) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 if member.expires != PERMANENT && member.expires <= at {
-                    return Err(Error::Invalid("M8_BAD_MEMBER_TERM"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM"));
                 }
             }
             Action::RemoveMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
                 if !matches!(scope, Scope::Network) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 match self.members.get(&member.node) {
-                    None => return Err(Error::Invalid("M8_UNKNOWN_MEMBER")),
+                    None => return Err(Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")),
                     Some(entry) if entry.removed.is_some() => {
-                        return Err(Error::Invalid("M8_MEMBER_REMOVED"));
+                        return Err(Error::Invalid("MANAGEMENT_MEMBER_REMOVED"));
                     }
                     Some(_) => {}
                 }
@@ -703,38 +705,38 @@ impl State {
                 if let Some(current) = self.rules.get(&rule.rule)
                     && !covers(scope, Scope::Resource(current.rule.resource))
                 {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 if !covers(scope, Scope::Resource(rule.resource)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 if rule.valid_until != PERMANENT && rule.valid_until <= at {
-                    return Err(Error::Invalid("M8_BAD_RULE_TERM"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
                 }
             }
             Action::RemoveAclRule(remove) => {
                 let current = self
                     .rules
                     .get(&remove.rule)
-                    .ok_or(Error::Invalid("M8_UNKNOWN_RULE"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_RULE"))?;
                 if current.deleted.is_some() {
-                    return Err(Error::Invalid("M8_RULE_REMOVED"));
+                    return Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"));
                 }
                 if current.op != remove.expected {
-                    return Err(Error::Invalid("M8_STALE_RULE_EXPECTED"));
+                    return Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"));
                 }
                 if !op.claims.parents.contains(&remove.expected) {
-                    return Err(Error::Invalid("M8_RULE_EXPECTED_NOT_PARENT"));
+                    return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
                 }
                 require(mask, MANAGE_ACL)?;
                 if !covers(scope, Scope::Resource(current.rule.resource)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
                 if !covers(scope, Scope::Resource(pool.pool)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
             Action::ReserveAddress(claim) => {
@@ -742,52 +744,52 @@ impl State {
                 if let Some(current) = self.claims.get(&claim.claim)
                     && !covers(scope, Scope::Resource(current.claim.pool))
                 {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 if !covers(scope, Scope::Resource(claim.pool)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let pool = self
                     .pools
                     .get(&claim.pool)
-                    .ok_or(Error::Invalid("M8_UNKNOWN_POOL"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
                 if claim.realm != pool.pool.realm {
-                    return Err(Error::Invalid("M8_REALM_MISMATCH"));
+                    return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
                 }
                 if !super::codec::contains(pool.pool.address, pool.pool.prefix_len, claim.address) {
-                    return Err(Error::Invalid("M8_OUT_OF_POOL"));
+                    return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
                 }
                 if claim.valid_until != PERMANENT && claim.valid_until <= at {
-                    return Err(Error::Invalid("M8_BAD_CLAIM_TERM"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM"));
                 }
                 if !self.member_active(&claim.node, at) {
-                    return Err(Error::Invalid("M8_NOT_A_MEMBER"));
+                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
             }
             Action::ReleaseAddress(release) => {
                 let entry = self
                     .claims
                     .get(&release.claim)
-                    .ok_or(Error::Invalid("M8_UNKNOWN_CLAIM"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CLAIM"))?;
                 if entry.released.is_some() {
-                    return Err(Error::Invalid("M8_CLAIM_RELEASED"));
+                    return Err(Error::Invalid("MANAGEMENT_CLAIM_RELEASED"));
                 }
                 require(mask, ALLOCATE_ADDRESSES)?;
                 // The scope comes from the committed claim, never from the caller's guess.
                 if !covers(scope, Scope::Resource(entry.claim.pool)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
             Action::SetGuestPolicy(policy) => {
                 require(mask, MANAGE_ACL)?;
                 if !covers(scope, Scope::Resource(policy.resource)) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
             Action::SetConnectivityPolicy(policy) => {
                 require(mask, MANAGE_PEERING)?;
                 if !covers(scope, Scope::Resource(node_resource(&policy.node))) {
-                    return Err(Error::Invalid("M8_SCOPE_FORBIDDEN"));
+                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
         }
@@ -797,10 +799,10 @@ impl State {
     /// Bounded tables are checked before any insertion; no index may exceed its limit.
     fn capacity(&self, op: &Op, id: &OpId) -> Result<()> {
         if self.ops.len() >= MAX_COMMITS {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         let (len, limit, present) = match &op.action {
             Action::GrantCapability(_) => (
@@ -848,7 +850,7 @@ impl State {
             }
         };
         if !present && len >= limit {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         Ok(())
     }
@@ -971,7 +973,7 @@ impl State {
 
 fn require(mask: u16, bits: u16) -> Result<()> {
     if mask & bits != bits {
-        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     } else {
         Ok(())
     }

@@ -32,11 +32,17 @@ fn count(total: u32) -> BTreeSet<IpAddr> {
 }
 
 #[test]
-#[ignore = "requires scripts/m8-owned.py inside a fresh user/network namespace"]
+#[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
 fn actual_owned_dual_stack_replacement_and_fencing() {
-    assert_eq!(std::env::var("M8_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("M8_BUSINESS_PID").unwrap().parse().unwrap();
-    let inode = std::env::var("M8_BUSINESS_INODE").unwrap().parse().unwrap();
+    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+        .unwrap()
+        .parse()
+        .unwrap();
     let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "m8test0").unwrap();
     let mut routes = Routes::new(pid, inode, "m8test0").unwrap();
     let inspect = || {
@@ -53,11 +59,11 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
                     .args(args)
                     .output()?;
                 if !output.status.success() {
-                    return Err(Error::Invalid("M8_KERNEL_INSPECTION_FAILED"));
+                    return Err(Error::Invalid("MANAGEMENT_KERNEL_INSPECTION_FAILED"));
                 }
                 values.push(
                     serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                        .map_err(|_| Error::Invalid("M8_KERNEL_JSON"))?,
+                        .map_err(|_| Error::Invalid("MANAGEMENT_KERNEL_JSON"))?,
                 );
             }
             Ok(values)
@@ -72,7 +78,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
         ))
         .unwrap();
     let first = inspect();
-    println!("M8_KERNEL_FIRST:{}", serde_json::json!(first));
+    println!("MANAGEMENT_KERNEL_FIRST:{}", serde_json::json!(first));
     assert!(
         first[0][0]["addr_info"]
             .as_array()
@@ -88,7 +94,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
         ))
         .unwrap();
     let second = inspect();
-    println!("M8_KERNEL_RENUMBERED:{}", serde_json::json!(second));
+    println!("MANAGEMENT_KERNEL_RENUMBERED:{}", serde_json::json!(second));
     let local: Vec<_> = second[0][0]["addr_info"]
         .as_array()
         .unwrap()
@@ -112,7 +118,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
     routes.fence().unwrap();
     assert_eq!(routes.version(), None);
     let fenced = inspect();
-    println!("M8_KERNEL_FENCED:{}", serde_json::json!(fenced));
+    println!("MANAGEMENT_KERNEL_FENCED:{}", serde_json::json!(fenced));
     assert!(fenced[1].as_array().unwrap().is_empty());
     assert!(fenced[2].as_array().unwrap().iter().all(|route| {
         route["dst"]
@@ -218,7 +224,7 @@ fn prefixes_are_single_host_and_family_is_explicit() {
 
 #[test]
 fn interface_names_are_strict_ascii_constants() {
-    for name in ["m6tun0", "m", "tun_1", "_", "0123456789abcde"] {
+    for name in ["bee0", "m", "tun_1", "_", "0123456789abcde"] {
         assert!(Routes::new(1, 1, name).is_ok(), "{name}");
     }
     for name in [
@@ -274,7 +280,7 @@ fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
 
 #[test]
 fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
-    let mut routes = Routes::new(1, 1, "m6tun0").unwrap();
+    let mut routes = Routes::new(1, 1, "bee0").unwrap();
     assert_eq!(routes.version(), None);
     routes.accepted = Some((3, set(&["10.20.0.1"]), set(&["10.20.0.2"])));
     assert!(
@@ -306,7 +312,7 @@ fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
 /// exactly where they were: nothing is claimed as applied.
 #[test]
 fn a_failed_apply_changes_neither_the_state_nor_the_version() {
-    let mut routes = Routes::new(u32::MAX, 1, "m6tun0").unwrap();
+    let mut routes = Routes::new(u32::MAX, 1, "bee0").unwrap();
     assert!(
         routes
             .apply(&desired(1, &["10.20.0.1"], &["10.20.0.2"]))

@@ -1,6 +1,6 @@
 //! Unmanaged loopback lab: the production publisher feeds protected-seed discovery and real DATA.
 //! Only the mapping watch and the existing cycle scheduler hook are controlled. No physical NAT,
-//! public DHT or managed M8 authorization is claimed; a mapping remains Reachability::Unknown.
+//! public DHT or managed management authorization is claimed; a mapping remains Reachability::Unknown.
 use super::{
     Scratch, backend, mesh_addr, protected_key,
     protected_seeds::{config, member, seed_file},
@@ -89,7 +89,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert_eq!(observation.local, mesh);
     assert_eq!(observation.external, mesh);
     assert_eq!(observation.reachable, Reachability::Unknown);
-    // The existing unmanaged lab gate is legitimate, not a fabricated committed M8 view.
+    // The existing unmanaged lab gate is legitimate, not a fabricated committed management view.
     let mut publisher = config(&b_files, bootstrap.clone());
     publisher.announce = true;
     publisher.allow_unverified_announce = true;

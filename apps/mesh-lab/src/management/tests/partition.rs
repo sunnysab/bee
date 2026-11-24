@@ -1,4 +1,4 @@
-//! Fixed ten-round kernel UDP partition evidence for M8 governance sync.
+//! Fixed ten-round kernel UDP partition evidence for governance sync.
 //!
 //! Each round installs a classic-BPF `RET K 0` program on every Node's own UDP socket, so the
 //! kernel drops every newly arrived datagram. No test-only filter function, stopped poll loop,
@@ -237,7 +237,7 @@ fn acl_op(admin: &Identity, sequence: u64, grant: OpId, rule: u8, subject: NodeI
 #[ignore = "explicit fixed ten-round kernel UDP partition evidence"]
 fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     let mut lab = managed_lab(3);
-    // Real M5 UDP neighbors first: M8 control traffic only uses validated direct tuples.
+    // Real authenticated UDP neighbors first: management control traffic only uses validated direct tuples.
     lab.pump(0, 1500);
     let started = Instant::now();
     let nodes: Vec<_> = lab.nodes.iter().map(Node::id).collect();
@@ -534,7 +534,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
             gossip_max = gossip_max.max(autonomy.queued_objects);
         }
         println!(
-            "M8_PARTITION_ROUND {{\"round\":{},\"kernel_filter_verified\":true,\"before_heads\":{:?},\"partition_heads\":{:?},\"after_heads\":{:?},\"digest_consistent\":true,\"sent_delta\":{:?},\"pending_max\":{},\"proposals_max\":{},\"sync_waiting_max\":{},\"claims_max\":{},\"gossip_queued_max\":{},\"result\":\"committed_3\"}}",
+            "MANAGEMENT_PARTITION_ROUND {{\"round\":{},\"kernel_filter_verified\":true,\"before_heads\":{:?},\"partition_heads\":{:?},\"after_heads\":{:?},\"digest_consistent\":true,\"sent_delta\":{:?},\"pending_max\":{},\"proposals_max\":{},\"sync_waiting_max\":{},\"claims_max\":{},\"gossip_queued_max\":{},\"result\":\"committed_3\"}}",
             round + 1,
             before,
             partitioned,
@@ -565,7 +565,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         let index = replay % lab.nodes.len();
         let result = lab.nodes[index].submit_config(replayed.clone(), wall, now);
         assert!(
-            matches!(result, Err(Error::Invalid("M8_OP_RESUBMITTED"))),
+            matches!(result, Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"))),
             "replay {replay} on node {index} was accepted again: {result:?}"
         );
     }
@@ -681,10 +681,10 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     let (wall, now) = clock(started);
     for index in 0..3 {
         let node = &lab.nodes[index];
-        // bind_member reopens the saved binding and enables M8 again; no second enable.
+        // bind_member reopens the saved binding and enables management again; no second enable.
         assert!(
             node.management_ready(),
-            "node {index} lost its durable M8 mode binding"
+            "node {index} lost its durable management mode binding"
         );
         let state = node.management_state().expect("restored state");
         assert_eq!(state.head().0, expected[index], "node {index} rolled back");
@@ -746,7 +746,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         );
     }
     println!(
-        "M8_PARTITION_RESULT {{\"rounds\":10,\"restart_verified\":true,\"revocation_floor_verified\":true,\"replay_count\":100,\"bounded\":true,\"scope\":\"single_process_three_nodes_real_loopback_udp_kernel_drop\",\"public_deployment_allowed\":false,\"head\":{},\"commit\":\"{}\",\"digest\":\"{}\"}}",
+        "MANAGEMENT_PARTITION_RESULT {{\"rounds\":10,\"restart_verified\":true,\"revocation_floor_verified\":true,\"replay_count\":100,\"bounded\":true,\"scope\":\"single_process_three_nodes_real_loopback_udp_kernel_drop\",\"public_deployment_allowed\":false,\"head\":{},\"commit\":\"{}\",\"digest\":\"{}\"}}",
         head,
         hex(&fingerprints[head as usize - 1]),
         hex(&digests[0])

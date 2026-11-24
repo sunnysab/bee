@@ -95,7 +95,7 @@ CHAIN_CASES = frozenset({'chain', 'chain-degraded', 'chain-expiry', 'chain-chang
 # widening any chain role.
 PEER_CASES = frozenset({'peer-version', 'peer-restart', 'peer-perf', 'peer-flip'})
 # Cases that also restart one peer from its durable files, so their manifest must cover every file
-# that writer owns: the sequence journal, the authorization store, the M8 store/binding/address
+# that writer owns: the sequence journal, the authorization store, the management store/binding/address
 # store, the governance state and its checkpoint, plus the experiment helper and this module tree.
 RESTART_CASES = frozenset({'peer-restart'})
 RESTART_SOURCES = frozenset({
@@ -218,7 +218,7 @@ SUMMARIES = {
         re.MULTILINE),
     # A revoked capability must refuse the next peer op by name and must not move the head.
     'chain-revoke': re.compile(
-        r'^native_isolated_chain_negative capability=revoked code=M8_REVOKED_CAPABILITY '
+        r'^native_isolated_chain_negative capability=revoked code=MANAGEMENT_REVOKED_CAPABILITY '
         r'granted=true accepted=true head_before=(\d+) head_after=\1 rebound=true ',
         re.MULTILINE),
     # A committed dht deny must stop the announcement and add no fixture traffic.
@@ -279,7 +279,7 @@ SUMMARIES = {
     'peer-restart': re.compile(
         r'^native_peer_restart identity=loaded loaded_bytes=132 same_file=true '
         r'head_before=(\d+) head_after=\1 journal_next=\d+ op=resubmitted '
-        r'code=M8_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=\d+ '
+        r'code=MANAGEMENT_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=\d+ '
         r'old_label=\d+ labels_cleared=true invalid_label=1 replay_delivered=0 '
         r'redelivered=true sessions_after_restart=0 paths_after_restart=0 '
         r'same_fd=code_object_only a_still_bound=true released=true store_intact=true '
@@ -1721,7 +1721,7 @@ def selfcheck():
     restart_summary = SUMMARIES['peer-restart']
     accepted = ('native_peer_restart identity=loaded loaded_bytes=132 same_file=true '
                 'head_before=7 head_after=7 journal_next=131073 op=resubmitted '
-                'code=M8_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=87 '
+                'code=MANAGEMENT_OP_RESUBMITTED state_bytes_unchanged=true payload=23 ipv4=43 wire=87 '
                 'old_label=4660 labels_cleared=true invalid_label=1 replay_delivered=0 '
                 'redelivered=true sessions_after_restart=0 paths_after_restart=0 '
                 'same_fd=code_object_only a_still_bound=true released=true store_intact=true '
@@ -1732,7 +1732,7 @@ def selfcheck():
     for refused in (accepted.replace('head_after=7', 'head_after=8'),
                     accepted.replace('same_file=true', 'same_file=false'),
                     accepted.replace('invalid_label=1', 'invalid_label=2'),
-                    accepted.replace('code=M8_OP_RESUBMITTED', 'code=M8_REVOKED_CAPABILITY'),
+                    accepted.replace('code=MANAGEMENT_OP_RESUBMITTED', 'code=MANAGEMENT_REVOKED_CAPABILITY'),
                     accepted.replace('redelivered=true', 'redelivered=false')):
         require(restart_summary.search(refused) is None,
                 'peer restart summary accepted a mismatch')
@@ -1898,12 +1898,12 @@ def selfcheck():
     require('chain-revoke' in ISOLATED and 'chain-revoke' in CHAIN_CASES
             and 'chain-revoke' in SUMMARIES, 'revocation case dispatch')
     revoke_summary = SUMMARIES['chain-revoke']
-    accepted = ('native_isolated_chain_negative capability=revoked code=M8_REVOKED_CAPABILITY '
+    accepted = ('native_isolated_chain_negative capability=revoked code=MANAGEMENT_REVOKED_CAPABILITY '
                 'granted=true accepted=true head_before=12 head_after=12 rebound=true '
                 'source=11.0.0.1:6883\n')
     require(revoke_summary.search(accepted) is not None, 'revocation summary shape')
     # Replaying the committed op is the other negative case; a moved head is not a revocation.
-    for refused in (accepted.replace('M8_REVOKED_CAPABILITY', 'M8_OP_RESUBMITTED'),
+    for refused in (accepted.replace('MANAGEMENT_REVOKED_CAPABILITY', 'MANAGEMENT_OP_RESUBMITTED'),
                     accepted.replace('head_after=12', 'head_after=13')):
         require(revoke_summary.search(refused) is None, 'revocation summary accepted a mismatch')
     # Each lifecycle summary names its own stop, and every downstream fact is required, so a run
@@ -3551,9 +3551,6 @@ if __name__ == '__main__':
     except Exception as error:
         # Never print authorization payloads or arbitrary JSON/parser exceptions.
         print(f'fixture runner failed closed: {type(error).__name__}', file=sys.stderr)
-        if os.environ.get('MESH_RUNNER_DEBUG'):
-            import traceback
-            traceback.print_exc()
         # Private diagnostics never turn an unsuccessful launch into an I/O result.
         try:
             if '--directory' in sys.argv:

@@ -12,13 +12,13 @@ fn ensure(condition: bool) -> Result<()> {
     if condition {
         Ok(())
     } else {
-        Err(Error::Invalid("M8_BAD_CHECKPOINT_STATE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_STATE"))
     }
 }
 fn count(out: &mut Vec<u8>, value: usize) -> Result<()> {
     out.extend(
         u16::try_from(value)
-            .map_err(|_| Error::Invalid("M8_CAPACITY"))?
+            .map_err(|_| Error::Invalid("MANAGEMENT_CAPACITY"))?
             .to_be_bytes(),
     );
     Ok(())
@@ -27,7 +27,7 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(Error::Invalid("M8_TRUNCATED_CHECKPOINT"));
+            return Err(Error::Invalid("MANAGEMENT_TRUNCATED_CHECKPOINT"));
         }
         let (value, rest) = self.0.split_at(n);
         self.0 = rest;
@@ -42,14 +42,14 @@ impl<'a> Reader<'a> {
     fn count(&mut self, max: usize) -> Result<usize> {
         let n = usize::from(u16::from_be_bytes(self.array()?));
         if n > max {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         Ok(n)
     }
     fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.array()?) as usize;
         if n > max {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         self.take(n)
     }
@@ -62,11 +62,12 @@ fn verify_signature(root: &[u8; 32], domain: &[u8], bytes: &[u8]) -> Result<()> 
     let end = bytes.len() - 64;
     let mut input = domain.to_vec();
     input.extend(&bytes[..end]);
-    let key = VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("M8_BAD_ROOT_KEY"))?;
-    let signature =
-        Signature::from_slice(&bytes[end..]).map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+    let key =
+        VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
+    let signature = Signature::from_slice(&bytes[end..])
+        .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
     key.verify_strict(&input, &signature)
-        .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))
+        .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
 }
 fn sign(root: &Identity, domain: &[u8], out: &mut Vec<u8>) {
     let mut input = domain.to_vec();
@@ -137,7 +138,7 @@ impl State {
     }
     pub fn install_snapshot(&mut self, bytes: &[u8]) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("M8_UNAVAILABLE"));
+            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         let mut incoming = Self::decode_snapshot(bytes, self.network, self.root, self.epoch)?;
         incoming.isolated.extend(self.isolated.iter().copied());
@@ -173,7 +174,7 @@ impl State {
                 && self.epoch == previous.epoch,
         )?;
         if self.head.0 < previous.head.0 {
-            return Err(Error::Invalid("M8_STALE_SNAPSHOT"));
+            return Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"));
         }
         ensure(self.head_at >= previous.head_at)?;
         ensure(!previous.unavailable || self.unavailable)?;
@@ -188,7 +189,7 @@ impl State {
             let known = self
                 .authors
                 .get(author)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             for (seq, id) in sequences {
                 ensure(known.get(seq) == Some(id))?;
             }
@@ -200,7 +201,7 @@ impl State {
             let new = self
                 .capabilities
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             ensure(new.grant == old.grant && new.proof == old.proof && new.author == old.author)?;
             ensure(old.revoked.is_none() || old.revoked == new.revoked)?;
         }
@@ -208,7 +209,7 @@ impl State {
             let new = self
                 .members
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(
                 old.op,
                 old.removed,
@@ -221,7 +222,7 @@ impl State {
             let new = self
                 .rules
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(
                 old.op,
                 old.deleted,
@@ -234,7 +235,7 @@ impl State {
             let new = self
                 .claims
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(
                 old.op,
                 old.released,
@@ -247,21 +248,21 @@ impl State {
             let new = self
                 .pools
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(old.op, None, new.op, None, old.pool == new.pool)?;
         }
         for (id, old) in &previous.guests {
             let new = self
                 .guests
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
         for (id, old) in &previous.connectivity {
             let new = self
                 .connectivity
                 .get(id)
-                .ok_or(Error::Invalid("M8_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
         if self.head.0 == previous.head.0 {
@@ -307,14 +308,14 @@ impl State {
         count(&mut out, self.diagnostics.len())?;
         for diagnostic in &self.diagnostics {
             out.push(match diagnostic.code {
-                "M8_ROOT_EQUIVOCATION" => 1,
-                "M8_AUTHOR_EQUIVOCATION" => 2,
-                _ => return Err(Error::Invalid("M8_BAD_DIAGNOSTIC")),
+                "MANAGEMENT_ROOT_EQUIVOCATION" => 1,
+                "MANAGEMENT_AUTHOR_EQUIVOCATION" => 2,
+                _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
             });
             out.extend(diagnostic.subject);
         }
         if out.len() > MAX_IMAGE {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         Ok(out)
     }
@@ -347,9 +348,9 @@ impl State {
         }
         for _ in 0..r.count(MAX_DIAGNOSTICS)? {
             let code = match r.array::<1>()?[0] {
-                1 => "M8_ROOT_EQUIVOCATION",
-                2 => "M8_AUTHOR_EQUIVOCATION",
-                _ => return Err(Error::Invalid("M8_BAD_DIAGNOSTIC")),
+                1 => "MANAGEMENT_ROOT_EQUIVOCATION",
+                2 => "MANAGEMENT_AUTHOR_EQUIVOCATION",
+                _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
             };
             state.diagnostics.push(Diagnostic {
                 code,
@@ -384,7 +385,10 @@ impl State {
         }
         let mut facts = BTreeMap::new();
         let mut add = |id: OpId, action: Action, author: PrincipalId, proof: OpId| -> Result<()> {
-            let seq = *self.ops.get(&id).ok_or(Error::Invalid("M8_BAD_STATE"))?;
+            let seq = *self
+                .ops
+                .get(&id)
+                .ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
             ensure(facts.insert(seq, (id, action, author, proof)).is_none())
         };
         let zero = PrincipalId([0; 32]);
@@ -493,7 +497,7 @@ impl State {
             out.extend(bytes);
         }
         if out.len() > MAX_MATERIAL {
-            return Err(Error::Invalid("M8_CAPACITY"));
+            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         Ok(out)
     }
@@ -525,7 +529,7 @@ impl State {
             let length = r.count(MAX_COMMITS)?;
             author_entries += length;
             if author_entries > MAX_COMMITS {
-                return Err(Error::Invalid("M8_CAPACITY"));
+                return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
             }
             for _ in 0..length {
                 let seq = r.u64()?;
@@ -540,7 +544,10 @@ impl State {
             let proof = r.array()?;
             let length = r.count(MAX_ACTION)?;
             let action = Action::decode(r.take(length)?)?;
-            let seq = *state.ops.get(&id).ok_or(Error::Invalid("M8_BAD_STATE"))?;
+            let seq = *state
+                .ops
+                .get(&id)
+                .ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
             ensure(seq > last)?;
             last = seq;
             if matches!(&action, Action::GrantCapability(_)) {
@@ -608,7 +615,7 @@ impl State {
                 let entry = self
                     .capabilities
                     .get(&cursor)
-                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 if entry.proof == [0; 32] {
                     complete = true;
                     break;
@@ -622,7 +629,7 @@ impl State {
                 let parent = self
                     .capabilities
                     .get(&cap.proof)
-                    .ok_or(Error::Invalid("M8_BAD_PROOF"))?;
+                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 ensure(
                     self.ops[&cap.proof] < self.ops[id]
                         && parent.grant.subject == cap.author

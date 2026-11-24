@@ -22,7 +22,7 @@ pub(super) struct Config {
     dial: Vec<Dial>,
 }
 fn invalid() -> Error {
-    Error::Invalid("M6_TCP_CONFIG_OR_CONTEXT")
+    Error::Invalid("SERVICE_TCP_CONFIG_OR_CONTEXT")
 }
 fn address(value: &Value) -> Result<SocketAddr> {
     let address: SocketAddr = value
@@ -55,7 +55,7 @@ impl Config {
     pub(super) fn parse(value: Option<&Value>, native: bool) -> Result<Option<Self>> {
         let Some(value) = value else { return Ok(None) };
         if !native {
-            return Err(Error::Invalid("M6_TCP_NATIVE_REQUIRED"));
+            return Err(Error::Invalid("SERVICE_TCP_NATIVE_REQUIRED"));
         }
         keys(value, &["listen", "dial"])?;
         let listeners = value

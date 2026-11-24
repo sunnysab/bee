@@ -695,7 +695,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert_eq!(count, 0);
     assert!(matches!(
         publication,
-        Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
     ));
     assert!(candidates.is_empty());
     let resources = resources.unwrap();
@@ -889,9 +889,11 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             );
             let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
             let (path, expected) = match defect {
-                "ipam" => (target.join("m8.state.ipam"), "M8_IPAM_STATE_REQUIRED"),
-                "service_sequence" => (target.join("service/m6.sequence"), "M6_STATE_REQUIRED"),
-                "service_state" => (target.join("service/m6.state"), "M6_STATE_REQUIRED"),
+                "ipam" => (target.join("m8.state.ipam"), "IPAM_STATE_REQUIRED"),
+                "service_sequence" => {
+                    (target.join("service/m6.sequence"), "SERVICE_STATE_REQUIRED")
+                }
+                "service_state" => (target.join("service/m6.state"), "SERVICE_STATE_REQUIRED"),
                 "authorization_owner" => (
                     target.join("member.sequence.auth"),
                     "AUTHORIZATION_STORE_CONTEXT",

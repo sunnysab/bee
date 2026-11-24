@@ -29,7 +29,7 @@ pub(super) fn enabled() -> Lab {
     lab.pump(0, 1000);
     for i in 0..lab.nodes.len() {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
@@ -56,7 +56,7 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
     assert!(node.service_pending());
     assert!(matches!(
         node.service_policy(key(), WALL + 2, 2000),
-        Err(Error::Invalid("M6_COMMIT_BUSY"))
+        Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
     ));
     let address = node.addresses().unwrap()[0];
     let sender = std::net::UdpSocket::bind(if address.is_ipv6() {
@@ -137,7 +137,7 @@ fn records_received_during_commit_are_bounded_and_revalidated_before_publication
     assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
     assert!(matches!(
         node.service_policy(key(), WALL + 2, 2000),
-        Err(Error::Invalid("M6_COMMIT_BUSY"))
+        Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
     ));
     node.service_plane
         .as_ref()
@@ -277,7 +277,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
     drop(lab.nodes[0].service_plane.take());
     let e = lab.nodes[0].enrollment.as_ref().unwrap();
     let reopened = Plane::open(
-        &lab.dir.join("m6-0"),
+        &lab.dir.join("service-0"),
         &e.members,
         lab.nodes[0].id(),
         e.roots.clone(),
@@ -325,7 +325,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
 #[test]
 fn state_pairing_requires_explicit_initialization_without_reset() {
     let mut lab = configured(1);
-    let dir = lab.dir.join("m6");
+    let dir = lab.dir.join("service");
     assert!(
         lab.nodes[0]
             .enable_service_plane(&dir, false, WALL, 0)
@@ -350,7 +350,7 @@ fn state_pairing_requires_explicit_initialization_without_reset() {
             WALL,
             0
         ),
-        Err(Error::Invalid("M6_STATE_REQUIRED"))
+        Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
     ));
 }
 
@@ -359,11 +359,11 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
     let mut lab = configured(1);
-    let dir = lab.dir.join("m6-missing-pair");
+    let dir = lab.dir.join("service-missing-pair");
     let node = &mut lab.nodes[0];
     node.enable_service_plane(&dir, true, WALL, 0).unwrap();
     let original_lease_end = node.service_plane.as_ref().unwrap().sequence.end;
-    let identity_file = lab.dir.join("m6-pair-member.key");
+    let identity_file = lab.dir.join("service-pair-member.key");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -377,7 +377,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
         .block_on(node.shutdown_service())
         .unwrap();
     drop(node.service_plane.take());
-    // Rebind the same member without reusing the old Node's M6 memory reservation.
+    // Rebind the same member without reusing the old Node's service memory reservation.
     lab.nodes.clear();
     lab.nodes.push(
         Node::bind_member(
@@ -422,7 +422,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
         assert!(
             matches!(
                 node.enable_service_plane(&dir, false, WALL, 0),
-                Err(Error::Invalid("M6_STATE_REQUIRED"))
+                Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
             ),
             "{case}"
         );
@@ -489,7 +489,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
 }
 
 #[test]
-fn explicit_m6_reservation_does_not_raise_an_operators_memory_limit() {
+fn explicit_service_reservation_does_not_raise_an_operators_memory_limit() {
     let mut lab = Lab::new(1);
     let path = lab.dir.join("over-budget");
     assert!(matches!(
@@ -501,7 +501,7 @@ fn explicit_m6_reservation_does_not_raise_an_operators_memory_limit() {
 }
 
 #[test]
-fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
+fn poisoned_service_state_preserves_member_traffic() {
     let defaults = crate::Limits::default();
     let mut lab = Lab::with_limits(
         2,
@@ -514,7 +514,7 @@ fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
     let peer = lab.nodes[1].id();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 1000);
-    let dir = lab.dir.join("m6-poison");
+    let dir = lab.dir.join("service-poison");
     lab.nodes[0]
         .enable_service_plane(&dir, true, WALL + 1, 1000)
         .unwrap();
@@ -543,9 +543,9 @@ fn poisoned_m6_denies_its_apis_but_m5_business_continues() {
     );
     assert!(lab.nodes[0].service_policy(key(), WALL + 6, 6000).is_err());
     assert!(lab.nodes[0].policy_frontier(key(), WALL + 6, 6000).is_err());
-    // This is the regression: M6 poison must not abort the ordinary Node loop.
+    // This is the regression: service-store poison must not abort the ordinary Node loop.
     lab.nodes[0].poll(WALL + 6, 6000).unwrap();
-    let packet = crate::experiment::ipv4(b"m5-survives-m6-store-failure");
+    let packet = crate::experiment::ipv4(b"member-data-survives-service-store-failure");
     let flow = mesh_path::manager::FlowKey {
         source: "10.0.0.1".parse().unwrap(),
         destination: "10.0.0.2".parse().unwrap(),
@@ -686,7 +686,7 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     drop(lab.nodes[1].service_plane.take());
     let e = lab.nodes[1].enrollment.as_ref().unwrap();
     let fresh = Plane::open(
-        &lab.dir.join("m6-1"),
+        &lab.dir.join("service-1"),
         &e.members,
         lab.nodes[1].id(),
         e.roots.clone(),
@@ -733,7 +733,7 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
     lab.pump(0, 1000);
     for i in 0..2 {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
@@ -772,7 +772,7 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
     drop(lab.nodes.remove(1));
     lab.pump(3000, 4500);
     lab.nodes[1]
-        .enable_service_plane(&lab.dir.join("m6-late"), true, WALL + 4, 4500)
+        .enable_service_plane(&lab.dir.join("service-late"), true, WALL + 4, 4500)
         .unwrap();
     lab.pump(4500, 7500);
     let witness = lab.nodes[0].identity.public();
@@ -859,7 +859,7 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
     assert!(lab.nodes[0].service_resources().unwrap().unavailable);
     assert!(matches!(
         lab.nodes[0].policy_frontier(key(), WALL + 2, 2000),
-        Err(Error::Invalid("M6_STATE_UNAVAILABLE"))
+        Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))
     ));
     assert!(lab.nodes[0].service_policy(key(), WALL + 2, 2000).is_err());
 }
@@ -998,7 +998,7 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
     lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
@@ -1098,7 +1098,7 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
     drop(lab.nodes[0].service_plane.take());
     let e = lab.nodes[0].enrollment.as_ref().unwrap();
     let plane = Plane::open(
-        &lab.dir.join("m6-1"),
+        &lab.dir.join("service-1"),
         &e.members,
         lab.nodes[0].id(),
         e.roots.clone(),
@@ -1280,7 +1280,12 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
     lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("m6-rx-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(
+                &lab.dir.join(format!("service-rx-{i}")),
+                true,
+                WALL + 1,
+                1000,
+            )
             .unwrap();
     }
     lab.pump(1000, 2000);
@@ -1486,7 +1491,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
     let enrollment = node.enrollment.as_ref().unwrap();
     node.service_plane = Some(
         Plane::open(
-            &lab.dir.join("m6-rx-2"),
+            &lab.dir.join("service-rx-2"),
             &enrollment.members,
             node.id(),
             enrollment.roots.clone(),
@@ -1519,7 +1524,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     for i in 0..3 {
         lab.nodes[i]
             .enable_service_plane(
-                &lab.dir.join(format!("m6-exposure-{i}")),
+                &lab.dir.join(format!("service-exposure-{i}")),
                 true,
                 WALL + 1,
                 1000,
@@ -1663,7 +1668,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     let e = node.enrollment.as_ref().unwrap();
     node.service_plane = Some(
         Plane::open(
-            &lab.dir.join("m6-exposure-1"),
+            &lab.dir.join("service-exposure-1"),
             &e.members,
             node.id(),
             e.roots.clone(),
@@ -1883,7 +1888,7 @@ fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
     lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(&lab.dir.join(format!("m6-{i}")), true, WALL + 1, 1000)
+            .enable_service_plane(&lab.dir.join(format!("service-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
@@ -2737,7 +2742,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         let bytes = frame(record, retry.cookie);
         assert!(matches!(
             lab.nodes[1].guest_initial(peer, &bytes, wall, now),
-            Err(Error::Invalid("M6_COMMIT_BUSY"))
+            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
         ));
         crate::runtime::handle()
             .block_on(lab.nodes[1].flush_service())
@@ -2759,7 +2764,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     lab.nodes[1].service_plane = None;
     let enrollment = lab.nodes[1].enrollment.as_ref().unwrap();
     let reopened = Plane::open(
-        &lab.dir.join("m6-1"),
+        &lab.dir.join("service-1"),
         &enrollment.members,
         lab.nodes[1].id(),
         enrollment.roots.clone(),

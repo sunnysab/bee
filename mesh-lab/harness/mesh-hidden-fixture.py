@@ -222,8 +222,9 @@ def worker_nat(cfg):
 def source_hashes():
     paths = {name: HERE / name for name in SOURCE_NAMES}
     paths.update({name: ROOT / name for name in (
-        'apps/mesh-lab/src/hidden.rs', 'apps/mesh-lab/src/lib.rs',
-        'crates/mesh-path/src/lib.rs', 'docs/adr/0004-m3-lab-transport-views.md')})
+        'apps/mesh-lab/examples/network-fixture/main.rs',
+        'apps/mesh-lab/examples/network-fixture/hidden.rs',
+        'apps/mesh-lab/src/lib.rs', 'crates/mesh-path/src/lib.rs')})
     return {name: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
             for name, path in paths.items()}
 
@@ -1052,6 +1053,8 @@ def run_cell(profile, *, exercise_rebind=False, require_direct_failure=False):
 
 
 def self_test():
+    missing = [name for name, digest in source_hashes().items() if digest is None]
+    assert not missing, f'missing sources: {missing}'
     assert len(MATRIX.CELLS) == 18 and len(set(MATRIX.CELLS)) == 18
     for profile in MATRIX.CELLS:
         assert role_profile('A', profile) == role_profile('B', profile) == profile

@@ -55,7 +55,7 @@ impl Member {
         Ok(Self {
             host,
             reading: false,
-            tun: Tun::open_in_owned_namespace(pid, inode, "m6guest0")?,
+            tun: Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?,
             pid,
             inode,
             proxies: BTreeMap::new(),
@@ -191,7 +191,7 @@ impl Member {
         Ok(())
     }
     pub fn status(&self) -> Value {
-        json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"active_flows":self.host.total_flows(),"backpressure_drops":self.host.backpressure_drops(),"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"m6guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
+        json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"active_flows":self.host.total_flows(),"backpressure_drops":self.host.backpressure_drops(),"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"bee-guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
     }
     pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.host.close(node, wall, now);

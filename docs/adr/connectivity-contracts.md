@@ -54,7 +54,7 @@
 
 `Directory` 仍为 128 peer × 4 hint。库内部另有定值限额：strict actor 工作队列 8、控制队列 4、活动目标 4、每目标等待者 4、结果通道 64；portmapper 工作队列与等待者各 8、释放 3s、总关闭 5s。
 
-## 3 M8 策略动作 `SetConnectivityPolicy`
+## 3 策略动作 `SetConnectivityPolicy`
 
 | 项 | 契约 |
 | --- | --- |
@@ -64,7 +64,7 @@
 | 生效 | 成员当前有效 ∩ 策略 ∩ 本地 opt-in（取交）；非 managed 网络只用本地开关与实验许可 |
 | 边界 | announce 许可 ≠ relay/admin；不改 Control envelope，不实现 relay 或转发动作 |
 
-恢复面同步扩展：`prepare`/`accept`、rootseal 先持久后发布、checkpoint/压缩/反熵、容量不足 fail-closed、恢复时禁止降级为 M6 平权或“策略缺失即 allow”。既有 snapshot 是通用 action facts，不另加平行配置文件；新动作不改 snapshot 封套魔数，但旧程序不能理解 tag 11，不提供兼容旁路。
+恢复面同步扩展：`prepare`/`accept`、rootseal 先持久后发布、checkpoint/压缩/反熵、容量不足 fail-closed、恢复时禁止把缺失策略当 allow。既有 snapshot 是通用 action facts，不另加平行配置文件；新动作不改 snapshot 封套魔数，不提供无法理解该动作的兼容旁路。
 
 ## 4 `DiscoverySecret` 文件与轮换
 
@@ -72,20 +72,20 @@
 | --- | --- |
 | 布局 | 100B：`MDS1`(4) + 原始 `NetworkId`(32) + `currentSecret`(32) + SHA256(32)；校验域 `mesh-discovery-secret-v1\0` + 前 68B |
 | 派生 | `DiscoveryKey20 = HMAC-SHA256(secret, "mesh-mainline-discovery-v1\0" \|\| 原始 NetworkId)` 前 20B；禁止用 `SHA256(name)` 当查询键 |
-| 内存 | `Zeroizing` 持有、无 `Debug`；不进事件、日志、metrics、M8 或证据 JSON |
+| 内存 | `Zeroizing` 持有、无 `Debug`；不进事件、日志、metrics、管理面状态或证据 JSON |
 | 文件 | 0600、当前 euid、regular file、`O_NOFOLLOW\|O_CLOEXEC\|O_NONBLOCK` 后 `fstat` 拒特殊文件、可信父目录、稳定独占锁、精确长度；create/load 显式，损坏不生成替代 |
 | 轮换 | 先原子持久新 `current` 并 `fsync` 文件与父目录，失败不发布；旧 key 仅进程内 `Zeroizing`，单调重叠 ≤ `DISCOVERY_OVERLAP_MS_MAX = 600_000`，重启不恢复 |
 | 过渡 | 两 key 可同时 lookup/announce，但共用总预算；不新增持久旧 key、不清空成员、不触发业务重握手 |
 
 ## 5 诊断
 
-复用 `apps/mesh-lab/src/telemetry.rs` 的闭合枚举；协议或租期不可知时输出“未知”，不伪造估计值。默认 off，启用条件是 compile feature ∩ 本地 opt-in ∩ M8（仅 managed）∩ 实验许可的交集。标签取值与脱敏要求见[端口映射](connectivity-portmapping.md) §5；不新增 Peer/Path 总线。
+复用 `apps/mesh-lab/src/telemetry.rs` 的闭合枚举；协议或租期不可知时输出“未知”，不伪造估计值。默认 off，启用条件是 compile feature ∩ 本地 opt-in ∩ 管理面已提交视图健康（仅 managed）∩ 实验许可的交集。标签取值与脱敏要求见[端口映射](connectivity-portmapping.md) §5；不新增 Peer/Path 总线。
 
 ## 6 稳定 ASCII 名
 
 `MappingObservation`、`Reachability`、`MappingProtocol`、`GatewayBinding`、`SetConnectivityPolicy`、`ConnectivityPolicyView`、`DhtMode`、`DiscoverySecret`、`DiscoveryKey20`、`Snapshot`（私有）、`Admission`、`DiscoveryCleanup`、`UNKNOWN_LEASE_TTL_MS`、`HINT_TTL_MS`、`LOOKUP_PERIOD_MS`、`MAX_POLL_HINTS`、`MAX_POLL_SEEDS`、`MAX_CONTAINER`、`MAX_PREFIXES`、`CONTROL_QUEUE`、`DISCOVERY_OVERLAP_MS_MAX`。
 
-`mapping_allow` 直接使用 `bool`，不另设包装类型；错误码沿用 `M8_*`、`PORT_MAPPING_*`、`DISCOVERY_*`。`MappingObservation` 的字段以 §1 为准；`DiscoveryHint`、`HintSource`、`ConnectivitySnapshot`、`ConnectivityCommand`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX` 没有对应实现，不再保留。
+`mapping_allow` 直接使用 `bool`，不另设包装类型；错误码沿用既有字面前缀 `MANAGEMENT_*`、`PORT_MAPPING_*`、`DISCOVERY_*`。`MappingObservation` 的字段以 §1 为准；`DiscoveryHint`、`HintSource`、`ConnectivitySnapshot`、`ConnectivityCommand`、`MAPPING_OBSERVATIONS_MAX`、`DISCOVERY_HINTS_MAX` 没有对应实现，不再保留。
 
 ## 7 首次发现地址的认证入口
 
@@ -106,6 +106,6 @@ DATA（12B）、Control envelope、Noise、Counter、Label、HopAuth、22 字节
 | 观测槽、期限、诊断 DTO | `apps/mesh-lab/src/connectivity/mapping.rs` |
 | 发现后台、`Snapshot`/`Admission`、`DiscoveryCleanup` | `apps/mesh-lab/src/connectivity/discovery.rs` |
 | `DiscoverySecret` 文件与轮换 | `apps/mesh-lab/src/connectivity/secret.rs` |
-| M8 动作与恢复面 | `crates/mesh-core/src/management.rs`、`management/codec.rs`、`management/state.rs`、`management/state/checkpoint.rs` |
+| 管理面动作与恢复面 | `crates/mesh-core/src/management.rs`、`management/codec.rs`、`management/state.rs`、`management/state/checkpoint.rs` |
 | 宿主策略消费与公告接线 | `apps/mesh-lab/src/management.rs`、`apps/mesh-lab/src/autonomy.rs` |
 | 固定标签枚举 | `apps/mesh-lab/src/telemetry.rs` |

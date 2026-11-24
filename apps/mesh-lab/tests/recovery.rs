@@ -131,7 +131,7 @@ fn drill_destination(path: &Path, uid: u32) -> Result<()> {
 fn generate(path: &Path) -> Result<()> {
     fresh(path)?;
     mesh_lab::service::fixture::create(path, 2)?;
-    // Only this invocation's freshly created identity is loaded. It is also the M8
+    // Only this invocation's freshly created identity is loaded. It is also the management
     // root/signer; the fixture's separate ticket authority remains unexported in RAM.
     let signer = mesh_lab::identity::load(&path.join("node0.id"))?;
     let public: Value = serde_json::from_slice(&fs::read(path.join("public.json"))?)?;

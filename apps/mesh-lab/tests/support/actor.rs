@@ -25,7 +25,7 @@ pub(super) fn wall() -> u64 {
         .as_secs()
 }
 pub(super) fn emit(value: Value) {
-    println!("M5_ACTOR {value}");
+    println!("DURABLE_ACTOR {value}");
     std::io::stdout().flush().unwrap();
 }
 pub(super) fn ticket(dir: &Path, role: &str) -> Ticket {
@@ -57,7 +57,7 @@ pub(super) fn command_line(reader: &mut impl BufRead) -> Option<String> {
     );
     Some(line)
 }
-pub(super) const TRACE_PREFIX: &str = "M5_TRACE ";
+pub(super) const TRACE_PREFIX: &str = "NAT_TRACE ";
 // Leave room for libtest's test-name prefix inside the 4096-byte command-line limit.
 const TRACE_LINE_LIMIT: usize = 4000;
 fn hex(bytes: &[u8]) -> String {
@@ -78,7 +78,9 @@ fn trace_line(snapshot: &Value) -> String {
 }
 fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
     let resources = n.resources();
-    let graph = n.mesh_topology(wall, now).expect("M5 enrollment enabled");
+    let graph = n
+        .mesh_topology(wall, now)
+        .expect("membership enrollment enabled");
     let nodes: Vec<_> = graph
         .nodes
         .values()
@@ -189,7 +191,7 @@ pub(super) fn create_cross_host_fixture(dir: &Path) -> Identity {
 
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
 pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
-    if let Some(dir) = std::env::var_os("MESH_M5_FIXTURE_DIR") {
+    if let Some(dir) = std::env::var_os("MESH_TEST_FIXTURE_DIR") {
         create_cross_host_fixture(Path::new(&dir));
         return;
     }
@@ -203,13 +205,13 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
         return;
     };
     let dir = PathBuf::from(std::env::var_os("MESH_DURABLE_DIR").unwrap());
-    if std::env::var_os("MESH_M5_NETNS_PENDING").is_some() {
+    if std::env::var_os("MESH_TEST_NETNS_PENDING").is_some() {
         emit(json!({"event":"namespace","pid":std::process::id()}));
         let mut input = BufReader::new(std::io::stdin());
         assert_eq!(command_line(&mut input).unwrap().trim(), "network_ready");
     }
     let start = Instant::now();
-    let physical = std::env::var("MESH_M5_PHYSICAL_TEST").as_deref() == Ok("1");
+    let physical = std::env::var("MESH_TEST_PHYSICAL_TEST").as_deref() == Ok("1");
     let mut bridge = if physical && role != "r1" {
         Some(business::Bridge::open(&role).unwrap())
     } else {
@@ -233,7 +235,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
             .unwrap_or_else(|_| "127.0.0.1:0".into())
             .parse()
             .unwrap()],
-        if std::env::var_os("MESH_M5_PRIVATE_CELL").is_some() {
+        if std::env::var_os("MESH_TEST_PRIVATE_CELL").is_some() {
             NetScope::IsolatedLab
         } else {
             NetScope::LoopbackLab
@@ -243,7 +245,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
         0,
     )
     .unwrap();
-    if let Ok(config) = std::env::var("MESH_M5_BOOTSTRAPS") {
+    if let Ok(config) = std::env::var("MESH_TEST_BOOTSTRAPS") {
         let seeds: Vec<(String, String)> = serde_json::from_str(&config).unwrap();
         for (seed, address) in seeds {
             match n.add_bootstrap(
@@ -295,7 +297,9 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
             let _ = tx.send("stop\n".into());
         }
     });
-    let diagnostics = std::env::var("MESH_M5_NAT_DIAGNOSTICS").as_deref() == Ok("1");
+    #[cfg(debug_assertions)]
+    let diagnostics = std::env::var("MESH_NAT_DIAGNOSTICS").as_deref() == Ok("1");
+    #[cfg(debug_assertions)]
     let mut next_trace = 0u64;
     let mut send = false;
     let mut await_epoch = None;
@@ -307,6 +311,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
     while start.elapsed() < Duration::from_secs(if physical { 1200 } else { 240 }) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
+        #[cfg(debug_assertions)]
         if diagnostics && now >= next_trace {
             next_trace = now + 500;
             println!("{}", trace_line(&snapshot(&n, &role, peer, wall(), now)));
@@ -431,7 +436,7 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
         }
     }
     let directory = std::env::temp_dir().join(format!(
-        "bee-m5-snapshot-{}-{}",
+        "bee-snapshot-{}-{}",
         std::process::id(),
         hex(&mesh_core::random::<8>().unwrap())
     ));

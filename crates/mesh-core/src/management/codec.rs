@@ -1,4 +1,4 @@
-//! Canonical bytes and signatures for M8 governance objects (ADR M8 config ABI).
+//! Canonical bytes and signatures for governance objects.
 //!
 //! `decode` checks magic, schema, lengths, tags, ordering and value bounds; `verify`
 //! adds the Ed25519 signatures and the op's own network/epoch/time window. Neither is an
@@ -30,7 +30,7 @@ fn exact(actual: usize, wanted: usize) -> Result<()> {
     if actual == wanted {
         Ok(())
     } else {
-        Err(Error::Invalid("M8_BAD_ACTION_LENGTH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
     }
 }
 
@@ -50,13 +50,13 @@ fn flag(byte: u8) -> Result<bool> {
     match byte {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(Error::Invalid("M8_BAD_FLAG")),
+        _ => Err(Error::Invalid("MANAGEMENT_BAD_FLAG")),
     }
 }
 
 fn validate_mask(mask: u16) -> Result<()> {
     if mask == 0 || mask & !PERMISSIONS != 0 {
-        Err(Error::Invalid("M8_BAD_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_BAD_PERMISSION"))
     } else {
         Ok(())
     }
@@ -66,14 +66,14 @@ fn address(bytes: &[u8]) -> Result<IpAddr> {
     match bytes[0] {
         4 => {
             if bytes[1..13].iter().any(|byte| *byte != 0) {
-                return Err(Error::Invalid("M8_BAD_IPV4"));
+                return Err(Error::Invalid("MANAGEMENT_BAD_IPV4"));
             }
             Ok(IpAddr::V4(Ipv4Addr::new(
                 bytes[13], bytes[14], bytes[15], bytes[16],
             )))
         }
         6 => Ok(IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[1..17])))),
-        _ => Err(Error::Invalid("M8_BAD_FAMILY")),
+        _ => Err(Error::Invalid("MANAGEMENT_BAD_FAMILY")),
     }
 }
 
@@ -146,7 +146,7 @@ impl Scope {
         match (bytes[0], zero) {
             (0, true) => Ok(Self::Network),
             (1, false) => Ok(Self::Resource(fixed::<16>(&bytes[1..17]))),
-            _ => Err(Error::Invalid("M8_BAD_SCOPE")),
+            _ => Err(Error::Invalid("MANAGEMENT_BAD_SCOPE")),
         }
     }
 }
@@ -157,25 +157,30 @@ impl Action {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let bytes = self.serialize();
         if Self::decode(&bytes)? != *self {
-            return Err(Error::Invalid("M8_NON_CANONICAL_ACTION"));
+            return Err(Error::Invalid("MANAGEMENT_NON_CANONICAL_ACTION"));
         }
         Ok(bytes)
     }
 
     /// Tag 1..=11 plus fixed fields; unknown tag, wrong length and illegal values fail.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (tag, body) = bytes.split_first().ok_or(Error::Invalid("M8_BAD_ACTION"))?;
+        let (tag, body) = bytes
+            .split_first()
+            .ok_or(Error::Invalid("MANAGEMENT_BAD_ACTION"))?;
         match *tag {
             1 => {
                 exact(body.len(), 67)?;
-                let subject = PrincipalId(nonzero(fixed::<32>(&body[..32]), "M8_ZERO_SUBJECT")?);
+                let subject = PrincipalId(nonzero(
+                    fixed::<32>(&body[..32]),
+                    "MANAGEMENT_ZERO_SUBJECT",
+                )?);
                 let mask = u16::from_be_bytes(fixed::<2>(&body[32..34]));
                 let scope = Scope::decode(&body[34..51])?;
                 let not_before = u64::from_be_bytes(fixed::<8>(&body[51..59]));
                 let expires = u64::from_be_bytes(fixed::<8>(&body[59..67]));
                 validate_mask(mask)?;
                 if expires == 0 || (expires != PERMANENT && expires <= not_before) {
-                    return Err(Error::Invalid("M8_BAD_GRANT_TERM"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_GRANT_TERM"));
                 }
                 Ok(Self::GrantCapability(GrantCapability {
                     subject,
@@ -188,15 +193,15 @@ impl Action {
             2 => {
                 exact(body.len(), 32)?;
                 Ok(Self::RevokeCapability(RevokeCapability {
-                    grant: nonzero(fixed::<32>(body), "M8_ZERO_GRANT")?,
+                    grant: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_GRANT")?,
                 }))
             }
             3 => {
                 exact(body.len(), 42)?;
                 Ok(Self::AddMember(AddMember {
-                    node: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_NODE")?,
                     expires: match u64::from_be_bytes(fixed::<8>(&body[32..40])) {
-                        0 => return Err(Error::Invalid("M8_BAD_MEMBER_TERM")),
+                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM")),
                         expires => expires,
                     },
                     relay: flag(body[40])?,
@@ -206,22 +211,22 @@ impl Action {
             4 => {
                 exact(body.len(), 32)?;
                 Ok(Self::RemoveMember(RemoveMember {
-                    node: nonzero(fixed::<32>(body), "M8_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_NODE")?,
                 }))
             }
             5 => {
                 exact(body.len(), 73)?;
                 Ok(Self::PutAclRule(PutAclRule {
-                    rule: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RULE")?,
-                    subject: nonzero(fixed::<32>(&body[16..48]), "M8_ZERO_SUBJECT")?,
-                    resource: nonzero(fixed::<16>(&body[48..64]), "M8_ZERO_RESOURCE")?,
+                    rule: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    subject: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_SUBJECT")?,
+                    resource: nonzero(fixed::<16>(&body[48..64]), "MANAGEMENT_ZERO_RESOURCE")?,
                     effect: match body[64] {
                         1 => Effect::Allow,
                         2 => Effect::Deny,
-                        _ => return Err(Error::Invalid("M8_BAD_EFFECT")),
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
                     },
                     valid_until: match u64::from_be_bytes(fixed::<8>(&body[65..73])) {
-                        0 => return Err(Error::Invalid("M8_BAD_RULE_TERM")),
+                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM")),
                         valid_until => valid_until,
                     },
                 }))
@@ -229,8 +234,8 @@ impl Action {
             6 => {
                 exact(body.len(), 48)?;
                 Ok(Self::RemoveAclRule(RemoveAclRule {
-                    rule: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RULE")?,
-                    expected: nonzero(fixed::<32>(&body[16..48]), "M8_ZERO_EXPECTED")?,
+                    rule: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    expected: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
             7 => {
@@ -238,20 +243,20 @@ impl Action {
                 let address = address(&body[32..49])?;
                 let prefix_len = body[49];
                 if !canonical_prefix(address, prefix_len) {
-                    return Err(Error::Invalid("M8_BAD_PREFIX"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
                 }
                 Ok(Self::SetIpPool(SetIpPool {
-                    pool: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_POOL")?,
-                    realm: nonzero(fixed::<16>(&body[16..32]), "M8_ZERO_REALM")?,
+                    pool: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_POOL")?,
+                    realm: nonzero(fixed::<16>(&body[16..32]), "MANAGEMENT_ZERO_REALM")?,
                     address,
                     prefix_len,
                     kind: match body[50] {
                         1 => PoolKind::Member,
                         2 => PoolKind::Guest,
-                        _ => return Err(Error::Invalid("M8_BAD_POOL_KIND")),
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_POOL_KIND")),
                     },
                     lease_secs: match u32::from_be_bytes(fixed::<4>(&body[51..55])) {
-                        0 => return Err(Error::Invalid("M8_BAD_LEASE")),
+                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_LEASE")),
                         lease_secs => lease_secs,
                     },
                 }))
@@ -259,21 +264,21 @@ impl Action {
             8 => {
                 exact(body.len(), 130)?;
                 Ok(Self::ReserveAddress(ReserveAddress {
-                    claim: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_CLAIM")?,
-                    realm: nonzero(fixed::<16>(&body[32..48]), "M8_ZERO_REALM")?,
-                    pool: nonzero(fixed::<16>(&body[48..64]), "M8_ZERO_POOL")?,
-                    node: nonzero(fixed::<32>(&body[64..96]), "M8_ZERO_NODE")?,
+                    claim: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_CLAIM")?,
+                    realm: nonzero(fixed::<16>(&body[32..48]), "MANAGEMENT_ZERO_REALM")?,
+                    pool: nonzero(fixed::<16>(&body[48..64]), "MANAGEMENT_ZERO_POOL")?,
+                    node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
                     address: address(&body[96..113])?,
                     kind: match body[113] {
                         1 => ClaimKind::Static,
                         2 => ClaimKind::Dynamic,
                         3 => ClaimKind::Guest,
                         4 => ClaimKind::Vip,
-                        _ => return Err(Error::Invalid("M8_BAD_CLAIM_KIND")),
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
                     },
                     generation: u64::from_be_bytes(fixed::<8>(&body[114..122])),
                     valid_until: match u64::from_be_bytes(fixed::<8>(&body[122..130])) {
-                        0 => return Err(Error::Invalid("M8_BAD_CLAIM_TERM")),
+                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM")),
                         valid_until => valid_until,
                     },
                 }))
@@ -281,7 +286,7 @@ impl Action {
             9 => {
                 exact(body.len(), 32)?;
                 Ok(Self::ReleaseAddress(ReleaseAddress {
-                    claim: nonzero(fixed::<32>(body), "M8_ZERO_CLAIM")?,
+                    claim: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_CLAIM")?,
                 }))
             }
             10 => {
@@ -289,10 +294,10 @@ impl Action {
                 let enabled = flag(body[16])?;
                 let max_lease_secs = u32::from_be_bytes(fixed::<4>(&body[17..21]));
                 if enabled != (max_lease_secs != 0) {
-                    return Err(Error::Invalid("M8_BAD_GUEST_LEASE"));
+                    return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
                 }
                 Ok(Self::SetGuestPolicy(SetGuestPolicy {
-                    resource: nonzero(fixed::<16>(&body[..16]), "M8_ZERO_RESOURCE")?,
+                    resource: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RESOURCE")?,
                     enabled,
                     max_lease_secs,
                 }))
@@ -300,17 +305,17 @@ impl Action {
             11 => {
                 exact(body.len(), 34)?;
                 Ok(Self::SetConnectivityPolicy(SetConnectivityPolicy {
-                    node: nonzero(fixed::<32>(&body[..32]), "M8_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_NODE")?,
                     mapping_allow: flag(body[32])?,
                     dht_allow: match body[33] {
                         0 => DhtMode::Off,
                         1 => DhtMode::Lookup,
                         2 => DhtMode::Announce,
-                        _ => return Err(Error::Invalid("M8_BAD_DHT_MODE")),
+                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_DHT_MODE")),
                     },
                 }))
             }
-            _ => Err(Error::Invalid("M8_BAD_ACTION_TAG")),
+            _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
 
@@ -413,7 +418,7 @@ impl Op {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         if out.len() > MAX_OP {
-            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         Ok(out)
     }
@@ -421,31 +426,31 @@ impl Op {
     /// Bytes only: magic, schema, counts, lengths, ordering and value bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < OP_FIXED || bytes.len() > MAX_OP {
-            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         if bytes[..4] != OP_MAGIC {
-            return Err(Error::Invalid("M8_BAD_OP_MAGIC"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_MAGIC"));
         }
         if u16::from_be_bytes(fixed::<2>(&bytes[4..6])) != SCHEMA {
-            return Err(Error::Invalid("M8_BAD_OP_SCHEMA"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_SCHEMA"));
         }
         let count = usize::from(bytes[134]);
         if count > MAX_PARENTS {
-            return Err(Error::Invalid("M8_BAD_PARENTS"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
         }
         let action_len_at = 135 + 32 * count;
         if bytes.len() < action_len_at + 2 + SIG_LEN {
-            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         let action_len = usize::from(u16::from_be_bytes(fixed::<2>(
             &bytes[action_len_at..action_len_at + 2],
         )));
         if !(1..=MAX_ACTION).contains(&action_len) {
-            return Err(Error::Invalid("M8_BAD_ACTION_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"));
         }
         // Rejects truncation and trailing bytes alike.
         if bytes.len() != action_len_at + 2 + action_len + SIG_LEN {
-            return Err(Error::Invalid("M8_BAD_OP_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         let action_at = action_len_at + 2;
         let op = Self {
@@ -471,23 +476,23 @@ impl Op {
     pub fn verify(&self, network: NetworkId, epoch: u64, at: u64) -> Result<()> {
         self.validate()?;
         if self.claims.network != network {
-            return Err(Error::Invalid("M8_BAD_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
         }
         if self.claims.epoch != epoch {
-            return Err(Error::Invalid("M8_BAD_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"));
         }
         if self.claims.issued > at.saturating_add(MAX_SKEW) {
-            return Err(Error::Invalid("M8_ISSUED_IN_FUTURE"));
+            return Err(Error::Invalid("MANAGEMENT_ISSUED_IN_FUTURE"));
         }
         if at >= self.claims.expires {
-            return Err(Error::Invalid("M8_EXPIRED"));
+            return Err(Error::Invalid("MANAGEMENT_EXPIRED"));
         }
         let key = VerifyingKey::from_bytes(&self.author_public)
-            .map_err(|_| Error::Invalid("M8_BAD_AUTHOR_KEY"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_AUTHOR_KEY"))?;
         let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
     }
 
     /// BLAKE3 over the id domain and the full signed op, signature included.
@@ -505,22 +510,22 @@ impl Op {
 
     fn validate(&self) -> Result<()> {
         if self.author_public == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_AUTHOR"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
         }
         if self.claims.network == [0; 32] {
-            return Err(Error::Invalid("M8_ZERO_NETWORK"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.claims.epoch == 0 {
-            return Err(Error::Invalid("M8_ZERO_EPOCH"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
         }
         if self.claims.author_seq == 0 {
-            return Err(Error::Invalid("M8_ZERO_AUTHOR_SEQ"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR_SEQ"));
         }
         if self.claims.issued == 0 {
-            return Err(Error::Invalid("M8_ZERO_ISSUED"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_ISSUED"));
         }
         if self.claims.expires != PERMANENT && self.claims.expires <= self.claims.issued {
-            return Err(Error::Invalid("M8_BAD_VALIDITY"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_VALIDITY"));
         }
         if self.claims.parents.len() > MAX_PARENTS
             || self.claims.parents.contains(&[0; 32])
@@ -530,12 +535,12 @@ impl Op {
                 .windows(2)
                 .any(|pair| pair[0] >= pair[1])
         {
-            return Err(Error::Invalid("M8_BAD_PARENTS"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
         }
         if self.claims.capability_proof != [0; 32]
             && !self.claims.parents.contains(&self.claims.capability_proof)
         {
-            return Err(Error::Invalid("M8_PROOF_NOT_PARENT"));
+            return Err(Error::Invalid("MANAGEMENT_PROOF_NOT_PARENT"));
         }
         self.action.encode().map(|_| ())
     }
@@ -589,21 +594,21 @@ impl Commit {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         if out.len() > MAX_COMMIT {
-            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < COMMIT_OVERHEAD + OP_FIXED || bytes.len() > MAX_COMMIT {
-            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
         }
         if bytes[..4] != COMMIT_MAGIC {
-            return Err(Error::Invalid("M8_BAD_COMMIT_MAGIC"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_MAGIC"));
         }
         let op_len = usize::from(u16::from_be_bytes(fixed::<2>(&bytes[4..6])));
         if !(OP_FIXED..=MAX_OP).contains(&op_len) || bytes.len() != COMMIT_OVERHEAD + op_len {
-            return Err(Error::Invalid("M8_BAD_COMMIT_LENGTH"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
         }
         let op_end = 6 + op_len;
         let commit = Self {
@@ -621,11 +626,12 @@ impl Commit {
     /// A valid seal is still not an authorization: [`State`](super::State) re-checks it.
     pub fn verify(&self, root: &[u8; 32], network: NetworkId, epoch: u64) -> Result<()> {
         self.validate()?;
-        let key = VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("M8_BAD_ROOT_KEY"))?;
+        let key = VerifyingKey::from_bytes(root)
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
         let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("M8_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
         self.op.verify(network, epoch, self.committed_at)
     }
 
@@ -639,14 +645,14 @@ impl Commit {
 
     fn validate(&self) -> Result<()> {
         if self.seq == 0 {
-            return Err(Error::Invalid("M8_ZERO_COMMIT_SEQ"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_COMMIT_SEQ"));
         }
         if self.committed_at == 0 {
-            return Err(Error::Invalid("M8_ZERO_COMMITTED_AT"));
+            return Err(Error::Invalid("MANAGEMENT_ZERO_COMMITTED_AT"));
         }
         // The first commit has no predecessor; every later one must reference one.
         if (self.seq == 1) != (self.previous == [0; 32]) {
-            return Err(Error::Invalid("M8_BAD_COMMIT_PREVIOUS"));
+            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_PREVIOUS"));
         }
         self.op.validate()
     }

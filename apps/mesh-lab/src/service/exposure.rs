@@ -138,7 +138,7 @@ impl Table {
         }
         let ticket = m
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?
+            .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?
             .clone();
         self.put(
             store::Row {
@@ -167,7 +167,7 @@ impl Table {
             let t = row
                 .ticket
                 .as_ref()
-                .ok_or(Error::Invalid("M6_MEMBER_PROOF_REQUIRED"))?;
+                .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?;
             m.verify_historical_ticket(t, row.record.claims.issued)?;
             if row.historical
                 || row.record.claims.kind != Kind::ExposureLease
@@ -285,11 +285,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         let r = p.make_record(
             &self.identity,
@@ -311,11 +311,11 @@ impl Node {
             let e = self
                 .enrollment
                 .as_ref()
-                .ok_or(Error::Invalid("M6_REQUIRES_ENROLLMENT"))?;
+                .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
             let p = self
                 .service_plane
                 .as_mut()
-                .ok_or(Error::Invalid("M6_SERVICE_NOT_ENABLED"))?;
+                .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
             p.advance(wall, now)?;
             if p.guests.exposure_retired(id) {
                 return Err(Error::Invalid("EXPOSURE_RETIRED"));

@@ -358,10 +358,8 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             let id = u64::from_be_bytes(mesh_core::random().unwrap());
-            let path = std::env::temp_dir().join(format!(
-                "bee-m5-authorization-{}-{id:x}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("bee-authorization-{}-{id:x}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }

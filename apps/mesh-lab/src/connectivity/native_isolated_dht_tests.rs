@@ -1730,7 +1730,7 @@ fn owned_native_chain_replay_rejected() -> Result<()> {
 }
 
 /// A new Authority-signed local ticket retires the real Mapping owner and queued announcement.
-/// This covers Mapping, M8 and the fixture DHT only, not peer authentication or DATA.
+/// This covers Mapping, management and the fixture DHT only, not peer authentication or DATA.
 #[cfg(feature = "connectivity-mapping")]
 #[test]
 #[ignore = "requires fixed build authorization, an isolated namespace and installed egress rules"]
@@ -2338,7 +2338,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }
         }
         eprintln!("native_isolated_chain stage=config");
-        // IPAM can withdraw connectivity without moving M8, so both revision modes use the
+        // IPAM can withdraw connectivity without moving management, so both revision modes use the
         // original readiness synchronization before observing the signed revision change.
         let ticket_head = if ticket_revision {
             let head = node
@@ -3139,7 +3139,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 held.is_some(),
                 withdrawn.is_none()
             );
-            if code != "M8_REVOKED_CAPABILITY" || head_before != head_after {
+            if code != "MANAGEMENT_REVOKED_CAPABILITY" || head_before != head_after {
                 return Err(Error::Invalid("NATIVE_CHAIN_REVOKE_MISS"));
             }
             // The launcher attributes rule counters to one out-of-set datagram; the case owes it.

@@ -4,7 +4,7 @@ use crate::Node;
 use std::sync::Arc;
 
 impl Node {
-    /// Turns off only M8 collection, never existing quotas, replay or wire accounting.
+    /// Turns off only telemetry collection, never existing quotas, replay or wire accounting.
     pub fn set_statistics_enabled(&mut self, enabled: bool) {
         let before = self.telemetry.collection_state();
         self.telemetry.set_enabled(enabled);

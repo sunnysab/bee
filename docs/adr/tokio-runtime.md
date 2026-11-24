@@ -1,6 +1,6 @@
 # ADR：Tokio 异步调度与独占 Packet Owner
 
-Status: implemented
+状态：已实现
 
 ## 问题
 
@@ -34,12 +34,12 @@ Status: implemented
 - socket 在创建时确定 namespace，不能依赖 Tokio 任务继承调用者线程的 namespace。业务后端通过显式 `start_owned`/`start_native` 选择已验证的 namespace，失败不回落宿主连接。
 - `setns` 只发生在新建的 owned setup 线程，不在 Tokio executor 线程执行。setup 线程显式进入原宿主 `Handle` 上下文，避免误建另一个 fallback runtime；进入 `Handle` 上下文本身不改变 socket 的 namespace。
 
-### M6 持久化与发布
+### 服务持久化与发布
 
-- `service/persistence.rs` 的一个专用存储线程独占 M6 Store 与序号 Journal。请求通道与完成通道容量均为 1；同一时刻只受理一个候选，packet loop 不等待磁盘。
+- `service/persistence.rs` 的一个专用存储线程独占服务 Store 与序号 Journal。请求通道与完成通道容量均为 1；同一时刻只受理一个候选，packet loop 不等待磁盘。
 - 初始恢复与第一段序号预留在启动阶段执行，后续提交和序号续租交给 worker；未用序号可以烧掉，不可重用。
-- 候选只有 fsync 成功、主 owner 消费完成事件后，才替换 Policy/Guest/Registry/Exposure 状态并进入泛洪队列。写入失败关闭 M6 允许视图，不回退旧 slot；普通 M5 packet loop 不因此终止。
-- 提交及待处理控制记录期间，服务授权返回 `M6_COMMIT_BUSY`，不能用旧允许状态绕过待提交的撤权。既有 Proxy 暂停新入站、字节与 FIN 转发但保留 socket；完成后必须按当前计划重新验权才能恢复。相同 listen/backend 的新 Allow head 不强制重建已重新授权的连接；真实拒绝、空候选、换后端或原 deadline 到期仍关闭。暂停不延长原授权期限，慢提交超过服务的 2 s、Guest/Exposure 的 500 ms 短门闩时仍断流。
+- 候选只有 fsync 成功、主 owner 消费完成事件后，才替换 Policy/Guest/Registry/Exposure 状态并进入泛洪队列。写入失败关闭服务允许视图，不回退旧 slot；普通 packet loop 不因此终止。
+- 提交及待处理控制记录期间，服务授权返回 `SERVICE_COMMIT_BUSY`，不能用旧允许状态绕过待提交的撤权。既有 Proxy 暂停新入站、字节与 FIN 转发但保留 socket；完成后必须按当前计划重新验权才能恢复。相同 listen/backend 的新 Allow head 不强制重建已重新授权的连接；真实拒绝、空候选、换后端或原 deadline 到期仍关闭。暂停不延长原授权期限，慢提交超过服务的 2 s、Guest/Exposure 的 500 ms 短门闩时仍断流。
 - 忙时收到的已解码服务记录进入最多 64 条的接收队列，消费时重新检查当前成员/治理/时间。该队列不等同持久受理或成功 ACK；队满明确拒绝并计数，后续依靠既有有界泛洪/反熵重试。待泛洪目标也有固定上限，不能提前传播候选。
 - `publish_*` 与 `withdraw_service_object` 是 async，成功返回仍表示持久完成，调用方必须 `.await`。CLI 的私有 submit 只表示排入队列；CLI 延迟成功响应，同时继续推进 packet I/O。命令输入有界，不无限积压响应。
 - Guest 初始 Consent 未提交时不返回已授权 context。Host 对每条未认证连接最多保存一帧 pending initial，完成后重新检查；不提前分配业务许可，不因正常磁盘等待丢弃握手。初始截止时间不续命。
@@ -54,7 +54,7 @@ Status: implemented
 
 - 全部改成 async 外观统一，但编解码、认证与状态变更本来无需等待；保留同步核心可减少 Future 边界并维持模拟时钟测试。
 - 控制、数据各建 runtime 不能自动解决同 socket 分流、可变密码状态与撤权顺序；没有测量证据前不增加第二个内部常驻 runtime。
-- 原生专用 packet event loop、quinn-udp、批量 syscall、Buffer Pool 需先测 PPS、CPU/包、分配和尾延迟，本轮不引入，也不宣称吞吐提升。
+- 原生专用 packet event loop、quinn-udp、批量 syscall、Buffer Pool 需先测 PPS、CPU/包、分配和尾延迟，当前不引入，也不宣称吞吐提升。
 - 无界持久化/控制队列能减少短时拒绝，但会失去内存与撤权延迟边界；选择容量 1 提交与有界接收队列，忙时失败关闭服务授权。
 - 为保留同步发布接口而等待 worker 仍会阻塞调用线程；改为真正等待完成的 async API，而不是后台写入后提前声称成功。
 - WireGuard/boringtun 是另一项协议选择，不能透明替换现有 Noise XX、HopAuth、Label 与不可解密 Relay。
@@ -69,12 +69,12 @@ cargo test --workspace --locked --offline -- --test-threads=4
 cargo check --workspace --all-targets --all-features --locked --offline
 ```
 
-测试覆盖空闲 socket 的等待/取消后重新唤醒、已注册 socket 替换、异步宿主复用 executor、真实 TCP 最后一帧加 EOF、有界多连接与取消回收、暂停期间字节/FIN 不前送、重验后保留 pinned backend、授权到期中断共享限流信用等待、存储门闩期间 packet poll 继续工作且不发布权限、候选独占/故障 poison/序号烧号/关闭释放文件锁、提交期间接收记录的有界排队与重新验证、Guest Consent 提交后才返回正向 context。进程级额度与线程数用例按各自的 ignored 原因单独执行；内核 namespace、物理机、三平台实机、长期负载与性能对比不能由这些测试推导通过。
+测试覆盖空闲 socket 的等待/取消后重新唤醒、已注册 socket 替换、异步宿主复用 executor、真实 TCP 最后一帧加 EOF、有界多连接与取消回收、暂停期间字节/FIN 不前送、重验后保留 pinned backend、授权到期中断共享限流信用等待、存储门闩期间 packet poll 继续工作且不发布权限、候选独占/故障 poison/序号烧号/关闭释放文件锁、提交期间接收记录的有界排队与重新验证、Guest Consent 提交后才返回正向 context。进程级额度与线程数用例按各自的 ignored 原因单独执行；内核 namespace、物理机、多平台实机、长期负载与性能对比不在上述测试覆盖范围内。
 
 ## 影响与边界
 
-调度与逐包协议处理分开，M6 服务 Store/Journal 的运行期落盘移出 packet 循环，单 owner 的安全不变量保留。代价是公开发布 API 的 async 迁移、明确的 busy 门禁与异步关闭责任。
+调度与逐包协议处理分开，服务 Store/Journal 的运行期落盘移出 packet 循环，单 owner 的安全不变量保留。代价是公开发布 API 的 async 迁移、明确的 busy 门禁与异步关闭责任。
 
-仍有边界：M5 授权水位/序号、Guest 预算账本以及部分 owned 路由/配置操作仍含同步持久化或系统调用，整个应用并非已无阻塞，控制面与数据面也未完全分离。Guest 提交暂停期间保留的未认证连接仍受 32 个总量上限约束，恢复处理时继续使用原绝对握手期限，不续命；磁盘卡住时不能即时回收所有半开连接。持久化与计费顺序需分别迁移并验证后，才可用于严格尾延迟目标。磁盘系统调用无法由 task abort 强行取消，存储 worker 的耗时也不构成固定上限。
+仍有边界：授权水位/序号、Guest 预算账本以及部分 owned 路由/配置操作仍含同步持久化或系统调用，整个应用并非已无阻塞，控制面与数据面也未完全分离。Guest 提交暂停期间保留的未认证连接仍受 32 个总量上限约束，恢复处理时继续使用原绝对握手期限，不续命；磁盘卡住时不能即时回收所有半开连接。持久化与计费顺序需分别迁移并验证后，才可用于严格尾延迟目标。磁盘系统调用无法由 task abort 强行取消，存储 worker 的耗时也不构成固定上限。
 
-本 ADR 接续并取代早期“首阶段全同步调度”的结论，不改写既有历史证据。早期“不引入业务异步运行时”的约束由本决定取代；M8 的旁路观测/可选 exporter 与候选映射不授予路径权限等约束继续有效，这些功能不因本 ADR 自动实现或验收。
+本 ADR 取代早期“首阶段全同步调度”的结论。早先“不引入业务异步运行时”的约束不再适用；旁路观测/可选 exporter 与候选映射不授予路径权限等约束继续有效。

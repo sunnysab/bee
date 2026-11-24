@@ -34,7 +34,7 @@ struct Entry {
     fact: Snapshot,
     deadline: u64,
 }
-/// Read-only M8 ceiling, shared by reference so republication is visible immediately.
+/// Read-only management limit, shared by reference so republication is visible immediately.
 #[derive(Clone)]
 pub(crate) struct Management {
     state: Arc<management::State>,
@@ -45,7 +45,7 @@ impl Management {
     /// Any pending persist or verified safety failure withdraws the whole limit.
     pub(crate) fn current(&self) -> Result<&management::State> {
         if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
-            return Err(Error::Invalid("GUEST_M8_UNAVAILABLE"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_UNAVAILABLE"));
         }
         Ok(self.state.as_ref())
     }
@@ -76,7 +76,7 @@ impl State {
             management: None,
         })
     }
-    /// Never serialized: the M6 store keeps the legacy facts and this stays an in-memory ceiling.
+    /// Never serialized: the service store keeps the legacy facts and this stays an in-memory ceiling.
     pub fn set_management_limit(
         &mut self,
         state: Arc<management::State>,
@@ -374,8 +374,8 @@ impl State {
         self.managed(&e.fact.record, &g, &cap)?;
         Ok(cap)
     }
-    /// Mints the address-only M8 lease facts for one capability that already passed every M6
-    /// and M8 check. This reserves an address: it is not a PoP, a session or service access,
+    /// Mints the address-only management lease facts for one capability that already passed every service
+    /// and management check. This reserves an address: it is not a PoP, a session or service access,
     /// so it never needs a local-service Consent. That Consent stays a later admission step.
     pub fn allocation_lease(
         &mut self,
@@ -388,7 +388,7 @@ impl State {
     ) -> Result<ipam::GuestLease> {
         self.management
             .as_ref()
-            .ok_or(Error::Invalid("GUEST_M8_REQUIRED"))?
+            .ok_or(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"))?
             .current()?;
         let cap = self.capability(id, index, m, p, wall, now)?;
         let (record, descriptor, _) = self.channel_descriptor(id)?;
@@ -414,7 +414,7 @@ impl State {
             ipam::guest_proof(self.network, id, index)?,
         )
     }
-    /// M8 only narrows the M6 facts: an enabled GuestPolicy, the issuer's delegated
+    /// Management only narrows the service facts: an enabled GuestPolicy, the issuer's delegated
     /// MANAGE_ACL on this exact resource, a data-eligible allocator member and no explicit
     /// Guest deny. Root GuestPolicy already authorizes the Guest class, so the Guest never
     /// needs a FullMember or administrative role of its own.
@@ -427,30 +427,30 @@ impl State {
         let scope = Scope::Resource(cap.resource);
         let issuer = principal_id(&record.origin);
         if !state.permits(issuer, MANAGE_ACL, scope, wall) {
-            return Err(Error::Invalid("GUEST_M8_ISSUER_NOT_PERMITTED"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"));
         }
         let expiry = state
             .permission_expiry(issuer, MANAGE_ACL, scope, wall)
-            .ok_or(Error::Invalid("GUEST_M8_ISSUER_NOT_PERMITTED"))?;
+            .ok_or(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))?;
         let policy = state
             .guest_policy(&cap.resource)
             .filter(|policy| policy.enabled)
-            .ok_or(Error::Invalid("GUEST_M8_POLICY_DISABLED"))?;
+            .ok_or(Error::Invalid("GUEST_MANAGEMENT_POLICY_DISABLED"))?;
         let ceiling = record
             .claims
             .issued
             .saturating_add(u64::from(policy.max_lease_secs));
         if record.claims.expires > expiry || record.claims.expires > ceiling {
-            return Err(Error::Invalid("GUEST_M8_LEASE_EXCEEDED"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_LEASE_EXCEEDED"));
         }
         if !state
             .member(&cap.member, wall)
             .is_some_and(|member| member.data)
         {
-            return Err(Error::Invalid("GUEST_M8_MEMBER_NOT_DATA"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_MEMBER_NOT_DATA"));
         }
         if state.acl(&node_id(&grant.guest_public), &cap.resource, wall) == Access::Deny {
-            return Err(Error::Invalid("GUEST_M8_ACL_DENY"));
+            return Err(Error::Invalid("GUEST_MANAGEMENT_ACL_DENY"));
         }
         Ok(())
     }
@@ -555,7 +555,7 @@ impl State {
 }
 
 #[cfg(test)]
-mod m8_tests;
+mod management_tests;
 
 #[cfg(test)]
 mod tests {
@@ -571,7 +571,7 @@ mod tests {
     const NET: NetworkId = [0x5a; 32];
     const WALL: u64 = 1_700_000_000;
     fn fixture(name: &str) -> Record {
-        let line = include_str!("../../tests/data/m6-objects.txt")
+        let line = include_str!("../../tests/data/service-objects.txt")
             .lines()
             .find(|line| line.starts_with(&format!("{name} ")))
             .unwrap();

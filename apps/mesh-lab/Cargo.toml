@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[example]]
+name = "network-fixture"
+test = true
+
 [features]
 connectivity = ["dep:hmac", "dep:zeroize"]
 connectivity-dht = ["dep:mainline", "connectivity"]

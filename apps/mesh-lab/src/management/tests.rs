@@ -85,7 +85,7 @@ fn service_first_management_is_rejected_before_persisting_the_mode() {
     );
     assert!(matches!(
         result,
-        Err(Error::Invalid("M8_ENABLE_REQUIRES_SERVICE_STOPPED"))
+        Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"))
     ));
     assert_eq!(std::fs::read(sequence).unwrap(), before);
     assert!(!lab.dir.join("must-not-create").exists());
@@ -152,15 +152,15 @@ fn failed_management_open_or_binding_save_permanently_blocks_live_business() {
         );
         assert!(matches!(
             node.enable_management(config, None, WALL + 5, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             node.install(vec![peer], 60, WALL + 5, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             node.send_ip([0; 16], &[0; 24], 64, None, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         let flow = mesh_path::manager::FlowKey {
             source: "10.0.0.1".parse().unwrap(),
@@ -171,11 +171,11 @@ fn failed_management_open_or_binding_save_permanently_blocks_live_business() {
         };
         assert!(matches!(
             node.send_mesh(peer, flow, &[0; 24], 64, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             node.poll(WALL + 5, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(node.receive_ip().is_none());
         assert_eq!(node.inbox.len(), 1);
@@ -185,24 +185,24 @@ fn failed_management_open_or_binding_save_permanently_blocks_live_business() {
         let auth_before = std::fs::read(&auth_path).unwrap();
         assert!(matches!(
             node.admit_member_ticket(own_ticket.clone(), WALL + 5, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             node.add_bootstrap(own_ticket, vec![], WALL + 5, 5000),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert_eq!(std::fs::read(auth_path).unwrap(), auth_before);
         assert!(matches!(
             node.next_record_sequence(),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             node.enable_service_plane(&lab.dir.join("service"), true, WALL, 0),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert!(matches!(
             crate::runtime::handle().block_on(node.flush_service()),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
         assert_eq!(
             (
@@ -469,7 +469,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     for (i, node) in lab.nodes.iter_mut().enumerate() {
         node.enable_management(
             Config {
-                state_file: lab.dir.join(format!("m8-{i}.state")),
+                state_file: lab.dir.join(format!("management-{i}.state")),
                 governance_public: public,
                 epoch: 1,
                 realm: [1; 16],
@@ -564,7 +564,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .is_some_and(|received| received.peer == ids[1] && received.packet == bytes)
     });
 
-    // Both protocols use the real authenticated path and the same M8 node/address ACLs.
+    // Both protocols use the real authenticated path and the same management node/address ACLs.
     let mut icmp = packet();
     icmp[9] = 1;
     icmp[20..].fill(0);
@@ -584,7 +584,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             let sent = lab.nodes[1].stats.sent_data;
             assert!(matches!(
                 lab.nodes[1].send_packet(path, &wrong, 8, Some(false), now),
-                Err(Error::Invalid("M8_ADDRESS_DENIED"))
+                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
             ));
             assert_eq!(lab.nodes[1].stats.sent_data, sent);
         }
@@ -636,7 +636,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &old_packet, 8, Some(false), now),
-        Err(Error::Invalid("M8_ADDRESS_DENIED"))
+        Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     bytes[19] = 3;
@@ -685,13 +685,13 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
-        Err(Error::Invalid("M8_ACL_DENIED"))
+        Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     icmp[19] = 3;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &icmp, 8, Some(false), now),
-        Err(Error::Invalid("M8_ACL_DENIED"))
+        Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
 
@@ -729,7 +729,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now + 11_000),
-            Err(Error::Invalid("M8_MEMBER_DATA_DENIED"))
+            Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
         ));
     }
     crate::runtime::handle()
@@ -738,7 +738,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now),
-            Err(Error::Invalid("M8_VIEW_UNAVAILABLE"))
+            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
         ));
     }
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
@@ -915,7 +915,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     for index in 0..2 {
         assert!(matches!(
             lab.nodes[0].guest_bundle(grant, index, wall, now),
-            Err(Error::Invalid("M8_GUEST_ADDRESS_PENDING"))
+            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
         ));
     }
     let now = drive(&mut lab, started, &[0], |lab, _| {
@@ -1093,13 +1093,13 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     std::fs::write(&binding, bad).unwrap();
     assert!(matches!(
         restore(limits.clone()),
-        Err(Error::Invalid("M8_BINDING_INVALID"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"))
     ));
     std::fs::write(&binding, &original).unwrap();
     std::fs::remove_file(&binding).unwrap();
     assert!(matches!(
         restore(limits.clone()),
-        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
     ));
     std::fs::write(&binding, &original).unwrap();
     std::fs::set_permissions(&binding, binding_permissions.clone()).unwrap();
@@ -1124,7 +1124,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
             WALL,
             0,
         ),
-        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
     ));
     assert!(unmanaged.management_state().is_none());
     assert!(!binding.exists());
@@ -1140,7 +1140,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     };
     let mismatch = unmanaged.enable_management(config.clone(), None, WALL, 0);
     assert!(
-        matches!(mismatch, Err(Error::Invalid("M8_BINDING_CONFLICT"))),
+        matches!(mismatch, Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))),
         "{mismatch:?}"
     );
     assert!(unmanaged.management_state().is_none());
@@ -1154,7 +1154,7 @@ fn managed_binding_survives_restart_and_missing_state_never_downgrades() {
     std::fs::remove_file(state_file).unwrap();
     assert!(matches!(
         restore(limits),
-        Err(Error::Invalid("M8_STATE_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
     ));
 }
 
@@ -1287,7 +1287,7 @@ fn restoring_a_binding_never_creates_a_missing_file() {
     };
     assert!(matches!(
         mode::save(&binding, &config, [7; 32], lab.nodes[0].id()),
-        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
     ));
     assert!(!binding.exists());
     config.initialize = true;
@@ -1303,7 +1303,7 @@ fn restoring_a_binding_never_creates_a_missing_file() {
     config.initialize = false;
     assert!(matches!(
         mode::check_config(&config, None),
-        Err(Error::Invalid("M8_BINDING_REQUIRED"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"))
     ));
     let other_path = lab.dir.join("other-binding-state");
     std::fs::write(&other_path, b"different canonical path").unwrap();
@@ -1317,14 +1317,14 @@ fn restoring_a_binding_never_creates_a_missing_file() {
         }
         assert!(matches!(
             mode::check_config(&other, Some(&stored)),
-            Err(Error::Invalid("M8_BINDING_CONFLICT"))
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
         ));
     }
     std::fs::rename(&config.state_file, &other_path).unwrap();
     std::os::unix::fs::symlink(&other_path, &config.state_file).unwrap();
     assert!(matches!(
         mode::check_config(&config, Some(&stored)),
-        Err(Error::Invalid("M8_BINDING_CONFLICT"))
+        Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
     ));
 }
 
@@ -1476,7 +1476,7 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
                 WALL,
                 0
             )),
-            Err(Error::Invalid("M8_SERVICE_UNAUTHORIZED"))
+            Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
         ));
     }
 }

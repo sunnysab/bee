@@ -117,42 +117,42 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
 
     assert!(matches!(
         Action::decode(&bytes[..34]),
-        Err(Error::Invalid("M8_BAD_ACTION_LENGTH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
     ));
     let mut long = bytes.clone();
     long.push(0);
     assert!(matches!(
         Action::decode(&long),
-        Err(Error::Invalid("M8_BAD_ACTION_LENGTH"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
     ));
     let mut zero = bytes.clone();
     zero[1..33].fill(0);
     assert!(matches!(
         Action::decode(&zero),
-        Err(Error::Invalid("M8_ZERO_NODE"))
+        Err(Error::Invalid("MANAGEMENT_ZERO_NODE"))
     ));
     let mut flag = bytes.clone();
     flag[33] = 2;
     assert!(matches!(
         Action::decode(&flag),
-        Err(Error::Invalid("M8_BAD_FLAG"))
+        Err(Error::Invalid("MANAGEMENT_BAD_FLAG"))
     ));
     let mut mode = bytes.clone();
     mode[34] = 3;
     assert!(matches!(
         Action::decode(&mode),
-        Err(Error::Invalid("M8_BAD_DHT_MODE"))
+        Err(Error::Invalid("MANAGEMENT_BAD_DHT_MODE"))
     ));
     let mut tag = bytes.clone();
     tag[0] = 12;
     assert!(matches!(
         Action::decode(&tag),
-        Err(Error::Invalid("M8_BAD_ACTION_TAG"))
+        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG"))
     ));
     // A Rust value is checked by the same decoder, so the local signer cannot seal it.
     assert!(matches!(
         policy_for([0; 32], true, DhtMode::Off).encode(),
-        Err(Error::Invalid("M8_ZERO_NODE"))
+        Err(Error::Invalid("MANAGEMENT_ZERO_NODE"))
     ));
 }
 
@@ -178,7 +178,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
             &root(),
             NOW + 1
         ),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     let foreign_seal = forge(
         &state,
@@ -189,7 +189,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     );
     assert!(matches!(
         state.accept(foreign_seal),
-        Err(Error::Invalid("M8_SCOPE_FORBIDDEN"))
+        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     seal(
         &mut state,
@@ -221,7 +221,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     );
     assert!(matches!(
         state.accept(unaudited),
-        Err(Error::Invalid("M8_MISSING_PERMISSION"))
+        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     ));
 
     // A network-scoped `MANAGE_PEERING` grant covers any node.
@@ -309,7 +309,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     let fork = Commit::signed(&root(), first.op, 1, [0; 32], NOW + 9).unwrap();
     assert!(matches!(
         forked.accept(fork),
-        Err(Error::Invalid("M8_ROOT_EQUIVOCATION"))
+        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
     ));
     assert!(forked.is_unavailable());
     assert!(forked.connectivity_policy(&NODE, NOW + 1).is_none());
@@ -385,7 +385,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
             &root(),
             NOW + seq
         ),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(!state.is_unavailable());
     let head = state.head();
@@ -398,7 +398,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     );
     assert!(matches!(
         state.accept(overflow_seal),
-        Err(Error::Invalid("M8_CAPACITY"))
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
     assert!(state.is_unavailable());
     assert_eq!(state.head(), head);

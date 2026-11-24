@@ -59,7 +59,7 @@ impl Actor {
     // One reader per child: events go to the bounded channel, test-only traces bypass it.
     fn relay(mut reader: impl BufRead, tx: mpsc::SyncSender<Value>) {
         while let Some(line) = command_line(&mut reader) {
-            if let Some((_, text)) = line.split_once("M5_ACTOR ") {
+            if let Some((_, text)) = line.split_once("DURABLE_ACTOR ") {
                 let value = serde_json::from_str(text).unwrap();
                 if tx.send(value).is_err() {
                     break;
@@ -97,14 +97,18 @@ impl Actor {
             .env("MESH_DURABLE_CHILD", role)
             .env("MESH_DURABLE_DIR", dir)
             .env("MESH_DURABLE_BIND", bind)
-            .env("MESH_M5_PRIVATE_CELL", "1")
-            .env("MESH_M5_NAT_DIAGNOSTICS", "1")
-            .env("MESH_M5_BOOTSTRAPS", serde_json::to_string(seeds).unwrap())
+            .env("MESH_TEST_PRIVATE_CELL", "1")
+            .env(
+                "MESH_TEST_BOOTSTRAPS",
+                serde_json::to_string(seeds).unwrap(),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        #[cfg(debug_assertions)]
+        cmd.env("MESH_NAT_DIAGNOSTICS", "1");
         if namespace.is_none() {
-            cmd.env("MESH_M5_NETNS_PENDING", "1");
+            cmd.env("MESH_TEST_NETNS_PENDING", "1");
         }
         Self::launch(cmd)
     }
@@ -151,7 +155,7 @@ impl Drop for Temp {
 fn fixture() -> (Temp, Identity) {
     use std::os::unix::fs::DirBuilderExt;
     let dir = std::env::temp_dir().join(format!(
-        "bee-m5-process-{}-{:x}",
+        "bee-process-{}-{:x}",
         std::process::id(),
         u64::from_be_bytes(mesh_core::random().unwrap())
     ));
@@ -180,6 +184,35 @@ fn fixture() -> (Temp, Identity) {
         fs::write(dir.join(format!("{role}.ticket")), t.encode().unwrap()).unwrap();
     }
     (temp, root)
+}
+
+#[test]
+fn nat_diagnostics_require_opt_in_and_debug_assertions() {
+    let (temp, _) = fixture();
+    for opt_in in [false, true] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "durable_process_actor", "--nocapture"])
+            .env_clear()
+            .env("MESH_DURABLE_CHILD", "a")
+            .env("MESH_DURABLE_DIR", &temp.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if opt_in {
+            command.env("MESH_NAT_DIAGNOSTICS", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "stop").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("\"event\":\"ready\""), "{stdout}");
+        assert_eq!(
+            stdout.contains(actor::TRACE_PREFIX),
+            opt_in && cfg!(debug_assertions),
+            "{stdout}"
+        );
+    }
 }
 #[test]
 fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_floors() {
@@ -248,7 +281,7 @@ fn actual_process_restart_preserves_identity_sequences_and_receiver_revocation_f
     assert_eq!(receiver2.next("floor")["stale_rejected"], true);
     assert_eq!(rounds.len(), 10);
     println!(
-        "M5_DURABLE_EVIDENCE {}",
+        "DURABLE_EVIDENCE {}",
         json!({"status":"PASS","scope":"two real processes over loopback UDP; not NAT/relay/physical-host acceptance",
         "fault":"SIGKILL_sender_then_reexec_same_identity_and_journal","rounds":rounds,"real_clock":true,
         "receiver_pid_before":receiver_ready["pid"],"receiver_pid_after":ready["pid"],"revocation_survived_receiver_restart":true,
@@ -281,7 +314,7 @@ fn surviving_sender_recovers_automatically_when_the_receiver_reexecutes_on_its_k
     assert_ne!(prior["epoch"], current["epoch"]);
     assert_eq!(current["epoch"], received["epoch"]);
     println!(
-        "M5_RECEIVER_RECOVERY {}",
+        "RECEIVER_RECOVERY {}",
         json!({"status":"PASS","fault":"SIGKILL_receiver_then_reexec_same_known_endpoint",
         "surviving_sender":true,"manual_mark_down":false,"manual_neighbor_or_path_calls":false,"recovery_ms":recovery.elapsed().as_millis(),
         "old_pid":ready["pid"],"new_pid":restarted["pid"],"epoch_changed":true,"scope":"loopback UDP processes, not NAT/relay/physical Gate"})
@@ -293,9 +326,9 @@ fn diagnostic_trace_lines_never_occupy_the_bounded_event_channel() {
     let mut input = String::new();
     for index in 0..20 {
         // The first line may follow libtest's unterminated test-name prefix.
-        input.push_str(&format!("test actor ... M5_TRACE {{\"index\":{index}}}\n"));
+        input.push_str(&format!("test actor ... NAT_TRACE {{\"index\":{index}}}\n"));
     }
-    input.push_str("M5_ACTOR {\"event\":\"sent\"}\n");
+    input.push_str("DURABLE_ACTOR {\"event\":\"sent\"}\n");
     let (tx, rx) = mpsc::sync_channel(16);
     let relay = std::thread::spawn(move || Actor::relay(std::io::Cursor::new(input), tx));
     let received = rx.recv_timeout(Duration::from_secs(2));
@@ -411,7 +444,7 @@ fn nft_counter(value: &Value, name: &str) -> u64 {
 #[ignore = "requires an explicitly owned user/network namespace with ip/nft/nsenter"]
 fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_routes() {
     assert_eq!(
-        std::env::var("MESH_M5_NAT_CELL").as_deref(),
+        std::env::var("MESH_TEST_NAT_CELL").as_deref(),
         Ok("1"),
         "run only in the owned namespace wrapper"
     );
@@ -470,7 +503,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         .take()
         .unwrap()
         .write_all(
-            br#"table ip m5_owned {
+            br#"table ip owned_nat {
  chain forward { type filter hook forward priority filter; policy accept;
   iifname "p_a" oifname "p_b" counter drop comment "direct_a_b"
   iifname "p_b" oifname "p_a" counter drop comment "direct_b_a"
@@ -491,7 +524,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
     );
     let mut receiver = NatPeer::create(dir, "a", "10.210.1.2", "10.210.1.1", seeds.clone());
     let mut sender = NatPeer::create(dir, "b", "10.210.2.2", "10.210.2.1", seeds);
-    eprintln!("M5_NAT_PHASE initial_two_paths");
+    eprintln!("NAT_PHASE initial_two_paths");
     sender.actor.send("send_two");
     let mut sent = sender.actor.next("sent");
     let received = receiver.actor.next("received");
@@ -501,7 +534,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
     let r2_id = mesh_core::identity::node_id(&ticket(dir, "r2").claims.subject);
     let mut rounds = Vec::new();
     for round in 0..10 {
-        eprintln!("M5_NAT_PHASE round={round} fault");
+        eprintln!("NAT_PHASE round={round} fault");
         assert_eq!(sent["paths"], 2);
         let first = sent["next_hop"].clone();
         let failed = if first == json!(r1_id) {
@@ -521,7 +554,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         assert_eq!(received["epoch"], epoch);
         let failover_ms = fault.elapsed().as_millis();
         let restore = Instant::now();
-        eprintln!("M5_NAT_PHASE round={round} restore");
+        eprintln!("NAT_PHASE round={round} restore");
         let restarted = failed.restart(dir);
         assert_ne!(restarted["pid"], old_pid);
         sender.actor.send("send_two");
@@ -534,12 +567,12 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         let status2 = r2.actor.next("status");
         assert_eq!(status1["sessions"], 0);
         assert_eq!(status2["sessions"], 0);
-        eprintln!("M5_NAT_PHASE round={round} complete");
+        eprintln!("NAT_PHASE round={round} complete");
         rounds.push(json!({"round":round,"failed_role":failed_role(&first,&r1_id),"old_pid":old_pid,"new_pid":restarted["pid"],
             "failover_ms":failover_ms,"restore_spare_ms":restore.elapsed().as_millis(),"standby_ready_before_fault":true,"epoch_unchanged":true,"delivered":true,"relay_business_sessions":[0,0]}));
     }
     let rules: Value =
-        serde_json::from_str(&tool("nft", &["-j", "list", "table", "ip", "m5_owned"])).unwrap();
+        serde_json::from_str(&tool("nft", &["-j", "list", "table", "ip", "owned_nat"])).unwrap();
     let nat_a = nft_counter(&rules, "nat_a");
     let nat_b = nft_counter(&rules, "nat_b");
     let direct = nft_counter(&rules, "direct_a_b") + nft_counter(&rules, "direct_b_a");
@@ -549,7 +582,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         "the disallowed direct candidates must reach the owned firewall"
     );
     println!(
-        "M5_NAT_RELAY_EVIDENCE {}",
+        "NAT_RELAY_EVIDENCE {}",
         json!({"status":"PASS","real_clock":true,"real_processes":4,"separate_network_namespaces":4,
         "kernel_nat":true,"nat_packets":{"a":nat_a,"b":nat_b},"direct_blocked_packets":direct,"rounds":rounds,
         "manual_overlay_trust_routes_paths_labels":false,"physical_hosts_tested":false,"address_family":"ipv4",

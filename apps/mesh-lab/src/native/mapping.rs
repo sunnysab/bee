@@ -129,7 +129,7 @@ impl Policy {
             Some(old) => match old.merge(next, now) {
                 Ok(merged) => {
                     let extends = merged.deadline > old.deadline
-                        || match (old.m8_deadline, merged.m8_deadline) {
+                        || match (old.management_deadline, merged.management_deadline) {
                             (Some(a), Some(b)) => b > a,
                             (Some(_), None) => true,
                             _ => false,
@@ -726,8 +726,8 @@ mod tests {
         MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(10),
-            m8_head: (1, [1; 32]),
-            m8_deadline: Some(now + Duration::from_secs(10)),
+            management_head: (1, [1; 32]),
+            management_deadline: Some(now + Duration::from_secs(10)),
             wall: 100,
             sampled: now,
         }
@@ -1122,7 +1122,7 @@ mod tests {
         let old = p.begin(3, 3, pmp(60, 0), Some((2, true)), now).unwrap();
         let mut renewed = fence(later);
         renewed.revision = 3;
-        renewed.m8_head = (2, [2; 32]);
+        renewed.management_head = (2, [2; 32]);
         assert!(p.refresh(renewed, 2, true, later));
         assert!(!p.current(old, Some((2, true)), later));
     }
@@ -1135,13 +1135,13 @@ mod tests {
         p.revoke();
         let mut later = original;
         later.deadline += Duration::from_secs(20);
-        later.m8_deadline = later
-            .m8_deadline
+        later.management_deadline = later
+            .management_deadline
             .map(|deadline| deadline + Duration::from_secs(20));
         assert!(p.refresh(later, 1, true, now));
         let restored = p.fence.unwrap();
         assert!(restored.deadline <= original.deadline);
-        assert!(restored.m8_deadline <= original.m8_deadline);
+        assert!(restored.management_deadline <= original.management_deadline);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Native UPnP 事务作用域与受控 I/O
 
-状态：现行契约参考。`RequestGuard` → SOAP POST → `Factory::http` 的 scope 接线与 host 账本、受控 HTTP、socket 身份门已落地；vendor 侧铸号尚未接线，端到端 UPnP 没有可用调用路径。
+状态：现行契约参考。受控 HTTP、socket 身份门与 host 账本已实现；vendor 侧尚未铸号，端到端 UPnP 目前没有可用调用路径，请求租期仍为 7200 秒。
 
 本文定 UPnP 的接口、状态、信任与清理边界。观测与期限见[端口映射](connectivity-portmapping.md)，跨模块边界见[跨模块契约](connectivity-contracts.md)。
 
@@ -259,7 +259,7 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 
 约束：有效可见期 ≤ min(30s Observation, 20s vendor 到期) = 20s ≤ 归属窗 60s = 请求租期 60s；续期周期 10s ≤ 20s；证明 5s ≤ 续期周期。
 
-表中 vendor 侧常量（60s 请求租期、`HALF_LIFETIME = 10s`）与铸号接线同时生效；在铸号未接线的库路径上，请求租期仍是 7200 秒，见[端口映射](connectivity-portmapping.md) §9。
+表中 vendor 侧常量（60s 请求租期、`HALF_LIFETIME = 10s`）只在铸号接线后生效；未接线时请求租期仍是 7200 秒，见[端口映射](connectivity-portmapping.md) §9。
 
 `CurrentMapping` 在 10s 触发 `Renew`，在最后一次成功之后 20s 触发 `Expired`；`Event::Expired` 先 `publish_info(None)` 再 `get_mapping(Some((old_ip, old_port)))`。Node 侧 `PortMapping::refresh` 见到 `info == None` 就撤下 observation，所以 UPnP 的实际可见期是 20s，而不是 30s。
 
@@ -271,7 +271,7 @@ HTTP 用 TCP，按 UDP 路径的同等强度：
 - 网关已建出条目但扫描拿不到 `Ours` 时，host 既不发布也不删除，条目只能等网关自己的租期。
 - 参数缺失同样落在该边界：host 要求 Add* 的 `NewLeaseDuration` 恰为 60 且 `NewPortMappingDescription` 存在，而 vendor 只输出 SCPD 声明过的参数。SCPD 不声明这两个参数的网关因此无法证明归属，既不能创建也不能续期。声明了租期参数但只接受其他租期的网关同样被拒。
 - 网关可以不理会 `NewLeaseDuration`：条目可能在 60s 之后仍存在，或被网关按自己的策略延长。host 的归属窗口到期只表示“我不再声称拥有它、也不再清理它”，不表示网关条目已删除。删除调用被接受（200 或 714）同样只是网关的声明，本文从不承诺“已删除”。
-- 端到端 UPnP 当前不可用：vendor `portmapper` 尚未铸 scope。host 账本、逐 action 校验、预算与 deadline 适配、实际 fd namespace 观测与 socket 身份门已落地；`Visible.protocol` 继续借用 `Protocol::UpnpSsdp` 表示 UPnP 事实，不新增协议变体（SSDP 搜索不产生记录，不存在混淆）。
+- 端到端 UPnP 目前不可用：vendor `portmapper` 尚未铸 scope。host 账本、逐 action 校验、预算与 deadline 适配、实际 fd namespace 观测与 socket 身份门已实现；`Visible.protocol` 继续借用 `Protocol::UpnpSsdp` 表示 UPnP 事实，不新增协议变体（SSDP 搜索不产生记录，不存在混淆）。
 - 绑定 `controlled` factory 的客户端在本文范围内；非 bound 客户端不扫，拿不到证明。
 
 ## 11 实现落点

@@ -1,4 +1,4 @@
-//! Controlled, allowlisted E4 protocol core; not a public relay or a full VPN.
+//! Controlled, allowlisted Mesh protocol core; not a public relay or a full VPN.
 pub mod control;
 pub mod cookie;
 pub mod discovery;

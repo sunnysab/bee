@@ -1,6 +1,4 @@
-# ADR-0011：M5 新进程与已认证主体的邻接重建
-
-状态：M5本地接线决定；真实进程/物理重启Gate仍待验证，默认M4不变。
+# ADR-0011：新进程与已认证主体的邻接重建
 
 ## 问题
 
@@ -8,7 +6,7 @@
 
 ## 决定
 
-M5专用的新tuple Neighbor SIGNAL1必须仍先过原无状态Cookie（或该tuple此前已完成PathChallenge/REBIND验证，本次更高Authority revision的带票SIGNAL1重新通过Authority、Subject签名及replay）、固定Authority Ticket、Subject外层原始签名、当前撤权/版本水位与CONTROL replay。只在全部成功后，且确实为带票的Neighbor SIGNAL1时，允许以已证明持有身份的主体重建本地候选tuple。先退休旧本地相邻段/transport，再走原Noise/双向READY；不从Hint、NodeID或单个Cookie直接取得Hop/Label。不能在replay检查前退休，否则旧SIGNAL重放可以打断当前邻接。新tuple不直接重置业务Session/Counter：它可能只是同进程更换邻接；业务上下文只在更高授权或新Boot等明确事件时退休。
+新tuple Neighbor SIGNAL1必须仍先过原无状态Cookie（或该tuple此前已完成PathChallenge/REBIND验证，本次更高Authority revision的带票SIGNAL1重新通过Authority、Subject签名及replay）、固定Authority Ticket、Subject外层原始签名、当前撤权/版本水位与CONTROL replay。只在全部成功后，且确实为带票的Neighbor SIGNAL1时，允许以已证明持有身份的主体重建本地候选tuple。先退休旧本地相邻段/transport，再走原Noise/双向READY；不从Hint、NodeID或单个Cookie直接取得Hop/Label。不能在replay检查前退休，否则旧SIGNAL重放可以打断当前邻接。新tuple不直接重置业务Session/Counter：它可能只是同进程更换邻接；业务上下文只在更高授权或新Boot等明确事件时退休。
 
 Node Record也须在任何成员/Boot副作用之前完成签名与拓扑sequence/fingerprint预检。过期后保留的Boot参与变更判定；旧签名Boot记录被拒时不得先清掉当前活记录/业务上下文。新Boot退休所有包含该Peer的业务Path、E2E Session、旧事务与收件箱。若本地Neighbor Epoch已不同于上一次接受该Peer Node记录时观察的Epoch，保留这条刚完成的新Noise邻接，避免“重连完成→收到新Boot→再次杀死刚重连邻接”的循环；否则旧Hop/tuple也退休。图仍要求新Boot下的新双向Link与当前Noise hash，不能靠保留的单侧Hop事实激活路径。
 
@@ -16,6 +14,6 @@ Node Record也须在任何成员/Boot副作用之前完成签名与拓扑sequenc
 
 ## 拒绝方案与后果
 
-开放任意新tuple或复用旧Hop/E2E上下文最省事，但会把地址变更变成认证旁路，拒绝。强制每次重启改Authority revision可解决一部分问题，却把常规恢复变成离线签票运维，不采用。新增Boot关键TLV并改变Noise prologue会扩大冻结协议面，本轮不做；复用现有Cookie+Subject签名+真正新Noise，Boot仍由独立签名记录说明。
+开放任意新tuple或复用旧Hop/E2E上下文最省事，但会把地址变更变成认证旁路，拒绝。强制每次重启改Authority revision可解决一部分问题，却把常规恢复变成离线签票运维，不采用。新增Boot关键TLV并改变Noise prologue会扩大冻结协议面，不采用；复用现有Cookie+Subject签名+真正新Noise，Boot仍由独立签名记录说明。
 
-代价是严格区分邻接失效、授权撤销与业务实例退休，另留有界Peer Epoch观察元数据。此策略不能代替持久接收水位、生产身份存储或真实进程/物理故障验收；不能把fresh本地Node对象当进程重启通过，也不允许公网部署。
+代价是严格区分邻接失效、授权撤销与业务实例退休，另留有界Peer Epoch观察元数据。此策略不能代替持久接收水位、生产身份存储或真实进程/物理故障恢复；不能把新建本地Node对象当进程重启恢复，也不允许公网部署。

@@ -1823,7 +1823,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
 /// The first peer is never stopped: it is not dropped, rebound, faulted, reset, and it is not
 /// stripped of its old Path, so the only variable is the second peer's lost volatile state. That
 /// peer restarts from exactly what it wrote: its 132-byte identity file, its `.auth` membership, its
-/// `M8` binding and store, and its sequence journal. The refusal is the label lookup, which runs
+/// management binding and store, and its sequence journal. The refusal is the label lookup, which runs
 /// before the old HopAuth tag is verified, so the expected drop reason is exactly `INVALID_LABEL`.
 ///
 /// The one route configured by hand is the direct control route from the first peer to the
@@ -1963,7 +1963,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let identity_before = std::fs::read(&b_path)?;
     assert_eq!(identity_before.len(), 132, "identity file length");
     let state_before = std::fs::read(&state_file)?;
-    // Drop is the whole shutdown: the Node owns the M8 plane, so its worker thread, the store, the
+    // Drop is the whole shutdown: the Node owns the management plane, so its worker thread, the store, the
     // address store, the journal and the authorization file are all closed before the rebind.
     let b_node = nodes
         .pop()
@@ -2015,7 +2015,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     assert_eq!(nodes[1].id(), b_id);
     assert!(
         nodes[1].management_state().is_some(),
-        "the persisted M8 binding must load"
+        "the persisted management binding must load"
     );
     let sessions_after_restart = nodes[1].sessions.len();
     let paths_after_restart = nodes[1].paths.path_count();
@@ -2177,7 +2177,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         Err(Error::Invalid(reason)) => reason,
         _ => return Err(Error::Invalid("NATIVE_TEST_RESUBMISSION_NOT_REFUSED")),
     };
-    assert_eq!(code, "M8_OP_RESUBMITTED");
+    assert_eq!(code, "MANAGEMENT_OP_RESUBMITTED");
     let state_bytes_unchanged = std::fs::read(&state_file)? == state_before_submit;
     assert!(
         state_bytes_unchanged,

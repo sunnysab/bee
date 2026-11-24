@@ -94,7 +94,7 @@ fn inherited_key(fd: RawFd, sealed: bool) -> Result<File> {
     let target = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| "KEY_MEMFD")?;
     let name = target.to_str().ok_or("KEY_MEMFD")?;
     require(
-        name.starts_with("/memfd:bee-m6-native-udp-probe-key-")
+        name.starts_with("/memfd:bee-native-udp-probe-key-")
             && name.ends_with(" (deleted)")
             && metadata.is_file()
             && metadata.uid() == uid

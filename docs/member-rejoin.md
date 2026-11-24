@@ -1,18 +1,18 @@
 # 使用新身份安全重新入网
 
-此入口用于受管成员丢失或损坏本地状态后的显式重新入网。它生成全新 NodeID，不读取旧私钥或旧目录，也不修复旧状态。正常、新鲜的备份继续按[运维说明](operations.md)的 existing-only 流程恢复。
+此入口用于受管成员丢失或损坏本地状态后的显式重新入网。它生成全新 NodeID，不读取旧私钥或旧目录，也不修复旧状态。正常、新鲜的备份继续按[运行、持久状态与恢复](operations.md)的 existing-only 流程恢复。
 
 ## 环境与前提
 
-使用 Linux 和当前 workspace 构建的 `mesh-lab`，无需新依赖。治理方必须持有当前健康的管理 store 和治理签名权限；其状态未整体回滚、没有分叉属于操作方必须确认的外部前提。网络、治理公钥、epoch、realm 和 Authority 集合来自可信外部配置。
+使用 Linux 和当前 workspace 构建的 `mesh-lab`，无需新依赖。治理方必须持有当前健康的管理状态和治理签名权限；其状态未整体回滚、没有分叉属于操作方必须确认的外部前提。网络、治理公钥、epoch、realm 和 Authority 集合来自可信外部配置。
 
 先隔离旧实例。治理撤销不能保证离线节点立即拒绝永久旧票据；需要推动受影响节点持久接受撤销。重新入网成功不能作为旧身份已全网退役的证明。
 
 ## SDK 流程
 
 1. 用可信锚构建 `mesh_lab::rejoin::Context`，调用 `Session::begin`，取 `request()` 的公开 MRQ1 申请。会话不支持 Clone、Serialize 或磁盘恢复，不提前导出私钥。
-2. Authority 根据申请中的新公钥签发有限的新 `mesh_core::membership::Ticket`，继续遵守 3600 秒上限。管理员核对申请后调用 `rejoin::issue`，明确指定现有治理 store、owner 和治理 Identity。不能把普通成员申请当作管理员授权。
-3. 在原活会话内调用 `session.complete(bundle, wall, new_directory)`。目标父目录必须可信且由调用方拥有，目标叶目录必须不存在。成功返回 `Published`：identity/ticket 路径、state_dir、network、owner、Authority 和 `initialize=false` 的 management 配置。
+2. Authority 根据申请中的新公钥签发有限的新 `mesh_core::membership::Ticket`，继续遵守 3600 秒上限。管理员核对申请后调用 `rejoin::issue`，明确指定现有治理状态、owner 和治理 Identity。不能把普通成员申请当作管理员授权。
+3. 在原活会话内调用 `session.complete(bundle, wall, new_directory)`。目标父目录必须可信且由调用方拥有，目标叶目录必须不存在。成功返回 `Published`：identity/ticket 路径、state_dir、network、owner、Authority 和 `initialize=false` 的管理配置。
 4. 用这些新文件正常 existing-only 启动，先管理、后 Service。地址、ACL、服务和 Guest 权限都按新 NodeID 重新申请。返回值不包含私钥或已运行的 Node。
 
 会话与证明最长 60 秒。错误、超时或退出消耗本次会话；再次申请必须生成另一身份并使用另一目录。治理提交后输出失败也不能复用该身份，因为它已在成员历史中登记。
@@ -43,6 +43,6 @@ mesh-lab member-rejoin-issue issue.json
 
 ## 边界
 
-重新入网得到的是新 Subject：旧 ACL、能力、地址和 M6 记录不会继承，旧服务发布得到 `M8_SERVICE_UNAUTHORIZED`。混合快照由 manifest 阻止旧 Node，fresh worker 仍按完整流程运行，这不代表产品能自动检测混用。
+重新入网得到的是新 Subject：旧 ACL、能力、地址和 Guest 记录不会继承，旧服务发布得到 `MANAGEMENT_SERVICE_UNAUTHORIZED`。混合快照由 manifest 阻止旧 Node，fresh worker 仍按完整流程运行，这不代表产品能自动检测混用。
 
-前提是可信任且未整体回滚、未分叉的当前治理方。该入口不证明离线节点立即全网撤销、SDK 正式接线或整个目标完成，也不覆盖 Native 生命周期、真实三网络验收和新的 DATA 投递。每个新目录都需要重新签发。
+前提是可信任且未整体回滚、未分叉的当前治理方。该入口不证明离线节点立即全网撤销，也不证明 SDK 已接入正式运行入口；它不覆盖原生网络生命周期、多网络真实环境验证和新的 DATA 投递。每个新目录都需要重新签发。

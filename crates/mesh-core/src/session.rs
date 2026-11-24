@@ -469,7 +469,7 @@ impl Session {
     }
 }
 
-/// E4 carries complete, small IPv4/IPv6 packets, not arbitrary or empty bytes.
+/// DATA carries complete, small IPv4/IPv6 packets, not arbitrary or empty bytes.
 pub fn validate_ip(packet: &[u8]) -> Result<()> {
     match packet.first().map(|b| b >> 4) {
         Some(4) if packet.len() >= 20 => {

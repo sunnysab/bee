@@ -1,4 +1,4 @@
-//! M7-00 local single-path baseline over real loopback sockets.
+//! Local single-path baseline over real loopback sockets.
 //!
 //! This is a protocol model measurement of the real Noise/HopAuth/Session/Path data path. It is
 //! not an underlay measurement, not a TCP single-flow result, and not aggregation evidence.
@@ -151,7 +151,7 @@ pub fn run(ipv6: bool) -> Result<Value> {
     drop(nodes);
 
     Ok(json!({
-        "scenario_id": "m7-baseline-single-path",
+        "scenario_id": "single-path-baseline",
         "status": "passed",
         "public_deployment_allowed": false,
         "scope": "loopback_protocol_model",

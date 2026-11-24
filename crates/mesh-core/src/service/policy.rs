@@ -13,7 +13,7 @@ pub const MAX_KEY_EVENTS: usize = 128;
 pub const MAX_PARENTS: usize = 16;
 pub type Id = [u8; 32];
 
-/// The exact 52-byte M6 PolicyKey, not an IP address or an authentication credential.
+/// The exact 52-byte service PolicyKey, not an IP address or an authentication credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
     pub resource_kind: u8,
@@ -238,7 +238,7 @@ impl State {
             }
         }
     }
-    /// Signature plus currently active M5 membership; a Guest signing identical fields fails here.
+    /// Signature plus currently active member authorization; a Guest signing identical fields fails here.
     pub fn accept(&mut self, r: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         self.tick(wall, now);
         let wall = self.wall;
@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Unresolved);
     }
     #[test]
-    fn later_m5_admission_reclassifies_history_without_clearing_provenance() {
+    fn later_member_admission_reclassifies_history_without_clearing_provenance() {
         let (root, a, mut early_members) = lab();
         early_members
             .apply(ticket(&root, &a[2], 1, false), WALL, 0)

@@ -5,16 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-// `nat_stun`, `nat_peer` and `nat_relay` are binary-only real-network entries: none is a
-// `SCENARIOS` loopback scenario, and the latter two are one role of an externally held group.
-mod dual;
-mod failover;
-mod hidden;
-mod peer;
-mod probe;
 #[cfg(target_os = "linux")]
 mod provision;
-mod relay;
 
 const HELP: &str = "Bee Mesh
 
@@ -35,7 +27,6 @@ Usage:
   mesh-lab member-rejoin <config>
   mesh-lab member-rejoin-issue <config>
   mesh-lab fixture <directory> <count>
-  mesh-lab l3
   mesh-lab [--json] <scenario>
   mesh-lab --help
 
@@ -58,10 +49,8 @@ Members and guests:
 
 Experiments:
   fixture                Create fresh local test identities (2 to 4 nodes)
-  l3                     Run the isolated TUN experiment
   all                    Run all loopback scenarios
   direct relay multihop dualstack rekey failover faults hopauth hop_rekey
-  nat_stun nat_peer nat_relay nat_hidden nat_dual nat_failover
 
 Configuration and operating instructions: docs/operations.md
 ";
@@ -216,7 +205,7 @@ fn main() -> std::process::ExitCode {
         }) {
             Some(()) => std::process::ExitCode::SUCCESS,
             None => {
-                eprintln!("M6_FIXTURE_FAILED");
+                eprintln!("FIXTURE_FAILED");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -228,7 +217,7 @@ fn main() -> std::process::ExitCode {
         return match mesh_lab::service::runtime::run(std::path::Path::new(config)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("M6_MEMBER_FAILED: {error}");
+                eprintln!("MEMBER_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -243,7 +232,7 @@ fn main() -> std::process::ExitCode {
         ) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("M6_MEMBER_NATIVE_FAILED: {error}");
+                eprintln!("MEMBER_NATIVE_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -255,7 +244,7 @@ fn main() -> std::process::ExitCode {
         return match mesh_lab::service::run_guest(std::path::Path::new(config)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("M6_GUEST_FAILED: {error}");
+                eprintln!("GUEST_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -270,7 +259,7 @@ fn main() -> std::process::ExitCode {
         ) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("M6_GUEST_NATIVE_FAILED: {error}");
+                eprintln!("GUEST_NATIVE_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -282,7 +271,7 @@ fn main() -> std::process::ExitCode {
         return match mesh_lab::service::create_guest_key(network, std::path::Path::new(path)) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("M6_GUEST_KEY_FAILED: {error}");
+                eprintln!("GUEST_KEY_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };
@@ -292,51 +281,6 @@ fn main() -> std::process::ExitCode {
         [name] => name.as_str(),
         _ => "help",
     };
-    // Independent mode, branched before the loopback scenario table: it measures four same-socket
-    // STUN observations in one real Node socket and stays out of `all`.
-    #[cfg(target_os = "linux")]
-    if name == "l3" {
-        return match mesh_lab::l3::run() {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("L3_FAILED: {error}");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    if name == "nat_stun" {
-        let probe = probe::run();
-        println!("{}", probe.line());
-        return probe.exit_code();
-    }
-    // One half of the controlled single-NAT pair; the harness owns the other half, the stdin
-    // config and the deadline wrapper.
-    if name == "nat_peer" {
-        let pair = peer::run();
-        println!("{}", pair.line());
-        return std::process::ExitCode::from(pair.exit_code());
-    }
-    // One role of the controlled four-NAT failover cell; never part of the loopback suite.
-    if name == "nat_failover" {
-        let actor = failover::run();
-        println!("{}", actor.line());
-        return std::process::ExitCode::from(actor.exit_code());
-    }
-    if name == "nat_dual" {
-        let actor = dual::run();
-        println!("{}", actor.line());
-        return std::process::ExitCode::from(actor.exit_code());
-    }
-    if name == "nat_hidden" {
-        let cell = hidden::run();
-        println!("{}", cell.line());
-        return std::process::ExitCode::from(cell.exit_code());
-    }
-    if name == "nat_relay" {
-        let cell = relay::run();
-        println!("{}", cell.line());
-        return std::process::ExitCode::from(cell.exit_code());
-    }
     if name != "all" && !SCENARIOS.contains(&name) {
         eprint!("{HELP}");
         return std::process::ExitCode::from(2);
@@ -357,7 +301,6 @@ fn main() -> std::process::ExitCode {
         "commit": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"]),
         "source_dirty": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "status", "--porcelain", "--untracked-files=no"]).map(|status| !status.is_empty()),
         "rustc_version": env!("MESH_RUSTC_VERSION"),
-        "safety_level": "G_S0_INITIAL",
         "controlled_public_relay_test_allowed": mesh_lab::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
         "public_deployment_allowed": mesh_lab::PUBLIC_DEPLOYMENT_ALLOWED,
         "os_kernel": command_output("uname", &["-sr"]),

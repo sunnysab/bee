@@ -175,7 +175,7 @@ impl Node {
             config.legacy_mode,
         ) {
             (Some(true), false, _) | (None, false, Some(LegacyMemberMode::Managed)) => {
-                return Err(Error::Invalid("M8_BINDING_REQUIRED"));
+                return Err(Error::Invalid("MANAGEMENT_BINDING_REQUIRED"));
             }
             (Some(false), true, _)
             | (_, true, Some(LegacyMemberMode::Unmanaged))
@@ -494,7 +494,7 @@ mod tests {
         fn new() -> Self {
             let n = u64::from_be_bytes(mesh_core::random().unwrap());
             let path =
-                std::env::temp_dir().join(format!("bee-m5-enroll-{}-{n:x}", std::process::id()));
+                std::env::temp_dir().join(format!("bee-enroll-{}-{n:x}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -692,7 +692,7 @@ mod tests {
         assert!(nodes[1].neighbor_epoch(a).is_some());
         nodes[0].begin_session(r, WALL, 0).unwrap();
         pump(&mut nodes, 0);
-        // Manual Path here validates the join seam only; it is not the M5 auto-Path Gate.
+        // Manual Path here validates the join seam only; it is not the automatic path validation.
         let path = nodes[0].install(vec![a, r], 30, WALL, 0).unwrap();
         pump(&mut nodes, 0);
         let mut packet = vec![0; 24];
@@ -1291,7 +1291,7 @@ mod tests {
                 }
                 if [restarted_at, restarted_at + 8000, restarted_at + 18_000].contains(&now) {
                     eprintln!(
-                        "M5_HANDSHAKE_COMPONENT held_ready={hold_ready} expired_validation={expire_validation} now={now} survivor_half={} restarted_half={} survivor_cookie={} restarted_cookie={} survivor_busy={} survivor_ready={} restarted_ready={}",
+                        "HANDSHAKE_COMPONENT held_ready={hold_ready} expired_validation={expire_validation} now={now} survivor_half={} restarted_half={} survivor_cookie={} restarted_cookie={} survivor_busy={} survivor_ready={} restarted_ready={}",
                         nodes[0].handshakes.len(),
                         nodes[1].handshakes.len(),
                         nodes[0]
@@ -1323,7 +1323,7 @@ mod tests {
             );
             assert!(nodes[0].stats.cookies_validated > validated_before);
             eprintln!(
-                "M5_HANDSHAKE_RECOVERY held_ready={hold_ready} expired_validation={expire_validation} elapsed_ms={:?}",
+                "HANDSHAKE_RECOVERY held_ready={hold_ready} expired_validation={expire_validation} elapsed_ms={:?}",
                 recovered_at.map(|now| now - restarted_at)
             );
             assert!(
