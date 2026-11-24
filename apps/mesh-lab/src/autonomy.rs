@@ -1192,14 +1192,10 @@ impl Node {
         Ok(())
     }
     fn autonomy_udp_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
-        if self.peer_address_permitted(peer, address) {
-            return true;
-        }
+        let listed = self.peer_address_permitted(peer, address);
         #[cfg(all(target_os = "linux", feature = "connectivity"))]
-        if self.discovered_peer_address_permitted(peer, address) {
-            return true;
-        }
-        false
+        let listed = listed || self.discovered_peer_address_permitted(peer, address);
+        listed
     }
 
     /// Signed hints expire with their record; the pinned bootstrap is configuration and must

@@ -1030,10 +1030,10 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
         ))
         .unwrap();
     lab.pump(2000, 2500);
-    for i in 1..3 {
-        let target = lab.nodes[i].id();
+    for (i, node) in lab.nodes.iter_mut().enumerate().take(3).skip(1) {
+        let target = node.id();
         crate::runtime::handle()
-            .block_on(lab.nodes[i].publish_service_instance(
+            .block_on(node.publish_service_instance(
                 Instance {
                     service,
                     id: [i as u8; 16],

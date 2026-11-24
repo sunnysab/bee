@@ -2073,9 +2073,8 @@ mod tests {
             let mut dropped = false;
             for _ in 0..32 {
                 let mut progress = false;
-                for index in 0..2 {
-                    let Ok((size, source)) = lab.nodes[index].sockets[0].recv_from(&mut bytes)
-                    else {
+                for (index, node) in lab.nodes[..2].iter_mut().enumerate() {
+                    let Ok((size, source)) = node.sockets[0].recv_from(&mut bytes) else {
                         continue;
                     };
                     progress = true;
@@ -2103,7 +2102,7 @@ mod tests {
                         dropped = true;
                         continue;
                     }
-                    if let Err(error) = lab.nodes[index].datagram_at_from(
+                    if let Err(error) = node.datagram_at_from(
                         0,
                         source,
                         &mut bytes[..size],
@@ -2111,7 +2110,7 @@ mod tests {
                         1000,
                         (true, Some(mesh_core::transport::TransportKind::Udp4)),
                     ) {
-                        lab.nodes[index].record_drop(error);
+                        node.record_drop(error);
                     }
                 }
                 if !progress {

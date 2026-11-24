@@ -724,9 +724,8 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     }
     let topology = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
     let addresses = lab.nodes[0].addresses().unwrap();
-    for index in 1..3 {
-        lab.nodes[index]
-            .add_bootstrap(topology.clone(), addresses.clone(), wall, now)
+    for node in &mut lab.nodes[1..3] {
+        node.add_bootstrap(topology.clone(), addresses.clone(), wall, now)
             .unwrap();
     }
     let origin = nodes[0];
