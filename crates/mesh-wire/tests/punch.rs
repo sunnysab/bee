@@ -1,4 +1,4 @@
-use mesh_wire::control::{Candidate, Payload};
+use mesh_wire::control::{Candidate, PUNCH_FINAL_REQUEST, Payload};
 
 fn candidate(id: u32) -> Candidate {
     Candidate {
@@ -38,7 +38,7 @@ fn punch_vector_freezes_the_bounded_unicast_contract() {
     assert!(!payload.needs_ack());
     assert!(payload.path().is_none());
     assert_eq!(payload.encode().unwrap(), expected);
-    for phase in 0..4 {
+    for phase in 0..=PUNCH_FINAL_REQUEST {
         for count in 1..=4 {
             let payload = punch(phase, count);
             let bytes = payload.encode().unwrap();
@@ -62,7 +62,7 @@ fn punch_rejects_invalid_fields_truncation_and_extra_bytes() {
         bad[offset..offset + length].fill(0);
         assert!(Payload::decode(0x15, &bad).is_err());
     }
-    for (offset, value) in [(40, 4), (41, 0), (41, 5), (47, 2)] {
+    for (offset, value) in [(40, PUNCH_FINAL_REQUEST + 1), (41, 0), (41, 5), (47, 2)] {
         let mut bad = good.clone();
         bad[offset] = value;
         assert!(Payload::decode(0x15, &bad).is_err(), "field {offset}");

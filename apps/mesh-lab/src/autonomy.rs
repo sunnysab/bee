@@ -91,6 +91,8 @@ pub(crate) struct State {
     seeds: BTreeMap<NodeId, Vec<SocketAddr>>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
+    first_punched_links: BTreeMap<LinkKey, mesh_core::EpochId>,
+    prefer_first_link: bool,
     observed_hops: BTreeMap<NodeId, mesh_core::EpochId>,
     dial_after: BTreeMap<NodeId, u64>,
     queue: VecDeque<Flood>,
@@ -98,6 +100,8 @@ pub(crate) struct State {
     local_node_gossip: VecDeque<NodeGossipEvent>,
     prefer_repair: bool,
     prefer_node: bool,
+    prefer_own_node: bool,
+    prefer_waiting_punch: bool,
     output: Bucket,
     next_publish: u64,
     next_entropy: u64,
@@ -178,6 +182,8 @@ impl State {
             seeds: BTreeMap::new(),
             boot: mesh_core::random()?,
             links: BTreeMap::new(),
+            first_punched_links: BTreeMap::new(),
+            prefer_first_link: true,
             observed_hops: BTreeMap::new(),
             dial_after: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -185,6 +191,8 @@ impl State {
             local_node_gossip: VecDeque::new(),
             prefer_repair: false,
             prefer_node: true,
+            prefer_own_node: true,
+            prefer_waiting_punch: true,
             output: Bucket::new(32, 32),
             next_publish: 0,
             next_entropy: 0,
@@ -819,6 +827,10 @@ impl Node {
         if let FloodSource::Peer(ingress) = source {
             targets.retain(|peer| *peer != ingress);
         }
+        // A member ignores topology records signed by itself; tickets are different.
+        if let Key::Node(author) | Key::Link(author, ..) = &key {
+            targets.retain(|peer| peer != author);
+        }
         if targets.is_empty() {
             return;
         }
@@ -914,6 +926,8 @@ impl Node {
                 now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)),
             ));
         }
+        // Publisher-side proof only; it changes neither the signed bytes nor the send budget.
+        self.note_offer_anchor(&record, wall, now);
         self.flood(
             record_key(&record),
             bytes,
@@ -927,6 +941,7 @@ impl Node {
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.sync_mapping_publication(now);
         self.sync_punches(now);
+        self.retry_relay_egress(wall, now);
         self.flush_last_probes(wall, now);
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
@@ -1025,6 +1040,8 @@ impl Node {
                 );
             }
         }
+        let own = self.id();
+        let own_node = Key::Node(own);
         let s = &mut self.enrollment.as_mut().expect("present").autonomy;
         let pending_targets = s.queue.iter().map(|f| f.targets.len()).sum();
         let congested = !s.output.can_take(pending_targets, now);
@@ -1033,30 +1050,76 @@ impl Node {
             if s.queue.is_empty() || !s.output.take(1, now) {
                 break;
             }
-            // Keep FIFO without pressure. In the fresh share, give Node announcements
-            // and other changes turns so link refreshes cannot delay candidate discovery.
+            // Keep FIFO without pressure and preserve the repair/fresh and Node/other turns.
+            // Inside the fresh Node share, alternate local and forwarded announcements.
             let index = if congested {
                 s.queue
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, f)| {
-                        let other_fresh_class =
-                            !f.repair && s.prefer_node != matches!(f.key, Key::Node(_));
-                        (f.repair != s.prefer_repair, other_fresh_class)
+                        let node = matches!(f.key, Key::Node(_));
+                        let other_fresh_class = !f.repair && s.prefer_node != node;
+                        let other_node_class =
+                            !f.repair && node && s.prefer_own_node != (f.key == own_node);
+                        (
+                            f.repair != s.prefer_repair,
+                            other_fresh_class,
+                            other_node_class,
+                        )
                     })
                     .map(|(index, _)| index)
                     .expect("nonempty")
             } else {
                 0
             };
-            let f = &mut s.queue[index];
-            s.prefer_repair = !f.repair;
-            if !f.repair {
-                s.prefer_node = !matches!(f.key, Key::Node(_));
+            // Do not overtake another announcement. Within this one record, alternate
+            // the recipient blocking a held Punch with the ordinary pending order.
+            let f = &s.queue[index];
+            let waiting = match f.key {
+                Key::Node(origin)
+                    if origin != own && congested && !f.repair && s.prefer_waiting_punch =>
+                {
+                    s.punch
+                        .waiting_punch_target(f, origin, &self.hop_preferred)
+                        .filter(|&target| target != 0)
+                }
+                _ => None,
             }
-            let peer = f.targets.pop_front().expect("pruned");
+            .map(|target| (target, f.targets[target]));
+            let waiting = waiting
+                .filter(|(_, peer)| self.gossip_peers(now).contains(peer))
+                .map(|(target, _)| target);
+            let repair = self.enrollment.as_ref().expect("present").autonomy.queue[index].repair;
+            let first_link = congested
+                .then(|| self.first_punched_link_slot(index, own, now))
+                .flatten();
+            let (index, target) = first_link.unwrap_or((index, waiting.unwrap_or(0)));
+            let s = &mut self.enrollment.as_mut().expect("present").autonomy;
+            let f = &mut s.queue[index];
+            if !f.repair && matches!(f.key, Key::Link(..)) {
+                s.prefer_first_link = first_link.is_none();
+            }
+            s.prefer_repair = !repair;
+            if !repair {
+                let node = matches!(f.key, Key::Node(_));
+                s.prefer_node = !node;
+                if node {
+                    s.prefer_own_node = f.key != own_node;
+                    if s.prefer_own_node {
+                        s.prefer_waiting_punch = waiting.is_none();
+                    }
+                }
+            }
+            let peer = f.targets.remove(target).expect("queued target");
             let key = f.key.clone();
+            if let Key::Link(author, neighbor, transport) = key
+                && author == own
+                && neighbor == peer
+            {
+                s.first_punched_links.remove(&(peer, transport));
+            }
             let bytes = f.bytes.clone();
+            let deadline = f.deadline;
             if f.targets.is_empty() {
                 s.queue.remove(index);
             }
@@ -1109,6 +1172,7 @@ impl Node {
                     self.record_node_gossip(event);
                 }
                 if stage == "udp_sent" {
+                    self.note_submission(origin, sequence, peer, (wall, now), deadline);
                     self.release_held_punches(origin, sequence, peer, wall, now);
                 }
             }
@@ -1116,6 +1180,43 @@ impl Node {
         }
         Ok(())
     }
+    fn first_punched_link_slot(
+        &self,
+        ordinary: usize,
+        own: NodeId,
+        now: u64,
+    ) -> Option<(usize, usize)> {
+        let s = &self.enrollment.as_ref()?.autonomy;
+        if !s.prefer_first_link
+            || s.first_punched_links.is_empty()
+            || !matches!(s.queue[ordinary].key, Key::Link(..))
+        {
+            return None;
+        }
+        // Borrow only a Link slot, never a Node or authority-ticket turn.
+        let live = self.gossip_peers(now);
+        s.queue.iter().enumerate().find_map(|(index, flood)| {
+            let Key::Link(author, peer, transport) = flood.key else {
+                return None;
+            };
+            if flood.repair || author != own || !live.contains(&peer) {
+                return None;
+            }
+            let epoch = *s.first_punched_links.get(&(peer, transport))?;
+            if self.neighbor_epoch(peer) != Some(epoch) {
+                return None;
+            }
+            let hop = self.hop_keys.get(&(peer, epoch))?;
+            if !Record::decode(&flood.bytes).is_ok_and(|record| {
+                matches!(record.body, Body::Link { up: true, proof, .. } if proof == hop.hash)
+            }) {
+                return None;
+            }
+            let target = flood.targets.iter().position(|&target| target == peer)?;
+            Some((index, target))
+        })
+    }
+
     fn publish_links(&mut self, refresh: bool, wall: u64, now: u64) -> Result<()> {
         let graph = self.mesh_topology(wall, now).expect("enabled");
         let boot = self.enrollment.as_ref().expect("present").autonomy.boot;
@@ -1154,6 +1255,12 @@ impl Node {
             .autonomy
             .links
             .clone();
+        self.enrollment
+            .as_mut()
+            .expect("present")
+            .autonomy
+            .first_punched_links
+            .retain(|link, _| actual.contains_key(link));
         for (key, fact) in &actual {
             if refresh || prior.get(key) != Some(fact) {
                 self.publish_record(
@@ -1169,6 +1276,12 @@ impl Node {
                     wall,
                     now,
                 )?;
+                let state = &mut self.enrollment.as_mut().expect("present").autonomy;
+                if prior.get(key) != Some(fact) && state.punch.contains(&key.0) {
+                    state
+                        .first_punched_links
+                        .insert(*key, self.hop_preferred[&key.0]);
+                }
             }
         }
         for (key, fact) in &prior {
@@ -1221,9 +1334,33 @@ impl Node {
         }
     }
 
+    fn wait_for_native_punch_offer(&self, wall: u64, now: u64) -> bool {
+        let Some(e) = &self.enrollment else {
+            return false;
+        };
+        if !self.require_hop_auth
+            || self.tcp_only
+            || e.autonomy.seeds.is_empty()
+            || !self
+                .native
+                .as_ref()
+                .is_some_and(|permit| permit.core().discovery_peers())
+        {
+            return false;
+        }
+        self.current_local_publication(now).is_none()
+            || e.autonomy.topology.node_record(&self.id(), wall, now).is_none_or(|record| {
+                !matches!(&record.body, Body::Node { endpoints, .. } if endpoints.iter().any(|hint| {
+                    matches!(hint.address, SocketAddr::V4(address)
+                        if hint.transport == TransportKind::Udp4
+                            && mesh_core::native::public_dht_target(address))
+                }))
+            })
+    }
+
     fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
         let mut excluded = BTreeSet::from([self.id()]);
-        let validated: BTreeSet<_> = self
+        let mut validated: BTreeSet<_> = self
             .neighbors
             .iter()
             .flat_map(|(id, n)| {
@@ -1233,6 +1370,34 @@ impl Node {
                     .map(move |((_, address), _)| (*id, address.is_ipv6()))
             })
             .collect();
+        if self.wait_for_native_punch_offer(wall, now) {
+            let state = &self.enrollment.as_ref().expect("enabled").autonomy;
+            // A relay-mediated IPv4 attempt needs a signed public offer. Suppress this family
+            // before Directory charges it, without pausing bootstrap, local LAN pins or IPv6.
+            validated.extend(
+                self.trust
+                    .members
+                    .keys()
+                    .copied()
+                    .filter(|peer| {
+                        *peer != self.id()
+                            && !state.seeds.contains_key(peer)
+                            && self.punch_relay(*peer, now).is_some()
+                            && !state
+                                .directory
+                                .current(peer, now)
+                                .is_some_and(|(_, hints)| {
+                                    hints.iter().any(|hint| {
+                                        matches!(hint.address, SocketAddr::V4(address)
+                                if hint.transport == TransportKind::Udp4
+                                    && !mesh_core::native::public_dht_target(address)
+                                    && self.peer_address_permitted(*peer, hint.address))
+                                    })
+                                })
+                    })
+                    .map(|peer| (peer, false)),
+            );
+        }
         excluded.extend(self.trust.members.keys().copied().filter(|peer| {
             let state = self.enrollment.as_ref().expect("enabled");
             // Relay-only nodes accept endpoint-initiated joins instead of reverse-dialing
@@ -1810,6 +1975,239 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn first_punched_link_uses_one_link_slot_for_its_authenticated_peer() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 5000);
+        let [home, peer, other] = lab.nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let (wall, now) = (WALL + 5, 5000);
+        let ticket = other.enrollment.as_ref().unwrap().own.clone();
+        let (own, peer, other) = (home.id(), peer.id(), other.id());
+        let epoch = home.neighbor_epoch(peer).unwrap();
+        let direct = Key::Link(own, peer, TransportKind::Udp4);
+        let repair = Key::Link(other, own, TransportKind::Udp4);
+        let s = &mut home.enrollment.as_mut().unwrap().autonomy;
+        let records = s.topology.records(wall, now);
+        s.queue.clear();
+        s.next_publish = 20_000;
+        s.next_entropy = 20_000;
+        s.output = Bucket::new(2, 2);
+        assert!(s.output.take(2, now));
+        s.prefer_repair = true;
+        let before = s.sent;
+        for (key, source) in [
+            (&repair, FloodSource::Repair),
+            (&direct, FloodSource::Local),
+        ] {
+            let record = records.iter().find(|r| record_key(r) == *key).unwrap();
+            home.flood(
+                key.clone(),
+                record.encode().unwrap(),
+                record.expires,
+                source,
+                wall,
+                now,
+            );
+        }
+        let state = &mut home.enrollment.as_mut().unwrap().autonomy;
+        state
+            .first_punched_links
+            .insert((peer, TransportKind::Udp4), epoch);
+        home.flood(
+            Key::Ticket(other),
+            ticket.encode().unwrap(),
+            ticket.claims.expires,
+            FloodSource::Repair,
+            wall,
+            now,
+        );
+        assert!(
+            home.first_punched_link_slot(2, own, now).is_none(),
+            "must not borrow a ticket slot"
+        );
+        home.autonomy_tick(wall, 5500).unwrap();
+        let state = &home.enrollment.as_ref().unwrap().autonomy;
+        assert_eq!(state.sent, before + 1);
+        assert!(!state.prefer_first_link && !state.prefer_repair);
+        assert!(state.first_punched_links.is_empty());
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .find(|f| f.key == direct)
+                .unwrap()
+                .targets,
+            [other]
+        );
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .find(|f| f.key == repair)
+                .unwrap()
+                .targets,
+            [peer]
+        );
+    }
+
+    #[test]
+    fn topology_repair_sends_to_neighbors_other_than_the_author() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 5000);
+        let [home, author, recipient] = lab.nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let now = 5000;
+        let wall = WALL + now / 1000;
+        assert_eq!(home.gossip_peers(now).len(), 2);
+        let state = &mut home.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        let records = state.topology.records(wall, now);
+        let own_records = records.iter().filter(|record| record.id() == author.id());
+        for node_record in [true, false] {
+            let record = own_records
+                .clone()
+                .find(|record| matches!(record.body, Body::Node { .. }) == node_record)
+                .expect("the fixture provides both Node and Link records");
+            let key = record_key(record);
+            home.flood(
+                key.clone(),
+                record.encode().unwrap(),
+                record.expires,
+                FloodSource::Repair,
+                wall,
+                now,
+            );
+            let state = &home.enrollment.as_ref().unwrap().autonomy;
+            let flood = state.queue.iter().find(|flood| flood.key == key).unwrap();
+            assert_eq!(flood.targets, [recipient.id()]);
+        }
+    }
+
+    #[test]
+    fn own_node_and_forwarded_nodes_both_get_fresh_announcement_turns() {
+        let mut lab = Lab::new(4);
+        lab.pump(0, 5000);
+        let [home, work, campus, workstation] = lab.nodes.as_mut_slice() else {
+            unreachable!();
+        };
+        let now = 5000;
+        let wall = WALL + now / 1000;
+        let own = home.id();
+        assert_eq!(home.gossip_peers(now).len(), 3);
+        let state = &mut home.enrollment.as_mut().unwrap().autonomy;
+        state.queue.clear();
+        state.next_publish = 10_000;
+        state.next_entropy = 10_000;
+        state.output = Bucket::new(2, 2);
+        assert!(state.output.take(2, now));
+        state.prefer_repair = false;
+        state.prefer_node = true;
+        state.prefer_own_node = true;
+        let before = state.sent;
+        let body = state
+            .topology
+            .node_record(&own, wall, now)
+            .unwrap()
+            .body
+            .clone();
+        let link = state
+            .topology
+            .records(wall, now)
+            .into_iter()
+            .find(|r| r.id() == own && matches!(r.body, Body::Link { .. }))
+            .unwrap();
+        home.flood(
+            record_key(&link),
+            link.encode().unwrap(),
+            link.expires,
+            FloodSource::Local,
+            wall,
+            now,
+        );
+        for peer in [&*work, &*campus, &*workstation] {
+            let ticket = &peer.enrollment.as_ref().unwrap().own;
+            home.flood(
+                Key::Ticket(peer.id()),
+                ticket.encode().unwrap(),
+                ticket.claims.expires,
+                FloodSource::Repair,
+                wall,
+                now,
+            );
+            let prior = home
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_record(&peer.id(), wall, now)
+                .unwrap();
+            let signed = Record::sign(
+                prior.body.clone(),
+                &peer.identity,
+                peer.trust.network,
+                prior.sequence + 1,
+                wall,
+                wall + 30,
+            )
+            .unwrap();
+            home.receive_autonomy(peer.id(), &signed.encode().unwrap(), wall, now)
+                .unwrap();
+        }
+        home.publish_record(body, wall, now).unwrap();
+        let sequence = home.current_local_publication(now).unwrap();
+        let pending_repairs = |node: &Node| {
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .queue
+                .iter()
+                .filter(|flood| flood.repair)
+                .map(|flood| flood.targets.len())
+                .sum::<usize>()
+        };
+        let repairs_before = pending_repairs(home);
+        for tick in (5500..=9000).step_by(500) {
+            let wall = WALL + tick / 1000;
+            home.autonomy_tick(wall, tick).unwrap();
+            for peer in [&mut *work, &mut *campus, &mut *workstation] {
+                peer.poll(wall, tick).unwrap();
+            }
+        }
+        assert_eq!(home.enrollment.as_ref().unwrap().autonomy.sent - before, 8);
+        assert_eq!(repairs_before - pending_repairs(home), 4);
+        let refreshed = home
+            .local_node_gossip_events(Some(sequence))
+            .find(|event| event.stage == "udp_sent")
+            .expect("the forwarded Node backlog consumed every fresh Node turn");
+        assert!(
+            home.node_gossip_events()
+                .any(|event| event.stage == "udp_sent"
+                    && event.origin != own
+                    && event.at_ms > refreshed.at_ms)
+        );
+        let peer = [work, campus, workstation]
+            .into_iter()
+            .find(|peer| peer.id() == refreshed.neighbor)
+            .unwrap();
+        assert_eq!(
+            peer.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_record(&own, WALL + 9, 9000)
+                .map(|record| record.sequence),
+            Some(sequence),
+            "recipient did not apply the signed Home announcement; drops {:?}",
+            peer.stats.drop_reasons,
+        );
+    }
+
+    #[test]
     fn own_announcement_status_distinguishes_a_pending_target_from_a_udp_send() {
         let mut lab = Lab::new(2);
         lab.pump(0, 5000);
@@ -1873,6 +2271,84 @@ pub(crate) mod tests {
         assert_eq!(failed.error, Some("NO_SOCKET_FAMILY"));
         assert_eq!(failed.message_id, None);
         assert_eq!(events.count(), 0);
+    }
+
+    #[test]
+    fn native_dynamic_peer_does_not_consume_an_attempt_before_a_public_offer() {
+        let mut lab = Lab::new(3);
+        lab.pump(0, 5000);
+        let [home, node, remote] = lab.nodes.as_mut_slice() else {
+            unreachable!()
+        };
+        let (wall, now) = (WALL + 5, 5000);
+        let peer = remote.id();
+        let address = "11.0.0.4:49000".parse().unwrap();
+        node.mark_down(peer, wall, now);
+        node.routes.insert(peer, home.id());
+        crate::permit::tests::with_synthetic_native_spec(
+            node,
+            &[home.identity.public(), remote.identity.public()],
+            |spec| {
+                spec.discovery_peers = true;
+            },
+            |node| {
+                let permit = node.native.as_ref().unwrap().core().clone();
+                let e = node.enrollment.as_mut().unwrap();
+                e.autonomy.directory = Directory::new_native(permit).unwrap();
+                e.autonomy
+                    .directory
+                    .update(
+                        HintUpdate {
+                            peer,
+                            sequence: 2,
+                            expires: wall + 30,
+                            hints: vec![EndpointHint {
+                                address,
+                                priority: 0,
+                                transport: TransportKind::Udp4,
+                            }],
+                        },
+                        &e.members,
+                        wall,
+                        now,
+                    )
+                    .unwrap();
+                let signed = node.signer.remaining();
+                node.discover_peers(wall, now).unwrap();
+                assert_eq!(
+                    node.signer.remaining(),
+                    signed,
+                    "no request signed before a viable offer"
+                );
+                let own = node.id();
+                let e = node.enrollment.as_mut().unwrap();
+                assert_eq!(
+                    e.autonomy.directory.next_attempt(now),
+                    Some((peer, address)),
+                    "the first attempt is still available"
+                );
+                let mut body = e
+                    .autonomy
+                    .topology
+                    .node_record(&own, wall, now)
+                    .unwrap()
+                    .body
+                    .clone();
+                let Body::Node {
+                    ref mut endpoints, ..
+                } = body
+                else {
+                    unreachable!()
+                };
+                endpoints.push(EndpointHint {
+                    address: "11.0.0.5:49000".parse().unwrap(),
+                    priority: 0,
+                    transport: TransportKind::Udp4,
+                });
+                node.publish_record(body, wall, now).unwrap();
+                assert!(!node.wait_for_native_punch_offer(wall, now));
+            },
+        );
     }
 
     #[test]

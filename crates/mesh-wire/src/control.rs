@@ -9,6 +9,8 @@
 pub const TCP_PAYLOAD_MAX: usize = 65_324;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
+/// A relayed Punch request that commits the sender's last already charged repeat probe.
+pub const PUNCH_FINAL_REQUEST: u8 = 4;
 pub const MAX_EXTENSIONS: usize = 32;
 pub const MAX_EXTENSION_BYTES: usize = 1024;
 /// Required PATH_READY request correlation, 16 bytes, non-zero.
@@ -915,7 +917,7 @@ impl Payload {
                     || *generation == 0
                     || *announcement == 0
                     || *expires == 0
-                    || *phase > 3
+                    || *phase > PUNCH_FINAL_REQUEST
                     || !(1..=4).contains(&entries.len())
                 {
                     return Err(invalid("punch fields"));

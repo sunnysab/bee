@@ -901,6 +901,325 @@ fn staggered_bootstrap_leaves_confirm_bilateral_links_at_native_gossip_rate() {
 }
 
 #[test]
+fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
+    let mut identities =
+        std::array::from_fn(|_| mesh_core::identity::Identity::generate().unwrap());
+    identities.sort_unstable_by_key(|id| mesh_core::identity::node_id(&id.public()));
+    let [home, work, campus, workstation] = identities;
+    let lab = Lab::with_identities_and_bindings(
+        [home, work, campus, workstation],
+        true,
+        crate::Limits::default(),
+        |_| vec!["127.0.0.1:0".parse().unwrap()],
+    );
+    // Round the first observed outgoing control times of round 14 to fixture ticks.
+    let mut sites = Sites::<3>::with_lab(lab, [33_650, 35_400, 27_700]);
+    for node in &mut sites.lab.nodes {
+        node.enrollment.as_mut().unwrap().autonomy.output = super::Bucket::new(2, 2);
+    }
+    let discovery_start = 34_200;
+    let deadline = discovery_start + 20_000;
+    let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
+    for now in (0..=deadline).step_by(25) {
+        sites.pump(now, now);
+        // Mirror the native runtime's member intents without setting a route or READY.
+        for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
+            if index != 0 && now < sites.starts_at[index - 1] {
+                continue;
+            }
+            for &peer in &ids {
+                if node
+                    .trust
+                    .members
+                    .get(&peer)
+                    .is_some_and(|member| member.data)
+                    && peer != node.id()
+                    && !node.mesh_target_registered(peer)
+                {
+                    node.connect_mesh(peer).unwrap();
+                }
+            }
+        }
+    }
+
+    let home = &sites.lab.nodes[0];
+    let campus = &sites.lab.nodes[2];
+    assert!(home.neighbor_epoch(campus.id()).is_some());
+    assert_eq!(
+        home.neighbor_epoch(campus.id()),
+        campus.neighbor_epoch(home.id())
+    );
+    let home_paths = home.mesh_path_views(deadline);
+    let campus_paths = campus.mesh_path_views(deadline);
+    assert!(
+        home_paths.iter().any(|forward| {
+            forward.peer == campus.id()
+                && forward.next_hop == campus.id()
+                && campus_paths.iter().any(|reverse| {
+                    reverse.peer == home.id()
+                        && reverse.next_hop == home.id()
+                        && forward.epoch == reverse.epoch
+                })
+        }),
+        "no same-epoch bilateral direct path by {deadline}: Home {home_paths:?}, campus {campus_paths:?}; Home announcement pending {:?}",
+        home.local_node_gossip_pending().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
+    use mesh_core::{control::Payload, topology::Record};
+    use mesh_wire::{control::PUNCH_FINAL_REQUEST, envelope::SignedFrame};
+
+    for drop_final_request in [false, true] {
+        let open_at = [6000, 6800];
+        let mut ids: [_; 3] =
+            std::array::from_fn(|_| mesh_core::identity::Identity::generate().unwrap());
+        ids.sort_unstable_by_key(|identity| mesh_core::identity::node_id(&identity.public()));
+        let lab = Lab::with_identities_and_bindings(ids, true, crate::Limits::default(), |_| {
+            vec!["127.0.0.1:0".parse().unwrap()]
+        });
+        let mut sites = Sites::<2>::with_lab(lab, [0, 250]);
+        sites.direct = true;
+        sites.drop_first = [[false; 2]; 2];
+        sites.outbound_window_ms = 300;
+        let mut home = sites.lab.nodes[0].addresses().unwrap()[0];
+        home.set_ip(Ipv4Addr::LOCALHOST.into());
+        let internal = sites.internal;
+        let peers = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
+        let external = sites
+            .gateways
+            .each_ref()
+            .map(|sock| sock.local_addr().unwrap());
+        let mut held = [None, None];
+        let mut probes = [Vec::new(), Vec::new()];
+        let mut requests = [Vec::new(), Vec::new()];
+        let mut first_both_ready = [None, None];
+        sites.lab.nodes[1].connect_mesh(peers[1]).unwrap();
+        sites.lab.nodes[2].connect_mesh(peers[0]).unwrap();
+        for now in (0..=20_000).step_by(25) {
+            for idx in 0..2 {
+                if open_at[idx] == now {
+                    let bytes: Vec<u8> = held[idx].take().expect("hold real signed Node from Home");
+                    sites.gateways[idx].send_to(&bytes, internal[idx]).unwrap();
+                }
+            }
+            for _ in 0..8 {
+                sites.translate_with(now, |gateway, source, raw| {
+                    let Ok(frame) = SignedFrame::decode(raw, 2048) else {
+                        return true;
+                    };
+                    let Ok(payload) = Payload::decode(frame.header.message_type, frame.payload)
+                    else {
+                        return true;
+                    };
+                    if let Payload::Autonomy { record } = &payload
+                        && source == home
+                        && now < open_at[gateway]
+                        && let Ok(record) = Record::decode(record)
+                        && record.id() == peers[1 - gateway]
+                        && matches!(&record.body, Body::Node { endpoints, .. }
+                            if endpoints.iter().any(|hint| hint.address == external[1-gateway]))
+                    {
+                        held[gateway] = Some(raw.to_vec());
+                        return false;
+                    }
+                    if let Payload::Punch { phase, .. } = payload {
+                        if matches!(phase, 0 | PUNCH_FINAL_REQUEST) && source == internal[gateway] {
+                            requests[gateway].push((now, phase));
+                        }
+                        if phase == PUNCH_FINAL_REQUEST && source == home && drop_final_request {
+                            return false;
+                        }
+                        if phase == 2 && source == internal[1 - gateway] {
+                            probes[1 - gateway].push(now);
+                        }
+                    }
+                    true
+                });
+                for (idx, node) in sites.lab.nodes.iter_mut().enumerate() {
+                    if idx != 0 && now < sites.starts_at[idx - 1] {
+                        continue;
+                    }
+                    node.poll(WALL + now / 1000, now).unwrap();
+                    if idx != 0 && node.diagnostic_punch_ready(peers[2 - idx]) {
+                        first_both_ready[idx - 1].get_or_insert(now);
+                    }
+                }
+            }
+        }
+        let a = sites.lab.nodes[1].mesh_path_views(20_000);
+        let b = sites.lab.nodes[2].mesh_path_views(20_000);
+        let direct = a.iter().any(|x| {
+            x.peer == peers[1]
+                && x.next_hop == peers[1]
+                && b.iter()
+                    .any(|y| y.peer == peers[0] && y.next_hop == peers[0] && x.epoch == y.epoch)
+        });
+        assert!(first_both_ready.into_iter().flatten().count() == 2);
+        for (direct_probes, control) in probes.iter().zip(&requests) {
+            assert_eq!(direct_probes.len(), 3);
+            assert_eq!(control.len(), 3);
+            assert_eq!(control[2].1, PUNCH_FINAL_REQUEST);
+        }
+        assert_eq!(direct, !drop_final_request);
+        if drop_final_request {
+            for (direct_probes, control) in probes.iter().zip(&requests) {
+                assert_eq!(direct_probes[2] - control[2].0, 2000);
+            }
+        } else {
+            assert!(probes[0][2].abs_diff(probes[1][2]) <= 25);
+        }
+    }
+}
+
+#[test]
+fn staggered_four_members_complete_direct_echoes_within_the_native_gossip_budget() {
+    // Replay round 22's startup order and phase offsets, not its unknown underlay filtering.
+    let mut identities =
+        std::array::from_fn(|_| mesh_core::identity::Identity::generate().unwrap());
+    identities.sort_unstable_by_key(|id| mesh_core::identity::node_id(&id.public()));
+    let [home, workstation, work, campus] = identities;
+    let lab = Lab::with_identities_and_bindings(
+        [home, work, campus, workstation],
+        true,
+        crate::Limits::default(),
+        |_| vec!["127.0.0.1:0".parse().unwrap()],
+    );
+    let mut sites = Sites::<3>::with_lab(lab, [9_925, 12_525, 4_900]);
+    let deadline = 10_950 + 20_000;
+    sites.direct = true;
+    sites.outbound_window_ms = 30_000;
+    sites.outbound_until = [[deadline + 1; 3]; 3];
+    sites.drop_first = [[false; 3]; 3];
+    for node in &mut sites.lab.nodes {
+        node.enrollment.as_mut().unwrap().autonomy.output = super::Bucket::new(2, 2);
+    }
+    let ids: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
+    for now in (0..=deadline).step_by(25) {
+        sites.pump(now, now);
+        for (index, node) in sites.lab.nodes.iter_mut().enumerate() {
+            if index != 0 && now < sites.starts_at[index - 1] {
+                continue;
+            }
+            for &peer in &ids {
+                if peer != node.id()
+                    && node
+                        .trust
+                        .members
+                        .get(&peer)
+                        .is_some_and(|member| member.data)
+                    && !node.mesh_target_registered(peer)
+                {
+                    node.connect_mesh(peer).unwrap();
+                }
+            }
+        }
+    }
+    let views: Vec<_> = sites
+        .lab
+        .nodes
+        .iter()
+        .map(|node| node.mesh_path_views(deadline))
+        .collect();
+    for a in 0..4 {
+        for b in a + 1..4 {
+            assert!(
+                views[a].iter().any(|x| x.peer == ids[b]
+                    && x.next_hop == ids[b]
+                    && views[b]
+                        .iter()
+                        .any(|y| y.peer == ids[a] && y.next_hop == ids[a] && x.epoch == y.epoch)),
+                "{a} and {b} must have bilateral same-epoch direct paths in twenty seconds"
+            );
+        }
+    }
+    assert_eq!(sites.rejected, 0);
+    check_local_exact_echoes(&mut sites, deadline);
+}
+
+fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
+    // Same four directed waves as the real executor. The 512-byte body is checked
+    // both when received and when returned; no new paths are injected for the echoes.
+    let waves = [
+        [(1, 2), (2, 3), (3, 1)],
+        [(0, 1), (1, 3), (3, 0)],
+        [(0, 2), (2, 1), (1, 0)],
+        [(0, 3), (3, 2), (2, 0)],
+    ];
+    let send = |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64| {
+        let peer = sites.lab.nodes[to].id();
+        let node = &mut sites.lab.nodes[from];
+        let selected = node.send_mesh(peer, FLOW, packet, 8, now).unwrap();
+        let view = node
+            .mesh_path_views(now)
+            .into_iter()
+            .find(|view| view.path == selected.path)
+            .unwrap();
+        assert_eq!(
+            (view.peer, view.next_hop, view.kind),
+            (peer, peer, mesh_core::transport::TransportKind::Udp4)
+        );
+    };
+    let mut exchanges = 0;
+    let mut now = deadline;
+    for (wave, legs) in waves.into_iter().enumerate() {
+        for round in 0..4 {
+            let frames = legs.map(|(from, to)| {
+                crate::experiment::ipv4(&[(wave * 64 + round * 16 + from * 4 + to) as u8; 512])
+            });
+            let before = sites
+                .lab
+                .nodes
+                .iter()
+                .map(|n| n.stats.wire_sent_data)
+                .collect::<Vec<_>>();
+            for ((from, to), frame) in legs.into_iter().zip(&frames) {
+                send(sites, from, to, frame, now);
+            }
+            sites.pump(now, now + 25);
+            for ((from, to), frame) in legs.into_iter().zip(&frames) {
+                let sender = sites.lab.nodes[from].id();
+                let node = &mut sites.lab.nodes[to];
+                let packet = node.receive_ip().expect("direct request");
+                assert_eq!(
+                    (packet.peer, packet.ingress, &packet.packet),
+                    (sender, sender, frame)
+                );
+                assert!(node.receive_ip().is_none());
+                send(sites, to, from, &packet.packet, now + 25);
+            }
+            sites.pump(now + 25, now + 50);
+            for ((from, to), frame) in legs.into_iter().zip(&frames) {
+                let responder = sites.lab.nodes[to].id();
+                let node = &mut sites.lab.nodes[from];
+                let packet = node.receive_ip().expect("direct echo");
+                assert_eq!(
+                    (packet.peer, packet.ingress, &packet.packet),
+                    (responder, responder, frame)
+                );
+                assert!(node.receive_ip().is_none());
+                exchanges += 1;
+            }
+            for (index, node) in sites.lab.nodes.iter().enumerate() {
+                let sends = if legs.iter().any(|&(from, _)| from == index) {
+                    2
+                } else {
+                    0
+                };
+                assert_eq!(
+                    node.stats.wire_sent_data - before[index],
+                    sends,
+                    "no transit DATA"
+                );
+            }
+            now += 75;
+        }
+    }
+    assert_eq!(exchanges, 48);
+}
+
+#[test]
 fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
     let mut identities =
         std::array::from_fn(|_| mesh_core::identity::Identity::generate().unwrap());
