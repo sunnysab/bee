@@ -6,6 +6,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+mod inspect;
+#[cfg(target_os = "linux")]
 mod onboarding;
 #[cfg(target_os = "linux")]
 mod provision;
@@ -58,6 +60,16 @@ const COMMANDS: &[CommandHelp] = &[
         "control",
         "mesh-lab control <socket> <command-json>",
         "Submit one command to a local member daemon; exit 0 delivered, 3 rejected, 4 unknown",
+    ),
+    (
+        "show",
+        "mesh-lab show [--socket <path>]",
+        "Print a WireGuard-style view of local peers, routes and path traffic",
+    ),
+    (
+        "stats",
+        "mesh-lab stats [--json] [--socket <path>]",
+        "Print process-lifetime counters; --json emits one bee.stats.v1 document",
     ),
     (
         "guest",
@@ -380,6 +392,69 @@ fn main() -> std::process::ExitCode {
                     std::process::ExitCode::from(4)
                 } else {
                     std::process::ExitCode::FAILURE
+                }
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "show" | "stats"))
+    {
+        use std::path::{Path, PathBuf};
+        // `--json` 紧跟子命令，与顶层只接受 loopback 场景的 `--json` 前缀无关。
+        let mut socket = PathBuf::from("/run/bee/member.sock");
+        let mut command = None;
+        let mut json = false;
+        let mut seen_socket = false;
+        let mut bad = false;
+        let mut index = 0;
+        while index < args.len() && !bad {
+            let arg = args[index].as_str();
+            index += 1;
+            match arg {
+                "show" | "stats" if command.is_none() => command = Some(arg),
+                "--json" if command == Some("stats") && !json => json = true,
+                "--socket" if !seen_socket => match args.get(index) {
+                    Some(path) => {
+                        seen_socket = true;
+                        socket = PathBuf::from(path);
+                        index += 1;
+                    }
+                    None => bad = true,
+                },
+                _ => bad = true,
+            }
+        }
+        let Some(command) = command.filter(|_| !bad) else {
+            eprintln!("SHOW_STATS_BAD_ARGUMENTS");
+            return std::process::ExitCode::from(2);
+        };
+        let mut stdout = std::io::stdout().lock();
+        let result = if command == "stats" {
+            inspect::stats(Path::new(&socket), json, &mut stdout)
+        } else {
+            inspect::show(Path::new(&socket), &mut stdout)
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                let prefix = if command == "stats" {
+                    "STATS_FAILED"
+                } else {
+                    "SHOW_FAILED"
+                };
+                eprintln!("{prefix}: {error}");
+                match error {
+                    // 明确拒绝：命令没有提交，也不应该重放。
+                    mesh_core::Error::Invalid(
+                        "SHOW_CONTROL_REJECTED" | "STATS_CONTROL_REJECTED",
+                    ) => std::process::ExitCode::from(3),
+                    // 已提交但没拿到结果。
+                    mesh_core::Error::Invalid("CONTROL_RESULT_UNKNOWN") => {
+                        std::process::ExitCode::from(4)
+                    }
+                    _ => std::process::ExitCode::FAILURE,
                 }
             }
         };
