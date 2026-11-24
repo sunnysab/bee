@@ -8,52 +8,206 @@ use std::{
 #[cfg(target_os = "linux")]
 mod provision;
 
-const HELP: &str = "Bee Mesh
+/// 命令名、用法和一句话说明；顶层帮助和子命令帮助只共用这一份。
+type CommandHelp = (&'static str, &'static str, &'static str);
 
-Usage:
-  mesh-lab member <config>
-  mesh-lab member-native <config> <permit>
-  mesh-lab member-daemon <config>
-  mesh-lab member-daemon-native <config> <permit>
-  mesh-lab member-host <host-config>
-  mesh-lab member-host-native <host-config> <permit>
-  mesh-lab control <socket> <command-json>
-  mesh-lab guest <config>
-  mesh-lab guest-native <config> <permit>
-  mesh-lab guest-key <network-id> <path>
-  mesh-lab identity-create <path>
-  mesh-lab identity-show <path>
-  mesh-lab ticket-issue <config>
-  mesh-lab member-rejoin <config>
-  mesh-lab member-rejoin-issue <config>
-  mesh-lab fixture <directory> <count>
-  mesh-lab [--json] <scenario>
-  mesh-lab --help
+const COMMANDS: &[CommandHelp] = &[
+    (
+        "member",
+        "mesh-lab member <config>",
+        "Run a member with the supplied configuration",
+    ),
+    (
+        "member-native",
+        "mesh-lab member-native <config> <permit>",
+        "Run a member with an explicit host permit",
+    ),
+    (
+        "member-daemon",
+        "mesh-lab member-daemon <config>",
+        "Run until a local stop command or SIGINT/SIGTERM",
+    ),
+    (
+        "member-daemon-native",
+        "mesh-lab member-daemon-native <config> <permit>",
+        "Run until stopped or the explicit host permit retires",
+    ),
+    (
+        "member-host",
+        "mesh-lab member-host <host-config>",
+        "Run with an administrator-owned host TUN policy; needs root",
+    ),
+    (
+        "member-host-native",
+        "mesh-lab member-host-native <host-config> <permit>",
+        "Run a host member with an explicit native permit; needs root",
+    ),
+    (
+        "control",
+        "mesh-lab control <socket> <command-json>",
+        "Submit one command to a local member daemon; exit 0 delivered, 3 rejected, 4 unknown",
+    ),
+    (
+        "guest",
+        "mesh-lab guest <config>",
+        "Run a guest with the supplied configuration",
+    ),
+    (
+        "guest-native",
+        "mesh-lab guest-native <config> <permit>",
+        "Run a guest with an explicit host permit",
+    ),
+    (
+        "guest-key",
+        "mesh-lab guest-key <network-id> <path>",
+        "Create a new guest identity for a network",
+    ),
+    (
+        "identity-create",
+        "mesh-lab identity-create <path>",
+        "Create a local identity without sharing its private key",
+    ),
+    (
+        "identity-show",
+        "mesh-lab identity-show <path>",
+        "Show an identity's public key and identifiers",
+    ),
+    (
+        "ticket-issue",
+        "mesh-lab ticket-issue <config>",
+        "Issue a membership ticket for a device's public key",
+    ),
+    (
+        "member-rejoin",
+        "mesh-lab member-rejoin <config>",
+        "Request a fresh identity for a managed member",
+    ),
+    (
+        "member-rejoin-issue",
+        "mesh-lab member-rejoin-issue <config>",
+        "Authorize a managed member's rejoin request",
+    ),
+    (
+        "fixture",
+        "mesh-lab fixture <directory> <count>",
+        "Create fresh local test identities (2 to 4 nodes)",
+    ),
+    ("all", "mesh-lab [--json] all", "Run all loopback scenarios"),
+];
 
-Members and guests:
-  member                 Run a member with the supplied configuration
-  member-native          Run a member with an explicit host permit
-  member-daemon          Run until a local stop command or SIGINT/SIGTERM
-  member-daemon-native   Run until stopped or the explicit host permit retires
-  member-host            Run with an explicit administrator-owned host TUN policy
-  member-host-native     Run a host member with an explicit native permit
-  control                Submit one command to a local member daemon
-  guest                  Run a guest with the supplied configuration
-  guest-native           Run a guest with an explicit host permit
-  guest-key              Create a new guest identity for a network
-  identity-create        Create a local identity without sharing its private key
-  identity-show          Show an identity's public key and identifiers
-  ticket-issue           Issue a membership ticket for a device's public key
-  member-rejoin          Request a fresh identity for a managed member
-  member-rejoin-issue    Authorize a managed member's rejoin request
-
-Experiments:
-  fixture                Create fresh local test identities (2 to 4 nodes)
-  all                    Run all loopback scenarios
-  direct relay multihop dualstack rekey failover faults hopauth hop_rekey
-
-Configuration and operating instructions: docs/operations.md
+const GLOBAL_OPTIONS: &str = "Options:
+  --json                 Print machine-readable experiment evidence
+  -h, --help             Show help for this command or subcommand
+  --version              Show build version and source identity
 ";
+
+/// 顶层帮助由 `COMMANDS` 和 `SCENARIOS` 生成，不另维护一份命令清单。
+fn help_text() -> String {
+    let mut text = String::from("Bee Mesh\n\nUsage:\n");
+    for (_, usage, _) in COMMANDS {
+        text.push_str("  ");
+        text.push_str(usage);
+        text.push('\n');
+    }
+    text.push_str("  mesh-lab [--json] <scenario>\n");
+    text.push_str("  mesh-lab --help\n  mesh-lab --version\n\nCommands:\n");
+    for (name, _, summary) in COMMANDS {
+        text.push_str(&format!("  {name:<22}{summary}\n"));
+    }
+    text.push_str(&format!("\n{GLOBAL_OPTIONS}\nScenarios:\n"));
+    for scenario in SCENARIOS {
+        text.push_str(&format!("  {scenario}\n"));
+    }
+    text.push_str("\nConfiguration and operating instructions: docs/operations.md\n");
+    text
+}
+
+/// 只依赖参数本身的提前退出请求：不读配置、不查 root、不建 socket。
+enum Early {
+    Version,
+    Help(String),
+    UnknownHelp,
+}
+
+/// `-h`/`--help` 出现在任意位置都算请求帮助，`--json` 前缀不影响判定。
+/// 未知名字带帮助时仍按未知参数失败。
+fn early_request(args: &[String]) -> Option<Early> {
+    // 内部子进程的参数由父进程控制，不参与面向用户的帮助判定。
+    if args.first().is_some_and(|arg| arg == "__member-host-child") {
+        return None;
+    }
+    let tokens: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|token| *token != "--json")
+        .collect();
+    let wants_help = tokens.iter().any(|token| matches!(*token, "-h" | "--help"));
+    let subject = tokens
+        .iter()
+        .copied()
+        .find(|token| !matches!(*token, "-h" | "--help"));
+    if wants_help {
+        return Some(match subject {
+            None => Early::Help(help_text()),
+            Some(name) => command_help(name).map_or(Early::UnknownHelp, Early::Help),
+        });
+    }
+    match (subject, tokens.len()) {
+        (Some("--version"), 1) => Some(Early::Version),
+        (Some("help"), 1) => Some(Early::Help(help_text())),
+        _ => None,
+    }
+}
+
+/// 子命令帮助从同一张 `COMMANDS` 表生成；场景帮助复用 `SCENARIOS`。
+fn command_help(name: &str) -> Option<String> {
+    if let Some((_, usage, summary)) = COMMANDS.iter().find(|(known, _, _)| *known == name) {
+        return Some(format!(
+            "Bee Mesh\n\nUsage:\n  {usage}\n\n{summary}.\n\n{GLOBAL_OPTIONS}"
+        ));
+    }
+    SCENARIOS.contains(&name).then(|| {
+        format!(
+            "Bee Mesh\n\nUsage:\n  mesh-lab [--json] {name}\n\nRun the {name} loopback scenario.\n\n{GLOBAL_OPTIONS}"
+        )
+    })
+}
+
+/// 编译期记录的提交号；没有可识别 Git 来源时为空。
+fn build_commit() -> Option<&'static str> {
+    let commit = env!("MESH_GIT_COMMIT");
+    (!commit.is_empty()).then_some(commit)
+}
+
+/// 编译期记录的 tracked 改动状态；来源不明时为 `None`，不假装干净。
+fn build_dirty() -> Option<bool> {
+    match env!("MESH_GIT_DIRTY") {
+        "dirty" => Some(true),
+        "clean" => Some(false),
+        _ => None,
+    }
+}
+
+/// 版本行只拼编译期常量，运行目录和本机是否有 git 都不影响结果。
+fn version_line() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let rustc = env!("MESH_RUSTC_VERSION");
+    match build_commit() {
+        Some(commit) => {
+            // 只报告有没有 tracked 改动；来源不明时写明 unknown，不假定干净。
+            let state = match build_dirty() {
+                Some(true) => ", dirty",
+                Some(false) => "",
+                None => ", dirty unknown",
+            };
+            format!(
+                "mesh-lab {version} (commit {}{state}; {rustc})",
+                &commit[..commit.len().min(12)]
+            )
+        }
+        None => format!("mesh-lab {version} (no build-time git source; {rustc})"),
+    }
+}
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -68,9 +222,21 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
-    if matches!(args.as_slice(), [arg] if matches!(arg.as_str(), "--help" | "-h" | "help")) {
-        print!("{HELP}");
-        return std::process::ExitCode::SUCCESS;
+    // 帮助与版本先于读取配置、检查 root、建 socket 和输出实验结果。
+    match early_request(&args) {
+        Some(Early::Version) => {
+            println!("{}", version_line());
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some(Early::Help(help)) => {
+            print!("{help}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some(Early::UnknownHelp) => {
+            eprint!("{}", help_text());
+            return std::process::ExitCode::from(2);
+        }
+        None => {}
     }
     #[cfg(target_os = "linux")]
     if matches!(
@@ -289,10 +455,14 @@ fn main() -> std::process::ExitCode {
     let name = match args.as_slice() {
         [] => "all",
         [name] => name.as_str(),
-        _ => "help",
+        // 多余参数维持原来的失败行为：打印帮助并按未知参数退出。
+        _ => {
+            eprint!("{}", help_text());
+            return std::process::ExitCode::from(2);
+        }
     };
     if name != "all" && !SCENARIOS.contains(&name) {
-        eprint!("{HELP}");
+        eprint!("{}", help_text());
         return std::process::ExitCode::from(2);
     }
     let scenarios: Vec<_> = if name == "all" {
@@ -308,8 +478,10 @@ fn main() -> std::process::ExitCode {
         "run_id": run_id,
         "timestamp_utc": timestamp.as_secs(),
         "timestamp_format": "unix_seconds_utc",
-        "commit": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"]),
-        "source_dirty": command_output("git", &["-C", env!("CARGO_MANIFEST_DIR"), "status", "--porcelain", "--untracked-files=no"]).map(|status| !status.is_empty()),
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": build_commit(),
+        // 与 `--version` 共用构建期快照，运行时不再调用 git。
+        "source_dirty": build_dirty(),
         "rustc_version": env!("MESH_RUSTC_VERSION"),
         "controlled_public_relay_test_allowed": mesh_lab::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
         "public_deployment_allowed": mesh_lab::PUBLIC_DEPLOYMENT_ALLOWED,
