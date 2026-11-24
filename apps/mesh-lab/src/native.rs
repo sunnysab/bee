@@ -365,8 +365,11 @@ pub(crate) fn send_udp(
         }
         None => permit.core().check_endpoint(Protocol::Udp, remote)?,
     }
-    permit.core().charge_bytes(bytes.len())?;
-    charge_control(permit, bytes)?;
+    if classify(bytes) == FrameKind::Data {
+        permit.core().charge_bytes(bytes.len())?;
+    } else {
+        permit.core().charge_datagram(bytes.len())?;
+    }
     #[cfg(test)]
     if let Some(result) = socket_test::send(socket, bytes) {
         return result;
@@ -493,6 +496,37 @@ pub(crate) mod socket_test {
             self.io = Io::default();
         }
     }
+    #[test]
+    fn udp_control_rejected_before_send_keeps_the_byte_credit() {
+        use std::os::fd::AsRawFd;
+
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let public = lab.nodes[1].identity.public();
+        let peer = lab.nodes[1].id();
+        crate::permit::tests::with_synthetic_native(&mut lab.nodes[0], &[public], |node| {
+            let socket = &node.sockets[0];
+            let permit = node.native.as_ref().unwrap();
+            let local = "192.0.2.1:49001".parse().unwrap();
+            let remote = "192.0.2.3:49000".parse().unwrap();
+            socket_test::with(
+                vec![socket_test::identity(socket.as_raw_fd())],
+                local,
+                |spy| {
+                    permit.core().charge_control(2).unwrap();
+                    assert!(matches!(
+                        send_udp(permit, socket, Some(peer), remote, &[0; 512]),
+                        Err(Error::Invalid("NATIVE_RATE_LIMIT"))
+                    ));
+                    assert_eq!(spy.borrow().io.sendto, 0);
+                    permit
+                        .core()
+                        .charge_bytes(1024)
+                        .expect("a rejected control frame spends no bytes");
+                },
+            );
+        });
+    }
+
     #[test]
     fn repeated_injection_preserves_fault_phase_io_and_consumption() {
         with(Vec::new(), "192.0.2.1:49001".parse().unwrap(), |state| {
