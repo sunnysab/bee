@@ -321,3 +321,118 @@ fn a_failed_apply_changes_neither_the_state_nor_the_version() {
     assert_eq!(routes.version(), None);
     assert!(routes.addresses.is_empty() && routes.routes.is_empty());
 }
+
+/// A version bump that drops two of four routes must withdraw exactly those two: the shared routes
+/// stay installed, the addresses are untouched, and the completed version advances to 2.
+#[test]
+#[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
+fn actual_owned_partial_route_withdrawal_keeps_the_other() {
+    assert_eq!(std::env::var("MESH_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
+    let pid = std::env::var("MESH_OWNED_ROUTES_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let inode = std::env::var("MESH_OWNED_ROUTES_INODE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "m8test0").unwrap();
+    let mut routes = Routes::new(pid, inode, "m8test0").unwrap();
+    let inspect = || {
+        in_owned_namespace(pid, inode, move || {
+            let mut values = Vec::new();
+            for args in [
+                vec!["-j", "address", "show", "dev", "m8test0"],
+                vec!["-j", "-4", "route", "show", "dev", "m8test0"],
+                vec!["-j", "-6", "route", "show", "dev", "m8test0"],
+            ] {
+                let output = Command::new("timeout")
+                    .arg("5s")
+                    .arg("ip")
+                    .args(args)
+                    .output()?;
+                if !output.status.success() {
+                    return Err(Error::Invalid("MANAGEMENT_KERNEL_INSPECTION_FAILED"));
+                }
+                values.push(
+                    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                        .map_err(|_| Error::Invalid("MANAGEMENT_KERNEL_JSON"))?,
+                );
+            }
+            Ok(values)
+        })
+        .unwrap()
+    };
+    let locals = |view: &[serde_json::Value]| {
+        view[0][0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|address| address["local"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let destinations = |view: &[serde_json::Value], index: usize| {
+        view[index]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|route| route["dst"].as_str())
+            .map(|dst| dst.split('/').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    routes
+        .apply(&desired(
+            1,
+            &["10.81.0.11", "fd81::11"],
+            &["10.81.0.12", "10.81.0.13", "fd81::12", "fd81::13"],
+        ))
+        .unwrap();
+    let first = inspect();
+    println!("PARTIAL_FIRST:{}", serde_json::json!(first));
+    assert_eq!(routes.version(), Some(1));
+    for dst in ["10.81.0.12", "10.81.0.13"] {
+        assert!(destinations(&first, 1).iter().any(|it| it == dst), "{dst}");
+    }
+    for dst in ["fd81::12", "fd81::13"] {
+        assert!(destinations(&first, 2).iter().any(|it| it == dst), "{dst}");
+    }
+    for address in ["10.81.0.11", "fd81::11"] {
+        assert!(locals(&first).iter().any(|it| it == address), "{address}");
+    }
+    routes
+        .apply(&desired(
+            2,
+            &["10.81.0.11", "fd81::11"],
+            &["10.81.0.12", "fd81::12"],
+        ))
+        .unwrap();
+    let second = inspect();
+    println!("PARTIAL_SECOND:{}", serde_json::json!(second));
+    assert_eq!(routes.version(), Some(2));
+    let v4 = destinations(&second, 1);
+    let v6 = destinations(&second, 2);
+    assert!(v4.iter().any(|dst| dst == "10.81.0.12"));
+    assert!(!v4.iter().any(|dst| dst == "10.81.0.13"));
+    assert!(v6.iter().any(|dst| dst == "fd81::12"));
+    assert!(!v6.iter().any(|dst| dst == "fd81::13"));
+    let kept = locals(&second);
+    assert!(kept.iter().any(|address| address == "10.81.0.11"));
+    assert!(kept.iter().any(|address| address == "fd81::11"));
+    routes.fence().unwrap();
+    assert_eq!(routes.version(), None);
+    let fenced = inspect();
+    println!("PARTIAL_FENCED:{}", serde_json::json!(fenced));
+    assert!(fenced[1].as_array().unwrap().is_empty());
+    assert!(fenced[2].as_array().unwrap().iter().all(|route| {
+        route["dst"]
+            .as_str()
+            .is_some_and(|dst| dst.starts_with("fe80:"))
+    }));
+    assert!(
+        fenced[0][0]["addr_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|address| address["scope"] == "link")
+    );
+}
