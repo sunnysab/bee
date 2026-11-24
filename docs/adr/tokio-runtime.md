@@ -21,6 +21,7 @@
 
 - `Node` 仍是 socket、Session、Counter、Replay、Label、限流桶与路径状态的独占 owner。每轮有界处理，不逐包 `spawn`，不把整个 Node 放进共享锁。
 - `Node::ready` 只等待 I/O；`Node::poll` 同步推进协议。宿主还必须调度维护定时器，并在等待后重新采样 monotonic/wall clock。Member/Guest 主循环等待 UDP/TCP/TUN readiness、命令与维护 timer，不再靠 `thread::sleep` 扫描。
+- Member 桥接每轮最多向 TUN 交付 32 个包。路由可用且用完本轮交付预算后，若 Node 接收队列仍有包，桥接立即报告就绪，不等待底层 socket 再通知，也不等维护定时器。路由未确认时仍暂停交付；不增大队列或每轮预算。
 - 同一 socket 的 DATA/CONTROL/Cookie/STUN 仍只有一个接收入口；分流顺序、Cookie 准入、签名预算、原生许可检查语义不变。跨 Path 共享 Counter/Replay，不按 Path 复制密码状态。
 - Unix I/O adapter 延迟把原始 owner 注册到 `AsyncFd`，不 dup socket。封闭的 descriptor 类型保证注册期间 FD 不变；只有实际 syscall 返回 `WouldBlock` 才清除 readiness。reactor 初始事件到达前仍可尝试真实 syscall。
 - TCP framing 保存 partial read/write offset。完整帧后读到 EOF 或读错误时，先交付已解出的完整帧，下一次再报告终止，避免丢失最后一批数据。
@@ -70,6 +71,8 @@ cargo check --workspace --all-targets --all-features --locked --offline
 ```
 
 测试覆盖空闲 socket 的等待/取消后重新唤醒、已注册 socket 替换、异步宿主复用 executor、真实 TCP 最后一帧加 EOF、有界多连接与取消回收、暂停期间字节/FIN 不前送、重验后保留 pinned backend、授权到期中断共享限流信用等待、存储门闩期间 packet poll 继续工作且不发布权限、候选独占/故障 poison/序号烧号/关闭释放文件锁、提交期间接收记录的有界排队与重新验证、Guest Consent 提交后才返回正向 context。进程级额度与线程数用例按各自的 ignored 原因单独执行；内核 namespace、物理机、多平台实机、长期负载与性能对比不在上述测试覆盖范围内。
+
+桥接回归另外验证 33 包突发：首轮交付 32 个包，剩余包令桥接继续就绪；地址视图不可用时不交付也不报告就绪，恢复后继续交付。
 
 ## 影响与边界
 

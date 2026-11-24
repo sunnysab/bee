@@ -50,6 +50,20 @@ impl Tun {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+        let (device, peer) = std::os::unix::net::UnixDatagram::pair()?;
+        device.set_nonblocking(true)?;
+        peer.set_nonblocking(true)?;
+        Ok((
+            Self {
+                file: Some(File::from(OwnedFd::from(device)).into()),
+                name: "test-pair".to_owned(),
+            },
+            peer,
+        ))
+    }
+
     /// Opens a nonpersistent TUN in a verified live sibling owned by this harness's parent.
     /// The caller must keep that child alive and configure routes only in its namespace.
     pub fn open_in_owned_namespace(pid: u32, inode: u64, name: &str) -> Result<Self> {

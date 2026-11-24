@@ -272,6 +272,7 @@ type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
 pub struct Bridge {
     tun: Tun,
     reading: bool,
+    delivery_pending: bool,
     queue: SendQueue,
     routes: Option<crate::management::routes::Routes>,
     host: Option<super::host::Client>,
@@ -294,6 +295,7 @@ impl Bridge {
         Self {
             tun,
             reading: true,
+            delivery_pending: false,
             queue: SendQueue::default(),
             routes: None,
             host: None,
@@ -348,7 +350,11 @@ impl Bridge {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        if self.reading && self.queue.can_read() {
+        if !self.reading {
+            std::task::Poll::Pending
+        } else if self.delivery_pending {
+            std::task::Poll::Ready(Ok(()))
+        } else if self.queue.can_read() {
             self.tun.poll_ready(cx)
         } else {
             std::task::Poll::Pending
@@ -578,6 +584,7 @@ impl Bridge {
 
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.reading = false;
+        self.delivery_pending = false;
         node.check_host_routes()?;
         let Some((mut local, mut addresses)) = self.materialize(node, now)? else {
             return Ok(());
@@ -687,6 +694,8 @@ impl Bridge {
                 self.stats.dropped += 1;
             }
         }
+        // 用户态接收队列里的包不会再触发底层 socket 就绪。
+        self.delivery_pending = !node.inbox.is_empty();
         // 无未确认视图且 TUN 已读空，才释放已不再歧义的地址；读预算不扩大。
         release_quarantine(
             &mut self.quarantine,
@@ -727,6 +736,78 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
+    }
+
+    #[tokio::test]
+    async fn received_batch_continues_without_socket_readiness() {
+        use crate::experiment::{WALL, path, session, setup_hop};
+        use std::task::{Context, Poll, Waker};
+
+        let mut nodes = (0..8)
+            .map(|_| setup_hop(2, &[(0, 1)], false).unwrap())
+            .find(|nodes| node_ips(nodes[0].id()).0 != node_ips(nodes[1].id()).0)
+            .expect("distinct derived IPv4 addresses");
+        session(&mut nodes, 0, 1, 0).unwrap();
+        let path = path(&mut nodes, &[0, 1], 0).unwrap();
+        let (IpAddr::V4(source), IpAddr::V4(destination)) =
+            (node_ips(nodes[0].id()).0, node_ips(nodes[1].id()).0)
+        else {
+            unreachable!();
+        };
+        let (tun, wire) = Tun::test_pair().unwrap();
+        let mut bridge = Bridge::new(tun);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut packet = member_packet(true, 17, &udp_payload(1234, 443));
+        packet[12..16].copy_from_slice(&source.octets());
+        packet[16..20].copy_from_slice(&destination.octets());
+        for sequence in 0..33 {
+            packet[4] = sequence;
+            nodes[0].send_ip(path, &packet, 8, None, 0).unwrap();
+        }
+        let receiver = &mut nodes[1];
+        receiver.poll(WALL, 0).unwrap();
+        assert_eq!(receiver.resources().inbox, 33);
+        bridge.pump(receiver, WALL, 0).unwrap();
+        assert_eq!(bridge.stats.writes, 32);
+        assert_eq!(receiver.resources().inbox, 1);
+        let mut received = [0; 128];
+        for sequence in 0..32 {
+            assert_eq!(wire.recv(&mut received).unwrap(), packet.len());
+            assert_eq!(received[4], sequence);
+        }
+        assert!(matches!(bridge.poll_ready(&mut cx), Poll::Ready(Ok(()))));
+
+        // 模拟受管配置正在提交，地址视图尚不可用。
+        let network = receiver.trust.network;
+        receiver.management_view = Some(crate::ManagementView {
+            state: mesh_core::management::State::new(network, [1; 32], 1)
+                .unwrap()
+                .into(),
+            ready: Default::default(),
+            version: Default::default(),
+            addresses: mesh_core::ipam::State::new(network, receiver.id(), [1; 16])
+                .unwrap()
+                .into(),
+            routes_required: true,
+            routes_version: 0,
+            transport_version: 0,
+            wall: WALL,
+            now: 0,
+            observed: std::time::Instant::now(),
+        });
+        bridge.pump(receiver, WALL, 0).unwrap();
+        assert_eq!(bridge.stats.writes, 32);
+        assert_eq!(receiver.resources().inbox, 1);
+        assert!(bridge.poll_ready(&mut cx).is_pending());
+        assert!(!bridge.delivery_pending);
+        receiver.management_view = None;
+
+        bridge.pump(receiver, WALL, 0).unwrap();
+        assert_eq!(wire.recv(&mut received).unwrap(), packet.len());
+        assert_eq!(received[4], 32);
+        assert_eq!(receiver.resources().inbox, 0);
+        assert_eq!(bridge.stats.dropped, 0);
+        assert!(bridge.poll_ready(&mut cx).is_pending());
     }
 
     #[test]
