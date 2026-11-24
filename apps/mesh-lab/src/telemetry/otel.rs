@@ -279,8 +279,8 @@ impl Source {
     }
 }
 
-/// Validates an explicit Collector endpoint and appends the OTLP/HTTP metrics path.
-fn endpoint_url(endpoint: &str) -> mesh_core::Result<String> {
+/// 无副作用地校验 Collector 端点，并补齐默认的 OTLP/HTTP 指标路径。
+pub(crate) fn endpoint_url(endpoint: &str) -> mesh_core::Result<String> {
     let rest = endpoint
         .strip_prefix("http://")
         .ok_or(mesh_core::Error::Invalid("OTEL_BAD_ENDPOINT"))?;

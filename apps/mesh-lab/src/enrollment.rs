@@ -317,7 +317,7 @@ impl Node {
         if self.native.is_some()
             && id != self.id()
             && self.neighbors.len() < self.limits.neighbors
-            && addresses.len() <= 2
+            && addresses.len() <= crate::MAX_NEIGHBOR_ENDPOINTS
             && !addresses
                 .iter()
                 .all(|a| self.peer_address_permitted(id, *a))

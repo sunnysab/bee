@@ -147,7 +147,9 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 
 ## 3. 成员配置参考
 
-入口读取的顶层字段是固定白名单，出现未知字段即拒绝。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
+成员配置拒绝未知字段和任意层级的重复 JSON 键。字段错误会指出位置（例如 `$.bootstraps[0].endpoints[0]`），不回显配置值。配置文件本身也受保护文件检查：普通文件、属主为当前 euid、组和其他位为空、不跟随符号链接、不超过 64 KiB。
+
+启动先预检配置，再绑定控制 socket、创建或改写成员状态。端口被占用、业务命名空间 inode 与实际不符、DHT 密钥无法打开等运行环境错误仍在使用资源时报告；此时可能已经有持久状态，启动失败不会自动删除它。
 
 ### 3.1 必需字段
 
@@ -157,9 +159,9 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 | `ticket_file` | 绝对路径 | MTK1 票据 | 同上；最多 189 字节；票据的 NetworkID 必须属于本网络 |
 | `roots` | 1–4 项 | 64 位小写十六进制公钥 | 受信任 Authority，必须包含各自票据的签发 Authority 公钥 |
 | `state_dir` | 绝对路径 | 目录 | 由操作方准备；脚本以 0700 创建。持久化含义见[运行、持久状态与恢复](operations.md) |
-| `bind` | 1–4 项 | literal socket 地址 | 本节点 Mesh UDP 入口，不解析 DNS；两个成员需不同端口 |
+| `bind` | 1–2 项 | literal socket 地址 | 本节点 Mesh UDP 入口，不解析 DNS；`loopback` 仅回环，`isolated` 还允许私有 IPv4 和 ULA IPv6，不允许通配或公网地址 |
 | `scope` | 字符串 | `loopback`、`isolated`、`native` | 与入口配对，`native` 只给 `*-native` |
-| `bootstraps` | 0–4 项 | `{ticket_file, endpoints}` | 字段必须存在，空数组合法；每项 `endpoints` 1–4 个 literal 地址。对端票据副本按同样权限检查 |
+| `bootstraps` | 0–4 项 | `{ticket_file, endpoints}` | 字段必须存在，空数组合法；每项 `endpoints` 1–2 个 literal 地址。对端票据副本按同样权限检查 |
 | `initialize` | 布尔 | 无默认值 | 首次 `true`，恢复必须 `false` |
 | `business_pid` | 整数 | pid | 业务命名空间持有者；非宿主入口必填，宿主入口禁止 |
 | `business_inode` | 整数 | net namespace inode | 与 `business_pid` 配套校验 |
@@ -180,7 +182,7 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 | `aggregate` | 无 | 4 个 flow 字段加 `capacity_bps`／`latency_us` | 仅 `path_mode: "aggregate"` 时必填，其他模式出现即拒绝。flow 字段为 `source`、`destination`、`source_port`、`destination_port`，`protocol` 固定 TCP；`capacity_bps` 与 `latency_us` 都是两项数组，依次为 IPv4、IPv6；`capacity_bps` 单位为位／秒，`latency_us` 为单位微秒的单向模型（非 RTT） |
 | `management` | 不启用 | `{state_file, root, epoch, realm, signer_file}` | `state_file`、`root`、`epoch`、`realm` 必填；路径为绝对路径，`root` 64 位、`realm` 32 位十六进制。受管网络还需治理授权、ACL 与地址分配 |
 | `legacy_management_mode` | 无 | `managed`、`unmanaged` | 只用于旧 MSQ1 成员，见[运行、持久状态与恢复](operations.md) |
-| `statistics` | `{mode: "builtin"}` | `{mode: "off"\|"builtin"}` 或 `{mode: "otel", endpoint}` | `otel` 需 `otel` feature |
+| `statistics` | `{mode: "builtin"}` | `{mode: "off"\|"builtin"}` 或 `{mode: "otel", endpoint}` | `otel` 需 `otel` feature；端点仅支持 `http://`，不得带用户信息、查询参数或片段 |
 
 ### 3.3 入口与组合
 
@@ -197,7 +199,7 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 - 宿主入口禁止 `business_pid`、`business_inode`、`duration_seconds`、`guest_bind`（`HOST_MEMBER_CONFIG_FORBIDDEN_FIELD`）。
 - `tcp` 只在原生入口可用；本文的双成员路径不经过它，TCP 走的是 TUN 上的真实内核 TCP。
 - `connectivity` 的未知字段、类型错误或越界值一律拒绝；`ready` 不代表后端已发现对端或映射成功。
-- 上限：`roots`、`bind`、`bootstraps` 各 ≤4 项，bootstrap 内 `endpoints` ≤4 项；`proxy` 与 exposure 各 ≤16 条；Service／Policy／Grant／Exposure 命令体 ≤1,250 个十六进制字符；控制通道与服务 stdin 的每条请求上限 64 KiB。内存与持久文件限额见[运行、持久状态与恢复](operations.md#6-容量上限与耗尽行为)。
+- 上限：`bind` ≤2 项，`roots`、`bootstraps` 各 ≤4 项，bootstrap 内 `endpoints` ≤2 项；`proxy` 与 exposure 各 ≤16 条；Service／Policy／Grant／Exposure 命令体 ≤1,250 个十六进制字符；控制通道与服务 stdin 的每条请求上限 64 KiB。内存与持久文件限额见[运行、持久状态与恢复](operations.md#6-容量上限与耗尽行为)。
 
 ### 3.4 权限与时钟前提
 

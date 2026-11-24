@@ -1,14 +1,14 @@
 //! Foreground member runtime: existing host transport plus owned business namespace/TUN.
-use super::{bridge::Bridge, *};
-use crate::{Limits, enrollment::Config as Enrollment, identity, tun::Tun};
-use mesh_core::{NodeId, identity::Identity, membership::Ticket};
+use super::{bridge::Bridge, member_config, *};
+use crate::{Limits, tun::Tun};
+use mesh_core::NodeId;
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
     io::{BufRead, Read},
     net::{SocketAddr, TcpListener},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -397,19 +397,6 @@ fn pause_proxies(
     }
 }
 
-/// The config `scope` must match the entry exactly, so a mislabelled config can never fall back
-/// from one transport to the other. `None` means the permit-backed native transport.
-fn entry_scope(native: bool, value: &str) -> Result<Option<crate::NetScope>> {
-    match (value, native) {
-        ("loopback", false) => Ok(Some(crate::NetScope::LoopbackLab)),
-        ("isolated", false) => Ok(Some(crate::NetScope::IsolatedLab)),
-        ("native", true) => Ok(None),
-        ("native", false) => Err(Error::Invalid("SERVICE_REAL_NETWORK_PERMIT_REQUIRED")),
-        (_, true) => Err(Error::Invalid("SERVICE_NATIVE_SCOPE_REQUIRED")),
-        _ => Err(Error::Invalid("SERVICE_REAL_NETWORK_PERMIT_REQUIRED")),
-    }
-}
-
 fn exposure_proxy(
     node: &Node,
     plan: &super::exposure::Plan,
@@ -679,72 +666,6 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
     events
 }
 
-fn parse_path_mode(value: Option<&Value>) -> Result<mesh_path::manager::ScheduleMode> {
-    use mesh_path::manager::ScheduleMode;
-    match value {
-        None => Ok(ScheduleMode::Failover),
-        Some(Value::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
-        Some(Value::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
-        Some(Value::String(mode)) if mode == "aggregate" => Ok(ScheduleMode::Aggregate),
-        _ => Err(Error::Invalid("BAD_PATH_MODE")),
-    }
-}
-
-fn parse_aggregate(
-    value: Option<&Value>,
-    mode: mesh_path::manager::ScheduleMode,
-) -> Result<Option<mesh_path::manager::AggregateConfig>> {
-    use mesh_path::manager::{AggregateConfig, FlowKey, ScheduleMode};
-    let Some(value) = value else {
-        return if mode == ScheduleMode::Aggregate {
-            Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))
-        } else {
-            Ok(None)
-        };
-    };
-    if mode != ScheduleMode::Aggregate {
-        return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
-    }
-    keys(
-        value,
-        &[
-            "source",
-            "destination",
-            "source_port",
-            "destination_port",
-            "capacity_bps",
-            "latency_us",
-        ],
-    )?;
-    let pair = |key| -> Result<[u64; 2]> {
-        let values = value
-            .get(key)
-            .and_then(Value::as_array)
-            .filter(|values| values.len() == 2)
-            .ok_or_else(bad)?;
-        Ok([
-            values[0].as_u64().ok_or_else(bad)?,
-            values[1].as_u64().ok_or_else(bad)?,
-        ])
-    };
-    let latency = pair("latency_us")?;
-    Ok(Some(AggregateConfig {
-        flow: FlowKey {
-            source: text(value, "source")?.parse().map_err(|_| bad())?,
-            destination: text(value, "destination")?.parse().map_err(|_| bad())?,
-            source_port: u16::try_from(number(value, "source_port")?).map_err(|_| bad())?,
-            destination_port: u16::try_from(number(value, "destination_port")?)
-                .map_err(|_| bad())?,
-            protocol: 6,
-        },
-        capacity_bps: pair("capacity_bps")?,
-        latency_us: [
-            u32::try_from(latency[0]).map_err(|_| bad())?,
-            u32::try_from(latency[1]).map_err(|_| bad())?,
-        ],
-    }))
-}
-
 fn scheduler_status(node: &Node, now: u64) -> Value {
     let paths = node.mesh_path_views(now);
     let flows = node.mesh_flow_bindings();
@@ -853,62 +774,6 @@ pub fn control(socket: &Path, command: &str) -> Result<Value> {
     crate::runtime::handle().block_on(super::control::client(socket, command))
 }
 
-fn management_config(
-    value: Option<&Value>,
-    initialize: bool,
-) -> Result<(Option<crate::management::Config>, Option<PathBuf>)> {
-    let Some(value) = value else {
-        return Ok((None, None));
-    };
-    keys(
-        value,
-        &["state_file", "root", "epoch", "realm", "signer_file"],
-    )?;
-    let path = PathBuf::from(text(value, "state_file")?);
-    if !path.is_absolute() {
-        return Err(bad());
-    }
-    let signer = value
-        .get("signer_file")
-        .map(|_| text(value, "signer_file").map(PathBuf::from))
-        .transpose()?;
-    if signer.as_ref().is_some_and(|path| !path.is_absolute()) {
-        return Err(bad());
-    }
-    Ok((
-        Some(crate::management::Config {
-            state_file: path,
-            governance_public: decode(text(value, "root")?)?,
-            epoch: number(value, "epoch")?,
-            realm: decode(text(value, "realm")?)?,
-            initialize,
-        }),
-        signer,
-    ))
-}
-
-fn statistics_config(value: Option<&Value>) -> Result<(&str, Option<&str>)> {
-    let Some(value) = value else {
-        return Ok(("builtin", None));
-    };
-    keys(value, &["mode", "endpoint"])?;
-    let mode = text(value, "mode")?;
-    match mode {
-        "off" | "builtin" if value.get("endpoint").is_none() => Ok((mode, None)),
-        "otel" => {
-            #[cfg(not(feature = "otel"))]
-            {
-                Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
-            }
-            #[cfg(feature = "otel")]
-            {
-                Ok((mode, Some(text(value, "endpoint")?)))
-            }
-        }
-        _ => Err(bad()),
-    }
-}
-
 /// 恢复入口的只读前置检查：Service 目录与它必需的 `m6.sequence`、`m6.state` 必须已存在。
 /// 只判定必需文件缺失，不打开文件、不加锁、不建目录，也不证明整套状态的新鲜度。
 fn require_service_state(directory: &Path) -> Result<()> {
@@ -921,83 +786,14 @@ async fn serve(
     signals: Option<Signals>,
     host: Option<super::host::Client>,
 ) -> Result<()> {
-    let cfg = super::member_config::parse_json(&protected(config_path, MAX_JSON)?)?;
-    keys(
-        &cfg,
-        &[
-            "identity_file",
-            "ticket_file",
-            "roots",
-            "state_dir",
-            "bind",
-            "scope",
-            "bootstraps",
-            "business_pid",
-            "business_inode",
-            "initialize",
-            "duration_seconds",
-            "control_socket",
-            "exposure_enabled",
-            "guest_bind",
-            "tcp",
-            "connectivity",
-            "path_mode",
-            "aggregate",
-            "management",
-            "legacy_management_mode",
-            "statistics",
-        ],
-    )?;
-    let daemon = signals.is_some();
-    if host.is_some()
-        && [
-            "business_pid",
-            "business_inode",
-            "duration_seconds",
-            "guest_bind",
-        ]
-        .iter()
-        .any(|field| cfg.get(field).is_some())
-    {
-        return Err(Error::Invalid("HOST_MEMBER_CONFIG_FORBIDDEN_FIELD"));
-    }
-    // Preserve the legacy refusal before identity files or lifecycle fields are read.
-    super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
-    super::connectivity::Config::parse(cfg.get("connectivity"))?;
-    let duration = if daemon {
-        if cfg.get("duration_seconds").is_some() {
-            return Err(bad());
-        }
-        None
-    } else {
-        if cfg.get("control_socket").is_some() {
-            return Err(bad());
-        }
-        let seconds = number(&cfg, "duration_seconds")?;
-        if !(1..=900).contains(&seconds) {
-            return Err(bad());
-        }
-        Some(Duration::from_secs(seconds))
-    };
-    let mut inputs = if daemon {
-        Inputs::Control(super::control::Server::bind(Path::new(text(
-            &cfg,
-            "control_socket",
-        )?))?)
-    } else {
-        Inputs::Stdin(None)
+    let cfg =
+        member_config::Config::load(config_path, permit_path, signals.is_some(), host.is_some())?;
+    let mut inputs = match cfg.control_socket.as_deref() {
+        Some(path) => Inputs::Control(super::control::Server::bind(path)?),
+        None => Inputs::Stdin(None),
     };
     let mut stop_reply = None;
-    let result = serve_config(
-        &cfg,
-        permit_path,
-        signals,
-        duration,
-        &mut inputs,
-        &mut stop_reply,
-        host,
-    )
-    .await;
+    let result = serve_config(cfg, signals, &mut inputs, &mut stop_reply, host).await;
     let result = result.and(inputs.quiesce().await);
     if let Some(reply) = stop_reply {
         let value = match &result {
@@ -1011,10 +807,8 @@ async fn serve(
 }
 
 async fn serve_config(
-    cfg: &Value,
-    permit_path: Option<&Path>,
+    cfg: member_config::Config,
     mut signals: Option<Signals>,
-    duration: Option<Duration>,
     inputs: &mut Inputs,
     stop_reply: &mut Option<tokio::sync::oneshot::Sender<Value>>,
     mut host: Option<super::host::Client>,
@@ -1031,97 +825,29 @@ async fn serve_config(
             emit(value)
         }
     };
-    let (statistics_mode, statistics_endpoint) = statistics_config(cfg.get("statistics"))?;
-    let path_mode = parse_path_mode(cfg.get("path_mode"))?;
-    let aggregate = parse_aggregate(cfg.get("aggregate"), path_mode)?;
-    let tcp_config = super::transport::Config::parse(cfg.get("tcp"), permit_path.is_some())?;
-    let mut connectivity = super::connectivity::Config::parse(cfg.get("connectivity"))?;
-    let exposure_enabled = match cfg.get("exposure_enabled") {
-        None => false,
-        Some(Value::Bool(enabled)) => *enabled,
-        _ => return Err(bad()),
-    };
-    let identity: Identity = identity::load(Path::new(text(cfg, "identity_file")?))?;
-    let ticket = Ticket::decode(&protected(Path::new(text(cfg, "ticket_file")?), 189)?)?;
-    let roots = cfg.get("roots").and_then(Value::as_array).ok_or_else(bad)?;
-    if roots.is_empty() || roots.len() > 4 {
-        return Err(bad());
-    }
-    let roots = roots
-        .iter()
-        .map(|v| decode::<32>(v.as_str().ok_or_else(bad)?))
-        .collect::<Result<Vec<_>>>()?;
-    let binds = cfg.get("bind").and_then(Value::as_array).ok_or_else(bad)?;
-    if binds.is_empty() || binds.len() > 4 {
-        return Err(bad());
-    }
-    let binds = binds
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .ok_or_else(bad)?
-                .parse::<SocketAddr>()
-                .map_err(|_| bad())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Only the entry itself decides which scope family the config may name, so a mislabelled
-    // config is rejected before any Journal, member socket or TUN is created.
-    let scope = entry_scope(permit_path.is_some(), text(cfg, "scope")?)?;
-    let initialize = cfg
-        .get("initialize")
-        .and_then(Value::as_bool)
-        .ok_or_else(bad)?;
-    let directory = PathBuf::from(text(cfg, "state_dir")?);
-    if !directory.is_absolute() {
-        return Err(bad());
-    }
-    let initial = wall()?;
-    let network = ticket.claims.network;
-    let local = identity.id();
-    let mut legacy_mode = match cfg.get("legacy_management_mode") {
-        None => None,
-        Some(Value::String(mode)) if mode == "managed" => {
-            Some(crate::enrollment::LegacyMemberMode::Managed)
-        }
-        Some(Value::String(mode)) if mode == "unmanaged" => {
-            Some(crate::enrollment::LegacyMemberMode::Unmanaged)
-        }
-        _ => return Err(bad()),
-    };
-    let (requested, signer_file) = management_config(cfg.get("management"), initialize)?;
-    if requested.is_some() && legacy_mode == Some(crate::enrollment::LegacyMemberMode::Unmanaged) {
-        return Err(Error::Invalid("MEMBER_MODE_CONFLICT"));
-    }
-    let mut binding = directory.join("member.sequence").into_os_string();
-    binding.push(".m8-mode");
-    let stored = crate::management::mode::load(Path::new(&binding), network, local)?;
-    if let Some(requested) = &requested {
-        crate::management::mode::check_config(requested, stored.as_ref())?;
-        if let Some(stored) = &stored
-            && std::fs::canonicalize(&requested.state_file)? != stored.state_file
-        {
-            // Preserve the CLI's path check before any member persistence is opened.
-            return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
-        }
-    }
-    // Resolve Native authorization before the additional Journal format precheck.
-    let native_permit = permit_path
-        .map(|path| crate::permit::load(path, network, local))
-        .transpose()?;
-    if requested.is_some() && legacy_mode.is_none() {
-        match crate::journal::Journal::open_existing(
-            &directory.join("member.sequence"),
-            network,
-            local,
-        ) {
-            Ok(journal) if journal.management_mode().is_none() => {
-                legacy_mode = Some(crate::enrollment::LegacyMemberMode::Managed);
-            }
-            Ok(_) | Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let management = requested.or(stored);
+    let member_config::Config {
+        identity,
+        enrollment,
+        binds,
+        access,
+        directory,
+        initialize,
+        initial,
+        duration,
+        tcp: tcp_config,
+        mut connectivity,
+        statistics_mode,
+        statistics_endpoint,
+        path_mode,
+        aggregate,
+        exposure_enabled,
+        management,
+        signer,
+        bootstraps,
+        business,
+        guest_bind,
+        ..
+    } = cfg;
     let defaults = Limits::default();
     let limits = Limits {
         memory_bytes: defaults.memory_bytes
@@ -1132,18 +858,6 @@ async fn serve_config(
                 0
             },
         ..defaults
-    };
-    let enrollment = Enrollment {
-        ticket,
-        authorities: roots,
-        sequence_file: directory.join("member.sequence"),
-        legacy_mode,
-    };
-    // 一次选定访问方式；`initialize=false` 是恢复入口，成员日志与授权 floor 只读既有文件。
-    // Native 许可核验与身份 pin 在共享入口内，仍然先于任何日志、授权或 socket 操作。
-    let access = match native_permit {
-        None => crate::TransportAccess::Lab(scope.ok_or_else(bad)?),
-        Some(permit) => crate::TransportAccess::Native(permit),
     };
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
@@ -1173,7 +887,7 @@ async fn serve_config(
     let outcome: Result<()> = async {
     node.set_statistics_enabled(statistics_mode != "off");
     #[cfg(feature = "otel")]
-    let _exporter = statistics_endpoint
+    let _exporter = statistics_endpoint.as_deref()
         .map(|endpoint| {
             crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint)
         })
@@ -1184,8 +898,8 @@ async fn serve_config(
         if node.management_state().is_none() {
             node.enable_management(config, None, initial, 0)?;
         }
-        if let Some(path) = signer_file {
-            node.attach_management_signer(identity::load(&path)?)?;
+        if let Some(signer) = signer {
+            node.attach_management_signer(signer)?;
         }
         node.require_address_routes()?;
     }
@@ -1194,39 +908,13 @@ async fn serve_config(
     }
     node.set_path_mode(path_mode)?;
     node.enable_service_plane(&directory.join("service"), initialize, initial, 0)?;
-    let bootstraps = cfg
-        .get("bootstraps")
-        .and_then(Value::as_array)
-        .ok_or_else(bad)?;
-    if bootstraps.len() > 4 {
-        return Err(bad());
-    }
-    for b in bootstraps {
-        keys(b, &["ticket_file", "endpoints"])?;
-        let t = Ticket::decode(&protected(Path::new(text(b, "ticket_file")?), 189)?)?;
-        let endpoints = b
-            .get("endpoints")
-            .and_then(Value::as_array)
-            .ok_or_else(bad)?;
-        if endpoints.is_empty() || endpoints.len() > 4 {
-            return Err(bad());
-        }
-        let endpoints = endpoints
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(bad)?
-                    .parse::<SocketAddr>()
-                    .map_err(|_| bad())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        node.add_bootstrap(t, endpoints, initial, 0)?;
+    for (ticket, endpoints) in bootstraps {
+        node.add_bootstrap(ticket, endpoints, initial, 0)?;
     }
     let (pid, inode, tun) = match &mut host {
         Some(client) => (0, 0, client.acquire()?),
         None => {
-            let pid = u32::try_from(number(cfg, "business_pid")?).map_err(|_| bad())?;
-            let inode = number(cfg, "business_inode")?;
+            let (pid, inode) = business.expect("非宿主入口已解析业务命名空间");
             (pid, inode, Tun::open_in_owned_namespace(pid, inode, "bee0")?)
         }
     };
@@ -1263,11 +951,11 @@ async fn serve_config(
             return Err(error);
         }
     }
-    let mut guest = match cfg.get("guest_bind") {
+    let mut guest = match guest_bind {
         None => None,
-        Some(value) => Some(super::guest::member::Member::open(
+        Some(address) => Some(super::guest::member::Member::open(
             &node,
-            value.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?,
+            address,
             &directory.join("service/m6.guest-budget"),
             initialize,
             pid,
@@ -1616,8 +1304,13 @@ async fn serve_config(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        member_config::{entry_scope, parse_aggregate, parse_path_mode, statistics_config},
+        *,
+    };
+    use crate::identity;
     use mesh_core::membership::TicketClaims;
+    use std::path::PathBuf;
     #[test]
     fn transport_names_are_lowercase_for_every_kind() {
         use mesh_core::transport::TransportKind;
@@ -1663,6 +1356,22 @@ mod tests {
             Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
         ));
     }
+    #[cfg(feature = "otel")]
+    #[test]
+    fn otel_config_reuses_exporter_endpoint_validation_without_exposing_values() {
+        for endpoint in [
+            "https://127.0.0.1:4318",
+            "http://name:private-value@127.0.0.1:4318",
+            "http://127.0.0.1:4318?token=private-value",
+            "http://:4318",
+        ] {
+            let config = json!({"mode":"otel", "endpoint":endpoint});
+            let error = statistics_config(Some(&config)).unwrap_err().to_string();
+            assert!(error.ends_with("OTEL_BAD_ENDPOINT: $.statistics.endpoint"));
+            assert!(!error.contains(endpoint) && !error.contains("private-value"));
+        }
+    }
+
     #[test]
     fn scheduler_mode_is_explicit_and_does_not_enable_aggregation() {
         use mesh_path::manager::ScheduleMode;
@@ -2255,13 +1964,187 @@ mod tests {
     fn invalid_connectivity_fails_before_member_artifacts() {
         let dir = Dir::new();
         let path = dir.0.join("member.json");
-        write_protected(&path, br#"{"connectivity":{"unknown":true}}"#);
+        for (bytes, field) in [
+            (
+                &br#"{"connectivity":{"unknown":true}}"#[..],
+                "UNKNOWN_MEMBER_CONFIG_FIELD: $.connectivity.unknown",
+            ),
+            (
+                &br#"{"connectivity":{"stun":[{"socket":"private value","server":"127.0.0.1:3478"}]}}"#[..],
+                "$.connectivity.stun[0].socket",
+            ),
+        ] {
+            write_protected(&path, bytes);
+            let error = run(&path).unwrap_err().to_string();
+            assert!(error.ends_with(field), "{error}");
+            assert!(!error.contains("private value"));
+            assert!(!dir.0.join("member.sequence").exists());
+            assert!(!dir.0.join("service").exists());
+        }
+    }
+
+    #[test]
+    fn malformed_member_config_precedes_control_socket_and_state_creation() {
+        let dir = Dir::new();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity_path = dir.0.join("node.id");
+        let local = identity::create(&identity_path).unwrap();
+        let authority = Identity::generate().unwrap();
+        let initial = wall().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: local.public(),
+                revision: 1,
+                not_before: initial.saturating_sub(1),
+                expires: initial.saturating_add(3599),
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &authority,
+        )
+        .unwrap();
+        let ticket_path = dir.0.join("node.ticket");
+        write_protected(&ticket_path, &ticket.encode().unwrap());
+        let peer = Identity::generate().unwrap();
+        let peer_ticket = Ticket::sign(
+            TicketClaims {
+                subject: peer.public(),
+                ..ticket.claims.clone()
+            },
+            &authority,
+        )
+        .unwrap();
+        let peer_ticket_path = dir.0.join("peer.ticket");
+        write_protected(&peer_ticket_path, &peer_ticket.encode().unwrap());
+        let state = dir.0.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let control_socket = dir.0.join("member.sock");
+        let config_path = dir.0.join("member.json");
+        let config = json!({
+            "identity_file": identity_path,
+            "ticket_file": ticket_path,
+            "roots": [hex(&authority.public())],
+            "state_dir": state,
+            "bind": ["127.0.0.1:0"],
+            "scope": "loopback",
+            "bootstraps": [],
+            "business_pid": std::process::id(),
+            "business_inode": 1,
+            "initialize": true,
+            "control_socket": control_socket,
+        });
+        #[cfg(feature = "connectivity-dht")]
+        let config = {
+            let mut config = config;
+            // 路径格式合法。配置被拒绝时不得尝试获取发现密钥的锁。
+            config["connectivity"] = json!({"dht": {
+                "secret_file": dir.0.join("discovery"), "bootstrap": ["127.0.0.1:6881"],
+            }});
+            config
+        };
+        for (key, value, field) in [
+            (
+                "scope",
+                json!("native"),
+                "SERVICE_REAL_NETWORK_PERMIT_REQUIRED",
+            ),
+            ("bind", json!(["192.0.2.1:40001"]), "$.bind[0]"),
+            (
+                "bind",
+                json!(["127.0.0.1:0", "[::1]:0", "127.0.0.2:0"]),
+                "$.bind",
+            ),
+            #[cfg(feature = "otel")]
+            (
+                "statistics",
+                json!({"mode":"otel", "endpoint":"https://127.0.0.1:4318"}),
+                "OTEL_BAD_ENDPOINT: $.statistics.endpoint",
+            ),
+            ("bootstraps", json!({}), "$.bootstraps"),
+            (
+                "bootstraps",
+                json!([{"ticket_file": ticket_path, "endpoints": ["private invalid endpoint"]}]),
+                "$.bootstraps[0].endpoints[0]",
+            ),
+            (
+                "bootstraps",
+                json!([{"ticket_file": peer_ticket_path, "endpoints": [
+                    "127.0.0.1:40001", "127.0.0.1:40002", "127.0.0.1:40003",
+                ]}]),
+                "$.bootstraps[0].endpoints",
+            ),
+            (
+                "bootstraps",
+                json!([{"ticket_file": peer_ticket_path, "endpoints": ["127.0.0.1:0"]}]),
+                "BAD_OR_DUPLICATE_ENDPOINT: $.bootstraps[0].endpoints[0]",
+            ),
+            (
+                "bootstraps",
+                json!([{"ticket_file": ticket_path, "endpoints": ["127.0.0.1:40001"]}]),
+                "SELF_BOOTSTRAP_TICKET: $.bootstraps[0].ticket_file",
+            ),
+            (
+                "bootstraps",
+                json!([
+                    {"ticket_file": peer_ticket_path, "endpoints": ["127.0.0.1:40001"]},
+                    {"ticket_file": peer_ticket_path, "endpoints": ["127.0.0.1:40002"]},
+                ]),
+                "BOOTSTRAP_ALREADY_CONFIGURED: $.bootstraps[1].ticket_file",
+            ),
+            (
+                "guest_bind",
+                json!("private invalid address"),
+                "$.guest_bind",
+            ),
+            (
+                "guest_bind",
+                json!("127.0.0.1:47818"),
+                "SERVICE_GUEST_LOOPBACK_BIND_REQUIRED",
+            ),
+        ] {
+            let mut invalid = config.clone();
+            invalid[key] = value;
+            write_protected(&config_path, invalid.to_string().as_bytes());
+            let error = run_daemon(&config_path, None).unwrap_err().to_string();
+            assert!(error.ends_with(field), "{error}");
+            assert!(!error.contains("private invalid"));
+            assert!(!control_socket.exists());
+            assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+            // 用同名文件区分「从未尝试绑定」和「绑定后清理」。
+            write_protected(&control_socket, b"do not replace");
+            let error = run_daemon(&config_path, None).unwrap_err().to_string();
+            assert!(error.ends_with(field), "{error}");
+            assert_eq!(std::fs::read(&control_socket).unwrap(), b"do not replace");
+            assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+            std::fs::remove_file(&control_socket).unwrap();
+            #[cfg(feature = "connectivity-dht")]
+            assert!(!dir.0.join("discovery.lock").exists());
+        }
+        let mut invalid = config;
+        invalid["scope"] = json!("isolated");
+        invalid["bind"] = json!(["0.0.0.0:0"]);
+        write_protected(&config_path, invalid.to_string().as_bytes());
+        let error = run_daemon(&config_path, None).unwrap_err().to_string();
+        assert!(
+            error.ends_with("PUBLIC_TEST_GATE_CLOSED: $.bind[0]"),
+            "{error}"
+        );
+        assert!(!control_socket.exists());
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+
+        // isolated 的成员 bind 允许私有地址，Guest 仍只允许回环。
+        invalid["bind"] = json!(["127.0.0.1:0"]);
+        invalid["guest_bind"] = json!("10.0.0.1:40001");
+        write_protected(&config_path, invalid.to_string().as_bytes());
         assert!(matches!(
-            run(&path),
-            Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))
+            run_daemon(&config_path, None),
+            Err(Error::Invalid("SERVICE_GUEST_LOOPBACK_BIND_REQUIRED"))
         ));
-        assert!(!dir.0.join("member.sequence").exists());
-        assert!(!dir.0.join("service").exists());
+        assert!(!control_socket.exists());
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[test]

@@ -157,28 +157,49 @@ def inner(binary, outer_netns_fd):
                 links = json.loads(checked(base.ns_command(keepers[index], 'ip', '-j', 'link', 'show')))
                 require(all(link['ifname'] != 'bee0' for link in links), 'TUN_NOT_RELEASED')
 
-            # Fail after service startup, then reuse its state: no leaked socket or store lock.
-            invalid = dict(configs[0], business_inode=0)
-            failed, _ = start(0, invalid, ready=False)
-            require(failed.process.wait(timeout=10) != 0, 'BAD_NAMESPACE_ACCEPTED')
-            require(not Path(configs[0]['control_socket']).exists(), 'FAILED_START_SOCKET_LEAK')
-            configs[0]['initialize'] = False
-            # A later startup failure must not activate optional network backends.
+            # 在首次启动前验证配置拒绝既不落盘，也不启动可选网络后端。
+            state = Path(configs[0]['state_dir'])
+            control_socket = Path(configs[0]['control_socket'])
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
                 stun.bind(('127.0.0.1', 0))
                 stun.setblocking(False)
-                invalid = dict(configs[0], guest_bind='invalid', connectivity={
-                    'stun': [{'socket': 0, 'server': '%s:%s' % stun.getsockname()}]})
+                for invalid, field in [
+                    (dict(configs[0], bootstraps={}), '$.bootstraps'),
+                    (dict(configs[0], guest_bind='invalid', connectivity={
+                        'stun': [{'socket': 0, 'server': '%s:%s' % stun.getsockname()}]}),
+                     '$.guest_bind'),
+                ]:
+                    failed, _ = start(0, invalid, ready=False)
+                    require(failed.process.wait(timeout=10) != 0, 'MALFORMED_CONFIG_ACCEPTED')
+                    error = (work / f'{failed.name}.stderr.log').read_text()
+                    require(field in error, 'MALFORMED_CONFIG_FIELD_NOT_REPORTED')
+                    require(not any(state.iterdir()), 'MALFORMED_CONFIG_WROTE_STATE')
+                    require(not control_socket.exists(), 'MALFORMED_CONFIG_SOCKET_LEAK')
+                # 非零但不匹配的 inode 必须走到运行期失败，且还未启动 STUN。
+                invalid = dict(configs[0], business_inode=keepers[0]['inode'] + 1,
+                               connectivity={
+                                   'stun': [{'socket': 0, 'server': '%s:%s' % stun.getsockname()}]})
                 failed, _ = start(0, invalid, ready=False)
-                require(failed.process.wait(timeout=10) != 0, 'BAD_GUEST_BIND_ACCEPTED')
+                require(failed.process.wait(timeout=10) != 0, 'BAD_NAMESPACE_ACCEPTED')
+                error = (work / f'{failed.name}.stderr.log').read_text()
+                require('TUN_NAMESPACE_INODE_MISMATCH' in error, 'LATE_NAMESPACE_CHECK_NOT_REACHED')
                 try:
                     stun.recv(128)
                 except BlockingIOError:
                     pass
                 else:
                     require(False, 'FAILED_START_CONNECTIVITY_IO')
-            require(not Path(configs[0]['control_socket']).exists(), 'FAILED_START_SOCKET_LEAK')
+            cases['malformed_config_has_no_state'] = True
             cases['failed_start_does_not_activate_connectivity'] = True
+
+            # 保留持久状态并实际重启，同时核对失败退出没有留下控制 socket 或 TUN。
+            require(not control_socket.exists(), 'FAILED_START_SOCKET_LEAK')
+            require((state / 'member.sequence').is_file()
+                    and (state / 'member.sequence.auth').is_file()
+                    and (state / 'service/m6.state').is_file(), 'LATE_FAILURE_STATE_NOT_PRESERVED')
+            links = json.loads(checked(base.ns_command(keepers[0], 'ip', '-j', 'link', 'show')))
+            require(all(link['ifname'] != 'bee0' for link in links), 'FAILED_START_TUN_LEAK')
+            configs[0]['initialize'] = False
             a, ready_a = start(0)
             b, ready_b = start(1)
             configs[1]['initialize'] = False

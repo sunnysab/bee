@@ -97,6 +97,8 @@ pub use stun::StunObservation;
 #[cfg(target_os = "linux")]
 pub use stun::{MappingSample, MappingSummary};
 
+pub(crate) const MAX_BIND_ADDRESSES: usize = 2;
+pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 2;
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
 /// Shared Node byte-bucket burst and refill bytes per second.
@@ -603,7 +605,7 @@ impl Node {
                 NetScope::ControlledPublic
             }
         };
-        if addresses.is_empty() || addresses.len() > 2 {
+        if addresses.is_empty() || addresses.len() > MAX_BIND_ADDRESSES {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
         if !require_hop_auth && addresses.iter().any(|address| !address.ip().is_loopback()) {
@@ -1034,7 +1036,7 @@ impl Node {
         if id == self.id()
             || self.neighbors.len() >= self.limits.neighbors
             || addresses.is_empty()
-            || addresses.len() > 2
+            || addresses.len() > MAX_NEIGHBOR_ENDPOINTS
         {
             return Err(Error::Invalid("BAD_NEIGHBOR"));
         }
