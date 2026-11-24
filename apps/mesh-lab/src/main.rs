@@ -27,6 +27,11 @@ const COMMANDS: &[CommandHelp] = &[
         "Write the member configuration from a ticket and the trusted network profile",
     ),
     (
+        "discovery",
+        "mesh-lab discovery <profile> <state-dir>",
+        "Create the private discovery secret and seed list for the pinned trusted bootstrap",
+    ),
+    (
         "member",
         "mesh-lab member <config>",
         "Run a member with the supplied configuration",
@@ -344,16 +349,20 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     if args
         .first()
-        .is_some_and(|mode| matches!(mode.as_str(), "init" | "join"))
+        .is_some_and(|mode| matches!(mode.as_str(), "init" | "join" | "discovery"))
     {
         use std::io::Write;
-        // 两个入口都只读本地配置与票据：不连网、不建状态，只写身份或成员配置。
+        // 这些入口都只读本地配置与票据：不连网、不建状态，只写身份、成员配置或发现材料。
         let result = match args.as_slice() {
             [mode, profile, directory] if mode == "init" => onboarding::init(
                 std::path::Path::new(profile),
                 std::path::Path::new(directory),
             ),
             [mode, rest @ ..] if mode == "join" => onboarding::join_arguments(rest),
+            [mode, profile, directory] if mode == "discovery" => onboarding::discovery(
+                std::path::Path::new(profile),
+                std::path::Path::new(directory),
+            ),
             _ => Err(mesh_core::Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
         };
         return match result {

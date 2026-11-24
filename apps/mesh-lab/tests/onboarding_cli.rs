@@ -1,4 +1,4 @@
-//! 固定入口 `init` / `join`：真实一次性子进程，自建 0700 目录，不联网也不需要 root。
+//! 固定入口 `init` / `join` / `discovery`：真实一次性子进程，自建 0700 目录，不联网也不需要 root。
 #![cfg(target_os = "linux")]
 use mesh_core::{
     identity::Identity,
@@ -19,6 +19,8 @@ const NETWORK: [u8; 32] = [7; 32];
 const BIND: &str = "127.0.0.1:47817";
 const BOOTSTRAP: &str = "127.0.0.1:47818";
 const PROFILE_BOOTSTRAP: &str = "127.0.0.1:47819";
+/// 私有 DHT 的唯一受信 bootstrap 地址；所有用例都落在 loopback scope 内。
+const DHT_BOOTSTRAP: &str = "127.0.0.1:47820";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -114,6 +116,8 @@ struct Lab {
     owned: Owned,
     authority: Identity,
     home: Identity,
+    /// 只出现在 profile 的私有 DHT bootstrap 位置，票据单独签发。
+    bootstrap: Identity,
     device: PathBuf,
     device_ticket: PathBuf,
 }
@@ -128,6 +132,12 @@ impl Lab {
             &root.join("home/home.ticket"),
             &ticket(&authority, home.public(), false),
         );
+        let bootstrap =
+            mesh_lab::identity::create(&directory(&root, "bootstrap").join("identity")).unwrap();
+        write(
+            &root.join("bootstrap.ticket"),
+            &ticket(&authority, bootstrap.public(), false),
+        );
         let device = directory(&root, "device");
         let identity = mesh_lab::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
@@ -139,6 +149,7 @@ impl Lab {
             owned,
             authority,
             home,
+            bootstrap,
             device,
             device_ticket,
         }
@@ -169,6 +180,33 @@ impl Lab {
         }
         write(&path, &serde_json::to_vec(&value).unwrap());
         path
+    }
+
+    /// 私有 DHT 使用自己签发的 bootstrap 票据，不与成员引导用的票据混用；地址固定落在
+    /// loopback 内，测试因此不需要命令行 `--bootstrap`。
+    fn discovery_profile(&self, dht: Value) -> PathBuf {
+        let mut value: Value =
+            serde_json::from_slice(&fs::read(self.profile(None)).unwrap()).unwrap();
+        value["bootstrap"] = json!({
+            "public": hex(&self.bootstrap.public()),
+            "ticket_file": self.root().join("bootstrap.ticket"),
+        });
+        value["bootstrap_endpoints"] = json!([BOOTSTRAP]);
+        value["dht_bootstrap"] = dht;
+        let path = self.root().join("discovery.json");
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        write(&path, &serde_json::to_vec(&value).unwrap());
+        path
+    }
+
+    fn discovery(&self, profile: &Path) -> Output {
+        cli(&[
+            OsStr::new("discovery"),
+            profile.as_os_str(),
+            self.device.as_os_str(),
+        ])
     }
 
     fn join(&self, profile: &Path, extra: &[&OsStr]) -> Output {
@@ -471,4 +509,120 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
         assert_eq!(error, "BAD_ONBOARDING_ARGUMENTS");
     }
     assert!(!lab.device.join("member.json").exists());
+}
+
+#[cfg(feature = "connectivity")]
+#[test]
+fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() {
+    let lab = Lab::new("discovery");
+    let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+    let value = success(lab.discovery(&profile));
+    let secret_file = lab.device.join("discovery.secret");
+    let seeds_file = lab.device.join("discovery.seeds");
+    assert_eq!(value["event"], "discovery_ready");
+    assert_eq!(value["network"], hex(&NETWORK));
+    assert_eq!(value["secret_file"], json!(secret_file.to_string_lossy()));
+    assert_eq!(value["seeds_file"], json!(seeds_file.to_string_lossy()));
+    assert_eq!(value["bootstrap"], json!([DHT_BOOTSTRAP]));
+    assert_eq!(value["public_dht"], json!(false));
+    assert_eq!(value["announce"], json!(false));
+    assert_eq!(value.as_object().unwrap().len(), 7);
+
+    // 两份材料都是 0600 普通文件，不是符号链接；输出里没有任何密钥字节。
+    let secret = fs::read(&secret_file).unwrap();
+    let seeds = fs::read(&seeds_file).unwrap();
+    assert_eq!(mode(&secret_file), 0o600);
+    assert_eq!(mode(&seeds_file), 0o600);
+    for path in [&secret_file, &seeds_file] {
+        assert!(!fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+    }
+    assert_eq!(secret.len(), 100);
+    assert_eq!(&secret[..4], b"MDS1");
+    assert_eq!(&seeds[..4], b"MST1");
+    let encoded = serde_json::to_vec(&value).unwrap();
+    assert!(!encoded.windows(4).any(|window| window == b"MDS1"));
+    assert!(!encoded.windows(4).any(|window| window == b"MST1"));
+
+    // 第二次 discovery 被拒绝，密钥文件一个字节都不改。
+    let error = rejected(lab.discovery(&profile));
+    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+    assert_eq!(secret, fs::read(&secret_file).unwrap());
+    assert_eq!(seeds, fs::read(&seeds_file).unwrap());
+}
+
+#[cfg(feature = "connectivity-dht")]
+#[test]
+fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
+    let lab = Lab::new("dht-join");
+    let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+    // 发现材料缺失时拒绝写出成员配置，也不留下半成品。
+    let error = rejected(lab.join(&profile, &[]));
+    assert!(error.ends_with("JOIN_DISCOVERY_REQUIRED"), "{error}");
+    assert!(!lab.device.join("member.json").exists());
+
+    success(lab.discovery(&profile));
+    success(lab.join(&profile, &[]));
+    let config: Value =
+        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+    let dht = &config["connectivity"]["dht"];
+    assert_eq!(config.as_object().unwrap().len(), 10);
+    assert_eq!(dht["announce"], json!(false));
+    assert_eq!(dht["allow_unverified_announce"], json!(false));
+    assert_eq!(
+        dht["secret_file"],
+        json!(lab.device.join("discovery.secret").to_string_lossy())
+    );
+    assert_eq!(dht["bootstrap"], json!([DHT_BOOTSTRAP]));
+    assert_eq!(
+        config["connectivity"].as_object().unwrap().len(),
+        1,
+        "私有 DHT 是唯一接线的后端"
+    );
+}
+
+#[test]
+fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configuration() {
+    let lab = Lab::new("no-dht");
+    success(lab.join(&lab.profile(Some([PROFILE_BOOTSTRAP])), &[]));
+    let config: Value =
+        serde_json::from_slice(&fs::read(lab.device.join("member.json")).unwrap()).unwrap();
+    assert!(config.get("connectivity").is_none());
+    assert_eq!(config.as_object().unwrap().len(), 9);
+}
+
+#[test]
+fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
+    let lab = Lab::new("dht-address");
+    // 公开地址落在 loopback scope 之外，域名和 IPv6 都不是字面 IPv4，端口 0 不可用。
+    for dht in [
+        json!(["1.1.1.1:6881"]),
+        json!(["example.invalid:6881"]),
+        json!(["[::1]:6881"]),
+        json!(["127.0.0.1:0"]),
+        json!(["0.0.0.0:6881"]),
+        json!([]),
+    ] {
+        let profile = lab.discovery_profile(dht);
+        let error = rejected(lab.join(&profile, &[]));
+        assert!(error.ends_with("BAD_NETWORK_PROFILE_DHT"), "{error}");
+        assert!(!lab.device.join("member.json").exists());
+        #[cfg(feature = "connectivity")]
+        {
+            let error = rejected(lab.discovery(&profile));
+            assert!(error.ends_with("BAD_NETWORK_PROFILE_DHT"), "{error}");
+            assert!(!lab.device.join("discovery.secret").exists());
+            assert!(!lab.device.join("discovery.seeds").exists());
+        }
+    }
+}
+
+#[cfg(not(feature = "connectivity"))]
+#[test]
+fn discovery_is_rejected_when_the_connectivity_feature_is_off() {
+    let lab = Lab::new("no-connectivity");
+    let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
+    let error = rejected(lab.discovery(&profile));
+    assert!(error.ends_with("CONNECTIVITY_FEATURE_DISABLED"), "{error}");
+    assert!(!lab.device.join("discovery.secret").exists());
+    assert!(!lab.device.join("discovery.seeds").exists());
 }

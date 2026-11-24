@@ -5,16 +5,18 @@
 //! 结果推断对端身份。
 use mesh_core::{
     Error, Result,
-    identity::node_id,
+    identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
 };
+#[cfg(feature = "connectivity")]
+use mesh_lab::connectivity::{DiscoverySecret, DiscoverySeeds};
 use mesh_lab::{NetScope, identity};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{ErrorKind, Read, Write},
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -29,6 +31,8 @@ const MAX_ENDPOINTS: usize = 2;
 /// 与 `Ticket::verify` 接受的 Authority 集合上限一致。
 const MAX_AUTHORITIES: usize = 4;
 const MAX_ALIAS: usize = 128;
+/// profile 可以为私有 DHT 钉住的最多受信 bootstrap 地址数，与成员配置的 `dht.bootstrap` 一致。
+const MAX_DHT_BOOTSTRAP: usize = 4;
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
 const CONTROL_SOCKET: &str = "/run/bee/member.sock";
 
@@ -43,6 +47,7 @@ struct RawProfile {
     bind: Vec<String>,
     scope: String,
     bootstrap_endpoints: Option<Vec<String>>,
+    dht_bootstrap: Option<Vec<String>>,
 }
 
 /// bootstrap 只来自管理员钉住的这份声明：公钥和它对应的票据文件。
@@ -63,6 +68,7 @@ struct Profile {
     scope: NetScope,
     scope_name: &'static str,
     endpoints: Vec<SocketAddr>,
+    dht_bootstrap: Vec<SocketAddrV4>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -269,6 +275,27 @@ impl Profile {
                 bounded(resolved).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?
             }
         };
+        // 私有 DHT 只向这里钉住的受信 bootstrap 查询：每项必须是落在这个 scope 内、端口非零的
+        // 字面 IPv4。域名和 IPv6 一律拒绝，配置里不会出现需要解析或绕过 scope 的地址。
+        let dht_bootstrap = match raw.dht_bootstrap.as_deref() {
+            None => Vec::new(),
+            Some(values) => {
+                if values.is_empty() || values.len() > MAX_DHT_BOOTSTRAP {
+                    return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                }
+                let mut parsed = Vec::with_capacity(values.len());
+                for value in values {
+                    let endpoint = value
+                        .parse::<SocketAddrV4>()
+                        .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_DHT"))?;
+                    if endpoint.port() == 0 || !scope.permits_address(IpAddr::V4(*endpoint.ip())) {
+                        return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                    }
+                    parsed.push(endpoint);
+                }
+                parsed
+            }
+        };
         Ok(Self {
             network,
             authorities,
@@ -278,6 +305,7 @@ impl Profile {
             scope,
             scope_name,
             endpoints,
+            dht_bootstrap,
         })
     }
 }
@@ -324,7 +352,30 @@ pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
     }))
 }
 
+/// 钉住的 bootstrap 身份只来自 profile：票据文件存在时用它证明该公钥仍由 Authority 授权。
+///
+/// 票据文件不存在时返回 `Ok(None)`，与既有 `join` 行为一致（文件缺失不算错误）；需要可核验
+/// 票据的入口（`discovery`）自己把 `None` 判成错误。错误码与 `join` 保持同一个。
+fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticket>> {
+    if !profile.bootstrap_ticket.try_exists()? {
+        return Ok(None);
+    }
+    let pinned = ticket_file(&profile.bootstrap_ticket)?;
+    if pinned.claims.subject != profile.bootstrap_public || pinned.claims.revoked {
+        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+    }
+    pinned.verify(profile.network, &profile.authorities, wall()?)?;
+    if node_id(&pinned.claims.subject) == device.id() {
+        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+    }
+    Ok(Some(pinned))
+}
+
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
+///
+/// profile 声明了私有 DHT bootstrap 时，成员配置只接线到 `discovery` 已经建立的密钥与种子：
+/// 只向钉住的受信 bootstrap 查询，`announce` 恒为 false，不访问公开 DHT。这里不证明查询成功，
+/// 也不证明两端可以互通。
 ///
 /// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
@@ -358,16 +409,8 @@ pub fn join(
     let wall = wall()?;
     ticket.verify(profile.network, &profile.authorities, wall)?;
     // bootstrap 身份只来自 profile；票据文件存在时用它证明钉住的公钥仍由 Authority 授权。
-    if profile.bootstrap_ticket.try_exists()? {
-        let pinned = ticket_file(&profile.bootstrap_ticket)?;
-        if pinned.claims.subject != profile.bootstrap_public || pinned.claims.revoked {
-            return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
-        }
-        pinned.verify(profile.network, &profile.authorities, wall)?;
-        if node_id(&pinned.claims.subject) == device.id() {
-            return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
-        }
-    }
+    // 票据文件缺失时这一段仍是成功的，与既有行为一致。
+    let _ = pinned_bootstrap(&profile, &device)?;
     let binds = match bind {
         Some(text) => {
             vec![address(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?]
@@ -383,6 +426,40 @@ pub fn join(
         }
         None => profile.endpoints.clone(),
     };
+    // profile 声明了私有 DHT 时，成员配置只能接线到已经建立的发现材料；这里只做只读校验，
+    // 既不创建密钥或种子，也不证明向 bootstrap 的查询能够成功。
+    #[cfg(feature = "connectivity-dht")]
+    let dht = if profile.dht_bootstrap.is_empty() {
+        None
+    } else {
+        let secret_file = directory.join("discovery.secret");
+        DiscoverySecret::load(&secret_file, profile.network)
+            .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
+        DiscoverySeeds::load(
+            &directory.join("discovery.seeds"),
+            profile.network,
+            device.id(),
+        )
+        .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
+        // `announce` 恒为 false：成员只查询钉住的受信 bootstrap，不向公开 DHT 公告自己。
+        Some(json!({
+            "dht": {
+                "secret_file": path_text(&secret_file),
+                "bootstrap": profile
+                    .dht_bootstrap
+                    .iter()
+                    .map(SocketAddrV4::to_string)
+                    .collect::<Vec<_>>(),
+                "announce": false,
+                "allow_unverified_announce": false,
+            }
+        }))
+    };
+    #[cfg(not(feature = "connectivity-dht"))]
+    if !profile.dht_bootstrap.is_empty() {
+        // 没有 DHT 后端时不能悄悄丢掉 profile 的私有发现声明。
+        return Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"));
+    }
     let config_path = directory.join("member.json");
     if fs::symlink_metadata(&config_path).is_ok() {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
@@ -431,6 +508,10 @@ pub fn join(
             "endpoints": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
         }]),
     );
+    #[cfg(feature = "connectivity-dht")]
+    if let Some(dht) = dht {
+        member.insert("connectivity".into(), dht);
+    }
     member.insert("initialize".into(), json!(true));
     member.insert("control_socket".into(), json!(CONTROL_SOCKET));
     write_config(&config_path, &Value::Object(member))?;
@@ -443,6 +524,69 @@ pub fn join(
         "first_start": "run bee.service once to create state; later starts restore only",
         "public_deployment_allowed": false,
     }))
+}
+
+/// 建立受信节点私有的 DHT 发现材料：一份 100 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
+///
+/// 成员只向 profile 钉住的受信 bootstrap 查询，配置里不存在公开 DHT 入口，`announce` 恒为
+/// false。这一步只建立发现材料与 `join` 的配置接线，不证明查询成功，也不证明两端可以互通。
+///
+/// 两个文件分开建立：密钥成功而种子失败时不回滚，状态目录可能只含其中一个文件；重试会因
+/// 存在性检查被拒绝，需要操作员核验后手工处理。
+#[cfg(feature = "connectivity")]
+pub fn discovery(profile: &Path, directory: &Path) -> Result<Value> {
+    let profile = Profile::load(profile)?;
+    let directory = checked_directory(directory)?;
+    let identity_path = directory.join("identity");
+    let device = match identity::load(&identity_path) {
+        Ok(device) => device,
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            return Err(Error::Invalid("DISCOVERY_IDENTITY_REQUIRED"));
+        }
+        Err(error) => return Err(error),
+    };
+    if profile.dht_bootstrap.is_empty() {
+        return Err(Error::Invalid("DISCOVERY_PROFILE_REQUIRED"));
+    }
+    // 种子只收录一个身份可核验的受信 bootstrap：票据缺失或与 profile 不符都不建立材料。
+    let ticket = pinned_bootstrap(&profile, &device)?
+        .ok_or(Error::Invalid("DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"))?;
+    let secret_file = directory.join("discovery.secret");
+    let seeds_file = directory.join("discovery.seeds");
+    DiscoverySecret::create(&secret_file, profile.network).map_err(|error| match error {
+        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Error::Invalid("DISCOVERY_SECRET_EXISTS")
+        }
+        other => other,
+    })?;
+    DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket]).map_err(
+        |error| match error {
+            Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
+                Error::Invalid("DISCOVERY_SEEDS_EXISTS")
+            }
+            other => other,
+        },
+    )?;
+    // 只报告路径和网络，密钥字节从不出现在输出里。
+    Ok(json!({
+        "event": "discovery_ready",
+        "network": hex(&profile.network),
+        "secret_file": path_text(&secret_file),
+        "seeds_file": path_text(&seeds_file),
+        "bootstrap": profile
+            .dht_bootstrap
+            .iter()
+            .map(SocketAddrV4::to_string)
+            .collect::<Vec<_>>(),
+        "public_dht": false,
+        "announce": false,
+    }))
+}
+
+/// 未启用 `connectivity` 时没有可用的发现材料实现，入口直接拒绝而不是假装成功。
+#[cfg(not(feature = "connectivity"))]
+pub fn discovery(_profile: &Path, _directory: &Path) -> Result<Value> {
+    Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
 }
 
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
