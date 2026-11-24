@@ -2,7 +2,7 @@
 
 Status: implemented
 
-已实现签名检查点/压缩、宿主持久化、反熵与原子ACL视图，未包含后续IPAM/Guest/OTel；验收范围见M8-02 Gate。
+已实现签名检查点与压缩、宿主持久化、反熵与原子 ACL 视图。
 
 ## Problem
 
@@ -20,7 +20,7 @@ Hello带本地base(seq,hash)、head(seq,hash)、物化摘要[32]；Diff带可提
 
 根确认过的乱序Record在有界等待表暂存，缺前驱/父/proof不生效，补齐后从连续位置推进；重复幂等。伪造输入不占持久槽；已验证缺依赖最多64项/64KiB/每Peer8项，有界超时后可丢等待副本并重抓，不丢已提交事实。proposal队列64项；诊断环64项，保存错误码与公开指纹，不保存敏感内容。
 
-M8-05真实内核分区揭示了一个已确认设计的实现缺陷：记录产生候选后、磁盘发布前收到的重复副本，会以旧head重新暂存；发布后旧项不会自动清理。修复先按**已持久head与完整commit指纹**对账：相同副本删除，不同有效seal交给Core保留根分叉fail-closed候选，不能把所有旧seq直接丢弃。磁盘busy期间不执行等待表TTL清理（数量/字节/每Peer上限仍不变）；否则慢I/O可能在可判断冲突前删掉有效分叉证据。完成发布后先对账、再过期仍缺依赖的副本。此变更不更改消息、权限或持久格式；RED/green及10轮日志单独保留，不重写M8-02历史结论。
+提交后必须先对账：相同副本删除，不同有效seal保留为根分叉fail-closed候选，不能把所有旧seq直接丢弃。磁盘busy期间不执行等待表TTL清理（数量/字节/每Peer上限仍不变），否则慢I/O可能在可判断冲突前删掉有效分叉证据。完成发布后再过期仍缺依赖的副本。
 
 ### 持久化与恢复
 
@@ -38,13 +38,13 @@ M8-05真实内核分区揭示了一个已确认设计的实现缺陷：记录产
 
 ### 托管启动与运行时接线
 
-M5 sequence路径固定追加`.m8-mode`作为不可覆盖绑定。M8-02使用M8B1；M8-03当前格式M8B2增加非零Realm，SHA256域升级v2，不静默兼容旧模式文件。0600/no-follow/UID校验，记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch/Realm。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
+M5 sequence路径固定追加`.m8-mode`作为不可覆盖绑定。当前格式M8B2用非零Realm，SHA256域升级v2，不兼容旧模式文件。0600/no-follow/UID校验，记录规范绝对M8状态路径、Network/Owner/治理公钥/Epoch/Realm。绑定存在时bind_member必须恢复M8，状态缺失/损坏或内存预算不足均启动失败，不能自动回退平权模式。根签发私钥不写进绑定；恢复默认不带签发者，可由操作员显式attach正确密钥。
 
-显式management且`initialize=false`的恢复必须保留原绑定：CLI在打开成员Journal/auth及成员socket/TUN之前检查，直接`enable_management`在打开治理状态之前检查。缺失返回`M8_BINDING_REQUIRED`，治理公钥/Epoch/Realm/规范路径冲突返回`M8_BINDING_CONFLICT`；恢复模式的save也不得创建缺失绑定。直接SDK恢复的原绑定路径确实缺失时，让治理状态加载器保留原`M8_STATE_REQUIRED`等错误；若文件存在但实际规范路径变化，则在状态打开前拒绝，不能因配置路径字符串相等而跳过核验。显式CLI恢复仍在成员持久状态打开前检查治理路径存在，保留原缺路径错误和无成员写入的顺序。`initialize=true`首次启用管理不受此缺失检查限制，文件格式、内存额度和授权floor不变。
+显式management且`initialize=false`的恢复必须保留原绑定：CLI在打开成员Journal/auth及成员socket/TUN之前检查，直接`enable_management`在打开治理状态之前检查。缺失返回`M8_BINDING_REQUIRED`，治理公钥/Epoch/Realm/规范路径冲突返回`M8_BINDING_CONFLICT`；恢复模式的save也不得创建缺失绑定。SDK恢复时若原绑定路径缺失，由治理状态加载器保留原`M8_STATE_REQUIRED`；文件存在但规范路径变化时在状态打开前拒绝，不因配置路径字符串相等而跳过核验。`initialize=true`首次启用管理不受此检查限制。
 
-上述显式恢复规则原先不覆盖省略 management 的自动入口。当前由[成员历史管理模式](member-management-history.md)补充：新成员 MSQ2 保留不可降级 managed 位，缺绑定不降级；旧 MSQ1 无绑定默认未知，操作方须显式核实旧模式，不从序号或 generation 猜测。MSQ1 不自动迁移且不能首次启用管理。整套状态回滚及并发替换本地文件的安全性仍不由这些模式判据证明。
+上述规则原先不覆盖省略 management 的自动入口。当前由[成员历史管理模式](member-management-history.md)补充：新成员 MSQ2 保留不可降级 managed 位，缺绑定不降级；旧 MSQ1 无绑定默认未知，操作方须显式核实旧模式，不从序号或 generation 猜测。MSQ1 不自动迁移且不能首次启用管理。整套状态回滚及并发替换本地文件的安全性仍不由这些模式判据证明。
 
-已读取并验证管理绑定时，统一成员入口只打开既有成员序号日志和授权floor：序号缺失返回`SEQUENCE_JOURNAL_REQUIRED`，授权floor缺失返回`AUTHORIZATION_STORE_REQUIRED`，两者同时缺失也不得重新创建。即使序号日志为pristine，也不能据此给受管身份初始化新的授权floor。实现使用不带create标志的日志打开路径及已有授权store的禁止创建模式，不用exists后再创建的检查；新开失败不会预留新的成员序号或打开成员socket。首次未受管启动及M6/Guest等其它Journal调用仍保留原入口行为，不新增持久字段或公开配置。此规则不检测另一份格式合法的旧文件组合，也不抵御本地管理员同时替换绑定和全部状态，恢复仍需外部新鲜性核验。
+已读取并验证管理绑定时，统一成员入口只打开既有成员序号日志和授权floor：序号缺失返回`SEQUENCE_JOURNAL_REQUIRED`，授权floor缺失返回`AUTHORIZATION_STORE_REQUIRED`，两者同时缺失也不得重新创建。即使序号日志为pristine，也不能据此给受管身份初始化新的授权floor。实现使用不带create标志的日志打开路径及已有授权store的禁止创建模式；新开失败不会预留新的成员序号或打开成员socket。首次未受管启动及M6/Guest等其它Journal调用保留原入口行为。此规则不检测另一份格式合法的旧文件组合，也不抵御本地管理员同时替换绑定和全部状态，恢复仍需外部新鲜性核验。
 
 Node只读Arc<State>与可用性标记在磁盘worker成功后整体发布，pending期间数据许可关闭但保留路径规划提示，避免单纯IP配置变化重置身份/Session。发送公共入口、完整已认证路径的成员/Relay角色、解密投递及无时钟receive_ip缓存读取都重验M8。Installer仅新增只读hops(path)访问器供app权限检查，不改PathManager状态流、DATA/Noise/Counter/Label/HopAuth/Replay或M7调度语义。
 
@@ -52,9 +52,9 @@ M8独立预留32MiB，旧默认资源上限不自动提高；显式启用M8的�
 
 submit_config成功表示进入有界内存待提交队列，不等于COMMITTED或持久确认；客户端保留签名Op并可在重启后重提交，OpID幂等。无签发者/无Peer时保留最多64个提案并周期转发；只有签名确认日志和其同步进度有持久承诺。ACK只在持久写入及ACL物化后发送，Peer ACK不推进本地head。
 
-M8-02阶段M6/M8共存曾显式拒绝。M8-03已有能力上限；当前首次启用须先 M8 后 M6（见[模式决定](member-management-history.md)），每次视图发布重新绑定M6 Plane，旧写/接收逐资源检查M8管理权限，Guest context同时检查共享ready/version，M6只能进一步拒绝；已解除互斥。Guest实际地址映射已按用户批准的per-cap ADR实现，范围见M8-03 Gate；权限组件通过与Guest内核地址验证仍分别归档。
+托管模式与 M6 可共存：首次启用须先 M8 后 M6（见[成员管理历史](member-management-history.md)），每次视图发布重新绑定M6 Plane，旧写/接收逐资源检查M8管理权限，Guest context同时检查共享ready/version，M6只能进一步拒绝。Guest实际地址映射按[Guest 地址粒度 ADR](m8-guest-addressing.md)实现；权限组件与Guest内核地址验证分别归档。
 
-M8P1为Realm绑定的IPAM本地镜像：124B上下文前缀及两个固定1MiB槽，父对两槽逐个解码验签并比较generation/attempt/终态水位。Config和IPAM共用容量1后台worker；候选先落盘后发布，任一I/O失败关闭允许视图。同步ACK只说明COMMITTED head及ACL物化，不代表外部内核已完成；member运行时显式require_address_routes，只有owned adapter执行成功且版本相符才confirm_address_routes并报告business_materialized。
+IPAM本地镜像是Realm绑定的：124B上下文前缀及两个固定1MiB槽，父对两槽逐个解码验签并比较generation/attempt/终态水位。Config和IPAM共用容量1后台worker；候选先落盘后发布，任一I/O失败关闭允许视图。同步ACK只说明COMMITTED head及ACL物化，不代表外部内核已完成；member运行时显式require_address_routes，只有owned adapter执行成功且版本相符才confirm_address_routes并报告business_materialized。
 
 ### 宿主恢复错误边界
 
@@ -72,14 +72,14 @@ SnapshotManifest含SnapshotID[32]和total_len:u32；SnapshotFetch含SnapshotID[3
 
 SQLite能减少手写存储逻辑，但当前固定有界日志可复用成熟文件防护与双slot恢复模式，不新增依赖。普通append WAL较省写放大，但需要额外的durable-head与损坏尾部判定；首版采用等效原子双slot，不静默丢弃可能包含已确认撤销的坏尾。只重发最新对象不能补丢失依赖，拒绝。
 
-模式绑定缺失时按已有成员Journal一律拒绝，会误拒正常未受管重启；另存模式标记或重解释Journal/auth字段会改变持久契约。本轮仅收紧显式恢复意图，不采用上述两种扩大范围的方案。
+模式绑定缺失时按已有成员Journal一律拒绝，会误拒正常未受管重启；另存模式标记或重解释Journal/auth字段会改变持久契约。因此仅收紧显式恢复意图，不扩大格式范围。
 
 ## Verification
 
-[源码绑定的阶段Gate](../evidence/m8-02/gate-final.json)：core29项、app管理23项（21项完整集成+2项审查修正定向）、既有Path31项通过，workspace build/fmt/Clippy通过；独立ACCEPT_PERSISTENCE_SCOPED与ACCEPT_RUNTIME_SCOPED，未决P0/P1=0。原失败、审查原文与父修正闭环见验证索引，不重跑既有昂贵Gate。
-
-分区、乱序、重复、丢失及重启后相同head和物化摘要；假ACK/进度不漏同步；海量缺失请求/依赖不越界；真实文件重开、破损任一slot、写失败poison、旧快照/丢撤销/同seq异hash均拒绝。源码未变不重复跑重型测试。
+以下事实必须成立：未验签或未持久的提交不推进本地head；假 ACK 与虚报进度不改变游标；缺依赖请求与等待表不超界；两 slot 任一破损、写失败、旧快照或同 seq 异 hash 均拒绝并关闭允许视图。
 
 ## Consequences
 
 固定双slot写放大和4096条容量均需实测，不宣称长期生产吞吐；签名快照不能抵抗本地管理员同时替换根与全部磁盘状态。在线压缩不是清空安全墓碑，若无法证明保留完整则不压缩、明确停写。
+
+配置与地址的状态边界见 [operations](../operations.md)，协议字节见 [protocol](../protocol.md)。

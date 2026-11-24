@@ -2,15 +2,15 @@
 
 Status: implemented
 
-本篇接口已通过独立审查与字节/签名向量验证并冻结；仅通用codec与默认关闭注册接缝已实现，不代表M6业务功能或真实网络Gate已通过。依据用户修订版v0.2及已确认目标。M4/M5归档不改写；[裸探针解释更正](../evidence/m6-00/interpretation-correction.md)是当前网络诊断结论。
+本篇冻结新增签名对象、策略 DAG、服务/VIP、Guest 授权与承载的字节和接口定义。字节与签名正确本身不构成权限判定、Guest 或服务已可用的依据。
 
 ## Problem
 
 M5已有身份/成员撤销、Gossip、邻接、E2E Noise和Path，但没有服务所有权、多管理员策略、Guest能力或TCP VIP。已有0x10 ServiceAnnounce只是旧通告codec，不含M6授权；MTK1 revision是正式成员授权世代，不能充当ACL修订。需要在不改变DATA/Noise/Label/HopAuth安全边界的前提下增加这些能力，并在原生网络验证，而不是要求NAT后的节点预先直连。
 
-历史审计：ADR0009/0012继续约束成员身份、序号、持久floor；0010/0011/0014/0015/0016继续约束Path、认证重入、健康、双栈和握手竞态。现有control-payload/Noise笔记部分重叠，保留原决定，不改写其理由。新M6对象不扩写旧M5R1 kind、不重新解释0x10/0x12、不改变MSQ1/MSF1布局。
+成员身份、序号与持久 floor 仍由 ADR 0009/0012 约束，Path、认证重入、健康、双栈与握手竞态由 ADR 0010/0011/0014/0015/0016 约束。新 M6 对象不扩写旧 M5R1 kind、不重新解释 0x10/0x12、不改变 MSQ1/MSF1 布局。
 
-本篇§3的frontier/历史依赖规则由[历史依赖安全收窄](m6-policy-frontier.md)部分取代，原理由保留；字节/签名ABI不变。
+§3 的 frontier 与历史依赖规则已收窄：历史父对象只作为当前有效子事件的祖先解析，不单独授权；字节与签名 ABI 不变。
 
 ## Decision
 
@@ -18,7 +18,7 @@ M5已有身份/成员撤销、Gossip、邻接、E2E Noise和Path，但没有服�
 
 - FullMember是M5已验证PoP、当前Ticket有效且未撤销的正式成员；不是收到公钥、Hint、Ticket缓存或Noise成功即可认定。所有有效FullMember（包括Relay-only角色）可管理M6 ACL/Guest授权；其DATA/Relay能力仍受原Ticket约束。
 - Guest是单NetworkID内、绑定临时Ed25519公钥的受限主体。GuestID为BLAKE3(`mesh-guest-id-v1\0` || NetworkID || GuestPublic)，32B。Guest的Noise crypto NodeID仍按既有identity::node_id派生，二者不可混用。
-- Guest不进入正式Members或Node的普通Trust/Gossip/规划图。可为已验Grant创建**仅握手/指定Path使用的临时证书验证投影**以复用现有Handshake。冻结类型隔离：`VerifiedGuestContext`只能由完整授权检查产生；`GuestHandshake`内部私有持有Handshake及其两端证书投影，`GuestSession`私有持有Session及Grant/方向/期限；无Deref/From/Into/公开getter返回Trust、Handshake或Session，并以compile_fail doctest验证普通API拒绝Guest上下文（不引入trybuild依赖）。即使内部为复用crypto而标记data=true，也不是正式成员事实。只有Guest专用构造器接受该上下文，普通Node/Path/Gossip API不接受GuestContext；不得将投影传入普通成员准入或权限判断，也不得由Noise成功反向建立FullMember。接收入口产生明确的Member/Guest授权上下文，未知主体不产生上下文。
+- Guest不进入正式Members或Node的普通Trust/Gossip/规划图。可为已验Grant创建**仅握手/指定Path使用的临时证书验证投影**以复用现有Handshake。冻结类型隔离：`VerifiedGuestContext`只能由完整授权检查产生；`GuestHandshake`内部私有持有Handshake及其两端证书投影，`GuestSession`私有持有Session及Grant/方向/期限；无Deref/From/Into/公开getter返回Trust、Handshake或Session，并以编译期检查保证普通 API 拒绝 Guest 上下文。即使内部为复用crypto而标记data=true，也不是正式成员事实。只有Guest专用构造器接受该上下文，普通Node/Path/Gossip API不接受GuestContext；不得将投影传入普通成员准入或权限判断，也不得由Noise成功反向建立FullMember。接收入口产生明确的Member/Guest授权上下文，未知主体不产生上下文。
 - ExternalClient无Mesh身份，只能进入明确ExposureLease指定服务；后端自行认证。管理员可以改ACL，不等于可接管Service所有权，更不等于可晋升Guest为成员。
 - 已被入侵但仍有效的FullMember拥有管理员权力，无法承诺抵御其合法签署的恶意策略。签名与资源预算防伪造/无界资源，不提供多管理员共识或分区瞬时撤销。
 
@@ -38,7 +38,7 @@ OriginEdPublic就是Issuer，无第二个隐含签发者；IssuerMembershipRevis
 
 Issued/NotBefore非零，Expires大于两者；Policy永久项/Revocation用u64::MAX显式表示无期限，其他kind禁止永久。接收要求Issued<=wall+5、NotBefore<=wall<Expires。只有完成签名、主体资格和类型语义验证才锚定单调期限；重复不续期，已观察到失效不可因回拨复活。ServiceInstance最长30秒；Definition最长3600秒；Guest/Exposure/Consent默认900秒、最长86400秒，且Consent不晚于Grant；实际许可/签发者有效性可更短。
 
-Codec的decode/签名验证只是字节/密码学验证，不等于FullMember资格、PoP、资源或策略授权。接口必须将这点写进文档，不能返回名为AuthorizedMember的结果。
+Codec的decode/签名验证只是字节/密码学验证，不等于FullMember资格、PoP、资源或策略授权，因此不能返回名为AuthorizedMember的结果。
 
 ### 3. Policy DAG：因果父引用、冲突拒绝、撤销优先
 
@@ -99,19 +99,19 @@ Revocation Body：`TargetKind:u8 | TargetObjectOrPrincipalID[32]`。TargetKind�
 
 GuestConsent Body：`GrantID[32] | GuestLocalServiceID[16] | MemberID[32] | TargetPort:u16 | ConsentRevision:u64 | MappingNonce[16]`，106B。Origin必须等于该Grant GuestPublic，只有Guest可签，不能走成员Gossip入口。Guest本机配置显式把LocalServiceID映射到127.0.0.1或::1的相同端口，默认无映射；无Consent、不同成员/方向/端口、旧revision/nonce均拒绝。Consent撤销/到期关闭对应连接；Grant不授权任意本地端口。
 
-ExposureLease Body：`ExposureID[16] | ServiceID[16] | ListenFamily:u8 | ListenAddress[16] | ListenPort:u16 | SourceCount:u8(0..4) | (Family:u8,Address[16],PrefixBits:u8)[count] | ConnectionLimit:u16 | RateBytesPerSecond:u32 | PolicyHead[32] | Flags:u8`。IPv4前12B零，CIDR规范化、严格排序/唯一。Flags bit0显式公网绑定，bit1强制关闭既有临时连接且必须1，其余拒绝。默认loopback；非loopback须显式bit0、有效本地测试许可或未来生产许可、可核验来源/接口/租期/配额。RealNetworkTest中SourceCount必须非零；监听只到固定ServiceID。随机端口/IP来源不作为强身份。敏感服务必须后端原生认证，TLS/SSH原样透传、不在Edge终止。
+ExposureLease Body：`ExposureID[16] | ServiceID[16] | ListenFamily:u8 | ListenAddress[16] | ListenPort:u16 | SourceCount:u8(0..4) | (Family:u8,Address[16],PrefixBits:u8)[count] | ConnectionLimit:u16 | RateBytesPerSecond:u32 | PolicyHead[32] | Flags:u8`。IPv4前12B零，CIDR规范化、严格排序/唯一。Flags bit0显式公网绑定，bit1强制关闭既有临时连接且必须1，其余拒绝。默认loopback；非loopback须显式bit0、有效本地测试许可、可核验来源/接口/租期/配额，且SourceCount必须非零。监听只到固定ServiceID。随机端口/IP来源不作为强身份。敏感服务必须后端原生认证，TLS/SSH原样透传、不在Edge终止。
 
 ### 6. 承载、资源与持久性
 
-计划新增MCTL 0x13：Envelope.header.message_type=0x13（code不在Payload重复编码）；Payload精确为`ObjectLen:u16 | M6R1[ObjectLen] | ExtensionsLen:u16 | TLVs[ExtensionsLen]`。ObjectLen等于完整M6R1长度176..800，800不包含长度字段或扩展尾；整段Payload在v1所有承载上均<=989B，因此最大对象时扩展最多185B，同时遵守既有32扩展/1024B全局上限、严格排序和未知critical拒绝。扩展不得承载额外授权；0x8007只允许SIGNAL1/step1上下文，不能出现在ServiceObject/ACK/其它消息。无自动ACK，走现有已认证FullMember直邻、Cookie/CONTROL验签/replay、限速和有界Gossip。未知旧对端按未知code拒绝；用Node能力位1<<16宣告M6，仅向已验证宣告支持的成员发送。0x10不获得任何M6 Registry写权限。
+新增MCTL 0x13：Envelope.header.message_type=0x13（code不在Payload重复编码）；Payload精确为`ObjectLen:u16 | M6R1[ObjectLen] | ExtensionsLen:u16 | TLVs[ExtensionsLen]`。ObjectLen等于完整M6R1长度176..800，800不包含长度字段或扩展尾；整段Payload在v1所有承载上均<=989B，因此最大对象时扩展最多185B，同时遵守既有32扩展/1024B全局上限、严格排序和未知critical拒绝。扩展不得承载额外授权；0x8007只允许SIGNAL1/step1上下文，不能出现在ServiceObject/ACK/其它消息。无自动ACK，走现有已认证FullMember直邻、Cookie/CONTROL验签/replay、限速和有界Gossip。未知旧对端按未知code拒绝；用Node能力位1<<16宣告M6，仅向已验证宣告支持的成员发送。0x10不获得任何M6 Registry写权限。
 
 0x13唯一新的可选critical TLV为0x8008 HistoricalMembershipProof，value恰为189B原MTK1，仅在Policy对象历史父响应上使用；对应Payload字段historical_ticket。codec只验证形状，运行时还须本地pending父hash匹配、原Authority签名/网络/Origin/revision/Issued窗口，以及该对象只作已签子事件祖先。它不是额外正向授权，不得传入M5 admit_member_ticket，不得刷新成员/对象期限。最大Policy741B+长度4B+TLV193B=938B，仍<=989。其它消息上的0x8008拒绝；无该扩展的普通ServiceObject保留空ExtensionsLen。未来新扩展仍需ADR。
 
-计划关键TLV0x8007 `GuestGrant` 只在M6明确启用的SIGNAL1接纳支路使用；先原Cookie/准入额度，再验证Grant/当前成员签发权/ACL和Guest外层签名持钥证明，才分配受限握手。检查总帧预算，不能容纳时仅允许已有可靠受控TCP承载，不静默超UDP预算或减签名检查。Guest无权发0x13/0x12普通Gossip。未知关键TLV旧节点拒绝，不退回普通成员。
+关键TLV 0x8007 `GuestGrant` 只在M6明确启用的SIGNAL1接纳支路使用；先原Cookie/准入额度，再验证Grant/当前成员签发权/ACL和Guest外层签名持钥证明，才分配受限握手。检查总帧预算，不能容纳时仅允许已有可靠受控TCP承载，不静默超UDP预算或减签名检查。Guest无权发0x13/0x12普通Gossip。未知关键TLV旧节点拒绝，不退回普通成员。
 
 v1上限：64服务定义、256实例（每服务16）、1024签名策略事件（每PolicyKey最多128个，包含已过期/冲突/水位，不GC）、32活Guest/256保留Grant槽、1024 Consent floor槽、1024不可驱逐撤销事实槽（跨世代重签证明也占槽）、16 Exposure、64活代理连接（每入口16）、64传播队列、每对象32次扇出/秒、全局32控制对象/秒。旧M5预算继续独立有效。M6预留16MiB协议/代理缓冲预算，连接双向buffer每侧16KiB；实际RSS/CPU另测，不由静态预算冒称证明。无效/未认证输入不得占持久槽；有效负向决定遇无法保存/容量耗尽，持久标记M6策略不可用并停止M6新访问和临时连接，不能忽略撤销后继续允许。M5既有L3不因此被改成Guest权限。
 
-独立M6 store，不能改MSF1。复用0600/O_NOFOLLOW/UID/锁/先sync后发布、双slot且任一损坏拒绝的模式；固定上限，不动态扩盘。最小持久事实与恢复接口在下节冻结，具体slot字节由M6-01存储ADR冻结后再实现；不能让落盘实现自行改变本篇授权事实。MSQ1格式的独立`m6.sequence`用于M6内部对象签发，旧CONTROL继续自己的journal；新签名域不同，不混用接收高水位。不能新建内存计数器逃避崩溃/重启。Guest默认每次新临时密钥；若明确持久身份则同样配对journal/floor，缺失不得重置。所有私钥只进受保护角色文件或本机内存，审计只记公开对象hash/判定/资源，不记业务内容。
+独立M6 store，不能改MSF1。复用0600/O_NOFOLLOW/UID/锁/先sync后发布、双slot且任一损坏拒绝的模式；固定上限，不动态扩盘。最小持久事实与恢复接口在下节冻结，具体 slot 字节由存储实现确定，但不能改变本篇授权事实。MSQ1格式的独立`m6.sequence`用于M6内部对象签发，旧CONTROL继续自己的journal；新签名域不同，不混用接收高水位。不能新建内存计数器逃避崩溃/重启。Guest默认每次新临时密钥；若明确持久身份则同样配对journal/floor，缺失不得重置。所有私钥只进受保护角色文件或本机内存，审计只记公开对象hash/判定/资源，不记业务内容。
 
 ### 6a. 最小持久事实、恢复和例行成员续期
 
@@ -123,7 +123,7 @@ M5成员revision续期会退休旧认证上下文，这是原语义，不承诺M
 
 已经受理的负向事实不能因原签发者续期而停止传播：仍有效的FullMember见证可按自己的当前revision重新签发等效Policy DENY/REVOKE（引用已知旧头，历史父依前述证明解析）或其有权限签发的Guest/Exposure撤销，保留原floor且只在旧传播凭据失效/世代变化时刷新，不每tick无限制造新事件。ServiceOwner专属撤销仍须Owner权限；旧Definition/Instance自身revision已失效时不会继续提供服务。若没有任何可达的当前成员保存撤销见证，只能依赖短期凭据失效边界，不能承诺跨分区瞬时撤销。
 
-每PolicyKey128事件和全局1024事件是硬的v1运行预算，每次重签/合并都消耗预算；不能以租约到期抹水位腾空间。运行时公开剩余预算，在达到上限前报告需要受审计checkpoint/新版本迁移；当前版本满即拒绝而不是无限运行承诺。Consent floor逻辑key绑定GrantID+cap索引，未列入Grant的LocalService/成员/端口在分配槽前拒绝；接受Grant时预留其最多4个floor槽，任何floor无法保存必须拒绝M6授权。上述表上限合计3664槽，低于全局4096，不能靠超额驱逐已撤销状态。验收用定向单测模拟多次revision续期、父不全、旧签名重放以及达到每key/总上限，不用物理故障重跑推算长期寿命。
+每PolicyKey128事件和全局1024事件是硬的v1运行预算，每次重签/合并都消耗预算；不能以租约到期抹水位腾空间。运行时公开剩余预算，在达到上限前报告需要受审计checkpoint/新版本迁移；当前版本满即拒绝而不是无限运行承诺。Consent floor逻辑key绑定GrantID+cap索引，未列入Grant的LocalService/成员/端口在分配槽前拒绝；接受Grant时预留其最多4个floor槽，任何floor无法保存必须拒绝M6授权。上述表上限合计3664槽，低于全局4096，不能靠超额驱逐已撤销状态。
 
 ### 7. TCP VIP与Guest数据通路
 
@@ -131,52 +131,46 @@ VIP使用专属owned namespace中的/32、/128和现有TUN，不改宿主普通�
 
 复用std TCP socket与内核TCP，不引入新用户态TCP栈；accept后Round Robin选本地健康且授权的实例，连接固定后端；经现有M5 NodeIP/TUN/E2E Session/Path连接Backend。健康间隔1s、超时500ms、最多4个并行probe/global16次每秒；失败后新连接选其它健康实例，不迁移既有连接。connect超时3s、idle30s，半关闭传播FIN，RST/超时释放双向资源；已转发字节不重试到其它backend。
 
-Guest也是同一Rust程序的独立模式。v1选择**受限owned namespace/TUN加本地TCP Connector**，复用真实内核TCP与既有Noise/IP DATA，而非把自造字节流塞入原DATA（Session严格validate_ip）。可使用已有user-namespace helper；环境需要额外CAP时如实报告，不安装VPN系统服务。无特权纯用户态TCP栈不是本轮必要目标。
+Guest也是同一Rust程序的独立模式。v1选择**受限owned namespace/TUN加本地TCP Connector**，复用真实内核TCP与既有Noise/IP DATA，而不是把自造字节流塞入原DATA（Session严格validate_ip）。可使用已有user-namespace helper；环境需要额外CAP时如实报告，不安装VPN系统服务。
 
-GuestHandshake可以内部复用既有证书的7200秒crypto窗口，但这不是授权期限；Guest包装器每次handshake读写/finish、Path、新连接与数据交付都检查Grant/Consent/测试许可/成员资格的最短有效deadline，Session重钥仍遵守原3600秒/Counter阈值。不得因为证书尚有效继续使用过期Grant，不为缩短证书而改既有Noise payload/prologue。
+GuestHandshake可以内部复用既有证书的7200秒crypto窗口，但这不是授权期限；Guest包装器每次handshake读写/finish、Path、新连接与数据交付都检查Grant/Consent/许可/成员资格的最短有效deadline，Session重钥仍遵守原3600秒/Counter阈值。不得因为证书尚有效继续使用过期Grant，不为缩短证书而改既有Noise payload/prologue。
 
 同一Guest crypto身份只允许一个活Grant上下文；切换Grant必须退休旧会话，多个不同Guest彼此独立。为不依赖跨节点全局计数共识，Grant ConnectionLimit>=CapabilityCount，额度按规范排序cap的索引确定性拆分：q=Limit/count，前Limit%count条再加1；各cap只在其指定Member endpoint执行此上限，总分配不超Limit。全局/入口上限可进一步拒绝。每条cap绑定独立虚拟目的IP/端口映射，不能让多个策略资源共享无法区分的Guest五元组而选择更宽松授权；回复只匹配既有流。方向撤销对应cap的连接，不销毁另一方向仍有效的cap。
 
 Guest端IP/Label是会话内的受限leaf映射，不发布普通Node/Link/路由；正式成员图仅含FullMember。成员依据Grant创建特定Guest endpoint到特定成员的Path；必要时利用已有成员Relay，但Guest自身绝不能Transit。所有Label由既有唯一分配器拥有，不能另起冲突池。Guest证书验证投影只允许该Grant的endpoint/有限路径；控制分发按主体类型白名单，普通成员API永远不拿Guest投影授权。
 
-Guest→Member的E2E Noise endpoint必须是实际服务目标Member；Member→Guest endpoint是Guest，Relay只转发密文，不能以Edge解密再加密冒充同一E2E。两侧执行Guest-only IP/TCP预过滤，但安全边界必须在正式成员的入向leaf endpoint（不能信任Guest自检）；过滤位于Session认证/解密之后、TUN写入与新流建立之前，不修改原Session::validate_ip。每个新TCP SYN在路径/端口建立前检查方向、Grant、当前ACL、member资格、配额和Guest本地Consent；回包仅归属于已允许五元组，不能当作反向新连接授权。禁止IPv4分片/IPv6扩展头规避端口ACL；本轮Guest只接纳完整无片TCP，解析失败拒绝。已有M5普通L3语义不变。
+Guest→Member的E2E Noise endpoint必须是实际服务目标Member；Member→Guest endpoint是Guest，Relay只转发密文，不能以Edge解密再加密冒充同一E2E。两侧执行Guest-only IP/TCP预过滤，但安全边界必须在正式成员的入向leaf endpoint（不能信任Guest自检）；过滤位于Session认证/解密之后、TUN写入与新流建立之前，不修改原Session::validate_ip。每个新TCP SYN在路径/端口建立前检查方向、Grant、当前ACL、member资格、配额和Guest本地Consent；回包仅归属于已允许五元组，不能当作反向新连接授权。禁止IPv4分片/IPv6扩展头规避端口ACL；Guest只接纳完整无片TCP，解析失败拒绝。已有M5普通L3语义不变。
 
-临时Guest/Exposure在本机已知撤销/到期后1000ms内停止新连接并shutdown既有连接，回收路径/映射；用真实时钟测试，不承诺分区远端瞬时知道。每Guest独立计数和撤销，单方向撤销只关闭该方向授权所建连接。全局64活代理连接和每入口16为更严格的最终上限，Grant额度不是容量预留，超额在创建后端连接前拒绝。
+临时Guest/Exposure在本机已知撤销/到期后1000ms内停止新连接并shutdown既有连接，回收路径/映射；期限按真实时钟判定，不承诺分区远端瞬时知道。每Guest独立计数和撤销，单方向撤销只关闭该方向授权所建连接。全局64活代理连接和每入口16为更严格的最终上限，Grant额度不是容量预留，超额在创建后端连接前拒绝。
 
-### 8. 原生网络测试许可与证伪
+### 8. 宿主能力许可
 
-保留PUBLIC_DEPLOYMENT_ALLOWED=false、旧ControlledPublic默认硬关闭。新增**显式宿主能力许可**，不能只选enum即开启：受保护本地permit绑定NetworkID、当前源码/审查hash、四台允许机器的公开身份、实际物理接口/地址、Bootstrap/Edge endpoint、端口/来源、预算和不超过900秒截止时间；构造Node/Manager/TLS/拨号必须同一许可，公共poll/send/connect入口重验截止并关闭到期监听。网络输入不能生成此许可；不开机默认监听公网。
+保留PUBLIC_DEPLOYMENT_ALLOWED=false，旧ControlledPublic默认硬关闭。真实网络使用需要**显式宿主能力许可**，不能只选enum即开启：受保护本地permit绑定NetworkID、当前源码/审查hash、允许机器的公开身份、实际物理接口/地址、Bootstrap/Edge endpoint、端口/来源、预算和不超过900秒的截止时间；构造Node/Manager/TLS/拨号必须使用同一许可，公共poll/send/connect入口重验截止并关闭到期监听。网络输入不能生成或放宽此许可，默认不监听公网。
 
-本地permit格式固定为最多64KiB的UTF-8 JSON，未知字段/重复键/NaN/错类型拒绝。必需字段：version=1、purpose=real_network_test、network_id、local_node_id、source_manifest_sha256、review_sha256、operator_authorization_sha256、created_at、expires_at（1..900秒间隔）、hosts（最多4，来自四台授权机器的名称/公钥/网络组）、interfaces（精确物理网卡及地址）、allowed_endpoints（至多512个已知tuple或由授权观测确认的NAT tuple）、listeners（精确协议/地址/端口/来源）、max_connections<=64、max_bytes_per_second<=16777216、control_objects_per_second<=32、cleanup_id。所有ID/hash为固定小写hex、时间/计数为精确整数而非bool。只从owned regular 0600/no-follow本地文件加载；网络消息不能创建或放宽permit。构造时核对源码/审查hash、期限、local身份、四机集合；before-bind/dial/send/poll再次检查适用tuple/接口和最短deadline。新NAT映射只有四台已授权机器的实际观测/持钥认证与登记能加入，不能因任意Gossip Hint向未知第三方试探。地址证明不足就不发包而非猜测扫描。
+permit为最多64KiB的UTF-8 JSON，未知字段/重复键/NaN/错类型拒绝。必需字段：version=1、purpose=real_network_test、network_id、local_node_id、source_manifest_sha256、review_sha256、operator_authorization_sha256、created_at、expires_at（1..900秒间隔）、hosts（最多4台授权机器的名称/公钥/网络组）、interfaces（精确物理网卡及地址）、allowed_endpoints（至多512个已知tuple或由授权观测确认的NAT tuple）、listeners（精确协议/地址/端口/来源）、max_connections<=64、max_bytes_per_second<=16777216、control_objects_per_second<=32、cleanup_id。ID/hash为固定小写hex，时间/计数为精确整数而非bool。只从owned regular 0600/no-follow本地文件加载；构造时核对源码/审查hash、期限、本地身份与授权机器集合，before-bind/dial/send/poll再次检查适用tuple/接口和最短deadline。新NAT映射只有已授权机器的实际观测与持钥认证能加入，不能因任意Gossip Hint向未知第三方试探。地址证明不足就不发包，不猜测扫描。
 
-许可授权真实测试，不冒充生产Go。地址范围只是筛选，最终用实际socket、route-get、物理接口抓包、Tailnet五元组排除及负对照判断；不能只凭100.x地址数值判Tailnet（CGNAT可能真实）。现有Tailscale/WireGuard/GRE只作管理，不为Mesh业务提供旁路。失败的候选有界冷却/打洞/原生TCP回退/Relay，不要求初始直连；手动SSH下发Peer候选只能计OOB组件，不能计自治Bootstrap。
-
-运行前登记本机/work/30/31角色和网络组（30/31同网）、具体待用端口；默认UDP47817/47819，必要TCP与Exposure端口逐次登记，不碰47818。仅向已授权机器/其真实映射地址发送，不扫网；来源限制/限速/期限/自动清理不可省。抓包只留被测五元组，运维SSH可能经过tailscale0但不能计业务。固定10轮故障循环，隔离真实Underlay后业务必须失败或经已验证原生备用恢复，不关闭管理通道。每轮记录后端/Path/字节摘要、恢复与清理；不由10次估计生产P99。
-
-N01/N05/N06不足只能BLOCKED，原始FAIL保留；全量适用M4/M5/G-S0/G-S1、当前workspace及指定fuzz/ASan按阶段实际执行，不能仅因源码未改而全免。历史M5 Tailnet物理十轮不为交接/文档重跑，不冒充原生数据。
+许可授权实际网络运行，不冒充生产Go。地址范围只是筛选，须用实际socket与路由状态判断，不能只凭100.x地址数值判Tailnet（CGNAT可能真实）。现有Tailscale/WireGuard/GRE只作管理，不为Mesh业务提供旁路。失败的候选有界冷却后走打洞/原生TCP回退/Relay，不要求初始直连；手动SSH下发Peer候选只能计OOB组件，不能计自治Bootstrap。只向已授权机器及其真实映射地址发送，不扫网；来源限制、限速、期限和自动清理不可省。
 
 ## Alternatives considered
 
 - 墙钟LWW结构最小且容易复制，但并发旧ALLOW可能覆盖撤销；选有界因果DAG与冲突拒绝。代价是分区可用性较低、缺父需同步、达到容量需显式维护而非偷偷GC。
 - 直接复用MTK1 revision/MSF1可少一份存储，却把ACL更新变成成员重新授权，且破坏旧布局；采用新对象/新store，保留M5身份语义。
 - Guest进入普通Members后逐个加deny检查便于复用，但一个漏检就可能获得Gossip/Transit/admin；选单独授权上下文，只在受限路径中投影已验证公钥。
-- Guest自造可靠字节流或新用户态TCP栈可以免TUN，但现有DATA只承载IP，另造流控/重传/半关闭扩大风险；v1复用owned TUN/内核TCP。未来确有无namespace平台需求时单独评审，不谎称本轮已支持。
-- 仅localhost Forwarder无需VIP资源管理，但无法交付真实VIP；选择测试owned namespace的真实地址，避免污染宿主。
-- 裸探针预先成功和Tailnet Underlay都易于得到绿色连通，却分别排除了穿透目标和违反原生要求；选择真实Mesh路径验证，保持失败证据。
+- Guest自造可靠字节流或新用户态TCP栈可以免TUN，但现有DATA只承载IP，另造流控/重传/半关闭扩大风险；v1复用owned TUN/内核TCP。无namespace平台的需求须单独评审，不在v1范围。
+- 仅localhost Forwarder无需VIP资源管理，但无法交付真实VIP；选用owned namespace中的真实地址，避免污染宿主。
+- 裸探针或 Tailnet Underlay 容易得到绿色连通，却分别绕过了穿透目标和原生路径要求；选择真实 Mesh 路径验证。
 
 ## Verification
 
-M6-00：本篇所有新增对象/权限/状态/预算有明确接口，wire/signature与关键布局Golden Vectors、未知版本/长度/签名/域/类型负例通过，独立审查P0/P1清零后冻结。Codec PASS不等于权限/Guest/服务实现。
-
-M6-01～05：按A01～A16逐项验证，包括两管理员、未知/Guest同字段拒绝、并发头顺序无关、旧允许重放、重启floor、发布委托、20连接RR、故障新连、字节摘要/FIN/RST/背压、唯一Service Exposure、双向独立撤销和Consent。M6-06：N01～N09、资源/性能数据、独立安全审查、原始命令/日志与执行source/binary/helper hash对应，最终聚合负测和清理。未实施/未测不能用此ADR宣称PASS。
+字节与签名向量、未知版本/长度/签名/域/类型的负例必须在编码层拒绝。权限判定、Guest 与服务行为另行验证，不能从 codec 结果推定。
 
 ## Consequences
 
-任何适用DENY均保留到有效合并显式覆盖，恶意但仍有效的FullMember可造成拒绝服务，这是全员管理员信任模型的可用性代价。因果事件与tombstone不GC使长期运行达到固定容量时会拒绝；VIP派生也可能碰撞，拒绝后须新NamespaceKey/ServiceID而非隐式改址，不保证64个任意ServiceID都可同时映射。上述均为v1明确限制，后续须以持久checkpoint及抗重放证明单独迁移。受限Guest集成触及认证与Path共享接缝，需要父独占这些文件、独立权限提升审查，不能因组件易写而绕过。公网可达入口/上游条件尚未由裸探针确定，后续实际Mesh与路径观测裁决；授权不等于自然保证任意网络可穿透。没有生产PKI、恶意磁盘回滚或已入侵FullMember隔离承诺。
+任何适用DENY均保留到有效合并显式覆盖，恶意但仍有效的FullMember可造成拒绝服务，这是全员管理员信任模型的可用性代价。因果事件与tombstone不GC使长期运行达到固定容量时会拒绝；VIP派生也可能碰撞，拒绝后须新NamespaceKey/ServiceID而非隐式改址，不保证64个任意ServiceID都可同时映射。上述均为v1明确限制，后续须以持久checkpoint及抗重放证明单独迁移。受限Guest集成触及认证与Path共享接缝，权限提升需单独审查，不能因组件易写而绕过。公网可达入口与上游条件由实际 Mesh 与路径观测裁决，许可不等于任意网络可穿透。没有生产PKI、恶意磁盘回滚或已入侵FullMember隔离承诺。
 
 
-## M6-00 实际冻结证据
+## 默认关闭的承载接缝
 
-独立收口FREEZE_READY，P0/P1=0，见[报告](../evidence/m6-00/independent-review-closure.md)。[通用对象/承载与默认关闭候选](../evidence/m6-00/codec-candidate.json)执行core lib130、wire51、mesh-lab lib195普通通过（6 ignored本轮未执行），格式/check/Clippy/Ruff通过，10份实际签名Golden Vector另经OpenSSL验证。业务Policy/Registry/Guest和原生Mesh Gate尚未通过，不能从codec推导其PASS。
+0x13默认关闭在原外层验签/额度之后、replay/响应/转发之前，不产生M6正向状态；重复报文仍受签名/邻居预算限制。显式开启必须先恢复M6持久seq/floor/Policy状态，并按对象时效、revision、冲突重验，不能将此前未受理帧当作已授权，也不能仅靠外层replay防旧权限复活。0x8008与0x8006是不同枚举字段与分发支路，historical_ticket不能进入admit_member_ticket。
 
-0x13默认关闭在原外层验签/额度之后、replay/响应/转发之前，不产生M6正向状态；重复报文仍受签名/邻居预算限制。未来显式开启必须先恢复M6持久seq/floor/Policy状态并按对象时效/revision/冲突重验，不能将此前未受理帧当已授权，也不能仅靠外层replay防旧权限复活。0x8008与0x8006是不同的枚举字段/分发支路，historical_ticket不能进入admit_member_ticket。
+承载字节以 [protocol](../protocol.md) 为准，Guest 进程与数据通路见 [guest-runtime](../guest-runtime.md)，启停与资源预算见 [operations](../operations.md)。

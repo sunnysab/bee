@@ -12,7 +12,7 @@ use std::{
 const NETWORK: NetworkId = [7u8; 32];
 const OTHER: NetworkId = [8u8; 32];
 
-/// Frozen in `docs/evidence/connectivity/discovery-key-vectors.json`.
+/// Known answers for discovery key derivation and record encoding.
 struct Vector {
     name: &'static str,
     network: &'static str,

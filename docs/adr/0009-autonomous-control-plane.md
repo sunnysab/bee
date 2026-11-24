@@ -74,22 +74,6 @@ Planner只接受已授权/已确认图：端点DATA授权、中间跳Relay授权
 
 Controller是唯一运行时集成者：根据拓扑设置本地控制next-hop，经真实E2E Noise后调用已有Installer.install，只有PATH_READY路径才进入PathManager。周期续租/失效/撤销走既有状态机。变化/重启只产生新PathID或严格对应generation的通知，旧记录、旧ABORT、旧候选不得复活旧Label。路径/流/失败冷却/在建事务/诊断队列都有硬上限。M5不实现单流带宽聚合。
 
-## 文件所有权与阶段门禁
-
-本任务为multi-seam，父独占共享CONTROL/Node/Session/Path状态机；子代理仅read/edit/write明确文件，reviewer仅read，禁止搜索/Shell/嵌套代理；父执行命令并提交。全部搜索只在当前仓库及下列明确worktree，不扫描主目录。
-
-| Lane | Worktree | 唯一写文件/边界 | 下一验收 |
-|---|---|---|---|
-| A | /tmp/bee-m5-membership | core/membership.rs、core/discovery.rs | Ticket/撤销/有界候选纯组件 |
-| B | /tmp/bee-m5-topology | core/topology.rs | 记录编码/签名/重放/双向链路图纯组件 |
-| C | /tmp/bee-m5-routing | path/routing.rs | 模拟已确认图的直连、多跳、备用和ACL |
-| D | /tmp/bee-m5-review | 只读ADR/组件/集成 | 独立安全审查与负例建议 |
-| E | /tmp/bee-m5-physical | docs/m5-physical.md、scripts/m5-physical.py | 物理机inventory/安全预检方案，不自造外部机器 |
-| Parent | 当前主树 | 共享接口注册、CONTROL/Node/序号journal、集成、Gate和证据 | M5-00→01/02→03→04→05→06 |
-
-M5-01/02组件可并行，03先模拟图；04必须等语义与规划稳定后接线。真实故障恢复固定10轮，大型fuzz/ASan集中稳定集成和最终Gate，不重复M4历史验收。
-
-三台真实物理机的受控私有SSH inventory、主机归属与网络修改权限尚未提供，物理预检与物理业务Gate单独BLOCKED，不能用namespace冒充。M5可以隔离开发，但M5全量Gate在所有必要事项（包括物理试验）通过前不能PASS，也不进入M6。公网两个许可始终false。
 
 ## 备选与后果
 

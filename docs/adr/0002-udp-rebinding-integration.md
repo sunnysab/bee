@@ -24,11 +24,6 @@
 8. 切换不Noise重握手、不改A-B Session/Epoch/Counter、Path/Label或业务密文。已有packet触发过候选的Counter不算已接收；未来从验证tuple正常DATA仍走原replay事务。
 9. mark_down/revoke、Label失效和Neighbor rekey必须清pending候选/探测缓存；旧Epoch不能迁移，旧ACK不能重开transport。forget_peer仅在无pending/Active时使用。不能为通过测试放宽这些检查。
 
-## 第一轮实现范围
-
-由独立DeepSeek接线工单只写Node UDP入口与`rebind_tests.rs`，复用上述已独立测试的模块，不改core/wire/Installer/密钥算法。先交付RB-01（真实UDP源端口变化、挑战前不激活、验证后双向DATA/Counter延续）和RB-02（错误/重放ACK不改Active）再结束，父代理编译反馈后继续RB03..06。不要一轮堆满全部矩阵并无测试地反复改写。
-
-测试可以替换/保留测试拥有的socket来模拟外部source tuple变化，必须明确是controlled source-port-change而非真实运营商NAT；后续M3仍需usernat自证与18格。所有进程仅loopback或显式隔离private/ULA，两个公网许可均false。
 
 ## 备选与风险
 

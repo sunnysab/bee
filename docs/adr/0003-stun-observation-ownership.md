@@ -19,7 +19,3 @@ M3的18格NAT环境已自证，但Node没有真实STUN事务/映射观测入口�
 ## 替代方案
 
 另开STUN socket可复用旧脚本，但mapping与真实Mesh传输不一致，拒绝。STUN成功即更新Endpoint能少一步状态机，但它只证明与STUN server的地址观测，不证明对某Peer的可达性或成员授权，拒绝。将server塞入Candidate.peer会混淆两个身份域，因此保留小型独立观测类型。
-
-## 验证
-
-父代理测试IPv4/IPv6实际UDP、来源/TransactionID/socket混淆、TTL/重复/畸形、Scope与资源/请求速率饱和、send错误回滚；证明零Neighbor/Label/Session/业务授权变化，原ABI与安全Gate回归。自有NAT中同socket实测及跨namespace节点控制驱动留后续，不能用loopback单测签M3穿透。所有原始G-S1证据保持其冻结源码身份，新增Rust代码合并前需独立delta复核及重新绑定Gate manifest。

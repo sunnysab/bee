@@ -74,8 +74,7 @@ const CLOCK_UNKNOWN: u64 = u64::MAX;
 
 /// Time one close-path step, so a close that outlives its budget is a measurement.
 ///
-/// Silent in the product: only the mapping test build prints, because that is the only place the
-/// close chain is measured (see `docs/evidence/connectivity/dht-close-instrumented`).
+/// Only the test build records the mapping close sequence.
 pub(super) fn timed<T>(label: &str, step: impl FnOnce() -> T) -> T {
     let started = Instant::now();
     let value = step();

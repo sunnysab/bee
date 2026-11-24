@@ -647,7 +647,6 @@ mod tests {
     #[test]
     fn loopback_reset_only_ends_its_own_carrier() {
         // Real loopback RST metadata only: no native permit, device or namespace is used here.
-        // The probe in docs/evidence records the same shape: local_addr unchanged, peer ENOTCONN.
         let (client, remote) = reset_peer().unwrap();
         let failure = match peer_boundary(&client, remote) {
             Err(Failure::Carrier(error)) => error,

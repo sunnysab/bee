@@ -1,12 +1,6 @@
 # ADR-0006：M4 双栈包长、加密分片与有界重组
 
-状态：接受，M4-00 接口冻结；实现和集成 Gate 单独验收。日期：2026-10-21。
-
-## 问题与实际来源
-
-基线 `75549bd` 的 `mesh_wire::envelope::UDP_MAX=1200` 是受控 UDP 应用策略，不是系统或 IPv6 的 MTU。`Node::send_ip` 对 HopAuth 减去 DATA 12B、AEAD 16B、HopTag 16B，得 inner=1156B；TrustedLab 是1172B。外层 UDP/IP 未包含在1200中。Underlay IPv6 MTU1280的基础UDP预算1232B，1200留32B余量；IPv4对应1252B。不降低业务 TUN 的1280最低MTU。
-
-历史决定审计：ADR-0001 的唯一 Session/Counter 所有权、ADR-0004 的只读路径视图、ADR-0005 的十轮隔离验收继续有效。本决定只扩展数据类型、签名控制扩展和显式承载预算，不取代它们。现有 `.agents/notes` 的 E4、frame-demux、十轮验收与本题部分重叠，不删除或改写历史决定。
+业务 TUN 的 MTU 为 1280。默认 UDP 负载上限 1200 字节，扣除 DATA 头、AEAD 和 HopTag 后，完整内层包最多 1156 字节（TrustedLab 为 1172 字节）。超过单帧预算时使用加密分片，不降低 TUN MTU。
 
 ## 决定与不变量
 

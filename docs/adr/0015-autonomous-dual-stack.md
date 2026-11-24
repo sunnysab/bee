@@ -12,8 +12,4 @@ Directory按Peer排除READY可以防止浪费拨号信用，却会让首个IPv4 
 
 同时发起已READY邻接rekey时，已有活tuple算可达证明，即便cookie_retries为0也按NodeID确定性消解，不能两边都误认为“无证明出向”而取消双方事务。只有无活tuple且尚未拿到匹配Cookie的出向初始状态才让位于经认证入向；任何已split状态不动。
 
-## 验证与边界
-
-本地双Node仅自身身份/Ticket+Bootstrap双族地址与应用目标，自动取得双方Udp4/Udp6 Link及业务Path。真实分别从IPv4、IPv6 socket交付，Header Counter为0/1，接收socket不同、E2E/Hop Epoch相同，源业务Session只有一个。另验证已READY双边同时rekey不丢掉双方。
-
-双族只改善可用承载，不宣称单流聚合或性能；IPv4 NAT/Relay十轮与本地IPv6真实socket分别记证据，不能外推成IPv6 NAT或三物理机通过。默认M4行为不变。
+此处只保证两种地址族可以共用一个业务会话。是否同时使用两条路径由[多路径调度](m7-multipath.md)决定。

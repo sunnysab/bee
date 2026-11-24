@@ -1,21 +1,25 @@
-# Rebuildable compile cache: safe to delete at any time
-target/
-target-m6-identity/
-target-tmp/
-
-# Local experiment build outputs, tool process state and Python caches
-.pi/
-target-m6-isolated/
-target-m7-native/
+# 本地构建缓存
+/target/
+/target-*/
+/fuzz/target/
 __pycache__/
+*.pyc
 
-# Raw run state: original evidence, authorization state, scripts and review records.
-# Ignored because it holds secrets and unreviewed material, not because it may be deleted.
-.artifacts/
-
-# Linked worktrees of this repository
-.worktrees/
-
-fuzz/
-docs/evidence/
-.agents/
+# 本地测试输出、运行记录和工作区工具
+/.artifacts/
+/.tmp/
+/.worktrees/
+/.pi/
+/.agents/
+/AGENTS.md
+/docs/evidence/
+/docs/audit/
+/docs/research/
+/research/
+/mesh-lab/baseline/
+/mesh-lab/bin/
+/mesh-lab/data/
+/mesh-lab/e1-real/
+/mesh-lab/EXPERIMENT-SUMMARY-*.md
+/fuzz/artifacts/
+/fuzz/corpus/

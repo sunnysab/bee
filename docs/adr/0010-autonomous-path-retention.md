@@ -23,7 +23,3 @@ M4明确保留Path tombstone直到重启，表上限1024、满时失败关闭；
 ## 拒绝方案
 
 20秒按install_at删除最短，但旧签名仍有效、远端租约和Label可能未排空，拒绝。单纯把MAX_PATHS调大只延后问题，拒绝。单纯TTL回收而无source额度仍可被同一source持续占满，拒绝。永久全局旧ID集合可以永不复用，却引入无界内存，不采用。
-
-## 验收
-
-M4默认不回收/原限制不变；M5单source满额不阻塞另一source、ACTIVE不被GC；mono/wall任一未过或回拨不GC；最大signed expiry未过不GC；Label尚引用不GC；正常退休后最终可回收、source索引同步清理。实际旧RPC过期、延迟/重放、10轮自动建路恢复与资源仍须在M5-04..06集成验证，不能只凭此组件签M5通过。

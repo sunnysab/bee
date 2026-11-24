@@ -784,9 +784,8 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
 /// Plan §5.1 `VERIFY_EXTERNAL` positive: an inbound authenticated path on the mapped socket is the
 /// only reachability proof, and it turns exactly that one mapping `Verified`.
 ///
-/// The topology is the one the owning probe measured (`docs/evidence/connectivity/single-nat-probe/
-/// 001/probe.py`): router1 is a real home NAT with the pinned stock daemon installing the DNAT, the
-/// carrier is a pure L3 forwarder with no `inbound_drop`, and the witness sits outside. So the
+/// Router1 is a NAT where the stock gateway daemon installs DNAT. The carrier only routes
+/// packets, and the witness is outside the NAT. The
 /// witness's dial to `WAN1:port` is carried to the client's real socket by the DNAT the gateway
 /// granted, and by nothing else.
 ///

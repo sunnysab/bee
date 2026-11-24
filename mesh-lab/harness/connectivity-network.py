@@ -38,7 +38,7 @@ network, a real carrier or a gate result. Published claims stay inside the owned
   daemon for a granted mapping) is the only rule that can carry the outside witness's dial to the
   mapped inner tuple. The answer is still `Unknown`; only that arrived authenticated path turns the
   mapping `Verified`, and the DATA it carries leaves the tuple, the lease and the generation as they
-  were. The topology is the one `docs/evidence/connectivity/single-nat-probe/001/probe.py` measured.
+  were.
 - `udp-block`: the double-NAT links with a real `nft` UDP drop that the case installs inside the
   client namespace itself and deletes again. The drop does not widen the product: every surface
   keeps its existing explicit code (`PORT_MAPPING_TCP_ONLY_UNSUPPORTED`, `DISCOVERY_UNSUPPORTED`,

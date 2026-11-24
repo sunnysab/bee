@@ -15,9 +15,3 @@ Linux宿主create只用create_new，0600/O_NOFOLLOW/O_CLOEXEC、regular-file/当
 不采用每次生成新身份：会掩盖重启后的授权/序号问题；不把私钥经环境变量、stdout或JSON交换；不持久化会重置nonce上下文的业务密钥与Counter。身份只以受限文件交给进程，公开证据仅记录NodeID、PID、sequence、Epoch是否变化及测试结果。
 
 权限保护并非加密静态文件，也不防同UID恶意进程、管理员篡改/回滚或同时删除全部状态。生产加密托管、备份恢复和外部PKI另行验收，不能从本Lab通过外推。
-
-## 验证口径
-
-真实进程测试使用两个独立子进程、实际Instant/SystemTime及loopback UDP，固定10轮SIGKILL发送进程后重新exec同一身份/journal；每轮自动Cookie/Noise/Gossip/Path后真实交付，PID不同、出站record sequence增加、E2E Epoch不同。接收进程另做持久撤销后的SIGKILL/reexec，旧Subject票据的本地及网络准入均拒绝；所有owned子进程有deadline并kill/wait回收。
-
-该测试不是NAT/Relay进程故障、物理主机故障、生产吞吐或公网验收；不能替代缺授权inventory的三物理机Gate。

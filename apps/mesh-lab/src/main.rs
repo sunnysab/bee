@@ -383,7 +383,7 @@ fn main() -> std::process::ExitCode {
         }
     }
     eprintln!(
-        "Controlled loopback evidence only; the safety scope this run may claim is the one recorded in the source-bound gate artifacts, not in this banner. controlled_public_relay_test_allowed=false public_deployment_allowed=false. NAT traversal, TUN and independent security certification remain unavailable."
+        "仅验证本机 loopback 通信，不测试 NAT 穿越或 TUN。controlled_public_relay_test_allowed=false public_deployment_allowed=false。"
     );
     if passed {
         std::process::ExitCode::SUCCESS

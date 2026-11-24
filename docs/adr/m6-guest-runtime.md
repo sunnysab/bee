@@ -1,12 +1,8 @@
-# ADR M6：受限 Guest 的 crypto、持久额度与 leaf 执行
+# 访客协议与持久额度
 
-Status: accepted — M6-05 owned local Guest component; native N06 remains M6-06
+访客使用专属 Noise 会话和受限 TCP 访问指定成员。授权、持钥证明与内核交付分别校验；访客不会成为普通成员或中继。
 
-## Problem
-
-Grant/Consent元数据通过不等于持钥证明、真实TCP或成员身份。Guest不能被加入普通Trust/Members/Gossip/Transit；还要在掉线重连和进程重启后保持总bytes预算，不允许重建Session清零预算。
-
-## Decision
+## 身份与会话
 
 复用冻结的owned业务namespace/TUN、内核TCP和现有Noise/12B IP DATA/HopAuth，不造TCP栈或在DATA中塞自定义可靠流。Guest为同一Rust程序的独立模式，host transport和业务namespace分离；每cap是独立受限leaf，只有指定Member、资源、端口与方向。TCP回包只归属已允许五元组，不成为反方向新连接授权。IPv4分片/IPv6扩展头/非TCP拒绝；实际过滤在Member解密后、写TUN/建后端前，Guest本地配置再执行显式mapping/Consent。
 
@@ -24,18 +20,7 @@ leaf的Label从现有进程唯一Labels分配器取得，既有drain/quarantine�
 
 文件prefix为magic4/network32/owner32；两个固定slot各含generation8/count2/1024行(GrantID32,Index1,Limit8,Reserved8)/SHA25632，unused全零。checksum域为ASCII `mesh-guest-budget-v1\0`并绑定prefix+slot内容。0600/no-follow/同UID/排他锁、两个slot均校验；不从坏新slot回退旧slot，同generation不同内容、floor/limit/账户删减均拒绝。初始化必须显式且全新；普通缺文件不按旧身份重置。无私钥或业务正文入账。
 
-## Alternatives considered
-
-把Guest加入成员后用deny补洞会使每个普通入口都成为提权风险，拒绝。纯用户态流协议违背既有IP DATA验证且复制TCP，拒绝。每Session重置bytes会被重连绕过；每包sync会不必要地拖停数据面，使用持久预留+crash burn。对过期Grant或被撤销Consent回落旧ALLOW、删除nonce/floor或提升零份额，都不是兼容性补丁。
-
-## Verification
-
-crypto类型隔离/PoP/跨网/错目标/过期/撤销/重放负例，ledger预留/重开/损坏/配额/失败注入，真实Guest两方向TCP及缺Consent/第三Member/其它端口拒绝；独立撤销/紧急/服务/expiry/disconnect/reconnect/清理。已知撤销后1000ms内关闭临时flow/path。公开运行仍须本地RealNetworkTestPermit，N06物理证据不能由本机组件代替。
-
-## Consequences
-
-受保护ledger不承诺抵抗已入侵本机管理员回滚；旧state不能缺文件自动重置。预留crash burn、固定账户与地址截断碰撞是明确可用性代价。普通成员与Guest的shared protocol/TUN/Label接缝由父独占改动并单独回归，不因组件审查通过宣称Guest已验收。
-
+旧状态缺失时不得初始化同一身份；持久额度防不了本机管理员对整套状态的回滚。崩溃时可能损失尚未使用的预留额度，固定账户耗尽时拒绝新增。
 ## Leaf 地址与流跟踪
 
 每cap的两端leaf地址以BLAKE3域 `mesh-guest-leaf-v1\0` 加 NetworkID/GrantObjectID/cap_index/GuestID/MemberID派生：IPv4只在owned namespace的10.240.0.0/12中，hash低20位清最低位给Guest、置最低位给Member；IPv6用fd42:7::/64和hash低64位相同成对规则。与现有NodeIP172.29/fd42:6及ServiceVIP198.18/fd6e:6d36分离。所有活跃mapping须由父在安装地址/route前检查碰撞，拒绝而不重映射。
@@ -56,13 +41,7 @@ Leaf READY沿用Request/Offer/Commit/Ready字段，每方向Request严格两个e
 
 GuestConsent仅能由此Guest签名持钥专用入口受理，不从普通成员ServiceObject Gossip接纳或传播。Guest模式只得到必要Grant/issuer与target成员公开证明/端点，不收全网Members/Link/服务目录。每cap独立通道与本地mapping，使单方向撤销不必销毁其它有效cap。
 
-## 已实现组件与尚未成立的保证
-
-Guest-only codec、签名控制、双 Noise／READY／Deliver-only Label FSM、严格 leaf Guard 与 Node 初始 Cookie 接纳已实现并通过限定静态审查。发送路径等待 Offer／Ready 的阶段同样受原五秒截止约束；到期沿既有错误路径退休，不保留无期限半开会话。
-
-现在已接入显式启用的 loopback GuestHost、独立同二进制 Guest CLI、M6B1 运行时账本及 owned leaf。正式本机正向组及十四组边界采样、全部输入锁与 fail-closed 检查器已通过 M6-05 组件签收，合并当前等价 Rust 输入的 669 项 workspace 与独立安全审查。两次历史正式失败原样保留。这里只接受 owned 本机 Guest 组件；必要 native N06、真实外部网络及完整 M6 仍未验收。
-
-## Guest 配置与最小公开证明包（运行时接线前冻结）
+## 配置与公开证明包
 
 同一二进制提供独立 `guest CONFIG` 和显式 `guest-key NETWORK FILE`。Guest 配置为 protected 0600／同 UID／no-follow 的 JSON（最多 64KiB），独立固定 `network` 和 `roots`，不能把下载的证明包自报根当信任来源。配置只含 Guest identity/sequence 路径、初始化标志、owned 业务 namespace PID/inode、最多四个 cap 的证明包与 loopback TCP endpoint、运行租期（1..900 秒），以及 dir3 的显式 local service/backend 映射。没有 dir3 本地映射不生成 Consent、不接收该方向。endpoint 只是连接提示，不替代目标 Member 的 Noise 持钥证明。
 
@@ -102,32 +81,3 @@ Guest DATA 在 Framed 64 帧总上限内只使用至多 56 个排队位置，保
 仅撤销 Label、关闭载体、删除 leaf route 并不保证本地已建立 TCP syscall 立即结束。cap 退休时，在同一已验证 owned namespace 内使用 Linux socket-destroy（`ss -K`）关闭本端 leaf → 对端 leaf 且 service port 匹配的 TCP socket：dir2 在 Member 使用 sport、Guest 使用 dport，dir3 相反。匹配覆盖该 cap 的客户端/已接受服务端 socket，不匹配 wildcard listener、其它 cap、NodeIP backend 或宿主管理连接。随后再撤地址/路由；已有 Proxy 仍先 cancel。
 
 关闭操作使用同样有界子进程并保留原始错误，失败不能作为连接已关闭证据。Member Guest 控制器失败只关闭 Guest 功能，不继续使用失效授权，也不放宽普通 M5；独立业务进程必须实际观察 EOF/reset/abort，单纯 client timeout 不算受控关闭通过。精确 owned 五元组探针已确认本机支持 socket destroy，未增加宿主权限。
-
-## Guest 组件正式证据检查器
-
-`M6_05_OWNED_GUEST_COMPONENT` 仅表示本地 owned-kernel Guest 组件，不表示 native 或完整 M6。正式目录保留 `preregistration.json`（scope、source_head、完整 source_sha256、binary_sha256、qa_source_head、public_deployment_allowed=false）、两个原始运行目录 `positive/` 与 `boundary/`、对应 preflight/postflight、QA、独立 `review.json` 与原文 gzip。`inputs.json` 的 SHA256 覆盖目录内除自身外的所有普通文件；预登记自身也在锁内，不允许缩短清单逃避覆盖检查。
-
-检查器验证 Git 冻结提交和当前完整输入范围、产物、QA 的同一 Rust 输入或明确等同 Rust 树、独立 ACCEPT 且 P0/P1=0，以及逐项严格类型的 A11～A15/PoP/重放/清理证据。拒绝缺项、bool 冒充数值、NaN、错误摘要/域/作用域、延迟/超时假通过、未决审查或清理未确认。正式收据独立产生，不改原始开发驱动的 NOT_ACCEPTED/NOT_COMPLETE 文本，也不把原生 N 项变为已通过。
-
-preflight 复用实际三条命令数组 `{argv,stdout,stderr,exit}`，postflight 使用 `{checks,commands}`；两者必须精确对应 v4/v6 默认路由和限定 Guest TCP listener 查询。检查 exit 严格整数零、空 stderr/listener，比较默认路由稳定字段投影（不把 RA expires 自然递减作为改动）。不引入另一套自报 preflight checks 格式，也不接受仅自报的路由未变布尔值。
-
-清理条目额外保留 Actor 的原始 `argv` 与 `stdout_log`，使离线检查器能区分必须零退出的 Rust member/guest 与允许正常 TERM 的 Python 后端；不记录配置正文或私钥。原始 checked 命令须具有完整字段与 fixture、key、受限 namespace/client/stress 等必要覆盖，不能单行 exit0 冒充命令证据。运行结果分别记录主驱动、base 驱动及故障 helper 的 SHA256，并与冻结清单核对。当前源码清单同时枚举限定源码目录内的实际文件（含未跟踪/忽略文件），防止只核验旧 Git 文件集合。预算重连须保持预期的 A 双方向及 B 反方向绑定，按 guest/grant/index/direction 精确关联，拒绝空集合通过。
-
-Python Actor 也属于必需原始证据：positive 为 14 个 Actor、boundary 为 34 个 Actor，角色按实际 script／mode／owned namespace／目标匹配，而非仅验证剩余条目都在白名单。六个关闭观察者、两次预算客户端与丢帧 helper 的 stdout 必须分别与对应 cases 关联；删 Actor 及其日志后重算输入锁也必须拒绝。解释器文件名本身不证明版本，记录由 Python 3 执行的实际路径，不因虚拟环境使用 `bin/python` 而误拒合法证据。
-
-
-## 测试承载 helper 的连接复位隔离
-
-首次正式本机 Guest 正向组业务采样及独立清理通过，但测试丢帧 helper 在连接复位时全进程退出 1，被冻结角色检查器拒绝，原失败与源码保留于 `formal/`。这是 helper 在 recv/send/shutdown 处把单 TCP pair 的终止提升为所有 pair 的失败；不据此放松退出码或把本次采样改为通过。
-
-修正只作用于 test-only helper：已建立 pair 的 ECONNRESET／ECONNABORTED／EPIPE／ENOTCONN 退休并关闭该 pair 的两端，清空其缓冲及队列、保留计数与有界关闭诊断，其它 pair 继续独立服务。非阻塞 would-block 保留已接收和待发送状态重试。初始连接错误、无效长度／部分帧 EOF、超时、未知系统错误和全局资源预算错误仍明确失败，不能以正常 peer reset 为借口吞掉这些问题。读写已发生的字节在 pair 退休前仍计入全局 32MiB 上限，不能因异常返回漏计。
-
-不采用“允许 helper 退出 1”或“忽略所有 OSError”：前者破坏正式角色证据，后者会掩盖资源或程序错误。生产 Guest／Noise／Label／DATA／权限不变；需原生单元回归、独立审查后在新冻结源码与新 formal attempt 验证，旧失败不覆盖。
-
-## 固定 Mesh UDP 启动资源预检与失败现场
-
-第二次正式尝试的 Member2 启动出现通用 EADDRINUSE；事后资源已清理，不能回溯当时占用者。独立受控诊断用自有 UDP 47821 占用及另一套全新身份，按实际 Member PID 的 bind-only syscall 记录验证冲突／空闲启动路径，不能当作历史 owner 的证据。
-
-当前 Guest 组件 pre/postflight 扩展为四条固定命令：IPv4 默认路由、IPv6 默认路由、限定 Guest TCP listener，以及只查询 Mesh UDP 47817／47819／47821 的 `ss -H -uanpe`。UDP 查询须覆盖所有状态而非只监听，并为空；postflight 增加严格 true 的 `mesh_udp_ports_absent`。旧三条命令的历史收据不重写，旧样本仅可在明确标注的内存合成 parser 单元中测试新格式。
-
-协调器发生异常时，在停止其它 owned Actor 之前额外采样同一精确 UDP filter，记录 self netns inode、时间及已持有 Actor PID 与原始命令结果；采样失败不掩盖原失败，也不提升为 PASS。这样避免只有清理后空端口的无归因快照。预检不是原子端口租约，不承诺消除与外部进程的竞争；不使用 SO_REUSEPORT／地址复用、不换端口、不改变宿主端口范围、不重试或终止未知进程。发生冲突仍失败并保留现场。
