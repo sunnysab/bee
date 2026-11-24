@@ -6,12 +6,24 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+mod onboarding;
+#[cfg(target_os = "linux")]
 mod provision;
 
 /// 命令名、用法和一句话说明；顶层帮助和子命令帮助只共用这一份。
 type CommandHelp = (&'static str, &'static str, &'static str);
 
 const COMMANDS: &[CommandHelp] = &[
+    (
+        "init",
+        "mesh-lab init <profile> <state-dir>",
+        "Create this device identity from a trusted network profile; never replaces it",
+    ),
+    (
+        "join",
+        "mesh-lab join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR] <state-dir>",
+        "Write the member configuration from a ticket and the trusted network profile",
+    ),
     (
         "member",
         "mesh-lab member <config>",
@@ -313,6 +325,32 @@ fn main() -> std::process::ExitCode {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("MEMBER_HOST_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| matches!(mode.as_str(), "init" | "join"))
+    {
+        use std::io::Write;
+        // 两个入口都只读本地配置与票据：不连网、不建状态，只写身份或成员配置。
+        let result = match args.as_slice() {
+            [mode, profile, directory] if mode == "init" => onboarding::init(
+                std::path::Path::new(profile),
+                std::path::Path::new(directory),
+            ),
+            [mode, rest @ ..] if mode == "join" => onboarding::join_arguments(rest),
+            _ => Err(mesh_core::Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
+        };
+        return match result {
+            Ok(value) => match writeln!(std::io::stdout().lock(), "{value}") {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(_) => std::process::ExitCode::FAILURE,
+            },
+            Err(error) => {
+                eprintln!("ONBOARDING_FAILED: {error}");
                 std::process::ExitCode::FAILURE
             }
         };

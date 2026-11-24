@@ -1,0 +1,503 @@
+//! 固定入口 `bee init` / `bee join`：设备身份与成员配置的首次建立。
+//!
+//! 管理员维护的网络配置钉住 Authority 与 bootstrap 身份。这两个入口只读取该文档、设备身份
+//! 和一张 Authority 签发的票据，写出身份与成员配置；不发起网络动作，也不从票据参数或 DNS
+//! 结果推断对端身份。
+use mesh_core::{
+    Error, Result,
+    identity::node_id,
+    membership::{TICKET_LEN, Ticket},
+};
+use mesh_lab::{NetScope, identity};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    net::{SocketAddr, ToSocketAddrs},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// 管理员文档的保护上限；未知字段和超长内容一律拒绝。
+const MAX_PROFILE: usize = 8 * 1024;
+/// 与成员配置的 `MAX_BIND_ADDRESSES` 一致。
+const MAX_BIND: usize = 2;
+/// 与成员配置的 `MAX_NEIGHBOR_ENDPOINTS` 一致。
+const MAX_ENDPOINTS: usize = 2;
+/// 与 `Ticket::verify` 接受的 Authority 集合上限一致。
+const MAX_AUTHORITIES: usize = 4;
+const MAX_ALIAS: usize = 128;
+/// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
+const CONTROL_SOCKET: &str = "/run/bee/member.sock";
+
+/// 管理员文档。`deny_unknown_fields` 让拼错或扩展的字段直接失败，不回落到默认值。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    alias: String,
+    network: String,
+    authorities: Vec<String>,
+    bootstrap: RawBootstrap,
+    bind: Vec<String>,
+    scope: String,
+    bootstrap_endpoints: Option<Vec<String>>,
+}
+
+/// bootstrap 只来自管理员钉住的这份声明：公钥和它对应的票据文件。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBootstrap {
+    public: String,
+    ticket_file: PathBuf,
+}
+
+/// 已校验的网络配置。所有值都来自管理员文档，命令行的 `--bootstrap` 只替换候选地址。
+struct Profile {
+    network: [u8; 32],
+    authorities: Vec<[u8; 32]>,
+    bootstrap_public: [u8; 32],
+    bootstrap_ticket: PathBuf,
+    bind: Vec<SocketAddr>,
+    scope: NetScope,
+    scope_name: &'static str,
+    endpoints: Vec<SocketAddr>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn decode(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn wall() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("CLOCK"))?
+        .as_secs())
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// 只接受字面地址：单播、非 unspecified、端口非零，并且落在管理员声明的 scope 内。
+fn scoped(address: SocketAddr, scope: NetScope) -> std::result::Result<SocketAddr, ()> {
+    let ip = address.ip();
+    if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() || !scope.permits_address(ip)
+    {
+        return Err(());
+    }
+    Ok(address)
+}
+
+fn address(text: &str, scope: NetScope) -> std::result::Result<SocketAddr, ()> {
+    let address = text.parse::<SocketAddr>().map_err(|_| ())?;
+    scoped(address, scope)
+}
+
+/// `--bootstrap` 与 `bootstrap_endpoints` 的共用入口：字面地址只做策略校验，只有真正的域名
+/// 才进入一次有界解析。DNS 只提供候选地址，对端身份仍由 profile 钉住的公钥决定。
+fn resolve(text: &str, scope: NetScope) -> std::result::Result<Vec<SocketAddr>, ()> {
+    match text.parse::<SocketAddr>() {
+        Ok(address) => Ok(vec![scoped(address, scope)?]),
+        Err(_) => resolve_name(text, scope),
+    }
+}
+
+fn resolve_name(text: &str, scope: NetScope) -> std::result::Result<Vec<SocketAddr>, ()> {
+    let mut endpoints = Vec::new();
+    for candidate in text
+        .to_socket_addrs()
+        .map_err(|_| ())?
+        .take(MAX_ENDPOINTS + 1)
+    {
+        endpoints.push(scoped(candidate, scope)?);
+    }
+    bounded(endpoints)
+}
+
+/// 每个 bootstrap 的候选地址恰好 1..=2 个且互不重复，不接受其它数量。
+fn bounded(mut endpoints: Vec<SocketAddr>) -> std::result::Result<Vec<SocketAddr>, ()> {
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    if endpoints.is_empty() || endpoints.len() > MAX_ENDPOINTS {
+        return Err(());
+    }
+    Ok(endpoints)
+}
+
+/// 读取一份写者独占的 JSON 文档：0600、不跟随符号链接、长度有界。
+///
+/// 网络配置允许 root 或当前 euid 持有，这样管理员可以用 root 安装的数据包，也可以由实际
+/// 运行 daemon 的账户自己维护。
+fn protected(path: &Path, max: usize, code: &'static str) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid 只读取本进程的有效用户 ID。
+    let owner = metadata.uid();
+    let allowed = owner == 0 || owner == unsafe { libc::geteuid() };
+    if !metadata.is_file()
+        || !allowed
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.len() > max as u64
+    {
+        return Err(Error::Invalid(code));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(Error::Invalid(code));
+    }
+    Ok(bytes)
+}
+
+/// 票据文件必须恰好是 `TICKET_LEN` 字节的 0600 普通文件，且属于当前 euid。
+fn ticket_file(path: &Path) -> Result<Ticket> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid 只读取本进程的有效用户 ID。
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o777 != 0o600
+        || metadata.len() != TICKET_LEN as u64
+    {
+        return Err(Error::Invalid("UNSAFE_TICKET_FILE"));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(TICKET_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != TICKET_LEN {
+        return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+    }
+    Ticket::decode(&bytes)
+}
+
+impl Profile {
+    /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
+    fn load(path: &Path) -> Result<Self> {
+        let bytes = protected(path, MAX_PROFILE, "UNSAFE_NETWORK_PROFILE_FILE")?;
+        let raw: RawProfile = serde_json::from_slice(&bytes).map_err(|error| {
+            // 派生里的 `deny_unknown_fields` 用固定的前缀报告多出来的字段。
+            if error.to_string().starts_with("unknown field") {
+                Error::Invalid("BAD_NETWORK_PROFILE_FIELD")
+            } else {
+                Error::Invalid("BAD_NETWORK_PROFILE")
+            }
+        })?;
+        if raw.alias.is_empty()
+            || raw.alias.len() > MAX_ALIAS
+            || !raw
+                .alias
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_ALIAS"));
+        }
+        let network = decode(&raw.network).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"))?;
+        if network == [0; 32] {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"));
+        }
+        if !(1..=MAX_AUTHORITIES).contains(&raw.authorities.len()) {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"));
+        }
+        let mut authorities = Vec::with_capacity(raw.authorities.len());
+        for value in &raw.authorities {
+            let authority =
+                decode(value).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"))?;
+            if authority == [0; 32] || authorities.contains(&authority) {
+                return Err(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"));
+            }
+            authorities.push(authority);
+        }
+        let bootstrap_public =
+            decode(&raw.bootstrap.public).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_BOOTSTRAP"))?;
+        if bootstrap_public == [0; 32] || !raw.bootstrap.ticket_file.is_absolute() {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_BOOTSTRAP"));
+        }
+        let (scope, scope_name) = match raw.scope.as_str() {
+            "loopback" => (NetScope::LoopbackLab, "loopback"),
+            "isolated" => (NetScope::IsolatedLab, "isolated"),
+            _ => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
+        };
+        if !(1..=MAX_BIND).contains(&raw.bind.len()) {
+            return Err(Error::Invalid("BAD_NETWORK_PROFILE_BIND"));
+        }
+        let bind = raw
+            .bind
+            .iter()
+            .map(|value| {
+                address(value, scope).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let endpoints = match raw.bootstrap_endpoints.as_deref() {
+            None => Vec::new(),
+            Some(values) => {
+                if values.is_empty() || values.len() > MAX_ENDPOINTS {
+                    return Err(Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"));
+                }
+                let mut resolved = Vec::new();
+                for value in values {
+                    resolved.extend(
+                        resolve(value, scope)
+                            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?,
+                    );
+                }
+                bounded(resolved).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?
+            }
+        };
+        Ok(Self {
+            network,
+            authorities,
+            bootstrap_public,
+            bootstrap_ticket: raw.bootstrap.ticket_file,
+            bind,
+            scope,
+            scope_name,
+            endpoints,
+        })
+    }
+}
+
+/// 检查并规范化调用方给出的目录：必须是当前 euid 所有的 0700 普通目录，不是符号链接。
+fn checked_directory(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+    }
+    let metadata =
+        fs::symlink_metadata(path).map_err(|_| Error::Invalid("UNSAFE_STATE_DIRECTORY"))?;
+    // SAFETY: geteuid 只读取本进程的有效用户 ID。
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(Error::Invalid("UNSAFE_STATE_DIRECTORY"));
+    }
+    fs::canonicalize(path).map_err(|_| Error::Invalid("UNSAFE_STATE_DIRECTORY"))
+}
+
+/// 建立设备身份。已存在的身份文件绝不被替换，也不重新生成密钥。
+pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
+    let network = Profile::load(profile)?.network;
+    let directory = checked_directory(directory)?;
+    let path = directory.join("identity");
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(Error::Invalid("INIT_IDENTITY_EXISTS"));
+    }
+    let device = identity::create(&path).map_err(|error| match error {
+        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
+            Error::Invalid("INIT_IDENTITY_EXISTS")
+        }
+        other => other,
+    })?;
+    Ok(json!({
+        "event": "initialized",
+        "node": hex(&device.id()),
+        "public": hex(&device.public()),
+        "network": hex(&network),
+        "identity_file": path_text(&path),
+        "next": "request a ticket for this public key, then run bee join",
+    }))
+}
+
+/// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
+///
+/// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
+/// 重建任何既有状态。
+pub fn join(
+    ticket_path: &Path,
+    profile: &Path,
+    bootstrap: Option<&str>,
+    bind: Option<&str>,
+    directory: &Path,
+) -> Result<Value> {
+    let profile = Profile::load(profile)?;
+    let directory = checked_directory(directory)?;
+    if !ticket_path.is_absolute() {
+        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+    }
+    let identity_path = directory.join("identity");
+    let device = match identity::load(&identity_path) {
+        Ok(device) => device,
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            return Err(Error::Invalid("JOIN_IDENTITY_REQUIRED"));
+        }
+        Err(error) => return Err(error),
+    };
+    let ticket = ticket_file(ticket_path)?;
+    if ticket.claims.subject != device.public()
+        || ticket.claims.revoked
+        || ticket.claims.network != profile.network
+    {
+        return Err(Error::Invalid("JOIN_TICKET_MISMATCH"));
+    }
+    let wall = wall()?;
+    ticket.verify(profile.network, &profile.authorities, wall)?;
+    // bootstrap 身份只来自 profile；票据文件存在时用它证明钉住的公钥仍由 Authority 授权。
+    if profile.bootstrap_ticket.try_exists()? {
+        let pinned = ticket_file(&profile.bootstrap_ticket)?;
+        if pinned.claims.subject != profile.bootstrap_public || pinned.claims.revoked {
+            return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+        }
+        pinned.verify(profile.network, &profile.authorities, wall)?;
+        if node_id(&pinned.claims.subject) == device.id() {
+            return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+        }
+    }
+    let binds = match bind {
+        Some(text) => {
+            vec![address(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?]
+        }
+        None => profile.bind.clone(),
+    };
+    let endpoints = match bootstrap {
+        Some(text) => {
+            resolve(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?
+        }
+        None if profile.endpoints.is_empty() => {
+            return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+        }
+        None => profile.endpoints.clone(),
+    };
+    let config_path = directory.join("member.json");
+    if fs::symlink_metadata(&config_path).is_ok() {
+        return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
+    }
+    // 首次启动要在这里建立状态；既有状态的目录只做只读检查，不补建任何文件。
+    let state = directory.join("state");
+    match fs::symlink_metadata(&state) {
+        Ok(metadata) => {
+            // SAFETY: geteuid 只读取本进程的有效用户 ID。
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err(Error::Invalid("UNSAFE_STATE_DIRECTORY"));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            DirBuilder::new().mode(0o700).create(&state)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let mut member = Map::new();
+    member.insert("identity_file".into(), json!(path_text(&identity_path)));
+    member.insert("ticket_file".into(), json!(path_text(ticket_path)));
+    member.insert(
+        "roots".into(),
+        json!(
+            profile
+                .authorities
+                .iter()
+                .map(|authority| hex(authority))
+                .collect::<Vec<_>>()
+        ),
+    );
+    member.insert("state_dir".into(), json!(path_text(&state)));
+    member.insert(
+        "bind".into(),
+        json!(binds.iter().map(SocketAddr::to_string).collect::<Vec<_>>()),
+    );
+    member.insert("scope".into(), json!(profile.scope_name));
+    member.insert(
+        "bootstraps".into(),
+        json!([{
+            "ticket_file": path_text(&profile.bootstrap_ticket),
+            "endpoints": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
+        }]),
+    );
+    member.insert("initialize".into(), json!(true));
+    member.insert("control_socket".into(), json!(CONTROL_SOCKET));
+    write_config(&config_path, &Value::Object(member))?;
+    Ok(json!({
+        "event": "joined",
+        "node": hex(&device.id()),
+        "network": hex(&profile.network),
+        "member_config": path_text(&config_path),
+        "bootstraps": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
+        "first_start": "run bee.service once to create state; later starts restore only",
+        "public_deployment_allowed": false,
+    }))
+}
+
+/// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
+fn write_config(path: &Path, member: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(member).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
+            _ => Error::from(error),
+        })?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    File::open(
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
+    Ok(())
+}
+
+/// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`
+/// 和 `--bind`，最后是状态目录。缺失、重复、多余或顺序错全部拒绝。
+pub fn join_arguments(args: &[String]) -> Result<Value> {
+    let (ticket, rest) = option(args, "--ticket")?;
+    let (profile, rest) = option(rest, "--network")?;
+    let (bootstrap, rest) = optional(rest, "--bootstrap")?;
+    let (bind, rest) = optional(rest, "--bind")?;
+    let [directory] = rest else {
+        return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
+    };
+    join(
+        Path::new(ticket),
+        Path::new(profile),
+        bootstrap,
+        bind,
+        Path::new(directory),
+    )
+}
+
+fn option<'a>(args: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {
+    match args {
+        [flag, value, rest @ ..] if flag.as_str() == name => Ok((value, rest)),
+        _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
+    }
+}
+
+fn optional<'a>(args: &'a [String], name: &str) -> Result<(Option<&'a str>, &'a [String])> {
+    match args {
+        [flag, value, rest @ ..] if flag.as_str() == name => Ok((Some(value), rest)),
+        _ => Ok((None, args)),
+    }
+}

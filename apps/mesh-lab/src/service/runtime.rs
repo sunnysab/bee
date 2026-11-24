@@ -4,10 +4,10 @@ use crate::{Limits, tun::Tun};
 use mesh_core::NodeId;
 use serde_json::{Value, json};
 use std::{
-    fs::OpenOptions,
-    io::{BufRead, Read},
+    fs::{self, OpenOptions},
+    io::{BufRead, Read, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -767,6 +767,66 @@ pub unsafe fn run_host_internal(
     unsafe { super::host::child(fd, config_path, permit_path) }
 }
 
+/// 常驻入口只接受由 `RuntimeDirectory=bee` 提供的固定控制 socket 路径。
+fn resident_control_socket(cfg: &member_config::Config) -> bool {
+    cfg.control_socket.as_deref() == Some(Path::new("/run/bee/member.sock"))
+}
+
+/// 服务状态的首次启动标记，与状态放在同一目录。
+///
+/// `Ok(true)` 表示这份状态还没初始化过，本次允许初始化且标记已经建立；`Ok(false)` 表示同一
+/// 份状态已经初始化过，恢复入口只能沿用既有文件。整份状态被删除时标记一并消失，才回到允许
+/// 初始化的状态；只要标记还在，就绝不补建缺失状态。标记以 `create_new` 建立，符号链接或
+/// 已经存在的位置既不会跟随也不会被覆盖。`service` 目录与直接调用它的 `Plane::open` 一样
+/// 只在首次启动时以 0700 建立。
+pub(super) fn first_start_marker(directory: &Path) -> Result<bool> {
+    let service = directory.join("service");
+    match fs::symlink_metadata(&service) {
+        Ok(metadata) => {
+            // SAFETY: geteuid 只读取本进程的有效用户 ID。
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(&service)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let marker = service.join(".first-start");
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() => return Ok(false),
+        // 目录、符号链接或设备都不能当作"已经初始化过"的证据。
+        Ok(_) => return Err(Error::Invalid("UNSAFE_FIRST_START_MARKER")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&marker)
+    {
+        Ok(file) => file,
+        // 并发的首次启动已经建立标记：本次按已初始化过处理。
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    file.write_all(b"bee service first start; delete only with the whole service state\n")?;
+    file.sync_all()?;
+    Ok(true)
+}
+
+/// 恢复入口看到的首次启动判定：建立或验证标记失败一律回到原来的恢复拒绝，不另开入口。
+fn first_start(directory: &Path) -> Result<bool> {
+    first_start_marker(directory).map_err(|_| Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+}
+
 pub(super) fn run_host_child(
     config_path: &Path,
     permit_path: Option<&Path>,
@@ -780,15 +840,24 @@ pub(super) fn run_host_child(
             terminate: signal(SignalKind::terminate())?,
         };
         let result = match member_config::Config::load(config_path, permit_path, true, true) {
-            // systemd 可以自动重启，不能让它以初始化模式补建缺失的身份状态。
-            Ok(cfg) if restore_only && cfg.initialize => {
-                Err(Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+            // systemd 可以自动重启，不能让它以初始化模式补建缺失的身份状态。首次启动标记
+            // 与状态同目录：标记已经存在就只恢复，绝不静默重建；标记建不起来保持原拒绝。
+            Ok(mut cfg) if restore_only && cfg.initialize => {
+                // 控制在建标记之前拒绝，免得改正配置后被迫走恢复语义。
+                if resident_control_socket(&cfg) {
+                    match first_start(&cfg.directory) {
+                        Ok(first) => {
+                            cfg.initialize = first;
+                            serve_loaded(cfg, Some(signals), Some(client)).await
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
+                }
             }
             // 由 systemd 在进程退出后清理运行目录；Bee 自己仍拒绝覆盖现有路径。
-            Ok(cfg)
-                if restore_only
-                    && cfg.control_socket.as_deref() != Some(Path::new("/run/bee/member.sock")) =>
-            {
+            Ok(cfg) if restore_only && !resident_control_socket(&cfg) => {
                 Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
             }
             Ok(cfg) => serve_loaded(cfg, Some(signals), Some(client)).await,
@@ -2480,5 +2549,57 @@ mod tests {
         }
         assert!(lab.nodes[1].session_epoch(peer).is_some());
         assert!(lab.nodes[1].resources().paths > 0);
+    }
+
+    /// 首次初始化与恢复靠与状态同目录的标记区分；不需要网络、TUN 或 root。
+    #[test]
+    fn service_first_start_requires_a_marker() {
+        let directory = std::env::temp_dir().join(format!(
+            "bee-service-first-start-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random().unwrap())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let service = directory.join("service");
+        let marker = service.join(".first-start");
+        // 第一次启动建立 service 目录和标记，同一个标记不会让下一次成为新的初始化。
+        assert!(!service.exists());
+        assert!(first_start_marker(&directory).unwrap());
+        assert!(marker.is_file());
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert!(!first_start_marker(&directory).unwrap());
+        // 只删标记会让下一次重新成为首次启动；整份状态一起丢失才是安全的重来方式。
+        std::fs::remove_file(&marker).unwrap();
+        assert!(first_start_marker(&directory).unwrap());
+        assert!(!first_start_marker(&directory).unwrap());
+        // 符号链接和其它类型都不是"已经初始化过"的证据，恢复入口保持原来的拒绝。
+        std::fs::remove_file(&marker).unwrap();
+        let target = directory.join("outside");
+        std::fs::write(&target, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        assert!(matches!(
+            first_start_marker(&directory),
+            Err(Error::Invalid("UNSAFE_FIRST_START_MARKER"))
+        ));
+        assert!(matches!(
+            first_start(&directory),
+            Err(Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
+        std::fs::remove_file(&marker).unwrap();
+        // 同一判定仍然拒绝被放宽权限的 service 目录。
+        std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            first_start_marker(&directory),
+            Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"))
+        ));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }
