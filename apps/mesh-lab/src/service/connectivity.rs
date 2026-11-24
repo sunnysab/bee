@@ -338,6 +338,15 @@ mod tests {
         let mut invalid = value;
         invalid["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
         assert!(Config::parse(Some(&invalid)).is_err());
+        // 可选 seeds_file：绝对路径接受，相对路径拒绝（与 secret_file 同规则）。
+        let mut with_seeds = json!({"dht":{"secret_file":"/tmp/bee-discovery-test-record","seeds_file":"/tmp/bee-discovery-test-seeds","bootstrap":["127.0.0.1:6881"]}});
+        let parsed = Config::parse(Some(&with_seeds)).unwrap().dht.unwrap();
+        assert_eq!(
+            parsed.seeds_file.as_deref(),
+            Some(std::path::Path::new("/tmp/bee-discovery-test-seeds"))
+        );
+        with_seeds["dht"]["seeds_file"] = json!("relative-seeds");
+        assert!(Config::parse(Some(&with_seeds)).is_err());
     }
 
     #[cfg(not(feature = "connectivity-mapping"))]
@@ -356,5 +365,74 @@ mod tests {
             Config::parse(Some(&json!({"dht":{}}))),
             Err(Error::Invalid("CONNECTIVITY_DHT_FEATURE_DISABLED"))
         ));
+    }
+
+    // 声明了 `seeds_file` 后，缺失或损坏的文件必须直接失败，不得回退到全部受信成员。
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
+    fn a_declared_seed_file_never_falls_back_to_all_members() {
+        use crate::connectivity::{DiscoverySecret, DiscoverySeeds};
+        use std::os::unix::fs::PermissionsExt;
+        // 断言失败也要清干净，所以目录跟着作用域走。
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut lab = crate::autonomy::tests::Lab::new(2);
+        let network = lab.nodes[0].trust.network;
+        let owner = lab.nodes[0].id();
+        let dir = std::env::temp_dir().join(format!(
+            "bee-dht-seeds-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random().unwrap())
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scratch = Dir(dir);
+        let dir = &scratch.0;
+        let secret = dir.join("secret");
+        // `Config::start` 先加载 secret：这里必须是真实可加载的 MDS1 记录，否则失败原因不是 seeds。
+        drop(DiscoverySecret::create(&secret, network).unwrap());
+        drop(DiscoverySecret::load(&secret, network).unwrap());
+        // 同一台主机上的一份合法票据文件，说明下面的负例失败于文件本身而不是平台或 secret。
+        let seeds = dir.join("seeds");
+        let ticket = lab.nodes[1].enrollment.as_ref().unwrap().own.clone();
+        drop(DiscoverySeeds::create(&seeds, network, owner, &[ticket]).unwrap());
+        drop(DiscoverySeeds::load(&seeds, network, owner).unwrap());
+        let config = |seeds_file: &std::path::Path| {
+            Config::parse(Some(&json!({"dht":{
+                "secret_file":secret.to_str().unwrap(),
+                "seeds_file":seeds_file.to_str().unwrap(),
+                "bootstrap":["127.0.0.1:6881"],
+            }})))
+            .unwrap()
+        };
+        // `start` 用 `Handle::current()` 取执行器；先进入共享执行器，负例才能走到 seeds 分支。
+        let runtime = crate::runtime::handle();
+        let _entered = runtime.enter();
+        // 缺文件：错误必须来自 seeds 的打开动作，而不是 secret 加载或回退后的成员选择。
+        let mut missing = config(&dir.join("absent"));
+        let error = missing.start(&mut lab.nodes[0], 0).unwrap_err();
+        assert!(
+            matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{error}"
+        );
+        assert!(!lab.nodes[0].discovery_enabled());
+        // secret 明知仍然可加载，所以上面的 NotFound 只可能来自 seeds 阶段，而不是 secret 阶段。
+        assert!(secret.exists() && !dir.join("absent").exists());
+        drop(DiscoverySecret::load(&secret, network).unwrap());
+        // 内容无效：512 字节随机数据在任何 `count` 字节上都对不上合法长度，稳定报长度错误。
+        let corrupt = dir.join("corrupt");
+        std::fs::write(&corrupt, mesh_core::random::<512>().unwrap()).unwrap();
+        std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut broken = config(&corrupt);
+        let error = broken.start(&mut lab.nodes[0], 0).unwrap_err();
+        assert!(
+            matches!(error, Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH")),
+            "{error}"
+        );
+        assert!(!lab.nodes[0].discovery_enabled());
     }
 }
