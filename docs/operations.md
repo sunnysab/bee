@@ -85,3 +85,27 @@
 6. 无法证明原状态可安全继续使用时，由治理方先处理旧身份的撤销与残留，再为新身份显式签发新授权并配置所需权限。新身份对应新的 Subject，不能假定继承旧身份的 revision、ACL、地址或事实；更高 revision 只用于同一 Subject 的票据更新。更换身份不是修复损坏数据，也不保证原事实延续。
 
 受管成员可使用[一次性新身份重新入网入口](member-rejoin.md)：在同一活会话内向当前可信治理方申请固定证明，构建全新目录并最后发布新私钥。它不读取旧目录，不修复旧身份，也不证明离线节点已撤销永久旧凭据。失败目录不能补建或续写；`REJOIN_PUBLISH_UNCERTAIN` 只允许 existing-only 逐项核验。
+
+## 9. 卸载
+
+`scripts/uninstall-bee.sh` 只拆除运行设施，不处理身份与持久状态。以 root 执行，不下载任何内容：
+
+```bash
+sudo bash scripts/uninstall-bee.sh
+```
+
+脚本依次停用并删除 `bee.service`、`bee-host.socket`、`bee-host@.service`，删除 `/usr/local/libexec/bee/mesh-lab`，并在 `/usr/local/libexec/bee` 变空时删除该目录，最后执行 `systemctl daemon-reload`。每一步都幂等：单元未安装、文件已不存在都算成功，`systemctl disable` 报单元不存在也按成功处理。未检出运行中的 systemd 时（例如容器里报 `System has not been booted with systemd`）改为直接移除单元文件并提示确认残留进程；其他 `systemctl` 失败按错误退出，此时不会删除任何文件。
+
+保留的路径：`/var/lib/bee` 下全部内容（身份、`member.sequence`、`.auth`、`service/m6.state`、`service/m6.sequence`、`discovery.secret`、`discovery.seeds`、`.first-start`），以及 `/etc/bee` 下的全部文件（含 `host.json`、`member.json`）。脚本没有删除状态的选项，也不接受 `--force`。
+
+单元路径存在但不是 root 所有的 0644 普通文件（例如符号链接、权限不符）时，脚本报出该路径并拒绝执行；`mesh-lab` 同理，必须是 root 所有的 0755 普通文件才会删除。脚本不做猜测性 `rm`。
+
+默认保留 `bee` 账户与组。显式加 `--remove-account` 才删除，且下列任一项仍存在时拒绝并列出理由：`/var/lib/bee` 非空、`/etc/bee` 下有文件、`/run/bee` 或 `/run/bee-host` 存在。删除用 `userdel`/`groupdel`。
+
+重新安装时 `scripts/install-bee.sh` 会沿用这些状态文件；要重建身份必须自行处理 `/var/lib/bee`，卸载脚本不提供该路径。
+
+`scripts/uninstall-bee-check.sh` 在 `mktemp -d` 临时根里验证上述语义（不接触宿主单元、状态或账户）：三个单元与 `mesh-lab` 被删除、无关单元保留、六个状态文件与两个配置文件字节不变、执行目录被删除、替身 `systemctl` 收到 `disable --now bee.service`、`disable --now bee-host.socket`、`daemon-reload`、重复执行成功、符号链接与 0666 单元被拒绝、`systemctl` 其他失败时报错且不删文件。成功输出 `PASS_UNINSTALL_KEEPS_STATE`。脚本通过 `BEE_UNIT_DIR`、`BEE_EXEC_DIR`、`BEE_STATE_DIR`、`BEE_CONFIG_DIR`、`BEE_RUN_DIRS`、`BEE_SYSTEMCTL` 把路径指向临时根，这些变量只用于隔离验证，安装脚本不读取。
+
+```bash
+sudo bash scripts/uninstall-bee-check.sh
+```

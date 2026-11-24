@@ -21,14 +21,12 @@ fail() {
     exit 1
 }
 
-# 不引入额外命令：空目录、单线目录链都能就地判断。
-dir_has_entries() {
-    local entries
+# 在子 shell 里判断，不改变调用方的通配符选项。
+dir_has_entries() (
     shopt -s nullglob dotglob
-    entries=("$1"/*)
-    shopt -u nullglob dotglob
+    local entries=("$1"/*)
     (( ${#entries[@]} ))
-}
+)
 
 usage="用法：$0 [--remove-account]"
 remove_account=0
@@ -42,7 +40,7 @@ while (( $# )); do
     shift
 done
 
-for tool in id systemctl stat rm rmdir cmp getent userdel groupdel; do
+for tool in id stat rm rmdir cmp getent; do
     command -v "$tool" >/dev/null || fail "缺少命令：$tool"
 done
 command -v "$systemctl" >/dev/null || fail "缺少命令：$systemctl"
@@ -84,6 +82,11 @@ systemctl_call() {
         printf '未检出运行中的 systemd，已直接移除单元文件；请确认无残留进程。\n' >&2
         return 0
     fi
+    # 单元本来就没装过时 systemctl 会报不存在，按幂等处理。
+    if [[ $1 == disable && ( $detail == *'does not exist'* || $detail == *'not loaded'* ||
+        $detail == *'No such file'* ) ]]; then
+        return 0
+    fi
     fail "$systemctl $* 失败：${detail:-无输出}"
 }
 
@@ -115,6 +118,9 @@ if (( remove_account )); then
     if ! getent passwd bee >/dev/null; then
         printf 'bee 账户不存在，跳过账户删除。\n'
     else
+        for tool in userdel groupdel; do
+            command -v "$tool" >/dev/null || fail "缺少命令：$tool"
+        done
         blockers=()
         if [[ -e $state_dir ]] && dir_has_entries "$state_dir"; then
             blockers+=("持久状态目录非空：$state_dir")

@@ -162,4 +162,20 @@ else
 fi
 rmdir -- "$root/run-bee"
 
+# 10. systemctl 其他失败必须报错退出，且不动文件
+for unit in bee.service bee-host.socket bee-host@.service; do
+    printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
+    chmod 0644 -- "$unit_dir/$unit"
+done
+make_binary
+printf '#!/bin/sh\nprintf "Failed to connect to bus: Permission denied\\n" >&2\nexit 1\n' \
+    > "$root/bin/systemctl"
+chmod 0755 -- "$root/bin/systemctl"
+expect_failure 'systemctl 非 systemd 未启动的失败'
+for unit in bee.service bee-host.socket bee-host@.service; do
+    [[ -f $unit_dir/$unit ]] || fail "systemctl 失败后单元被删除：$unit_dir/$unit"
+done
+[[ -x $exec_dir/mesh-lab ]] || fail 'systemctl 失败后 mesh-lab 被删除。'
+[[ $(snapshot) == "$before" ]] || fail 'systemctl 失败时改动了持久状态或配置。'
+
 printf 'PASS_UNINSTALL_KEEPS_STATE\n'
