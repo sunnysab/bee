@@ -49,6 +49,49 @@ pub const FEATURE: u64 = 1 << 16;
 pub(crate) const MEMORY_BOUND: usize = 32 * 1024 * 1024;
 const QUEUE: usize = 64;
 
+/// Shared read-only check of the Service state: directory safety plus the required file pair.
+///
+/// It opens nothing, takes no lock and creates nothing, so `Plane::open` can run it immediately
+/// before its own opens and a member restore can run it while only the member journal and floor
+/// are open. `initialize` mode only judges an already existing directory; creating it and
+/// rejecting a half-existing pair stay with `Plane::open`. A restore reports a missing directory
+/// or a missing member of the pair as `SERVICE_STATE_REQUIRED`; any other I/O error is propagated
+/// unchanged. Missing required files only, not full-set atomicity or freshness.
+pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        // 创建模式由 `Plane::open` 真正建目录；恢复模式缺目录是稳定缺失，而不是 IO 失败。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if initialize {
+                Ok(())
+            } else {
+                Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
+            };
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // SAFETY: geteuid only reads this process's effective uid.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != uid
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
+    }
+    if initialize {
+        return Ok(());
+    }
+    let existing = (
+        path.join("m6.sequence").try_exists()?,
+        path.join("m6.state").try_exists()?,
+    );
+    if existing != (true, true) {
+        return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
+    }
+    Ok(())
+}
+
 /// A rejoined identity starts with an empty service history and a fresh sequence space.
 pub(crate) fn initialize_rejoin(
     directory: &Path,
@@ -156,26 +199,27 @@ impl Plane {
         if initialize && !path.exists() {
             DirBuilder::new().mode(0o700).create(path)?;
         }
-        let md = fs::symlink_metadata(path)?;
-        // SAFETY: geteuid only reads this process's effective uid.
-        let uid = unsafe { libc::geteuid() };
-        if !md.is_dir()
-            || md.file_type().is_symlink()
-            || md.uid() != uid
-            || md.permissions().mode() & 0o077 != 0
-        {
-            return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
-        }
+        // 目录安全与恢复时的必需文件对由同一只读判定承担；恢复路径随后不再重复
+        // `symlink_metadata`/属主/权限检查。
+        check_state(path, initialize)?;
         let seq = path.join("m6.sequence");
         let state = path.join("m6.state");
-        let existing = (seq.try_exists()?, state.try_exists()?);
-        if initialize && existing != (false, false) {
+        // 创建模式在这里拒绝已存在的任一半，避免用旧的成对状态重新初始化。
+        if initialize && (seq.try_exists()?, state.try_exists()?) != (false, false) {
             return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
         }
-        if !initialize && existing != (true, true) {
-            return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
-        }
-        let mut journal = Journal::open(&seq, network, owner)?;
+        // 恢复只打开既有文件：即使它在共用检查之后消失，也绝不补建一个空日志。
+        let mut journal = if initialize {
+            Journal::open(&seq, network, owner)?
+        } else {
+            match Journal::open_existing(&seq, network, owner) {
+                Ok(journal) => journal,
+                Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {
+                    return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if journal.was_created() != initialize {
             return Err(Error::Invalid("SERVICE_STATE_PAIR_MISMATCH"));
         }

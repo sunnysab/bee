@@ -903,6 +903,12 @@ fn statistics_config(value: Option<&Value>) -> Result<(&str, Option<&str>)> {
     }
 }
 
+/// 恢复入口的只读前置检查：Service 目录与它必需的 `m6.sequence`、`m6.state` 必须已存在。
+/// 只判定必需文件缺失，不打开文件、不加锁、不建目录，也不证明整套状态的新鲜度。
+fn require_service_state(directory: &Path) -> Result<()> {
+    super::check_state(&directory.join("service"), false)
+}
+
 async fn serve(
     config_path: &Path,
     permit_path: Option<&Path>,
@@ -1118,20 +1124,27 @@ async fn serve_config(
         sequence_file: directory.join("member.sequence"),
         legacy_mode,
     };
-    let mut node = match native_permit {
-        None => Node::bind_member(
-            identity,
-            enrollment,
-            &binds,
-            scope.ok_or_else(bad)?,
-            limits,
-            initial,
-            0,
-        )?,
-        Some(permit) => {
-            Node::bind_native_member(identity, enrollment, &binds, limits, permit, initial, 0)?
-        }
+    // 一次选定访问方式；`initialize=false` 是恢复入口，成员日志与授权 floor 只读既有文件。
+    // Native 许可核验与身份 pin 在共享入口内，仍然先于任何日志、授权或 socket 操作。
+    let access = match native_permit {
+        None => crate::TransportAccess::Lab(scope.ok_or_else(bad)?),
+        Some(permit) => crate::TransportAccess::Native(permit),
     };
+    // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
+    // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
+    let startup = crate::enrollment::Startup {
+        initialize,
+        check: (!initialize).then_some(require_service_state as fn(&Path) -> Result<()>),
+    };
+    let mut node = Node::bind_member_policy(
+        identity,
+        enrollment,
+        &binds,
+        limits,
+        (initial, 0),
+        access,
+        startup,
+    )?;
     if host_mode {
         node.enable_host_guard();
         if let Some(config) = &tcp_config {
@@ -2084,6 +2097,131 @@ mod tests {
             b"unchanged floor"
         );
         assert!(!state.join("service").exists());
+    }
+
+    /// 普通入口的 `initialize=false` 是恢复语义：成员日志、授权 floor 与 Service 必需的成对文件
+    /// 都只读既有文件，五类缺失均只拒绝且不造 MSQ2、不补 floor、不预留序号；真实 daemon 重启
+    /// 由集成脚本覆盖。只判定必需文件缺失，不声称整套恢复原子性。
+    #[test]
+    fn restore_entry_never_creates_member_state_or_service_pair() {
+        let dir = Dir::new();
+        let local = identity::create(&dir.0.join("node.id")).unwrap();
+        let authority = Identity::generate().unwrap();
+        let now = wall().unwrap();
+        let ticket = Ticket::sign(
+            TicketClaims {
+                network: [7; 32],
+                subject: local.public(),
+                revision: 1,
+                not_before: now.saturating_sub(1),
+                expires: now.saturating_add(3599),
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &authority,
+        )
+        .unwrap();
+        write_protected(&dir.0.join("node.ticket"), &ticket.encode().unwrap());
+        let state = dir.0.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = json!({
+            "identity_file": dir.0.join("node.id"),
+            "ticket_file": dir.0.join("node.ticket"),
+            "roots": [hex(&authority.public())],
+            "state_dir": state,
+            "bind": ["127.0.0.1:0"],
+            "scope": "loopback",
+            "bootstraps": [],
+            "business_pid": std::process::id(),
+            "business_inode": 1,
+            "initialize": false,
+            "duration_seconds": 1,
+        });
+        let path = dir.0.join("member.json");
+        write_protected(&path, config.to_string().as_bytes());
+        let sequence = state.join("member.sequence");
+        let authorization = state.join("member.sequence.auth");
+        let service = state.join("service");
+
+        // 一、空目录：缺成员序号日志，先于授权 floor 与 Service 检查拒绝。
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+        ));
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+
+        // 二、只有 pristine 序号日志：仍需拒绝，且不补造授权 floor、不预留序号。
+        drop(crate::journal::Journal::open_member(&sequence, [7; 32], local.id(), true).unwrap());
+        let pristine = std::fs::read(&sequence).unwrap();
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+        ));
+        assert!(!authorization.exists());
+        assert!(!state.join("member.sequence.m8-mode").exists());
+        assert_eq!(std::fs::read(&sequence).unwrap(), pristine);
+        assert!(!service.exists());
+
+        // 三到五、成员状态齐全，再分别缺 `service/` 目录、`m6.sequence` 与 `m6.state`。
+        // 先用 SDK 新建入口准备一套完整成员状态。
+        drop(
+            crate::Node::bind_member(
+                identity::load(&dir.0.join("node.id")).unwrap(),
+                crate::enrollment::Config {
+                    ticket,
+                    authorities: vec![authority.public()],
+                    sequence_file: sequence.clone(),
+                    legacy_mode: None,
+                },
+                &["127.0.0.1:0".parse().unwrap()],
+                crate::NetScope::LoopbackLab,
+                Limits::default(),
+                now,
+                0,
+            )
+            .unwrap(),
+        );
+        let snapshot = std::fs::read(&sequence).unwrap();
+        let floor = std::fs::read(&authorization).unwrap();
+        assert_eq!(&snapshot[..4], b"MSQ2");
+        // 拒绝必须发生在授权 floor 重写与成员序号预留之前：两份字节都不变。
+        let assert_member_state_unchanged = |case: &str| {
+            assert_eq!(
+                std::fs::read(&sequence).unwrap(),
+                snapshot,
+                "{case} 时不得预留成员序号"
+            );
+            assert_eq!(
+                std::fs::read(&authorization).unwrap(),
+                floor,
+                "{case} 时不得重写授权 floor"
+            );
+        };
+        assert!(!service.exists());
+        assert!(matches!(
+            run(&path),
+            Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
+        ));
+        assert_member_state_unchanged("缺 service 目录");
+        std::fs::create_dir(&service).unwrap();
+        std::fs::set_permissions(&service, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for present in ["m6.sequence", "m6.state"] {
+            for name in ["m6.sequence", "m6.state"] {
+                if name == present {
+                    write_protected(&service.join(name), b"test-owned service file");
+                } else {
+                    let _ = std::fs::remove_file(service.join(name));
+                }
+            }
+            assert!(matches!(
+                run(&path),
+                Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
+            ));
+            assert_member_state_unchanged(&format!("缺 {present}"));
+            std::fs::remove_file(service.join(present)).unwrap();
+        }
     }
 
     #[test]

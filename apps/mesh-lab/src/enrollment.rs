@@ -8,7 +8,11 @@ use mesh_core::{
     session::Mode,
     transport::NetScope,
 };
-use std::{net::SocketAddr, ops::Range, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 const MEMORY_BOUND: usize =
     (1280 << 10) + crate::autonomy::MEMORY_BOUND + crate::controller::MEMORY_BOUND;
@@ -28,6 +32,16 @@ pub struct Config {
     pub sequence_file: PathBuf,
     /// Required for an old unbound MSQ1 member. This never migrates or repairs its state.
     pub legacy_mode: Option<LegacyMemberMode>,
+}
+
+/// 创建许可与一个可选的只读启动检查，两者总是一起决定同一个成员入口。
+pub(crate) struct Startup {
+    /// `true` 允许在缺失时新建序号日志和授权 floor；恢复入口传 `false`。
+    pub(crate) initialize: bool,
+    /// 在成员序号日志与授权 floor 都已打开并校验、但尚未过期/重写或预留序号时调用的
+    /// 只读检查，参数是存放 `member.sequence` 的目录。`None` 保持 SDK 公共入口的现有行为，
+    /// 公开的成员绑定不因此要求任何业务存储存在。
+    pub(crate) check: Option<fn(&Path) -> Result<()>>,
 }
 pub(crate) struct Enrollment {
     pub(crate) management_binding: PathBuf,
@@ -112,9 +126,12 @@ impl Node {
             config,
             addresses,
             limits,
-            wall,
-            now,
+            (wall, now),
             TransportAccess::Lab(scope),
+            Startup {
+                initialize: true,
+                check: None,
+            },
         )
     }
 
@@ -128,33 +145,43 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Self> {
-        permit.check()?;
-        if permit.network_id() != config.ticket.claims.network
-            || permit.local_node_id() != identity.id()
-        {
-            return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
-        }
         Self::bind_member_policy(
             identity,
             config,
             addresses,
             limits,
-            wall,
-            now,
+            (wall, now),
             TransportAccess::Native(permit),
+            Startup {
+                initialize: true,
+                check: None,
+            },
         )
     }
 
-    fn bind_member_policy(
+    /// Shared member entry. `startup` selects creation of missing durable state and, for a
+    /// restore entry, the read-only check of a dependent store that must already be complete.
+    pub(crate) fn bind_member_policy(
         identity: Identity,
         config: Config,
         addresses: &[SocketAddr],
         limits: Limits,
-        wall: u64,
-        now: u64,
+        (wall, now): (u64, u64),
         access: TransportAccess,
+        startup: Startup,
     ) -> Result<Self> {
         let sampled = std::time::Instant::now();
+        // Native permit and identity pin stay ahead of every durable or socket operation, exactly
+        // as they did before initialize became a parameter.
+        #[cfg(target_os = "linux")]
+        if let TransportAccess::Native(permit) = &access {
+            permit.check()?;
+            if permit.network_id() != config.ticket.claims.network
+                || permit.local_node_id() != identity.id()
+            {
+                return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
+            }
+        }
         if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
             return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
         }
@@ -164,11 +191,11 @@ impl Node {
         binding.push(".m8-mode");
         let management_binding = PathBuf::from(binding);
         let managed = crate::management::mode::load(&management_binding, network, identity.id())?;
-        let mut journal = if managed.is_some() {
-            Journal::open_existing(&config.sequence_file, network, identity.id())?
-        } else {
-            Journal::open_member(&config.sequence_file, network, identity.id(), true)?
-        };
+        // A management binding and any restore entry read only an existing journal, so a missing
+        // one is refused before a file, a reservation or a member socket is created.
+        let allow_create = startup.initialize && managed.is_none();
+        let mut journal =
+            Journal::open_member(&config.sequence_file, network, identity.id(), allow_create)?;
         match (
             journal.management_mode(),
             managed.is_some(),
@@ -191,12 +218,24 @@ impl Node {
             std::path::Path::new(&authorization_path),
             network,
             identity.id(),
-            managed.is_none() && journal.is_pristine(),
+            // A restore entry never rebuilds a floor just because the journal looks pristine.
+            allow_create && journal.is_pristine(),
             journal.was_created(),
         )?;
         for row in authorization.entries()? {
             row.ticket
                 .verify(network, &config.authorities, row.ticket.claims.not_before)?;
+        }
+        // 成员序号日志与授权 floor 到这里都已打开并校验，且尚未被改写。只有连同成员状态
+        // 一起必需、且必须已存在的依赖存储才在这里检查；拒绝仍早于过期/重写授权 floor、
+        // 预留序号和创建成员 socket。公开 SDK 绑定没有该检查，因此不要求业务存储存在。
+        if let Some(check) = startup.check {
+            let directory = config
+                .sequence_file
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or(Error::Invalid("BAD_SEQUENCE_CONTEXT"))?;
+            check(directory)?;
         }
         authorization.expire(wall)?;
         authorization.check_ticket(&config.ticket)?;
