@@ -9,9 +9,18 @@
 //! uses `create_exclusive` in its privileged manager and verifies the handed-over descriptor;
 //! it never relaxes the owned-namespace entry below.
 //!
-//! Linux-only (`ifreq` layout and the two ioctcp), registered under `cfg(target_os = "linux")`.
+//! Offload is a device contract, not a per-packet hope. A device created with `vnet` carries one
+//! ten-byte little-endian `virtio_net_hdr` before every frame in both directions, and only such a
+//! device is asked for checksum and TCP segmentation offload. Every frame read from it is checked
+//! against that header before anything is handed out: either one plain packet whose checksum is
+//! completed, or the segments of one super packet, each of which then goes through flow lookup,
+//! authorization and scheduling on its own. A header this module does not complete is refused
+//! instead of being treated as a plain packet.
+//!
+//! Linux-only (`ifreq` layout and the ioctls), registered under `cfg(target_os = "linux")`.
 use mesh_core::{Error, Result};
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::{
@@ -32,11 +41,66 @@ const NAME_MAX: usize = 15;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_TUN_EXCL: libc::c_short = 0x8000u16 as libc::c_short;
+/// The device carries a `virtio_net_hdr` in both directions. The kernel keeps the header length
+/// configurable, so it is set and read back instead of being assumed.
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+/// `sizeof(struct virtio_net_hdr)` for a version-1 device: ten bytes, little endian.
+const VNET_HDR: usize = 10;
+/// The largest super packet a `gso_max_size` of 65536 can produce. The read buffer is one header
+/// above it, so a longer frame is refused rather than silently truncated into a shorter packet.
+const SUPER_MAX: usize = 65536;
+/// The smallest slice this module re-segments into. A sender that declares a narrower segment is
+/// refused, so the segment bound below can never be decided by the peer.
+const MIN_SLICE: usize = 128;
+/// How many frames one read may examine while dropping the ones it refuses. Bounded so a device
+/// that keeps producing unhandled frames cannot pin the caller inside a single read.
+const MAX_REFUSED_SCAN: usize = 8;
+/// Most segments one super packet may be cut into. Derived from the frame and slice bounds rather
+/// than guessed, so no accepted frame can ever exceed it: `SUPER_MAX / MIN_SLICE`, rounded up.
+const MAX_SEGMENTS: usize = SUPER_MAX.div_ceil(MIN_SLICE);
+
+// `uapi/linux/virtio_net.h` header flags. Only `NEEDS_CSUM` is completed here; every other flag
+// describes a device, an aggregation or a validation this pipeline does not implement.
+const NEEDS_CSUM: u8 = 1;
+const DATA_VALID: u8 = 2;
+const RSC: u8 = 4;
+const UDP_TUNNEL: u8 = 8;
+/// The flags above are the whole vocabulary; anything else is a header from a newer device.
+const KNOWN_FLAGS: u8 = NEEDS_CSUM | DATA_VALID | RSC | UDP_TUNNEL;
+/// Flags that make the packet something other than a plain one this module completes itself.
+const UNSUPPORTED_FLAGS: u8 = DATA_VALID | RSC | UDP_TUNNEL;
+// `virtio_net_hdr.gso_type`: the plain type plus the only two offloads accepted here.
+const GSO_NONE: u8 = 0;
+const GSO_TCPV4: u8 = 1;
+const GSO_TCPV6: u8 = 4;
+
+const TCP_PROTOCOL: u8 = 6;
+/// Offset of the TCP checksum field inside the TCP header.
+const TCP_CSUM_OFFSET: usize = 16;
+const TCP_FIN: u8 = 0x01;
+const TCP_PSH: u8 = 0x08;
+const TCP_CWR: u8 = 0x80;
+/// `TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6`: complete a checksum and segment TCP for both families.
+const TUN_OFFLOAD: u32 = 0x07;
 
 #[derive(Debug)]
 pub struct Tun {
     file: Option<crate::runtime::Io<File>>,
     name: String,
+    /// The device was created with, and is verified to still have, the ten-byte offload header.
+    vnet: bool,
+    /// Segments cut from one super packet, handed out before the next read.
+    segments: VecDeque<Vec<u8>>,
+    /// Reused buffer for one header-bearing frame; grown on first use and never shrunk.
+    scratch: Vec<u8>,
+    /// Frames refused before any packet was handed out. A refused frame is dropped and counted,
+    /// never escalated into a process-level error, so one bad frame cannot end the member.
+    rejected: u64,
+    /// Set when this handle consumed a frame since the last [`Tun::take_progress`], whether that
+    /// frame became packets or was refused. A caller that treats `Ok(None)` as "the queue is
+    /// empty" must consult this: refusing a frame also returns `Ok(None)`, and the two cases mean
+    /// different things to a caller that only drops its stale state on a genuinely empty read.
+    progressed: bool,
 }
 
 impl Tun {
@@ -45,23 +109,47 @@ impl Tun {
     /// input, and an empty name (kernel-chosen) is refused.
     pub fn open(name: &str) -> std::io::Result<Self> {
         Ok(Self {
-            file: Some(create_file(name, false)?.into()),
+            file: Some(create_file(name, false, false)?.into()),
             name: name.to_owned(),
+            vnet: false,
+            segments: VecDeque::new(),
+            scratch: Vec::new(),
+            rejected: 0,
+            progressed: false,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn test_pair() -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+        Self::test_pair_with(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pair_with(
+        vnet: bool,
+    ) -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
         let (device, peer) = std::os::unix::net::UnixDatagram::pair()?;
         device.set_nonblocking(true)?;
         peer.set_nonblocking(true)?;
         Ok((
-            Self {
-                file: Some(File::from(OwnedFd::from(device)).into()),
-                name: "test-pair".to_owned(),
-            },
+            Self::test_device(File::from(OwnedFd::from(device)), "test-pair", vnet),
             peer,
         ))
+    }
+
+    /// Wraps an already open descriptor for tests only: no ioctl runs here, so a real-device test
+    /// can reuse the parse path on a device that `create_file` created for it.
+    #[cfg(test)]
+    pub(crate) fn test_device(file: File, name: &str, vnet: bool) -> Self {
+        Self {
+            file: Some(file.into()),
+            name: name.to_owned(),
+            vnet,
+            segments: VecDeque::new(),
+            scratch: Vec::new(),
+            rejected: 0,
+            progressed: false,
+        }
     }
 
     /// Opens a nonpersistent TUN in a verified live sibling owned by this harness's parent.
@@ -72,8 +160,11 @@ impl Tun {
         in_owned_namespace(pid, inode, move || Ok(Tun::open(&name)?))
     }
 
-    /// Accepts only the exact TUN handed over on the authenticated private host channel.
-    pub(crate) fn from_host_file(file: File, name: &str, index: u32) -> Result<Self> {
+    /// Accepts only the exact TUN handed over on the authenticated private host channel. The
+    /// declared read-side format is re-read from the descriptor instead of being trusted, so a
+    /// device whose header size, endianness or flag differs from the declaration is refused
+    /// before one frame is parsed with the wrong layout.
+    pub(crate) fn from_host_file(file: File, name: &str, index: u32, vnet: bool) -> Result<Self> {
         check_name(name)?;
         let mut actual = request(name);
         // SAFETY: the owned descriptor and writable ifreq stay live for this ioctl.
@@ -90,6 +181,7 @@ impl Tun {
         // SAFETY: TUNGETIFF initialized the flags and a NUL-terminated IFNAMSIZ name.
         let matches = unsafe {
             actual.ifr_ifru.ifru_flags & (IFF_TUN | IFF_NO_PI) == IFF_TUN | IFF_NO_PI
+                && (actual.ifr_ifru.ifru_flags & IFF_VNET_HDR != 0) == vnet
                 && std::ffi::CStr::from_ptr(actual.ifr_name.as_ptr()).to_bytes() == name.as_bytes()
                 && libc::if_nametoindex(actual.ifr_name.as_ptr()) == index
                 && index != 0
@@ -99,9 +191,19 @@ impl Tun {
         if !matches {
             return Err(Error::Invalid("HOST_TUN_HANDOFF_MISMATCH"));
         }
+        match header_size(&file)? {
+            Some(VNET_HDR) if vnet => {}
+            None if !vnet => {}
+            _ => return Err(Error::Invalid("HOST_TUN_VNET_MISMATCH")),
+        }
         Ok(Self {
             file: Some(file.into()),
             name: name.to_owned(),
+            vnet,
+            segments: VecDeque::new(),
+            scratch: Vec::new(),
+            rejected: 0,
+            progressed: false,
         })
     }
 
@@ -109,6 +211,11 @@ impl Tun {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        // A cached segment is deliverable now; waiting for the descriptor would stall a packet that
+        // is already in hand.
+        if !self.segments.is_empty() {
+            return std::task::Poll::Ready(Ok(()));
+        }
         match &mut self.file {
             Some(file) => file.poll_read_ready(cx),
             None => std::task::Poll::Ready(Err(std::io::Error::new(
@@ -120,22 +227,101 @@ impl Tun {
 
     pub(crate) fn close(&mut self) {
         self.file = None;
+        // A closed handle hands out nothing: a segment cached before the close is business data
+        // that must not reach a caller once the device is gone.
+        self.segments.clear();
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// `Ok(None)` means the queue was empty. The buffer is one byte above the MTU so an oversized
-    /// frame is refused by validation instead of being accepted as a truncated packet.
+    /// `Ok(None)` means the queue was empty. Segments cut from an earlier super packet are handed
+    /// out first, so one read yields at most one frame but possibly several packets that each pass
+    /// the caller's own checks and budget. A frame longer than the super-packet bound is refused by
+    /// validation instead of being accepted as a truncated packet.
     pub fn read_packet(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut buffer = [0u8; MTU + 1];
+        if let Some(segment) = self.segments.pop_front() {
+            return Ok(Some(segment));
+        }
+        if !self.vnet {
+            // One byte above the MTU: the packet itself is the whole frame, so a small stack buffer
+            // is enough and the shared scratch stays unused on a plain device. The descriptor and
+            // the buffer are two disjoint borrows, which is why the read loop lives here rather
+            // than in a method that would borrow the whole handle twice.
+            let mut buffer = [0u8; MTU + 1];
+            let file = self
+                .file
+                .as_mut()
+                .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+            let len = loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
+                    Ok(len) => break len,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            self.progressed = true;
+            validate_packet(&buffer[..len])?;
+            return Ok(Some(buffer[..len].to_vec()));
+        }
+        // At most this many frames are examined per call, so a device that keeps producing frames
+        // this module refuses cannot hold the caller in one read indefinitely.
+        for _ in 0..MAX_REFUSED_SCAN {
+            let Some(frame) = self.read_super_frame()? else {
+                return Ok(None);
+            };
+            self.progressed = true;
+            match decode_frame(&frame) {
+                Ok(segments) => {
+                    self.segments = segments;
+                    return Ok(self.segments.pop_front());
+                }
+                // A frame this module cannot turn into ordinary packets is dropped and counted,
+                // never escalated: one refused frame must not end the member, and the device stays
+                // readable. Errors from the read itself above are device-level and still end the
+                // caller, so the two are kept apart.
+                Err(_) => self.rejected = self.rejected.saturating_add(1),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Frames refused and dropped by validation since the previous call, so a caller can fold them
+    /// into its own drop accounting instead of leaving the refusal silent.
+    pub fn take_rejected(&mut self) -> u64 {
+        let taken = self.rejected;
+        self.rejected = 0;
+        taken
+    }
+
+    /// Whether this handle consumed a frame since the previous call, including one it refused.
+    /// `Ok(None)` alone cannot distinguish "nothing was queued" from "what was queued was
+    /// refused", and callers that clear retained state on an empty read need that difference.
+    pub fn take_progress(&mut self) -> bool {
+        std::mem::take(&mut self.progressed)
+    }
+
+    /// One header-bearing frame. The buffer lives in the handle and is grown once to one byte
+    /// above the largest frame this module accepts, so an oversized frame still fills it and is
+    /// refused by the size bound instead of being parsed as a shorter packet, while a steady read
+    /// path does not allocate and clear a fresh buffer per frame. The frame is copied out at its
+    /// real length because the segments cut from it outlive the buffer.
+    fn read_super_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        let capacity = VNET_HDR + SUPER_MAX + 1;
+        if self.scratch.len() < capacity {
+            self.scratch.resize(capacity, 0);
+        }
+        // The descriptor and the buffer are taken as two disjoint fields, so no second borrow of
+        // the whole handle is needed and the loop can stay here.
         let file = self
             .file
             .as_mut()
             .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         let len = loop {
-            match file.read(&mut buffer) {
+            match file.read(&mut self.scratch) {
                 Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
                 Ok(len) => break len,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -143,22 +329,34 @@ impl Tun {
                 Err(error) => return Err(error.into()),
             }
         };
-        validate_packet(&buffer[..len])?;
-        Ok(Some(buffer[..len].to_vec()))
+        Ok(Some(self.scratch[..len].to_vec()))
     }
 
-    /// One packet is one write, and only a complete write counts as success: a short write is
-    /// reported as an error instead of being retried into a second frame, and a full device queue
-    /// surfaces as `WouldBlock` rather than as a silently dropped packet.
+    /// One packet is one write, and only a complete write counts as success. A device that carries
+    /// the offload header gets it in front of every packet: all zero, so nothing is asked of the
+    /// kernel and `VIRTIO_NET_HDR_F_DATA_VALID` is not claimed either. Without the header the frame
+    /// is the packet itself, byte for byte.
     pub fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
         validate_packet(packet)?;
+        if !self.vnet {
+            return self.write_frame(packet);
+        }
+        let mut frame = Vec::with_capacity(VNET_HDR + packet.len());
+        frame.resize(VNET_HDR, 0);
+        frame.extend_from_slice(packet);
+        self.write_frame(&frame)
+    }
+
+    /// A short write is reported as an error instead of being retried into a second frame, and a
+    /// full device queue surfaces as `WouldBlock` rather than as a silently dropped packet.
+    fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
         let file = self
             .file
             .as_mut()
             .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         loop {
-            match file.write(packet) {
-                Ok(written) if written == packet.len() => return Ok(()),
+            match file.write(frame) {
+                Ok(written) if written == frame.len() => return Ok(()),
                 Ok(_) => return Err(Error::Invalid("TUN_SHORT_WRITE")),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
@@ -228,11 +426,16 @@ pub fn validate_packet(packet: &[u8]) -> Result<()> {
 }
 
 /// Creates a host-owned device without initializing the protocol executor or retaining a copy.
-pub(crate) fn create_exclusive(name: &str) -> std::io::Result<File> {
-    create_file(name, true)
+/// `vnet` also gives the device the ten-byte offload header and asks the kernel for checksum and
+/// TCP segmentation offload; every step of that negotiation is read back, so a device that cannot
+/// honour it is refused here instead of being run with a layout one side does not understand. The
+/// header byte order is set explicitly rather than left to the host's legacy default, because the
+/// handed-over descriptor is re-checked against that setting and both sides must agree on it.
+pub(crate) fn create_exclusive(name: &str, vnet: bool) -> std::io::Result<File> {
+    create_file(name, true, vnet)
 }
 
-fn create_file(name: &str, exclusive: bool) -> std::io::Result<File> {
+fn create_file(name: &str, exclusive: bool, vnet: bool) -> std::io::Result<File> {
     check_name(name)?;
     let file = OpenOptions::new()
         .read(true)
@@ -242,15 +445,108 @@ fn create_file(name: &str, exclusive: bool) -> std::io::Result<File> {
     let mut request = request(name);
     // SAFETY: the ifreq and owned TUN descriptor stay live; the validated name is NUL-terminated.
     let attached = unsafe {
-        request.ifr_ifru.ifru_flags =
-            IFF_TUN | IFF_NO_PI | if exclusive { IFF_TUN_EXCL } else { 0 };
+        request.ifr_ifru.ifru_flags = IFF_TUN
+            | IFF_NO_PI
+            | if exclusive { IFF_TUN_EXCL } else { 0 }
+            | if vnet { IFF_VNET_HDR } else { 0 };
         libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request)
     };
     if attached < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // A plain device never calls the offload ioctls at all, so its behaviour is exactly the one
+    // this module had before the header existed.
+    if vnet {
+        negotiate(&file, name)?;
+    }
     set_mtu(name)?;
     Ok(file)
+}
+
+/// Turns the fresh `IFF_VNET_HDR` device into the exact contract the read side parses. The header
+/// length is a device setting rather than a constant, the endianness decides how every field is
+/// decoded, and the offload mask decides whether a super packet can arrive at all, so each of the
+/// three is read back from the kernel. There is no fallback: a device that keeps a header but
+/// cannot be read with these rules fails creation.
+fn negotiate(file: &File, name: &str) -> std::io::Result<()> {
+    let fd = file.as_raw_fd();
+    let mut size: libc::c_int = VNET_HDR as libc::c_int;
+    // SAFETY: TUNSETVNETHDRSZ reads one integer through the pointer; the descriptor is owned here.
+    if unsafe { libc::ioctl(fd, libc::TUNSETVNETHDRSZ, &mut size) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut actual_size: libc::c_int = 0;
+    // SAFETY: same shape, and TUNGETVNETHDRSZ stores one integer.
+    if unsafe { libc::ioctl(fd, libc::TUNGETVNETHDRSZ, &mut actual_size) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if actual_size != VNET_HDR as libc::c_int {
+        return Err(refused("TUN_VNET_HEADER_SIZE"));
+    }
+    // The header fields are little endian on the wire, and `TUNGETVNETLE` reports whether that flag
+    // was set rather than which order the device happens to use, so the order is set first and only
+    // then read back. A device that does not take the setting is refused, not decoded as if it had.
+    let mut little_endian: libc::c_int = 1;
+    // SAFETY: TUNSETVNETLE reads one integer through the pointer; the descriptor is owned here.
+    if unsafe { libc::ioctl(fd, libc::TUNSETVNETLE, &mut little_endian) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut actual_endian: libc::c_int = 0;
+    // SAFETY: same shape; TUNGETVNETLE stores one integer through the pointer.
+    if unsafe { libc::ioctl(fd, libc::TUNGETVNETLE, &mut actual_endian) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if actual_endian != 1 {
+        return Err(refused("TUN_VNET_ENDIAN"));
+    }
+    // TUNSETOFFLOAD takes the mask itself, not a pointer. The kernel refuses a mask whose bits it
+    // cannot honour, so success is the negotiation evidence and a failure is never downgraded.
+    if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, TUN_OFFLOAD as libc::c_ulong) } < 0 {
+        return Err(refused("TUN_OFFLOAD_REFUSED"));
+    }
+    let mut actual = request(name);
+    // SAFETY: TUNGETIFF fills the writable ifreq from the live descriptor.
+    if unsafe { libc::ioctl(fd, libc::TUNGETIFF, &mut actual) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: TUNGETIFF initialized the flags; this is the last read of the request.
+    if unsafe { actual.ifr_ifru.ifru_flags } & IFF_VNET_HDR == 0 {
+        return Err(refused("TUN_VNET_HEADER_MISSING"));
+    }
+    Ok(())
+}
+
+/// Re-reads the offload layout a descriptor really has: `Some(size)` when the device carries a
+/// header of that size, `None` when it carries none. A device that reports a header size other
+/// than ours, or a byte order we cannot decode, can never be parsed correctly, so it is refused
+/// here rather than at the first frame.
+fn header_size(file: &File) -> Result<Option<usize>> {
+    let fd = file.as_raw_fd();
+    let mut actual = request("");
+    // SAFETY: the descriptor is owned and live; TUNGETIFF fills the writable ifreq.
+    if unsafe { libc::ioctl(fd, libc::TUNGETIFF, &mut actual) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: TUNGETIFF initialized the flags.
+    if unsafe { actual.ifr_ifru.ifru_flags } & IFF_VNET_HDR == 0 {
+        return Ok(None);
+    }
+    let mut little_endian: libc::c_int = 0;
+    // SAFETY: TUNGETVNETLE stores one integer through the pointer.
+    if unsafe { libc::ioctl(fd, libc::TUNGETVNETLE, &mut little_endian) } < 0 {
+        return Err(refused("HOST_TUN_VNET_READBACK").into());
+    }
+    if little_endian != 1 {
+        return Err(refused("HOST_TUN_VNET_READBACK").into());
+    }
+    let mut size: libc::c_int = 0;
+    // SAFETY: TUNGETVNETHDRSZ stores one integer through the pointer.
+    if unsafe { libc::ioctl(fd, libc::TUNGETVNETHDRSZ, &mut size) } < 0 {
+        return Err(refused("HOST_TUN_VNET_READBACK").into());
+    }
+    Ok(Some(
+        usize::try_from(size).map_err(|_| refused("HOST_TUN_VNET_READBACK"))?,
+    ))
 }
 
 fn check_name(name: &str) -> std::io::Result<()> {
@@ -307,6 +603,292 @@ fn set_mtu(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Local refusal error for the ioctl negotiation, which reports through `std::io::Result`.
+fn refused(code: &'static str) -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidData, code)
+}
+
+/// One parsed `virtio_net_hdr`. Every field is little endian, which the device was required to
+/// report at creation, so no byte-order branch exists here.
+#[derive(Debug)]
+struct Header {
+    flags: u8,
+    gso_type: u8,
+    hdr_len: usize,
+    gso_size: usize,
+    csum_start: usize,
+    csum_offset: usize,
+}
+
+impl Header {
+    fn decode(bytes: &[u8]) -> Self {
+        let word = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        Self {
+            flags: bytes[0],
+            gso_type: bytes[1],
+            hdr_len: word(2),
+            gso_size: word(4),
+            csum_start: word(6),
+            csum_offset: word(8),
+        }
+    }
+}
+
+/// Turns one device frame into the packets to hand out. A plain packet is returned after its
+/// checksum is completed; a super packet is cut into one packet per `gso_size` payload slice. Every
+/// other header is refused, because a header this module does not complete must never reach the
+/// caller as if it were a plain packet.
+fn decode_frame(frame: &[u8]) -> Result<VecDeque<Vec<u8>>> {
+    if frame.len() < VNET_HDR {
+        return Err(Error::Invalid("TUN_VNET_TRUNCATED"));
+    }
+    let (header, packet) = frame.split_at(VNET_HDR);
+    let header = Header::decode(header);
+    if header.flags & !KNOWN_FLAGS != 0 {
+        return Err(Error::Invalid("TUN_VNET_FLAGS_UNKNOWN"));
+    }
+    // `DATA_VALID` claims a checksum this module never verified, `RSC` describes coalesced
+    // segments and `UDP_TUNNEL` an outer checksum; each would be forwarded as something it is not.
+    if header.flags & UNSUPPORTED_FLAGS != 0 {
+        return Err(Error::Invalid("TUN_VNET_FLAGS"));
+    }
+    let mut segments = VecDeque::new();
+    match header.gso_type {
+        GSO_NONE => segments.push_back(plain(packet, &header)?),
+        GSO_TCPV4 | GSO_TCPV6 => split(packet, &header, &mut segments)?,
+        // UDP segmentation, ECN marking and a UDP tunnel are all frames this module would have to
+        // rebuild by other rules; they are refused instead of being forwarded as TCP or as plain.
+        _ => return Err(Error::Invalid("TUN_GSO_TYPE")),
+    }
+    Ok(segments)
+}
+
+/// One packet that needs no segmentation. `NEEDS_CSUM` is completed in place; without it the
+/// packet is forwarded byte for byte, because nothing in the header asks for a repair.
+fn plain(packet: &[u8], header: &Header) -> Result<Vec<u8>> {
+    validate_packet(packet)?;
+    let mut packet = packet.to_vec();
+    if header.flags & NEEDS_CSUM == 0 {
+        return Ok(packet);
+    }
+    complete(&mut packet, header)?;
+    Ok(packet)
+}
+
+/// The device's own completion rule: sum from `csum_start` with the stored field included, fold,
+/// invert and store at `csum_start + csum_offset`. The stored value is what the sender left there,
+/// so no pseudo header is rebuilt and no seed is assumed. The IPv4 header checksum is recomputed as
+/// well, because a sender that leaves the transport partial is not trusted about the header either.
+fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
+    let l4 = ip_header_len(packet)?;
+    if header.csum_start != l4 {
+        return Err(Error::Invalid("TUN_CSUM_START"));
+    }
+    let field = l4
+        .checked_add(header.csum_offset)
+        .ok_or(Error::Invalid("TUN_CSUM_OFFSET"))?;
+    if field + 2 > packet.len() {
+        return Err(Error::Invalid("TUN_CSUM_OFFSET"));
+    }
+    let sum = !fold(ones_sum(&packet[l4..], 0));
+    packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
+    if packet[0] >> 4 == 4 {
+        fix_ipv4(&mut packet[..l4]);
+    }
+    Ok(())
+}
+
+/// Cuts one TCP super packet into MTU-sized segments. Every rule below is refused rather than
+/// guessed around: a header whose lengths, offsets or type do not describe exactly this packet
+/// would otherwise produce segments with a wrong payload, sequence or checksum.
+fn split(packet: &[u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Result<()> {
+    if packet.len() > SUPER_MAX {
+        return Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"));
+    }
+    // Truncation, a total length that disagrees with the frame, and an unknown version are refused
+    // before any offset below is used.
+    mesh_core::session::validate_ip(packet)?;
+    let version = packet[0] >> 4;
+    let expected = if version == 4 { GSO_TCPV4 } else { GSO_TCPV6 };
+    if header.gso_type != expected {
+        return Err(Error::Invalid("TUN_GSO_VERSION"));
+    }
+    let ip = ip_header_len(packet)?;
+    // Bare, unfragmented TCP only: an extension header, a fragment or another transport would
+    // move every offset below, and the device has no way to say that it meant a different layout.
+    let protocol = if version == 4 { packet[9] } else { packet[6] };
+    if protocol != TCP_PROTOCOL {
+        return Err(Error::Invalid("TUN_GSO_PROTOCOL"));
+    }
+    if version == 4 && u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+        return Err(Error::Invalid("TUN_GSO_PROTOCOL"));
+    }
+    let tcp = tcp_header_len(packet, ip)?;
+    if header.hdr_len != ip + tcp {
+        return Err(Error::Invalid("TUN_GSO_HEADER_LEN"));
+    }
+    if header.csum_start != ip {
+        return Err(Error::Invalid("TUN_GSO_CSUM_START"));
+    }
+    if header.csum_offset != TCP_CSUM_OFFSET {
+        return Err(Error::Invalid("TUN_GSO_CSUM_OFFSET"));
+    }
+    if header.gso_size == 0 {
+        return Err(Error::Invalid("TUN_GSO_SIZE"));
+    }
+    let payload = &packet[header.hdr_len..];
+    // `gso_size` is the sender's segment size, which follows the peer's MSS rather than this link's
+    // MTU, so a slice is only as wide as both allow. Cutting at the smaller of the two is what the
+    // kernel itself does when egress re-segments below the GSO size: the peer sees smaller segments
+    // with a continuous sequence, which is the same connection.
+    let room = MTU
+        .checked_sub(ip + tcp)
+        .filter(|room| *room > 0)
+        .ok_or(Error::Invalid("TUN_SEGMENT_MTU"))?;
+    let slice = header.gso_size.min(room);
+    // A sender that segments below the floor is refused instead of multiplying one read into an
+    // unbounded number of packets; the bound below is derived from this and `SUPER_MAX`.
+    if slice < MIN_SLICE {
+        return Err(Error::Invalid("TUN_GSO_SIZE"));
+    }
+    // An empty super packet would produce no segment at all, and an unbounded one would multiply
+    // the work of a single read.
+    let count = payload.len().div_ceil(slice);
+    if count == 0 {
+        return Err(Error::Invalid("TUN_GSO_EMPTY"));
+    }
+    if count > MAX_SEGMENTS {
+        return Err(Error::Invalid("TUN_GSO_SEGMENTS"));
+    }
+    let sequence = u32::from_be_bytes([
+        packet[ip + 4],
+        packet[ip + 5],
+        packet[ip + 6],
+        packet[ip + 7],
+    ]);
+    let identity = if version == 4 {
+        u16::from_be_bytes([packet[4], packet[5]])
+    } else {
+        0
+    };
+    let mut offset = 0usize;
+    for index in 0..count {
+        let take = slice.min(payload.len() - offset);
+        let mut segment = Vec::with_capacity(ip + tcp + take);
+        segment.extend_from_slice(&packet[..ip]);
+        segment.extend_from_slice(&packet[ip..ip + tcp]);
+        segment.extend_from_slice(&payload[offset..offset + take]);
+        // The slice already keeps every segment inside the MTU; this stays as the last guard so a
+        // later change to the arithmetic above cannot silently emit an oversized packet.
+        if segment.len() > MTU {
+            return Err(Error::Invalid("TUN_SEGMENT_MTU"));
+        }
+        // The sequence advances by the payload already cut, so the peer sees one continuous stream
+        // whether or not the slices are as wide as the sender's own segments.
+        let next = sequence.wrapping_add(offset as u32);
+        segment[ip + 4..ip + 8].copy_from_slice(&next.to_be_bytes());
+        // PSH and FIN describe the end of the sender's data, so they stay on the last segment; CWR
+        // only ever qualifies the first one.
+        let flags = &mut segment[ip + 13];
+        if index + 1 != count {
+            *flags &= !(TCP_PSH | TCP_FIN);
+        }
+        if index > 0 {
+            *flags &= !TCP_CWR;
+        }
+        // Lengths and the IPv4 identity are per segment, and the transport checksum is recomputed
+        // from the segment itself instead of inheriting a partial value.
+        if version == 4 {
+            let length = segment.len() as u16;
+            segment[2..4].copy_from_slice(&length.to_be_bytes());
+            let identity = identity.wrapping_add(index as u16);
+            segment[4..6].copy_from_slice(&identity.to_be_bytes());
+        } else {
+            let length = (segment.len() - 40) as u16;
+            segment[4..6].copy_from_slice(&length.to_be_bytes());
+        }
+        let field = ip + TCP_CSUM_OFFSET;
+        segment[field..field + 2].fill(0);
+        let sum = !fold(ones_sum(&segment[ip..], pseudo_sum(&segment, ip, version)));
+        segment[field..field + 2].copy_from_slice(&sum.to_be_bytes());
+        if version == 4 {
+            fix_ipv4(&mut segment[..ip]);
+        }
+        out.push_back(segment);
+        offset += take;
+    }
+    Ok(())
+}
+
+/// IPv4 header length from IHL, or the fixed IPv6 header. Extension headers are not walked, so a
+/// packet that would need them is refused instead of having its transport header guessed.
+fn ip_header_len(packet: &[u8]) -> Result<usize> {
+    let length = match packet.first().map(|byte| byte >> 4) {
+        Some(4) => usize::from(packet[0] & 15) * 4,
+        Some(6) => 40,
+        _ => return Err(Error::Invalid("BAD_INNER_IP")),
+    };
+    if length < 20 || length > packet.len() {
+        return Err(Error::Invalid("BAD_INNER_IP"));
+    }
+    Ok(length)
+}
+
+/// TCP header length from the data offset, which must fit inside the packet.
+fn tcp_header_len(packet: &[u8], ip: usize) -> Result<usize> {
+    if ip + 20 > packet.len() {
+        return Err(Error::Invalid("TUN_GSO_TRUNCATED"));
+    }
+    let length = usize::from(packet[ip + 12] >> 4) * 4;
+    if length < 20 || ip + length > packet.len() {
+        return Err(Error::Invalid("TUN_GSO_TCP_HEADER"));
+    }
+    Ok(length)
+}
+
+/// Big-endian 16-bit one's complement sum with the caller's carry-in added. An odd trailing byte
+/// is padded on the right, as in RFC 1071.
+fn ones_sum(data: &[u8], initial: u32) -> u32 {
+    let mut sum = initial;
+    let (pairs, rest) = data.as_chunks::<2>();
+    for word in pairs {
+        sum += u32::from(u16::from_be_bytes(*word));
+    }
+    if let [last] = rest {
+        sum += u32::from(u16::from_be_bytes([*last, 0]));
+    }
+    sum
+}
+
+/// Folds every carry back into the 16-bit field.
+fn fold(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// Pseudo-header contribution of one segment: both addresses, the zero/protocol word and the
+/// transport length. The MTU bound above keeps the length inside `u16`.
+fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u32 {
+    let length = (segment.len() - ip) as u16;
+    let addresses = if version == 4 {
+        &segment[12..20]
+    } else {
+        &segment[8..40]
+    };
+    let sum = ones_sum(addresses, 0);
+    let sum = ones_sum(&[0, TCP_PROTOCOL], sum);
+    ones_sum(&length.to_be_bytes(), sum)
+}
+
+/// Recomputes an IPv4 header checksum over the header itself.
+fn fix_ipv4(header: &mut [u8]) {
+    header[10..12].fill(0);
+    let sum = !fold(ones_sum(header, 0));
+    header[10..12].copy_from_slice(&sum.to_be_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +908,810 @@ mod tests {
         packet[4..6].copy_from_slice(&payload.to_be_bytes());
         packet.truncate(len);
         packet
+    }
+
+    /// Reference implementation of RFC 1071, deliberately independent of the code under test so a
+    /// matching value is real evidence rather than a restatement.
+    fn reference_sum(data: &[u8]) -> u16 {
+        let mut sum = 0u64;
+        for pair in data.chunks(2) {
+            let word = match pair {
+                [high, low] => u16::from_be_bytes([*high, *low]),
+                [high] => u16::from_be_bytes([*high, 0]),
+                _ => 0,
+            };
+            sum += u64::from(word);
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    /// Pseudo header of one segment: both addresses, the zero/protocol word and the transport
+    /// length. Byte 9 is the IPv4 protocol field but part of the IPv6 flow label, so the version
+    /// decides which byte carries the protocol.
+    fn pseudo(segment: &[u8], ip: usize, version: u8) -> Vec<u8> {
+        let protocol = if version == 4 { segment[9] } else { segment[6] };
+        let addresses = if version == 4 {
+            &segment[12..20]
+        } else {
+            &segment[8..40]
+        };
+        let mut pseudo = addresses.to_vec();
+        pseudo.extend_from_slice(&[0, protocol]);
+        pseudo.extend_from_slice(&((segment.len() - ip) as u16).to_be_bytes());
+        pseudo
+    }
+
+    /// The checksum a correct sender puts on the wire: pseudo header plus the transport header and
+    /// payload with the field at `offset` zeroed, folded and inverted. Written independently of the
+    /// code under test so an equal value is evidence rather than a restatement.
+    fn reference_checksum(segment: &[u8], ip: usize, version: u8, offset: usize) -> u16 {
+        let mut prefix = pseudo(segment, ip, version);
+        let mut transport = segment[ip..].to_vec();
+        transport[offset..offset + 2].fill(0);
+        prefix.extend_from_slice(&transport);
+        !reference_sum(&prefix)
+    }
+
+    fn reference_tcp_checksum(segment: &[u8], ip: usize, version: u8) -> u16 {
+        reference_checksum(segment, ip, version, TCP_CSUM_OFFSET)
+    }
+
+    /// The folded but not inverted pseudo-header sum, which is what a real sender leaves in a
+    /// `NEEDS_CSUM` field before the device completes it.
+    fn seed(segment: &[u8], ip: usize, version: u8) -> [u8; 2] {
+        reference_sum(&pseudo(segment, ip, version)).to_be_bytes()
+    }
+
+    /// The golden inputs the host agent captured from a real device: same header, same payload
+    /// generator, same addresses and ports, so the expected segments are the kernel's own output.
+    struct Golden {
+        v6: bool,
+        gso_size: usize,
+        payload: usize,
+        flags: u8,
+        ports: (u16, u16),
+        /// `(len, ipv4 id, tot or payload length, seq, tcp flags, tcp checksum)` per segment.
+        expected: Vec<(usize, u16, u16, u32, u8, u16)>,
+    }
+
+    const SEQ: u32 = 0x1122_3344;
+    const ACK: u32 = 0x5566_7788;
+    const IP_ID: u16 = 0x4321;
+    const OPTIONS: [u8; 12] = [
+        0x01, 0x01, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    fn golden_cases() -> Vec<Golden> {
+        vec![
+            Golden {
+                v6: false,
+                gso_size: 128,
+                payload: 300,
+                flags: 0x18,
+                ports: (40000, 8080),
+                expected: vec![
+                    (180, IP_ID, 180, SEQ, 0x10, 58694),
+                    (180, IP_ID + 1, 180, SEQ + 128, 0x10, 58565),
+                    (96, IP_ID + 2, 96, SEQ + 256, 0x18, 49537),
+                ],
+            },
+            Golden {
+                v6: false,
+                gso_size: 128,
+                payload: 256,
+                flags: 0x11,
+                ports: (40002, 8082),
+                expected: vec![
+                    (180, IP_ID, 180, SEQ, 0x10, 58690),
+                    (180, IP_ID + 1, 180, SEQ + 128, 0x11, 58560),
+                ],
+            },
+            Golden {
+                v6: true,
+                gso_size: 128,
+                payload: 300,
+                flags: 0x18,
+                ports: (40004, 8084),
+                expected: vec![
+                    (200, 0, 160, SEQ, 0x10, 2552),
+                    (200, 0, 160, SEQ + 128, 0x10, 2423),
+                    (116, 0, 76, SEQ + 256, 0x18, 58930),
+                ],
+            },
+            Golden {
+                v6: false,
+                gso_size: 128,
+                payload: 129,
+                flags: 0x10,
+                ports: (40006, 8086),
+                expected: vec![
+                    (180, IP_ID, 180, SEQ, 0x10, 58682),
+                    (53, IP_ID + 1, 53, SEQ + 128, 0x10, 64024),
+                ],
+            },
+        ]
+    }
+
+    fn payload_bytes(length: usize) -> Vec<u8> {
+        (0..length).map(|i| ((i * 37 + 11) % 256) as u8).collect()
+    }
+
+    /// One super packet exactly as the device writes it: 10-byte header, IP header, TCP header with
+    /// the timestamp options and the pseudo-header seed in the checksum field, then the payload.
+    fn golden_frame(case: &Golden) -> Vec<u8> {
+        let (ip, tcp) = if case.v6 { (40, 20) } else { (20, 20) };
+        let hdr_len = ip + tcp + OPTIONS.len();
+        let total = hdr_len + case.payload;
+        let mut packet = vec![0u8; total];
+        if case.v6 {
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
+            packet[6] = TCP_PROTOCOL;
+            packet[7] = 64;
+            packet[8..24]
+                .copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+            packet[24..40].copy_from_slice(&[0xfd, 0x42, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        } else {
+            packet[0] = 0x45;
+            packet[1] = 0;
+            packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            packet[4..6].copy_from_slice(&IP_ID.to_be_bytes());
+            packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            packet[8] = 64;
+            packet[9] = TCP_PROTOCOL;
+            packet[12..16].copy_from_slice(&[10, 64, 9, 99]);
+            packet[16..20].copy_from_slice(&[10, 64, 2, 9]);
+            fix_ipv4(&mut packet[..ip]);
+        }
+        packet[ip..ip + 2].copy_from_slice(&case.ports.0.to_be_bytes());
+        packet[ip + 2..ip + 4].copy_from_slice(&case.ports.1.to_be_bytes());
+        packet[ip + 4..ip + 8].copy_from_slice(&SEQ.to_be_bytes());
+        packet[ip + 8..ip + 12].copy_from_slice(&ACK.to_be_bytes());
+        packet[ip + 12] = 0x80;
+        packet[ip + 13] = case.flags;
+        packet[ip + 14..ip + 16].copy_from_slice(&65535u16.to_be_bytes());
+        packet[ip + 20..ip + 20 + OPTIONS.len()].copy_from_slice(&OPTIONS);
+        packet[hdr_len..].copy_from_slice(&payload_bytes(case.payload));
+        let seed = seed(&packet, ip, if case.v6 { 6 } else { 4 });
+        packet[ip + TCP_CSUM_OFFSET..ip + TCP_CSUM_OFFSET + 2].copy_from_slice(&seed);
+        let mut frame = vec![0u8; VNET_HDR];
+        frame[1] = if case.v6 { GSO_TCPV6 } else { GSO_TCPV4 };
+        frame[2..4].copy_from_slice(&(hdr_len as u16).to_le_bytes());
+        frame[4..6].copy_from_slice(&(case.gso_size as u16).to_le_bytes());
+        frame[6..8].copy_from_slice(&(ip as u16).to_le_bytes());
+        frame[8..10].copy_from_slice(&(TCP_CSUM_OFFSET as u16).to_le_bytes());
+        frame.extend_from_slice(&packet);
+        frame
+    }
+
+    /// Feeds one frame through the same path a device read takes.
+    fn decode(frame: &[u8]) -> Result<Vec<Vec<u8>>> {
+        Ok(decode_frame(frame)?.into_iter().collect())
+    }
+
+    fn fields(segment: &[u8], ip: usize) -> (usize, u16, u16, u32, u8, u16) {
+        let version = segment[0] >> 4;
+        let identity = if version == 4 {
+            u16::from_be_bytes([segment[4], segment[5]])
+        } else {
+            0
+        };
+        let length = if version == 4 {
+            u16::from_be_bytes([segment[2], segment[3]])
+        } else {
+            u16::from_be_bytes([segment[4], segment[5]])
+        };
+        (
+            segment.len(),
+            identity,
+            length,
+            u32::from_be_bytes([
+                segment[ip + 4],
+                segment[ip + 5],
+                segment[ip + 6],
+                segment[ip + 7],
+            ]),
+            segment[ip + 13],
+            u16::from_be_bytes([
+                segment[ip + TCP_CSUM_OFFSET],
+                segment[ip + TCP_CSUM_OFFSET + 1],
+            ]),
+        )
+    }
+
+    #[test]
+    fn golden_super_packets_segment_exactly_like_the_kernel() {
+        for case in golden_cases() {
+            let frame = golden_frame(&case);
+            let segments = decode(&frame).expect("golden frame is valid");
+            assert_eq!(segments.len(), case.expected.len());
+            let ip = if case.v6 { 40 } else { 20 };
+            let hdr_len = ip + 20 + OPTIONS.len();
+            for (index, (segment, expected)) in
+                segments.iter().zip(case.expected.iter()).enumerate()
+            {
+                let observed = fields(segment, ip);
+                assert_eq!(&observed, expected, "segment {index} of the golden case");
+                if case.v6 {
+                    assert_eq!(observed.2 as usize, segment.len() - 40);
+                } else {
+                    // Every header checksum is valid: folding the header alone yields all ones.
+                    assert_eq!(reference_sum(&segment[..ip]), 0xffff);
+                }
+                // Independent oracle: the stored value is the standard RFC checksum.
+                assert_eq!(
+                    observed.5,
+                    reference_tcp_checksum(segment, ip, if case.v6 { 6 } else { 4 }),
+                    "segment {index} transport checksum"
+                );
+                assert!(segment.len() <= MTU);
+                let payload = &segment[hdr_len..];
+                assert!(payload.len() <= case.gso_size);
+            }
+            let expected_payload: Vec<u8> = segments
+                .iter()
+                .flat_map(|segment| segment[hdr_len..].to_vec())
+                .collect();
+            assert_eq!(expected_payload, payload_bytes(case.payload));
+        }
+    }
+
+    #[test]
+    fn segment_flags_keep_psh_and_fin_on_the_last_segment_only() {
+        for case in golden_cases() {
+            let segments = decode(&golden_frame(&case)).expect("golden frame is valid");
+            let ip = if case.v6 { 40 } else { 20 };
+            for (index, segment) in segments.iter().enumerate() {
+                let flags = segment[ip + 13];
+                assert_eq!(flags & 0x10, 0x10, "ACK is on every segment");
+                if index + 1 < segments.len() {
+                    assert_eq!(flags & (TCP_PSH | TCP_FIN), 0);
+                    assert_eq!(flags & TCP_CWR, 0);
+                } else {
+                    assert_eq!(
+                        flags & (TCP_PSH | TCP_FIN),
+                        case.flags & (TCP_PSH | TCP_FIN)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_identity_and_lengths_advance_per_segment() {
+        let case = &golden_cases()[0];
+        let segments = decode(&golden_frame(case)).expect("golden frame is valid");
+        for (index, segment) in segments.iter().enumerate() {
+            assert_eq!(
+                u32::from_be_bytes([segment[24], segment[25], segment[26], segment[27]]),
+                SEQ.wrapping_add((index * case.gso_size) as u32)
+            );
+            assert_eq!(
+                u16::from_be_bytes([segment[4], segment[5]]),
+                IP_ID.wrapping_add(index as u16)
+            );
+            assert_eq!(
+                u16::from_be_bytes([segment[2], segment[3]]) as usize,
+                segment.len()
+            );
+        }
+        // A super packet over the identity space still wraps instead of panicking.
+        let mut wrapped = golden_frame(case);
+        wrapped[VNET_HDR + 4..VNET_HDR + 6].copy_from_slice(&u16::MAX.to_be_bytes());
+        let segments = decode(&wrapped).expect("wrapped identity is still valid");
+        assert_eq!(
+            u16::from_be_bytes([segments[0][4], segments[0][5]]),
+            u16::MAX
+        );
+        assert_eq!(u16::from_be_bytes([segments[1][4], segments[1][5]]), 0);
+    }
+
+    /// A sender whose segment size exceeds this link's MTU: `gso_size` 1448 with a 52-byte header
+    /// leaves only 1228 bytes of payload per segment, so the super packet is cut at the smaller of
+    /// the two. This is what the kernel itself does when egress re-segments below the GSO size.
+    #[test]
+    fn a_gso_size_above_the_link_mtu_is_cut_at_the_mtu() {
+        let mut case = Golden {
+            v6: false,
+            gso_size: 1448,
+            payload: 2896,
+            flags: 0x18,
+            ports: (40000, 8080),
+            expected: Vec::new(),
+        };
+        let segments = decode(&golden_frame(&case)).expect("a wide super packet is still handled");
+        let slice = MTU - 52;
+        let expected_count = case.payload.div_ceil(slice);
+        assert_eq!(segments.len(), expected_count);
+        assert!(expected_count > 2, "the case must need re-segmentation");
+        let mut payload = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            assert!(segment.len() <= MTU, "segment {index} is inside the MTU");
+            // Only the last segment is shorter than a full slice.
+            let remainder = match case.payload % slice {
+                0 => slice,
+                remainder => remainder,
+            };
+            if index + 1 < segments.len() {
+                assert_eq!(segment.len(), 52 + slice);
+            } else {
+                assert_eq!(segment.len(), 52 + remainder);
+            }
+            assert_eq!(reference_sum(&segment[..20]), 0xffff);
+            assert_eq!(
+                u16::from_be_bytes([segment[36], segment[37]]),
+                reference_tcp_checksum(segment, 20, 4)
+            );
+            assert_eq!(
+                u32::from_be_bytes([segment[24], segment[25], segment[26], segment[27]]),
+                SEQ.wrapping_add((index * slice) as u32)
+            );
+            if index + 1 < segments.len() {
+                assert_eq!(segment[33] & (TCP_PSH | TCP_FIN), 0);
+            } else {
+                assert_eq!(segment[33] & TCP_PSH, TCP_PSH);
+            }
+            payload.extend_from_slice(&segment[52..]);
+        }
+        assert_eq!(payload, payload_bytes(case.payload));
+        // The same frame at a segment size the link can carry keeps the sender's own slices, with
+        // the payload after the last full slice as the only short segment.
+        case.gso_size = 1228;
+        let segments = decode(&golden_frame(&case)).expect("exact slices");
+        assert_eq!(segments.len(), case.payload.div_ceil(1228));
+        let full = segments.len() - 1;
+        assert!(
+            segments[..full]
+                .iter()
+                .all(|segment| segment.len() == 52 + 1228)
+        );
+        assert_eq!(segments[full].len(), 52 + (case.payload - full * 1228));
+    }
+
+    #[test]
+    fn exact_multiple_and_one_byte_remainder_produce_no_extra_segment() {
+        let cases = golden_cases();
+        let exact = &cases[1];
+        assert_eq!(decode(&golden_frame(exact)).unwrap().len(), 2);
+        let remainder = &cases[3];
+        let segments = decode(&golden_frame(remainder)).unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].len(), 53);
+        assert_eq!(&segments[1][52..], &payload_bytes(129)[128..]);
+    }
+
+    /// A plain packet that only asks for the transport checksum, built the way a real sender does.
+    fn needs_csum_packet(v6: bool) -> (Vec<u8>, usize) {
+        let ip = if v6 { 40 } else { 20 };
+        let mut packet = vec![0u8; ip + 20 + 64];
+        let total = u16::try_from(packet.len()).expect("fits total length");
+        if v6 {
+            packet[0] = 0x60;
+            packet[4..6].copy_from_slice(&(total - 40).to_be_bytes());
+            packet[6] = TCP_PROTOCOL;
+            packet[8..24]
+                .copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+            packet[24..40].copy_from_slice(&[0xfd, 0x42, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        } else {
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&total.to_be_bytes());
+            packet[8] = 64;
+            packet[9] = TCP_PROTOCOL;
+            packet[12..16].copy_from_slice(&[10, 64, 9, 99]);
+            packet[16..20].copy_from_slice(&[10, 64, 2, 9]);
+        }
+        packet[ip..ip + 2].copy_from_slice(&40000u16.to_be_bytes());
+        packet[ip + 2..ip + 4].copy_from_slice(&8080u16.to_be_bytes());
+        packet[ip + 12] = 0x50;
+        packet[ip + 13] = 0x18;
+        for (index, byte) in packet[ip + 20..].iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let seed = seed(&packet, ip, if v6 { 6 } else { 4 });
+        packet[ip + TCP_CSUM_OFFSET..ip + TCP_CSUM_OFFSET + 2].copy_from_slice(&seed);
+        (packet, ip)
+    }
+
+    #[test]
+    fn plain_packet_completion_matches_the_reference_checksum() {
+        for v6 in [false, true] {
+            let (packet, ip) = needs_csum_packet(v6);
+            let segments = decode(&plain_frame(packet.clone(), ip, TCP_CSUM_OFFSET))
+                .expect("plain NEEDS_CSUM frame");
+            assert_eq!(segments.len(), 1);
+            let segment = &segments[0];
+            let field = ip + TCP_CSUM_OFFSET;
+            assert_eq!(
+                u16::from_be_bytes([segment[field], segment[field + 1]]),
+                reference_tcp_checksum(segment, ip, if v6 { 6 } else { 4 })
+            );
+            if !v6 {
+                // The header checksum is repaired too, so the packet is independently valid.
+                assert_eq!(reference_sum(&segment[..ip]), 0xffff);
+            }
+        }
+        // A UDP frame keeps the field at offset 6: the rule follows the header, not the transport.
+        let mut packet = ipv4(20 + 8 + 16, 20);
+        packet[9] = 17;
+        packet[10..12].fill(0);
+        packet[20..22].copy_from_slice(&1234u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&(16u16 + 8).to_be_bytes());
+        for (index, byte) in packet[28..].iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(7);
+        }
+        let seed = seed(&packet, 20, 4);
+        packet[26..28].copy_from_slice(&seed);
+        let segments = decode(&plain_frame(packet, 20, 6)).expect("plain UDP NEEDS_CSUM frame");
+        assert_eq!(
+            u16::from_be_bytes([segments[0][26], segments[0][27]]),
+            reference_checksum(&segments[0], 20, 4, 6)
+        );
+    }
+
+    /// One plain packet in a frame whose header asks only for the checksum completion.
+    fn plain_frame(packet: Vec<u8>, csum_start: usize, csum_offset: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; VNET_HDR];
+        frame[0] = NEEDS_CSUM;
+        set_hdr(&mut frame, 6, csum_start as u16);
+        set_hdr(&mut frame, 8, csum_offset as u16);
+        frame.extend_from_slice(&packet);
+        frame
+    }
+
+    #[test]
+    fn plain_packet_without_needs_csum_is_forwarded_unchanged() {
+        let (packet, _) = needs_csum_packet(false);
+        let mut frame = vec![0u8; VNET_HDR];
+        frame.extend_from_slice(&packet);
+        let segments = decode(&frame).expect("plain frame");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0], packet);
+    }
+
+    /// Builds a valid golden frame and lets one field be broken, so each refusal below is a single
+    /// difference from a frame the device really produces.
+    fn broken(case: usize, change: impl FnOnce(&Golden, &mut Vec<u8>)) -> Vec<u8> {
+        let case = &golden_cases()[case];
+        let mut frame = golden_frame(case);
+        change(case, &mut frame);
+        frame
+    }
+
+    /// Header fields are little endian, so the tests patch them without repeating the offsets.
+    fn set_hdr(frame: &mut [u8], at: usize, value: u16) {
+        frame[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn unsupported_headers_are_refused_instead_of_forwarded() {
+        // flags: DATA_VALID, RSC and UDP_TUNNEL, separately and together.
+        for flags in [DATA_VALID, RSC, UDP_TUNNEL, DATA_VALID | RSC] {
+            assert!(
+                decode(&broken(0, |_, frame| frame[0] = flags)).is_err(),
+                "{flags}"
+            );
+        }
+        // gso_type: UDP segmentation, UFO, UDP L4 and the ECN marker.
+        for gso in [3u8, 0x20, 5, 0x80, GSO_TCPV4 | 0x80, 2, 0xff] {
+            assert!(
+                decode(&broken(0, |_, frame| frame[1] = gso)).is_err(),
+                "{gso}"
+            );
+        }
+        // gso_size zero would make every segment zero payload.
+        assert!(matches!(
+            decode(&broken(0, |_, frame| set_hdr(frame, 4, 0))),
+            Err(Error::Invalid("TUN_GSO_SIZE"))
+        ));
+        // hdr_len that disagrees with the real IP plus TCP header.
+        for hdr in [0u16, 20, 40, 51, 53, 60, 300, 1000] {
+            assert!(
+                decode(&broken(0, |_, frame| set_hdr(frame, 2, hdr))).is_err(),
+                "{hdr}"
+            );
+        }
+        // csum_start that is not the transport offset.
+        for start in [0u16, 4, 12, 19, 21, 24, 40, 52] {
+            assert!(
+                decode(&broken(0, |_, frame| set_hdr(frame, 6, start))).is_err(),
+                "{start}"
+            );
+        }
+        // csum_offset other than the TCP checksum field.
+        for offset in [0u16, 2, 6, 15, 17, 18, 20] {
+            assert!(
+                decode(&broken(0, |_, frame| set_hdr(frame, 8, offset))).is_err(),
+                "{offset}"
+            );
+        }
+        // A v4 super packet declared as v6 and the other way round.
+        assert!(matches!(
+            decode(&broken(0, |_, frame| frame[1] = GSO_TCPV6)),
+            Err(Error::Invalid("TUN_GSO_VERSION"))
+        ));
+        assert!(matches!(
+            decode(&broken(2, |_, frame| frame[1] = GSO_TCPV4)),
+            Err(Error::Invalid("TUN_GSO_VERSION"))
+        ));
+        // A non-TCP transport, a fragment and a truncated frame.
+        assert!(matches!(
+            decode(&broken(0, |_, frame| frame[VNET_HDR + 9] = 17)),
+            Err(Error::Invalid("TUN_GSO_PROTOCOL"))
+        ));
+        assert!(matches!(
+            decode(&broken(0, |_, frame| frame[VNET_HDR + 7] = 0x20)),
+            Err(Error::Invalid("TUN_GSO_PROTOCOL"))
+        ));
+        let frame = broken(0, |_, _| {});
+        for cut in [0usize, 1, 9, 10, 20, 52] {
+            assert!(decode(&frame[..cut]).is_err(), "{cut}");
+        }
+        // A sender that segments below the floor is refused before it can turn one read into an
+        // unbounded number of packets.
+        for narrow in [1u16, 2, 64, 127] {
+            assert!(matches!(
+                decode(&broken(0, |_, frame| set_hdr(frame, 4, narrow))),
+                Err(Error::Invalid("TUN_GSO_SIZE"))
+            ));
+        }
+        // A super packet above the size bound.
+        let mut oversized = vec![0u8; VNET_HDR + SUPER_MAX + 1];
+        oversized[1] = GSO_TCPV4;
+        assert!(matches!(
+            decode(&oversized),
+            Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"))
+        ));
+        // A flag bit outside the documented vocabulary.
+        assert!(matches!(
+            decode(&broken(0, |_, frame| frame[0] = 0x10)),
+            Err(Error::Invalid("TUN_VNET_FLAGS_UNKNOWN"))
+        ));
+        // A segment size larger than the MTU is not a refusal: it is cut at the link MTU instead.
+        let wide = decode(&broken(0, |_, frame| set_hdr(frame, 4, 1280)))
+            .expect("a wide segment size is handled by cutting at the MTU");
+        assert!(wide.iter().all(|segment| segment.len() <= MTU));
+        // A super packet with no payload at all.
+        let mut empty = golden_frame(&golden_cases()[0]);
+        empty.truncate(VNET_HDR + 52);
+        set_hdr(&mut empty, 2, 52);
+        empty[VNET_HDR + 2..VNET_HDR + 4].copy_from_slice(&52u16.to_be_bytes());
+        assert!(matches!(
+            decode(&empty),
+            Err(Error::Invalid("TUN_GSO_EMPTY"))
+        ));
+        // A v4 packet too short to hold a TCP header, and one whose TCP data offset leaves the
+        // packet: both would otherwise read header bytes that are not there.
+        let mut short = vec![0u8; VNET_HDR];
+        short[1] = GSO_TCPV4;
+        set_hdr(&mut short, 2, 40);
+        set_hdr(&mut short, 4, 8);
+        let mut packet = ipv4(30, 20);
+        packet[9] = TCP_PROTOCOL;
+        short.extend_from_slice(&packet);
+        assert!(matches!(
+            decode(&short),
+            Err(Error::Invalid("TUN_GSO_TRUNCATED"))
+        ));
+        let mut wide = vec![0u8; VNET_HDR];
+        wide[1] = GSO_TCPV4;
+        set_hdr(&mut wide, 2, 80);
+        set_hdr(&mut wide, 4, 8);
+        let mut packet = ipv4(60, 20);
+        packet[9] = TCP_PROTOCOL;
+        packet[32] = 0xf0;
+        wide.extend_from_slice(&packet);
+        assert!(matches!(
+            decode(&wide),
+            Err(Error::Invalid("TUN_GSO_TCP_HEADER"))
+        ));
+    }
+
+    /// A refused frame is dropped and counted; the device stays readable afterwards, which is the
+    /// difference between "this frame is not understood" and "this device failed".
+    #[test]
+    fn rejected_frames_are_counted_and_the_device_stays_readable() {
+        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        assert_eq!(tun.take_rejected(), 0);
+        // One frame whose gso_type this module does not implement.
+        let mut refused = golden_frame(&golden_cases()[0]);
+        refused[1] = 3;
+        wire.send(&refused).unwrap();
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        assert_eq!(tun.take_rejected(), 1);
+        // A refusal is not an empty queue: the caller must be able to tell the two apart, because
+        // only a read that consumed nothing at all may release its retained state.
+        assert!(tun.take_progress(), "a refused frame is still progress");
+        // A genuinely empty read reports no progress at all.
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        assert!(!tun.take_progress());
+        // The next frame is still parsed and handed out, so nothing was latched.
+        let case = &golden_cases()[0];
+        wire.send(&golden_frame(case)).unwrap();
+        let mut handed_out = 0;
+        while let Ok(Some(packet)) = tun.read_packet() {
+            validate_packet(&packet).expect("a handed-out packet is complete");
+            handed_out += 1;
+        }
+        assert_eq!(handed_out, case.expected.len());
+        assert_eq!(tun.take_rejected(), 0);
+        // A closed handle reports nothing at all, including packets still cached.
+        tun.close();
+        assert!(matches!(
+            tun.read_packet(),
+            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+        ));
+    }
+
+    /// The segment floor keeps the bound meaningful: without it a peer-declared 1-byte segment
+    /// would let one frame expand into tens of thousands of packets.
+    #[test]
+    fn a_slice_below_the_floor_is_refused_instead_of_multiplying_the_work() {
+        assert_eq!(MAX_SEGMENTS, SUPER_MAX.div_ceil(MIN_SLICE));
+        // The bound covers every accepted frame, checked at compile time so a later change to
+        // either constant cannot silently narrow it.
+        const { assert!(MAX_SEGMENTS * MIN_SLICE >= SUPER_MAX) };
+        // Every accepted frame therefore stays inside the bound by construction.
+        for gso in [MIN_SLICE as u16, 536, 1228, 1448] {
+            let frame = broken(0, |_, frame| set_hdr(frame, 4, gso));
+            assert!(decode(&frame).is_ok(), "{gso}");
+        }
+        for gso in [1u16, MIN_SLICE as u16 - 1] {
+            let frame = broken(0, |_, frame| set_hdr(frame, 4, gso));
+            assert!(matches!(
+                decode(&frame),
+                Err(Error::Invalid("TUN_GSO_SIZE"))
+            ));
+        }
+    }
+
+    #[test]
+    fn csum_start_offset_boundary_is_refused() {
+        // A field that would start past the end of the packet.
+        let (packet, ip) = needs_csum_packet(false);
+        let mut frame = vec![0u8; VNET_HDR];
+        frame[0] = NEEDS_CSUM;
+        frame[6..8].copy_from_slice(&(ip as u16).to_le_bytes());
+        frame[8..10].copy_from_slice(&(packet.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&packet);
+        assert!(matches!(
+            decode(&frame),
+            Err(Error::Invalid("TUN_CSUM_OFFSET"))
+        ));
+        // A frame that carries no packet at all.
+        let mut empty = vec![0u8; VNET_HDR];
+        empty[0] = NEEDS_CSUM;
+        assert!(decode(&empty).is_err());
+        // A plain packet whose declared start is not its transport offset.
+        let (packet, _) = needs_csum_packet(false);
+        for start in [0u16, 12, 19, 21, 40] {
+            assert!(
+                matches!(
+                    decode(&plain_frame(
+                        packet.clone(),
+                        start as usize,
+                        TCP_CSUM_OFFSET
+                    )),
+                    Err(Error::Invalid("TUN_CSUM_START"))
+                ),
+                "{start}"
+            );
+        }
+    }
+
+    /// The read buffer is grown once and reused: a steady read path must not allocate and clear a
+    /// fresh super-packet buffer for every frame.
+    #[test]
+    fn a_device_without_the_header_reads_and_writes_bare_packets() {
+        let (mut tun, wire) = Tun::test_pair().unwrap();
+        let packet = ipv4(20 + 8, 20);
+        tun.write_packet(&packet).unwrap();
+        let mut received = [0u8; 128];
+        let len = wire.recv(&mut received).unwrap();
+        assert_eq!(&received[..len], &packet[..]);
+        // And a frame written by the peer comes back as the same bare packet.
+        wire.send(&packet).unwrap();
+        assert_eq!(tun.read_packet().unwrap(), Some(packet.clone()));
+        // The MTU bound still applies without the header. A frame inside the read buffer but over
+        // the MTU is refused by validation, and so is one that fills the buffer.
+        let oversized = ipv4(MTU + 1, 20);
+        assert!(matches!(
+            tun.write_packet(&oversized),
+            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+        ));
+        wire.send(&ipv4(MTU + 1, 20)).unwrap();
+        assert!(matches!(
+            tun.read_packet(),
+            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+        ));
+        wire.send(&ipv4(MTU + 2, 20)).unwrap();
+        assert!(matches!(
+            tun.read_packet(),
+            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+        ));
+        assert!(matches!(tun.read_packet(), Ok(None)));
+    }
+
+    #[test]
+    fn the_header_is_prepended_exactly_once_and_left_clear() {
+        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        let packet = ipv4(20 + 8, 20);
+        tun.write_packet(&packet).unwrap();
+        let mut received = [0u8; 128];
+        let len = wire.recv(&mut received).unwrap();
+        assert_eq!(len, VNET_HDR + packet.len());
+        assert_eq!(&received[..VNET_HDR], &[0u8; VNET_HDR]);
+        assert_eq!(&received[VNET_HDR..len], &packet[..]);
+        // A validated packet is never written twice, so one call is one frame.
+        assert!(wire.recv(&mut received).is_err());
+    }
+
+    #[test]
+    fn segments_are_handed_out_before_the_next_frame_is_read() {
+        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        let case = &golden_cases()[0];
+        wire.send(&golden_frame(case)).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..case.expected.len() {
+            seen.push(tun.read_packet().unwrap().expect("queued segment"));
+        }
+        assert_eq!(seen.len(), case.expected.len());
+        // Every segment is its own packet, in order and inside the MTU.
+        for (index, segment) in seen.iter().enumerate() {
+            assert_eq!(segment.len(), case.expected[index].0);
+            assert!(segment.len() <= MTU);
+        }
+        // The queue is empty only after the last segment, then one more frame is read.
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        let plain = ipv4(20 + 8, 20);
+        let mut frame = vec![0u8; VNET_HDR];
+        frame.extend_from_slice(&plain);
+        wire.send(&frame).unwrap();
+        assert_eq!(tun.read_packet().unwrap(), Some(plain));
+        assert!(matches!(tun.read_packet(), Ok(None)));
+    }
+
+    #[test]
+    fn the_read_buffer_is_allocated_once_and_reused() {
+        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        assert!(
+            tun.scratch.is_empty(),
+            "nothing is allocated in the constructor"
+        );
+        for case in [&golden_cases()[0], &golden_cases()[2]] {
+            wire.send(&golden_frame(case)).unwrap();
+            for _ in 0..case.expected.len() {
+                assert!(tun.read_packet().unwrap().is_some());
+            }
+            assert!(matches!(tun.read_packet(), Ok(None)));
+        }
+        let capacity = VNET_HDR + SUPER_MAX + 1;
+        assert_eq!(tun.scratch.len(), capacity);
+        // A second and third frame keep the same buffer instead of growing it again.
+        let allocated = tun.scratch.capacity();
+        for case in [&golden_cases()[1], &golden_cases()[3]] {
+            wire.send(&golden_frame(case)).unwrap();
+            for _ in 0..case.expected.len() {
+                assert!(tun.read_packet().unwrap().is_some());
+            }
+            assert!(matches!(tun.read_packet(), Ok(None)));
+        }
+        assert_eq!(tun.scratch.len(), capacity);
+        assert_eq!(tun.scratch.capacity(), allocated);
+    }
+
+    #[test]
+    fn a_refused_frame_never_leaves_a_segment_behind() {
+        let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        let mut frame = golden_frame(&golden_cases()[0]);
+        set_hdr(&mut frame, 8, 6);
+        wire.send(&frame).unwrap();
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        assert!(tun.segments.is_empty(), "a refused frame leaves no segment");
+        assert_eq!(tun.take_rejected(), 1);
     }
 
     #[test]
@@ -377,21 +1763,33 @@ mod tests {
     #[test]
     fn host_handoff_rejects_non_tun_descriptors() {
         let file = File::open("/dev/null").unwrap();
-        assert!(Tun::from_host_file(file, "beehost0", 1).is_err());
+        assert!(Tun::from_host_file(file, "beehost0", 1, false).is_err());
+        let file = File::open("/dev/null").unwrap();
+        assert!(Tun::from_host_file(file, "beehost0", 1, true).is_err());
         assert_eq!(
-            create_exclusive("").unwrap_err().kind(),
+            create_exclusive("", false).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            create_exclusive("", true).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
     }
 
     #[test]
     fn closing_the_host_handle_refuses_further_packets() {
-        let mut tun = Tun {
-            file: Some(File::open("/dev/null").unwrap().into()),
-            name: "beehost0".to_owned(),
-        };
+        let mut tun = Tun::test_pair_with(true).unwrap().0;
+        // A segment cached from before the close must not survive it: the handle is closed and
+        // hands out nothing, not even a packet it already parsed.
+        tun.segments.push_back(ipv4(20, 20));
+        let mut cx = closed_waker();
+        assert!(matches!(
+            tun.poll_ready(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
         tun.close();
         tun.close();
+        assert!(tun.segments.is_empty());
         assert!(matches!(
             tun.read_packet(),
             Err(Error::Invalid("TUN_DEVICE_CLOSED"))
@@ -400,6 +1798,15 @@ mod tests {
             tun.write_packet(&ipv4(20, 20)),
             Err(Error::Invalid("TUN_DEVICE_CLOSED"))
         ));
+        assert!(matches!(
+            tun.poll_ready(&mut cx),
+            std::task::Poll::Ready(Err(_))
+        ));
+    }
+
+    /// A context is only needed to poll readiness, and these tests never depend on being woken.
+    fn closed_waker() -> std::task::Context<'static> {
+        std::task::Context::from_waker(std::task::Waker::noop())
     }
 
     #[test]
@@ -455,6 +1862,18 @@ mod tests {
             short[3] = byte;
             let _ = validate_packet(&short);
         }
+        // The same sweep over the frame parser: every prefix and every header byte.
+        let frame = golden_frame(&golden_cases()[2]);
+        for length in 0..=frame.len().min(200) {
+            let _ = decode(&frame[..length]);
+        }
+        for byte in 0..=u8::MAX {
+            let mut frame = frame.clone();
+            frame[0] = byte;
+            let _ = decode(&frame);
+            frame[1] = byte;
+            let _ = decode(&frame);
+        }
     }
 
     /// Real device: needs `CAP_NET_ADMIN` inside an owned netns, so it is never part of the default
@@ -475,6 +1894,232 @@ mod tests {
         // An empty queue reports "nothing to do" instead of blocking the caller.
         assert!(matches!(tun.read_packet(), Ok(None)));
         // Dropping the only handle removes the device, as no persist flag was ever set.
+        drop(tun);
+    }
+
+    /// The offload contract against a real device: the header is negotiated, read back and refused
+    /// when it is missing, so the parse path cannot be handed a frame of the wrong layout.
+    #[test]
+    #[ignore = "creates a real TUN device; run only inside the owned lab netns"]
+    fn real_offload_device_negotiates_and_hands_over_the_exact_format() {
+        assert!(
+            std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some(),
+            "set MESH_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
+        );
+        let file = create_exclusive("meshlab1", true).expect("owned netns with CAP_NET_ADMIN");
+        // The negotiation is observable on the descriptor, so the handover checks have real input.
+        assert_eq!(header_size(&file).unwrap(), Some(VNET_HDR));
+        let index = {
+            let actual = request("meshlab1");
+            // SAFETY: the name is NUL-terminated in the request and the call only reads it.
+            unsafe { libc::if_nametoindex(actual.ifr_name.as_ptr()) }
+        };
+        let mut tun = Tun::from_host_file(file, "meshlab1", index, true)
+            .expect("a negotiated device matches its own declaration");
+        // The device is created down, so its queue is genuinely empty at this point.
+        assert!(matches!(tun.read_packet(), Ok(None)));
+        // A write is only accepted once the link is up: the kernel refuses every packet with EIO
+        // while the device is down. Bringing it up also makes the kernel emit its own IPv6 router
+        // solicitation, so the frames read back below include traffic this module never sent.
+        ip(&["link", "set", "meshlab1", "up"]);
+        tun.write_packet(&ipv4(20, 20))
+            .expect("a zero header is accepted once the link is up");
+        let mut frames = 0usize;
+        for _ in 0..64 {
+            match tun.read_packet() {
+                Ok(Some(packet)) => {
+                    validate_packet(&packet).expect("a device frame is a complete packet");
+                    frames += 1;
+                }
+                Ok(None) => break,
+                Err(error) => panic!("read the device: {error}"),
+            }
+        }
+        assert!(
+            frames > 0,
+            "the kernel emits its own link-local traffic once the link is up"
+        );
+        // The same descriptor claimed without the header must be refused.
+        let bare = create_exclusive("meshlab2", false).expect("second device");
+        assert_eq!(header_size(&bare).unwrap(), None);
+        drop(bare);
+        drop(tun);
+    }
+
+    fn ip(args: &[&str]) {
+        let status = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .expect("run ip");
+        assert!(status.success(), "ip {args:?}");
+    }
+
+    /// Mirrors one received TCP packet into the opposite direction with a fresh twenty-byte header,
+    /// so the test peer never has to know the sender's ephemeral port in advance.
+    fn reply_packet(received: &[u8], flags: u8, seq: u32, ack: u32) -> Vec<u8> {
+        let mut reply = vec![0u8; 40];
+        reply[0] = 0x45;
+        reply[2..4].copy_from_slice(&40u16.to_be_bytes());
+        reply[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        reply[8] = 64;
+        reply[9] = TCP_PROTOCOL;
+        reply[12..16].copy_from_slice(&received[16..20]);
+        reply[16..20].copy_from_slice(&received[12..16]);
+        reply[20..22].copy_from_slice(&received[22..24]);
+        reply[22..24].copy_from_slice(&received[20..22]);
+        reply[24..28].copy_from_slice(&seq.to_be_bytes());
+        reply[28..32].copy_from_slice(&ack.to_be_bytes());
+        reply[32] = 0x50;
+        reply[33] = flags;
+        reply[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        let sum = !fold(ones_sum(&reply[20..], pseudo_sum(&reply, 20, 4)));
+        reply[36..38].copy_from_slice(&sum.to_be_bytes());
+        fix_ipv4(&mut reply[..20]);
+        reply
+    }
+
+    /// First-stage data-path evidence: a real kernel TCP sender on this device produces a real GSO
+    /// super packet, and this module hands its segments out as ordinary packets. Every segment is
+    /// inside the MTU, carries a correct IPv4 and TCP checksum, keeps PSH/FIN for the last slice
+    /// only, and the reassembled payload is the sender's bytes. Runs only inside an owned netns.
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN and a real TCP stack; run only inside the owned lab netns"]
+    fn real_kernel_gso_super_packet_is_segmented_into_valid_packets() {
+        use std::{net::TcpStream, thread, time::Duration};
+        assert!(
+            std::env::var_os("MESH_LAB_OWNED_NETNS_OPT_IN").is_some(),
+            "set MESH_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
+        );
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map").expect("read uid_map");
+        assert_ne!(
+            uid_map.split_whitespace().collect::<Vec<_>>(),
+            ["0", "0", "4294967295"],
+            "this test needs an owned user namespace, not the host one"
+        );
+        let name = "gsotest0";
+        let device = create_exclusive(name, true).expect("owned netns with CAP_NET_ADMIN");
+        let mut tun = Tun::test_device(device, name, true);
+        ip(&["addr", "add", "10.64.1.1/24", "dev", name]);
+        ip(&["link", "set", name, "up"]);
+        ip(&["route", "add", "10.64.9.9/32", "dev", name]);
+
+        let payload: Vec<u8> = (0..61440).map(|i| (i * 37 + 11) as u8).collect();
+        let sending = payload.clone();
+        let sender = thread::spawn(move || {
+            let mut stream = TcpStream::connect("10.64.9.9:8080").expect("reach the test peer");
+            stream.write_all(&sending).expect("write the payload");
+            stream
+        });
+
+        // Our side of the connection: one SYN-ACK, then one ACK per segment. The device also
+        // carries the kernel's own link-local traffic once the link is up, so every frame is
+        // validated as a packet first and only TCP is interpreted.
+        let ours = 0x1111_0000u32;
+        let mut expected: Option<u32> = None;
+        let mut received = Vec::new();
+        let mut frames = 0usize;
+        let mut super_packets = 0usize;
+        let mut slices = 0usize;
+        for _ in 0..4000 {
+            let frame = tun.read_super_frame().expect("read the device");
+            let Some(frame) = frame else {
+                if received.len() >= payload.len() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            let header = Header::decode(&frame[..VNET_HDR]);
+            let segments = decode_frame(&frame).expect("the device produces handled frames only");
+            frames += 1;
+            if header.gso_size != 0 {
+                super_packets += 1;
+                slices += segments.len();
+                // A super packet is TCP by construction, so the header below can be read directly.
+                for (index, segment) in segments.iter().enumerate() {
+                    validate_packet(segment).expect("a slice is a complete packet");
+                    let ip = ip_header_len(segment).expect("IPv4 header");
+                    assert_eq!(ip, 20);
+                    assert_eq!(reference_sum(&segment[..ip]), 0xffff);
+                    assert_eq!(
+                        u16::from_be_bytes([
+                            segment[ip + TCP_CSUM_OFFSET],
+                            segment[ip + TCP_CSUM_OFFSET + 1]
+                        ]),
+                        reference_checksum(segment, ip, 4, TCP_CSUM_OFFSET),
+                        "slice {index} transport checksum"
+                    );
+                    if index + 1 < segments.len() {
+                        assert_eq!(segment[ip + 13] & (TCP_PSH | TCP_FIN), 0);
+                    }
+                }
+            }
+            for segment in &segments {
+                validate_packet(segment).expect("a device frame is a complete packet");
+                assert!(segment.len() <= MTU);
+                let ip = ip_header_len(segment).expect("IP header");
+                let protocol = if segment[0] >> 4 == 4 {
+                    segment[9]
+                } else {
+                    segment[6]
+                };
+                // Anything but TCP (the kernel's router solicitation, for instance) is only
+                // checked as a packet: it is not part of this connection.
+                if protocol != TCP_PROTOCOL {
+                    continue;
+                }
+                let tcp = tcp_header_len(segment, ip).expect("TCP header");
+                let flags = segment[ip + 13];
+                let sequence = u32::from_be_bytes([
+                    segment[ip + 4],
+                    segment[ip + 5],
+                    segment[ip + 6],
+                    segment[ip + 7],
+                ]);
+                let body = &segment[ip + tcp..];
+                if flags & 0x04 != 0 {
+                    panic!("the test peer must not reset the connection");
+                }
+                if flags & 0x02 != 0 && flags & 0x10 == 0 {
+                    let reply = reply_packet(segment, 0x12, ours, sequence.wrapping_add(1));
+                    tun.write_packet(&reply).expect("SYN-ACK");
+                    expected = Some(sequence.wrapping_add(1));
+                    continue;
+                }
+                // A segment without payload and without FIN only needs its ACK to be accepted.
+                if body.is_empty() && flags & TCP_FIN == 0 {
+                    continue;
+                }
+                if expected.is_none() {
+                    expected = Some(sequence);
+                }
+                if expected == Some(sequence) {
+                    received.extend_from_slice(body);
+                    let advance = body.len() as u32 + u32::from(flags & TCP_FIN);
+                    expected = Some(sequence.wrapping_add(advance));
+                }
+                let ack = sequence.wrapping_add(body.len() as u32 + u32::from(flags & TCP_FIN));
+                let reply = reply_packet(segment, 0x10, ours.wrapping_add(1), ack);
+                tun.write_packet(&reply).expect("ACK");
+            }
+        }
+        assert!(
+            super_packets > 0,
+            "the kernel must produce at least one GSO super packet, saw {super_packets} in \
+             {frames} frames with next expected {expected:?}"
+        );
+        assert!(
+            slices >= 2 && slices > super_packets,
+            "a super packet must yield more than one slice, saw {slices} in {super_packets}"
+        );
+        assert!(
+            received.len() >= payload.len(),
+            "collected {} of {} bytes",
+            received.len(),
+            payload.len()
+        );
+        assert_eq!(&received[..payload.len()], &payload[..]);
+        drop(sender.join().expect("sender thread"));
         drop(tun);
     }
 }

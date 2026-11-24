@@ -110,7 +110,8 @@ sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolu
   "runtime_uid": 1000,
   "runtime_gid": 1000,
   "tun_name": "bee0",
-  "allowed_prefixes": ["172.29.0.0/16", "fd42:6::/32"]
+  "allowed_prefixes": ["172.29.0.0/16", "fd42:6::/32"],
+  "tun_gso": false
 }
 ```
 
@@ -118,6 +119,7 @@ sudo target/debug/mesh-lab member-host-native /absolute/device/host.json /absolu
 - `runtime_uid`／`runtime_gid` 不能为 0；协议子进程降权到该 uid/gid，清空补充组、能力集，并置 `no_new_privs`。
 - `tun_name` 为 1～15 个 ASCII 字母、数字、`_` 或 `-`；已存在的普通接口或同名 TUN 一律拒绝，不会被改动。
 - `allowed_prefixes` 为 1～16 个互不重叠的前缀，必须落在本实例批准的范围内；Service VIP 段不在批准范围。示例中的 `172.29.0.0/16` 与 `fd42:6::/32` 取自 `scripts/member-host-check.py` 的本地策略，实际使用要换成本次批准的段。
+- `tun_gso` 为可选布尔值，缺省 `false`。只接受 JSON 布尔，字符串或数字按 `HOST_CONFIG_JSON` 拒绝。开启后创建的 TUN 带 `IFF_VNET_HDR`，读侧按 `virtio_net_hdr`（10 字节）解析，只对 IPv4／IPv6 的 TCP 做分段。要求内核支持 `TUNSETOFFLOAD`、`TUNGETVNETHDRSZ` 与 `TUNGETVNETLE`，协商失败即启动失败，不留设备。写侧仍逐包写入并前置 10 字节全零头，不做 UDP、ECN 或 GRO。运行中遇到无效头或未知帧按 fail-closed 丢弃，不转发也不回落到传统格式。
 
 启动按顺序校验宿主配置、成员配置、TUN 独占创建，任一失败都在创建 TUN 前返回 `HOST_CONFIG_JSON`、`HOST_CONFIG_MODE`、`HOST_MEMBER_CONFIG_PATH`、`HOST_RUNTIME_UID`、`HOST_TUN_NAME`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP` 或 `HOST_MEMBER_CONFIG_FORBIDDEN_FIELD` 等稳定标识；scope 与许可不匹配同样在启动阶段拒绝。TUN 的 MTU 固定 1280，只安装业务地址和对端的宿主路由，不设默认路由。`ready` 事件给出实际 TUN 名、绑定和节点地址，不含业务命名空间字段。该入口仍运行在前台，收尾由 `stop`、SIGINT、SIGTERM 触发。宿主进程被 SIGKILL 时，TUN 随降权协议子进程退出由内核回收，控制 socket 与其它残留路径需按上节核对后处理。
 
