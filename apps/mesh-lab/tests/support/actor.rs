@@ -1,4 +1,4 @@
-//! Shared test-only real-process Actor; the library's cfg(test) callback may emit adversarial public CONTROL objects.
+//! Receiver and sender actors for durable, real-process member tests.
 #![cfg(target_os = "linux")]
 use mesh_core::{
     NodeId,
@@ -15,8 +15,6 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-#[path = "business.rs"]
-mod business;
 
 pub(super) fn wall() -> u64 {
     SystemTime::now()
@@ -127,74 +125,9 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
         "nodes": nodes, "links": links, "paths": paths,
     })
 }
-pub(super) fn create_cross_host_fixture(dir: &Path) -> Identity {
-    use std::os::unix::fs::DirBuilderExt;
-    // Explicit local setup only: never replace existing identity or state directories.
-    fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
-    let authority = Identity::generate().unwrap();
-    let network = mesh_core::identity::network_id(&authority.public());
-    fs::write(dir.join("root.pub"), authority.public()).unwrap();
-    let now = wall();
-    let mut roles = serde_json::Map::new();
-    for role in ["a", "r1", "b"] {
-        let identity = mesh_lab::identity::create(&dir.join(format!("{role}.id"))).unwrap();
-        let claims = TicketClaims {
-            network,
-            subject: identity.public(),
-            revision: 1,
-            not_before: now,
-            expires: now + 3600,
-            relay: role == "r1",
-            data: role != "r1",
-            revoked: false,
-        };
-        fs::write(
-            dir.join(format!("{role}.ticket")),
-            Ticket::sign(claims.clone(), &authority)
-                .unwrap()
-                .encode()
-                .unwrap(),
-        )
-        .unwrap();
-        roles.insert(role.into(), json!(identity.id()));
-        if role == "r1" {
-            let mut revoked = claims.clone();
-            revoked.revision = 2;
-            revoked.revoked = true;
-            revoked.relay = false;
-            revoked.data = false;
-            fs::write(
-                dir.join("r1.revoked.ticket"),
-                Ticket::sign(revoked, &authority).unwrap().encode().unwrap(),
-            )
-            .unwrap();
-        }
-        if role == "b" {
-            let mut revoked = claims;
-            revoked.revision = 2;
-            revoked.revoked = true;
-            revoked.relay = false;
-            revoked.data = false;
-            fs::write(
-                dir.join("revocation.ticket"),
-                Ticket::sign(revoked, &authority).unwrap().encode().unwrap(),
-            )
-            .unwrap();
-        }
-    }
-    emit(
-        json!({"event":"fixture_ready","network":network,"roles":roles,
-        "public_deployment_allowed":false,"controlled_public_relay_test_allowed":false}),
-    );
-    authority
-}
 
 // An entry point for owned subprocesses; its ordinary invocation only checks the public gates.
-pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
-    if let Some(dir) = std::env::var_os("MESH_TEST_FIXTURE_DIR") {
-        create_cross_host_fixture(Path::new(&dir));
-        return;
-    }
+pub(super) fn run() {
     let Ok(role) = std::env::var("MESH_DURABLE_CHILD") else {
         const {
             assert!(
@@ -211,12 +144,6 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
         assert_eq!(command_line(&mut input).unwrap().trim(), "network_ready");
     }
     let start = Instant::now();
-    let physical = std::env::var("MESH_TEST_PHYSICAL_TEST").as_deref() == Ok("1");
-    let mut bridge = if physical && role != "r1" {
-        Some(business::Bridge::open(&role).unwrap())
-    } else {
-        None
-    };
     let peer_role = if role == "a" { "b" } else { "a" };
     let own = ticket(&dir, &role);
     let other = ticket(&dir, peer_role);
@@ -248,20 +175,13 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
     if let Ok(config) = std::env::var("MESH_TEST_BOOTSTRAPS") {
         let seeds: Vec<(String, String)> = serde_json::from_str(&config).unwrap();
         for (seed, address) in seeds {
-            match n.add_bootstrap(
+            n.add_bootstrap(
                 ticket(&dir, &seed),
                 vec![address.parse().unwrap()],
                 wall(),
                 0,
-            ) {
-                Ok(_) => {}
-                Err(mesh_core::Error::Invalid(
-                    code @ ("STALE_REVISION" | "LOCAL_MEMBER_REVOKED"),
-                )) if physical => {
-                    emit(json!({"event":"bootstrap_rejected","role":seed,"code":code}));
-                }
-                Err(error) => panic!("bootstrap failed: {error}"),
-            }
+            )
+            .expect("bootstrap failed");
         }
     } else if role == "b" {
         n.add_bootstrap(
@@ -277,13 +197,13 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
         )
         .unwrap();
     }
-    if role == "b" || (physical && role == "a") {
+    if role == "b" {
         n.connect_mesh(peer).unwrap();
     }
     n.poll(wall(), 0).unwrap();
     let sequence = n.next_record_sequence().unwrap();
     emit(
-        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence,"boot":n.mesh_topology(wall(),0).and_then(|g|g.nodes.get(&n.id()).map(|v|v.boot)),"physical":physical,"tun":bridge.as_ref().map(business::Bridge::status)}),
+        json!({"event":"ready","pid":std::process::id(),"id":n.id(),"address":n.addresses().unwrap()[0].to_string(),"sequence":sequence,"boot":n.mesh_topology(wall(),0).and_then(|g|g.nodes.get(&n.id()).map(|v|v.boot))}),
     );
     let (tx, rx) = mpsc::sync_channel(8);
     std::thread::spawn(move || {
@@ -292,9 +212,6 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
             if tx.send(line).is_err() {
                 return;
             }
-        }
-        if physical {
-            let _ = tx.send("stop\n".into());
         }
     });
     #[cfg(debug_assertions)]
@@ -308,7 +225,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
     let mut await_path = None;
     let mut last_path = None;
     let mut completed_probes = 0u32;
-    while start.elapsed() < Duration::from_secs(if physical { 1200 } else { 240 }) {
+    while start.elapsed() < Duration::from_secs(240) {
         let now = start.elapsed().as_millis() as u64;
         n.poll(wall(), now).unwrap();
         #[cfg(debug_assertions)]
@@ -334,7 +251,7 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
                     let graph = n.mesh_topology(wall(), now).unwrap();
                     emit(json!({"event":"status","sessions":n.session_count(),
                     "paths":n.mesh_paths(peer,now).len(),"ready_paths":n.mesh_controller_resources().map(|r|r.ready_paths),"forwarded":n.stats.forwarded,"neighbors":n.resources().neighbors,"hops":n.resources().hop_epochs,
-                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"tun":bridge.as_ref().map(business::Bridge::status),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer)),"handshakes":n.resources().handshakes,"pending":n.resources().pending,"responses":n.resources().responses,"diagnose":n.diagnose(),"peer_boot":graph.nodes.get(&peer).map(|v|v.boot),"direct_hop":n.neighbor_epoch(peer),"node_facts_sample":graph.nodes.values().take(3).map(|v|json!({"id":v.id,"boot":v.boot})).collect::<Vec<_>>()}));
+                    "members":n.member_count(),"nodes":graph.nodes.len(),"links":graph.links.len(),"last_drop":n.stats.last_drop,"control_errors":n.stats.control_errors,"epoch":n.session_epoch(peer),"direct_link":graph.links.iter().any(|l|(l.a==n.id() && l.b==peer)||(l.b==n.id() && l.a==peer)),"handshakes":n.resources().handshakes,"pending":n.resources().pending,"responses":n.resources().responses,"diagnose":n.diagnose(),"peer_boot":graph.nodes.get(&peer).map(|v|v.boot),"direct_hop":n.neighbor_epoch(peer),"node_facts_sample":graph.nodes.values().take(3).map(|v|json!({"id":v.id,"boot":v.boot})).collect::<Vec<_>>()}));
                 }
                 "recover" => {
                     await_epoch = n.session_epoch(peer);
@@ -356,7 +273,6 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
                 }
                 "attempt" => attempt = Some(now + 1500),
                 "stop" => return,
-                command if hook(&mut n, &dir, &role, command, wall(), now) => {}
                 _ => panic!("unknown owned actor command"),
             }
         }
@@ -395,25 +311,10 @@ pub(super) fn run(hook: fn(&mut Node, &Path, &str, &str, u64, u64) -> bool) {
                 Err(error) => panic!("business send failed: {error}"),
             }
         }
-        if let Some(tun) = bridge.as_mut() {
-            tun.ingress(&mut n, peer, now).unwrap();
-        }
         while let Some(received) = n.receive_ip() {
-            if physical && actor_probe(&received.packet).is_none() {
-                assert_eq!(
-                    received.peer, peer,
-                    "only the configured business identity may enter TUN"
-                );
-                bridge
-                    .as_mut()
-                    .expect("Relay never delivers business IP")
-                    .deliver(received.ingress, &received.packet)
-                    .unwrap();
-            } else {
-                emit(
-                    json!({"event":"received","epoch":received.epoch,"peer":received.peer,"ingress":received.ingress,"probe":actor_probe(&received.packet)}),
-                );
-            }
+            emit(
+                json!({"event":"received","epoch":received.epoch,"peer":received.peer,"ingress":received.ingress,"probe":actor_probe(&received.packet)}),
+            );
         }
         if attempt.is_some_and(|until| now >= until) {
             emit(

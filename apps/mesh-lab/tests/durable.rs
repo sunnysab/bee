@@ -18,7 +18,7 @@ mod actor;
 use actor::{actor_probe, command_line, ticket, wall};
 #[test]
 fn durable_process_actor() {
-    actor::run(|_, _, _, _, _, _| false)
+    actor::run()
 }
 
 struct Actor {

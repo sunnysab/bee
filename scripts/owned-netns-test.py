@@ -14,13 +14,15 @@ def main() -> int:
     parser.add_argument('test')
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    if os.environ.get('MESH_TEST_OWNED_DRIVER') != '1':
-        env = dict(os.environ, MESH_TEST_OWNED_DRIVER='1')
-        return subprocess.run(
-            ['unshare', '--user', '--map-root-user', '--net', sys.executable,
-             str(pathlib.Path(__file__).resolve()), str(binary), args.test],
-            env=env, timeout=100, check=False,
-        ).returncode
+    return subprocess.run(
+        ['unshare', '--user', '--map-root-user', '--net', sys.executable, '-c',
+         'import runpy, sys; raise SystemExit(runpy.run_path(sys.argv[1])["run_owned"](*sys.argv[2:]))',
+         str(pathlib.Path(__file__).resolve()), str(binary), args.test],
+        timeout=100, check=False,
+    ).returncode
+
+
+def run_owned(binary: str, test: str) -> int:
     mapping = pathlib.Path('/proc/self/uid_map').read_text().split()
     if mapping == ['0', '0', '4294967295']:
         raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
@@ -37,7 +39,7 @@ def main() -> int:
         env = dict(os.environ, MESH_TEST_OWNED_KERNEL='1', MESH_OWNED_ROUTES_PID=str(keeper.pid),
                    MESH_OWNED_ROUTES_INODE=str(inode))
         return subprocess.run(
-            [str(binary), args.test, '--exact', '--ignored', '--nocapture', '--test-threads=1'],
+            [binary, test, '--exact', '--ignored', '--nocapture', '--test-threads=1'],
             env=env, timeout=85, check=False,
         ).returncode
     finally:

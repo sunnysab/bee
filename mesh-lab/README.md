@@ -33,6 +33,12 @@ target/debug/examples/network-fixture --help
 
 NAT 测试工具默认从 `target/debug/examples/` 加载 `network-fixture`，也识别 `CARGO_TARGET_DIR`；命名空间和角色参数由测试工具传入，不用于成员部署。
 
+Linux 上，`tun-forwarding` 由同一个协调进程启动：两个保活进程和 example 是同级进程，共用一个自有用户命名空间，各自使用独立的网络命名空间。传入两个保活进程的 PID 和各自的网络命名空间 inode；默认用 UDP、外层 MTU 1280。TCP 载体或外层 MTU 1500 仅用于对照实验。
+
+```bash
+target/debug/examples/network-fixture tun-forwarding "$a_pid" "$a_inode" "$b_pid" "$b_inode"
+```
+
 `MESH_NAT_DIAGNOSTICS=1` 只在启用了 Rust `debug_assertions` 的测试构建中让 durable 测试子进程输出周期快照；release 构建即使设置该变量也不会输出。
 
 测试身份、许可、抓包和运行结果放在 `.artifacts/` 等本地忽略目录，不加入提交。

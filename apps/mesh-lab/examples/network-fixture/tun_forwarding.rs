@@ -13,16 +13,11 @@ use std::{
 };
 const WALL: u64 = 1_800_000_000;
 
-fn isolated_tun(side: &str) -> Result<Tun> {
-    let pid: u32 = std::env::var(format!("MESH_TUN_FIXTURE_{side}_PID"))
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(Error::Invalid("TUN_NAMESPACE_REQUIRED"))?;
-    let inode: u64 = std::env::var(format!("MESH_TUN_FIXTURE_{side}_INODE"))
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(Error::Invalid("TUN_NAMESPACE_REQUIRED"))?;
-    Tun::open_in_owned_namespace(pid, inode, "mesh0")
+fn namespace(pid: &str, inode: &str) -> Result<(u32, u64)> {
+    match (pid.parse(), inode.parse()) {
+        (Ok(pid), Ok(inode)) if pid != 0 && inode != 0 => Ok((pid, inode)),
+        _ => Err(Error::Invalid("TUN_NAMESPACE_REQUIRED")),
+    }
 }
 
 fn pump(nodes: &mut [Node], start: Instant) -> Result<()> {
@@ -33,9 +28,26 @@ fn pump(nodes: &mut [Node], start: Instant) -> Result<()> {
     Ok(())
 }
 
-pub fn run() -> Result<()> {
-    let mut tun_a = isolated_tun("A")?;
-    let mut tun_b = isolated_tun("B")?;
+pub fn run(args: &[String]) -> Result<()> {
+    let [pid_a, inode_a, pid_b, inode_b, options @ ..] = args else {
+        return Err(Error::Invalid("TUN_FORWARDING_ARGUMENTS"));
+    };
+    let (tcp_only, mtu) = match options
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["udp"] | ["udp", "1280"] => (false, 1280),
+        ["tcp"] | ["tcp", "1280"] => (true, 1280),
+        ["udp", "1500"] => (false, 1500),
+        ["tcp", "1500"] => (true, 1500),
+        _ => return Err(Error::Invalid("TUN_FORWARDING_ARGUMENTS")),
+    };
+    let (pid_a, inode_a) = namespace(pid_a, inode_a)?;
+    let (pid_b, inode_b) = namespace(pid_b, inode_b)?;
+    let mut tun_a = Tun::open_in_owned_namespace(pid_a, inode_a, "mesh0")?;
+    let mut tun_b = Tun::open_in_owned_namespace(pid_b, inode_b, "mesh0")?;
     let start = Instant::now();
     let identities = (0..3)
         .map(|_| Identity::generate())
@@ -53,17 +65,12 @@ pub fn run() -> Result<()> {
         .iter()
         .map(Node::addresses)
         .collect::<Result<Vec<_>>>()?;
-    let mtu = match std::env::var("MESH_TUN_FIXTURE_MTU").as_deref() {
-        Ok("1500") => 1500,
-        _ => 1280,
-    };
     for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
         nodes[a].add_peer(ids[b], addresses[b].clone())?;
         nodes[a].set_transport_mtu(ids[b], 0, addresses[b][0], mtu)?;
     }
     nodes[0].set_route(ids[2], ids[1])?;
     nodes[2].set_route(ids[0], ids[1])?;
-    let tcp_only = std::env::var("MESH_TUN_FIXTURE_TCP").as_deref() == Ok("1");
     if tcp_only {
         for node in &mut nodes {
             node.require_tcp();
@@ -191,4 +198,30 @@ pub fn run() -> Result<()> {
         "controlled_public_relay_test_allowed":false,"public_deployment_allowed":false})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_arguments_are_rejected_before_opening_tun() {
+        for (input, expected) in [
+            ("1 1 2", "TUN_FORWARDING_ARGUMENTS"),
+            ("1 1 2 2 other", "TUN_FORWARDING_ARGUMENTS"),
+            ("1 1 2 2 udp 1400", "TUN_FORWARDING_ARGUMENTS"),
+            ("1 1 2 2 tcp 1500 extra", "TUN_FORWARDING_ARGUMENTS"),
+            ("1 1 0 2", "TUN_NAMESPACE_REQUIRED"),
+            ("1 1 2 not-an-inode tcp 1500", "TUN_NAMESPACE_REQUIRED"),
+        ] {
+            let args = input
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(run(&args), Err(Error::Invalid(code)) if code == expected),
+                "{input}"
+            );
+        }
+    }
 }

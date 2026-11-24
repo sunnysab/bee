@@ -13,10 +13,24 @@ mod tun_forwarding;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "Usage: network-fixture [--json] <tun-forwarding|nat_stun|nat_peer|nat_relay|nat_hidden|nat_dual|nat_failover>";
+const USAGE: &str = "Usage:
+  network-fixture [--json] <nat_stun|nat_peer|nat_relay|nat_hidden|nat_dual|nat_failover>
+  network-fixture tun-forwarding <a-pid> <a-inode> <b-pid> <b-inode> [udp|tcp [1280|1500]]";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [mode, rest @ ..] = args.as_slice()
+        && mode == "tun-forwarding"
+    {
+        return match tun_forwarding::run(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("TUN_FORWARDING_FAILED: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mode = match args.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{USAGE}");
@@ -27,16 +41,6 @@ fn main() -> ExitCode {
         _ => "",
     };
     let (line, code) = match mode {
-        #[cfg(target_os = "linux")]
-        "tun-forwarding" => {
-            return match tun_forwarding::run() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("TUN_FORWARDING_FAILED: {error}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
         "nat_stun" => {
             let report = probe::run();
             (report.line(), report.exit_code())

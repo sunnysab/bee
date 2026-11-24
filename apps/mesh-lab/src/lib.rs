@@ -4414,10 +4414,7 @@ impl Node {
                 {
                     return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
                 }
-                let result = self.receive_autonomy_message(ingress, record, wall, now, Some(e.id));
-                #[cfg(test)]
-                autonomy::boundary_tests::observe_record(record, &result);
-                result?;
+                self.receive_autonomy_message(ingress, record, wall, now, Some(e.id))?;
                 Ok(Vec::new())
             }
             #[cfg(target_os = "linux")]
@@ -5625,19 +5622,3 @@ mod rebind_race_tests;
 
 #[cfg(test)]
 mod transport_tests;
-
-// The same Actor runs as a library test only to exercise private CONTROL paths without a production injection API.
-#[cfg(all(test, target_os = "linux"))]
-extern crate self as mesh_lab;
-#[cfg(all(test, target_os = "linux"))]
-#[path = "../tests/support/actor.rs"]
-mod durable_actor;
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn durable_process_actor() {
-    if let Some(dir) = std::env::var_os("MESH_TEST_BOUNDARY_FACTORY_DIR") {
-        autonomy::boundary_tests::factory(std::path::Path::new(&dir));
-        return;
-    }
-    durable_actor::run(autonomy::boundary_tests::command)
-}

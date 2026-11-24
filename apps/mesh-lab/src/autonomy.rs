@@ -3173,5 +3173,5 @@ pub(crate) mod native_tests {
 mod mapping_tests;
 
 #[cfg(test)]
-#[path = "boundary_tests.rs"]
-pub(crate) mod boundary_tests;
+#[path = "../tests/support/catalog.rs"]
+mod catalog_tests;
