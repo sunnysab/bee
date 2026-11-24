@@ -774,12 +774,15 @@ fn resident_control_socket(cfg: &member_config::Config) -> bool {
 
 /// 服务状态的首次启动标记，与状态放在同一目录。
 ///
-/// `Ok(true)` 表示这份状态还没初始化过，本次允许初始化且标记已经建立；`Ok(false)` 表示同一
-/// 份状态已经初始化过，恢复入口只能沿用既有文件。整份状态被删除时标记一并消失，才回到允许
-/// 初始化的状态；只要标记还在，就绝不补建缺失状态。标记以 `create_new` 建立，符号链接或
-/// 已经存在的位置既不会跟随也不会被覆盖。`service` 目录与直接调用它的 `Plane::open` 一样
-/// 只在首次启动时以 0700 建立。
-pub(super) fn first_start_marker(directory: &Path) -> Result<bool> {
+/// `Ok(Some((dev, ino)))` 表示这份状态还没初始化过，本次允许初始化且标记由本次建立，返回值
+/// 是那个标记的设备号与 inode；`Ok(None)` 表示同一份状态已经初始化过，恢复入口只能沿用既有
+/// 文件。整份状态被删除时标记一并消失，才回到允许初始化的状态；只要标记还在，就绝不补建缺失
+/// 状态。标记以 `create_new` 建立，符号链接或已经存在的位置既不会跟随也不会被覆盖。`service`
+/// 目录与直接调用它的 `Plane::open` 一样只在首次启动时以 0700 建立。
+///
+/// 返回创建者身份是为了让首次初始化失败时能撤掉自己刚建的标记，同时不会删掉并发者后来重建
+/// 的同名文件。
+pub(super) fn first_start_marker(directory: &Path) -> Result<Option<(u64, u64)>> {
     let service = directory.join("service");
     match fs::symlink_metadata(&service) {
         Ok(metadata) => {
@@ -799,7 +802,7 @@ pub(super) fn first_start_marker(directory: &Path) -> Result<bool> {
     }
     let marker = service.join(".first-start");
     match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() => return Ok(false),
+        Ok(metadata) if metadata.is_file() => return Ok(None),
         // 目录、符号链接或设备都不能当作"已经初始化过"的证据。
         Ok(_) => return Err(Error::Invalid("UNSAFE_FIRST_START_MARKER")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -814,17 +817,46 @@ pub(super) fn first_start_marker(directory: &Path) -> Result<bool> {
     {
         Ok(file) => file,
         // 并发的首次启动已经建立标记：本次按已初始化过处理。
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    // 记住本次建立的那个文件的设备号与 inode；后面回滚只删同一个文件。
+    let metadata = file.metadata()?;
+    let created = (metadata.dev(), metadata.ino());
     file.write_all(b"bee service first start; delete only with the whole service state\n")?;
     file.sync_all()?;
-    Ok(true)
+    Ok(Some(created))
 }
 
 /// 恢复入口看到的首次启动判定：建立或验证标记失败一律回到原来的恢复拒绝，不另开入口。
-fn first_start(directory: &Path) -> Result<bool> {
+fn first_start(directory: &Path) -> Result<Option<(u64, u64)>> {
     first_start_marker(directory).map_err(|_| Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+}
+
+/// 首次初始化失败时撤掉本次自己建立的标记，下一次启动才能重新做首次初始化。
+///
+/// 只删除设备号与 inode 都和本次 `create_new` 结果相同的那个文件：并发者删除后重建的同名标记
+/// 保持原样。比对不一致或删除失败都保留原错误，只在 stderr 多写一行原因，不吞掉失败本身。
+/// 标记已经不存在说明没有东西被留下，不报告。已经落下部分状态时重跑会被 `Plane::open` 的开头
+/// 检查拒绝，这是 fail-closed。
+fn rollback_first_start(directory: &Path, marker: Option<(u64, u64)>, error: Error) -> Error {
+    let Some(created) = marker else {
+        return error;
+    };
+    let path = directory.join("service").join(".first-start");
+    let kept = match fs::symlink_metadata(&path) {
+        Ok(metadata) if (metadata.dev(), metadata.ino()) == created => {
+            // 删除失败只报告，不换掉调用方真正关心的那个错误。
+            fs::remove_file(&path).err().map(|error| error.to_string())
+        }
+        Ok(_) => Some("marker replaced by another first start".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(reason) = kept {
+        eprintln!("SERVICE_FIRST_START_MARKER_KEPT: {reason}");
+    }
+    error
 }
 
 pub(super) fn run_host_child(
@@ -846,9 +878,15 @@ pub(super) fn run_host_child(
                 // 控制在建标记之前拒绝，免得改正配置后被迫走恢复语义。
                 if resident_control_socket(&cfg) {
                     match first_start(&cfg.directory) {
-                        Ok(first) => {
-                            cfg.initialize = first;
-                            serve_loaded(cfg, Some(signals), Some(client)).await
+                        Ok(marker) => {
+                            // 标记先于状态落盘：初始化或恢复失败就撤掉本次自己建立的那个，
+                            // 免得一次性失败把后续启动永久钉在恢复语义上。
+                            cfg.initialize = marker.is_some();
+                            let directory = cfg.directory.clone();
+                            match serve_loaded(cfg, Some(signals), Some(client)).await {
+                                Ok(()) => Ok(()),
+                                Err(error) => Err(rollback_first_start(&directory, marker, error)),
+                            }
                         }
                         Err(error) => Err(error),
                     }
@@ -2568,19 +2606,40 @@ mod tests {
         let marker = service.join(".first-start");
         // 第一次启动建立 service 目录和标记，同一个标记不会让下一次成为新的初始化。
         assert!(!service.exists());
-        assert!(first_start_marker(&directory).unwrap());
+        let created = first_start_marker(&directory).unwrap().expect("marker");
         assert!(marker.is_file());
         assert_eq!(
             std::fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
             0
         );
-        assert!(!first_start_marker(&directory).unwrap());
+        // 返回的 dev/ino 就是刚建的那个文件，回滚只认这一份。
+        let metadata = std::fs::metadata(&marker).unwrap();
+        assert_eq!(created, (metadata.dev(), metadata.ino()));
+        assert!(first_start_marker(&directory).unwrap().is_none());
         // 只删标记会让下一次重新成为首次启动；整份状态一起丢失才是安全的重来方式。
         std::fs::remove_file(&marker).unwrap();
-        assert!(first_start_marker(&directory).unwrap());
-        assert!(!first_start_marker(&directory).unwrap());
-        // 符号链接和其它类型都不是"已经初始化过"的证据，恢复入口保持原来的拒绝。
+        let recreated = first_start_marker(&directory).unwrap().expect("marker");
+        assert!(first_start_marker(&directory).unwrap().is_none());
+        // 首次初始化失败时撤掉本次建立的标记：同一个文件被删除，原错误原样返回。
+        let error = rollback_first_start(&directory, Some(recreated), Error::Invalid("X"));
+        assert!(matches!(error, Error::Invalid("X")));
+        assert!(!marker.exists());
+        // 标记已被并发者删除重建时保留新标记，只报告而不误删。替换用的文件先与标记同时存在，
+        // 这样它的 inode 一定和本次建立的标记不同。
+        let created = first_start_marker(&directory).unwrap().expect("marker");
+        let replaced = service.join("replaced");
+        std::fs::write(&replaced, b"concurrent").unwrap();
         std::fs::remove_file(&marker).unwrap();
+        std::fs::rename(&replaced, &marker).unwrap();
+        let error = rollback_first_start(&directory, Some(created), Error::Invalid("X"));
+        assert!(matches!(error, Error::Invalid("X")));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"concurrent");
+        // 没有本次建立的标记可撤时不动任何文件。
+        let error = rollback_first_start(&directory, None, Error::Invalid("X"));
+        assert!(matches!(error, Error::Invalid("X")));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"concurrent");
+        std::fs::remove_file(&marker).unwrap();
+        // 符号链接和其它类型都不是"已经初始化过"的证据，恢复入口保持原来的拒绝。
         let target = directory.join("outside");
         std::fs::write(&target, b"unrelated").unwrap();
         std::os::unix::fs::symlink(&target, &marker).unwrap();

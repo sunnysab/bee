@@ -1,8 +1,9 @@
 //! 固定入口 `bee init` / `bee join`：设备身份与成员配置的首次建立。
 //!
 //! 管理员维护的网络配置钉住 Authority 与 bootstrap 身份。这两个入口只读取该文档、设备身份
-//! 和一张 Authority 签发的票据，写出身份与成员配置；不发起网络动作，也不从票据参数或 DNS
-//! 结果推断对端身份。
+//! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
+//! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
+//! 不从票据参数或 DNS 结果推断。
 use mesh_core::{
     Error, Result,
     identity::{Identity, node_id},
@@ -354,8 +355,8 @@ pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
 
 /// 钉住的 bootstrap 身份只来自 profile：票据文件存在时用它证明该公钥仍由 Authority 授权。
 ///
-/// 票据文件不存在时返回 `Ok(None)`，与既有 `join` 行为一致（文件缺失不算错误）；需要可核验
-/// 票据的入口（`discovery`）自己把 `None` 判成错误。错误码与 `join` 保持同一个。
+/// 票据文件不存在时返回 `Ok(None)`。需要可核验票据的入口自己把 `None` 判成错误：`discovery`
+/// 总是如此，`join` 只在 profile 声明了受信的私有发现时如此。错误码与 `join` 保持同一个。
 fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticket>> {
     if !profile.bootstrap_ticket.try_exists()? {
         return Ok(None);
@@ -409,8 +410,11 @@ pub fn join(
     let wall = wall()?;
     ticket.verify(profile.network, &profile.authorities, wall)?;
     // bootstrap 身份只来自 profile；票据文件存在时用它证明钉住的公钥仍由 Authority 授权。
-    // 票据文件缺失时这一段仍是成功的，与既有行为一致。
-    let _ = pinned_bootstrap(&profile, &device)?;
+    // profile 声明了受信的私有发现时，这份钉住必须可核验，缺票据就不写出成员配置；
+    // 未声明私有发现时沿用既有行为，允许票据文件缺失。
+    if pinned_bootstrap(&profile, &device)?.is_none() && !profile.dht_bootstrap.is_empty() {
+        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+    }
     let binds = match bind {
         Some(text) => {
             vec![address(text, profile.scope).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?]
