@@ -1,12 +1,7 @@
-//! Private parent/child channel of the host TUN split.
+//! 宿主 TUN 助手的本地通道。支持继承的匿名 socketpair 和 systemd 接受的有名连接。
 //!
-//! The channel is one unnamed `AF_UNIX`/`SOCK_SEQPACKET` socketpair created by the privileged
-//! parent before it starts the demoted child. It is not a service: it is never bound to a path, it
-//! accepts no second peer, and nothing outside the inherited descriptor can reach it. One record is
-//! one frame — a four-byte big-endian body length followed by a JSON body — with a hard 64KiB bound
-//! on the whole frame, so an untrusted value cannot turn into an unbounded buffer on either side.
-//! At most one descriptor travels with a frame, and every descriptor this module produces is
-//! close-on-exec.
+//! `AF_UNIX`/`SOCK_SEQPACKET` 每个记录承载一帧：四字节大端长度加 JSON，整帧至多 64 KiB。
+//! 每帧最多传一个文件描述符，接收的描述符均为 close-on-exec。
 //!
 //! What a frame *means* (operation names, versions, resource limits, address policy) belongs to
 //! `super`, which owns the message layer; nothing of that is duplicated here. This layer only
@@ -20,7 +15,11 @@ use serde_json::Value;
 use std::{
     io::Write,
     mem::size_of,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
     time::Instant,
 };
 
@@ -113,6 +112,59 @@ impl Channel {
         Self::check_name(&socket)?;
         Self::check_credentials(&socket)?;
         Self::checked(socket)
+    }
+
+    /// Connects to the named listener and verifies the identity captured by the kernel at listen.
+    pub(super) fn connect(path: &Path, uid: u32, gid: u32) -> Result<Self> {
+        let (address, length) = named_address(path)?;
+        // SAFETY: no pointer arguments; a successful call returns a new owned descriptor.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: transfer the newly created descriptor; the sockaddr lives through connect.
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::connect(fd, std::ptr::from_ref(&address).cast(), length) } < 0 {
+            // AF_UNIX returns EAGAIN for a full accept queue; do not wait or fall back.
+            return Err(std::io::Error::last_os_error().into());
+        }
+        check_named(&socket, path, true)?;
+        require_peer(&socket, uid, gid)?;
+        Ok(Self { socket })
+    }
+
+    /// Accepts only a connected end for this listener and the configured service account.
+    pub(super) fn from_accepted(socket: OwnedFd, path: &Path, uid: u32, gid: u32) -> Result<Self> {
+        Self::check_shape(&socket)?;
+        check_named(&socket, path, false)?;
+        Self::check_name(&socket)?;
+        require_peer(&socket, uid, gid)?;
+        Self::checked(socket)
+    }
+
+    /// Checks an idle channel before reusing a cached route confirmation, without consuming frames.
+    pub(super) fn check_alive(&self) -> Result<()> {
+        let mut descriptor = libc::pollfd {
+            fd: self.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd; zero timeout never waits for the peer.
+        if unsafe { libc::poll(&mut descriptor, 1, 0) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if descriptor.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+            != 0
+        {
+            return Err(invalid("HOST_IPC_CLOSED"));
+        }
+        Ok(())
     }
 
     /// Sends one value and, when given, exactly one descriptor as a single frame.
@@ -331,21 +383,7 @@ impl Channel {
 
     /// Requires an unnamed peer address, which is the shape a socketpair end reports.
     fn check_name(socket: &OwnedFd) -> Result<()> {
-        // SAFETY: `sockaddr_un` is plain old data and all zero is a valid value.
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        let mut length = size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        // SAFETY: `getpeername` writes at most `length` bytes into the live buffer and only updates
-        // the length it was given.
-        let queried = unsafe {
-            libc::getpeername(
-                socket.as_raw_fd(),
-                std::ptr::from_mut(&mut address).cast(),
-                &mut length,
-            )
-        };
-        if queried < 0 {
-            return Err(invalid("HOST_IPC_PEER_NAME"));
-        }
+        let (address, length) = socket_address(socket, true)?;
         // A socketpair end has no address: the kernel reports only the family, plus at most one
         // zero name byte depending on the release. A bound path or abstract name is longer, and
         // that is what would make the end reachable from outside this pair.
@@ -363,33 +401,14 @@ impl Channel {
     /// The group is not consulted: uid 0 plus the parent pid already names the only acceptable
     /// peer, and the unprivileged side can still change its own group.
     fn check_credentials(socket: &OwnedFd) -> Result<()> {
-        let mut credentials = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut length = size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: the writable `ucred` and its length are valid for the call and `getsockopt` keeps
-        // neither pointer.
-        let queried = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                std::ptr::from_mut(&mut credentials).cast(),
-                &mut length,
-            )
-        };
-        // SAFETY: `getppid` has no arguments, cannot fail and does not touch memory.
+        let credentials = peer_credentials(socket)?;
+        // SAFETY: getppid has no arguments, cannot fail and does not touch memory.
         let parent = unsafe { libc::getppid() };
-        if queried < 0
-            || length as usize != size_of::<libc::ucred>()
-            || credentials.uid != 0
-            || credentials.pid != parent
-        {
-            return Err(invalid("HOST_IPC_PEER_CREDENTIALS"));
+        if credentials.uid == 0 && credentials.pid == parent {
+            Ok(())
+        } else {
+            Err(invalid("HOST_IPC_PEER_CREDENTIALS"))
         }
-        Ok(())
     }
 }
 
@@ -397,6 +416,86 @@ impl AsRawFd for Channel {
     fn as_raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
     }
+}
+
+fn named_address(path: &Path) -> Result<(libc::sockaddr_un, libc::socklen_t)> {
+    // SAFETY: Unix socket addresses are plain integer/byte buffers with a valid zero value.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    if !path.is_absolute() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(invalid("HOST_IPC_SOCKET_PATH"));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (byte, slot) in bytes.iter().zip(&mut address.sun_path) {
+        *slot = *byte as libc::c_char;
+    }
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    Ok((address, length as libc::socklen_t))
+}
+
+fn socket_address(socket: &OwnedFd, peer: bool) -> Result<(libc::sockaddr_un, libc::socklen_t)> {
+    // SAFETY: the writable sockaddr and length stay live during the query.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut length = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    let query = if peer {
+        libc::getpeername
+    } else {
+        libc::getsockname
+    };
+    let status = unsafe {
+        query(
+            socket.as_raw_fd(),
+            std::ptr::from_mut(&mut address).cast(),
+            &mut length,
+        )
+    };
+    if status < 0 {
+        return Err(invalid("HOST_IPC_PEER_NAME"));
+    }
+    Ok((address, length))
+}
+
+fn check_named(socket: &OwnedFd, path: &Path, peer: bool) -> Result<()> {
+    let (expected, expected_len) = named_address(path)?;
+    let (actual, actual_len) = socket_address(socket, peer)?;
+    if actual_len != expected_len
+        || actual.sun_family != expected.sun_family
+        || actual.sun_path != expected.sun_path
+    {
+        return Err(invalid("HOST_IPC_PEER_NAME"));
+    }
+    Ok(())
+}
+
+fn peer_credentials(socket: &OwnedFd) -> Result<libc::ucred> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the writable ucred and its length stay live throughout the query.
+    let status = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if status < 0 || length as usize != size_of::<libc::ucred>() || credentials.pid <= 0 {
+        return Err(invalid("HOST_IPC_PEER_CREDENTIALS"));
+    }
+    Ok(credentials)
+}
+
+fn require_peer(socket: &OwnedFd, uid: u32, gid: u32) -> Result<()> {
+    let credentials = peer_credentials(socket)?;
+    if credentials.uid != uid || credentials.gid != gid {
+        return Err(invalid("HOST_IPC_PEER_CREDENTIALS"));
+    }
+    Ok(())
 }
 
 /// Reads one integer socket option that the kernel returns as a `c_int`.
@@ -776,6 +875,77 @@ mod tests {
             Channel::check_name(&channel.socket).unwrap();
         }
         assert!(Channel::check_credentials(&first.socket).is_err());
+    }
+
+    #[test]
+    fn activation_channel_authenticates_both_sides_and_transfers_a_descriptor() {
+        let nonce = u64::from_be_bytes(mesh_core::random().unwrap());
+        let directory = std::env::temp_dir().join(format!("bee-activation-{nonce:016x}"));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host.sock");
+        let (address, length) = named_address(&path).unwrap();
+        // SAFETY: this test owns the newly opened descriptor and supplies a live sockaddr.
+        let listener = unsafe { OwnedFd::from_raw_fd(raw_socket(libc::SOCK_SEQPACKET)) };
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listener.as_raw_fd(),
+                    std::ptr::from_ref(&address).cast(),
+                    length,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 4) }, 0);
+        let accept = || {
+            // SAFETY: the listener is live and only accepts after a local connect in this test.
+            let fd = unsafe {
+                libc::accept4(
+                    listener.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0);
+            // SAFETY: the successful accept returned a fresh descriptor.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        // SAFETY: these calls only read the test process's kernel credentials.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert_eq!(
+            code(Channel::connect(&path, uid ^ 1, gid)),
+            "HOST_IPC_PEER_CREDENTIALS"
+        );
+        drop(accept());
+        let client = Channel::connect(&path, uid, gid).unwrap();
+        assert_eq!(
+            code(Channel::from_accepted(accept(), &path, uid, gid ^ 1)),
+            "HOST_IPC_PEER_CREDENTIALS"
+        );
+        assert_eq!(code(client.check_alive()), "HOST_IPC_CLOSED");
+
+        let client = Channel::connect(&path, uid, gid).unwrap();
+        let server = Channel::from_accepted(accept(), &path, uid, gid).unwrap();
+        let null = File::open("/dev/null").unwrap();
+        server
+            .send(
+                &serde_json::json!({"op": "tun"}),
+                Some(null.as_raw_fd()),
+                moment(),
+            )
+            .unwrap();
+        client.check_alive().unwrap();
+        let (reply, descriptor) = client.recv(moment()).unwrap();
+        assert_eq!(reply["op"], "tun");
+        assert_eq!(
+            File::from(descriptor.unwrap()).metadata().unwrap().rdev(),
+            null.metadata().unwrap().rdev()
+        );
+        drop(server);
+        assert_eq!(code(client.check_alive()), "HOST_IPC_CLOSED");
+        drop(listener);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

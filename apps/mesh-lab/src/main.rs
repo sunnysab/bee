@@ -140,7 +140,12 @@ enum Early {
 /// 未知名字带帮助时仍按未知参数失败。
 fn early_request(args: &[String]) -> Option<Early> {
     // 内部子进程的参数由父进程控制，不参与面向用户的帮助判定。
-    if args.first().is_some_and(|arg| arg == "__member-host-child") {
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "__member-host-child" | "__host-service" | "__host-helper"
+        )
+    }) {
         return None;
     }
     let wants_help = args
@@ -258,7 +263,13 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     if matches!(
         args.first().map(String::as_str),
-        Some("member-host" | "member-host-native" | "__member-host-child")
+        Some(
+            "member-host"
+                | "member-host-native"
+                | "__member-host-child"
+                | "__host-service"
+                | "__host-helper"
+        )
     ) {
         use std::path::Path;
         let result = match args.as_slice() {
@@ -267,6 +278,18 @@ fn main() -> std::process::ExitCode {
             }
             [mode, config, permit] if mode == "member-host-native" => {
                 mesh_lab::service::runtime::run_host(Path::new(config), Some(Path::new(permit)))
+            }
+            [mode, config, socket] if mode == "__host-service" => {
+                mesh_lab::service::runtime::run_host_service(Path::new(config), Path::new(socket))
+            }
+            [mode, config, socket] if mode == "__host-helper" => {
+                // SAFETY: this fresh process transfers its sole systemd activation descriptor.
+                unsafe {
+                    mesh_lab::service::runtime::run_host_activated(
+                        Path::new(config),
+                        Path::new(socket),
+                    )
+                }
             }
             [mode, fd, config, rest @ ..] if mode == "__member-host-child" && rest.len() <= 1 => {
                 match fd.parse::<i32>() {

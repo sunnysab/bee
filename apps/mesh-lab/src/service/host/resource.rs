@@ -75,6 +75,8 @@ pub(crate) struct Resource {
     pin: File,
     /// The host policy handed over by the parent; the parent no longer needs it.
     config: Config,
+    // 旧入口会主动停止自己的子进程；激活入口还须在有界收尾期间服务另一单元。
+    stop_on_signal: bool,
     state: Mutex<State>,
 }
 
@@ -120,7 +122,7 @@ impl Resource {
     /// Returns the one and only TUN `File`; the caller hands it to the child and drops it.
     ///
     /// `pub(super)` because [`Config`] is only visible inside `service::host`.
-    pub(super) fn create(config: Config) -> Result<(Self, File)> {
+    pub(super) fn create(config: Config, stop_on_signal: bool) -> Result<(Self, File)> {
         // Ordering matters: the subscription must exist before the device, otherwise the device
         // could already be replaced by the time the first notification is queued.
         let watcher = watch()?;
@@ -145,6 +147,7 @@ impl Resource {
             watcher,
             pin,
             config,
+            stop_on_signal,
             state: Mutex::new(State::default()),
         };
         // A device that vanished during creation fails creation here. Dropping `file` destroys the
@@ -360,7 +363,7 @@ impl Resource {
         capture: bool,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        if super::stopping() {
+        if self.stop_on_signal && super::stopping() {
             return Err(Error::Invalid("HOST_STOPPING"));
         }
         if Instant::now() >= deadline {

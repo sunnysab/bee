@@ -1,0 +1,12 @@
+[Unit]
+Description=Bee host network helper socket
+
+[Socket]
+ListenSequentialPacket=/run/bee-host/helper.sock
+SocketUser=root
+SocketGroup=bee
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes

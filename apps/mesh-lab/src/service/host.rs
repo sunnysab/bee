@@ -1,16 +1,8 @@
-//! Explicit ordinary-host entry: one privileged local manager and one permanently unprivileged
-//! protocol child created from the same verified executable.
+//! 普通宿主入口：非特权成员使用 TUN，网络助手只管理自己拥有的接口、地址与路由。
 //!
-//! The privileged side ([`run`]) is started by root. Before it exists as a program state it
-//! creates one private unnamed `AF_UNIX`/`SOCK_SEQPACKET` socketpair, spawns the same executable
-//! through the descriptor pinned by [`policy::executable`], and permanently drops every privilege
-//! of that child. It then reads exactly two things: the administrator document and the pinned
-//! executable. It never opens member identity, tickets, durable state or the native permit; the
-//! paths are only passed to the child.
-//!
-//! The child ([`child`]) verifies its own demoted credentials, builds one [`Client`] over the
-//! inherited descriptor, and lets the existing runtime own the protocol. Only the handshake and
-//! the bounded address/route requests cross the socket.
+//! `member-host` 通过匿名 socketpair 启动并监督降权子进程。systemd 入口由系统服务管理器
+//! 接受有名 SOCK_SEQPACKET 连接，成员与助手各自核验对端身份，然后走同一份协议与路由策略。
+//! 助手不打开成员身份、票据或持久状态；只有握手与有界地址/路由请求经过该通道。
 //!
 //! Protocol, exactly these five child operations and nothing else:
 //!
@@ -53,7 +45,7 @@ use std::{
     fs::File,
     io::Read,
     net::IpAddr,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
     process::{Command, ExitStatus, Stdio},
@@ -73,6 +65,8 @@ const CONFLICT_POLL: Duration = Duration::from_millis(1_000);
 const MAX_ENTRIES: usize = 512;
 /// Abnormal cleanup only; normal stop waits for the original runtime's actual shutdown.
 const SIGNAL_GRACE: Duration = Duration::from_secs(5);
+// 与 bee.service 的停机上限一致；由同一服务管理器分别发出信号时允许成员先完成收尾。
+const SERVICE_STOP_GRACE: Duration = Duration::from_secs(30);
 /// The child inherits no caller environment; only a fixed, absolute search path.
 const CHILD_PATH: &str = "/usr/bin:/bin";
 const CHILD_MODE: &str = "__member-host-child";
@@ -209,9 +203,44 @@ pub(crate) fn run(config: &Path, permit: Option<&Path>) -> Result<()> {
     let mut child = ManagedChild::spawn(&executable, child_channel, &document, permit, last_cap)?;
     // The pinned image is only needed for the exec itself.
     drop(executable);
-    let result = supervise(&mut manager, &mut child, document);
+    let result = supervise(&mut manager, Some(&mut child), document);
     drop(manager);
     result
+}
+
+/// Runs the privileged side for one connection accepted by the system service manager.
+///
+/// # Safety
+/// This is a fresh process entry; if systemd supplied fd 3, no other Rust value owns it.
+pub(super) unsafe fn run_activated(config: &Path, path: &Path) -> Result<()> {
+    // SAFETY: geteuid only reads the effective uid of this process.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(Error::Invalid("HOST_ROOT_REQUIRED"));
+    }
+    let pid = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    if pid != Some(std::process::id()) || std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
+        return Err(Error::Invalid("HOST_ACTIVATION_REQUIRED"));
+    }
+    const LISTEN_FD: RawFd = 3;
+    // SAFETY: F_GETFD takes no pointer and is only used to prove the fd exists.
+    if unsafe { libc::fcntl(LISTEN_FD, libc::F_GETFD) } < 0 {
+        return Err(Error::Invalid("HOST_ACTIVATION_REQUIRED"));
+    }
+    // SAFETY: the fresh process owns the verified service-manager descriptor exclusively.
+    let socket = unsafe { OwnedFd::from_raw_fd(LISTEN_FD) };
+    let _signals = Signals::install()?;
+    let document = policy::Config::load(config)?;
+    let mut channel =
+        ipc::Channel::from_accepted(socket, path, document.runtime_uid, document.runtime_gid)?;
+    supervise(&mut channel, None, document)
+}
+
+pub(super) fn run_service(config: &Path, path: &Path) -> Result<()> {
+    verify_demotion()?;
+    let channel = ipc::Channel::connect(path, 0, 0)?;
+    super::runtime::run_host_child(config, None, Client::new(channel), true)
 }
 
 /// Pins the running image and proves the pinned descriptor is that image.
@@ -244,7 +273,7 @@ fn last_capability() -> Result<u32> {
 
 fn supervise(
     channel: &mut ipc::Channel,
-    child: &mut ManagedChild,
+    mut child: Option<&mut ManagedChild>,
     document: policy::Config,
 ) -> Result<()> {
     // Phase 1: nothing is created before the demoted child has completed its own preflight. The
@@ -261,7 +290,7 @@ fn supervise(
     if stopping() {
         return Err(Error::Invalid("HOST_STARTUP_CANCELLED"));
     }
-    let (resource, file) = resource::Resource::create(document)?;
+    let (resource, file) = resource::Resource::create(document, child.is_some())?;
     if stopping() {
         return Err(Error::Invalid("HOST_STARTUP_CANCELLED"));
     }
@@ -297,28 +326,45 @@ fn supervise(
     // Nothing is installed yet, so the first conflict snapshot waits for one poll period.
     let mut next_conflict = Instant::now() + CONFLICT_POLL;
     let mut notified = false;
+    let mut stop_deadline = None;
     loop {
-        if child.status()?.is_some() {
-            // A child that left without a `stopping` request is an abnormal end: its TUN
-            // descriptor is already gone and this instance cannot continue.
-            return ended_without_stop(channel, child);
-        }
-        if stopping() && !notified {
-            child.signal(libc::SIGTERM)?;
-            notified = true;
+        if let Some(child) = child.as_deref_mut() {
+            if child.status()?.is_some() {
+                return ended_without_stop(channel, child);
+            }
+            if stopping() && !notified {
+                child.signal(libc::SIGTERM)?;
+                notified = true;
+            }
+        } else if stopping() {
+            let deadline =
+                *stop_deadline.get_or_insert_with(|| Instant::now() + SERVICE_STOP_GRACE);
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("HOST_HELPER_STOPPING"));
+            }
         }
         if !notified && Instant::now() >= next_conflict {
-            // Three `ip` snapshots are read under the same bounded budget as one request.
-            routes.check_host(&endpoints, Instant::now() + TIMEOUT)?;
+            // 助手先停时成员尚可转发，继续检查现有路由，且不能越过停机期限。
+            let deadline = Instant::now() + TIMEOUT;
+            let deadline = stop_deadline.map_or(deadline, |stop| stop.min(deadline));
+            routes
+                .check_host(&endpoints, deadline)
+                .map_err(|error| stop_timeout(error, deadline, stop_deadline))?;
             next_conflict = Instant::now() + CONFLICT_POLL;
         }
-        let (frame, fd) = match channel.recv(Instant::now() + IDLE) {
+        let idle = Instant::now() + IDLE;
+        let (frame, fd) = match channel.recv(stop_deadline.map_or(idle, |stop| stop.min(idle))) {
             // No request within one idle period is a normal tick, not a failure.
             Err(Error::Invalid("HOST_IPC_TIMEOUT")) => continue,
             result => result?,
         };
         no_descriptor(fd)?;
         let (frame, deadline) = Frame::parse(&frame)?;
+        let deadline = stop_deadline.map_or(deadline, |stop| stop.min(deadline));
+        let stop_error = |error| stop_timeout(error, deadline, stop_deadline);
+        if Instant::now() >= deadline {
+            return Err(stop_error(Error::Invalid("HOST_IPC_DEADLINE")));
+        }
         match frame {
             Frame::Apply {
                 desired,
@@ -332,17 +378,21 @@ fn supervise(
                 match applied {
                     Ok(reply) => {
                         endpoints = submitted;
-                        channel.send(&reply, None, deadline)?;
+                        channel.send(&reply, None, deadline).map_err(stop_error)?;
                     }
-                    Err(error) => return refuse(channel, error, deadline),
+                    Err(error) => return refuse(channel, stop_error(error), deadline),
                 }
             }
             Frame::Fence => match routes.fence_host(deadline) {
-                Ok(()) => channel.send(&json!({"op":"fenced"}), None, deadline)?,
-                Err(error) => return refuse(channel, error, deadline),
+                Ok(()) => channel
+                    .send(&json!({"op":"fenced"}), None, deadline)
+                    .map_err(stop_error)?,
+                Err(error) => return refuse(channel, stop_error(error), deadline),
             },
             Frame::Stopping => {
-                channel.send(&json!({"op":"stopped"}), None, deadline)?;
+                channel
+                    .send(&json!({"op":"stopped"}), None, deadline)
+                    .map_err(stop_error)?;
                 // No further health check: the child still owns the only descriptor and closes it
                 // after this acknowledgement, so nothing here may report an external deletion.
                 break;
@@ -352,11 +402,25 @@ fn supervise(
             }
         }
     }
-    let status = child.finish()?;
-    if status.success() {
-        Ok(())
+    if let Some(child) = child
+        && !child.finish()?.success()
+    {
+        return Err(Error::Invalid("HOST_CHILD_FAILED"));
+    }
+    Ok(())
+}
+
+fn stop_timeout(error: Error, deadline: Instant, stop: Option<Instant>) -> Error {
+    if stop == Some(deadline)
+        && Instant::now() >= deadline
+        && matches!(
+            error,
+            Error::Invalid("HOST_IP_DEADLINE" | "HOST_IPC_DEADLINE" | "HOST_IPC_TIMEOUT")
+        )
+    {
+        Error::Invalid("HOST_HELPER_STOPPING")
     } else {
-        Err(Error::Invalid("HOST_CHILD_FAILED"))
+        error
     }
 }
 
@@ -670,7 +734,7 @@ pub(crate) unsafe fn child(fd: RawFd, config: &Path, permit: Option<&Path>) -> R
     verify_demotion()?;
     // SAFETY: the caller guarantees the descriptor is this process's own inherited channel.
     let channel = unsafe { ipc::Channel::from_inherited(fd)? };
-    super::runtime::run_host_child(config, permit, Client::new(channel))
+    super::runtime::run_host_child(config, permit, Client::new(channel), false)
 }
 
 /// The child re-reads its real kernel credentials instead of trusting the manager's intentions.
@@ -867,9 +931,7 @@ impl Client {
             routes: desired.routes.clone(),
             endpoints: endpoints.clone(),
         };
-        if matches!(self.state, State::Failed) {
-            return Err(Error::Invalid("HOST_HELPER_FAILED"));
-        }
+        self.check_health()?;
         if self.confirmed == Some(Confirmed::View(view.clone())) {
             return Ok(true);
         }
@@ -891,9 +953,7 @@ impl Client {
 
     /// Withdraws every installed view without changing which version was accepted.
     pub(crate) fn fence(&mut self) -> Result<bool> {
-        if matches!(self.state, State::Failed) {
-            return Err(Error::Invalid("HOST_HELPER_FAILED"));
-        }
+        self.check_health()?;
         if self.confirmed == Some(Confirmed::Fenced) {
             return Ok(true);
         }
@@ -943,6 +1003,21 @@ impl Client {
         }
     }
 
+    fn check_health(&mut self) -> Result<()> {
+        match &self.state {
+            State::Ready(channel) => {
+                if let Err(error) = channel.check_alive() {
+                    self.state = State::Failed;
+                    self.confirmed = None;
+                    return Err(error);
+                }
+            }
+            State::Busy { .. } => {}
+            State::Failed => return Err(Error::Invalid("HOST_HELPER_FAILED")),
+        }
+        Ok(())
+    }
+
     fn settle(&mut self) -> Result<Option<(Request, Reply)>> {
         let finished = match &mut self.state {
             State::Busy { job, .. } => poll_finished(job),
@@ -960,6 +1035,7 @@ impl Client {
             Err(_) => return Err(Error::Invalid("HOST_HELPER_FAILED")),
         };
         check_reply(&request, &reply)?;
+        channel.check_alive()?;
         self.state = State::Ready(channel);
         Ok(Some((request, reply)))
     }
@@ -1333,6 +1409,27 @@ mod tests {
     }
 
     #[test]
+    fn only_the_expired_stop_budget_changes_the_timeout_reason() {
+        let now = Instant::now();
+        let stop = now - Duration::from_secs(1);
+        let earlier = stop - Duration::from_secs(1);
+        for code in ["HOST_IP_DEADLINE", "HOST_IPC_DEADLINE", "HOST_IPC_TIMEOUT"] {
+            assert!(matches!(
+                stop_timeout(Error::Invalid(code), stop, Some(stop)),
+                Error::Invalid("HOST_HELPER_STOPPING")
+            ));
+            assert!(matches!(
+                stop_timeout(Error::Invalid(code), earlier, Some(stop)),
+                Error::Invalid(original) if original == code
+            ));
+        }
+        assert!(matches!(
+            stop_timeout(Error::Invalid("HOST_ROUTE_CONFLICT"), stop, Some(stop)),
+            Error::Invalid("HOST_ROUTE_CONFLICT")
+        ));
+    }
+
+    #[test]
     fn reaped_children_keep_their_status_and_cannot_be_signalled_again() {
         let process = Command::new(std::env::current_exe().unwrap())
             .arg("--list")
@@ -1458,6 +1555,24 @@ mod tests {
             assert_eq!(stops.load(Ordering::SeqCst), 1);
         });
         manager.join().unwrap();
+    }
+
+    #[test]
+    fn a_cached_route_confirmation_is_not_reused_after_the_helper_exits() {
+        let (server, channel) = ipc::Channel::pair().unwrap();
+        let mut client = Client::new(channel);
+        client.confirmed = Some(Confirmed::Fenced);
+        assert!(client.fence().unwrap());
+        drop(server);
+        assert!(matches!(
+            client.fence(),
+            Err(Error::Invalid("HOST_IPC_CLOSED"))
+        ));
+        assert!(client.confirmed.is_none());
+        assert!(matches!(
+            client.fence(),
+            Err(Error::Invalid("HOST_HELPER_FAILED"))
+        ));
     }
 
     #[test]

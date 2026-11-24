@@ -735,6 +735,20 @@ pub fn run_daemon(config_path: &Path, permit_path: Option<&Path>) -> Result<()> 
     })
 }
 
+/// Nonprivileged member service paired with the system socket-activated host helper.
+pub fn run_host_service(config: &Path, socket: &Path) -> Result<()> {
+    super::host::run_service(config, socket)
+}
+
+/// Privileged service entry for one activated connection.
+///
+/// # Safety
+/// This must run at process entry, before any other Rust value can own activation fd 3.
+pub unsafe fn run_host_activated(config: &Path, socket: &Path) -> Result<()> {
+    // SAFETY: the caller guarantees exclusive ownership of the activation descriptor.
+    unsafe { super::host::run_activated(config, socket) }
+}
+
 /// Explicit root process entry; the protocol executor is created only after permanent demotion.
 pub fn run_host(config_path: &Path, permit_path: Option<&Path>) -> Result<()> {
     super::host::run(config_path, permit_path)
@@ -757,6 +771,7 @@ pub(super) fn run_host_child(
     config_path: &Path,
     permit_path: Option<&Path>,
     client: super::host::Client,
+    restore_only: bool,
 ) -> Result<()> {
     crate::runtime::handle().block_on(async {
         use tokio::signal::unix::{SignalKind, signal};
@@ -764,7 +779,21 @@ pub(super) fn run_host_child(
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
         };
-        let result = serve(config_path, permit_path, Some(signals), Some(client)).await;
+        let result = match member_config::Config::load(config_path, permit_path, true, true) {
+            // systemd 可以自动重启，不能让它以初始化模式补建缺失的身份状态。
+            Ok(cfg) if restore_only && cfg.initialize => {
+                Err(Error::Invalid("HOST_SERVICE_RESTORE_REQUIRED"))
+            }
+            // 由 systemd 在进程退出后清理运行目录；Bee 自己仍拒绝覆盖现有路径。
+            Ok(cfg)
+                if restore_only
+                    && cfg.control_socket.as_deref() != Some(Path::new("/run/bee/member.sock")) =>
+            {
+                Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
+            }
+            Ok(cfg) => serve_loaded(cfg, Some(signals), Some(client)).await,
+            Err(error) => Err(error),
+        };
         finish_resident(result).await
     })
 }
@@ -788,6 +817,14 @@ async fn serve(
 ) -> Result<()> {
     let cfg =
         member_config::Config::load(config_path, permit_path, signals.is_some(), host.is_some())?;
+    serve_loaded(cfg, signals, host).await
+}
+
+async fn serve_loaded(
+    cfg: member_config::Config,
+    signals: Option<Signals>,
+    host: Option<super::host::Client>,
+) -> Result<()> {
     let mut inputs = match cfg.control_socket.as_deref() {
         Some(path) => Inputs::Control(super::control::Server::bind(path)?),
         None => Inputs::Stdin(None),
