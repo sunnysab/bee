@@ -159,7 +159,7 @@ sudo -u bee /usr/local/libexec/bee/mesh-lab discovery /path/network-profile.json
 ```
 
 - 它建立两份文件：`discovery.secret`（该网络的发现密钥记录）和 `discovery.seeds`（只收录 profile 钉住的受信 bootstrap）。输出只给路径和网络，不打印密钥字节。
-- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、来自 `dht_bootstrap` 的 `bootstrap`、`announce: false`、`allow_unverified_announce: false`。
+- 只有在成员配置声明了 `connectivity.dht` 时才接线。`join` 在这种情况下要求两份材料已经存在（`JOIN_DISCOVERY_REQUIRED`），并写出 `secret_file`、`seeds_file`（指向状态目录下的 `discovery.seeds`）、来自 `dht_bootstrap` 的 `bootstrap`、`announce: false`、`allow_unverified_announce: false`。成员启动时只把 `seeds_file` 列出的票据当作 DHT 种子，加载或准入失败不回退到全部成员。
 - `announce` 恒为 false：成员只向 profile 钉住的受信 bootstrap 查询，配置里没有公开 DHT 入口，不访问公开 DHT。
 - `discovery` 入口需要 `connectivity` feature，`join` 的 DHT 接线需要 `connectivity-dht`（它包含 `connectivity`）。缺少对应 feature 时，`discovery` 直接返回 `CONNECTIVITY_FEATURE_DISABLED`；`join` 遇到 `dht_bootstrap` 声明也以同一码拒绝，不会悄悄丢掉私有发现声明。上面带 `connectivity-dht` 的构建同时满足两者。
 - profile 没写 `dht_bootstrap` 时为 `DISCOVERY_PROFILE_REQUIRED`；缺身份为 `DISCOVERY_IDENTITY_REQUIRED`；票据文件缺失或与钉住的公钥不符为 `DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH`；材料已存在为 `DISCOVERY_SECRET_EXISTS`／`DISCOVERY_SEEDS_EXISTS`。

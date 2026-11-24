@@ -96,7 +96,7 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 
 - **STUN**：最多八个不同的 `(socket, server)`；`socket` 是现有 Mesh UDP socket 的索引，`server` 为 literal socket 地址。每 20 秒按该额度从该 socket 请求一次，匹配与过期检查不变；不创建第二个数据 socket。
 - **Mapping**：需要 `connectivity-mapping` feature。必须明确指定实际 IPv4、网关和接口；仅映射本 Node 已绑定的 Mesh UDP socket，不提供任意端口字段，并受 scope、管理端策略、原生映射 Factory 与清理检查约束。配置不代表映射成功。
-- **DHT**：需要 `connectivity-dht` feature。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～4 个 IPv4 literal socket 地址，不解析 DNS。查询地址只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。两个公告开关缺省为 false，实际公告仍受映射、策略和双重 opt-in 限制。
+- **DHT**：需要 `connectivity-dht` feature。`secret_file` 必须是已存在的受保护 MDS1 文件的绝对路径，参与成员必须使用同一网络的发现秘密；入口不会自行创建或替换。`bootstrap` 是 1～4 个 IPv4 literal socket 地址，不解析 DNS。查询地址只与当前已受信任的其它成员配对，不能从 DHT 学到成员权限。两个公告开关缺省为 false，实际公告仍受映射、策略和双重 opt-in 限制。可选 `seeds_file` 给出受保护 MST1 文件的绝对路径：声明后只允许该文件列出的票据（最多 4 张）充当 DHT 种子，未声明时沿用“当前全部受信成员”的旧行为；种子只决定向谁配对地址，不授予成员资格、路径或公告权。
 
 开启所需编译能力：
 
