@@ -74,7 +74,8 @@ const COMMANDS: &[CommandHelp] = &[
     (
         "stats",
         "mesh-lab stats [--json] [--socket <path>]",
-        "Print process-lifetime counters; --json emits one bee.stats.v1 document",
+        "Print process-lifetime counters; --json emits one bee.stats.v1 document; \
+exit 0 ok, 1 local failure, 3 rejected, 4 unknown, 5 without statistics",
     ),
     (
         "guest",
@@ -405,10 +406,12 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // 只认第一个参数：`--socket` 可以出现在命令之前，其它位置一律不参与分派，免得
+    // `identity-create show` 这类子命令的参数被这里提前判成参数错误。
     #[cfg(target_os = "linux")]
     if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "show" | "stats"))
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "show" | "stats" | "--socket"))
     {
         use std::path::{Path, PathBuf};
         // `--json` 紧跟子命令，与顶层只接受 loopback 场景的 `--json` 前缀无关。
@@ -462,6 +465,11 @@ fn main() -> std::process::ExitCode {
                     // 已提交但没拿到结果。
                     mesh_core::Error::Invalid("CONTROL_RESULT_UNKNOWN") => {
                         std::process::ExitCode::from(4)
+                    }
+                    // stdout 仍是完整可解析的 `bee.stats.v1`，只有 `statistics` 部分不可得，
+                    // 因此不能与连接失败或坏响应共用退出码 1。
+                    mesh_core::Error::Invalid("STATS_STATISTICS_UNAVAILABLE") => {
+                        std::process::ExitCode::from(5)
                     }
                     _ => std::process::ExitCode::FAILURE,
                 }

@@ -3,6 +3,10 @@
 //! 两者都只通过本地控制入口查询：`status` 是必需的，`statistics` 只用来取计数快照和 daemon
 //! 自己的单调时钟。输出只用响应里已有的字段，不建 Path、不探测对端、不为缺失值补零，也不写
 //! stderr：失败只返回稳定错误码，由调用方决定退出码和提示。
+//!
+//! `statistics` 不可得不算整条命令失败：`stats` 仍写出 status 部分的完整文档并返回
+//! `STATS_STATISTICS_UNAVAILABLE`，调用方据此以退出码 5 交付。此时 stdout 仍是完整可解析的
+//! `bee.stats.v1`，只有 `statistics` 部分不可得并附 `statistics_error`。
 use mesh_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write, path::Path};
@@ -568,7 +572,8 @@ struct Units {
     frames: &'static str,
     rtt_us: &'static str,
     loss_ppm: &'static str,
-    expires_at_ms: &'static str,
+    /// `paths[].expires_in_ms` 的单位：相对同一响应里 `monotonic_ms` 的毫秒数。
+    expires_in_ms: &'static str,
 }
 
 const UNITS: Units = Units {
@@ -576,7 +581,7 @@ const UNITS: Units = Units {
     frames: "frames",
     rtt_us: "microseconds",
     loss_ppm: "parts_per_million",
-    expires_at_ms: "local_monotonic_milliseconds",
+    expires_in_ms: "milliseconds_relative_to_monotonic_ms",
 };
 
 #[derive(serde::Serialize)]
@@ -616,8 +621,12 @@ struct PathStats<'a> {
 struct MemberStats<'a> {
     node: &'a str,
     active_paths: u64,
-    hop_epoch_installed: bool,
-    validated_tuples: u64,
+    /// 不是本端邻居时字段整体省略：未知不等于没有 hop epoch。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hop_epoch_installed: Option<bool>,
+    /// 同上：没有邻居事实时不写 0。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validated_tuples: Option<u64>,
     route: &'static str,
     observed: &'static str,
 }
@@ -630,6 +639,10 @@ struct StatisticsError {
 
 /// `bee.stats.v1` 的全部字段。声明顺序就是输出顺序，与 `SCHEMA` 一起构成跨版本契约；
 /// 追加不适用时才有的片段用 `skip_serializing_if`，不写空数组或占位值。
+///
+/// `event_time`、`monotonic_ms` 来自 `statistics`，`paths[].expires_in_ms` 却由它和 `status`
+/// 里各路径的 `expires_at_ms` 相减得到。两个时间戳来自两次独立查询，中间隔一次控制往返，因此
+/// 剩余租期只在同一响应内可精确比较，跨查询相减有最多一个往返的偏差。
 #[derive(serde::Serialize)]
 struct Document<'a> {
     schema: &'static str,
@@ -688,8 +701,8 @@ fn member_stats<'a>(view: &'a StatusView, peer: &'a PeerView) -> Option<MemberSt
     Some(MemberStats {
         node: &peer.node,
         active_paths,
-        hop_epoch_installed: neighbor.is_some_and(|neighbor| neighbor.hop_epoch),
-        validated_tuples: neighbor.map_or(0, |neighbor| neighbor.validated_tuples),
+        hop_epoch_installed: neighbor.map(|neighbor| neighbor.hop_epoch),
+        validated_tuples: neighbor.map(|neighbor| neighbor.validated_tuples),
         route: view.route(&peer.node),
         observed: view.observed(&peer.node),
     })

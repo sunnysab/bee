@@ -295,6 +295,17 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(document["schema"], "bee.stats.v1");
     assert_eq!(document["reset_on"], "process_restart");
     assert_eq!(document["scope"], "process_lifetime");
+    // 单位表用相对字段名，值与文档里的 `expires_in_ms` 一致。
+    let units = document["units"].as_object().expect("units object");
+    assert_eq!(units.len(), 5);
+    assert_eq!(
+        document["units"]["expires_in_ms"],
+        "milliseconds_relative_to_monotonic_ms"
+    );
+    assert!(
+        document["units"].get("expires_at_ms").is_none(),
+        "{units:?}"
+    );
     // 时间来自 daemon 的快照，不是本地时钟。
     assert_eq!(document["event_time"].as_u64(), Some(1_700_000_000));
     assert_eq!(document["monotonic_ms"].as_u64(), Some(5_000));
@@ -348,7 +359,14 @@ fn stats_json_is_one_stable_document() {
     ));
     assert_eq!(members[0]["route"], "direct");
     assert!(members[0]["hop_epoch_installed"].as_bool().unwrap());
+    assert_eq!(members[0]["validated_tuples"].as_u64(), Some(1));
     assert_eq!(members[1]["route"], "relay");
+    // 第二个对端不是本端邻居：邻居事实整体省略，不补成 false/0。
+    assert!(
+        members[1].get("hop_epoch_installed").is_none(),
+        "{members:?}"
+    );
+    assert!(members[1].get("validated_tuples").is_none(), "{members:?}");
     assert_eq!(document["scheduler"]["direct_paths"].as_u64(), Some(1));
     assert_eq!(document["scheduler"]["relay_paths"].as_u64(), Some(1));
     let requests = server.join().unwrap();
@@ -489,7 +507,10 @@ fn statistics_unavailable_still_delivers_the_status_part() {
         })),
     ]);
     let output = stats(control.socket(), true);
-    // 退出码由调用方按 STATS_STATISTICS_UNAVAILABLE 决定，这里只验证交付的 JSON 内容。
+    // 退出码 5：stdout 仍是完整可解析的 `bee.stats.v1`，只是 `statistics` 部分不可得。
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("STATS_STATISTICS_UNAVAILABLE"), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(stdout.matches('\n').count(), 1, "{stdout}");
     let document: Value = serde_json::from_str(&stdout).unwrap();
@@ -520,4 +541,26 @@ fn socket_option_may_precede_the_command() {
     // 位置不影响解析：被拒绝仍然是 3，不会退化成参数错误 2。
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     server.join().unwrap();
+}
+
+/// 只有第一个参数是 `show`／`stats`／`--socket` 时才是这两个命令；别的子命令带着同名参数
+/// 仍然走自己的入口，不会被提前判成 `SHOW_STATS_BAD_ARGUMENTS`。
+#[test]
+fn show_and_stats_arguments_do_not_capture_other_subcommands() {
+    for args in [
+        &["identity-create", "show"][..],
+        &["identity-show", "stats"][..],
+        &["member-rejoin", "show"][..],
+        &["fixture", "show", "2"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mesh-lab"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stderr.contains("SHOW_STATS_BAD_ARGUMENTS"), "{args:?}");
+        // 这些入口自己拒绝相对路径，退出码 1 而不是参数错误 2。
+        assert_eq!(output.status.code(), Some(1), "{args:?} {stderr}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
 }
