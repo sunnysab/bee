@@ -448,6 +448,17 @@ fn exposure_proxy(
     })
 }
 
+/// Lowercase transport name for the status view, matching `path_metrics_transport_order`.
+fn transport_name(kind: mesh_core::transport::TransportKind) -> &'static str {
+    use mesh_core::transport::TransportKind;
+    match kind {
+        TransportKind::Udp4 => "udp4",
+        TransportKind::Udp6 => "udp6",
+        TransportKind::Tcp4 => "tcp4",
+        TransportKind::Tcp6 => "tcp6",
+    }
+}
+
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
 /// Read-only view of the signed topology the controller plans from. Nothing is dialed or created.
@@ -499,6 +510,8 @@ fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
         "links": graph.links.iter().map(|link| json!({
             "a": hex(&link.a),
             "b": hex(&link.b),
+            // The signed adjacency's own transport; lowercase keeps the status view stable.
+            "transport": transport_name(link.transport),
         })).collect::<Vec<_>>(),
         "routes": node.routes.iter().map(|(peer, next)| json!({
             "peer": hex(peer),
@@ -1577,6 +1590,19 @@ async fn serve_config(
 mod tests {
     use super::*;
     use mesh_core::membership::TicketClaims;
+    #[test]
+    fn transport_names_are_lowercase_for_every_kind() {
+        use mesh_core::transport::TransportKind;
+        for (kind, name) in [
+            (TransportKind::Udp4, "udp4"),
+            (TransportKind::Udp6, "udp6"),
+            (TransportKind::Tcp4, "tcp4"),
+            (TransportKind::Tcp6, "tcp6"),
+        ] {
+            assert_eq!(transport_name(kind), name);
+        }
+    }
+
     #[test]
     fn statistics_modes_are_explicit_and_feature_gated() {
         assert_eq!(statistics_config(None).unwrap(), ("builtin", None));

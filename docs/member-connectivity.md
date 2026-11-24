@@ -123,10 +123,10 @@ target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"stop"
 
 `status` 的 `diagnostics.bootstrap_observations` 显示有效反射的 bootstrap、socket、本地／外部 tuple 和期限；无 NAT 时的相同 tuple 不显示为额外反射。
 
-`diagnostics.connectivity` 包含 `dht`、`mapping`、`mapping_samples`、`punch`、`punch_announcement_rejections`、`direct_probe_events`、`stun`：
+`status` 顶层的 `connectivity` 与 `diagnostics` 是同级字段，不嵌在 `diagnostics` 内。它包含 `dht`、`mapping`、`mapping_samples`、`punch`、`punch_announcement_rejections`、`direct_probe_events`、`stun`：
 
-- `dht`／`mapping`／`stun` 沿用既有投影：启用与清理状态、受控 Mapping 事实和 STUN 观察。
-- `punch` 是打洞轮次摘要：每个 peer 的 `peer`、`generation`、`transaction`、`candidates`（`address`、`socket`、`generation`、`proved`）、`state`、`reason`、`sent`、`received`、`deadline_ms`。`state` 取 `probing`、`authenticating`、`direct`、`backoff`，`reason` 取 `none`、`no_response`、`authorization_expired`；`direct` 只表示该 peer 当前仍是 active 且存在本地优选下一跳，不代表已建立一次物理直连。`backoff` 同时覆盖轮次到期与成员／permit 失效。这里不输出 Cookie、票据或许可材料。
+- `dht`／`mapping`／`stun` 沿用既有投影：启用与清理状态、受控 Mapping 事实和 STUN 观察。`mapping` 是单个槽位的最近事实，`public_reachability_proven` 恒为 false；未编译 `connectivity-mapping` 时为 `null`，未编译 `connectivity-dht` 时 `dht` 只剩 `enabled` 与 `feature_available`。
+- `punch` 是打洞轮次摘要：每个 peer 的 `peer`、`generation`、`transaction`、`candidates`（`address`、`socket`、`generation`、`proved`）、`state`、`reason`、`sent`、`received`、`deadline_ms`。`state` 取 `probing`、`authenticating`、`direct`、`backoff`，`reason` 取 `none`、`no_response`、`authorization_expired`；`direct` 只表示该 peer 当前仍是 active 且存在本地优选下一跳，不代表已建立一次物理直连。`backoff` 同时覆盖轮次到期与成员／permit 失效。这里不输出 Cookie、票据或许可材料。`peer` 与 `transaction` 按 serde 默认编成字节数组，不是十六进制字符串，不能直接和 `scheduler.paths[].peer` 比较。
 - `mapping_samples` 按本节点每个实际 Mesh UDP socket 汇总：`socket`、`generation`、`local` 相同的 STUN 与 bootstrap 样本才参与同一条目；字段为 `state`、`distinct_target_ips`、`distinct_target_endpoints`，以及每条样本的 `source`（`stun` 或 `bootstrap`）、`observer`、`target`、`external`、`observed_at`、`expires_at`。少于 2 个不同目标 IP 时为 `insufficient_observations`；样本外部 tuple 一致为 `consistent_samples`，随目标变化为 `target_dependent_samples`。缺少第二个获准目标时保持证据不足。
 - `punch_announcement_rejections` 保留最近最多 8 条 `PUNCH_NO_ANNOUNCEMENT` 记录，仅来自已验签且发给本机的协调消息。记录报文引用序列、本地候选目录序列和条数，以及本地节点公告序列，用于判断当时能看到哪份公告；记录不包含报文内容，也不授予额外尝试。
 - `direct_probe_events` 单独保留最近最多 4 条直接探测处理记录，只观察本网络发给本机、来源匹配现有成员 UDP 候选的报文。用消息 ID、阶段、本地 socket 和单调时间对照抓包。`verified: false` 时，节点、消息 ID 和探测相位来自报文，尚未验证；`verified: true` 只表示通过原签名信封检查，不表示已建立邻接或直连。阶段为 `replay` 且没有错误时，表示重复报文被忽略。对直发请求（phase 2），`remote_absent` 表示该次事务还没有登记该成员的远端事务；`id_mismatch` 表示事务 ID 不同；`generation_mismatch` 表示 ID 相同但代次不同。三者仍在验签前返回 `PUNCH_UNSOLICITED`，不保存事务 ID，也不据此判定对端身份。记录不保存报文内容，不增加验签或尝试。
@@ -138,6 +138,50 @@ target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"stop"
 `statistics` 的 `relay_punch_events` 保留最近最多 6 条协调中继处理记录，仅包含消息 ID、单调时间和结果。`waiting_for_announcement` 表示中继未看到足够新的签名公告，`announcement_queued` 表示该公告仍排队发往接收方；`submitted` 表示现有传输接受发送或排队，不代表对端收到；其他值是处理错误码。与抓包用同一消息 ID 核对。记录不保存报文内容，缺少记录不能区分提前拒绝、到期丢弃和历史覆盖。该字段放在较少采集的统计快照中，不增加状态采样、发包、验签或重试。
 
 上述观察都不是可达证明；直连／中继要同时看原路径、next-hop、调度状态与业务结果。映射摘要只是本机观测，不是 NAT 分类结论，也不证明公网可达。
+
+### 单个目标的直连／中继判断
+
+`status` 的 `scheduler.paths` 每项是一个 path 视图，字段为 `path`、`peer`、`epoch`、`next_hop`、`kind`、`label`、`generation`、`socket`、`local`、`remote`、`expires_at_ms`。`peer` 是这条 path 的业务对端，`next_hop` 是本端选定的相邻下一跳，两者不同即经中继。`kind` 是这条 path 使用的运输种类，取 `Udp4`、`Udp6`、`Tcp4`、`Tcp6`；`path_metrics_transport_order` 里的 `udp4`／`udp6`／`tcp4`／`tcp6` 是 `path_metrics[].metrics.transports` 四元数组的顺序，`topology.links[].transport` 也使用这套小写名字，但两者不是同一处字段。
+
+对单个目标，按 `peer` 过滤 `diagnostics.reachable` 与 `scheduler.paths`，有路径时逐条列出，不把多条压成一个结论：
+
+```bash
+set -euo pipefail
+target='<对端 NodeId 的 64 个十六进制字符>'
+target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"status"}' \
+  | jq -r --arg peer "$target" '
+      if .event != "status" then "控制命令未返回 status，不判定连接状态"
+      else
+        ([.diagnostics.reachable[] | select(.peer == $peer) | .active_paths] | add // 0) as $active
+        | [.scheduler.paths[] | select(.peer == $peer)] as $paths
+        | if ($paths | length) == 0 then
+            if $active > 0
+            then "有可用路径（active_paths=\($active)），但未列入前 64 条视图，运输类型未知"
+            else "未就绪" end
+          else
+            $paths[]
+            | "\(.path) kind=\(.kind) "
+              + (if .next_hop == $peer then "直连" else "经中继 next_hop=\(.next_hop)" end)
+          end
+      end'
+```
+
+示例需要 `jq`。`control` 返回的是一条 JSON，管道里只做过滤，不额外发包或刷新期限。`peer` 参数用 `status` 里那种小写十六进制，不要改成大写。非 `status` 响应（例如命令错误）只输出一行提示，不会误判为未就绪。四种形态：
+
+| `scheduler.paths` | `active_paths` | 输出 |
+|---|---|---|
+| 无该 peer 条目 | 0 | `未就绪` |
+| 无该 peer 条目 | 大于 0 | `有可用路径（active_paths=N），但未列入前 64 条视图，运输类型未知` |
+| 有条目 | 任意 | 每行一条 path，带 `kind` 与 `直连`／`经中继 next_hop=…` |
+| 多条 | 任意 | 每行一条，不合并成单一结论 |
+
+- 单条 path 的 `next_hop` 等于 `peer` 表示相邻下一跳就是对端本身；否则那一跳是另一个成员，经中继。两个值都是十六进制 NodeId，与 `scheduler.paths[].peer` 同格式。
+- 输出只说明本端当前持有哪几条可用 path，以及每条各自的下一跳。同一目标同时存在直连与中继 path 时会列出两行，实际选中哪条由 `scheduler.mode`、`scheduler.flows` 的绑定和 `aggregate_queue` 决定，必须用两端抓包和业务回显确认，不能把列表当成业务实际走过的路径。
+- `diagnostics.reachable` 按成员逐个给出 `peer` 与 `active_paths`，不截断。`scheduler.paths` 只列前 64 条，合计见 `scheduler.paths_total`；`scheduler.flows` 只列前 128 条；顶层 `path_metrics` 也只列前 64 条，合计见 `path_metrics_total`。因此 `scheduler.paths` 为空不排除仍有可用路径，以上表第二行为准。
+- `status` 的响应在控制 socket 内受 256 KiB 上限约束：超过时命令以 `CONTROL_RESULT_UNKNOWN` 失败，不会返回被截断的部分 JSON，不要把它当成分页接口反复拉取。
+- `path_metrics[].metrics` 里没有 `next_hop`，下一跳只看 `scheduler.paths`。`via_relay` 由运行时按 installer 的 next／peer 或实际 Forward／Deliver 证据写入，只出现在写下过流量的 path 上；缺少条目既可能是没有 path，也可能只是没有业务流量。
+- `tcp_enqueued_frames`、`tcp_enqueued_bytes` 只表示帧进入发送队列；`connectivity.punch[]` 的 `state=direct` 只表示本端仍保留该 peer 的 HopAuth 优选下一跳，且该数组的 `peer` 是字节数组。两者都不能当作业务直连或中继的确证。
+- `topology.links` 每项为 `a`、`b`、`transport`。`transport` 是这条邻接的运输种类，取小写 `udp4`、`udp6`、`tcp4`、`tcp6`，与 `path_metrics_transport_order`、`statistics.transport_order` 同一套名字；`scheduler.paths[].kind` 是另一处视图，仍用 `Udp4` 等大写形式。只有两端各自声明同一种运输且互相印证的边才进入该列表，同一对成员可以分别因 UDP 与 TCP 各列一条。该字段只描述邻接本身，不表示本端当前选中了这种运输，也不授予路径。未启用成员时有 `topology.enabled=false`，不存在 `links`。
 
 停止或启动失败时，先同步撤销 Discovery 公告和 Mapping 观察，再分别等待各自停止结果；不会因第一项失败跳过另一项。可选后端在 Guest／TCP 传输成功打开后才启动，启用后端本身出错也进入统一清理；后端停止先于 TCP transport 关闭共享原生网络 permit。任一错误使停止失败，不将远端映射删除、后台完成或公网可达写成成功。沿用 SDK 的错误及清理能力，不新增整体硬退出保证。
 
