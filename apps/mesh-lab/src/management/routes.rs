@@ -20,7 +20,8 @@ const NAME_MAX: usize = 15;
 const MAX_ENTRIES: usize = 512;
 /// A wedged netlink request must not hang the runtime loop forever.
 const TIMEOUT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(5);
+// 路由变更逐条等待 ip，减少一批命令中累加的轮询等待。
+const POLL: Duration = Duration::from_millis(1);
 
 /// The complete intended state of one version. Only these two completed sets are ever applied, so
 /// a caller can never ask for "this route plus whatever was there before".
