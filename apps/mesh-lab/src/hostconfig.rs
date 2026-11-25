@@ -173,6 +173,10 @@ fn checked_parent(path: &Path) -> Result<PathBuf> {
 }
 
 /// `O_EXCL` + 0600：只建立一次，不跟随符号链接，文件与目录一起落盘。
+///
+/// 创建成功之后的任何失败都会尽力删掉自己刚建的那个文件：否则一份不完整的文档会留在原地，
+/// 之后每次重试都被 `HOST_CONFIG_EXISTS` 拦住。删除失败只忽略，不改返回的原始错误；打开时
+/// 报“已存在”那一路没有创建过任何文件，因此不进入这段清理。
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = checked_parent(path)?;
     let mut file = OpenOptions::new()
@@ -185,10 +189,16 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
             std::io::ErrorKind::AlreadyExists => Error::Invalid("HOST_CONFIG_EXISTS"),
             _ => Error::from(error),
         })?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    File::open(&parent)?.sync_all()?;
-    Ok(())
+    let written = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        File::open(&parent)?.sync_all()?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// 一个 `--name VALUE` 选项；出现在别的形状里就是参数错误。
