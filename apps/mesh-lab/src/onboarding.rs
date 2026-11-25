@@ -666,6 +666,9 @@ fn member_document(
 /// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份用
 /// `create_new`，更早的备份存在时整个命令拒绝，不会覆盖上一份证据。`state/`、`identity`、
 /// 票据与发现材料都不在这里触碰。
+///
+/// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
+/// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它；只有替换尚未生效时才清理。
 fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
     let parent = path
         .parent()
@@ -683,6 +686,8 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
             ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
             _ => Error::from(error),
         })?;
+    // 替换是否已生效单独记录：它决定失败时能否清理备份，而闭包内部的 `?` 只携带错误。
+    let mut committed = false;
     let replaced = (|| {
         let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
         backup.write_all(&old)?;
@@ -710,13 +715,22 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
         if !renamed {
             let _ = std::fs::remove_file(&temporary);
         }
+        committed = renamed;
         result
     })();
-    if replaced.is_err() {
-        // 不留下一个只为失败运行存在的备份：旧文档仍原样在位。
-        let _ = std::fs::remove_file(&previous);
+    match replaced {
+        // 替换尚未生效：旧文档仍原样在位，不留下一个只为失败运行存在的备份。
+        Err(error) if !committed => {
+            let _ = std::fs::remove_file(&previous);
+            Err(error)
+        }
+        // 替换已生效而后续目录 `fsync` 失败：旧文档已被覆盖，保留备份作为唯一回滚依据。
+        Err(error) => {
+            eprintln!("JOIN_CONFIG_PREVIOUS_KEPT: directory sync failed after replace");
+            Err(error)
+        }
+        Ok(()) => Ok(()),
     }
-    replaced
 }
 
 /// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
