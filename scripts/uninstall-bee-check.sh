@@ -1,6 +1,6 @@
 #!/bin/bash
 # 在临时安装根里验证 scripts/uninstall-bee.sh 的语义，不接触宿主单元、状态或账户。
-# 只用 BEE_UNIT_DIR/BEE_EXEC_DIR/BEE_STATE_DIR/BEE_CONFIG_DIR/BEE_RUN_DIRS/BEE_SYSTEMCTL
+# 只用 BEE_UNIT_DIR/BEE_EXEC_DIR/BEE_BIN_DIR/BEE_STATE_DIR/BEE_CONFIG_DIR/BEE_RUN_DIRS/BEE_SYSTEMCTL
 # 这几个隔离验证接缝把路径指向 mktemp -d 出来的目录，并用替身 systemctl 记录调用。
 # 非 root 时尝试借用户命名空间复现 root 视角；失败则以非零退出。
 set -euo pipefail
@@ -27,12 +27,13 @@ root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 unit_dir=$root/units
 exec_dir=$root/exec
+bin_dir=$root/local-bin
 state_dir=$root/state
 config_dir=$root/config
 run_dirs=$root/run-bee\ $root/run-bee-host
 log=$root/systemctl.log
 
-mkdir -p -- "$unit_dir" "$state_dir/service" "$config_dir" "$root/bin"
+mkdir -p -- "$unit_dir" "$state_dir/service" "$config_dir" "$root/bin" "$bin_dir"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexit 0\n' "$log" > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
 
@@ -59,6 +60,23 @@ make_binary() {
 }
 make_binary
 
+# 安装脚本发布的包装脚本内容固定，卸载只按类型、属主与权限处理它。
+make_wrapper() {
+    printf '#!/bin/sh\nexec /usr/local/libexec/bee/mesh-lab "$@"\n' > "$bin_dir/bee"
+    chmod 0755 -- "$bin_dir/bee"
+}
+make_wrapper
+
+make_previous() {
+    printf 'old\n' > "$exec_dir/mesh-lab.previous"
+    chmod 0755 -- "$exec_dir/mesh-lab.previous"
+    local unit
+    for unit in bee.service bee-host.socket bee-host@.service; do
+        printf '[Unit]\nDescription=old %s\n' "$unit" > "$unit_dir/$unit.previous"
+        chmod 0644 -- "$unit_dir/$unit.previous"
+    done
+}
+
 state_files=(member.sequence .auth service/m6.state service/m6.sequence discovery.secret discovery.seeds)
 snapshot() {
     local f
@@ -72,7 +90,7 @@ before=$(snapshot)
 run_uninstall() {
     local out=$root/out.$1
     shift
-    BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_STATE_DIR=$state_dir \
+    BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_BIN_DIR=$bin_dir BEE_STATE_DIR=$state_dir \
         BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl \
         bash "$uninstall" "$@" >"$out" 2>&1
 }
@@ -80,7 +98,7 @@ run_uninstall() {
 expect_failure() {
     local label=$1 out=$root/out.fail.$RANDOM
     shift
-    if BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_STATE_DIR=$state_dir \
+    if BEE_UNIT_DIR=$unit_dir BEE_EXEC_DIR=$exec_dir BEE_BIN_DIR=$bin_dir BEE_STATE_DIR=$state_dir \
         BEE_CONFIG_DIR=$config_dir BEE_RUN_DIRS=$run_dirs BEE_SYSTEMCTL=$root/bin/systemctl \
         bash "$uninstall" "$@" >"$out" 2>&1; then
         printf '%s\n' '--- 失败片段 ---' >&2
@@ -99,6 +117,7 @@ for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "单元未删除：$unit_dir/$unit"
 done
 [[ ! -e $exec_dir/mesh-lab ]] || fail "mesh-lab 未删除：$exec_dir/mesh-lab"
+[[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
 [[ -f $unit_dir/unrelated.service ]] || fail '无关单元被删除：unrelated.service'
 [[ ! -d $exec_dir ]] || fail "空执行目录未删除：$exec_dir"
 # 2. 状态与配置原样保留
@@ -126,6 +145,7 @@ rm -f -- "$exec_dir/mesh-lab"
 
 # 7. 单元权限不符时拒绝，且文件保留
 make_binary
+make_wrapper
 for unit in bee.service bee-host.socket bee-host@.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
@@ -135,9 +155,64 @@ expect_failure 'bee.service 权限为 0666'
 [[ -f $unit_dir/bee.service ]] || fail '拒绝后单元文件被删除。'
 [[ -f $unit_dir/bee-host.socket ]] || fail '拒绝后提前删除了其他单元。'
 [[ -x $exec_dir/mesh-lab && ! -L $exec_dir/mesh-lab ]] || fail '拒绝后提前删除了 mesh-lab。'
+[[ -x $bin_dir/bee && ! -L $bin_dir/bee ]] || fail '拒绝后提前删除了包装脚本。'
 chmod 0644 -- "$unit_dir/bee.service"
 
-# 8. systemd 不可用时（容器）直接移除单元而不失败
+# 8. 包装脚本类型或权限不符时拒绝，且文件保留
+chmod 0777 -- "$bin_dir/bee"
+expect_failure '包装脚本权限为 0777'
+[[ -f $bin_dir/bee ]] || fail '拒绝后包装脚本被删除。'
+[[ -x $exec_dir/mesh-lab ]] || fail '拒绝包装脚本时提前删除了 mesh-lab。'
+rm -f -- "$bin_dir/bee"
+ln -s -- /etc/passwd "$bin_dir/bee"
+expect_failure '包装脚本是符号链接'
+[[ -L $bin_dir/bee ]] || fail '拒绝后包装脚本的符号链接被删除。'
+rm -f -- "$bin_dir/bee"
+[[ $(snapshot) == "$before" ]] || fail '拒绝包装脚本时改动了持久状态或配置。'
+
+# 9. 升级备份（mesh-lab.previous 与三个单元 .previous）随运行设施一并移除
+make_binary
+make_wrapper
+make_previous
+# 无害的额外文件，验证卸载只删安装脚本写入的文件。
+printf '#!/bin/sh\nexit 0\n' > "$bin_dir/unrelated"
+chmod 0755 -- "$bin_dir/unrelated"
+run_uninstall previous || { cat -- "$root/out.previous" >&2; fail '删除升级备份时卸载返回非零。'; }
+cat -- "$root/out.previous"
+[[ ! -e $exec_dir/mesh-lab.previous ]] || fail "升级备份未删除：$exec_dir/mesh-lab.previous"
+[[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
+for unit in bee.service bee-host.socket bee-host@.service; do
+    [[ ! -e $unit_dir/$unit.previous ]] || fail "升级备份未删除：$unit_dir/$unit.previous"
+done
+[[ ! -e $exec_dir ]] || fail "清空升级备份后执行目录未删除：$exec_dir"
+[[ -f $bin_dir/unrelated ]] || fail '无关文件被删除：unrelated'
+[[ $(snapshot) == "$before" ]] || fail '删除升级备份时改动了持久状态或配置。'
+
+# 10. mesh-lab.previous 权限不符时拒绝，且不删除备份
+make_binary
+make_wrapper
+make_previous
+chmod 0644 -- "$exec_dir/mesh-lab.previous"
+expect_failure 'mesh-lab.previous 权限为 0644'
+[[ -f $exec_dir/mesh-lab.previous ]] || fail '拒绝后备份被删除。'
+[[ -x $exec_dir/mesh-lab ]] || fail '拒绝后 mesh-lab 被删除。'
+chmod 0755 -- "$exec_dir/mesh-lab.previous"
+
+# 11. 单元 .previous 权限不符时拒绝
+chmod 0600 -- "$unit_dir/bee-host.socket.previous"
+expect_failure '单元 bee-host.socket.previous 权限为 0600'
+[[ -f $unit_dir/bee-host.socket.previous ]] || fail '拒绝后单元备份被删除。'
+[[ -x $exec_dir/mesh-lab ]] || fail '拒绝单元备份时删除了 mesh-lab。'
+chmod 0644 -- "$unit_dir/bee-host.socket.previous"
+rm -f -- "$unit_dir"/*.previous "$exec_dir"/mesh-lab.previous
+
+# 12. systemd 不可用时（容器）直接移除单元而不失败
+for unit in bee.service bee-host.socket bee-host@.service; do
+    printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
+    chmod 0644 -- "$unit_dir/$unit"
+done
+make_binary
+make_wrapper
 printf '#!/bin/sh\nprintf "System has not been booted with systemd as init system (PID 1).\\n" >&2\nexit 1\n' \
     > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
@@ -147,9 +222,10 @@ for unit in bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "systemd 不可用时单元未删除：$unit_dir/$unit"
 done
 [[ ! -e $exec_dir/mesh-lab ]] || fail 'systemd 不可用时 mesh-lab 未删除。'
+[[ ! -e $bin_dir/bee ]] || fail 'systemd 不可用时包装脚本未删除。'
 [[ $(snapshot) == "$before" ]] || fail 'systemd 不可用路径改动了持久状态或配置。'
 
-# 9. --remove-account 在持久内容仍存在时拒绝；没有 bee 账户时该分支不适用，跳过并说明。
+# 13. --remove-account 在持久内容仍存在时拒绝；没有 bee 账户时该分支不适用，跳过并说明。
 mkdir -p -- "$root/run-bee"
 if getent passwd bee >/dev/null; then
     before_account=$(getent passwd bee)
@@ -162,20 +238,25 @@ else
 fi
 rmdir -- "$root/run-bee"
 
-# 10. systemctl 其他失败必须报错退出，且不动文件
+# 14. systemctl 其他失败必须报错退出，且不动文件
 for unit in bee.service bee-host.socket bee-host@.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
 make_binary
+make_wrapper
+make_previous
 printf '#!/bin/sh\nprintf "Failed to connect to bus: Permission denied\\n" >&2\nexit 1\n' \
     > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
 expect_failure 'systemctl 非 systemd 未启动的失败'
 for unit in bee.service bee-host.socket bee-host@.service; do
     [[ -f $unit_dir/$unit ]] || fail "systemctl 失败后单元被删除：$unit_dir/$unit"
+    [[ -f $unit_dir/$unit.previous ]] || fail "systemctl 失败后单元备份被删除：$unit_dir/$unit.previous"
 done
 [[ -x $exec_dir/mesh-lab ]] || fail 'systemctl 失败后 mesh-lab 被删除。'
+[[ -x $exec_dir/mesh-lab.previous ]] || fail 'systemctl 失败后 mesh-lab.previous 被删除。'
+[[ -f $bin_dir/bee ]] || fail 'systemctl 失败后包装脚本被删除。'
 [[ $(snapshot) == "$before" ]] || fail 'systemctl 失败时改动了持久状态或配置。'
 
 printf 'PASS_UNINSTALL_KEEPS_STATE\n'

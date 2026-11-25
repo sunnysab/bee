@@ -1,5 +1,6 @@
 #!/bin/bash
-# 只用于删除 Bee 的运行设施：三个 systemd 单元与执行目录里的 mesh-lab。
+# 只用于删除 Bee 的运行设施：三个 systemd 单元、执行目录里的 mesh-lab 与升级备份、
+# /usr/local/bin/bee 包装脚本。
 # 不删除身份、配置或持久状态，也不删除 bee 账户（除非显式 --remove-account）。
 # 不下载任何东西；必须以 root 执行。
 # 与 install-bee.sh 对称：只处理安装脚本会写入的那些文件，别的一律不碰。
@@ -8,9 +9,10 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
 # 下面这些路径变量只用于隔离验证（scripts/uninstall-bee-check.sh），
-# 平时不要设置；install-bee.sh 不读它们。
+# 平时不要设置；install-bee.sh 不读它们。BEE_BIN_DIR 指向安装脚本发布包装脚本的目录。
 unit_dir=${BEE_UNIT_DIR:-/usr/lib/systemd/system}
 exec_dir=${BEE_EXEC_DIR:-/usr/local/libexec/bee}
+bin_dir=${BEE_BIN_DIR:-/usr/local/bin}
 state_dir=${BEE_STATE_DIR:-/var/lib/bee}
 config_dir=${BEE_CONFIG_DIR:-/etc/bee}
 systemctl=${BEE_SYSTEMCTL:-systemctl}
@@ -48,23 +50,32 @@ command -v "$systemctl" >/dev/null || fail "缺少命令：$systemctl"
 
 unit_names=(bee.service bee-host.socket bee-host@.service)
 unit_paths=()
+unit_previous_paths=()
 for unit in "${unit_names[@]}"; do
     unit_paths+=("$unit_dir/$unit")
+    unit_previous_paths+=("$unit_dir/$unit.previous")
 done
 binary=$exec_dir/mesh-lab
+previous_binary=$exec_dir/mesh-lab.previous
+wrapper=$bin_dir/bee
 
 # 只移除安装脚本写入的文件。类型、属主或权限不符时拒绝并报出路径，不做猜测性删除。
-for path in "${unit_paths[@]}"; do
+for path in "${unit_paths[@]}" "${unit_previous_paths[@]}"; do
     [[ -e $path || -L $path ]] || continue
     [[ -f $path && ! -L $path && $(stat -c '%u:%g:%a' -- "$path") == 0:0:644 ]] ||
         fail "拒绝移除（不是 root 所有的 0644 普通文件）：$path"
 done
 if [[ -e $exec_dir || -L $exec_dir ]]; then
     [[ -d $exec_dir && ! -L $exec_dir ]] || fail "拒绝处理（不是普通目录）：$exec_dir"
-    if [[ -e $binary || -L $binary ]]; then
-        [[ -f $binary && ! -L $binary && $(stat -c '%u:%g:%a' -- "$binary") == 0:0:755 ]] ||
-            fail "拒绝移除（不是 root 所有的 0755 普通文件）：$binary"
-    fi
+    for path in "$binary" "$previous_binary"; do
+        [[ -e $path || -L $path ]] || continue
+        [[ -f $path && ! -L $path && $(stat -c '%u:%g:%a' -- "$path") == 0:0:755 ]] ||
+            fail "拒绝移除（不是 root 所有的 0755 普通文件）：$path"
+    done
+fi
+if [[ -e $wrapper || -L $wrapper ]]; then
+    [[ -f $wrapper && ! -L $wrapper && $(stat -c '%u:%g:%a' -- "$wrapper") == 0:0:755 ]] ||
+        fail "拒绝移除（不是 root 所有的 0755 普通文件）：$wrapper"
 fi
 
 no_systemd=0
@@ -94,16 +105,12 @@ systemctl_call disable --now bee.service
 systemctl_call disable --now bee-host.socket
 
 removed=()
-for path in "${unit_paths[@]}"; do
+for path in "${unit_paths[@]}" "${unit_previous_paths[@]}" "$binary" "$previous_binary" "$wrapper"; do
     if [[ -e $path || -L $path ]]; then
         rm -f -- "$path"
         removed+=("$path")
     fi
 done
-if [[ -e $binary ]]; then
-    rm -f -- "$binary"
-    removed+=("$binary")
-fi
 if [[ -d $exec_dir && ! -L $exec_dir ]]; then
     if rmdir -- "$exec_dir" 2>/dev/null; then
         removed+=("$exec_dir")
@@ -157,7 +164,7 @@ if (( ${#removed[@]} )); then
     printf '已移除：\n'
     printf '  %s\n' "${removed[@]}"
 else
-    printf '没有需要移除的单元或二进制（此前已卸载）。\n'
+    printf '没有需要移除的单元、二进制或包装脚本（此前已卸载）。\n'
 fi
 printf '保留的持久状态：%s（身份、member.sequence、.auth、service/m6.state、service/m6.sequence、discovery.secret、discovery.seeds、.first-start）\n' "$state_dir"
 printf '保留的配置：%s（host.json、member.json 等全部文件）\n' "$config_dir"
