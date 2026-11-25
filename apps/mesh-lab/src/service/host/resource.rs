@@ -3,9 +3,10 @@
 //! The parent keeps one device and no second descriptor: [`Resource::create`] subscribes to
 //! rtnetlink link notifications *before* the interface exists, creates one exclusive
 //! non-persistent TUN through [`crate::tun::create_exclusive`], then records the namespace
-//! identity and the real ifindex. The only `File` goes back to the caller, which passes it to the
-//! unprivileged child over `SCM_RIGHTS` and drops its own copy; this module never holds a TUN
-//! descriptor, so it cannot read or write the data path and cannot keep the device alive.
+//! identity, the real ifindex and the read-side frame format the administrator approved. The only
+//! `File` goes back to the caller, which passes it to the unprivileged child over `SCM_RIGHTS` and
+//! drops its own copy; this module never holds a TUN descriptor, so it cannot read or write the
+//! data path and cannot keep the device alive.
 //!
 //! Address/route bookkeeping (version, desired set, delta, confirmation) stays in
 //! [`crate::management::routes`]; this module only answers "may this exact argv be executed
@@ -41,6 +42,9 @@ use std::{
 /// `IFNAMSIZ` including the NUL. A local value instead of a `libc` constant: this is a number,
 /// not a layout, and the repo already keeps ABI values like this local.
 const IF_NAME_MAX: usize = 16;
+/// `sizeof(struct virtio_net_hdr)`. Only declared to the child when the administrator approved
+/// `tun_gso`; without it the device carries plain IP packets, which is reported as zero.
+const VNET_HDR: u32 = 10;
 /// `RTMGRP_LINK` from `uapi/linux/rtnetlink.h`: only link add/remove notifications.
 const RTMGRP_LINK: u32 = 0x1;
 /// Netlink message types this module must recognise. Anything else is an anomaly.
@@ -66,6 +70,8 @@ const IP: &str = "/usr/bin/ip";
 pub(crate) struct Resource {
     name: String,
     index: u32,
+    /// Read-side frame format of the created device, declared verbatim in the handover.
+    vnet_hdr: u32,
     /// `(st_dev, st_ino)` of `/proc/self/ns/net` at creation time.
     netns: (u64, u64),
     /// `RTMGRP_LINK` subscription opened before the interface, never re-created.
@@ -131,7 +137,10 @@ impl Resource {
         // The namespace recorded below must be the one the device was created in, so a change
         // around the creation is refused rather than attributed to the wrong namespace.
         let before = netns()?;
-        let file = crate::tun::create_exclusive(&name)?;
+        // The device is created with exactly the format the handover declares below, so the child
+        // can check the descriptor against that one value instead of guessing.
+        let vnet_hdr = created_vnet_hdr(config.tun_gso);
+        let file = crate::tun::create_exclusive(&name, config.tun_gso)?;
         let namespace = netns()?;
         if before != namespace {
             return Err(Error::Invalid("HOST_NETNS_CHANGED"));
@@ -143,6 +152,7 @@ impl Resource {
         let resource = Self {
             name,
             index,
+            vnet_hdr,
             netns: namespace,
             watcher,
             pin,
@@ -164,6 +174,13 @@ impl Resource {
     /// The real ifindex of the recorded device, valid even when no descriptor is held.
     pub(crate) fn index(&self) -> u32 {
         self.index
+    }
+
+    /// The read-side frame format of the recorded device: 0 for a plain IP device, 10 when the
+    /// device was created with `virtio_net_hdr`. A constant of the created device, so it is
+    /// reported without any further kernel call.
+    pub(crate) fn vnet_hdr(&self) -> u32 {
+        self.vnet_hdr
     }
 
     /// Namespace, name and ifindex are still the recorded ones and the watcher saw no anomaly.
@@ -540,6 +557,12 @@ fn native_u16(bytes: &[u8]) -> u16 {
 
 fn native_u32(bytes: &[u8]) -> u32 {
     u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// The read-side header length that goes with the creation flag. One function, so the value
+/// declared to the child and the device the kernel created can never disagree.
+fn created_vnet_hdr(gso: bool) -> u32 {
+    if gso { VNET_HDR } else { 0 }
 }
 
 fn netns() -> Result<(u64, u64)> {
@@ -1540,6 +1563,15 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn the_declared_frame_format_follows_the_policy() {
+        // Off stays a plain IP device, which is what the child has always received.
+        assert_eq!(created_vnet_hdr(false), 0);
+        // On declares exactly sizeof(struct virtio_net_hdr), the only value the child decodes.
+        assert_eq!(created_vnet_hdr(true), VNET_HDR);
+        assert_eq!(VNET_HDR, 10);
     }
 
     #[test]

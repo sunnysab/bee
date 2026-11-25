@@ -9,7 +9,7 @@
 //! | child -> parent | fields |
 //! | --- | --- |
 //! | `preflight_ready` | `deadline_ns` |
-//! | `tun_received` | `name`, `index`, `deadline_ns` |
+//! | `tun_received` | `name`, `index`, `vnet_hdr`, `deadline_ns` |
 //! | `apply` | `version`, `addresses`, `routes`, `endpoints`, `deadline_ns` |
 //! | `fence` | `deadline_ns` |
 //! | `stopping` | `deadline_ns` |
@@ -18,12 +18,15 @@
 //!
 //! | parent -> child | fields | descriptor |
 //! | --- | --- | --- |
-//! | `tun` | `name`, `index` | the one TUN `File` |
-//! | `ready` | `name`, `index` | none |
+//! | `tun` | `name`, `index`, `vnet_hdr` | the one TUN `File` |
+//! | `ready` | `name`, `index`, `vnet_hdr` | none |
 //! | `applied` | `version`, `matched` | none |
 //! | `fenced` | - | none |
 //! | `stopped` | - | none |
 //! | `error` | - | none |
+//!
+//! `vnet_hdr` is the read-side frame format the parent created: 0 for plain IP packets, 10 for
+//! packets prefixed by `struct virtio_net_hdr`. Both ends repeat it and require it to be equal.
 //!
 //! `deadline_ns` is CLOCK_MONOTONIC nanoseconds. The parent never grants a fresh budget: it
 //! dispatches with `min(child deadline, receive time + 5 s)` and refuses an already expired one.
@@ -63,6 +66,9 @@ const IDLE: Duration = Duration::from_millis(100);
 const CONFLICT_POLL: Duration = Duration::from_millis(1_000);
 /// One view never needs more addresses, routes or endpoints.
 const MAX_ENTRIES: usize = 512;
+/// `sizeof(struct virtio_net_hdr)`: the only non-zero read-side format the child decodes. It is
+/// declared in both directions so the child never has to guess what the parent created.
+const VNET_HDR: u32 = 10;
 /// Abnormal cleanup only; normal stop waits for the original runtime's actual shutdown.
 const SIGNAL_GRACE: Duration = Duration::from_secs(5);
 // 与 bee.service 的停机上限一致；由同一服务管理器分别发出信号时允许成员先完成收尾。
@@ -296,9 +302,10 @@ fn supervise(
     }
     let name = resource.interface().to_owned();
     let index = resource.index();
+    let vnet_hdr = resource.vnet_hdr();
     let mut routes = Routes::host(resource);
     channel.send(
-        &json!({"op":"tun","name":&name,"index":index}),
+        &json!({"op":"tun","name":&name,"index":index,"vnet_hdr":vnet_hdr}),
         Some(file.as_raw_fd()),
         handshake,
     )?;
@@ -309,14 +316,15 @@ fn supervise(
         Frame::TunReceived {
             name: received,
             index: received_index,
-        } if received == name && received_index == index => {}
+            vnet_hdr: received_vnet_hdr,
+        } if received == name && received_index == index && received_vnet_hdr == vnet_hdr => {}
         _ => return refuse(channel, Error::Invalid("HOST_TUN_HANDSHAKE"), handshake),
     }
     // The acknowledgement proves the child validated the exact device, so the parent drops its
     // only copy and keeps just the recorded identity.
     drop(file);
     channel.send(
-        &json!({"op":"ready","name":&name,"index":index}),
+        &json!({"op":"ready","name":&name,"index":index,"vnet_hdr":vnet_hdr}),
         None,
         handshake,
     )?;
@@ -806,9 +814,20 @@ enum Request {
 }
 
 enum Reply {
-    Tun { name: String, index: u32 },
-    Ready { name: String, index: u32 },
-    Applied { version: u64, matched: bool },
+    Tun {
+        name: String,
+        index: u32,
+        vnet_hdr: u32,
+    },
+    Ready {
+        name: String,
+        index: u32,
+        vnet_hdr: u32,
+    },
+    Applied {
+        version: u64,
+        matched: bool,
+    },
     Fenced,
     Stopped,
     Error,
@@ -823,17 +842,19 @@ impl Reply {
             .ok_or_else(malformed)?;
         match op {
             "tun" => {
-                exact(map, &["op", "name", "index"])?;
+                exact(map, &["op", "name", "index", "vnet_hdr"])?;
                 Ok(Reply::Tun {
                     name: text(map, "name")?.to_owned(),
                     index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
+                    vnet_hdr: declared_vnet_hdr(map)?,
                 })
             }
             "ready" => {
-                exact(map, &["op", "name", "index"])?;
+                exact(map, &["op", "name", "index", "vnet_hdr"])?;
                 Ok(Reply::Ready {
                     name: text(map, "name")?.to_owned(),
                     index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
+                    vnet_hdr: declared_vnet_hdr(map)?,
                 })
             }
             "applied" => {
@@ -1064,6 +1085,9 @@ impl Client {
     }
 }
 
+/// A confirmation only counts when it names this exact request. The read-side frame format needs
+/// no check here: `applied` and `fenced` carry no format field, and the two handover replies were
+/// already compared with the declared value in [`handshake`].
 fn check_reply(request: &Request, reply: &Reply) -> Result<()> {
     match (request, reply) {
         (Request::Apply(view), Reply::Applied { version, matched })
@@ -1103,7 +1127,8 @@ fn exchange(
     Ok((channel, Reply::parse(&reply)?))
 }
 
-/// Preflight, device handover and acknowledgement inside one shared 5 s window.
+/// Preflight, device handover and acknowledgement inside one shared 5 s window. The read-side
+/// frame format makes a round trip in both directions and must agree with the descriptor.
 fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
     let deadline = Instant::now() + TIMEOUT;
     let ns = monotonic_ns()?.checked_add(TIMEOUT_NS).ok_or_else(clock)?;
@@ -1113,14 +1138,29 @@ fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
         deadline,
     )?;
     let (reply, fd) = channel.recv(deadline)?;
-    let Reply::Tun { name, index } = Reply::parse(&reply)? else {
+    let Reply::Tun {
+        name,
+        index,
+        vnet_hdr,
+    } = Reply::parse(&reply)?
+    else {
         return Err(Error::Invalid("HOST_HELPER_PROTOCOL"));
     };
     let fd = fd.ok_or(Error::Invalid("HOST_TUN_HANDOFF_MISSING"))?;
-    // The exact descriptor is re-verified: TUN flags, name, ifindex, O_NONBLOCK and close-on-exec.
-    let tun = Tun::from_host_file(File::from(fd), &name, index)?;
+    // The decoder already refused every value but the two declared formats, so this is the whole
+    // translation from the wire value to the descriptor's expected layout.
+    let gso = vnet_hdr == VNET_HDR;
+    // The exact descriptor is re-verified: TUN flags, name, ifindex, O_NONBLOCK and close-on-exec,
+    // plus the declared read-side format.
+    let tun = Tun::from_host_file(File::from(fd), &name, index, gso)?;
     channel.send(
-        &json!({"op":"tun_received","name":name,"index":index,"deadline_ns":ns}),
+        &json!({
+            "op":"tun_received",
+            "name":name,
+            "index":index,
+            "vnet_hdr":vnet_hdr,
+            "deadline_ns":ns,
+        }),
         None,
         deadline,
     )?;
@@ -1130,7 +1170,8 @@ fn handshake(channel: &mut ipc::Channel) -> Result<Tun> {
         Reply::Ready {
             name: ready,
             index: ready_index,
-        } if ready == name && ready_index == index => Ok(tun),
+            vnet_hdr: ready_vnet_hdr,
+        } if ready == name && ready_index == index && ready_vnet_hdr == vnet_hdr => Ok(tun),
         _ => Err(Error::Invalid("HOST_HELPER_PROTOCOL")),
     }
 }
@@ -1145,6 +1186,8 @@ enum Frame {
     TunReceived {
         name: String,
         index: u32,
+        /// The read-side format the child actually validated on the handed-over descriptor.
+        vnet_hdr: u32,
     },
     Apply {
         desired: Desired,
@@ -1171,10 +1214,11 @@ impl Frame {
                 Frame::Preflight
             }
             "tun_received" => {
-                exact(map, &["op", "name", "index", "deadline_ns"])?;
+                exact(map, &["op", "name", "index", "vnet_hdr", "deadline_ns"])?;
                 Frame::TunReceived {
                     name: text(map, "name")?.to_owned(),
                     index: u32::try_from(number(map, "index")?).map_err(|_| malformed())?,
+                    vnet_hdr: declared_vnet_hdr(map)?,
                 }
             }
             "apply" => {
@@ -1231,6 +1275,16 @@ fn number(map: &Map<String, Value>, key: &str) -> Result<u64> {
 
 fn text<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     map.get(key).and_then(Value::as_str).ok_or_else(malformed)
+}
+
+/// The declared read-side frame format. Only a plain device and a `virtio_net_hdr` device exist,
+/// so every other number is a malformed frame instead of a layout the receiver would guess at.
+fn declared_vnet_hdr(map: &Map<String, Value>) -> Result<u32> {
+    match u32::try_from(number(map, "vnet_hdr")?).map_err(|_| malformed())? {
+        0 => Ok(0),
+        VNET_HDR => Ok(VNET_HDR),
+        _ => Err(malformed()),
+    }
 }
 
 /// Bounded, typed and duplicate-free. A repeated member is a malformed frame, not a shorter set.
@@ -1305,15 +1359,78 @@ mod tests {
     fn frames_accept_exactly_the_five_child_operations() {
         let frame = json!({"op":"preflight_ready","deadline_ns":live()});
         assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Preflight));
-        let frame = json!({"op":"tun_received","name":"bee0","index":4,"deadline_ns":live()});
+        let frame =
+            json!({"op":"tun_received","name":"bee0","index":4,"vnet_hdr":0,"deadline_ns":live()});
         assert!(matches!(
             Frame::parse(&frame).unwrap().0,
-            Frame::TunReceived { index: 4, .. }
+            Frame::TunReceived {
+                index: 4,
+                vnet_hdr: 0,
+                ..
+            }
+        ));
+        let frame =
+            json!({"op":"tun_received","name":"bee0","index":4,"vnet_hdr":10,"deadline_ns":live()});
+        assert!(matches!(
+            Frame::parse(&frame).unwrap().0,
+            Frame::TunReceived {
+                index: 4,
+                vnet_hdr: 10,
+                ..
+            }
         ));
         let frame = json!({"op":"fence","deadline_ns":live()});
         assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Fence));
         let frame = json!({"op":"stopping","deadline_ns":live()});
         assert!(matches!(Frame::parse(&frame).unwrap().0, Frame::Stopping));
+    }
+
+    #[test]
+    fn only_the_two_declared_frame_formats_cross_the_channel() {
+        // Both directions declare the same two values: a plain device and virtio_net_hdr.
+        for value in [0, 10] {
+            let frame = json!({
+                "op":"tun_received","name":"bee0","index":4,
+                "vnet_hdr":value,"deadline_ns":live(),
+            });
+            assert!(Frame::parse(&frame).is_ok(), "{value}");
+            for op in ["tun", "ready"] {
+                let reply = json!({"op":op,"name":"bee0","index":4,"vnet_hdr":value});
+                assert!(Reply::parse(&reply).is_ok(), "{op} {value}");
+            }
+        }
+        // A missing, mistyped or undeclared format is refused instead of being guessed at.
+        for value in [
+            json!(-1),
+            json!(1),
+            json!(4),
+            json!(12),
+            json!(20),
+            json!("10"),
+            json!(null),
+        ] {
+            let frame = json!({
+                "op":"tun_received","name":"bee0","index":4,
+                "vnet_hdr":value,"deadline_ns":live(),
+            });
+            assert!(matches!(
+                Frame::parse(&frame),
+                Err(Error::Invalid("HOST_FRAME_MALFORMED"))
+            ));
+            for op in ["tun", "ready"] {
+                let reply = json!({"op":op,"name":"bee0","index":4,"vnet_hdr":value});
+                assert!(matches!(
+                    Reply::parse(&reply),
+                    Err(Error::Invalid("HOST_FRAME_MALFORMED"))
+                ));
+            }
+        }
+        // The field is mandatory in both directions, never a default.
+        let absent = json!({"op":"tun_received","name":"bee0","index":4,"deadline_ns":live()});
+        assert!(Frame::parse(&absent).is_err());
+        for op in ["tun", "ready"] {
+            assert!(Reply::parse(&json!({"op":op,"name":"bee0","index":4})).is_err());
+        }
     }
 
     #[test]
@@ -1326,6 +1443,8 @@ mod tests {
             json!({"op":"preflight_ready"}),
             json!({"op":"fence","deadline_ns":live(),"name":"bee0"}),
             json!({"op":"stopping","deadline_ns":live(),"signal":9}),
+            // The frame format belongs to the handover, not to a later request.
+            json!({"op":"fence","deadline_ns":live(),"vnet_hdr":10}),
             json!({"deadline_ns":live()}),
             json!([]),
             json!("preflight_ready"),

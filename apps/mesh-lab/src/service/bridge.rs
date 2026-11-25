@@ -602,9 +602,16 @@ impl Bridge {
                 break;
             }
             let Some(packet) = self.tun.read_packet()? else {
-                drained = true;
+                // A refused device frame also reports `Ok(None)`, and it must not pass for an empty
+                // queue: only a read that consumed nothing at all releases the quarantined
+                // addresses. Both flags are taken after the read, so they describe exactly this
+                // call, and a refused frame is still counted as a drop.
+                self.stats.dropped += self.tun.take_rejected();
+                drained = !self.tun.take_progress();
                 break;
             };
+            // A call that both refused frames and handed out a packet still reports the refusals.
+            self.stats.dropped += self.tun.take_rejected();
             self.stats.reads += 1;
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,

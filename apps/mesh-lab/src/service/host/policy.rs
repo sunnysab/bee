@@ -180,8 +180,8 @@ fn v6_mask(length: u8) -> u128 {
     u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0)
 }
 
-/// The administrator document. Every field is required and unknown or repeated fields are
-/// refused, so a mislabelled or extended file can never fall back to a default.
+/// The administrator document. Every field is required except `tun_gso`, and unknown or repeated
+/// fields are refused, so a mislabelled or extended file can never fall back to a default.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -190,6 +190,9 @@ struct Raw {
     runtime_gid: u32,
     tun_name: String,
     allowed_prefixes: Vec<String>,
+    /// Read-side TCP segmentation offload for this instance's device; absent means off.
+    #[serde(default)]
+    tun_gso: bool,
 }
 
 /// One parsed `HOST_CONFIG`.
@@ -199,6 +202,8 @@ pub(super) struct Config {
     pub(super) runtime_gid: u32,
     pub(super) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
+    /// Whether the created device may read `virtio_net_hdr` prefixed packets.
+    pub(super) tun_gso: bool,
 }
 
 impl Config {
@@ -231,6 +236,7 @@ impl Config {
             runtime_gid: runtime_id(raw.runtime_gid, HOST_RUNTIME_GID)?,
             tun_name: tun_name(&raw.tun_name)?,
             allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
+            tun_gso: raw.tun_gso,
         })
     }
 
@@ -566,6 +572,83 @@ mod tests {
         let full = vec![b' '; MAX_BYTES];
         assert_eq!(code(Config::parse(&oversize)), HOST_CONFIG_SIZE);
         assert_eq!(code(Config::parse(&full)), HOST_CONFIG_JSON);
+    }
+
+    /// The standard document with one raw `tun_gso` fragment spliced in, so a type error or a
+    /// repeated key is the only thing the parse can observe.
+    fn with_gso(fragment: &str) -> Vec<u8> {
+        String::from_utf8(standard())
+            .unwrap()
+            .replacen('{', &format!("{{\"tun_gso\":{fragment},"), 1)
+            .into_bytes()
+    }
+
+    #[test]
+    fn gso_is_optional_and_defaults_to_off() {
+        assert!(
+            !Config::parse(&standard())
+                .expect("the document parses")
+                .tun_gso
+        );
+        assert!(
+            Config::parse(&with_gso("true"))
+                .expect("an explicit true")
+                .tun_gso
+        );
+        assert!(
+            !Config::parse(&with_gso("false"))
+                .expect("an explicit false")
+                .tun_gso
+        );
+        // Only a JSON boolean is accepted; nothing is coerced from a string or a number.
+        for invalid in ["\"true\"", "1", "0", "null", "[]", "{}"] {
+            assert_eq!(
+                code(Config::parse(&with_gso(invalid))),
+                HOST_CONFIG_JSON,
+                "{invalid}"
+            );
+        }
+        // The optional field does not relax the document: a repeated key is still refused instead
+        // of being resolved by "last wins".
+        assert_eq!(
+            code(Config::parse(&with_gso("true,\"tun_gso\":false"))),
+            HOST_CONFIG_JSON
+        );
+        // Nor does it change any other check or widen the accepted view. The neighbours below are
+        // the same refusals with the flag absent, off and on.
+        for fragment in ["false", "true"] {
+            let text = String::from_utf8(with_gso(fragment)).unwrap();
+            let broken = text.replace("\"fd00::/8\"", "\"fe80::/10\"");
+            assert_eq!(
+                code(Config::parse(broken.as_bytes())),
+                HOST_PREFIX_SCOPE,
+                "{fragment}"
+            );
+            let unknown = text.replacen('{', "{\"business_pid\":1,", 1);
+            assert_eq!(
+                code(Config::parse(unknown.as_bytes())),
+                HOST_CONFIG_JSON,
+                "{fragment}"
+            );
+            let root = text.replace("\"runtime_uid\":1000", "\"runtime_uid\":0");
+            assert_eq!(
+                code(Config::parse(root.as_bytes())),
+                HOST_RUNTIME_UID,
+                "{fragment}"
+            );
+            let config = Config::parse(text.as_bytes()).expect("an accepted document");
+            assert_eq!(config.allowed_prefixes.len(), 2);
+            let empty = BTreeSet::new();
+            assert!(
+                config
+                    .check_addresses(&set(&["10.64.3.4", "fd00::abcd"]), &empty, &empty)
+                    .is_ok()
+            );
+            assert_eq!(
+                rejection(config.check_addresses(&set(&["8.8.8.8"]), &empty, &empty)),
+                HOST_VIEW_OUTSIDE
+            );
+        }
     }
 
     #[test]
