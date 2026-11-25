@@ -9,7 +9,11 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
 fail() {
-    printf '安装 Bee：%s\n' "$*" >&2
+    # 部分错误信息会带多行的现场描述，逐行加前缀，保持原有单行格式不变。
+    local line
+    while IFS= read -r line; do
+        printf '安装 Bee：%s\n' "$line" >&2
+    done <<< "$*"
     exit 1
 }
 
@@ -59,6 +63,10 @@ published=
 wrapper_tmp=
 uid=
 gid=
+# 替换阶段是可逐个目标发布的，中途失败会停在混合状态；这两个变量只为让错误信息
+# 能说清换到哪一步、以及 daemon-reload 处于哪一态。
+replaced=()
+reload_state=untried
 cleanup() {
     # 任何退出路径都不留暂存文件；已发布的目标文件不受影响。
     if [[ -n $published ]]; then rm -f -- "$published"; fi
@@ -272,6 +280,30 @@ elif ! printf '%s' "$wrapper_content" | cmp -s - "$wrapper"; then
     wrapper_pending=1
 fi
 
+# 替换阶段不是一次原子的：每个目标单独发布，中途失败会停在混合状态。
+# 这里把已替换的清单、旧文件位置和 daemon-reload 状态拼成一段，附在 fail 信息后面。
+partial_state() {
+    # 非升级安装没有旧文件与 reload 流程；静默返回，保持原来的错误文案不变。
+    if (( ! upgrade )); then
+        return 0
+    fi
+    local list
+    if (( ${#replaced[@]} )); then
+        list=$(printf '%s、' "${replaced[@]}")
+        list=${list%、}
+    else
+        list='尚未替换任何文件'
+    fi
+    printf '\n已替换：%s' "$list"
+    printf '\n旧文件位置：%s 与 %s 下对应单元的 .previous' "$previous_binary" "$unit_dir"
+    case $reload_state in
+        done) printf '\nsystemctl daemon-reload：已尝试并成功' ;;
+        failed) printf '\nsystemctl daemon-reload：已尝试并失败' ;;
+        *) printf '\nsystemctl daemon-reload：尚未尝试' ;;
+    esac
+    printf '\n请按上述状态手工完成后续步骤或回滚。'
+}
+
 install_file() {
     local src=$1 dest=$2 mode=$3
     # 目标不存在（返回 1）或类型、属主、权限不合规时在这里再确认一次。
@@ -290,14 +322,17 @@ install_file() {
         # 目标是已存在文件，ln -T 不能覆盖它。先在同一目录硬链接出临时名，
         # 再用 mv -T（rename(2)）原子替换目标：同一文件系统内 rename 不会留下半截文件，
         # 失败时目标仍是旧内容。不能先删除目标，否则失败就没有可回滚的旧文件。
-        published=$dest.upgrade.$$
-        [[ ! -e $published && ! -L $published ]] ||
-            fail "暂存替换名已存在，请人工清理：$published"
-        ln -T -- "$staged" "$published" || fail "未能暂存替换文件：$dest"
-        mv -T -- "$published" "$dest" || fail "未能原子替换文件：$dest"
+        # 冲突名先确认空闲再交给 trap：否则 trap 会把别人留下的同名文件删掉。
+        local conflict=$dest.upgrade.$$
+        [[ ! -e $conflict && ! -L $conflict ]] ||
+            fail "暂存替换名已存在，请人工清理：$conflict$(partial_state)"
+        published=$conflict
+        ln -T -- "$staged" "$published" || fail "未能暂存替换文件：$dest$(partial_state)"
+        mv -T -- "$published" "$dest" || fail "未能原子替换文件：$dest$(partial_state)"
         published=
+        replaced+=("$dest")
     else
-        ln -T -- "$staged" "$dest" || fail "未能发布文件：$dest"
+        ln -T -- "$staged" "$dest" || fail "未能发布文件：$dest$(partial_state)"
     fi
     rm -f -- "$staged"
     staged=
@@ -315,7 +350,7 @@ backup_file() {
     fi
     staged=$(mktemp -- "$dest.backup.XXXXXX")
     install -o 0 -g 0 -m "0$mode" -- "$src" "$staged"
-    ln -T -- "$staged" "$dest" || fail "未能创建升级备份（可能已存在更早的备份）：$dest"
+    ln -T -- "$staged" "$dest" || fail "未能创建升级备份（可能已存在更早的备份）：$dest$(partial_state)"
     rm -f -- "$staged"
     staged=
 }
@@ -362,8 +397,10 @@ if (( upgrade )); then
     # 单元已换，先重新加载；systemd 不可用时明确报错，不假装成功。
     reload_detail=
     if ! reload_detail=$(systemctl daemon-reload 2>&1); then
-        fail "单元与二进制已替换，但 systemctl daemon-reload 失败：${reload_detail:-无输出}。请在 systemd 可用后手工执行 systemctl daemon-reload；回滚文件在 $previous_binary 与对应单元的 .previous。"
+        reload_state=failed
+        fail "单元与二进制已替换，但 systemctl daemon-reload 失败：${reload_detail:-无输出}。$(partial_state)"
     fi
+    reload_state=done
 
     version_first_line() {
         local out rc=0
