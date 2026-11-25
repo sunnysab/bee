@@ -49,6 +49,46 @@
 - 普通、native 与 host 入口的 `initialize=false` 除了成员序号日志与授权 floor，还要求 Service 目录及其 `m6.sequence`、`m6.state` 已存在。目录安全与成对存在性由同一个只读检查完成，检查在成员日志与授权 floor 都已打开并校验、但尚未过期/重写授权 floor 和预留成员序号时调用，因此成员状态齐全而 Service 目录或成对文件缺失均返回 `SERVICE_STATE_REQUIRED`，`member.sequence` 与 `.auth` 字节不变。先拒绝的仍是既有的成员状态错误：缺 `member.sequence` 为 `SEQUENCE_JOURNAL_REQUIRED`，缺 `.auth` 为 `AUTHORIZATION_STORE_REQUIRED`，受管日志与绑定不匹配为 `MANAGEMENT_BINDING_REQUIRED` 或 `MEMBER_MODE_CONFLICT`。该检查只判定必需文件是否缺失，不读取文件内容，不验证长度、校验和、generation 或新鲜度，也不构成整套状态的恢复原子性；缺失以外的 I/O 错误照常上报。`initialize=true` 与 SDK 公共成员绑定不执行它，所以 SDK 调用方不会被强制要求 Service 存储。
 - 历史管理模式判据只覆盖仍保有 MSQ2 的成员；旧 MSQ1 缺绑定默认拒绝，由操作方核实旧模式。整套状态回滚无法仅靠这些文件判新鲜，恢复前必须核对 manifest、治理与撤销事实，启动后确认 `config_status` 可用，不能只看 `ready`。
 
+### 4.1 首启失败后重建状态目录
+
+首次启动靠 `state/` 里的 `service/.first-start` 标记区分初始化与恢复，标记用 `create_new` 建立。如果 `/var/lib/bee/state` 整个目录被删除，父目录不存在，标记建不出来，服务入口返回 `HOST_SERVICE_RESTORE_REQUIRED`，也不会替操作方创建该目录。恢复方式是保留或重建 `state` 目录本身（`bee:bee 0700`）后再启动：
+
+```bash
+sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo systemctl start bee.service
+```
+
+### 4.2 首启半途失败后的续跑
+
+首启已经在 `state/` 里写了 `member.sequence`、`.auth`、`service/*` 之后才失败时，下一次启动会因为成对事实文件不完整而拒绝，报 `SERVICE_STATE_PAIR_MISMATCH`。续跑的前提是确认没有残留进程，然后删掉 `state/` 的内容、重建空目录再启动：
+
+```bash
+sudo systemctl stop bee.service 'bee-host@*'
+pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
+sudo rm -rf /var/lib/bee/state
+sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo systemctl start bee.service
+```
+
+不要用 `initialize` 开关绕过这些检查：是否初始化只由 `service/.first-start` 决定，`initialize` 改不了它。这两条处理只适用于首启没有建立出完整状态的情形；成员一旦正常 `ready` 过，删除 `state/` 就是丢失序号与授权 floor，要按第 8 节处理。部署路径中的对应步骤见[部署到一台 Linux 主机](deployment.md#61-首启失败后的重试)。
+
+### 4.3 地址变更
+
+改监听地址或固定 bootstrap 只走一条路径：改管理员网络配置里的 `bind`／`bootstrap_endpoints`，用 `join --replace-config` 重写 `member.json`，再重启服务。不需要重建身份。
+
+```bash
+sudo -u bee bee join --ticket /var/lib/bee/device.ticket \
+  --network /var/lib/bee/network.json --replace-config /var/lib/bee
+sudo systemctl restart bee.service
+```
+
+- 默认行为仍是「`member.json` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份为同目录的 `member.json.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
+- 替换不碰 `state/`、身份、票据与发现材料；新文档的 `initialize` 仍写 `true`，是否初始化只看 `service/.first-start`。
+- 只改网络配置而不执行 `--replace-config`，`member.json` 不会变，重启不会生效。
+- 域名只在 `join` 读配置的那一次做有界解析，解析结果写进 `member.json`。运行期不监视 DNS，没有 watcher：域名指向新地址后，仍要重做 `--replace-config` 并重启。
+
+完整步骤与诊断分层见[部署到一台 Linux 主机](deployment.md#8-地址变更)。
+
 ## 5. 只读诊断
 
 - 进程内诊断只用已有命令：`{"op":"status"}` 看路径、能力位、丢弃原因与 scheduler 状态。不要为了排查去打开或改写状态文件。

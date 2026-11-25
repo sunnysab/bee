@@ -1,6 +1,6 @@
 # 双节点快速开始
 
-本文给出从两份成员票据到两个成员完成业务往返的最短路径，并集中列出成员配置字段的默认值、取值、单位和权限前提。全程只用 user/network namespace 与 loopback：业务命名空间由协调器创建，TUN 由成员进程在其中创建，不改宿主路由、防火墙、DNS 或 sysctl，也不需要原生网络许可。
+本文给出从两份成员票据到两个成员在本机隔离环境内完成业务往返的最短路径，并集中列出成员配置字段的默认值、取值、单位和权限前提。全程只用 user/network namespace 与 loopback：业务命名空间由协调器创建，TUN 由成员进程在其中创建，不改宿主路由、防火墙、DNS 或 sysctl，也不需要原生网络许可。
 
 业务范围见[常驻成员与本地控制](member-daemon.md#ip-桥接范围)：TCP 走 Service 权限检查，UDP 与 ICMP 按节点 L3 权限授权，IPv4 只接受无选项、未分片的基础头。这不是任意 IP 协议透传。
 
@@ -124,7 +124,11 @@ nsenter --net="$A_NS" -- ip link set bee0 up
 nsenter --net="$A_NS" -- ip route add "$B_V4/32" dev bee0 advmss 1096
 ```
 
-B 侧用同样方式配置自己的 `bee0`：地址取 `B_V4`，到 A 的路由取 `A_V4`，同样 `advmss 1096`。`advmss 1096` 与脚本一致，改动会让大段 TCP 表现不同。地址按 NodeID 派生：IPv4 为 `172.29` 加 NodeID 最后两个字节，IPv6 为 `fd42:6::` 前缀加 NodeID 低 8 字节。IPv4 只取低 2 字节，两个成员的值碰巧相同时该 IPv4 地址对双方都不生效（IPv6 不受影响）；仍用 `ready` 的值，不要手改地址。
+B 侧用同样方式配置自己的 `bee0`：地址取 `B_V4`，到 A 的路由取 `A_V4`，同样 `advmss 1096`。`advmss 1096` 与脚本一致，改动会让大段 TCP 表现不同。
+
+地址按 NodeID 派生，两族总是同时产出：IPv4 为 `172.29` 加 NodeID 最后两个字节（`172.29.a.b/32`），IPv6 为 `fd42:6::` 前缀加 NodeID 低 8 字节（`fd42:6::xxxx:xxxx/128`）。`ready` 事件里的 `node_ipv4`／`node_ipv6` 就是这两项，已安装路径与流量统计按它们区分。IPv4 只取低 2 字节，两个成员的值碰巧相同时该 IPv4 对双方都不生效（IPv6 不受影响）；仍用 `ready` 的值，不要手改地址。
+
+宿主入口同样按两族同时派生地址，`host.json` 的 `allowed_prefixes` 必须同时覆盖 `172.29.0.0/16` 与 `fd42:6::/64`（`bee host-config` 的缺省值就是这两个）。把 `allowed_prefixes` 收成只剩 IPv4 会返回 `HOST_VIEW_OUTSIDE`，不会退化成单族。宿主上 ULA 能否真正物化还取决于本机的既有路由：已经把这些前缀当作外部覆盖的环境会让助手以 `HOST_ROUTE_CONFLICT` fail-closed 拒绝，详见[部署到一台 Linux 主机](deployment.md#122-未验收)。
 
 两侧都配好后，在同一个 shell 里直接确认连通：
 
@@ -213,3 +217,4 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 - `mesh-lab fixture` 的参数是目录与数量，只生成本机隔离验证材料：目录须为尚不存在的绝对路径，数量 2–4，Authority 现场生成且私钥不导出，`public_deployment_allowed` 固定为 `false`。它不能替代 `identity-create`／`ticket-issue`，生成的票据、地址、端口不能抄进长期配置。
 - 本文所有地址、路由和端口只落在业务命名空间与协调器自己的 network namespace 内；宿主路由、防火墙、DNS、sysctl、既有连接一律不动。需要普通宿主 TUN 时属于 `member-host` 入口，不在本文范围。
 - 不在本文验收范围：跨物理网络、非回环 scope、真实 NAT 与打洞、原生网络许可与映射、受管治理写入（AddMember／ACL／租约）、不同 uid 的实际连接拒绝、容量耗尽行为。
+- 实测状态：第 1 节脚本的覆盖范围仅限于自己创建并回收的 user/network namespace，成功时只打印 `PASS_OWNED_DAEMON`，不代表真实主机或真实 PID 1 下的结果。两台真实主机、宿主 TUN 的形态尚未完成认证路径与业务往返，卡在宿主既有 ULA 策略路由导致的 `HOST_ROUTE_CONFLICT`；这是环境与产品同时派生 IPv4／IPv6 地址的真实冲突，不是配置错误，也没有现成的开关。详见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。

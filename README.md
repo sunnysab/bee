@@ -22,6 +22,8 @@ target/debug/mesh-lab direct
 
 `direct` 在本机 loopback 上运行，不创建 TUN 接口，也不修改路由。
 
+装到真实主机：`sudo bash scripts/install-bee.sh <已核验的 mesh-lab 二进制>`。这条命令只安装、不启动服务；完整路径与前置检查见[从干净发布材料到两台 Linux 已启动](docs/deployment.md)。
+
 ## 接入多台机器
 
 1. 安装服务并准备宿主配置：[部署到一台 Linux 主机](docs/deployment.md)。
