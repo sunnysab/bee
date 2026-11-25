@@ -20,8 +20,10 @@
 //! object.
 //!
 //! Conflict inspection reads *every* routing table (`ip route show table all`), so a LAN, VPN or
-//! policy-table prefix that would capture a requested address also refuses it. Only the exact
-//! host routes on the recorded device are ever written, and only in the main table.
+//! policy-table prefix that would capture a requested address also refuses it. A `throw` rule is
+//! not such a prefix: it only ends that table's lookup and policy-rule iteration continues, so an
+//! identical host route elsewhere stays usable. Only the exact host routes on the recorded device
+//! are ever written, and only in the main table.
 
 use super::policy::Config;
 use mesh_core::{Error, Result};
@@ -119,7 +121,8 @@ struct Accepted {
 struct Observation {
     /// Local addresses of every other interface.
     local: BTreeSet<IpAddr>,
-    /// Every non-default prefix in any table that does not belong to the recorded interface.
+    /// Every non-default prefix in any table that captures traffic and does not belong to the
+    /// recorded interface.
     routes: Vec<(IpAddr, u8)>,
 }
 
@@ -768,9 +771,11 @@ fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>
     Ok(foreign)
 }
 
-/// Every non-default prefix in the snapshot that does not belong to the recorded device. The
-/// snapshot covers every table, so policy-table routes of other interfaces are included. The
-/// `local` table holds addresses rather than forwarding prefixes; malformed entries fail closed.
+/// Every non-default prefix in the snapshot that captures traffic and does not belong to the
+/// recorded device. The snapshot covers every table, so policy-table routes of other interfaces
+/// are included. The `local` table holds addresses rather than forwarding prefixes. A `throw` rule
+/// is dropped after its shape was validated, because it cannot capture the prefix. Malformed
+/// entries fail closed.
 fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
     let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
     let entries = value.as_array().ok_or_else(malformed)?;
@@ -787,27 +792,29 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
                 return Err(malformed());
             }
         }
-        if let Some(kind) = entry.get("type") {
-            let kind = kind.as_str().ok_or_else(malformed)?;
-            if address_derived(kind) {
-                // Reported by the address snapshot, not as a forwarding prefix.
-                continue;
-            }
-            if !forwarding(kind) {
-                return Err(malformed());
-            }
-        }
+        // The type is a key of its own and, in some iproute2 releases, also the first word of the
+        // destination. Both have to describe the same rule: an entry that names two types is
+        // refused instead of being attributed to either one.
+        let declared = entry
+            .get("type")
+            .map(|kind| kind.as_str().ok_or_else(malformed))
+            .transpose()?;
         let destination = entry
             .get("dst")
             .and_then(|value| value.as_str())
             .ok_or_else(malformed)?;
-        // Some iproute2 versions render the type in front of the destination as well.
-        let destination = match destination.split_once(' ') {
-            Some((kind, _)) if address_derived(kind) => continue,
-            Some((kind, rest)) if forwarding(kind) => rest,
+        let (kind, destination) = match destination.split_once(' ') {
+            Some((kind, rest)) if declared.is_none_or(|named| named == kind) => (kind, rest),
             Some(_) => return Err(malformed()),
-            None => destination,
+            None => (declared.unwrap_or("unicast"), destination),
         };
+        if address_derived(kind) {
+            // Reported by the address snapshot, not as a forwarding prefix.
+            continue;
+        }
+        if !forwarding(kind) {
+            return Err(malformed());
+        }
         let device = match entry.get("dev") {
             None => None,
             Some(device) => Some(device.as_str().ok_or_else(malformed)?),
@@ -822,6 +829,13 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
             continue;
         }
         if device == Some(ours) {
+            continue;
+        }
+        // A `throw` rule does not capture the prefix: it only records that this table has no
+        // matching route, and policy-rule iteration continues, so an identical host route in
+        // another table stays usable. Every other forwarding type, including the ones that drop
+        // traffic, keeps its coverage.
+        if kind == "throw" {
             continue;
         }
         prefixes.push(prefix);
@@ -881,8 +895,8 @@ fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
 }
 
 /// A requested address or route may not be an address of another interface, may not fall inside
-/// any other interface's non-default prefix (LAN, VPN, another TUN, any routing table) and may not
-/// be an endpoint.
+/// any other interface's capturing non-default prefix (LAN, VPN, another TUN, any routing table)
+/// and may not be an endpoint. A `throw` rule is not such a prefix.
 fn conflicts(
     observation: &Observation,
     addresses: &BTreeSet<IpAddr>,
@@ -1486,20 +1500,107 @@ mod tests {
         // The local table is likewise an address view, never a forwarding prefix.
         let local_table = serde_json::json!([{"dst": "10.7.0.9", "dev": "lan0", "table": "local"}]);
         assert!(routes_of("bee0", &local_table, false).unwrap().is_empty());
-        // Every forwarding type is coverage, including the ones that drop traffic.
+        // Every forwarding type that captures its prefix is coverage, including the ones that drop
+        // traffic. `throw` does not capture it and is asserted separately.
         for kind in [
             "unicast",
             "multicast",
             "unreachable",
             "blackhole",
             "prohibit",
-            "throw",
         ] {
             let value = serde_json::json!([{"type": kind, "dst": "10.7.0.0/24", "dev": "lan0"}]);
             assert_eq!(
                 routes_of("bee0", &value, false).expect(kind),
                 vec![("10.7.0.0".parse().unwrap(), 24u8)],
                 "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_throw_rule_never_captures_the_mirrored_prefix() {
+        // The shape a policy table reports for a mirror of this instance's own /128: host routes
+        // are printed without a prefix length, the type is explicit and it names the loopback.
+        let mirrored = serde_json::json!([
+            {"type": "throw", "dst": "fd00::2", "dev": "lo", "table": 220},
+            {"dst": "fd00:99::/64", "dev": "vpn0"}
+        ]);
+        let prefixes = routes_of("bee0", &mirrored, true).expect("route snapshot");
+        assert_eq!(prefixes, vec![("fd00:99::".parse().unwrap(), 64u8)]);
+        let observation = Observation {
+            local: BTreeSet::new(),
+            routes: prefixes,
+        };
+        let empty = BTreeSet::new();
+        // The mirrored host route is installable as an address and as a route of its own table.
+        assert!(conflicts(&observation, &set(&["fd00::2"]), &empty, &empty).is_ok());
+        assert!(conflicts(&observation, &empty, &set(&["fd00::2"]), &empty).is_ok());
+        // The capturing prefix of the same snapshot still refuses, so only `throw` was dropped.
+        assert_eq!(
+            failure(conflicts(
+                &observation,
+                &set(&["fd00:99::5"]),
+                &empty,
+                &empty
+            )),
+            "HOST_ROUTE_CONFLICT"
+        );
+        // The same /128 written as a forwarding or a terminating rule keeps its coverage: next to
+        // the `throw`, only the `throw` is ignored and that other rule still refuses.
+        for kind in [
+            "unicast",
+            "multicast",
+            "unreachable",
+            "blackhole",
+            "prohibit",
+        ] {
+            let beside = serde_json::json!([
+                {"type": "throw", "dst": "fd00::2", "dev": "lo", "table": 220},
+                {"type": kind, "dst": "fd00::2", "dev": "wan0", "table": 210}
+            ]);
+            let observation = Observation {
+                local: BTreeSet::new(),
+                routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
+            };
+            assert_eq!(
+                failure(conflicts(&observation, &set(&["fd00::2"]), &empty, &empty)),
+                "HOST_ROUTE_CONFLICT",
+                "{kind}"
+            );
+            assert_eq!(
+                failure(conflicts(&observation, &empty, &set(&["fd00::2"]), &empty)),
+                "HOST_ROUTE_CONFLICT",
+                "{kind}"
+            );
+        }
+        // The word in front of the destination, alone and beside the type, is the same rule. A
+        // host route may also carry its full prefix length explicitly.
+        for value in [
+            serde_json::json!([{"dst": "throw fd00::2", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "throw fd00::2", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "fd00::2/128", "dev": "lo"}]),
+        ] {
+            let prefixes = routes_of("bee0", &value, true).expect("throw rendering");
+            assert!(prefixes.is_empty(), "{value}");
+        }
+        // Dropping `throw` never admits a malformed, contradictory or wrong-family entry.
+        for value in [
+            serde_json::json!([{"type": "throw", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "throw", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "fd00::/129", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "10.7.0.0/24", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "weird fd00::1", "dev": "lo"}]),
+            serde_json::json!([{"type": "throw", "dst": "unicast fd00::1", "dev": "lo"}]),
+            serde_json::json!([{"type": "unicast", "dst": "throw fd00::1", "dev": "lo"}]),
+            serde_json::json!([{"type": "unicast", "dst": "local fd00::1", "dev": "lo"}]),
+            serde_json::json!([{"type": "nat", "dst": "unicast fd00::1", "dev": "lo"}]),
+            serde_json::json!([{"type": "local", "dst": "throw fd00::1", "dev": "lo"}]),
+        ] {
+            assert_eq!(
+                failure(routes_of("bee0", &value, true)),
+                "HOST_SNAPSHOT_MALFORMED",
+                "{value}"
             );
         }
     }
@@ -1553,6 +1654,7 @@ mod tests {
             serde_json::json!([{"dst": "10.0.0.0/x", "dev": "lan0"}]),
             serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": 7}]),
             serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": "weird"}]),
+            serde_json::json!([{"dst": "unicast 10.0.0.1", "dev": "lan0", "type": "throw"}]),
             serde_json::json!([{"dst": "weird 10.0.0.1", "dev": "lan0"}]),
             serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "table": {"id": 100}}]),
         ];
