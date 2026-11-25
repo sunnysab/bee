@@ -63,12 +63,14 @@ sudo systemctl start bee.service
 首启已经在 `state/` 里写了 `member.sequence`、`.auth`、`service/*` 之后才失败时，下一次启动会因为成对事实文件不完整而拒绝，报 `SERVICE_STATE_PAIR_MISMATCH`。续跑的前提是确认没有残留进程，然后删掉 `state/` 的内容、重建空目录再启动：
 
 ```bash
-sudo systemctl stop bee.service 'bee-host@*'
+sudo systemctl stop bee.service bee-host.socket
 pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
 sudo rm -rf /var/lib/bee/state
 sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
+
+`bee-host.socket` 停了，它拉起的 `bee-host@<n>` 连接实例也随之停止。
 
 不要用 `initialize` 开关绕过这些检查：是否初始化只由 `service/.first-start` 决定，`initialize` 改不了它。这两条处理只适用于首启没有建立出完整状态的情形；成员一旦正常 `ready` 过，删除 `state/` 就是丢失序号与授权 floor，要按第 8 节处理。部署路径中的对应步骤见[部署到一台 Linux 主机](deployment.md#61-首启失败后的重试)。
 

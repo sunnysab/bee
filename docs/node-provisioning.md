@@ -120,10 +120,15 @@ sudo mesh-lab host-config [--member-config PATH] [--tun-name NAME] [--prefix CID
 
 - 必须由 root 执行，否则返回 `HOST_CONFIG_REQUIRES_ROOT`。
 - 从 NSS 解析 `bee` 账户的登录 uid 与主组 gid：查不到账户返回 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或 gid 为 0、或主组名不是 `bee`，返回 `HOST_CONFIG_ACCOUNT_INVALID`。
-- 缺省 `--member-config /var/lib/bee/member.json`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
+- 缺省 `--member-config /var/lib/bee/member.json`、`--tun-name bee`、`--prefix 172.29.0.0/16` 与 `--prefix fd42:6::/64`（成员 NodeIP 的两段派生空间）。`--member-config` 必须是绝对路径；`--tun-name` 不超过 15 个字符；`--prefix` 可重复、最多 16 个，给了就整体替代缺省前缀。
+- 前缀必须是规范形式：小写、不含主机位、完全压缩，且落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内，重复前缀也拒绝。越界分别对应 `HOST_PREFIX_FORMAT`、`HOST_PREFIX_HOST_BITS`、`HOST_PREFIX_SCOPE`、`HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso` 字段，宿主入口因而保持默认关闭的读侧分段卸载。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘。输出已存在时返回 `HOST_CONFIG_EXISTS`；输出文件的父目录必须 root 所有、不是符号链接、组与其他用户不可写。
 - 成功输出 `host_config_created`，含 `path`、`member_config`、`runtime_uid`、`runtime_gid`、`tun_name`、`allowed_prefixes` 与 `tun_gso: false`。
+
+## 5. 接入 `bee` 服务
+
+设备入网到以 systemd 服务运行的形态时，使用 `identity-create`、`ticket-issue`、`network-profile`、`host-config` 与 `join` 这一组入口，完整路径见[部署到一台 Linux 主机](deployment.md)。其中 `host-config` 与 `network-profile` 分别取代了手写宿主 JSON 与手写管理员网络配置，不再需要手填 UID/GID 或 NetworkID。
 
 ## 6. 接到成员运行入口
 

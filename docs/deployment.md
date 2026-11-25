@@ -68,13 +68,13 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 | --- | --- |
 | `/usr/local/libexec/bee/mesh-lab` | 成员二进制（root:root 0755） |
 | `/usr/lib/systemd/system/bee.service`、`bee-host.socket`、`bee-host@.service` | 三个单元（root:root 0644） |
-| `/usr/local/bin/bee` | 包装脚本，固定内容 `exec /usr/local/libexec/bee/mesh-lab "$@"`（root:root 0755） |
+| `/usr/local/bin/bee` | 包装脚本，内容固定为 `#!/bin/sh` 加一行 `exec /usr/local/libexec/bee/mesh-lab "$@"`（root:root 0755） |
 | `/etc/bee` | 宿主配置目录，由脚本建立 |
 | `/var/lib/bee` | 运行账户的持久目录，`bee:bee` 0700 |
 
 安装结束时脚本明确报告：只安装，未启动、未启用服务，也没有入网。它不读也不改身份、成员配置和持久状态。重复执行安装是幂等的：内容一致的文件不会被重写。装完先执行 `sudo systemctl daemon-reload`。
 
-`bee` 就是 `/usr/local/bin/bee`，它要求 `/usr/local/bin` 在 `PATH` 里；脚本不修改任何 shell 配置，root 的默认 `PATH` 通常已包含该目录，否则用绝对路径 `/usr/local/bin/bee` 调用。
+`bee` 就是 `/usr/local/bin/bee`，脚本不修改任何 shell 配置；调用环境的 `PATH` 不含 `/usr/local/bin` 时用绝对路径 `/usr/local/bin/bee`。
 
 ## 3. 两台对称地准备材料
 
@@ -111,6 +111,8 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
    sudo -u bee bee identity-show /var/lib/bee/identity
    ```
 
+   注意 `identity-show` 输出的 `network` 是把这把设备公钥当作创网根时的派生值，不表示它已经加入那个网络；本次入网用的 NetworkID 只来自 Authority，签票时填 Authority 的派生值。
+
    `bee init <profile> <state-dir>` 是同一个身份入口的 profile 版本：它先读 profile 取得 NetworkID，再建立 `identity`。两份 profile 要钉对方的公钥，而对方的公钥正是这一步才产生的；profile 又必须带着对方的公钥生成。所以在首装里，第一次身份建立只能用 `identity-create`；profile 到手之后 `bee init` 会因身份已存在返回 `INIT_IDENTITY_EXISTS`。两者写出的身份文件格式相同（MKI1），后续 `join` 只认 `<state-dir>/identity`。
 
 3. 交换公钥。只交换 `public`，不传身份文件本身，也不传 Authority 私钥。双方通过可信渠道核对拿到的公钥确实属于预期的机器。
@@ -125,7 +127,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
      --out /root/bee-release/tickets/node-a.ticket
    ```
 
-   缺省签发长期票（`expires` 为 `u64::MAX`）。需要一小时内的短票时加 `--valid-seconds 3600`（取值 1–3600）。签票细节、`--relay`／`--no-data`／`--revoked` 的含义见[身份与成员票据](node-provisioning.md)。
+   缺省签发长期票（`expires` 为 `u64::MAX`）。需要一小时内的短票时加 `--valid-seconds 3600`（取值 1–3600）。`--network` 必须与该 Authority 对应该网络的 NetworkID，即 `identity-create` 输出的 `network` 或 `network-profile` 输出的 `network`；写成别的网络会签出一张无法用于本次入网的票据。`--revoked` 必须配合 `--no-data`，否则会被 core 规则 `REVOKED_WITH_RIGHTS` 拒绝。签票细节见[身份与成员票据](node-provisioning.md)。
 
    这一步也能先写一份 JSON 配置再 `bee ticket-issue <config>`，行为不变；参数形式省掉了这一步。
 
@@ -172,7 +174,8 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab
 sudo bee host-config /etc/bee/host.json
 ```
 
-- 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`、`--tun-name NAME`、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
+- 缺省 `member_config` 为 `/var/lib/bee/member.json`、TUN 名为 `bee`、前缀为 `172.29.0.0/16` 与 `fd42:6::/64`，分别对应成员 NodeIP 的两段派生空间。用 `--member-config PATH`（绝对路径）、`--tun-name NAME`（不超过 15 字符）、`--prefix CIDR`（可重复，最多 16 个）覆盖；给 `--prefix` 时整体替代缺省前缀。
+- 前缀要写成规范形式：小写、不含主机位、完全压缩，且落在 IPv4 私有地址或 IPv6 ULA（`fc00::/7`）内。例如 `172.29.1.0/16` 因带主机位报 `HOST_PREFIX_HOST_BITS`，`8.8.8.0/24` 报 `HOST_PREFIX_SCOPE`，重复前缀报 `HOST_PREFIX_OVERLAP`。
 - 不写 `tun_gso`，宿主入口因而保持默认关闭的读侧分段卸载。要打开它必须由管理员手写配置。
 - 生成的字节先过既有的宿主策略校验，再以 `O_EXCL`、0600 落盘；输出文件的父目录必须由 root 所有、不是符号链接、组与其他用户不可写。已存在时返回 `HOST_CONFIG_EXISTS`，不覆盖、不留半份文件。
 - 账户缺失为 `HOST_CONFIG_ACCOUNT_MISSING`；uid 或 gid 为 0、主组名不是 `bee` 为 `HOST_CONFIG_ACCOUNT_INVALID`。
@@ -268,12 +271,14 @@ sudo systemctl start bee.service
 首启已经在 `state/` 里写了 `member.sequence`、`.auth`、`service/*` 之后才失败时，下一次启动会拒绝并报 `SERVICE_STATE_PAIR_MISMATCH`。续跑的方式是在确认没有残留进程的前提下删掉 `state/` 的内容并重建空目录，再启动：
 
 ```bash
-sudo systemctl stop bee.service 'bee-host@*'
+sudo systemctl stop bee.service bee-host.socket
 pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
 sudo rm -rf /var/lib/bee/state
 sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
+
+`bee-host.socket` 停了，它拉起的 `bee-host@<n>` 连接实例也随之停止。
 
 不要用 `initialize` 开关绕过这条检查：`initialize` 决定不了首次启动与恢复，只看 `service/.first-start`。这两条处理只适用于首启没有建立出完整状态的情形；服务一旦正常 `ready` 过，删除 `state/` 就是丢失序号与授权 floor，要按[运行、持久状态与恢复](operations.md)的核对与恢复流程处理。
 
@@ -289,7 +294,7 @@ sudo bash /root/bee-release/scripts/install-bee.sh /root/bee-release/mesh-lab --
 - 前置：`/var/lib/bee` 必须已存在，并已存在 `bee` 账户；本脚本不创建账户或持久目录。
 - 备份：旧二进制备份为 `/usr/local/libexec/bee/mesh-lab.previous`，三个旧单元备份为同目录的 `<unit>.previous`。备份用 `ln -T` 独占创建，任一 `.previous` 已存在就拒绝整个升级，不会覆盖更早的可回滚版本。旧文件内容与本次发布一致时不建备份。
 - 替换：新文件先在目标目录内暂存，再用 `mv -T`（`rename(2)`）原子替换，失败时目标仍是旧内容。替换后执行 `systemctl daemon-reload`；`daemon-reload` 失败时脚本报错并给出回滚文件位置，不假装成功。
-- 升级不启动服务，结束时打印新旧二进制的版本首行与备份路径。
+- 升级不启动服务，结束时打印新旧二进制的版本首行与备份路径。包装脚本没有 `.previous` 备份；它只在内容与固定内容不一致时被替换。
 
 回滚是手工操作，把备份换回原名即可：
 
@@ -318,6 +323,7 @@ sudo systemctl restart bee.service
 - 默认仍是「`member.json` 存在就拒绝」（`JOIN_CONFIG_EXISTS`）。`--replace-config` 先跑完全部既有校验，再把旧文档备份成同目录的 `member.json.previous`（`create_new`，已存在则整体拒绝并返回 `JOIN_CONFIG_EXISTS`），新文档在内存构造后于同目录 `rename` 原子替换。
 - 替换不碰 `state/`、身份、票据与发现材料。新文档里的 `initialize` 仍写 `true`，是否初始化由 `service/.first-start` 决定。
 - 只改配置而不用 `--replace-config`，`member.json` 不会变，重启也不会生效。
+- 不想改 profile 文件时，`join` 的 `--bind ADDR` 与 `--bootstrap HOST:PORT` 在这一次重写里同样生效，它们替换的是该次写入的取值；profile 仍是下次 `join` 的基准。
 - 域名只在 `join` 读配置的那一次做有界解析，结果写进 `member.json`。运行期不监视 DNS；域名指向新地址后，仍要重做 `--replace-config` 并重启。
 
 ## 9. 观测与分层诊断
