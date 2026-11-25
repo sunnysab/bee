@@ -196,7 +196,7 @@ struct Raw {
 }
 
 /// One parsed `HOST_CONFIG`.
-pub(super) struct Config {
+pub(crate) struct Config {
     pub(super) member_config: PathBuf,
     pub(super) runtime_uid: u32,
     pub(super) runtime_gid: u32,
@@ -224,7 +224,7 @@ impl Config {
     }
 
     /// Pure policy check of one document body, usable without root or any file.
-    fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
         }

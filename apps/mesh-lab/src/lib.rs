@@ -47,6 +47,8 @@ pub mod experiment;
 #[cfg(test)]
 mod fragment_tests;
 #[cfg(target_os = "linux")]
+pub mod hostconfig;
+#[cfg(target_os = "linux")]
 pub mod identity;
 #[cfg(test)]
 mod install_fault;

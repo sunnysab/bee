@@ -23,7 +23,8 @@ const COMMANDS: &[CommandHelp] = &[
     ),
     (
         "join",
-        "mesh-lab join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR] <state-dir>",
+        "mesh-lab join --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind ADDR] \
+[--replace-config] <state-dir>",
         "Write the member configuration from a ticket and the trusted network profile",
     ),
     (
@@ -104,8 +105,22 @@ exit 0 ok, 1 local failure, 3 rejected, 4 unknown, 5 without statistics",
     ),
     (
         "ticket-issue",
-        "mesh-lab ticket-issue <config>",
+        "mesh-lab ticket-issue <config> | mesh-lab ticket-issue --authority FILE --network HEX \
+--subject HEX --out FILE [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]",
         "Issue a membership ticket for a device's public key",
+    ),
+    (
+        "network-profile",
+        "mesh-lab network-profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE \
+--bind ADDR --endpoint HOST:PORT [--endpoint HOST:PORT] [--dht-bootstrap IP:PORT] \
+[--alias NAME] <output>",
+        "Write the trusted network profile a device needs before join",
+    ),
+    (
+        "host-config",
+        "mesh-lab host-config [--member-config PATH] [--tun-name NAME] [--prefix CIDR]... \
+<output>",
+        "Write the host policy for member-host; needs root and the bee service account",
     ),
     (
         "member-rejoin",
@@ -507,12 +522,53 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(target_os = "linux")]
     if let [mode, path] = args.as_slice()
-        && matches!(
-            mode.as_str(),
-            "identity-create" | "identity-show" | "ticket-issue"
-        )
+        && matches!(mode.as_str(), "identity-create" | "identity-show")
     {
         return match provision::run(mode, std::path::Path::new(path)) {
+            Ok(value) => {
+                use std::io::Write;
+                match writeln!(std::io::stdout().lock(), "{value}") {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(_) => std::process::ExitCode::FAILURE,
+                }
+            }
+            Err(error) => {
+                eprintln!("PROVISION_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    // `ticket-issue` 的 JSON 形式只有一个参数，参数化形式有多项选项：两种形状都交给同一段
+    // 代码，只是入口不同。
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|mode| matches!(mode.as_str(), "ticket-issue" | "network-profile"))
+    {
+        let result = match args.as_slice() {
+            [mode, path] if mode == "ticket-issue" => {
+                provision::run(mode, std::path::Path::new(path))
+            }
+            [mode, rest @ ..] => provision::arguments(mode, rest),
+            [] => Err(mesh_core::Error::Invalid("BAD_PROVISION_ARGUMENTS")),
+        };
+        return match result {
+            Ok(value) => {
+                use std::io::Write;
+                match writeln!(std::io::stdout().lock(), "{value}") {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(_) => std::process::ExitCode::FAILURE,
+                }
+            }
+            Err(error) => {
+                eprintln!("PROVISION_FAILED: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|mode| mode == "host-config") {
+        return match mesh_lab::hostconfig::run(&args[1..]) {
             Ok(value) => {
                 use std::io::Write;
                 match writeln!(std::io::stdout().lock(), "{value}") {

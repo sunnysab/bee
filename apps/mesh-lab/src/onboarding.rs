@@ -36,6 +36,8 @@ const MAX_ALIAS: usize = 128;
 const MAX_DHT_BOOTSTRAP: usize = 4;
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee` 提供的固定路径。
 const CONTROL_SOCKET: &str = "/run/bee/member.sock";
+/// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
+const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 
 /// 管理员文档。`deny_unknown_fields` 让拼错或扩展的字段直接失败，不回落到默认值。
 #[derive(Deserialize)]
@@ -60,7 +62,7 @@ struct RawBootstrap {
 }
 
 /// 已校验的网络配置。所有值都来自管理员文档，命令行的 `--bootstrap` 只替换候选地址。
-struct Profile {
+pub(crate) struct Profile {
     network: [u8; 32],
     authorities: Vec<[u8; 32]>,
     bootstrap_public: [u8; 32],
@@ -206,8 +208,17 @@ fn ticket_file(path: &Path) -> Result<Ticket> {
 impl Profile {
     /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
     fn load(path: &Path) -> Result<Self> {
-        let bytes = protected(path, MAX_PROFILE, "UNSAFE_NETWORK_PROFILE_FILE")?;
-        let raw: RawProfile = serde_json::from_slice(&bytes).map_err(|error| {
+        Self::parse(&protected(
+            path,
+            MAX_PROFILE,
+            "UNSAFE_NETWORK_PROFILE_FILE",
+        )?)
+    }
+
+    /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
+    /// 自己要写出的字节，因此不会留下校验不通过的文档。
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        let raw: RawProfile = serde_json::from_slice(bytes).map_err(|error| {
             // 派生里的 `deny_unknown_fields` 用固定的前缀报告多出来的字段。
             if error.to_string().starts_with("unknown field") {
                 Error::Invalid("BAD_NETWORK_PROFILE_FIELD")
@@ -380,11 +391,15 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 ///
 /// 每个输入都先校验完，最后才以 `O_EXCL` 建立 `member.json`；重复执行只会拒绝，不会覆盖或
 /// 重建任何既有状态。
+///
+/// `replace_config` 是操作员改变监听地址或固定 bootstrap 的唯一入口：它先备份旧文档，再原子
+/// 替换；其余检查与首次 join 一字不变，`state/`、身份、票据与发现材料都不被触碰。
 pub fn join(
     ticket_path: &Path,
     profile: &Path,
     bootstrap: Option<&str>,
     bind: Option<&str>,
+    replace_config: bool,
     directory: &Path,
 ) -> Result<Value> {
     let profile = Profile::load(profile)?;
@@ -462,8 +477,11 @@ pub fn join(
         // 没有 DHT 后端时不能悄悄丢掉 profile 的私有发现声明。
         return Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"));
     }
+    #[cfg(not(feature = "connectivity-dht"))]
+    let dht: Option<Value> = None;
     let config_path = directory.join("member.json");
-    if fs::symlink_metadata(&config_path).is_ok() {
+    let existing = fs::symlink_metadata(&config_path).is_ok();
+    if existing && !replace_config {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
     }
     // 首次启动要在这里建立状态；既有状态的目录只做只读检查，不补建任何文件。
@@ -484,39 +502,20 @@ pub fn join(
         }
         Err(error) => return Err(error.into()),
     }
-    let mut member = Map::new();
-    member.insert("identity_file".into(), json!(path_text(&identity_path)));
-    member.insert("ticket_file".into(), json!(path_text(ticket_path)));
-    member.insert(
-        "roots".into(),
-        json!(
-            profile
-                .authorities
-                .iter()
-                .map(|authority| hex(authority))
-                .collect::<Vec<_>>()
-        ),
+    let member = member_document(
+        &profile,
+        &identity_path,
+        ticket_path,
+        &state,
+        &binds,
+        &endpoints,
+        dht,
     );
-    member.insert("state_dir".into(), json!(path_text(&state)));
-    member.insert(
-        "bind".into(),
-        json!(binds.iter().map(SocketAddr::to_string).collect::<Vec<_>>()),
-    );
-    member.insert("scope".into(), json!(profile.scope_name));
-    member.insert(
-        "bootstraps".into(),
-        json!([{
-            "ticket_file": path_text(&profile.bootstrap_ticket),
-            "endpoints": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
-        }]),
-    );
-    #[cfg(feature = "connectivity-dht")]
-    if let Some(dht) = dht {
-        member.insert("connectivity".into(), dht);
+    if replace_config && existing {
+        replace_config_file(&config_path, &Value::Object(member))?;
+    } else {
+        write_config(&config_path, &Value::Object(member))?;
     }
-    member.insert("initialize".into(), json!(true));
-    member.insert("control_socket".into(), json!(CONTROL_SOCKET));
-    write_config(&config_path, &Value::Object(member))?;
     Ok(json!({
         "event": "joined",
         "node": hex(&device.id()),
@@ -615,13 +614,119 @@ fn write_config(path: &Path, member: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`
-/// 和 `--bind`，最后是状态目录。缺失、重复、多余或顺序错全部拒绝。
+/// 首次 `join` 与显式改写的唯一构造点：两条路径写出同一份字段和取值。
+///
+/// `initialize` 仍写 `true`：恢复与否由 `service/.first-start` 决定，不由这份文档里的开关决定。
+fn member_document(
+    profile: &Profile,
+    identity_path: &Path,
+    ticket_path: &Path,
+    state: &Path,
+    binds: &[SocketAddr],
+    endpoints: &[SocketAddr],
+    dht: Option<Value>,
+) -> Map<String, Value> {
+    let mut member = Map::new();
+    member.insert("identity_file".into(), json!(path_text(identity_path)));
+    member.insert("ticket_file".into(), json!(path_text(ticket_path)));
+    member.insert(
+        "roots".into(),
+        json!(
+            profile
+                .authorities
+                .iter()
+                .map(|authority| hex(authority))
+                .collect::<Vec<_>>()
+        ),
+    );
+    member.insert("state_dir".into(), json!(path_text(state)));
+    member.insert(
+        "bind".into(),
+        json!(binds.iter().map(SocketAddr::to_string).collect::<Vec<_>>()),
+    );
+    member.insert("scope".into(), json!(profile.scope_name));
+    member.insert(
+        "bootstraps".into(),
+        json!([{
+            "ticket_file": path_text(&profile.bootstrap_ticket),
+            "endpoints": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
+        }]),
+    );
+    if let Some(dht) = dht {
+        member.insert("connectivity".into(), dht);
+    }
+    member.insert("initialize".into(), json!(true));
+    member.insert("control_socket".into(), json!(CONTROL_SOCKET));
+    member
+}
+
+/// 显式改写既有 `member.json`：旧文档先备份成同目录的 `member.json.previous`，新文档在
+/// 同目录里新建、`fsync` 后 `rename` 覆盖，最后 `fsync` 目录。
+///
+/// 同一目录内的 `rename` 是原子的：读者要么看到旧文档，要么看到完整的新文档。备份用
+/// `create_new`，更早的备份存在时整个命令拒绝，不会覆盖上一份证据。`state/`、`identity`、
+/// 票据与发现材料都不在这里触碰。
+fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let previous = path.with_file_name("member.json.previous");
+    let bytes = serde_json::to_vec(member).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+    let mut backup = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&previous)
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
+            _ => Error::from(error),
+        })?;
+    let replaced = (|| {
+        let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
+        backup.write_all(&old)?;
+        backup.sync_all()?;
+        let temporary = parent.join(format!(
+            ".bee-member-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random::<8>()?)
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)?;
+        let mut renamed = false;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, path)?;
+            renamed = true;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if !renamed {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
+    })();
+    if replaced.is_err() {
+        // 不留下一个只为失败运行存在的备份：旧文档仍原样在位。
+        let _ = std::fs::remove_file(&previous);
+    }
+    replaced
+}
+
+/// 解析 `join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
+/// `--bind` 和裸开关 `--replace-config`，最后是状态目录。缺失、重复、多余或顺序错全部拒绝。
 pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
     let (profile, rest) = option(rest, "--network")?;
     let (bootstrap, rest) = optional(rest, "--bootstrap")?;
     let (bind, rest) = optional(rest, "--bind")?;
+    let (rest, replace_config) = replace(rest);
     let [directory] = rest else {
         return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
     };
@@ -630,8 +735,17 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         Path::new(profile),
         bootstrap,
         bind,
+        replace_config,
         Path::new(directory),
     )
+}
+
+/// 裸开关，只允许出现在最后一个选项位置；重复或错位都会落到尾部的形状检查里。
+fn replace(args: &[String]) -> (&[String], bool) {
+    match args {
+        [flag, rest @ ..] if flag == "--replace-config" => (rest, true),
+        _ => (args, false),
+    }
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {

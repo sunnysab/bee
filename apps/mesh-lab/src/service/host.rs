@@ -34,7 +34,7 @@
 
 pub(crate) mod guard;
 mod ipc;
-mod policy;
+pub(crate) mod policy;
 pub(crate) mod resource;
 
 use crate::{
