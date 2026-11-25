@@ -36,7 +36,7 @@ target/debug/mesh-lab direct
 ## 文档
 
 - [文档索引](docs/README.md)：按接入、运维、协议和开发任务组织。
-- [部署与运维](docs/deployment.md)：systemd 服务安装、首次入网、观测命令与卸载。
+- [部署与运维](docs/deployment.md)：从干净发布材料到两台 Linux 已启动、安装与升级、首启重试、地址变更、观测与卸载。
 - [协议与兼容性](docs/protocol.md)：包格式、认证、路径与当前限制。
 - [开发与测试](docs/development.md)：代码结构、检查命令、隔离测试与多机验证要求。
 

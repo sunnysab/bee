@@ -39,7 +39,7 @@ sudo chown -R root:root /root/bee-release/scripts /root/bee-release/packaging
 
 ### 2.3 二进制 ABI
 
-二进制只要求目标机 glibc 不低于构建时用到的符号版本。当前本机构建产物的符号版本最高为 `GLIBC_2.39`；Debian 13 与 PVE 的 `2.41` 能运行这种产物（更新版本的 glibc 向后兼容旧符号），比 `2.39` 更老的发行版可能不满足。要么在目标发行版上本地构建，要么使用 glibc 不低于构建机的二进制。
+二进制只要求目标机的 glibc 不低于构建时用到的符号版本。当前本机构建产物的符号版本最高为 `GLIBC_2.39`；Debian 13 与 PVE 的 `2.41` 能运行这种产物（更新版本的 glibc 向后兼容旧符号），比 `2.39` 更老的发行版可能不满足。因此要求在目标发行版本地构建，或使用目标机 glibc 不低于该符号版本的二进制。
 
 安装脚本的前置里有一项实跑校验：`timeout 5 <binary> --version`。这一步只读、不写任何文件，失败时脚本报出退出码、输出首行和目标机的 `getconf GNU_LIBC_VERSION`，并说明要在目标发行版本地构建或换用 ABI 相符的二进制。不要在看过这条报错后继续安装。
 
@@ -309,7 +309,7 @@ sudo systemctl start bee.service
 
 ## 8. 地址变更
 
-改监听地址或固定 bootstrap 只走一条路径：改网络配置 → `bee join --replace-config` → 重启服务。不需要重建身份。
+改监听地址或固定 bootstrap 只走一条路径：改网络配置 → `bee join --replace-config` → 重启服务。这是地址变更唯一支持的路径，不需要重建身份。
 
 ```bash
 # 1. 改 /var/lib/bee/network.json 里的 bind / bootstrap_endpoints
