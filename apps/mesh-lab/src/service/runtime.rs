@@ -859,6 +859,24 @@ fn rollback_first_start(directory: &Path, marker: Option<(u64, u64)>, error: Err
     error
 }
 
+/// 首次启动已经走到 `ready` 之后才失败的退出不撤标记。
+///
+/// 标记只回答“这份状态有没有初始化过”。服务一旦发出 `ready`，持久状态、TUN 与 transport
+/// 都已建立，此后再出错属于运行期故障；撤掉标记会把已经初始化过的状态重新变回初始化模式，
+/// 下一次启动就会撞上成对检查。
+fn abandon_first_start(
+    directory: &Path,
+    marker: Option<(u64, u64)>,
+    initialized: bool,
+    error: Error,
+) -> Error {
+    if initialized {
+        error
+    } else {
+        rollback_first_start(directory, marker, error)
+    }
+}
+
 pub(super) fn run_host_child(
     config_path: &Path,
     permit_path: Option<&Path>,
@@ -880,12 +898,18 @@ pub(super) fn run_host_child(
                     match first_start(&cfg.directory) {
                         Ok(marker) => {
                             // 标记先于状态落盘：初始化或恢复失败就撤掉本次自己建立的那个，
-                            // 免得一次性失败把后续启动永久钉在恢复语义上。
+                            // 免得一次性失败把后续启动永久钉在恢复语义上。已经到过 ready 的
+                            // 退出属于运行期故障，不撤标记。
                             cfg.initialize = marker.is_some();
                             let directory = cfg.directory.clone();
-                            match serve_loaded(cfg, Some(signals), Some(client)).await {
+                            let mut initialized = false;
+                            match serve_loaded(cfg, Some(signals), Some(client), &mut initialized)
+                                .await
+                            {
                                 Ok(()) => Ok(()),
-                                Err(error) => Err(rollback_first_start(&directory, marker, error)),
+                                Err(error) => {
+                                    Err(abandon_first_start(&directory, marker, initialized, error))
+                                }
                             }
                         }
                         Err(error) => Err(error),
@@ -898,7 +922,11 @@ pub(super) fn run_host_child(
             Ok(cfg) if restore_only && !resident_control_socket(&cfg) => {
                 Err(Error::Invalid("HOST_SERVICE_CONTROL_SOCKET_PATH"))
             }
-            Ok(cfg) => serve_loaded(cfg, Some(signals), Some(client)).await,
+            Ok(cfg) => {
+                // 这条路径不建首次启动标记，`initialized` 只用来满足签名。
+                let mut initialized = false;
+                serve_loaded(cfg, Some(signals), Some(client), &mut initialized).await
+            }
             Err(error) => Err(error),
         };
         finish_resident(result).await
@@ -924,20 +952,31 @@ async fn serve(
 ) -> Result<()> {
     let cfg =
         member_config::Config::load(config_path, permit_path, signals.is_some(), host.is_some())?;
-    serve_loaded(cfg, signals, host).await
+    let mut initialized = false;
+    // 一次性 member 与 member-daemon 都不建首次启动标记，`initialized` 只用来满足签名。
+    serve_loaded(cfg, signals, host, &mut initialized).await
 }
 
 async fn serve_loaded(
     cfg: member_config::Config,
     signals: Option<Signals>,
     host: Option<super::host::Client>,
+    initialized: &mut bool,
 ) -> Result<()> {
     let mut inputs = match cfg.control_socket.as_deref() {
         Some(path) => Inputs::Control(super::control::Server::bind(path)?),
         None => Inputs::Stdin(None),
     };
     let mut stop_reply = None;
-    let result = serve_config(cfg, signals, &mut inputs, &mut stop_reply, host).await;
+    let result = serve_config(
+        cfg,
+        signals,
+        &mut inputs,
+        &mut stop_reply,
+        host,
+        initialized,
+    )
+    .await;
     let result = result.and(inputs.quiesce().await);
     if let Some(reply) = stop_reply {
         let value = match &result {
@@ -956,6 +995,7 @@ async fn serve_config(
     inputs: &mut Inputs,
     stop_reply: &mut Option<tokio::sync::oneshot::Sender<Value>>,
     mut host: Option<super::host::Client>,
+    initialized: &mut bool,
 ) -> Result<()> {
     let daemon = signals.is_some();
     let host_mode = host.is_some();
@@ -1141,6 +1181,9 @@ async fn serve_config(
     let ready = json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":addresses,"node_ipv4":ips.0,"node_ipv6":ips.1,"business_pid":(!host_mode).then_some(pid),"business_inode":(!host_mode).then_some(inode),"tun":tun_name,"path_mode":path_mode.as_str(),"public_deployment_allowed":false});
     // 常驻入口已建好 TUN、transport 与持久状态：ready 行写不出去不能把这些变成启动失败，
     // 调用方本来就该用控制 socket 确认就绪。一次性 member 的响应仍然要交出去。
+    // 到这里持久状态、TUN 与 transport 都已建立：初始化完成，后续失败属于运行期故障。
+    // 这个判定不依赖 ready 行是否写得出去。
+    *initialized = true;
     log(ready)?;
     inputs.start();
 
@@ -2659,6 +2702,36 @@ mod tests {
             first_start_marker(&directory),
             Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"))
         ));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// 已经到过 ready 的退出不撤标记，未 ready 的失败仍然撤掉本次建立的标记。
+    #[test]
+    fn service_first_start_keeps_the_marker_after_ready() {
+        let directory = std::env::temp_dir().join(format!(
+            "bee-service-first-start-{}-{:x}",
+            std::process::id(),
+            u64::from_be_bytes(mesh_core::random().unwrap())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = directory.join("service").join(".first-start");
+        let created = first_start_marker(&directory).unwrap().expect("marker");
+        // 服务已经发出 ready：状态就是初始化过的，撤掉标记会让下一次启动重回初始化模式，
+        // 所以只把原错误交还调用方，标记与它记录的 dev/ino 一并保留。
+        let error = abandon_first_start(&directory, Some(created), true, Error::Invalid("X"));
+        assert!(matches!(error, Error::Invalid("X")));
+        assert!(marker.is_file());
+        assert!(first_start_marker(&directory).unwrap().is_none());
+        // 还没到 ready 就失败时仍然撤掉本次建立的标记，一次性失败不会把后续启动钉在恢复语义上。
+        std::fs::remove_file(&marker).unwrap();
+        let created = first_start_marker(&directory).unwrap().expect("marker");
+        let error = abandon_first_start(&directory, Some(created), false, Error::Invalid("X"));
+        assert!(matches!(error, Error::Invalid("X")));
+        assert!(!marker.exists());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }
