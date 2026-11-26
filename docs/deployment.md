@@ -386,24 +386,43 @@ sudo bash /root/bee-release/scripts/uninstall-bee.sh
 
 ## 12. 已实测与未验收
 
-### 12.1 已实测（两台 Arch，systemd 262，真实 PID 1）
+### 12.1 已实测（隔离双实例，systemd 262，真实 PID 1）
 
-- 安装不启动、幂等重装、`bee` 包装脚本、`--upgrade`（含 `.previous` 备份、拒绝第二次升级、只换二进制回滚且身份/配置字节不变）、卸载后重装身份与 `member.json`/`host.json` 字节完全保留。
-- `bee-host@.service` 在真实 PID 1 下以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`。
+以下结果来自两个完全私有的 `systemd-nspawn` guest（各自的 rootfs、`/proc`、mount 与 network
+namespace），systemd 作为 PID 1，用公开发布材料按本文流程走完。不涉及物理主机的 systemd 通路。
+
+- 安装不启动、`bee` 包装脚本，以及脚本对来源、权限、已有同名文件冲突的拒绝。
+- **本轮没有重验**：`--upgrade` 的 `.previous` 备份与回滚、幂等重装、卸载与重装后的字节级保留。这些只有安装脚本层面的隔离复验，不属于本次 PID 1 证据。
+- 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `mesh-lab fixture`。
+- `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
 - `RuntimeDirectory=/run/bee` 在启动时以 `bee:bee 0700` 建立、`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 为 `root:bee 0660`；连续失败三次后 `start-limit-hit` 生效。
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
+- `stop` 后 `start` 恢复同一身份；强杀当月活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
+- **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位；IPv4 UDP 与 IPv6 UDP 各一次逐字节回显完全一致。
+- **固定 DNS 引导已验证**：profile 的 `bootstrap_endpoints` 写主机名，`join` 在本地做一次有界解析后把解析到的 IP 写进 `member.json`（运行期不再解析）。
 
 ### 12.2 未验收
 
-- 两台之间**没有完成认证路径与业务往返**。原因（已定位，不是未调查）：该试点机的 Tailscale 会把所有 ULA（`fc00::/7`）地址镜像成策略路由表 220 的 `throw` 路由（已用专用探测 TUN 验证 4 个地址全部被镜像；IPv4 `172.29.x` 不受影响）。Bee 的助手把这些外部前缀视为覆盖冲突，返回 `HOST_ROUTE_CONFLICT`（fail-closed，没有留下地址或路由）。
-- 因此 Bee 的 ULA（`fd42:6::/64`）在该机型上**无法物化**；IPv4 不受影响，但当前产品总是同时派生 IPv4 与 IPv6 地址，把 `allowed_prefixes` 收成只有 IPv4 会报 `HOST_VIEW_OUTSIDE`。这是环境与产品的真实冲突，不是配置错误，也不存在改一个开关就能绕过的办法。
-- 其中一台试点机（archlinux31）`iptables` 的 `INPUT` 策略是 `DROP`，仅放行 `wg0`/`lo`/SSH/51820/ICMP；即使 TUN 物化成功，业务报文到宿主也会被丢。这条防火墙变更需要单独批准，尚未实施。
-- 跨区（经 NAT/公网）的直连与中继未验收；首装固定私网 bootstrap，没有公网监听、没有公共 DHT。
+- **真实两台物理主机的 systemd 通路未验证**：上述结果全部来自隔离 guest，不构成物理主机验收。
+- **跨区（经 NAT/公网）的原生入口未验收**：见下文「历史记录」；跨区方向的既有实测只在
+  `member-host-native` 入口上，且依赖额外宿主放行，不属于本文的服务交付路径。
+- 公共 DHT、公网 Relay、公共 STUN 均未启用，`public_deployment_allowed` 在所有输出中恒为 `false`。
+- 固定 DNS 只覆盖 `join` 那一次解析；域名换址后仍需 `--replace-config` 并重启，这条循环未实测。
+
+### 12.2.1 历史记录（旧的物理机尝试，非当前版本结论）
+
+早期在两台 Arch 试点机上验证 `member-host-native` 跨区直连时，遇到 Tailscale 把 ULA
+（`fc00::/7`）镜像成策略路由表 220 的 `throw` 路由，助手返回 `HOST_ROUTE_CONFLICT` 并 fail-closed。
+
+**这段历史不能当作当前版本的行为结论**：`7536290` 已改为不把明确的 `throw` 路由当作覆盖前缀，
+只把真正的转发或终止路由视为冲突。因此该阻塞是否仍存在需要重新实测，不能沿用旧结论，
+也没有被本轮验证为「物理 systemd 已通过」。同一轮跨区试验还跨过 NAT 边界、需要额外的宿主
+防火墙放行，与本文的服务交付路径不同。
 
 ### 12.3 其他证据边界
 
 - 静态 `systemd-analyze verify` 只核对单元语法与已知指令，不证明运行期的沙箱、限频和运行目录行为。
-- 隔离 Docker 里用 `systemd-socket-activate` 跑通的是真实 TUN 数据面与服务收尾行为；隔离容器里用真实单元文件加替身二进制核对的是 `bee.service` → `bee-host.socket` → `bee-host@.service` 的接线。两者都不等于 PID 1 下的验收，不能当作第 12.1 节的结果引用。
+- 隔离 Docker 里用 `systemd-socket-activate` 跑通的是真实 TUN 数据面与服务收尾行为；隔离容器里用真实单元文件加替身二进制核对的是 `bee.service` → `bee-host.socket` → `bee-host@.service` 的接线。这两者是 12.1 之前的历史证据，本身不等于 PID 1 下的验收；第 12.1 节的结果另有独立来源（`systemd-nspawn` guest 内的真实 PID 1），不引用它们。
 - 本文不提供公网 Relay、对外服务或原生网络许可的部署路径；`public_deployment_allowed` 在所有输出中恒为 `false`。
 
 ## 13. 从干净检出执行的验证命令
