@@ -324,7 +324,9 @@ sudo systemctl restart bee.service
 - 替换不碰 `state/`、身份、票据与发现材料。新文档里的 `initialize` 仍写 `true`，是否初始化由 `service/.first-start` 决定。
 - 只改配置而不用 `--replace-config`，`member.json` 不会变，重启也不会生效。
 - 不想改 profile 文件时，`join` 的 `--bind ADDR` 与 `--bootstrap HOST:PORT` 在这一次重写里同样生效，它们替换的是该次写入的取值；profile 仍是下次 `join` 的基准。
-- 域名只在 `join` 读配置的那一次做有界解析，结果写进 `member.json`。运行期不监视 DNS；域名指向新地址后，仍要重做 `--replace-config` 并重启。
+- 域名只在读配置的那几次做有界解析：`network-profile` 校验自己写出的文档时一次，`join`（含 `--replace-config`）重写成员配置时再一次；结果写进 `member.json`。运行期不监视 DNS，也不重新解析：把域名指向新地址后，运行中的旧进程仍用 `member.json` 里的旧地址，实测窗口内没有出现新解析，外层报文也仍然只发向旧地址。那个窗口没有落盘的业务回显，能引用的只有抓包与 DNS 日志。
+- 所以地址变更的持久配置只有上面这一条路径：改网络配置，`--replace-config` 重写，再重启让新文档生效。
+- 运行期仍能通信不等于重新解析。实测对端换址后，未改配置的旧进程仍能在新地址上和对端收发；抓包只能证明继续收发，不能证明本端改写过保存的对端地址。这不改变上面三步的操作约定。
 
 ## 9. 观测与分层诊断
 
@@ -386,14 +388,14 @@ sudo bash /root/bee-release/scripts/uninstall-bee.sh
 
 ## 12. 已实测与未验收
 
-### 12.1 已实测（隔离双实例，systemd 262，真实 PID 1）
+### 12.1 已实测（隔离 guest，systemd 262，真实 PID 1）
 
-以下结果来自两个完全私有的 `systemd-nspawn` guest（各自的 rootfs、`/proc`、mount 与 network
-namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本文流程走完。不涉及物理主机的
-systemd 通路。
+以下结果来自完全私有的 `systemd-nspawn` guest（各自的 rootfs、`/proc`、mount 与 network
+namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本文流程走完。这份二进制不涉及
+物理主机的 systemd 通路；其中各项分别由两 guest 或三 guest 的独立运行得到，不是同一次运行的
+全部结果。
 
 - 安装不启动、`bee` 包装脚本，以及脚本对来源、权限、已有同名文件冲突的拒绝。
-- **本轮没有重验**：`--upgrade` 的 `.previous` 备份与回滚、幂等重装、卸载与重装后的字节级保留。这些只有安装脚本层面的隔离复验，不属于本次 PID 1 证据。
 - 首装按本文 §3 执行：`bee identity-create` 建 Authority 与设备身份，`ticket-issue` 签票，`network-profile` 生成钉住对端公钥的 profile，`join` 写出成员配置，`host-config` 生成宿主配置。身份与票据由本轮临时 Authority 经真实 CLI 签发，不是 `mesh-lab fixture`。
 - `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
 - `RuntimeDirectory=/run/bee` 在启动时以 `bee:bee 0700` 建立、`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 为 `root:bee 0660`；连续失败三次后 `start-limit-hit` 生效。
@@ -401,6 +403,9 @@ systemd 通路。
 - `stop` 后 `start` 恢复同一身份；强制终止活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
 - **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位。已证明的条目：A→B 的 64 KiB TCP 逐字节一致；A→B 与 B→A 的 IPv4 UDP 逐字节回显一致；A→B 的 IPv6 UDP 逐字节回显一致。
 - **固定 DNS 引导已验证**：profile 的 `bootstrap_endpoints` 写主机名，`join` 在本地做一次有界解析后把解析到的 IP 写进 `member.json`（运行期不再解析）。
+- **DNS 换址循环**：三个 guest 里跑真实 `bee.service` 与 `bee-host.socket`，A 的 profile 把 bootstrap 写成域名，`join` 在本地解析一次后把地址写进 `member.json`；随后只改这条 DNS 记录、对端不动，运行中的旧进程继续用 `member.json` 里的旧地址，窗口内没有出现任何新解析，外层报文也仍然只发向旧地址。再只把对端搬到一个新地址（改它的网络配置、`--replace-config` 重写成员配置、重启它的服务），本端仍未重解析、配置也未改。最后按 §8 对本端执行 `--replace-config` 并重启。
+- **换址后的持久配置与身份**：重启前后是同一设备身份（node 与公钥相同），TUN 的业务地址不变，`state/member.sequence` 与 `state/service/.first-start` 两个 inode 不变，旧文档备份为同目录的 `member.json.previous`；重启后外层只在新地址上与对端收发，业务 IPv4 UDP 与 IPv4 TCP 都逐字节一致。这一组的业务证据只有这两项 IPv4 回显，且只走了「对端先迁、本端后迁」这一个顺序；身份证据限于记录里两次采到的同一对 node 与公钥，以及上面两个 inode，同目录其余持久文件没有在重启后逐个比对。
+- **部分撤路由**：同一台机器上的三个成员里，第三个成员的短时票据到期后，宿主侧的助手在同一成员进程（MainPID 不变）存活期间收到两次路由视图更新，从「两条对端」改成「一条对端」，并由它自己确认；内核里被撤那一方的 `/32` 与 `/128` 消失，另一方的两条保留，另一方的 IPv4 UDP 与 IPv4 TCP 仍然逐字节一致，被撤方的同一业务变成不可达。这里能认定的是「同一个 Bridge 实例、成员进程与助手进程都没有重启、也没有全撤」；两次更新请求各自由哪个线程发出、是否出自同一条连接都没有证明。IPv6 只核对了路由的增删，没有跑 IPv6 业务。
 
 ### 12.1.1 已实测（两台物理主机，经既有 WireGuard 隧道承载）
 
@@ -410,35 +415,73 @@ systemd 通路。
 - 业务往返：一台主动发起、另一台用独立接收进程监听 TUN 地址，三项都逐字节一致 —— IPv4 TCP 64 KiB、IPv4 UDP、IPv6 UDP。
 - **只测了单向发起**：另一方向（由接收端主动发起新连接）没有测。该机自身的入站策略不放行这类新连接，本轮的放行范围只覆盖外层隧道流量，不能用它代替内层流量。
 - 停启同身份：`stop` 后 `start` 恢复同一身份，TUN 地址不变，首次启动标记仍在。
-- 卸载保留状态：执行卸载脚本后单元与 `bee` 命令被移除、`bee` 账户保留，而身份、成员配置与持久状态文件的 inode 与大小前后一致。这里核对的是「文件没有被重建、替换或删除」，**不是**逐字节比对。
+- 卸载保留状态：执行卸载脚本后单元与 `bee` 命令被移除、`bee` 账户保留，而记录里列出的那几个持久文件（`state/service/m6.state`、`state/member.sequence`、`identity`）的 inode 与大小前后一致。这里核对的是「文件没有被重建、替换或删除」，**不是**逐字节比对。
+- **二进制升级与回滚**：两端都是在本文流程下装好并正常运行的主机；按 §7 先停 `bee.service` 与 `bee-host.socket`（升级脚本会拒绝在服务运行中升级），再用 `install-bee.sh --upgrade` 并 `daemon-reload`：二进制被替换，旧二进制落到 `mesh-lab.previous`；三个单元与包装脚本的哈希与本次发布一致，所以没有生成单元级 `.previous`（脚本只对内容不同的单元建备份，包装脚本本来就没有 `.previous`）。脚本不启动服务，也不碰账户与 `/var/lib/bee`。启动后两端 `ready`、同一 node 标识、同一 TUN 地址，外层仍只绑隧道接口，业务逐字节一致。随后按 §7 手工回滚：停服务、把 `.previous` 装回、`daemon-reload`、启动；`--version` 回到升级前的提交，两端再次 `ready`，身份与 TUN 地址不变，业务同样逐字节一致。
+- **升级不重建状态**：升级前、升级后、回滚后三次取同一组哈希与 inode，`identity`、`member.json`、`device.ticket`、`peer.ticket`、`network.json`、`state/service/m6.state`、`state/service/.first-start` 的哈希与 inode 都不变；`state/member.sequence` 与 `state/service/m6.sequence` 内容变、inode 与大小不变。单独的 stop/start 循环对照显示只有这两个序号文件会变，所以升级期间的变化与普通重启同源，是序号日志的合法追加，不是升级改写了状态。
 
 ### 12.2 未验收
 
-- **不依赖隧道的裸网卡直连**：第 12.1.1 节的两台物理主机结果承载在既有 WireGuard 隧道上，物理网卡直接互连的形态没有验证。
-- **物理主机上的反向发起**：第 12.1.1 节只测了一台主动发起的方向，另一方向由接收端发起新连接没有测。
 - **常驻公网部署**：本文的单元与流程不在公网提供服务，也不提供中继；`public_deployment_allowed`
   在所有输出中恒为 `false`，公共 DHT、公共 STUN、公共 Relay 均未启用。
-- **固定 DNS 的换址循环**：域名只在 `join` 那一次解析；域名指向新地址后仍需 `--replace-config`
-  并重启，这条循环没有实测。
-- **`--upgrade` 的 `.previous` 回滚、幂等重装、卸载后重装的字节级保留**：只有安装脚本层面的
-  隔离复验，不属于第 12.1 节的 PID 1 证据。
+- **单元随版本变化的回滚与二次升级**：第 12.1.1 节升级前后的两个版本之间只有一源文件变化，
+  `packaging/` 与 `scripts/` 逐字相同，所以三个单元的哈希在升级前后一致、没有生成单元级
+  `.previous`。「单元本身随版本变化时的 `.previous` 备份与单元回滚」因此没有实测；
+  「已有 `.previous` 时二次升级应被拒绝」也没有构造。
+- **卸载后重装的字节级保留**：另有一次运行在卸载前后比对了十个持久文件的 `sha256`，全部相同；
+  这与第 12.1.1 节那次只核对 inode 与大小不是同一轮。卸载后没有重装，因此「重装后沿用同一状态」
+  仍未验证。
+- **换址只测了一个顺序**：换址那一组只走了「对端先迁到新地址、本端后迁」的顺序，「本端单独迁、
+  对端不动」没有做；对端迁址后的那个观察窗口里也只有一条 IPv4 UDP 回显，没有 TCP。
+- **不依赖隧道的裸网卡直连在 systemd 下**：裸网卡业务已经通过，但它走的是 `member-host-native`
+  前台入口，不是本文的 `bee.service`／`bee-host.socket`／`bee-host@.service`，见第 12.2.1 节。
 
-### 12.2.1 关于 `member-host-native` 的边界
+### 12.2.1 `member-host-native` 这条独立入口
 
 `member-host-native` 是另一条入口：它由前台 `sudo` 直接启动，**不经过** `bee.service`、
 `bee-host.socket`、`bee-host@.service`，因此它的任何结果都不计入本文的 systemd 交付验收。
+下面两段都只说明这条入口。
 
-该入口上做过一次短期受控的跨 NAT 试点，用的是按本文 §2 构建、启用 `connectivity-mapping`
-的二进制，经一次 NAT-PMP 映射打通外层 UDP。分几次独立试次得到的结果是：正向 IPv4 TCP 与
-正向 IPv4 UDP 逐字节一致，反向 IPv4 UDP 在映射有效期内、且对端为该方法临时放行后逐字节一致。
-切换放行规则会改变结果，撤销规则后同一负载不再回显。
+同交换机裸网卡（不依赖任何隧道）：两台主机各用现成的 `member-host-native` 与一份限时双端许可，
+外层 UDP 只绑物理网卡上的地址与端口。IPv4 TCP 64 KiB、IPv4 UDP、IPv6 UDP 三项由两端各自主动
+发起，六个方向全部逐字节一致；外层监听只在该物理网卡地址上，同一过滤条件下隧道接口与 Tailscale
+接口的抓包为 0 包，两端 `show` 的路径都是 `direct`，未经过 NAT 或中继。为了让默认放行的那一端
+不把这个临时监听暴露给同网其它地址，本轮在两端 IPv4 与 IPv6 的 INPUT 顶部按唯一注释增删了只
+匹配该接口、该对端与本试点端口的短期规则（外层规则另匹配对端的二层地址）：启动监听前先插入
+限制，规则带自动撤回期限，收尾后两侧 INPUT 与试点前逐字一致。这一步是宿主侧的临时放行，不是
+产品能力；默认策略、其它链与其它表都没有改。
 
-因此它可以作为「运行期数据能被逐字节交付」的参考，但**不代表**：反向 TCP、反向 IPv6、
-物理主机的 systemd 通路、常驻公网服务或中继已经验收。这些能力的现状见第 12.2 节。
+跨区：同一入口在一条已建立的 UDP 会话上做到反向 IPv4 TCP 64 KiB 与反向 IPv6 UDP 逐字节一致，
+即由接收端先监听、对端主动新建连接与数据报。外层用的是单次端口保持的 NAT-PMP 映射；映射在租期
+到期前用映射方自己的撤销请求撤掉并拿到成功回执，没有建立第二个映射，也没有对照映射。放行只在
+接收端针对该 TUN、本次两个业务地址与测试端口临时添加，未写永久规则、未 reload。本段只测了两个
+协议的反向方向，没有测其他公网端口、其他节点，真实跨区 Relay 仍无已批准的入口。
+
+两段都不代表：常驻公网部署、公网可达、真实跨区 Relay、`bee.service` 下的 systemd 承载，或产品
+本身会替操作者改宿主防火墙。
 
 早期还有一次发生在同一类入口上的 `throw` 路由冲突观测：某台试点机的 Tailscale 把 ULA
 镜像成策略路由 `throw`，助手据此 fail-closed。当前版本已改为不把明确的 `throw` 当作覆盖前缀，
 所以那次观测只说明当时的那个环境，不能当作当前版本的结论；该环境此后没有按同样方式复测。
+
+### 12.2.2 隔离环境里的两条可选验收脚本
+
+这两条都只在本机自有的 user／network namespace 里跑真实进程，需要显式参数才执行，不是默认的
+`cargo test` 内容；它们不访问公网、不读真实设备，也不改宿主网络。两者都是测试侧验收手段，不是
+产品的一项能力；需要的工具（`python3`、`unshare`、`ip`、`nsenter`、`nft` 或 `iptables`，以及构建好的
+`mesh-lab`）由调用方准备。
+
+- **Relay 兜底**：`scripts/relay-fallback-check.py` 起三个真实 `member-daemon` 和真实 TUN，用
+  OUTPUT 链精确丢弃两端之间的外层 UDP，依次跑丢弃、放通、再丢弃、再放通四个阶段。中继阶段业务
+  经第三个成员逐字节交付、两端 `scheduler.flows` 的下一跳都指向它、它的中继转发计数增加；直连
+  阶段业务 flow 绑回对端、中继转发增量归零。每个阶段都同时核对 `scheduler.paths[].next_hop`、
+  `scheduler.flows` 的实际下一跳、中继转发增量与应用层逐字节回显。
+- **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `apps/mesh-lab/examples/dht-private-lab.rs`
+  起两个真实 `member-daemon`，静态配置里的 `bootstraps` 为空，两端只通过一个只绑 loopback、
+  按 `LoopbackLab` 过滤目标的私有 Mainline testnet 找到彼此。先跑两条负例（合规 key 下没有记录；
+  记录在但不在合规 key 下，且此时查询确实发生过、有记录可复核），再跑正例：只经这条发现路径
+  装上邻居与路径、1024 字节内核 UDP 逐字节回显，公告计数保持为零。该 fixture 是测试替身，不是
+  生产 DHT 服务器，也不做公网公告；产品路径仍要求公告来自真实的端口映射观测，因此生产侧的发布
+  入口仍是缺口，公共 DHT 没有开启。
 
 ### 12.3 其他证据边界
 
@@ -456,7 +499,7 @@ bash -n scripts/install-bee.sh
 bash scripts/uninstall-bee-check.sh
 ```
 
-最后一条需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。
+`bash scripts/uninstall-bee-check.sh` 需要 root；非 root 时脚本会尝试用 `unshare --user --map-root-user` 复现 root 视角，失败则以非零退出。最后一行两条隔离验收需要构建好的 `mesh-lab`，DHT 那条还需要用 `--features connectivity-dht` 构建 `dht-private-lab` 示例作为 router，并要求本机允许创建自有 user／network namespace。
 
 | 命令 | 能证明 | 不能证明 |
 | --- | --- | --- |
@@ -465,5 +508,6 @@ bash scripts/uninstall-bee-check.sh
 | `cargo test --workspace --locked` | 默认 feature 下的单元、属性、固定向量与 CLI 回归，与 `scripts/check.sh` 跑的是同一组检查和测试 | systemd 接线、跨机互通、NAT 行为；它不执行需要显式授权、命名空间或物理网络的用例 |
 | `bash -n scripts/install-bee.sh` | 安装脚本可被 bash 解析 | 脚本的安装语义；它不执行任何命令 |
 | `bash scripts/uninstall-bee-check.sh` | 卸载脚本在临时根里的删除范围、幂等、拒绝条件与状态保留，成功输出 `PASS_UNINSTALL_KEEPS_STATE` | 安装脚本本身；真实宿主上的单元与账户操作 |
+| `python3 -B scripts/relay-fallback-check.py --binary <mesh-lab> --deadline <秒>`、`python3 -B scripts/dht-process-check.py --binary <mesh-lab> --router <dht-private-lab> --output <目录> --run` | 自有 user／network namespace 内三个或两个真实 `member-daemon` 的中继回退链与私有 DHT 发现链；两者都要显式参数，不加参数时拒绝而不执行任何实验 | 公网可达、真实 NAT、跨机路径、systemd 承载；DHT 那条用的是仅绑 loopback 的 router fixture，不是生产 DHT 服务器 |
 
 需要真实命名空间、TUN 和业务路径的检查见[常驻成员与本地控制](member-daemon.md)的验证一节和[开发与测试](development.md)。
