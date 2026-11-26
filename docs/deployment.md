@@ -397,27 +397,43 @@ namespace），systemd 作为 PID 1，用公开发布材料按本文流程走完
 - `bee-host@.service` 以 `DevicePolicy=closed` + `DeviceAllow=/dev/net/tun rw` + `CapabilityBoundingSet=cap_net_admin` 运行；`bee.service` 的成员进程 `CapEff=0`、`NoNewPrivs=1`、`Seccomp=2`，且 `/dev/net/tun` 对其不可见。
 - `RuntimeDirectory=/run/bee` 在启动时以 `bee:bee 0700` 建立、`/run/bee/member.sock` 为 `0600`，停止后被移除；助手 socket 为 `root:bee 0660`；连续失败三次后 `start-limit-hit` 生效。
 - TUN 设备能创建并完成 fd 交接（成员日志出现 `ready` 事件并含 `node_ipv4`/`node_ipv6`）。
-- `stop` 后 `start` 恢复同一身份；强杀当月活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
-- **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位；IPv4 UDP 与 IPv6 UDP 各一次逐字节回显完全一致。
+- `stop` 后 `start` 恢复同一身份；强制终止活动助手实例后成员自动重启、重新 `ready`、TUN 地址不变。
+- **认证路径与业务往返已通过**：两端 unit 均 `active`、互指 `target_registered`，TUN 双栈地址与 `/32`、`/128` 路由就位。已证明的条目：A→B 64 KiB TCP 逐字节一致；A→B 与 B→A 的 IPv4 UDP 各一次逐字节回显一致；IPv6 UDP 各一次逐字节回显一致。
 - **固定 DNS 引导已验证**：profile 的 `bootstrap_endpoints` 写主机名，`join` 在本地做一次有界解析后把解析到的 IP 写进 `member.json`（运行期不再解析）。
 
 ### 12.2 未验收
 
 - **真实两台物理主机的 systemd 通路未验证**：上述结果全部来自隔离 guest，不构成物理主机验收。
-- **跨区（经 NAT/公网）的原生入口未验收**：见下文「历史记录」；跨区方向的既有实测只在
-  `member-host-native` 入口上，且依赖额外宿主放行，不属于本文的服务交付路径。
+- **跨区 `member-host-native` 不属于本文的正式 systemd 路径**：它有一次独立的短期受控试点，
+  在当前产品上通过了跨区正向 IPv4 TCP（64 KiB）与 UDP、以及双向 IPv4 UDP；详见 §12.2.1。
+  该试点使用前台 `sudo` 启动的 `member-host-native`，不经过 `bee.service`，因此不构成物理主机的
+  systemd 通路验收，也不代表反向 TCP、反向 IPv6、公网服务或中继已验收。
 - 公共 DHT、公网 Relay、公共 STUN 均未启用，`public_deployment_allowed` 在所有输出中恒为 `false`。
 - 固定 DNS 只覆盖 `join` 那一次解析；域名换址后仍需 `--replace-config` 并重启，这条循环未实测。
 
-### 12.2.1 历史记录（旧的物理机尝试，非当前版本结论）
+### 12.2.1 两件不同的历史事项
 
-早期在两台 Arch 试点机上验证 `member-host-native` 跨区直连时，遇到 Tailscale 把 ULA
-（`fc00::/7`）镜像成策略路由表 220 的 `throw` 路由，助手返回 `HOST_ROUTE_CONFLICT` 并 fail-closed。
+**(a) 旧的物理机 `throw` 路由观测。** 这一条来自更早的两台 Arch 试点机（`archlinux30` 与
+`archlinux31`，同属一个 LAN），与下面 (b) 的机器不是同一组。在其中一台上尝试
+`member-host-native` 时，它的 Tailscale 把 ULA（`fc00::/7`）镜像成策略路由表 220 的
+`throw` 路由，助手返回 `HOST_ROUTE_CONFLICT` 并 fail-closed。
 
-**这段历史不能当作当前版本的行为结论**：`7536290` 已改为不把明确的 `throw` 路由当作覆盖前缀，
-只把真正的转发或终止路由视为冲突。因此该阻塞是否仍存在需要重新实测，不能沿用旧结论，
-也没有被本轮验证为「物理 systemd 已通过」。同一轮跨区试验还跨过 NAT 边界、需要额外的宿主
-防火墙放行，与本文的服务交付路径不同。
+`7536290` 之后已改为不把明确的 `throw` 路由当作覆盖前缀，只把真正的转发或终止路由视为冲突。
+**该物理环境在 `7536290` 之后没有用同样方式复测**，所以这段只作旧环境观测记录，
+既不说明当前版本仍会阻断，也不能被读成物理主机的 systemd 通路已经通过。
+
+**(b) 独立的 `member-host-native` 跨区受控试点。** 另一轮短期受控试点在跨 NAT 的两台机器上
+（`192.168.2.5` 与一台 `work` 主机）使用 `--features connectivity-mapping` 构建的当前产品，
+经过一次 NAT-PMP 映射，得到下列结果：
+
+- 跨区正向 IPv4 TCP 65536 字节逐字节一致；
+- 跨区正向 IPv4 UDP 逐字节一致；
+- 撤销 NAT 映射后由对端主动发起的方向，反向 IPv4 UDP 逐字节一致。
+
+边界很清楚：该试点由前台 `sudo` 直接启动 `member-host-native`，**不是** `bee.service`、
+`bee-host.socket`、`bee-host@.service` 这条路径，因此不计入本文的 systemd 交付验收；
+反向 TCP 与反向 IPv6 未测；没有公网监听、公共 DHT、Relay 或 STUN；对端宿主曾为反向 IPv4
+临时加入一条精确的 firewalld 规则，试点结束即删除。
 
 ### 12.3 其他证据边界
 
