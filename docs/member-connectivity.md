@@ -194,6 +194,7 @@ target/debug/mesh-lab control /absolute/device/control/member.sock '{"op":"statu
 - 打洞负例：伪造、未公告、错误事务、过期、改签名或未知来源 tuple 的 phase 3 不得进入邻接认证，撤权后的迟到包不复活；原生网络 permit 关闭与 socket 代次替换取消轮次且不产生新 IO；目标相关映射夹具不出现 `direct`，home 业务转发继续增长。全部由同一用户态夹具自动完成，不手工注入 Session 或 READY。
 - DATA 原样交付：两叶节点场景检查双向交付；四成员场景只配置 Home bootstrap，Home 同时是业务端点。在同一轮次内先发出十二个方向的数据再轮询，共 4 轮、每方向每轮 512 字节，逐包核对实际发送路径、接收侧认证的相邻发送者和内容，且每台成员的线路 DATA 发送计数只增加自己的发送量。该测试不代替现场应用回显。
 - 正式配置拒绝、同 socket STUN 定期请求、受保护 DHT 配置、`connectivity` 的 `punch`／`mapping_samples` 投影和既有 Mapping／Discovery 生命周期回归。
+- 三节点真实内核网络的 Relay 回退：`scripts/relay-fallback-check.py` 在本机自有的 user／network namespace 内启动三个真实 `member-daemon` 和真实 TUN，用 OUTPUT 链精确丢弃 a↔b 的外层 UDP，验证业务经 home 中继逐字节交付、放通后业务 flow 绑定对端直连、再次丢弃后回到中继；每个阶段同时核对 `scheduler.paths` 的 `next_hop`、`scheduler.flows` 的实际下一跳和 home 的 `mesh_forwarded_packets_total` 增量。
 
 常驻成员另有 `scripts/member-daemon-check.py` 的隔离业务和清理检查，包括双栈 UDP、ping 和 65,536 字节 TCP，见[常驻成员验证](member-daemon.md#验证)。
 
