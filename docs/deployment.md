@@ -472,9 +472,10 @@ namespace），systemd 作为 PID 1，用按本文 §2 构建的二进制与本�
 
 - **Relay 兜底**：`scripts/relay-fallback-check.py` 起三个真实 `member-daemon` 和真实 TUN，用
   OUTPUT 链精确丢弃两端之间的外层 UDP，依次跑丢弃、放通、再丢弃、再放通四个阶段。中继阶段业务
-  经第三个成员逐字节交付、两端 `scheduler.flows` 的下一跳都指向它、它的中继转发计数增加；直连
-  阶段业务 flow 绑回对端、中继转发增量归零。每个阶段都同时核对 `scheduler.paths[].next_hop`、
-  `scheduler.flows` 的实际下一跳、中继转发增量与应用层逐字节回显。
+  经第三个成员逐字节交付、它的中继转发计数增加；直连阶段中继转发增量归零。每个阶段都要求发送侧
+  业务 flow 的下一跳明确指向本阶段目标（中继阶段是那个中继，直连阶段是对端本身），两端仍用
+  `scheduler.paths[].next_hop` 互证路径，再叠加中继转发增量与应用层逐字节回显。只回包的一侧
+  允许暂时没有 flow 条目，不参与这一条判定。
 - **私有 DHT 发现**：`scripts/dht-process-check.py` 加 `apps/mesh-lab/examples/dht-private-lab.rs`
   起两个真实 `member-daemon`，静态配置里的 `bootstraps` 为空，两端只通过一个只绑 loopback、
   按 `LoopbackLab` 过滤目标的私有 Mainline testnet 找到彼此。先跑两条负例（合规 key 下没有记录；
