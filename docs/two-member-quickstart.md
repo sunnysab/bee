@@ -217,4 +217,4 @@ target/debug/mesh-lab control "$SOCKET" '{"op":"stop"}'
 - `mesh-lab fixture` 的参数是目录与数量，只生成本机隔离验证材料：目录须为尚不存在的绝对路径，数量 2–4，Authority 现场生成且私钥不导出，`public_deployment_allowed` 固定为 `false`。它不能替代 `identity-create`／`ticket-issue`，生成的票据、地址、端口不能抄进长期配置。
 - 本文所有地址、路由和端口只落在业务命名空间与协调器自己的 network namespace 内；宿主路由、防火墙、DNS、sysctl、既有连接一律不动。需要普通宿主 TUN 时属于 `member-host` 入口，不在本文范围。
 - 不在本文验收范围：跨物理网络、非回环 scope、真实 NAT 与打洞、原生网络许可与映射、受管治理写入（AddMember／ACL／租约）、不同 uid 的实际连接拒绝、容量耗尽行为。
-- 实测状态：第 1 节脚本的覆盖范围仅限于自己创建并回收的 user/network namespace，成功时只打印 `PASS_OWNED_DAEMON`，不代表真实主机或真实 PID 1 下的结果。两台真实主机、宿主 TUN 的形态尚未完成认证路径与业务往返，卡在宿主既有 ULA 策略路由导致的 `HOST_ROUTE_CONFLICT`；这是环境与产品同时派生 IPv4／IPv6 地址的真实冲突，不是配置错误，也没有现成的开关。详见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。
+- 实测状态：第 1 节脚本的覆盖范围仅限于它自己创建并回收的 user/network namespace，成功时只打印 `PASS_OWNED_DAEMON`，不代表真实主机或真实 PID 1 下的结果。隔离双实例与两台物理主机的实测边界见[部署到一台 Linux 主机](deployment.md#12-已实测与未验收)。
