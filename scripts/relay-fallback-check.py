@@ -57,6 +57,32 @@ def require_relay_delta(phase, expected, delta):
         require(delta == 0, 'RELAY_FALLBACK:DIRECT_USED_RELAY:' + phase)
 
 
+def require_flows(phase, flows, sender, wanted):
+    """这次主动发包那一侧的 flow 绑定必须存在、已解析，且落在本阶段的具体下一跳。
+
+    `sender` 是主动发包的一侧，`wanted` 是本阶段应有的下一跳角色名（中继阶段是 `home`，
+    直连阶段是对端本身）。只回包的一侧允许暂时没有条目，不参与判定；反过来，缺少发送侧
+    条目、空集合、`next_hop` 未解析都不能通过，直连阶段也不能只靠「不是 home」成立。
+    """
+    require(isinstance(flows, dict) and sender in flows,
+            'RELAY_FALLBACK:FLOW_SENDER_MISSING:' + phase + ':' + sender)
+    rows = flows[sender]
+    require(isinstance(rows, list),
+            'RELAY_FALLBACK:FLOW_SHAPE:' + phase + ':' + sender)
+    require(len(rows) > 0,
+            'RELAY_FALLBACK:FLOW_MISSING:' + phase + ':' + sender)
+    for row in rows:
+        require(isinstance(row, dict) and 'next_hop' in row,
+                'RELAY_FALLBACK:FLOW_SHAPE:' + phase + ':' + sender + ':' + str(row))
+        hop = row['next_hop']
+        require(hop is not None,
+                'RELAY_FALLBACK:FLOW_HOP_UNRESOLVED:' + phase + ':' + sender
+                + ':' + str(row.get('path')))
+        require(hop == wanted,
+                'RELAY_FALLBACK:FLOW_WRONG_HOP:' + phase + ':' + sender + ':'
+                + str(hop) + ':' + wanted)
+
+
 def checked(argv, timeout=20):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                             stdin=subprocess.DEVNULL)
@@ -477,18 +503,8 @@ def inner(binary, deadline, outer_netns_fd):
             return counts
 
         def require_flow(phase, flows, expected):
-            """业务 flow 绑定必须与本阶段一致：中继阶段指向 home，直连阶段不指向 home。"""
-            home = members[HOME]['node']
-            for role_name, rows in flows.items():
-                for row in rows:
-                    hop = row['next_hop']
-                    if expected == 'relay':
-                        require(hop == 'home',
-                                'RELAY_FALLBACK:FLOW_NOT_RELAY:' + phase + ':' + role_name
-                                + ':' + str(hop))
-                    else:
-                        require(hop != 'home',
-                                'RELAY_FALLBACK:FLOW_STILL_RELAY:' + phase + ':' + role_name)
+            """A 是本次主动发包的一侧，检查它到 B 的绑定；B 的回显侧允许暂时为空。"""
+            require_flows(phase, flows, 'b', 'home' if expected == 'relay' else 'b')
 
         def stop_daemon(index):
             control(index, {'op': 'stop'}, 'stopped')
