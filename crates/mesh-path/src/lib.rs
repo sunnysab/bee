@@ -18,7 +18,6 @@ pub mod routing;
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
-/// shortcut: tombstones last until restart; add replay-aware generation GC before sustained path churn.
 pub const MAX_PATHS: usize = 1024;
 /// Bound on outstanding source requests awaiting a correlated READY.
 pub const MAX_PENDING: usize = 32;
@@ -99,12 +98,18 @@ struct Path {
 const RETENTION_SECS: u64 = 1440;
 const MAX_REPLAY_SOURCES: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayFloor {
+    issued_until: u64,
+    valid_until: u64,
+}
+
 struct ChurnPolicy {
     source_limit: usize,
     wall: u64,
     mono: u64,
     clock_ready: bool,
-    floors: BTreeMap<NodeId, u64>,
+    floors: BTreeMap<NodeId, ReplayFloor>,
 }
 
 pub struct Installer {
@@ -150,6 +155,12 @@ impl Installer {
             policy.wall = wall;
             policy.mono = policy.mono.max(now_secs);
             policy.clock_ready = true;
+            let retired = self.retirement(now_secs);
+            for path in self.paths.values_mut() {
+                if matches!(path.phase, Phase::Dead | Phase::Draining) {
+                    path.retired = path.retired.or(retired);
+                }
+            }
         }
     }
 
@@ -202,6 +213,10 @@ impl Installer {
         let Some(policy) = &mut self.churn else {
             return Vec::new();
         };
+        // Prune replay floors whose maximum control-envelope lifetime has strictly passed.
+        policy
+            .floors
+            .retain(|_, floor| policy.wall < floor.valid_until);
         let mut removed = Vec::new();
         for (id, path) in &self.paths {
             if retained_paths.contains(id) || !matches!(path.phase, Phase::Dead | Phase::Draining) {
@@ -225,9 +240,13 @@ impl Installer {
             {
                 continue;
             }
-            let issued = issued
+            let issued_until = issued
                 .max(wall_after.saturating_sub(RETENTION_SECS))
                 .saturating_add(300);
+            let floor = ReplayFloor {
+                issued_until,
+                valid_until: issued_until.saturating_add(300),
+            };
             let source = path.hops[0];
             if !policy.floors.contains_key(&source) && policy.floors.len() >= MAX_REPLAY_SOURCES {
                 continue;
@@ -235,8 +254,12 @@ impl Installer {
             policy
                 .floors
                 .entry(source)
-                .and_modify(|floor| *floor = (*floor).max(issued))
-                .or_insert(issued);
+                .and_modify(|existing| {
+                    if floor.issued_until > existing.issued_until {
+                        *existing = floor;
+                    }
+                })
+                .or_insert(floor);
             removed.push(*id);
         }
         for id in &removed {
@@ -257,18 +280,10 @@ impl Installer {
             return Err(Error::Invalid("NOT_SOURCE"));
         }
         self.validate_chain(r, 0, access)?;
-        if let Some(policy) = &self.churn {
-            if !policy.clock_ready {
-                return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
-            }
-            if !self.paths.contains_key(&r.path)
-                && policy
-                    .floors
-                    .get(&r.source)
-                    .is_some_and(|floor| policy.wall <= *floor)
-            {
-                return Err(Error::Invalid("STALE_PATH_REQUEST"));
-            }
+        if let Some(policy) = &self.churn
+            && !policy.clock_ready
+        {
+            return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
         }
         if let Some(p) = self.paths.get(&r.path) {
             if p.generation == r.generation
@@ -375,9 +390,19 @@ impl Installer {
         }
         let lease = lease.unwrap_or(p.lease);
         // First call wins: a repeat of the same id must not move the sent instant,
-        // which READY turns into the lease deadline.
-        if !p.pending.contains_key(&id) && p.pending.len() >= MAX_PENDING {
-            return Err(Error::Invalid("RESOURCE_LIMITED"));
+        // which READY turns into the lease deadline. An uncorrelated request only
+        // holds a slot for one install window.
+        p.pending
+            .retain(|_, (sent_at, _)| now < sent_at.saturating_add(INSTALL_TIMEOUT));
+        if !p.pending.contains_key(&id)
+            && p.pending.len() >= MAX_PENDING
+            && let Some(oldest) = p
+                .pending
+                .iter()
+                .min_by_key(|(req_id, (sent_at, _))| (*sent_at, **req_id))
+                .map(|(req_id, _)| *req_id)
+        {
+            p.pending.remove(&oldest);
         }
         p.pending.entry(id).or_insert((now, lease));
         Ok(())
@@ -466,7 +491,7 @@ impl Installer {
             match phase {
                 Phase::Pending => {
                     let install_at = self.paths[&id].install_at;
-                    if now >= install_at + INSTALL_TIMEOUT {
+                    if now >= install_at.saturating_add(INSTALL_TIMEOUT) {
                         effects.extend(self.abort_path(id, now, REASON_TIMEOUT));
                     }
                 }
@@ -484,17 +509,16 @@ impl Installer {
                     }
                 }
                 Phase::Active => {
-                    let (deadline, refresh_at, stale) = {
-                        let p = &self.paths[&id];
-                        (
-                            p.deadline,
-                            p.refresh_at,
-                            p.pending
-                                .values()
-                                .any(|(at, _)| now >= at + INSTALL_TIMEOUT),
-                        )
+                    let (deadline, refresh_at) = {
+                        let p = self.paths.get_mut(&id).expect("checked");
+                        // Pruning an uncorrelated pending entry must never abort a path
+                        // whose active deadline is still in the future.
+                        p.pending.retain(|_, (sent_at, _)| {
+                            now < sent_at.saturating_add(INSTALL_TIMEOUT)
+                        });
+                        (p.deadline, p.refresh_at)
                     };
-                    if deadline <= now || stale {
+                    if deadline <= now {
                         effects.extend(self.abort_path(id, now, REASON_EXPIRED));
                     } else if now >= refresh_at {
                         effects.push(Effect::New {
@@ -507,7 +531,7 @@ impl Installer {
                             },
                         });
                         let p = self.paths.get_mut(&id).expect("checked");
-                        p.refresh_at = now + interval(lease);
+                        p.refresh_at = now.saturating_add(interval(lease));
                     }
                 }
                 Phase::Draining | Phase::Dead => {}
@@ -589,15 +613,18 @@ impl Installer {
             return Err(Error::Invalid("SOURCE_REFLECTED"));
         }
         self.validate_chain(r, index, access)?;
-        if !self.paths.contains_key(&r.path)
-            && self.churn.as_ref().is_some_and(|policy| {
-                policy
+        if let Some(policy) = &self.churn {
+            if !policy.clock_ready {
+                return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+            }
+            if !self.paths.contains_key(&r.path)
+                && policy
                     .floors
                     .get(&r.source)
-                    .is_some_and(|floor| e.issued <= *floor)
-            })
-        {
-            return Err(Error::Invalid("STALE_PATH_REQUEST"));
+                    .is_some_and(|floor| e.issued <= floor.issued_until)
+            {
+                return Err(Error::Invalid("STALE_PATH_REQUEST"));
+            }
         }
         if ingress != r.hops[index - 1] {
             return Err(Error::Invalid("BAD_INGRESS"));
@@ -631,8 +658,7 @@ impl Installer {
                 r.generation,
                 (ingress, access.neighbors[&ingress]),
                 action,
-                r.lease,
-                now,
+                now.saturating_add(INSTALL_TIMEOUT),
             )?)
         } else {
             None
@@ -752,6 +778,10 @@ impl Installer {
         {
             return Err(Error::Invalid("STALE_HOP_EPOCH"));
         }
+        if phase == Phase::Pending && now >= p.install_at.saturating_add(INSTALL_TIMEOUT) {
+            return Err(Error::Invalid("EXPIRED"));
+        }
+        let install_deadline = p.install_at.saturating_add(INSTALL_TIMEOUT);
         if let Some(existing) = stored {
             if pindex == 0 {
                 if existing != *label {
@@ -781,7 +811,6 @@ impl Installer {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(*label);
             p.next_mode = Some(*offered_ingress);
-            p.install_at = now;
             let target = hops[n - 1];
             Ok(vec![Effect::New {
                 next: up,
@@ -806,8 +835,7 @@ impl Installer {
                     label: *label,
                     mode: *offered_ingress,
                 },
-                lease,
-                now,
+                install_deadline,
             )?;
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(own);
@@ -863,6 +891,11 @@ impl Installer {
             Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
             _ => {}
         }
+        if phase == Phase::Pending
+            && now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT)
+        {
+            return Err(Error::Invalid("EXPIRED"));
+        }
         let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
         if self.labels.get(label)?.lease_until <= now {
             return Err(Error::Invalid("EXPIRED"));
@@ -872,7 +905,8 @@ impl Installer {
                 return Err(Error::Invalid("STALE_HOP_EPOCH"));
             }
             self.labels.activate(label, *path, stored_gen, now)?;
-            self.labels.refresh(label, now + u64::from(lease), now)?;
+            self.labels
+                .refresh(label, now.saturating_add(u64::from(lease)), now)?;
             self.paths.get_mut(path).expect("checked").phase = Phase::Active;
         }
         if pindex + 1 == n {
@@ -909,7 +943,7 @@ impl Installer {
         else {
             return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
         };
-        let (pindex, n, hops, epoch, phase, stored_gen, requested) = {
+        let (pindex, n, hops, epoch, phase, stored_gen) = {
             let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
             (
                 p.index,
@@ -918,7 +952,6 @@ impl Installer {
                 p.epoch,
                 p.phase,
                 p.generation,
-                p.lease,
             )
         };
         if *generation != stored_gen {
@@ -951,21 +984,39 @@ impl Installer {
                 next: hops[pindex - 1],
             }]);
         }
-        if phase == Phase::Pending && !self.current_modes(*path, access) {
-            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+        if phase == Phase::Pending {
+            if now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT) {
+                return Err(Error::Invalid("EXPIRED"));
+            }
+            if !self.current_modes(*path, access) {
+                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            }
         }
-        let Some((sent_at, _)) = self.paths[path].pending.get(request_id).copied() else {
+        let Some((sent_at, expected_lease)) = self.paths[path].pending.get(request_id).copied()
+        else {
             // Stale or duplicate READY: it must never extend a newer refresh.
             return Ok(Vec::new());
         };
-        if *lease != requested {
+        if *lease != expected_lease {
             return Err(Error::Invalid("LEASE_MISMATCH"));
+        }
+        let candidate = sent_at.saturating_add(u64::from(*lease));
+        if phase == Phase::Pending && candidate <= now {
+            return Ok(Vec::new());
         }
         let p = self.paths.get_mut(path).expect("checked");
         p.pending.remove(request_id);
-        p.phase = Phase::Active;
-        p.deadline = sent_at + u64::from(*lease);
-        p.refresh_at = now + interval(*lease);
+        if phase == Phase::Pending {
+            p.phase = Phase::Active;
+            p.deadline = candidate;
+            p.refresh_at = now.saturating_add(interval(*lease));
+        } else if candidate > p.deadline {
+            p.deadline = candidate;
+            p.refresh_at = p.refresh_at.min(now.saturating_add(interval(*lease)));
+        }
+        let deadline = p.deadline;
+        p.pending
+            .retain(|_, (sent, req_lease)| sent.saturating_add(u64::from(*req_lease)) > deadline);
         Ok(Vec::new())
     }
 
@@ -1026,7 +1077,8 @@ impl Installer {
             return Err(Error::Invalid("STALE_HOP_EPOCH"));
         }
         let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
-        self.labels.refresh(label, now + u64::from(*lease), now)?;
+        self.labels
+            .refresh(label, now.saturating_add(u64::from(*lease)), now)?;
         if pindex + 1 == n {
             Ok(vec![Effect::New {
                 next: hops[pindex - 1],
@@ -1071,8 +1123,14 @@ impl Installer {
         if phase == Phase::Dead {
             return Err(Error::Invalid("PATH_DEAD"));
         }
-        let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
-        self.labels.release(label, now)?;
+        if let Some(label) = label
+            && self
+                .labels
+                .get(label)
+                .is_ok_and(|binding| binding.path == *path && binding.generation == *generation)
+        {
+            self.labels.release(label, now)?;
+        }
         let retired = self.retirement(now);
         let path_state = self.paths.get_mut(path).expect("checked");
         path_state.phase = Phase::Draining;
@@ -1186,8 +1244,7 @@ impl Installer {
         generation: u32,
         ingress: (NodeId, IngressMode),
         action: Action,
-        lease: u16,
-        now: u64,
+        install_deadline: u64,
     ) -> Result<u16> {
         self.labels.allocate(Binding::pending(
             self.network,
@@ -1196,7 +1253,7 @@ impl Installer {
             ingress.0,
             action,
             ingress.1,
-            now.saturating_add(u64::from(lease)),
+            install_deadline,
         ))
     }
 
@@ -1304,13 +1361,16 @@ impl Installer {
         })
     }
 
-    /// Bounded table: tombstones are never recycled, so a full table fails closed.
+    /// Live per-source admission (`Pending | Active`); retired tombstones remain bounded by `MAX_PATHS`.
     fn reserve_slot(&self, source: NodeId) -> Result<()> {
         if let Some(policy) = &self.churn
             && self
                 .paths
                 .values()
-                .filter(|path| path.hops.first() == Some(&source))
+                .filter(|path| {
+                    matches!(path.phase, Phase::Pending | Phase::Active)
+                        && path.hops.first() == Some(&source)
+                })
                 .count()
                 >= policy.source_limit
         {
@@ -1531,16 +1591,16 @@ mod retention_tests {
             installer.check_start(&conflicting, &f.access()),
             Err(Error::Invalid("IMMUTABLE_PATH"))
         ));
-        installer
-            .churn
-            .as_mut()
-            .unwrap()
-            .floors
-            .insert(f.source, 100);
-        assert!(matches!(
-            installer.check_start(&f.request(2), &f.access()),
-            Err(Error::Invalid("STALE_PATH_REQUEST"))
-        ));
+        installer.churn.as_mut().unwrap().floors.insert(
+            f.source,
+            ReplayFloor {
+                issued_until: 100,
+                valid_until: 400,
+            },
+        );
+        // A local source never consults its own replay floor; only remote requests do.
+        installer.release([1; 16], 0).unwrap();
+        installer.check_start(&f.request(2), &f.access()).unwrap();
         f.trust.members.get_mut(&f.source).unwrap().data = false;
         assert!(matches!(
             installer.check_start(&f.request(2), &f.access()),
@@ -1737,17 +1797,169 @@ mod retention_tests {
         assert_eq!(legacy.path_count(), 1);
     }
     #[test]
+    fn sent_prunes_expired_pending_and_evicts_the_oldest_when_full() {
+        let f = Fixture::new();
+        let mut i = Installer::new(f.source, f.trust.network);
+        i.enable_churn_policy(2).unwrap();
+        i.observe_time(100, 0);
+        i.start(f.request(1), 0, &f.access()).unwrap();
+        let commit = Payload::Commit {
+            path: [1; 16],
+            generation: 1,
+        };
+        for n in 0..MAX_PENDING as u8 {
+            i.sent(&commit, [n.wrapping_add(1); 16], 0).unwrap();
+        }
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), MAX_PENDING);
+        // A full table admits the newest request by dropping the oldest one.
+        i.sent(&commit, [0xf0; 16], 0).unwrap();
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), MAX_PENDING);
+        assert!(pending.contains_key(&[0xf0; 16]));
+        assert!(!pending.contains_key(&[1; 16]));
+        // Uncorrelated entries only hold a slot for one install window.
+        i.sent(&commit, [0xf1; 16], INSTALL_TIMEOUT).unwrap();
+        let pending = &i.paths[&[1; 16]].pending;
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&[0xf1; 16]));
+    }
+
+    #[test]
+    fn observe_time_backfills_retirement_for_tombstones_created_before_trusted_clocks() {
+        let f = Fixture::new();
+        let mut i = f.receiver();
+        i.handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
+            .unwrap();
+        i.invalidate(f.source, 0);
+        // Model a tombstone that was killed while the policy was not clock-ready yet.
+        i.paths.get_mut(&[1; 16]).unwrap().retired = None;
+        i.churn.as_mut().unwrap().clock_ready = false;
+        assert!(i.paths[&[1; 16]].retired.is_none());
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        // Becoming clock-ready backfills both retention clocks exactly once.
+        i.observe_time(100, 0);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        i.observe_time(200, 100);
+        assert_eq!(i.paths[&[1; 16]].retired, Some((1440, 1540)));
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+    }
+
+    #[test]
+    fn request_clock_is_required_even_for_known_paths() {
+        let f = Fixture::new();
+        let mut i = Installer::new(f.target, f.trust.network);
+        i.enable_churn_policy(2).unwrap();
+        let env = f.envelope(f.request(1), 100);
+        assert!(matches!(
+            i.handle(&env, f.source, 0, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        i.observe_time(100, 0);
+        i.handle(&env, f.source, 0, &f.access()).unwrap();
+        // The transaction is known now, but a clock-less node must still reject it.
+        i.churn.as_mut().unwrap().clock_ready = false;
+        assert!(matches!(
+            i.handle(&env, f.source, 0, &f.access()),
+            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+        ));
+        i.observe_time(100, 0);
+        i.handle(&env, f.source, 0, &f.access()).unwrap();
+    }
+
+    #[test]
     fn replay_floor_capacity_prevents_gc_instead_of_forgetting_history() {
         let f = Fixture::new();
         let mut i = retired(&f);
         i.labels.reap(1440);
         i.labels.reap(1440);
         for byte in 0..=255u8 {
-            i.churn.as_mut().unwrap().floors.insert([byte; 32], 1);
+            i.churn.as_mut().unwrap().floors.insert(
+                [byte; 32],
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 10_000,
+                },
+            );
         }
         assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
         assert_eq!(i.path_count(), 1);
     }
+
+    #[test]
+    fn expired_floors_are_pruned_so_a_full_table_cannot_pin_retired_paths() {
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for byte in 0..=255u8 {
+            i.churn.as_mut().unwrap().floors.insert(
+                [byte; 32],
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 100,
+                },
+            );
+        }
+        // Every stale floor is reclaimable, so the full table does not block GC.
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+        assert!(i.churn.as_ref().unwrap().floors.len() <= MAX_REPLAY_SOURCES);
+        let floor = i.churn.as_ref().unwrap().floors[&f.source];
+        assert_eq!(floor.issued_until, 400);
+        assert!(floor.valid_until > 400);
+    }
+
+    #[test]
+    fn only_unexpired_floors_consume_the_replay_source_budget() {
+        // More than `MAX_REPLAY_SOURCES` expired floors are pruned, never counted.
+        let f = Fixture::new();
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for n in 0..300u16 {
+            let mut key = [0x01; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            i.churn.as_mut().unwrap().floors.insert(
+                key,
+                ReplayFloor {
+                    issued_until: 1,
+                    valid_until: 100,
+                },
+            );
+        }
+        assert_eq!(i.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
+        assert_eq!(i.path_count(), 0);
+        assert_eq!(i.churn.as_ref().unwrap().floors.len(), 1);
+
+        // Exactly `MAX_REPLAY_SOURCES` unexpired floors still block GC by capacity.
+        let mut i = retired(&f);
+        i.labels.reap(1440);
+        i.labels.reap(1440);
+        for n in 0..MAX_REPLAY_SOURCES as u16 {
+            let mut key = [0x02; 32];
+            key[..2].copy_from_slice(&n.to_be_bytes());
+            i.churn.as_mut().unwrap().floors.insert(
+                key,
+                ReplayFloor {
+                    issued_until: 100,
+                    valid_until: 10_000,
+                },
+            );
+        }
+        assert!(i.reap_retired(1540, 1440, &BTreeSet::new()).is_empty());
+        assert_eq!(i.path_count(), 1);
+        assert_eq!(i.churn.as_ref().unwrap().floors.len(), MAX_REPLAY_SOURCES);
+        // Once those floors reach their validity horizon, GC can proceed again.
+        assert_eq!(
+            i.reap_retired(20_000, 20_000, &BTreeSet::new()),
+            vec![[1; 16]]
+        );
+        assert_eq!(i.path_count(), 0);
+    }
+
     #[test]
     fn a_late_abort_for_draining_metadata_cannot_revoke_a_reused_numeric_label() {
         let f = Fixture::new();

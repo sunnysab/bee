@@ -231,6 +231,16 @@ fn offer_label(effects: &[Effect]) -> u16 {
     }
 }
 
+fn new_payload(effects: Vec<Effect>) -> Payload {
+    effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::New { payload, .. } => Some(payload),
+            Effect::Forward { .. } => None,
+        })
+        .expect("expected a signed payload")
+}
+
 fn assert_install(sim: &Sim, path: PathId) {
     for (i, inst) in sim.inst.iter().enumerate() {
         assert_eq!(inst.active_count(), 1, "hop {i} not active");
@@ -567,9 +577,26 @@ fn refresh_correlates_ready_and_extends_then_times_out() {
         .unwrap();
     assert!(matches!(signed, Payload::Refresh { .. }));
     sim.inst[0].sent(&signed, pid(0x99), 20).unwrap();
-    sim.tick_at(0, 30);
+    // Losing the READY only drops the uncorrelated pending entry at 20+INSTALL_TIMEOUT;
+    // it never aborts a path whose active deadline (40) is still in the future.
+    assert!(!sim.tick_at(0, 30).iter().any(|e| matches!(
+        e,
+        Effect::New {
+            payload: Payload::Abort { .. },
+            ..
+        }
+    )));
+    assert_eq!(sim.inst[0].active_count(), 1);
+    assert!(sim.inst[0].route(pid(16), 39).is_ok());
+    assert!(sim.tick_at(0, 40).iter().any(|e| matches!(
+        e,
+        Effect::New {
+            payload: Payload::Abort { .. },
+            ..
+        }
+    )));
     assert_eq!(sim.inst[0].active_count(), 0);
-    assert!(sim.inst[0].route(pid(16), 31).is_err());
+    assert!(sim.inst[0].route(pid(16), 41).is_err());
 }
 
 #[test]
@@ -1008,6 +1035,341 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
     // A graceful release must reject any later signed request (no resurrection).
     sim.inst[0].release(pid(28), 6).unwrap();
     assert!(sim.inst[0].sent(&payload, pid(0xd3), 6).is_err());
+}
+
+#[test]
+fn lost_refresh_does_not_abort_a_path_that_is_still_within_its_lease() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    sim.run(&[0, 1], pid(50), 60, 0);
+    // The refresh signed at t=20 is lost: its pending entry never correlates.
+    let refresh = new_payload(sim.tick_at(0, 20));
+    assert!(matches!(refresh, Payload::Refresh { .. }));
+    sim.inst[0].sent(&refresh, pid(0x70), 20).unwrap();
+    sim.tick_at(0, 40);
+    assert_eq!(sim.inst[0].active_count(), 1);
+    assert!(sim.tick_at(0, 59).iter().all(|e| !matches!(
+        e,
+        Effect::New {
+            payload: Payload::Abort { .. },
+            ..
+        }
+    )));
+    assert!(sim.inst[0].route(pid(50), 59).is_ok());
+    assert!(sim.inst[0].route(pid(50), 60).is_err());
+    // Only the active lease itself retires the path.
+    assert!(matches!(
+        sim.tick_at(0, 60).first(),
+        Some(Effect::New {
+            payload: Payload::Abort { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn reordered_ready_never_regresses_a_newer_deadline() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    sim.run(&[0, 1], pid(51), 60, 0);
+    let first = new_payload(sim.tick_at(0, 20));
+    let second = new_payload(sim.tick_at(0, 40));
+    assert!(matches!(first, Payload::Refresh { .. }));
+    assert!(matches!(second, Payload::Refresh { .. }));
+    sim.inst[0].sent(&first, pid(0x71), 20).unwrap();
+    sim.inst[0].sent(&second, pid(0x72), 40).unwrap();
+    for (id, at) in [(pid(0x72), 45), (pid(0x71), 46)] {
+        let ready = Envelope {
+            issued: 0,
+            id: pid(0x80 + at as u8),
+            origin: sim.ids[1],
+            recipient: sim.ids[0],
+            sequence: at,
+            expires: 200,
+            hop_limit: 8,
+            payload: Payload::Ready {
+                path: pid(51),
+                generation: 1,
+                lease: 60,
+                request_id: id,
+            },
+        };
+        let ingress = sim.ids[1];
+        assert!(sim.try_handle(0, &ready, ingress, at).unwrap().is_empty());
+    }
+    // The newer READY (sent 40 + lease 60) wins; the older one cannot shorten it.
+    assert!(sim.inst[0].route(pid(51), 99).is_ok());
+    assert!(sim.inst[0].route(pid(51), 100).is_err());
+    assert!(sim.tick_at(0, 59).is_empty());
+}
+
+#[test]
+fn pending_relay_releases_an_unlabeled_path_and_forwards_teardown() {
+    let mut sim = Sim::new(3);
+    sim.chain(&[0, 1, 2]);
+    let request = sim.request(&[0, 1, 2], pid(52), 1, 60);
+    let start = sim.try_start(0, request, 0).unwrap();
+    let (_, hop1, _) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
+    // The relay is pending and owns no inbound label before the terminal OFFER.
+    assert_eq!(sim.inst[1].phase(pid(52)), Some(mesh_path::Phase::Pending));
+    assert_eq!(sim.inst[1].labels.occupied(), 0);
+    assert!(matches!(hop1.as_slice(), [Effect::Forward { .. }]));
+    let release = Envelope {
+        issued: 0,
+        id: pid(0x73),
+        origin: sim.ids[0],
+        recipient: sim.ids[2],
+        sequence: 9,
+        expires: 100,
+        hop_limit: 8,
+        payload: Payload::Release {
+            path: pid(52),
+            generation: 1,
+        },
+    };
+    let ingress = sim.ids[0];
+    let effects = sim.try_handle(1, &release, ingress, 0).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Forward { next }] if *next == sim.ids[2]
+    ));
+    assert_eq!(sim.inst[1].phase(pid(52)), Some(mesh_path::Phase::Draining));
+}
+
+#[test]
+fn a_short_lease_still_has_the_full_install_window() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    let request = sim.request(&[0, 1], pid(53), 1, 5);
+    let start = sim.try_start(0, request, 0).unwrap();
+    let (_, hop1, _) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
+    let binding = sim.inst[1].labels.bindings().next().unwrap().1;
+    assert_eq!(binding.state, State::Pending);
+    // Pending labels live for `install_at + INSTALL_TIMEOUT`, not for the lease.
+    assert_eq!(binding.lease_until, mesh_path::INSTALL_TIMEOUT);
+    // The install completes at t=7, well past the 5s lease, and still succeeds.
+    let (to, source, _) = sim.apply(1, hop1.into_iter().next().unwrap(), None, 7);
+    assert_eq!(to, 0);
+    let (to, hop1, ready) = sim.apply(0, source.into_iter().next().unwrap(), None, 7);
+    assert_eq!(to, 1);
+    assert!(matches!(ready.payload, Payload::Commit { .. }));
+    let (to, source, ready) = sim.apply(1, hop1.into_iter().next().unwrap(), None, 7);
+    assert_eq!(to, 0);
+    assert!(matches!(ready.payload, Payload::Ready { .. }));
+    assert!(source.is_empty());
+    assert_install(&sim, pid(53));
+    // READY is anchored to the COMMIT-sent instant, never to READY receipt.
+    assert!(sim.inst[0].route(pid(53), 11).is_ok());
+    assert!(sim.inst[0].route(pid(53), 12).is_err());
+}
+
+#[test]
+fn a_delayed_offer_does_not_extend_the_source_install_window() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    let request = sim.request(&[0, 1], pid(54), 1, 60);
+    let start = sim.try_start(0, request, 0).unwrap();
+    let (_, hop1, _) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
+    let (to, source, _) = sim.apply(1, hop1.into_iter().next().unwrap(), None, 5);
+    assert_eq!(to, 0);
+    assert!(matches!(
+        source.as_slice(),
+        [Effect::New {
+            payload: Payload::Commit { .. },
+            ..
+        }]
+    ));
+    // No READY follows; the window still started when `start` ran, not at t=5.
+    assert!(matches!(
+        sim.tick_at(0, 10).first(),
+        Some(Effect::New {
+            payload: Payload::Abort { .. },
+            ..
+        })
+    ));
+    assert_eq!(sim.inst[0].phase(pid(54)), Some(mesh_path::Phase::Dead));
+}
+
+#[test]
+fn offer_commit_and_ready_after_the_install_window_are_refused() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    let request = sim.request(&[0, 1], pid(55), 1, 60);
+    let start = sim.try_start(0, request, 0).unwrap();
+    let (_, hop1, _) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
+    let Effect::New {
+        payload:
+            Payload::Offer {
+                label,
+                downstream,
+                downstream_label,
+                ..
+            },
+        ..
+    } = hop1.into_iter().next().unwrap()
+    else {
+        panic!("expected an OFFER");
+    };
+    let offer = Envelope {
+        issued: 0,
+        id: pid(0x74),
+        origin: sim.ids[1],
+        recipient: sim.ids[0],
+        sequence: 20,
+        expires: 200,
+        hop_limit: 8,
+        payload: Payload::Offer {
+            ingress: IngressMode::TrustedLab,
+            path: pid(55),
+            index: 1,
+            label,
+            downstream,
+            downstream_label,
+            generation: 1,
+            action: 1,
+            lease: 60,
+        },
+    };
+    let peer = sim.ids[1];
+    assert!(matches!(
+        sim.try_handle(0, &offer, peer, mesh_path::INSTALL_TIMEOUT),
+        Err(mesh_core::Error::Invalid("EXPIRED"))
+    ));
+    let commit = Envelope {
+        issued: 0,
+        id: pid(0x75),
+        origin: sim.ids[0],
+        recipient: sim.ids[1],
+        sequence: 21,
+        expires: 200,
+        hop_limit: 8,
+        payload: Payload::Commit {
+            path: pid(55),
+            generation: 1,
+        },
+    };
+    let ingress = sim.ids[0];
+    assert!(matches!(
+        sim.try_handle(1, &commit, ingress, mesh_path::INSTALL_TIMEOUT),
+        Err(mesh_core::Error::Invalid("EXPIRED"))
+    ));
+    let ready = Envelope {
+        issued: 0,
+        id: pid(0x76),
+        origin: sim.ids[1],
+        recipient: sim.ids[0],
+        sequence: 22,
+        expires: 200,
+        hop_limit: 8,
+        payload: Payload::Ready {
+            path: pid(55),
+            generation: 1,
+            lease: 60,
+            request_id: pid(0x75),
+        },
+    };
+    assert!(matches!(
+        sim.try_handle(0, &ready, peer, mesh_path::INSTALL_TIMEOUT),
+        Err(mesh_core::Error::Invalid("EXPIRED"))
+    ));
+    assert_eq!(sim.inst[0].active_count(), 0);
+    assert_eq!(sim.inst[1].active_count(), 0);
+}
+
+#[test]
+fn retired_sources_do_not_consume_the_live_source_quota() {
+    let mut sim = Sim::new(2);
+    sim.chain(&[0, 1]);
+    sim.inst[0].enable_churn_policy(2).unwrap();
+    sim.inst[0].observe_time(1000, 0);
+    for id in [61, 62] {
+        let request = sim.request(&[0, 1], pid(id), 1, 60);
+        sim.try_start(0, request, 0).unwrap();
+    }
+    let over = sim.request(&[0, 1], pid(63), 1, 60);
+    assert!(matches!(
+        sim.try_start(0, over, 0),
+        Err(mesh_core::Error::Invalid("SOURCE_PATH_LIMIT"))
+    ));
+    // Dead tombstones stay counted in `MAX_PATHS` but free their live slot.
+    sim.tick_at(0, mesh_path::INSTALL_TIMEOUT);
+    for id in [64, 65] {
+        let request = sim.request(&[0, 1], pid(id), 1, 60);
+        sim.try_start(0, request, mesh_path::INSTALL_TIMEOUT)
+            .unwrap();
+    }
+    let over = sim.request(&[0, 1], pid(66), 1, 60);
+    assert!(matches!(
+        sim.try_start(0, over, mesh_path::INSTALL_TIMEOUT),
+        Err(mesh_core::Error::Invalid("SOURCE_PATH_LIMIT"))
+    ));
+    // Releasing a pending path retires it for admission purposes too.
+    sim.inst[0]
+        .release(pid(64), mesh_path::INSTALL_TIMEOUT)
+        .unwrap();
+    sim.inst[0]
+        .release(pid(65), mesh_path::INSTALL_TIMEOUT)
+        .unwrap();
+    for id in [67, 68] {
+        let request = sim.request(&[0, 1], pid(id), 1, 60);
+        sim.try_start(0, request, mesh_path::INSTALL_TIMEOUT)
+            .unwrap();
+    }
+    assert_eq!(sim.inst[0].path_count(), 6);
+}
+
+#[test]
+fn a_repeated_release_cannot_free_a_reused_numeric_label() {
+    let mut sim = Sim::new(3);
+    sim.chain(&[0, 1, 2]);
+    sim.run(&[0, 1, 2], pid(69), 60, 0);
+    let effects = sim.inst[0].release(pid(69), 0).unwrap();
+    sim.deliver(0, effects, None, 0);
+    let label = sim.inst[1].labels.bindings().next().unwrap().0;
+    assert_eq!(
+        sim.inst[1].labels.get(label).unwrap().state,
+        State::Draining
+    );
+    // Let the old binding drain and quarantine out, then reuse its exact label.
+    sim.inst[1].labels.reap(1000);
+    sim.inst[1].labels.reap(1000);
+    assert!(sim.inst[1].labels.get(label).is_err());
+    sim.inst[1].labels = mesh_core::label::Labels::with_start(label);
+    let reused = sim.inst[1]
+        .labels
+        .allocate(mesh_core::label::Binding::pending(
+            sim.trust.network,
+            pid(70),
+            1,
+            sim.ids[0],
+            mesh_core::label::Action::Deliver {
+                peer: sim.ids[2],
+                epoch: EPOCH,
+            },
+            IngressMode::TrustedLab,
+            2000,
+        ))
+        .unwrap();
+    assert_eq!(reused, label);
+    sim.inst[1].labels.activate(reused, pid(70), 1, 0).unwrap();
+    let duplicate = Envelope {
+        issued: 0,
+        id: pid(0x77),
+        origin: sim.ids[0],
+        recipient: sim.ids[2],
+        sequence: 30,
+        expires: 300,
+        hop_limit: 8,
+        payload: Payload::Release {
+            path: pid(69),
+            generation: 1,
+        },
+    };
+    let ingress = sim.ids[0];
+    sim.try_handle(1, &duplicate, ingress, 0).unwrap();
+    let binding = sim.inst[1].labels.get(reused).unwrap();
+    assert_eq!(binding.path, pid(70));
+    assert_eq!(binding.state, State::Active);
 }
 
 #[test]
