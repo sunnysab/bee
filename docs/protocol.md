@@ -6,7 +6,7 @@
 
 | 字节偏移 | 字段 | 当前规则 |
 |---|---|---|
-| 0 | Version/Type | `0x11` 为完整 IP DATA，`0x12` 为加密分片；没有增加头字节 |
+| 0 | Version/Type | `0x11` 为完整 IP 包或已协商的测速消息，`0x12` 为加密分片；没有增加头字节 |
 | 1 | TTL | 非零，中继转发前验证，逐跳递减 |
 | 2..4 | Label | 接收方本地非零 `u16`，大端；中继换成本跳出站 Label |
 | 4..12 | Counter | `u64` 大端线上编码，同一 Session/方向跨 Path 共用，不能回退 |
@@ -31,6 +31,7 @@ Header 之后是加密 payload 与 16B AEAD tag；HopAuth 另追加 16B HopTag�
 
 | Type | 消息 | 作用 |
 |---|---|---|
+| `0x0001` | E2E SESSION_READY | 非关键测速能力；双方声明后可使用。旧端点可忽略 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID |
 | `0x8002` | SIGNAL | 绑定 SessionMode |
 | `0x8003` | OFFER | 绑定 IngressMode/HopKeyEpoch |

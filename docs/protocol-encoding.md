@@ -2,7 +2,7 @@
 
 本文件定义报文的线上与落盘编码、认证域和有界预算。使用规则、运行限制与安全前置条件见[协议与兼容性](protocol.md)。所有整数为无符号大端，唯一例外是 DATA nonce 中的 Counter 使用小端；结构体内存布局不是 ABI。
 
-DATA 的 `0x11` 表示完整 IP 包，`0x12` 表示加密分片。[分片规则](adr/0006-overlay-fragmentation.md)规定签名路径预算，最大 DATA 整帧为 1472B；CONTROL 的 UDP 运行时上限为 1200B。
+DATA 的 `0x11` 表示完整 IP 包或已协商的测速消息，`0x12` 表示加密分片。[分片规则](adr/0006-overlay-fragmentation.md)规定签名路径预算，最大 DATA 整帧为 1472B；CONTROL 的 UDP 运行时上限为 1200B。
 
 字节标记、签名域和持久文件名都是兼容性约定。标记中的历史前缀仅用于匹配既有格式，不能当作功能名，也不能在不迁移数据或协商协议版本的情况下改写。
 
@@ -83,6 +83,23 @@ nonce = 0x00000000 || counter:u64_le        （12B）
 
 重放窗口固定 4096 位。达到 `2^32` 包或会话满 3600 秒后拒绝继续加密，必须重新握手、换新 Epoch 与新 Path/Label；旧 Epoch 通过旧 Label 排空，释放最后引用后才删除并清零 Session。Counter、密钥与 Label 不跨进程重启恢复。
 
+### 测速明文
+
+仅双方通过 E2E `SESSION_READY` 协商后可用。测速消息沿已安装的 HopAuth 路径放入单个 `0x11` 帧，不分片，也不交给 TUN。外层标签、计数器、AEAD 与 HopTag 的编码保持不变；中继按普通 DATA 转发。
+
+明文格式为 `be 4e 43 48 || version:u8=1 || kind:u8 || body`，总长最多 1152B。`run` 为非零 `u32`。
+
+| Kind | 消息 | Body |
+|---|---|---|
+| 1 | Ping | `run:u32 \|\| seq:u32` |
+| 2 | Pong | `run:u32 \|\| seq:u32` |
+| 3 | Chunk | `run:u32 \|\| seq:u32 \|\| data[1..1138]` |
+| 4 | Begin | `run:u32 \|\| budget_ms:u16 \|\| budget_bytes:u32` |
+| 5 | End | `run:u32 \|\| sent_bytes:u32 \|\| elapsed_ms:u32` |
+| 6 | Summary | `run:u32 \|\| received_bytes:u32 \|\| received_packets:u16 \|\| elapsed_ms:u16` |
+
+Pong 回显 Ping 的 `run` 与 `seq`。Summary 只统计唯一 Chunk 序号和负载，`elapsed_ms` 由接收端单调时钟计量；为 0 表示时长不可用。吞吐使用 Summary 的时长，不使用 End 的时长。
+
 ## CONTROL 信封
 
 固定 25B header、186B 最小 signed body，UDP 整帧最大 1200B。先校验 25B 头、两层长度、总帧上限、已注册类型、HopLimit 1..8 与广播/定向 recipient 规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。core 对原始字节验签、核验成员与时间，然后解析 payload。
@@ -121,17 +138,18 @@ nonce = 0x00000000 || counter:u64_le        （12B）
 
 REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且每次重建取新随机值。同 PathID 的内容与 generation 不可变，旧世代不得替换已有事务。
 
-## 关键 TLV 注册
+## TLV 注册
 
 | Type | 适用消息 | Value |
 |---|---|---|
+| `0x0001` | E2E SESSION_READY（非关键，可选） | `version:u8=1`（1B）；双方的已验签 READY 均携带时才启用测速 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID[16]，必须存在且非零 |
 | `0x8002` | SIGNAL（所有 Noise 步骤） | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与 prologue 及已保存 HandshakeID 的模式一致 |
 | `0x8003` | OFFER | `IngressMode:u8 || HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |
 | `0x8004` | E2E SESSION_READY（可选） | `version:u8=1 || max_inner:u16=65535 || max_frame:u16=1472`（5B）；缺失表示只支持 Type1 |
 | `0x8005` | PATH_REQUEST（可选） | `frame_budget:u16`（2B），1200..1472；缺失表示 1200 策略 |
 
-这些项缺失、出现未知值或长度错误、重复，或由错误消息类型携带，均拒绝。`0x8001` 把 READY 关联到具体 COMMIT/REFRESH；仅按 PathID 匹配不能延长租约。
+必填项缺失、出现未知值或长度错误、重复，或由错误消息类型携带，均拒绝。`0x8001` 把 READY 关联到具体 COMMIT/REFRESH；仅按 PathID 匹配不能延长租约。
 
 `0x8004` 的交集按 E2E Epoch 冻结：发起方基于本地支持与对端声明求交集后重新构造自己的确认，不盲目回显；响应方检查确认是自己声明的子集。Neighbor 模式不得授予业务能力。`0x8005` 的预算在双方 READY/hash/Epoch 校验后生效，与 PathID/generation 一同不可变。
 

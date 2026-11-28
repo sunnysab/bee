@@ -62,6 +62,19 @@ SIGKILL 无法优雅清理，可能留下 socket。确认原进程已经退出�
 
 另外的 `member`、`member-native` 入口仍使用 stdin、1～900 秒期限，并拒绝 `control_socket`。
 
+## 通道测速
+
+```bash
+bee bench fd42:6::1234
+bee bench fd42:6::1234 --channel udp6 --json
+```
+
+目标可以是对端的 Bee 内网 IP 或完整 Node ID。默认逐条测量已就绪的通道；`--channel` 可筛选 `udp4`、`udp6`、`tcp4` 或 `tcp6`。筛选的是外层承载，与目标 IP 的地址族无关。若成员使用非默认控制 socket，通过 `--socket <path>` 指定。
+
+测速复用成员现有的加密会话和 socket，无需另开监听，也不依赖 `ping` 或 `iperf3`。对端未协商测速能力时，命令返回 `BENCH_UNSUPPORTED`。受管网络暂不支持此命令，以免绕过内层 IP ACL。
+
+RTT 是往返时间。接收吞吐基于对端实际收到的去重负载和对端测量时长，不代表链路峰值。中继结果中的承载和下一跳描述发端首跳；回程与之不同时，`reply` 描述本端观察到的入站末跳。
+
 ## 宿主 TUN 入口
 
 `member-host HOST_CONFIG` 建普通宿主 TUN，`member-host-native HOST_CONFIG PERMIT` 在既有原生网络许可下做同样的事。入口需要完整的两份配置：宿主配置（管理员持有，0600）和它指向的成员配置。
