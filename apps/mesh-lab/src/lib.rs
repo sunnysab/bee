@@ -12,7 +12,7 @@ use mesh_core::{
     label::{Action, Ingress, RelayPolicy, State as LabelState},
     random,
     rebind::{Config as RebindConfig, Observation, Rebindings},
-    session::{Decrypted, Handshake, Mode, NeighborSession, Session},
+    session::{E2ePayload, Handshake, Mode, NeighborSession, Session},
 };
 use mesh_path::{Access, Effect, Installer};
 use mesh_wire::{FrameKind, classify};
@@ -30,6 +30,8 @@ mod audit_tests;
 mod authorization;
 #[cfg(target_os = "linux")]
 pub mod autonomy;
+#[cfg(target_os = "linux")]
+mod bench;
 #[cfg(all(
     target_os = "linux",
     any(feature = "connectivity", feature = "connectivity-dht")
@@ -507,6 +509,8 @@ pub struct Node {
     sessions: BTreeMap<(NodeId, EpochId), Session>,
     reassembler: Reassembler,
     fragmentation_enabled: bool,
+    #[cfg(target_os = "linux")]
+    bench: bench::State,
     preferred: BTreeMap<NodeId, EpochId>,
     hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
     hop_preferred: BTreeMap<NodeId, EpochId>,
@@ -730,6 +734,8 @@ impl Node {
             sessions: BTreeMap::new(),
             reassembler: Reassembler::default(),
             fragmentation_enabled: true,
+            #[cfg(target_os = "linux")]
+            bench: bench::State::default(),
             preferred: BTreeMap::new(),
             hop_keys: BTreeMap::new(),
             hop_preferred: BTreeMap::new(),
@@ -2015,6 +2021,20 @@ impl Node {
         now: u64,
         target: Option<Endpoint>,
     ) -> Result<Datagram> {
+        self.sign_packet_with(next, recipient, payload, (wall, now), target, false)
+    }
+
+    /// `announce_bench` is set only for an E2E SESSION_READY this build can answer;
+    /// it adds the non-critical capability TLV to the signature domain and nothing else.
+    fn sign_packet_with(
+        &mut self,
+        next: NodeId,
+        recipient: NodeId,
+        payload: &Payload,
+        (wall, now): (u64, u64),
+        target: Option<Endpoint>,
+        announce_bench: bool,
+    ) -> Result<Datagram> {
         self.paths.observe_time(wall, now / 1000);
         self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
@@ -2032,9 +2052,18 @@ impl Node {
                 Some(request.path),
             )?;
         }
-        let bytes =
+        let bytes = if announce_bench {
+            self.signer.encode_session_ready_with_bench(
+                &self.identity,
+                self.trust.network,
+                recipient,
+                payload,
+                wall,
+            )?
+        } else {
             self.signer
-                .encode(&self.identity, self.trust.network, recipient, payload, wall)?;
+                .encode(&self.identity, self.trust.network, recipient, payload, wall)?
+        };
         let id = bytes[9..25].try_into().expect("encoded header");
         let signed = mesh_wire::envelope::SignedFrame::decode(&bytes, UDP_MAX)?;
         self.paths
@@ -2069,9 +2098,26 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Datagram> {
-        let packet = self.sign_packet(next, recipient, payload, wall, now, None)?;
+        self.send_new_with(next, recipient, payload, wall, now, false)
+    }
+    fn send_new_with(
+        &mut self,
+        next: NodeId,
+        recipient: NodeId,
+        payload: &Payload,
+        wall: u64,
+        now: u64,
+        announce_bench: bool,
+    ) -> Result<Datagram> {
+        let packet =
+            self.sign_packet_with(next, recipient, payload, (wall, now), None, announce_bench)?;
         self.transmit(&packet, now)?;
         Ok(packet)
+    }
+    /// Bench is a Linux member-session capability. Other targets and non-member
+    /// Sessions never announce it, so their READY bytes stay exactly as before.
+    fn bench_announce(&self) -> bool {
+        cfg!(target_os = "linux")
     }
     fn effects(
         &mut self,
@@ -3930,16 +3976,31 @@ impl Node {
                             .sessions
                             .get_mut(&(source, epoch))
                             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
-                            .decrypt_data(&bytes[..data_len])?;
+                            .decrypt_e2e(&bytes[..data_len])?;
                         let packet = match decoded {
-                            Decrypted::Packet(packet) => packet,
-                            Decrypted::Fragment(fragment) => {
+                            E2ePayload::Packet(packet) => packet,
+                            E2ePayload::Fragment(fragment) => {
                                 let Some(packet) =
                                     self.reassembler.insert(source, epoch, fragment, now)?
                                 else {
                                     return Ok(());
                                 };
                                 packet
+                            }
+                            E2ePayload::Bench(message) => {
+                                if !matches!(mode, IngressMode::HopAuth { .. }) {
+                                    return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    self.bench_deliver(source, epoch, peer, kind, message, now)?;
+                                    return Ok(());
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let _ = message;
+                                    return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+                                }
                             }
                         };
                         self.check_management_packet(source, false, &packet, Some(now))?;
@@ -4610,7 +4671,11 @@ impl Node {
                     }
                     return self.effects(vec![Effect::Forward { next }], Some(raw), wall, now);
                 }
-                self.signal_at(e, wall, now, (Some(endpoint), udp_arrival))
+                // Read Bench support from the bytes that just verified this signature, before the
+                // handler freezes it into the Session. A legacy sender reports false.
+                let peer_bench =
+                    matches!(&e.payload, Payload::SessionReady { .. }) && e.bench_supported(raw)?;
+                self.signal_at(e, wall, now, (Some(endpoint), udp_arrival), peer_bench)
             }
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
@@ -4677,14 +4742,18 @@ impl Node {
     }
     #[cfg(test)]
     fn signal(&mut self, e: &Envelope, wall: u64, now: u64) -> Result<Vec<Datagram>> {
-        self.signal_at(e, wall, now, (None, false))
+        // A direct call carries no received bytes, so no peer Bench capability exists.
+        self.signal_at(e, wall, now, (None, false), false)
     }
+    /// `peer_bench` is the Bench capability the caller read out of the same
+    /// SESSION_READY bytes whose signature was verified; every other payload passes `false`.
     fn signal_at(
         &mut self,
         e: &Envelope,
         wall: u64,
         now: u64,
         arrival: (Option<Endpoint>, bool),
+        peer_bench: bool,
     ) -> Result<Vec<Datagram>> {
         let (address, udp_arrival) = arrival;
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
@@ -4947,7 +5016,12 @@ impl Node {
                         .get(&next)
                         .is_some_and(|n| n.endpoints.contains_key(&a.address))
                 });
-                let packet = if *step == 1 || *mode == Mode::NeighborAuth {
+                let announce = matches!(&response, Payload::SessionReady { .. })
+                    && *mode == Mode::EndToEnd
+                    && self.bench_announce();
+                let packet = if announce {
+                    self.sign_packet_with(next, e.origin, &response, (wall, now), None, true)?
+                } else if *step == 1 || *mode == Mode::NeighborAuth {
                     self.sign_packet(next, e.origin, &response, wall, now, reply_address)?
                 } else {
                     self.sign_packet(next, e.origin, &response, wall, now, None)?
@@ -5000,11 +5074,18 @@ impl Node {
                 }
                 let negotiated =
                     mode == Mode::EndToEnd && self.fragmentation_enabled && *fragmentation;
+                // Bench is frozen by the same signed READY: this build must announce it, the peer
+                // must announce it, and only an E2E Session can carry it. A legacy peer announces
+                // nothing, so the unchanged Session keeps refusing Bench with BENCH_UNSUPPORTED.
+                let negotiated_bench =
+                    mode == Mode::EndToEnd && peer_bench && self.bench_announce();
                 if mode == Mode::EndToEnd {
-                    self.sessions
+                    let session = self
+                        .sessions
                         .get_mut(&(e.origin, *epoch))
-                        .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
-                        .negotiate_fragmentation(negotiated)?;
+                        .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
+                    session.negotiate_fragmentation(negotiated)?;
+                    session.negotiate_bench(negotiated_bench)?;
                 }
                 let mut confirmation = e.payload.clone();
                 if let Payload::SessionReady { fragmentation, .. } = &mut confirmation {
@@ -5022,7 +5103,16 @@ impl Node {
                         self.transmit(&packet, now)?;
                         packet
                     } else {
-                        self.send_new(next, e.origin, &confirmation, wall, now)?
+                        // The confirming READY carries the same capability TLV, so the other
+                        // side freezes the identical value from its own verified bytes.
+                        self.send_new_with(
+                            next,
+                            e.origin,
+                            &confirmation,
+                            wall,
+                            now,
+                            self.bench_announce(),
+                        )?
                     };
                     vec![packet]
                 } else {

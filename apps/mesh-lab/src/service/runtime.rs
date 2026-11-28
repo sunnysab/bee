@@ -1218,6 +1218,7 @@ async fn serve_config(
                 transport.tick(&mut node, wall, now)?;
             }
             bridge.pump(&mut node, wall, now)?;
+            node.bench_tick(now);
             if let Some(active) = &mut guest
                 && let Err(error) = active.pump(&mut node, wall, now)
             {
@@ -1364,6 +1365,21 @@ async fn serve_config(
                     "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
                     "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let removed=exposures.remove(&id).ok_or_else(bad)?;retiring.retire(removed.proxy,daemon);Ok(json!({"event":"exposure_stopped"}))}
                     "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
+                    "bench_start"=>{
+                        keys(&v,&["op","target","channel"])?;
+                        let target=text(&v,"target")?;
+                        let peer=match target.parse::<std::net::IpAddr>() {
+                            Ok(address)=>bridge.bench_resolve(&node,address,now)?,
+                            Err(_)=>decode::<32>(target)?,
+                        };
+                        let channel=v.get("channel").map(|_|text(&v,"channel")).transpose()?;
+                        node.bench_start(peer,channel,now)
+                    },
+                    "bench_status"=>{
+                        keys(&v,&["op","run_id"])?;
+                        let id=u32::from_be_bytes(decode::<4>(text(&v,"run_id")?)?);
+                        node.bench_status(id)
+                    },
                     _=>Err(Error::Invalid("SERVICE_COMMAND_NOT_ALLOWED")),
                 }
             });
@@ -1387,7 +1403,11 @@ async fn serve_config(
             }
             if stop { break; }
             let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
-            let delay = bridge.maintenance_delay();
+            let delay = if node.bench.running() {
+                bridge.maintenance_delay().min(Duration::from_millis(10))
+            } else {
+                bridge.maintenance_delay()
+            };
             let next_command = tokio::select! {
                 biased;
                 _ = stop_signal(&mut signals) => { break; },

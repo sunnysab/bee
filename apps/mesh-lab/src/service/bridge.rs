@@ -327,6 +327,34 @@ impl Bridge {
         conflict_list(&self.conflicts)
     }
 
+    pub(super) fn bench_resolve(&self, node: &Node, address: IpAddr, now: u64) -> Result<NodeId> {
+        node.check_host_routes()?;
+        if node.management_state().is_some() {
+            return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
+        }
+        if self.host_unconfirmed {
+            return Err(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"));
+        }
+        if self.quarantine.contains(&address) {
+            return Err(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"));
+        }
+        let peer = if self.host.is_some() {
+            self.host_forward.get(&address).copied()
+        } else {
+            derived_addresses(node.id(), eligible_members(node, now))
+                .addresses
+                .get(&address)
+                .copied()
+        }
+        .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
+        if peer == node.id() {
+            return Err(Error::Invalid("BAD_ENDPOINT"));
+        }
+        node.check_member_lease(node.id(), now, true)?;
+        node.check_member_lease(peer, now, true)?;
+        Ok(peer)
+    }
+
     /// Startup materialization must never consume or forward a business packet.
     pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
         Ok(Self::startup_ready(self.materialize(node, now)?))

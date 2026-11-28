@@ -139,6 +139,29 @@ impl Node {
             })
             .unwrap_or_default()
     }
+    pub(crate) fn bench_paths(&self, peer: NodeId, now: u64) -> Vec<ReadyTransport> {
+        let Some(target) = self
+            .enrollment
+            .as_ref()
+            .and_then(|state| state.controller.targets.get(&peer))
+        else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for managed in &target.paths {
+            for ipv6 in [false, true] {
+                if managed.family.is_some_and(|family| family != ipv6) {
+                    continue;
+                }
+                if let Ok(ready) = self.path_transport(managed.id, ipv6, now)
+                    && ready.peer == peer
+                {
+                    paths.push(ready);
+                }
+            }
+        }
+        paths
+    }
     pub fn mesh_flow_bindings(&self) -> Vec<(FlowKey, PathId)> {
         self.enrollment
             .as_ref()
