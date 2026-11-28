@@ -84,6 +84,38 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
+        let (id, sequence) = self.next_id()?;
+        encode(identity, network, recipient, payload, now, id, sequence)
+    }
+
+    /// `SESSION_READY` whose signature also covers the Bench capability TLV.
+    /// Plain `encode` keeps producing the byte-identical legacy frame.
+    pub fn encode_session_ready_with_bench(
+        &mut self,
+        identity: &Identity,
+        network: [u8; 32],
+        recipient: NodeId,
+        payload: &Payload,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        if !matches!(payload, Payload::SessionReady { .. }) {
+            return Err(Error::Invalid("BENCH_READY_REQUIRED"));
+        }
+        let p = payload.encode_session_ready_with_bench()?;
+        let (id, sequence) = self.next_id()?;
+        encode_body(
+            identity,
+            network,
+            recipient,
+            payload.code(),
+            &p,
+            now,
+            (id, sequence),
+        )
+    }
+
+    /// One sequence reservation and one random message id for either encoding.
+    fn next_id(&mut self) -> Result<(PathId, u64)> {
         if self.next >= self.end {
             return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
         }
@@ -93,7 +125,7 @@ impl ControlSender {
             .next
             .checked_add(1)
             .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
-        encode(identity, network, recipient, payload, now, id, sequence)
+        Ok((id, sequence))
     }
 }
 fn encode(
@@ -105,17 +137,39 @@ fn encode(
     id: PathId,
     sequence: u64,
 ) -> Result<Vec<u8>> {
-    let announce = matches!(payload.code(), 13 | 14 | 16);
+    let p = payload.encode()?;
+    encode_body(
+        identity,
+        network,
+        recipient,
+        payload.code(),
+        &p,
+        now,
+        (id, sequence),
+    )
+}
+
+/// Envelope framing over already encoded payload bytes; the signature covers them as given.
+fn encode_body(
+    identity: &Identity,
+    network: [u8; 32],
+    recipient: NodeId,
+    code: u8,
+    p: &[u8],
+    now: u64,
+    slot: (PathId, u64),
+) -> Result<Vec<u8>> {
+    let (id, sequence) = slot;
+    let announce = matches!(code, 13 | 14 | 16);
     if announce != (recipient == [0; 32]) {
         return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
     }
-    let p = payload.encode()?;
     let body_len = BODY_MIN + p.len();
     if HEADER + body_len > UDP_MAX {
         return Err(Error::Invalid("CONTROL_TOO_LARGE"));
     }
     let mut out = b"MCTL".to_vec();
-    out.extend([1, payload.code(), 8]);
+    out.extend([1, code, 8]);
     out.extend((body_len as u16).to_be_bytes());
     out.extend(id);
     out.extend(network);
@@ -141,6 +195,35 @@ fn signature_input(frame: &[u8]) -> Result<Vec<u8>> {
     Ok(input)
 }
 impl Envelope {
+    /// Bench capability announced by the signed E2E `SESSION_READY` in `frame`.
+    ///
+    /// This is not an independent verification API. It is meant to be called
+    /// inside the receive path that already ran `Envelope::decode(frame, trust,
+    /// now)` on these exact bytes; it repeats the frame walk only to read the
+    /// TLV out of the signed payload instead of a re-encoding. Callers must pass
+    /// the same received bytes, and the fields re-read here must equal the
+    /// verified envelope, otherwise `BENCH_READY_MISMATCH` is returned.
+    /// Legacy senders and non-`SESSION_READY` messages report `false`.
+    pub fn bench_supported(&self, frame: &[u8]) -> Result<bool> {
+        if !matches!(self.payload, Payload::SessionReady { .. }) {
+            return Ok(false);
+        }
+        let parsed = mesh_wire::envelope::SignedFrame::decode(frame, UDP_MAX)
+            .map_err(|_| Error::Invalid("BENCH_READY_MISMATCH"))?;
+        if parsed.header.message_id != self.id
+            || parsed.header.message_type != 0x02
+            || *parsed.recipient != self.recipient
+            || parsed.sequence != self.sequence
+            || parsed.issued != self.issued
+            || parsed.expires != self.expires
+            || crate::identity::node_id(parsed.origin_public) != self.origin
+            || Payload::decode(parsed.header.message_type, parsed.payload)? != self.payload
+        {
+            return Err(Error::Invalid("BENCH_READY_MISMATCH"));
+        }
+        Ok(mesh_wire::control::session_ready_has_bench(parsed.payload)?)
+    }
+
     pub fn decode(frame: &[u8], trust: &Trust, now: u64) -> Result<Self> {
         let parsed = mesh_wire::envelope::SignedFrame::decode(frame, UDP_MAX)?;
         if *parsed.network != trust.network {

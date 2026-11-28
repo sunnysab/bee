@@ -11,6 +11,7 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+use mesh_wire::bench::BenchMessage;
 use mesh_wire::{DataHeader, HEADER_LEN};
 use std::sync::{
     Arc,
@@ -301,6 +302,7 @@ impl Handshake {
             replay: Replay::default(),
             born: now_monotonic,
             fragmentation: None,
+            bench: None,
         })
     }
 }
@@ -323,11 +325,21 @@ pub struct Session {
     replay: Replay,
     born: u64,
     fragmentation: Option<bool>,
+    bench: Option<bool>,
 }
 /// Only the Session can produce a fragment authenticated under its E2E key.
+/// `decrypt_data` keeps this shape so existing callers compile unchanged.
 pub enum Decrypted {
     Packet(Vec<u8>),
     Fragment(AuthenticatedFragment),
+}
+
+/// Authenticated end-to-end payload. Only this crate can build a fragment or a
+/// Bench message, and a Bench plaintext is never an inner IP packet.
+pub enum E2ePayload {
+    Packet(Vec<u8>),
+    Fragment(AuthenticatedFragment),
+    Bench(BenchMessage),
 }
 
 impl Session {
@@ -338,6 +350,19 @@ impl Session {
         }
         self.fragmentation = Some(enabled);
         Ok(())
+    }
+
+    /// The same READY that freezes fragmentation also freezes Bench support.
+    pub fn negotiate_bench(&mut self, enabled: bool) -> Result<()> {
+        if self.bench.is_some_and(|old| old != enabled) {
+            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
+        }
+        self.bench = Some(enabled);
+        Ok(())
+    }
+
+    pub fn bench_enabled(&self) -> bool {
+        self.bench == Some(true)
     }
 
     /// Read-only scheduling hint; `reserve` remains the authoritative nonce/age boundary.
@@ -430,10 +455,48 @@ impl Session {
             .collect()
     }
 
+    /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
+    /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
+    pub fn encrypt_bench(
+        &self,
+        message: &BenchMessage,
+        label: u16,
+        ttl: u8,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        if !self.bench_enabled() {
+            return Err(Error::Invalid("BENCH_NOT_NEGOTIATED"));
+        }
+        let plaintext = message.encode()?;
+        self.seal(
+            &plaintext,
+            mesh_wire::DATA_PREFIX,
+            self.reserve(1, now)?,
+            label,
+            ttl,
+        )
+    }
+
     /// &mut serializes replay check + authenticate + commit across every receiving Path.
+    /// A Bench plaintext is not an IP packet and is refused here.
     pub fn decrypt_data(&mut self, frame: &[u8]) -> Result<Decrypted> {
+        match self.decrypt_e2e(frame)? {
+            E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
+            E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
+            E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
+        }
+    }
+
+    /// Authenticated payload classification: `0x12` is a fragment, a Bench magic
+    /// is a Bench message, anything else must be a whole inner IP packet.
+    ///
+    /// A Bench plaintext only decodes after `negotiate_bench(true)`; without it the
+    /// frame is refused with `BENCH_UNSUPPORTED`. Either way it never reaches a
+    /// TUN device. A caller that dispatches Bench must use this method.
+    pub fn decrypt_e2e(&mut self, frame: &[u8]) -> Result<E2ePayload> {
         let header = DataHeader::decode(frame)?;
-        if frame[0] == mesh_wire::fragment::DATA_PREFIX && self.fragmentation != Some(true) {
+        let fragment = frame[0] == mesh_wire::fragment::DATA_PREFIX;
+        if fragment && self.fragmentation != Some(true) {
             return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
         }
         if !self.replay.allows(header.counter) {
@@ -443,7 +506,7 @@ impl Session {
             .map_err(|_| Error::Invalid("KEY_SIZE"))?;
         let mut aad = self.recv_aad.clone();
         aad[b"mesh-data-v1\0".len()] = frame[0];
-        let packet = cipher
+        let plaintext = cipher
             .decrypt(
                 &nonce(header.counter),
                 Payload {
@@ -453,12 +516,21 @@ impl Session {
             )
             .map_err(|_| Error::Invalid("AEAD_INVALID"))?;
         self.replay.commit(header.counter);
-        if frame[0] == mesh_wire::fragment::DATA_PREFIX {
-            Ok(Decrypted::Fragment(AuthenticatedFragment::decode(&packet)?))
-        } else {
-            validate_ip(&packet)?;
-            Ok(Decrypted::Packet(packet))
+        if fragment {
+            return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
+                &plaintext,
+            )?));
         }
+        // A Bench first byte cannot be a legal inner packet, so this test has no
+        // false positive; refusing it here names the missing capability.
+        if mesh_wire::bench::is_bench(&plaintext) {
+            if !self.bench_enabled() {
+                return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+            }
+            return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
+        }
+        validate_ip(&plaintext)?;
+        Ok(E2ePayload::Packet(plaintext))
     }
 
     pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {

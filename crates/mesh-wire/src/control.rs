@@ -30,6 +30,14 @@ pub const SERVICE_PAYLOAD_MAX: usize = 989;
 pub const MANAGEMENT_MESSAGE_MAX: usize = 985;
 pub const MANAGEMENT_PAYLOAD_MAX: usize = 989;
 pub const HISTORICAL_MEMBERSHIP_TLV: u16 = 0x8008;
+/// Non-critical E2E `SESSION_READY` TLV announcing Bench capability; value is `[1]`.
+/// Old senders omit it, old receivers ignore it, and a relay forwards the signed
+/// bytes unchanged. It only extends the existing signature domain.
+pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
+/// Fixed `SESSION_READY` fields before `ExtensionsLen`.
+const SESSION_READY_FIXED: usize = 66;
+/// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
+const BENCH_CAPABILITY_VALUE: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -628,6 +636,34 @@ impl Payload {
         Ok(b)
     }
 
+    /// `SESSION_READY` bytes that also announce Bench support. Everything else,
+    /// including the fixed fields and the Fragment TLV, keeps the canonical
+    /// encoding; the non-critical TLV is inserted in ascending type order.
+    pub fn encode_session_ready_with_bench(&self) -> Result<Vec<u8>, ControlError> {
+        if !matches!(self, Self::SessionReady { .. }) {
+            return Err(invalid("bench capability requires session ready"));
+        }
+        let mut b = self.encode()?;
+        if b.len() < SESSION_READY_FIXED + 2 {
+            return Err(ControlError::Extensions("missing extension length"));
+        }
+        let ext = b.split_off(SESSION_READY_FIXED);
+        if ext.len() < 2 || usize::from(u16::from_be_bytes([ext[0], ext[1]])) != ext.len() - 2 {
+            return Err(ControlError::Extensions("extension length mismatch"));
+        }
+        let mut tlv = Vec::with_capacity(ext.len() + 3);
+        tlv.extend(BENCH_CAPABILITY_TLV.to_be_bytes());
+        tlv.extend(1u16.to_be_bytes());
+        tlv.push(BENCH_CAPABILITY_VALUE);
+        tlv.extend_from_slice(&ext[2..]);
+        if tlv.len() > MAX_EXTENSION_BYTES {
+            return Err(ControlError::Extensions("extension block too large"));
+        }
+        b.extend(u16_len(tlv.len())?.to_be_bytes());
+        b.extend(tlv);
+        Ok(b)
+    }
+
     pub fn decode(code: u8, b: &[u8]) -> Result<Self, ControlError> {
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
@@ -1186,6 +1222,50 @@ fn invalid(what: &'static str) -> ControlError {
     ControlError::Invalid(what)
 }
 
+/// Reports the Bench TLV in `SESSION_READY` payload bytes that `Payload::decode`
+/// already accepted. The walk stays strict so a caller cannot read a capability
+/// out of malformed bytes.
+pub fn session_ready_has_bench(payload: &[u8]) -> Result<bool, ControlError> {
+    let mut rest = payload
+        .get(SESSION_READY_FIXED..)
+        .ok_or(ControlError::Truncated)?;
+    if rest.len() < 2 {
+        return Err(ControlError::Truncated);
+    }
+    let ext_len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    rest = &rest[2..];
+    if rest.len() != ext_len {
+        return Err(ControlError::Extensions("extension length mismatch"));
+    }
+    let mut bench = false;
+    let mut last = None;
+    let mut count = 0;
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return Err(ControlError::Extensions("truncated tlv header"));
+        }
+        let ty = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+        if rest.len() - 4 < len {
+            return Err(ControlError::Extensions("tlv value overrun"));
+        }
+        count += 1;
+        if count > MAX_EXTENSIONS || last.is_some_and(|previous| ty <= previous) {
+            return Err(ControlError::Extensions("tlv order or count"));
+        }
+        last = Some(ty);
+        let value = &rest[4..4 + len];
+        if ty == BENCH_CAPABILITY_TLV {
+            if value != [BENCH_CAPABILITY_VALUE] {
+                return Err(ControlError::Extensions("bench capability"));
+            }
+            bench = true;
+        }
+        rest = &rest[4 + len..];
+    }
+    Ok(bench)
+}
+
 /// Walks a bounded strictly ordered TLV block without re-encoding signed bytes.
 fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError> {
     if rest.len() > MAX_EXTENSION_BYTES {
@@ -1270,6 +1350,11 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                     return Err(ControlError::Extensions("fragment capability"));
                 }
                 *fragmentation = true;
+            }
+            (BENCH_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
+                if value != [BENCH_CAPABILITY_VALUE] {
+                    return Err(ControlError::Extensions("bench capability"));
+                }
             }
             (FRAME_BUDGET_TLV, Payload::Request(request)) => {
                 let bytes: [u8; 2] = value
