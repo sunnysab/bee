@@ -35,6 +35,9 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["met
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tun-rs = { version = "=2.8.18", default-features = false }
+
 [dev-dependencies]
 # The UPnP fixture is judged by the same IGD client the product uses.
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }

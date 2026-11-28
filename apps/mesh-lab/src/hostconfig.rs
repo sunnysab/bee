@@ -44,7 +44,7 @@ fn absolute(path: &Path) -> Result<()> {
 
 /// 纯渲染：只把已经确定的取值写成宿主策略文档，不做查询、不碰文件系统。
 ///
-/// 不写 `tun_gso` 字段，指令入口因而看到默认关闭的读侧分段卸载。
+/// 不写 `tun_gso` 字段，宿主入口默认自动协商读侧分段卸载。
 fn render(
     runtime_uid: u32,
     runtime_gid: u32,
@@ -287,8 +287,8 @@ pub fn run(arguments: &[String]) -> Result<Value> {
         "runtime_gid": account.gid,
         "tun_name": tun_name,
         "allowed_prefixes": prefixes,
-        // 宿主入口的读侧分段卸载保持默认关闭；要打开它的文档必须由管理员自己写。
-        "tun_gso": false,
+        // 这是配置策略，实际设备格式由宿主入口协商决定。
+        "tun_gso": "auto",
     }))
 }
 
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(value["runtime_gid"], json!(1001));
         assert_eq!(value["tun_name"], json!(DEFAULT_TUN_NAME));
         assert_eq!(value["allowed_prefixes"], json!(DEFAULT_PREFIXES.to_vec()));
-        // 字段表恰好这几项：`tun_gso` 不写出来，宿主入口因而保持默认关闭。
+        // 字段表恰好这几项：`tun_gso` 不写出来，宿主入口采用自动协商。
         assert_eq!(value.as_object().unwrap().len(), 5);
         assert!(value.get("tun_gso").is_none());
         let mut names: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
@@ -359,7 +359,7 @@ mod tests {
             code(policy::Config::parse(broken.as_bytes()).map(|_| ())),
             "HOST_TUN_NAME"
         );
-        // 默认不写 `tun_gso`：既有的可选字段因此保持默认关闭。
+        // 默认不写 `tun_gso`，宿主入口采用自动协商。
         let text = String::from_utf8(rendered()).unwrap();
         assert!(!text.contains("tun_gso"));
         assert!(!text.contains("\"tun_gso\""));

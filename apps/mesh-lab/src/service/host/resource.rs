@@ -140,10 +140,19 @@ impl Resource {
         // The namespace recorded below must be the one the device was created in, so a change
         // around the creation is refused rather than attributed to the wrong namespace.
         let before = netns()?;
-        // The device is created with exactly the format the handover declares below, so the child
-        // can check the descriptor against that one value instead of guessing.
-        let vnet_hdr = created_vnet_hdr(config.tun_gso);
-        let file = crate::tun::create_exclusive(&name, config.tun_gso)?;
+        // 交接只声明实际创建的格式；自动协商仅在能力不支持时回退。
+        let (file, vnet) = match config.tun_gso {
+            Some(false) => (crate::tun::create_exclusive(&name, false)?, false),
+            Some(true) => (crate::tun::create_exclusive(&name, true)?, true),
+            None => match crate::tun::create_exclusive(&name, true) {
+                Ok(file) => (file, true),
+                Err(error) if crate::tun::unsupported_offload(&error) => {
+                    (crate::tun::create_exclusive(&name, false)?, false)
+                }
+                Err(error) => return Err(error.into()),
+            },
+        };
+        let vnet_hdr = created_vnet_hdr(vnet);
         let namespace = netns()?;
         if before != namespace {
             return Err(Error::Invalid("HOST_NETNS_CHANGED"));

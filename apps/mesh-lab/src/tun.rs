@@ -77,8 +77,11 @@ const GSO_TCPV6: u8 = 4;
 const TCP_PROTOCOL: u8 = 6;
 /// Offset of the TCP checksum field inside the TCP header.
 const TCP_CSUM_OFFSET: usize = 16;
+#[cfg(test)]
 const TCP_FIN: u8 = 0x01;
+#[cfg(test)]
 const TCP_PSH: u8 = 0x08;
+#[cfg(test)]
 const TCP_CWR: u8 = 0x80;
 /// `TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6`: complete a checksum and segment TCP for both families.
 const TUN_OFFLOAD: u32 = 0x07;
@@ -273,8 +276,9 @@ impl Tun {
             let Some(frame) = self.read_super_frame()? else {
                 return Ok(None);
             };
+            let decoded = decode_frame(frame);
             self.progressed = true;
-            match decode_frame(&frame) {
+            match decoded {
                 Ok(segments) => {
                     self.segments = segments;
                     return Ok(self.segments.pop_front());
@@ -304,12 +308,9 @@ impl Tun {
         std::mem::take(&mut self.progressed)
     }
 
-    /// One header-bearing frame. The buffer lives in the handle and is grown once to one byte
-    /// above the largest frame this module accepts, so an oversized frame still fills it and is
-    /// refused by the size bound instead of being parsed as a shorter packet, while a steady read
-    /// path does not allocate and clear a fresh buffer per frame. The frame is copied out at its
-    /// real length because the segments cut from it outlive the buffer.
-    fn read_super_frame(&mut self) -> Result<Option<Vec<u8>>> {
+    /// 读取一帧并按实际长度借用句柄中的缓冲区。缓冲区比允许的最大帧多一个字节，
+    /// 超长帧会触发长度限制，分段结果拥有独立的输出缓冲区。
+    fn read_super_frame(&mut self) -> Result<Option<&mut [u8]>> {
         let capacity = VNET_HDR + SUPER_MAX + 1;
         if self.scratch.len() < capacity {
             self.scratch.resize(capacity, 0);
@@ -329,7 +330,7 @@ impl Tun {
                 Err(error) => return Err(error.into()),
             }
         };
-        Ok(Some(self.scratch[..len].to_vec()))
+        Ok(Some(&mut self.scratch[..len]))
     }
 
     /// One packet is one write, and only a complete write counts as success. A device that carries
@@ -442,6 +443,20 @@ fn create_file(name: &str, exclusive: bool, vnet: bool) -> std::io::Result<File>
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(DEVICE)?;
+    // 只在卸载设备上查询能力，普通入口保持原有权限与 ioctl 行为。
+    if vnet {
+        let mut features: libc::c_uint = 0;
+        // SAFETY: 内核向有效的整数指针写入设备支持的标志。
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETFEATURES, &mut features) } < 0 {
+            return Err(offload_error());
+        }
+        if features & IFF_VNET_HDR as libc::c_uint == 0 {
+            return Err(unsupported(std::io::Error::new(
+                ErrorKind::Unsupported,
+                "TUN_VNET_UNSUPPORTED",
+            )));
+        }
+    }
     let mut request = request(name);
     // SAFETY: the ifreq and owned TUN descriptor stay live; the validated name is NUL-terminated.
     let attached = unsafe {
@@ -463,22 +478,50 @@ fn create_file(name: &str, exclusive: bool, vnet: bool) -> std::io::Result<File>
     Ok(file)
 }
 
-/// Turns the fresh `IFF_VNET_HDR` device into the exact contract the read side parses. The header
-/// length is a device setting rather than a constant, the endianness decides how every field is
-/// decoded, and the offload mask decides whether a super packet can arrive at all, so each of the
-/// three is read back from the kernel. There is no fallback: a device that keeps a header but
-/// cannot be read with these rules fails creation.
+#[derive(Debug)]
+struct UnsupportedOffload(std::io::Error);
+
+impl std::fmt::Display for UnsupportedOffload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for UnsupportedOffload {}
+
+fn unsupported(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(ErrorKind::Unsupported, UnsupportedOffload(error))
+}
+
+pub(crate) fn unsupported_offload(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<UnsupportedOffload>())
+}
+
+fn offload_error() -> std::io::Error {
+    classify_offload_error(std::io::Error::last_os_error())
+}
+
+fn classify_offload_error(error: std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS) => unsupported(error),
+        _ => error,
+    }
+}
+
+/// 三项设置均在交接前完成；只有明确不支持能力的错误可由自动模式回退。
 fn negotiate(file: &File, name: &str) -> std::io::Result<()> {
     let fd = file.as_raw_fd();
     let mut size: libc::c_int = VNET_HDR as libc::c_int;
     // SAFETY: TUNSETVNETHDRSZ reads one integer through the pointer; the descriptor is owned here.
     if unsafe { libc::ioctl(fd, libc::TUNSETVNETHDRSZ, &mut size) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(offload_error());
     }
     let mut actual_size: libc::c_int = 0;
     // SAFETY: same shape, and TUNGETVNETHDRSZ stores one integer.
     if unsafe { libc::ioctl(fd, libc::TUNGETVNETHDRSZ, &mut actual_size) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(offload_error());
     }
     if actual_size != VNET_HDR as libc::c_int {
         return Err(refused("TUN_VNET_HEADER_SIZE"));
@@ -489,20 +532,19 @@ fn negotiate(file: &File, name: &str) -> std::io::Result<()> {
     let mut little_endian: libc::c_int = 1;
     // SAFETY: TUNSETVNETLE reads one integer through the pointer; the descriptor is owned here.
     if unsafe { libc::ioctl(fd, libc::TUNSETVNETLE, &mut little_endian) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(offload_error());
     }
     let mut actual_endian: libc::c_int = 0;
     // SAFETY: same shape; TUNGETVNETLE stores one integer through the pointer.
     if unsafe { libc::ioctl(fd, libc::TUNGETVNETLE, &mut actual_endian) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(offload_error());
     }
     if actual_endian != 1 {
         return Err(refused("TUN_VNET_ENDIAN"));
     }
-    // TUNSETOFFLOAD takes the mask itself, not a pointer. The kernel refuses a mask whose bits it
-    // cannot honour, so success is the negotiation evidence and a failure is never downgraded.
+    // TUNSETOFFLOAD 接收掩码值；成功表示内核接受了全部请求的能力。
     if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, TUN_OFFLOAD as libc::c_ulong) } < 0 {
-        return Err(refused("TUN_OFFLOAD_REFUSED"));
+        return Err(offload_error());
     }
     let mut actual = request(name);
     // SAFETY: TUNGETIFF fills the writable ifreq from the live descriptor.
@@ -638,11 +680,11 @@ impl Header {
 /// checksum is completed; a super packet is cut into one packet per `gso_size` payload slice. Every
 /// other header is refused, because a header this module does not complete must never reach the
 /// caller as if it were a plain packet.
-fn decode_frame(frame: &[u8]) -> Result<VecDeque<Vec<u8>>> {
+fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
     if frame.len() < VNET_HDR {
         return Err(Error::Invalid("TUN_VNET_TRUNCATED"));
     }
-    let (header, packet) = frame.split_at(VNET_HDR);
+    let (header, packet) = frame.split_at_mut(VNET_HDR);
     let header = Header::decode(header);
     if header.flags & !KNOWN_FLAGS != 0 {
         return Err(Error::Invalid("TUN_VNET_FLAGS_UNKNOWN"));
@@ -690,7 +732,7 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
     if field + 2 > packet.len() {
         return Err(Error::Invalid("TUN_CSUM_OFFSET"));
     }
-    let sum = !fold(ones_sum(&packet[l4..], 0));
+    let sum = !tun_rs::checksum(&packet[l4..], 0);
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
     if packet[0] >> 4 == 4 {
         fix_ipv4(&mut packet[..l4]);
@@ -701,7 +743,7 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
 /// Cuts one TCP super packet into MTU-sized segments. Every rule below is refused rather than
 /// guessed around: a header whose lengths, offsets or type do not describe exactly this packet
 /// would otherwise produce segments with a wrong payload, sequence or checksum.
-fn split(packet: &[u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Result<()> {
+fn split(packet: &mut [u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Result<()> {
     if packet.len() > SUPER_MAX {
         return Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"));
     }
@@ -760,62 +802,22 @@ fn split(packet: &[u8], header: &Header, out: &mut VecDeque<Vec<u8>>) -> Result<
     if count > MAX_SEGMENTS {
         return Err(Error::Invalid("TUN_GSO_SEGMENTS"));
     }
-    let sequence = u32::from_be_bytes([
-        packet[ip + 4],
-        packet[ip + 5],
-        packet[ip + 6],
-        packet[ip + 7],
-    ]);
-    let identity = if version == 4 {
-        u16::from_be_bytes([packet[4], packet[5]])
-    } else {
-        0
+    let mut buffers = vec![vec![0u8; ip + tcp + slice]; count];
+    let mut sizes = vec![0usize; count];
+    let virtio = tun_rs::VirtioNetHdr {
+        flags: header.flags,
+        gso_type: header.gso_type,
+        hdr_len: header.hdr_len as u16,
+        gso_size: slice as u16,
+        csum_start: header.csum_start as u16,
+        csum_offset: header.csum_offset as u16,
     };
-    let mut offset = 0usize;
-    for index in 0..count {
-        let take = slice.min(payload.len() - offset);
-        let mut segment = Vec::with_capacity(ip + tcp + take);
-        segment.extend_from_slice(&packet[..ip]);
-        segment.extend_from_slice(&packet[ip..ip + tcp]);
-        segment.extend_from_slice(&payload[offset..offset + take]);
-        // The slice already keeps every segment inside the MTU; this stays as the last guard so a
-        // later change to the arithmetic above cannot silently emit an oversized packet.
-        if segment.len() > MTU {
-            return Err(Error::Invalid("TUN_SEGMENT_MTU"));
-        }
-        // The sequence advances by the payload already cut, so the peer sees one continuous stream
-        // whether or not the slices are as wide as the sender's own segments.
-        let next = sequence.wrapping_add(offset as u32);
-        segment[ip + 4..ip + 8].copy_from_slice(&next.to_be_bytes());
-        // PSH and FIN describe the end of the sender's data, so they stay on the last segment; CWR
-        // only ever qualifies the first one.
-        let flags = &mut segment[ip + 13];
-        if index + 1 != count {
-            *flags &= !(TCP_PSH | TCP_FIN);
-        }
-        if index > 0 {
-            *flags &= !TCP_CWR;
-        }
-        // Lengths and the IPv4 identity are per segment, and the transport checksum is recomputed
-        // from the segment itself instead of inheriting a partial value.
-        if version == 4 {
-            let length = segment.len() as u16;
-            segment[2..4].copy_from_slice(&length.to_be_bytes());
-            let identity = identity.wrapping_add(index as u16);
-            segment[4..6].copy_from_slice(&identity.to_be_bytes());
-        } else {
-            let length = (segment.len() - 40) as u16;
-            segment[4..6].copy_from_slice(&length.to_be_bytes());
-        }
-        let field = ip + TCP_CSUM_OFFSET;
-        segment[field..field + 2].fill(0);
-        let sum = !fold(ones_sum(&segment[ip..], pseudo_sum(&segment, ip, version)));
-        segment[field..field + 2].copy_from_slice(&sum.to_be_bytes());
-        if version == 4 {
-            fix_ipv4(&mut segment[..ip]);
-        }
+    let written = tun_rs::gso_split(packet, virtio, &mut buffers, &mut sizes, 0, version == 6)
+        .map_err(|_| Error::Invalid("TUN_GSO_SPLIT"))?;
+    for (mut segment, size) in buffers.into_iter().zip(sizes).take(written) {
+        segment.truncate(size);
+        validate_packet(&segment)?;
         out.push_back(segment);
-        offset += take;
     }
     Ok(())
 }
@@ -848,6 +850,7 @@ fn tcp_header_len(packet: &[u8], ip: usize) -> Result<usize> {
 
 /// Big-endian 16-bit one's complement sum with the caller's carry-in added. An odd trailing byte
 /// is padded on the right, as in RFC 1071.
+#[cfg(test)]
 fn ones_sum(data: &[u8], initial: u32) -> u32 {
     let mut sum = initial;
     let (pairs, rest) = data.as_chunks::<2>();
@@ -861,6 +864,7 @@ fn ones_sum(data: &[u8], initial: u32) -> u32 {
 }
 
 /// Folds every carry back into the 16-bit field.
+#[cfg(test)]
 fn fold(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -870,6 +874,7 @@ fn fold(mut sum: u32) -> u16 {
 
 /// Pseudo-header contribution of one segment: both addresses, the zero/protocol word and the
 /// transport length. The MTU bound above keeps the length inside `u16`.
+#[cfg(test)]
 fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u32 {
     let length = (segment.len() - ip) as u16;
     let addresses = if version == 4 {
@@ -885,7 +890,7 @@ fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u32 {
 /// Recomputes an IPv4 header checksum over the header itself.
 fn fix_ipv4(header: &mut [u8]) {
     header[10..12].fill(0);
-    let sum = !fold(ones_sum(header, 0));
+    let sum = !tun_rs::checksum(header, 0);
     header[10..12].copy_from_slice(&sum.to_be_bytes());
 }
 
@@ -1089,7 +1094,7 @@ mod tests {
 
     /// Feeds one frame through the same path a device read takes.
     fn decode(frame: &[u8]) -> Result<Vec<Vec<u8>>> {
-        Ok(decode_frame(frame)?.into_iter().collect())
+        Ok(decode_frame(&mut frame.to_vec())?.into_iter().collect())
     }
 
     fn fields(segment: &[u8], ip: usize) -> (usize, u16, u16, u32, u8, u16) {
@@ -1762,6 +1767,19 @@ mod tests {
 
     #[test]
     fn host_handoff_rejects_non_tun_descriptors() {
+        for errno in [libc::EINVAL, libc::ENOTTY, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(unsupported_offload(&classify_offload_error(
+                std::io::Error::from_raw_os_error(errno)
+            )));
+        }
+        for errno in [libc::EPERM, libc::EIO, libc::EBUSY] {
+            assert!(!unsupported_offload(&classify_offload_error(
+                std::io::Error::from_raw_os_error(errno)
+            )));
+        }
+        assert!(!unsupported_offload(&std::io::Error::from(
+            ErrorKind::Unsupported
+        )));
         let file = File::open("/dev/null").unwrap();
         assert!(Tun::from_host_file(file, "beehost0", 1, false).is_err());
         let file = File::open("/dev/null").unwrap();
@@ -2030,7 +2048,7 @@ mod tests {
                 continue;
             };
             let header = Header::decode(&frame[..VNET_HDR]);
-            let segments = decode_frame(&frame).expect("the device produces handled frames only");
+            let segments = decode_frame(frame).expect("the device produces handled frames only");
             frames += 1;
             if header.gso_size != 0 {
                 super_packets += 1;

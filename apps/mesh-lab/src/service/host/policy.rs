@@ -190,9 +190,15 @@ struct Raw {
     runtime_gid: u32,
     tun_name: String,
     allowed_prefixes: Vec<String>,
-    /// Read-side TCP segmentation offload for this instance's device; absent means off.
-    #[serde(default)]
-    tun_gso: bool,
+    /// 缺省时自动协商；显式值只接受 JSON 布尔值。
+    #[serde(default, deserialize_with = "deserialize_gso")]
+    tun_gso: Option<bool>,
+}
+
+fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 /// One parsed `HOST_CONFIG`.
@@ -202,8 +208,8 @@ pub(crate) struct Config {
     pub(super) runtime_gid: u32,
     pub(super) tun_name: String,
     pub(super) allowed_prefixes: Vec<Prefix>,
-    /// Whether the created device may read `virtio_net_hdr` prefixed packets.
-    pub(super) tun_gso: bool,
+    /// 缺省为自动协商，显式值指定是否强制启用。
+    pub(super) tun_gso: Option<bool>,
 }
 
 impl Config {
@@ -584,21 +590,15 @@ mod tests {
     }
 
     #[test]
-    fn gso_is_optional_and_defaults_to_off() {
-        assert!(
-            !Config::parse(&standard())
-                .expect("the document parses")
-                .tun_gso
+    fn gso_is_optional_and_defaults_to_auto() {
+        assert_eq!(Config::parse(&standard()).unwrap().tun_gso, None);
+        assert_eq!(
+            Config::parse(&with_gso("true")).unwrap().tun_gso,
+            Some(true)
         );
-        assert!(
-            Config::parse(&with_gso("true"))
-                .expect("an explicit true")
-                .tun_gso
-        );
-        assert!(
-            !Config::parse(&with_gso("false"))
-                .expect("an explicit false")
-                .tun_gso
+        assert_eq!(
+            Config::parse(&with_gso("false")).unwrap().tun_gso,
+            Some(false)
         );
         // Only a JSON boolean is accepted; nothing is coerced from a string or a number.
         for invalid in ["\"true\"", "1", "0", "null", "[]", "{}"] {
