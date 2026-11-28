@@ -6,6 +6,8 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+mod bench_cli;
+#[cfg(target_os = "linux")]
 mod inspect;
 #[cfg(target_os = "linux")]
 mod onboarding;
@@ -77,6 +79,13 @@ const COMMANDS: &[CommandHelp] = &[
         "mesh-lab stats [--json] [--socket <path>]",
         "Print process-lifetime counters; --json emits one bee.stats.v1 document; \
 exit 0 ok, 1 local failure, 3 rejected, 4 unknown, 5 without statistics",
+    ),
+    (
+        "bench",
+        "mesh-lab bench [--channel udp4|udp6|tcp4|tcp6] [--json] [--socket <path>] \
+<NodeID|IPv4|IPv6>",
+        "Measure one permitted member over the paths this member installed; \
+exit 0 ok, 1 local failure, 2 bad arguments, 3 rejected, 4 unknown, 5 incomplete",
     ),
     (
         "guest",
@@ -196,10 +205,7 @@ fn early_request(args: &[String]) -> Option<Early> {
     let wants_help = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
-    let subject = args
-        .iter()
-        .map(String::as_str)
-        .find(|arg| !matches!(*arg, "-h" | "--help"));
+    let subject = help_subject(args);
     if wants_help {
         return Some(match subject {
             None => Early::Help(help_text()),
@@ -213,9 +219,28 @@ fn early_request(args: &[String]) -> Option<Early> {
     }
 }
 
+/// 帮助请求指向的子命令：跳过全局开关和带值选项（`--socket`、`--channel`）的值。
+fn help_subject(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        match arg {
+            "-h" | "--help" | "--json" => {}
+            "--socket" | "--channel" => index += 1,
+            _ => return Some(arg),
+        }
+    }
+    None
+}
+
 /// 子命令帮助从同一张 `COMMANDS` 表生成；场景帮助复用 `SCENARIOS`。
 fn command_help(name: &str) -> Option<String> {
     if let Some((_, usage, summary)) = COMMANDS.iter().find(|(known, _, _)| *known == name) {
+        // bench 的选项、限制与退出码只维护在它自己的实现里。
+        if let Some(help) = platform_help(name) {
+            return Some(help);
+        }
         let options = if is_scenario(name) {
             EXPERIMENT_OPTION
         } else {
@@ -230,6 +255,17 @@ fn command_help(name: &str) -> Option<String> {
             "Bee Mesh\n\nUsage:\n  mesh-lab [--json] {name}\n\nRun the {name} loopback scenario.\n\n{GLOBAL_OPTIONS}{EXPERIMENT_OPTION}"
         )
     })
+}
+
+/// 平台专用子命令的帮助：目前只有 Linux 上的 `bench`。
+#[cfg(target_os = "linux")]
+fn platform_help(name: &str) -> Option<String> {
+    (name == "bench").then(bench_cli::help_text)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_help(_name: &str) -> Option<String> {
+    None
 }
 
 /// 编译期记录的提交号；没有可识别 Git 来源时为空。
@@ -279,9 +315,21 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// 这批参数是否交给 `bench`；只有 Linux 构建带这个子命令。
+#[cfg(target_os = "linux")]
+fn bench_requested(args: &[String]) -> bool {
+    bench_cli::requested(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bench_requested(_args: &[String]) -> bool {
+    false
+}
+
 fn main() -> std::process::ExitCode {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
-    let structured = args.first().is_some_and(|arg| arg == "--json");
+    // `bench` 自己解析 `--json`，前置写法原样交给它；场景才在这里去掉前缀。
+    let structured = args.first().is_some_and(|arg| arg == "--json") && !bench_requested(&args);
     if structured {
         if !args.get(1).is_some_and(|name| is_scenario(name)) {
             eprintln!("--json requires a loopback scenario or all");
@@ -418,6 +466,17 @@ fn main() -> std::process::ExitCode {
                 } else {
                     std::process::ExitCode::FAILURE
                 }
+            }
+        };
+    }
+    // `--socket` 可以出现在命令之前；`bench` 有自己的参数解析与退出码，这里只认它的请求。
+    #[cfg(target_os = "linux")]
+    if bench_requested(&args) {
+        return match bench_cli::run(&args) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!("BENCH_FAILED: {failure}");
+                std::process::ExitCode::from(failure.exit_code())
             }
         };
     }
