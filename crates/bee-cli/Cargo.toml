@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = []
 connectivity = ["bee-node/connectivity"]
-connectivity-dht = ["bee-node/connectivity-dht"]
+connectivity-dht = ["connectivity", "bee-node/connectivity-dht"]
 connectivity-mapping = ["bee-node/connectivity-mapping"]
 native-acceptance = ["bee-node/native-acceptance"]
 isolated-kernel-fixture = ["bee-node/isolated-kernel-fixture"]
