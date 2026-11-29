@@ -22,6 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 INPUTS = ('Cargo.toml', 'Cargo.lock',
           'crates/bee-cli/Cargo.toml', 'crates/bee-cli/build.rs')
 INPUT_DIRS = ('crates',)
+# The production recipe: the shipping binary carries connectivity, DHT and port mapping, so a
+# build identity recorded without features does not describe what an operator installs.
+PRODUCTION_FEATURES = 'connectivity,connectivity-dht,connectivity-mapping'
 
 
 def fail(code):
@@ -84,10 +87,18 @@ def build(target, features, pins):
 
 
 def pins_from(path):
-    """The compile-time pins the binary embeds, taken from a frozen pin document."""
+    """Environment entries one pin document asks the build to embed.
+
+    Pins are optional by design: the production recipe embeds none, and a deployment that wants
+    provenance pins supplies a complete document. A partial document is refused rather than
+    silently compiled into a binary that advertises half a provenance record.
+    """
     if not path:
         return {}
     document = json.loads(Path(path).read_text())
+    required = ('source_manifest_sha256', 'review_sha256', 'authorization_sha256', 'authorization')
+    missing = [name for name in required if name not in document]
+    require(not missing, 'PIN_DOCUMENT_INCOMPLETE')
     return {
         'MESH_NATIVE_SOURCE_SHA256': document['source_manifest_sha256'],
         'MESH_NATIVE_REVIEW_SHA256': document['review_sha256'],
@@ -101,14 +112,15 @@ def record(args):
     entries, digest = manifest()
     pins = pins_from(args.pins)
     versions = toolchain()
+    features = PRODUCTION_FEATURES if args.production else args.features
     target = ROOT / 'target-build-identity'
-    first = build(target, args.features, pins)
+    first = build(target, features, pins)
     first_sha = sha(first)
     # Drop only our own crate; every dependency artifact and its paths stay identical.
     subprocess.run(['cargo', 'clean', '-p', 'bee-cli'], cwd=ROOT,
                    capture_output=True, check=True,
                    env={**os.environ, 'CARGO_TARGET_DIR': str(target)})
-    second = build(target, args.features, pins)
+    second = build(target, features, pins)
     second_sha = sha(second)
     require(first_sha == second_sha, 'NOT_REPRODUCIBLE')
     built = first_sha
@@ -124,10 +136,11 @@ def record(args):
         'dirty_tracked': subprocess.run(
             ['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT,
             capture_output=True, text=True, check=True).stdout.strip(),
-        'features': args.features,
+        'features': features,
+        'production': bool(args.production),
         'cargo_argv': ['cargo', 'build', '--release', '-p', 'bee-cli',
                        '--offline', '--locked'] +
-                      (['--features', args.features] if args.features else []),
+                      (['--features', features] if features else []),
         'toolchain': versions,
         'cleared_environment': ['RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
                                 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'],
@@ -173,6 +186,7 @@ def main():
     for name in ('record', 'verify'):
         command = sub.add_parser(name)
         command.add_argument('--features', default='')
+        command.add_argument('--production', action='store_true')
         command.add_argument('--pins', default='')
         command.add_argument('--output', default='')
         command.add_argument('--record', default='')
