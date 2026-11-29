@@ -264,10 +264,20 @@ mod tests {
     use std::{
         io::Write,
         os::fd::{AsRawFd, FromRawFd},
+        time::Duration,
     };
 
     #[test]
-    fn a_full_owned_output_pipe_exits_at_the_original_sixty_second_deadline() {
+    fn production_session_limit_is_sixty_seconds() {
+        assert_eq!(super::super::SESSION_LIMIT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_full_owned_output_pipe_expires_at_the_supplied_deadline() {
+        assert_full_pipe_expires_after(Duration::from_millis(25));
+    }
+
+    fn assert_full_pipe_expires_after(wait: Duration) {
         let mut fds = [-1; 2];
         // SAFETY: fds has exactly two writable descriptor slots.
         assert_eq!(
@@ -289,15 +299,11 @@ mod tests {
             }
         }
         let started = Instant::now();
-        let result = write_until(
-            writer.as_raw_fd(),
-            b"public request\n",
-            started + super::super::SESSION_LIMIT,
-        );
+        let result = write_until(writer.as_raw_fd(), b"public request\n", started + wait);
         assert!(matches!(
             result,
             Err(Error::Invalid("REJOIN_SESSION_EXPIRED"))
         ));
-        assert!(started.elapsed() >= super::super::SESSION_LIMIT);
+        assert!(started.elapsed() >= wait);
     }
 }
