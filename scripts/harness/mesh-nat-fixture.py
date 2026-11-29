@@ -72,6 +72,8 @@ import sys
 import threading
 import time
 
+from owned_runtime import JsonLineReader
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRIVER_PATH = os.path.abspath(__file__)
 REPO_ROOT = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir))
@@ -1515,11 +1517,17 @@ class TraceReader:
 
     def _pump(self):
         try:
+            reader = JsonLineReader(self._stream, limit=PAIR_TRACE_LINE - 1)
             while True:
-                line = self._stream.readline(PAIR_TRACE_LINE + 1)
-                if not line:
+                try:
+                    line = reader.read_line(time.monotonic() + 0.1)
+                except TimeoutError:
+                    continue
+                except EOFError as exc:
+                    if reader.buffer:
+                        self._note(str(exc))
                     return
-                self.account(line)
+                self.account(line + '\n')
                 if not self.snapshot()['complete']:
                     return
         except (OSError, ValueError) as exc:
@@ -2623,19 +2631,19 @@ def run_cell(profile, parent_inode, node_artifact, mesh_artifact=None):
                     process.stdin.close()
                 except OSError:
                     pass
-        cleaned = FIXTURE.cleanup(fixture, None)
-        for process in fixture.processes:
-            _READ_BUFFER.pop(process, None)
-        if trace_reader is not None:
-            # The reader owns the NAT's stdout, so it is the one source of the trace
-            # counts for every mode; the same shape the old post-exit read produced.
+        def collect_trace():
+            if trace_reader is None:
+                report['nat_trace'] = nat_trace(workers.get('nat'))
+                return
             if not trace_reader.stop():
                 report['nat_trace_reader'] = 'did not stop inside its 1s join'
             trace_snapshot = trace_reader.snapshot()
             report['nat_trace'] = trace_snapshot['counts']
             report['nat_trace_complete'] = trace_snapshot['complete'] and 'nat_trace_reader' not in report
-        else:
-            report['nat_trace'] = nat_trace(workers.get('nat'))
+
+        cleaned = FIXTURE.cleanup(fixture, None, after_reap=collect_trace)
+        for process in fixture.processes:
+            _READ_BUFFER.pop(process, None)
         final_links = FIXTURE.netns_interfaces()
         leaked = [name for name in (IF_CLIENT, IF_NAT_LAN, IF_NAT_PUB, IF_OBSERVER, TUN)
                   if name in (final_links or [])]

@@ -64,7 +64,7 @@ SIDES = {
 worker_client = MATRIX.worker_client
 worker_observer = MATRIX.worker_observer
 WORKER_SOURCE = MATRIX.WORKER_SOURCE
-SOURCE_NAMES = ('mesh-hidden-fixture.py', 'mesh-fixture.py', 'mesh-nat-fixture.py',
+SOURCE_NAMES = ('mesh-hidden-fixture.py', 'mesh-fixture.py', 'owned_runtime.py', 'mesh-nat-fixture.py',
                 'mesh-relay-fixture.py', 'usernat.py', 'axis-selfcheck.py',
                 'stun-server.py', 'hidden-witness.py')
 
@@ -1014,7 +1014,12 @@ def run_cell(profile, *, exercise_rebind=False, require_direct_failure=False):
         classification = 'MESH_HIDDEN_FAILED' if (report.get('env') or {}).get('ok') else 'INVALID_LAB'
         report.update(status='FAIL', classification=classification, reason=str(exc))
     finally:
-        cleaned = FIXTURE.cleanup(fixture.inner, None)
+        reader_states = []
+
+        def collect_traces():
+            reader_states.extend(reader.stop() for reader in traces.values())
+
+        cleaned = FIXTURE.cleanup(fixture.inner, None, after_reap=collect_traces)
         if cleaned.get('interrupted_during_cleanup'):
             report['operator_interrupted'] = True
             if report['status'] != 'FAIL':
@@ -1022,8 +1027,7 @@ def run_cell(profile, *, exercise_rebind=False, require_direct_failure=False):
                               reason=((report.get('reason') + '; ') if report.get('reason') else '') + 'operator interrupted during cleanup')
             else:
                 report['reason'] = (report.get('reason') or '') + '; operator interrupted during cleanup'
-        reader_states = [reader.stop() for reader in traces.values()]
-        reader_ok = all(reader_states)
+        reader_ok = len(reader_states) == len(traces) and all(reader_states)
         final_links = FIXTURE.netns_interfaces()
         no_children_unchanged = not fixture.processes and final_links == initial_links
         complete = bool(cleaned['reaped'] and cleaned['error'] is None and reader_ok

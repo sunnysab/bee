@@ -184,11 +184,12 @@ RELAY_RESULT_ENDPOINT = ('session_epoch', 'session_count', 'path_active', 'sent'
                          'unique_received_sequences', 'counter_contiguous',
                          'epoch_stable')
 EXIT = dict(MATRIX.EXIT)  # PASS 0, FAIL 1, BLOCKED 2, NOT_TESTED 3
-SOURCE_FILES = ('mesh-fixture.py', 'mesh-nat-fixture.py', 'usernat.py',
+SOURCE_FILES = ('mesh-fixture.py', 'owned_runtime.py', 'mesh-nat-fixture.py', 'usernat.py',
                 'axis-selfcheck.py', 'stun-server.py', 'relay-witness.py',
                 'mesh-relay-fixture.py', 'crates/bee-node/examples/network-fixture/main.rs',
                 'crates/bee-node/examples/network-fixture/relay.rs')
 SOURCE_PATHS = {'mesh-fixture.py': FIXTURE_PATH, 'mesh-nat-fixture.py': NAT_PATH,
+                'owned_runtime.py': os.path.join(HERE, 'owned_runtime.py'),
                 'usernat.py': USERNAT_PATH, 'axis-selfcheck.py': AXIS_PATH,
                 'stun-server.py': STUN_PATH, 'relay-witness.py': WITNESS_PATH,
                 'mesh-relay-fixture.py': DRIVER_PATH,
@@ -2538,11 +2539,16 @@ def smoke():
                     process.stdin.close()
                 except OSError:
                     pass
-        clean = FIXTURE.cleanup(fixture.inner, None)
-        for side, reader in traces.items():
-            if not reader.stop():
-                clean.setdefault('trace_readers', []).append(side)
-            report['nat_trace'][side] = reader.snapshot()['counts']
+        def collect_traces():
+            for side, reader in traces.items():
+                if not reader.stop():
+                    stalled.append(side)
+                report['nat_trace'][side] = reader.snapshot()['counts']
+
+        stalled = []
+        clean = FIXTURE.cleanup(fixture.inner, None, after_reap=collect_traces)
+        if stalled:
+            clean['trace_readers'] = stalled
         final_links = FIXTURE.netns_interfaces()
         leaked = [name for name in LOCAL_LINKS if name in (final_links or [])]
         complete = bool(clean['reaped'] and clean['error'] is None and not leaked

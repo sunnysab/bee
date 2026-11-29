@@ -195,7 +195,7 @@ def start_environment(fixture, holders, started, traces):
 
 def source_hashes():
     paths = [Path(__file__), HERE / 'failover-witness.py', HERE / 'relay-witness.py', HERE / 'mesh-hidden-fixture.py',
-             HERE / 'mesh-fixture.py', HERE / 'mesh-nat-fixture.py', HERE / 'usernat.py',
+             HERE / 'mesh-fixture.py', HERE / 'owned_runtime.py', HERE / 'mesh-nat-fixture.py', HERE / 'usernat.py',
              ROOT / 'crates/bee-node/examples/network-fixture/failover.rs']
     return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in paths}
 
@@ -654,14 +654,18 @@ def run():
                         actor.setdefault('shutdown_events', []).append(value)
                 except (BASE.Failure, ValueError, OSError):
                     pass
-        clean = BASE.cleanup(fixture.inner, None)
+        reader_states = []
+
+        def collect_traces():
+            reader_states.extend(reader.stop() for reader in traces.values())
+
+        clean = BASE.cleanup(fixture.inner, None, after_reap=collect_traces)
         if clean.get('interrupted_during_cleanup'):
             report['operator_interrupted'] = True
             original_reason = report.get('reason') or ''
             report['reason'] = (original_reason + '; ' if original_reason else '') + 'operator interrupted during cleanup'
             if report['status'] != 'FAIL':
                 report.update(status='NOT_TESTED', classification='INTERRUPTED')
-        reader_states = [reader.stop() for reader in traces.values()]
         links = BASE.netns_interfaces()
         complete = bool(clean['reaped'] and clean['error'] is None and all(reader_states)
                         and (BASE.interfaces_isolated(links) or (not fixture.processes and links == initial_links)))
@@ -793,7 +797,8 @@ def self_test():
     assert unavailable['preflight']['lab']['tun_device'] is False
     assert '/dev/net/tun is missing' in unavailable['reason']
     hashes = source_hashes()
-    assert hashes['scripts/harness/relay-witness.py'] == hashlib.sha256((HERE / 'relay-witness.py').read_bytes()).hexdigest()
+    for name in ('relay-witness.py', 'owned_runtime.py'):
+        assert hashes['scripts/harness/' + name] == hashlib.sha256((HERE / name).read_bytes()).hexdigest()
     usernat = HIDDEN.load(HERE / 'usernat.py', 'failover_nat_pure')
     nat = object.__new__(usernat.Nat)
     nat.a = SimpleNamespace(public='192.168.170.4', mapping='EIM', filtering='EIF', block_udp=True)

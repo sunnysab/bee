@@ -245,7 +245,12 @@ def run():
         report.update(status='FAIL', classification=('MESH_DUAL_FAILED' if (report.get('env') or {}).get('ok')
                                                     else 'INVALID_LAB'), reason=str(exc))
     finally:
-        clean = BASE.cleanup(fixture.inner, None)
+        readers = []
+
+        def collect_traces():
+            readers.extend(t.stop() for t in traces.values())
+
+        clean = BASE.cleanup(fixture.inner, None, after_reap=collect_traces)
         if clean.get('interrupted_during_cleanup'):
             report['operator_interrupted'] = True
             if report['status'] != 'FAIL':
@@ -253,7 +258,6 @@ def run():
                               reason=((report.get('reason') + '; ') if report.get('reason') else '') + 'operator interrupted during cleanup')
             else:
                 report['reason'] = (report.get('reason') or '') + '; operator interrupted during cleanup'
-        readers = [t.stop() for t in traces.values()]
         links = BASE.netns_interfaces()
         complete = bool(clean['reaped'] and clean['error'] is None and all(readers)
                         and (BASE.interfaces_isolated(links) or (not fixture.processes and links == parent_links)))

@@ -21,13 +21,15 @@ the banned-command scan, and creates no namespace at all.
 import argparse
 import json
 import os
-import select
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+
+from owned_runtime import NamespaceIdentityError, OwnedNamespace, OwnedProcess
 
 ADDR_A = '10.77.0.1'
 ADDR_B = '10.77.0.2'
@@ -88,13 +90,17 @@ def parse_uid_map(text):
     rows = []
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) == 3:
-            rows.append(tuple(int(part) for part in parts))
+        if len(parts) != 3 or any(not part.isascii() or not part.isdecimal() for part in parts):
+            return []
+        rows.append(tuple(int(part) for part in parts))
     return rows
 
 
 def uid_map_blocked(rows):
-    return not rows or rows == INITIAL_UID_MAP
+    if not rows or len(rows) != 1:
+        return True
+    inside, outside, count = rows[0]
+    return inside != 0 or not 0 <= outside < 4294967295 or count != 1
 
 
 def interfaces_isolated(interfaces):
@@ -126,8 +132,22 @@ def run(argv, timeout=CMD_TIMEOUT):
         return None
 
 
-def ns(pid, argv, timeout=CMD_TIMEOUT):
-    return run(['nsenter', '-t', str(pid), '-n'] + argv, timeout=timeout)
+def ns(holder, argv, timeout=CMD_TIMEOUT):
+    try:
+        return OwnedNamespace.resolve(holder).run(argv, timeout=timeout)
+    except NamespaceIdentityError:
+        return None
+
+
+def default_routes(command):
+    routes = []
+    for family in ('-4', '-6'):
+        result = command(['ip', family, 'route', 'show', 'default'])
+        if result is None or result.returncode != 0:
+            raise Blocked(f'cannot verify {family} default routes (ip failed or timed out)')
+        if result.stdout.strip():
+            routes.append(result.stdout.strip())
+    return routes
 
 
 def netns_inode(pid):
@@ -151,10 +171,11 @@ def netns_interfaces():
 
 
 def build_setup(peer_pid):
-    """Commands applied inside the two children, kept as data so --self-test can scan them."""
+    """Commands kept as data so --self-test can scan them (0 is a dry plan token)."""
+    destination = '0' if peer_pid == 0 else OwnedNamespace.resolve(peer_pid).target()
     return [
         ('a', ['ip', 'link', 'add', IF_A, 'type', 'veth', 'peer', 'name', IF_B]),
-        ('a', ['ip', 'link', 'set', IF_B, 'netns', str(peer_pid)]),
+        ('a', ['ip', 'link', 'set', IF_B, 'netns', destination]),
         ('a', ['ip', 'addr', 'add', CIDR_A, 'dev', IF_A]),
         ('b', ['ip', 'addr', 'add', CIDR_B, 'dev', IF_B]),
         ('a', ['ip', 'link', 'set', IF_A, 'up']),
@@ -174,7 +195,7 @@ def preflight():
         uid_map = []
     checks['uid_map'] = uid_map
     if uid_map_blocked(uid_map):
-        problems.append(f'not in a non-initial user namespace (uid_map {uid_map!r})')
+        problems.append(f'not in a single-mapping owned user namespace (uid_map {uid_map!r})')
     checks['euid'] = os.geteuid()
     if checks['euid'] != 0:
         problems.append('effective uid inside the user namespace is {:d}, not 0'.format(checks['euid']))
@@ -191,11 +212,11 @@ def preflight():
         problems.append('cannot enumerate the current netns interfaces (ip failed)')
     elif not interfaces_isolated(interfaces):
         problems.append(f'current netns is not loopback-only, refusing to touch it: {interfaces!r}')
-    checks['default_routes'] = []
-    for argv in (['ip', 'route', 'show', 'default'], ['ip', '-6', 'route', 'show', 'default']):
-        result = run(argv)
-        if result is not None and result.returncode == 0 and result.stdout.strip():
-            checks['default_routes'].append(result.stdout.strip())
+    try:
+        checks['default_routes'] = default_routes(run)
+    except Blocked as exc:
+        checks['default_routes'] = None
+        problems.append(str(exc))
     if checks['default_routes']:
         problems.append('current netns already has a default route')
     checks['tools'] = {}
@@ -273,15 +294,7 @@ class Fixture:
 
 
 def stderr_tail(process):
-    try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        return 'still running'
-    try:
-        lines = (process.stderr.read() or '').strip().splitlines()
-    except (OSError, ValueError):
-        return 'no stderr'
-    return lines[-1] if lines else 'no stderr'
+    return OwnedProcess.for_process(process).stderr_tail()
 
 
 def holder_argv(lifetime=HOLDER_LIFETIME, *, case_budget=None):
@@ -297,57 +310,49 @@ def holder_argv(lifetime=HOLDER_LIFETIME, *, case_budget=None):
 
 
 def start_netns(fixture, own_inode, lifetime=HOLDER_LIFETIME, *, case_budget=None):
-    """Start an anonymous netns child; return {process, pid, inode}.
-
-    The child reports its own pid and netns inode, so this works whether or not
-    `unshare` execs the payload, and never guesses a pid from outside.
-    """
+    """Start a child and pin its namespace before allowing any commands in it."""
     process = fixture.spawn(holder_argv(lifetime, case_budget=case_budget), stdin=subprocess.PIPE)
-    deadline = time.monotonic() + CMD_TIMEOUT
-    line = None
-    while line is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise Blocked(f'anonymous netns did not appear within {CMD_TIMEOUT:d}s')
-        ready, _, _ = select.select([process.stdout.fileno()], [], [], remaining)
-        if not ready:
-            continue
-        line = process.stdout.readline()
-        if not line:
-            raise Blocked(f'cannot create an anonymous netns: {stderr_tail(process)}')
+    pipe = OwnedProcess.for_process(process)
     try:
-        pid_text, inode_text = line.split()
-        pid, inode = int(pid_text), int(inode_text[inode_text.index('[') + 1:-1])
-    except (ValueError, IndexError):
-        raise Failure(f'unexpected namespace holder output: {line.strip()!r}')
-    if inode == own_inode:
-        raise Blocked('unshare stayed in the parent netns, refusing to mutate it')
-    return {'process': process, 'pid': pid, 'inode': inode}
+        line = pipe.reader().read_line(time.monotonic() + CMD_TIMEOUT)
+    except (EOFError, TimeoutError, ValueError) as exc:
+        raise Blocked(f'cannot create an anonymous netns: {exc}; {pipe.stderr_tail()}') from exc
+    identity = re.fullmatch(r'([0-9]+) net:\[([0-9]+)\]', line)
+    if identity is None:
+        raise Failure(f'unexpected namespace holder output: {line[:160]!r}')
+    try:
+        holder = OwnedNamespace(process, *map(int, identity.groups()), own_inode)
+    except (NamespaceIdentityError, OSError) as exc:
+        raise Blocked(f'cannot pin an owned child netns: {exc}') from exc
+    process._owned_namespace = holder
+    return holder
 
 
 def inspect(pid):
+    routes = default_routes(lambda argv: ns(pid, argv))
     result = ns(pid, ['ip', '-o', 'link', 'show'])
     if result is None or result.returncode != 0:
-        raise Failure(f'cannot list interfaces in pid {pid:d}')
-    routes = []
-    for argv in (['ip', 'route', 'show', 'default'], ['ip', '-6', 'route', 'show', 'default']):
-        answer = ns(pid, argv)
-        if answer is not None and answer.returncode == 0 and answer.stdout.strip():
-            routes.append(answer.stdout.strip())
+        raise Failure('cannot list interfaces in child netns')
     return {'links': parse_link_names(result.stdout), 'default_routes': routes}
 
 
 def setup(holder_a, holder_b):
-    for role, argv in build_setup(holder_b['pid']):
-        target = holder_a['pid'] if role == 'a' else holder_b['pid']
+    try:
+        holder_a.validate()
+        holder_b.validate()
+        plan = build_setup(holder_b)
+    except NamespaceIdentityError as exc:
+        raise Blocked(str(exc)) from exc
+    for role, argv in plan:
+        target = holder_a if role == 'a' else holder_b
         result = ns(target, argv)
         if result is None or result.returncode != 0:
             detail = (result.stderr or '').strip() if result is not None else ''
             if 'not permitted' in detail:
                 raise Blocked(f'insufficient permission inside the child netns: {detail[-160:]}')
             raise Failure('setup command failed: {} {}'.format(' '.join(argv), detail[-160:]))
-    seen_a = inspect(holder_a['pid'])
-    seen_b = inspect(holder_b['pid'])
+    seen_a = inspect(holder_a)
+    seen_b = inspect(holder_b)
     if seen_a['links'] != sorted(['lo', IF_A]):
         raise Failure('child a has unexpected interfaces: {!r}'.format(seen_a['links']))
     if seen_b['links'] != sorted(['lo', IF_B]):
@@ -357,28 +362,30 @@ def setup(holder_a, holder_b):
     return seen_a, seen_b
 
 
-def peer_result(name, process):
-    """Read the single JSON result line the peer prints before exiting."""
-    while True:
-        line = process.stdout.readline()
-        if not line:
-            raise Failure(f'{name} peer exited without a result: {stderr_tail(process)}')
-        if line.startswith('{'):
-            try:
-                return json.loads(line)
-            except ValueError:
-                raise Failure(f'{name} peer printed invalid JSON')
+def peer_result(name, process, deadline=None):
+    """Read the peer's JSON result within the caller's stage deadline."""
+    pipe = OwnedProcess.for_process(process)
+    if deadline is None:
+        deadline = time.monotonic() + CMD_TIMEOUT
+    try:
+        return pipe.reader().read(deadline)
+    except (EOFError, TimeoutError, ValueError) as exc:
+        raise Failure(f'{name} peer result: {exc}; {pipe.stderr_tail()}') from exc
 
 
 def exchange(fixture, holder_a, holder_b, traffic):
-    echo = fixture.spawn(['nsenter', '-t', str(holder_b['pid']), '-n',
-                          sys.executable, '-c', ECHO_SOURCE])
-    if echo.stdout.readline().strip() != 'ready':
-        raise Failure(f'the echo peer could not bind {ADDR_B}:{PORT:d}: {stderr_tail(echo)}')
-    challenge = fixture.spawn(['nsenter', '-t', str(holder_a['pid']), '-n',
-                               sys.executable, '-c', CHALLENGE_SOURCE])
-    asked = peer_result('challenge', challenge)
-    served = peer_result('echo', echo)
+    echo = holder_b.spawn(fixture, [sys.executable, '-c', ECHO_SOURCE])
+    pipe = OwnedProcess.for_process(echo)
+    try:
+        ready = pipe.reader().read_line(time.monotonic() + CMD_TIMEOUT)
+    except (EOFError, TimeoutError, ValueError) as exc:
+        raise Failure(f'echo bind {ADDR_B}:{PORT:d}: {exc}; {pipe.stderr_tail()}') from exc
+    if ready != 'ready':
+        raise Failure(f'the echo peer could not bind {ADDR_B}:{PORT:d}: {pipe.stderr_tail()}')
+    deadline = time.monotonic() + EXCHANGE_LIFETIME + QUIET + 2
+    challenge = holder_a.spawn(fixture, [sys.executable, '-c', CHALLENGE_SOURCE])
+    asked = peer_result('challenge', challenge, deadline)
+    served = peer_result('echo', echo, deadline)
     # Counts are recorded before the assertion so a failing run still reports them.
     traffic.update({
         'challenges': CHALLENGES,
@@ -395,21 +402,20 @@ def exchange(fixture, holder_a, holder_b, traffic):
 def delete_link(holder, name):
     """Delete one link inside a child netns; True only if it is verifiably gone.
 
-    A dead holder means its anonymous netns went away with it, so removing the
-    peer end already took the veth down; no other namespace is ever touched.
+    A dead holder is cleaned when teardown closes its held namespace descriptor.
     """
     if holder['process'].poll() is not None:
         return True
-    result = ns(holder['pid'], ['ip', 'link', 'del', name])
+    result = ns(holder, ['ip', 'link', 'del', name])
     if result is not None and result.returncode == 0:
         return True
     try:
-        return name not in inspect(holder['pid'])['links']
-    except Failure:
-        return True  # the netns vanished between the two calls, and the link with it
+        return name not in inspect(holder)['links']
+    except (Blocked, Failure):
+        return False
 
 
-def cleanup(fixture, holder_a):
+def cleanup(fixture, holder_a, *, after_reap=None):
     report = {'veth_deleted': None, 'reaped': True, 'parent_links_leaked': [],
               'final_netns_interfaces': None, 'error': None, 'interrupted_during_cleanup': False}
     handlers = {}
@@ -423,7 +429,7 @@ def cleanup(fixture, holder_a):
             handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, defer_interrupt)
     try:
-        teardown(fixture, holder_a, report)
+        teardown(fixture, holder_a, report, after_reap=after_reap)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         report['error'] = repr(exc)
         report['reaped'] = False
@@ -433,45 +439,20 @@ def cleanup(fixture, holder_a):
     return report
 
 
-def teardown(fixture, holder_a, report):
-    if holder_a is not None:
-        report['veth_deleted'] = delete_link(holder_a, IF_A)
-
-    # Closing stdin lets the namespace holders reach EOF and exit on their own.
-    for process in fixture.processes:
-        if process.stdin is not None:
-            try:
-                process.stdin.close()
-            except OSError:
-                pass
-    graceful = time.monotonic() + GRACEFUL_WAIT
-    for process in fixture.processes:
-        if process.poll() is None:
-            try:
-                process.wait(timeout=max(0.05, graceful - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-
-    # Only what is still alive after that window gets SIGTERM, then SIGKILL.
-    for process in fixture.processes:
-        if process.poll() is None:
-            try:
-                process.terminate()
-            except OSError:
-                pass  # already gone between poll() and terminate()
-    deadline = time.monotonic() + CLEANUP_WAIT
-    for process in fixture.processes:
-        if process.poll() is None:
-            try:
-                process.wait(timeout=max(0.05, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                process.kill()
-                try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-        if process.poll() is None:
-            report['reaped'] = False
+def teardown(fixture, holder_a, report, *, after_reap=None):
+    try:
+        if holder_a is not None:
+            report['veth_deleted'] = delete_link(holder_a, IF_A)
+    finally:
+        try:
+            report['reaped'] = OwnedProcess.reap_all(fixture.processes, GRACEFUL_WAIT, CLEANUP_WAIT,
+                                                     after_reap=after_reap)
+        finally:
+            for process in fixture.processes:
+                holder = getattr(process, '_owned_namespace', None)
+                if holder is not None:
+                    holder.close()
+                    del process._owned_namespace
 
     links = netns_interfaces() or []
     # Only own link names are inspected, and nothing is deleted here: this netns
@@ -543,11 +524,16 @@ def smoke():
 
 
 def self_test():
-    failures = []
+    from owned_runtime_selftest import self_checks
+
+    failures = self_checks(preflight, inspect, ns, Blocked, Fixture, cleanup)
     uid_cases = [
         ('host', '0 0 4294967295\n', True),
         ('nested', '0 1000 1\n', False),
-        ('multi', '0 1000 1\n1 200000 65536\n', False),
+        ('multi', '0 1000 1\n1 200000 65536\n', True),
+        ('not-root', '1 1000 1\n', True),
+        ('wide', '0 1000 2\n', True),
+        ('malformed', '0 1000 1\ninvalid\n', True),
         ('empty', '', True),
     ]
     for name, text, is_blocked in uid_cases:
@@ -621,7 +607,7 @@ def self_test():
     original = teardown
     prior = signal.getsignal(signal.SIGTERM)
     try:
-        def signal_during_cleanup(_fixture, _holder, _report):
+        def signal_during_cleanup(_fixture, _holder, _report, **_kwargs):
             os.kill(os.getpid(), signal.SIGTERM)
         teardown = signal_during_cleanup
         cleaned = cleanup(Fixture(), None)
