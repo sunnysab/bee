@@ -298,7 +298,8 @@ impl State {
             _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
         };
         if replaced.is_none() && count >= cap {
-            self.unavailable = true;
+            // Each fact class owns its capacity; positive pressure cannot consume
+            // revocation slots or withdraw existing unrelated authorization.
             return Ok(Apply::CapacityDenied);
         }
         let deadline = self.clock.saturating_add(
@@ -980,8 +981,8 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_state_treats_even_an_unsaved_exposure_as_retired() {
-        let (owner, _, m, _, mut s, _) = lab();
+    fn revocation_capacity_preserves_committed_denials_without_bricking_unrelated_grants() {
+        let (owner, _, m, mut p, mut s, id) = lab();
         for n in 1..=MAX_REVOKES {
             let mut target = [0; 32];
             target[..8].copy_from_slice(&(n as u64).to_be_bytes());
@@ -996,7 +997,53 @@ mod tests {
                 .unwrap(),
             Apply::CapacityDenied
         );
-        assert!(s.exposure_retired(exposure));
-        assert!(s.unavailable());
+        assert!(s.exposure_retired({
+            let mut known = [0; 16];
+            known[..8].copy_from_slice(&1u64.to_be_bytes());
+            known
+        }));
+        assert!(!s.exposure_retired(exposure));
+        assert!(!s.unavailable());
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_ok());
+        let mut restored = State::restore(NET, s.snapshot(), true, &m, WALL, 0).unwrap();
+        assert!(restored.unavailable());
+        assert!(restored.exposure_retired(exposure));
+        assert!(restored.capability(id, 0, &m, &mut p, WALL, 0).is_err());
+    }
+
+    #[test]
+    fn positive_grant_capacity_preserves_a_separate_revocation_budget() {
+        let (owner, _, m, mut p, mut s, id) = lab();
+        let record = fixture("grant");
+        let mut grant = Grant::decode_body(&record.body, NET).unwrap();
+        for n in 1..=MAX_GRANTS {
+            grant.guest_public[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            grant.guest_id = super::super::grant::guest_id(NET, &grant.guest_public);
+            let r = Record::signed(
+                &owner,
+                Claims {
+                    sequence: 100 + n as u64,
+                    ..record.claims.clone()
+                },
+                grant.encode_body(NET).unwrap(),
+            )
+            .unwrap();
+            let expected = if n == MAX_GRANTS {
+                Apply::CapacityDenied
+            } else {
+                Apply::Inserted
+            };
+            assert_eq!(s.accept(r, &m, WALL, 0).unwrap(), expected);
+        }
+        assert!(!s.unavailable());
+        assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_ok());
+        assert_eq!(
+            s.accept(revoke(&owner, 1_000, 1, id), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        assert!(matches!(
+            s.capability(id, 0, &m, &mut p, WALL, 0),
+            Err(Error::Invalid("GRANT_REVOKED"))
+        ));
     }
 }

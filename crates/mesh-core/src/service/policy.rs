@@ -1,5 +1,10 @@
 //! Bounded causal ACL state. Callers persist a candidate before publishing its decisions.
 //! Neither accepting an event nor restoring its bytes installs a member, session or path.
+//!
+//! Capacity is scoped to the offered key and event: `Allow` events may not consume the
+//! slots reserved for `Deny`/`Revoke`, while a full global or per-key budget denies only
+//! that item. No capacity path sets the global `unavailable` flag. That flag is restored
+//! only from persistence corruption and then keeps the whole plane fail closed.
 use super::{Kind, Record};
 use crate::{
     Error, NetworkId, Result,
@@ -11,6 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_EVENTS: usize = 1024;
 pub const MAX_KEY_EVENTS: usize = 128;
 pub const MAX_PARENTS: usize = 16;
+/// Slots inside each key budget that only negative events may consume.
+const KEY_NEGATIVE_RESERVE: usize = MAX_KEY_EVENTS / 8;
+/// Slots inside the global budget reserved for negative events across all keys.
+const NEGATIVE_RESERVE: usize = MAX_EVENTS / 8;
 pub type Id = [u8; 32];
 
 /// The exact 52-byte service PolicyKey, not an IP address or an authentication credential.
@@ -149,6 +158,9 @@ pub enum Apply {
     Inserted,
     Duplicate,
     Conflict,
+    /// The offered event did not fit its scoped global or per-key budget. No retained
+    /// event, sequence floor or negative decision is changed, and this never latches
+    /// the whole policy plane unavailable.
     CapacityDenied,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,10 +172,13 @@ pub enum Decision {
     Unresolved,
     Expired,
     IssuerInvalid,
+    /// Only a restored persistence-corruption flag produces this; capacity never does.
     Unavailable,
 }
 
-/// Finite no-GC policy DAG. CapacityDenied mutates only the fail-closed unavailable flag.
+/// Finite no-GC policy DAG. `unavailable` is only the persistence fail-closed flag
+/// restored with a snapshot; capacity denial never sets it. `Allow` saturation cannot
+/// consume the reserved budget that remains available to `Deny` and `Revoke`.
 #[derive(Clone)]
 pub struct State {
     network: NetworkId,
@@ -191,6 +206,8 @@ impl State {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    /// True only for a persistence-corruption flag supplied to `restore`. No capacity,
+    /// expiry or acceptance path can set it.
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }
@@ -264,6 +281,7 @@ impl State {
             event,
             wall,
             now,
+            false,
         )
     }
     /// A former member's record is usable only as an exact requested ancestor, never as a new head.
@@ -296,6 +314,7 @@ impl State {
             event,
             wall,
             now,
+            false,
         )
     }
     fn proof(r: &Record, ticket: &Ticket, members: &Members) -> Result<()> {
@@ -309,7 +328,14 @@ impl State {
         }
         Ok(())
     }
-    fn insert(&mut self, mut fact: Snapshot, event: Event, wall: u64, now: u64) -> Result<Apply> {
+    fn insert(
+        &mut self,
+        mut fact: Snapshot,
+        event: Event,
+        wall: u64,
+        now: u64,
+        restoring: bool,
+    ) -> Result<Apply> {
         if self.unavailable {
             return Err(Error::Invalid("POLICY_UNAVAILABLE"));
         }
@@ -321,15 +347,9 @@ impl State {
                 Err(Error::Invalid("POLICY_ID_CONFLICT"))
             };
         }
-        if self.entries.len() >= MAX_EVENTS
-            || self
-                .entries
-                .values()
-                .filter(|e| e.event.key == event.key)
-                .count()
-                >= MAX_KEY_EVENTS
-        {
-            self.unavailable = true;
+        // Restore reproduces an already accepted snapshot, so it is bounded by the
+        // total budgets but not by the slices reserved for new negative events.
+        if !self.fits(event.key, event.effect, restoring) {
             return Ok(Apply::CapacityDenied);
         }
         let conflict = self.entries.values().any(|e| {
@@ -353,6 +373,29 @@ impl State {
         } else {
             Apply::Inserted
         })
+    }
+    /// A positive event may not consume the global or per-key slots reserved for
+    /// negative events. A negative event may use the whole budget. `restoring`
+    /// reproduces accepted facts and therefore sees only the total budgets.
+    fn fits(&self, key: Key, effect: Effect, restoring: bool) -> bool {
+        let total = self.entries.len();
+        let key_total = self
+            .entries
+            .values()
+            .filter(|entry| entry.event.key == key)
+            .count();
+        if restoring {
+            return total < MAX_EVENTS && key_total < MAX_KEY_EVENTS;
+        }
+        let (total_limit, key_limit) = if effect == Effect::Allow {
+            (
+                MAX_EVENTS - NEGATIVE_RESERVE,
+                MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE,
+            )
+        } else {
+            (MAX_EVENTS, MAX_KEY_EVENTS)
+        };
+        total < total_limit && key_total < key_limit
     }
     fn wanted(&self, id: Id, members: &Members, wall: u64, now: u64) -> bool {
         let mut pending = Vec::new();
@@ -379,19 +422,30 @@ impl State {
     pub fn frontier(&self, key: Key, members: &Members, wall: u64, now: u64) -> Vec<Id> {
         let wall = wall.max(self.wall);
         let now = now.max(self.clock);
-        let referenced: BTreeSet<_> = self
-            .entries
-            .values()
-            .filter(|e| {
-                e.event.key == key
-                    && (e.event.effect != Effect::Allow
-                        || (!e.fact.expired
-                            && now < e.deadline
-                            && e.fact.record.check_time(wall).is_ok()
-                            && Self::current(&e.fact.record, members, wall, now)))
-            })
-            .flat_map(|e| e.event.parents.iter().copied())
-            .collect();
+        // Supersession is causal, not an eligibility test. Every same-key event covers
+        // its parents, so an expired or issuer-invalid Allow is still the sole head and
+        // can return Expired/IssuerInvalid instead of falling back to an older Allow or
+        // conflicting with it. An ineligible Allow may cover only an Allow parent: a
+        // DENY/REVOKE ancestor stays visible and keeps the key denied until a fresh,
+        // eligible merge explicitly covers it.
+        let mut referenced = BTreeSet::new();
+        for entry in self.entries.values().filter(|entry| entry.event.key == key) {
+            let supersedes = entry.event.effect != Effect::Allow
+                || (!entry.fact.expired
+                    && now < entry.deadline
+                    && entry.fact.record.check_time(wall).is_ok()
+                    && Self::current(&entry.fact.record, members, wall, now));
+            for parent in &entry.event.parents {
+                if supersedes
+                    || self
+                        .entries
+                        .get(parent)
+                        .is_some_and(|parent| parent.event.effect == Effect::Allow)
+                {
+                    referenced.insert(*parent);
+                }
+            }
+        }
         self.entries
             .iter()
             .filter(|(id, e)| e.event.key == key && !referenced.contains(*id))
@@ -457,14 +511,9 @@ impl State {
         let id = heads[0];
         let head = &self.entries[&id];
         let r = &head.fact.record;
-        if self.entries.values().any(|e| {
-            e.event.key == key
-                && e.fact.record.origin == r.origin
-                && (e.fact.record.claims.sequence > r.claims.sequence
-                    || (e.fact.record.claims.sequence == r.claims.sequence && e.fact.record != *r))
-        }) {
-            return Decision::Conflict;
-        }
+        // Eligibility belongs to the causal head. Resolve its expiry/membership before
+        // treating an unrelated same-origin sequence as a conflict, so an expired or
+        // issuer-invalid Allow reports that state instead of falling back or conflicting.
         if head.fact.expired {
             return Decision::Expired;
         }
@@ -473,6 +522,14 @@ impl State {
         }
         if r.check_time(self.wall).is_err() {
             return Decision::Unresolved;
+        }
+        if self.entries.values().any(|e| {
+            e.event.key == key
+                && e.fact.record.origin == r.origin
+                && (e.fact.record.claims.sequence > r.claims.sequence
+                    || (e.fact.record.claims.sequence == r.claims.sequence && e.fact.record != *r))
+        }) {
+            return Decision::Conflict;
         }
         self.complete(id, key)
     }
@@ -507,6 +564,8 @@ impl State {
     }
 
     /// Restores accepted public facts, never active sessions or an authorization without re-evaluation.
+    /// The snapshot's `unavailable` flag is a persistence-corruption fact and stays closed. Already
+    /// accepted rows are checked against the total budgets, not the slices reserved for new negatives.
     pub fn restore(
         network: NetworkId,
         rows: Vec<Snapshot>,
@@ -523,7 +582,7 @@ impl State {
             let event = state.parse(&row.record)?;
             Self::proof(&row.record, &row.ticket, members)?;
             if matches!(
-                state.insert(row, event, wall, now)?,
+                state.insert(row, event, wall, now, true)?,
                 Apply::Duplicate | Apply::CapacityDenied
             ) {
                 return Err(Error::Invalid("BAD_POLICY_RESTORE"));
@@ -581,7 +640,26 @@ mod tests {
             direction: 2,
         }
     }
-    fn event(who: &Identity, sequence: u64, effect: Effect, mut parents: Vec<Id>) -> Record {
+    fn event(who: &Identity, sequence: u64, effect: Effect, parents: Vec<Id>) -> Record {
+        event_until(who, key(), sequence, effect, parents, WALL + 60)
+    }
+    fn event_key(
+        who: &Identity,
+        key: Key,
+        sequence: u64,
+        effect: Effect,
+        parents: Vec<Id>,
+    ) -> Record {
+        event_until(who, key, sequence, effect, parents, WALL + 60)
+    }
+    fn event_until(
+        who: &Identity,
+        key: Key,
+        sequence: u64,
+        effect: Effect,
+        mut parents: Vec<Id>,
+        expires: u64,
+    ) -> Record {
         parents.sort();
         Record::signed(
             who,
@@ -592,10 +670,10 @@ mod tests {
                 sequence,
                 issued: WALL,
                 not_before: WALL,
-                expires: WALL + 60,
+                expires,
             },
             Event {
-                key: key(),
+                key,
                 effect,
                 parents,
             }
@@ -675,6 +753,45 @@ mod tests {
         assert_eq!(s.decision(key(), &m, WALL, 60_001), Decision::Expired);
     }
     #[test]
+    fn expired_allow_is_the_causal_head_not_a_fallback_or_conflict() {
+        let (_, a, m) = lab();
+        let parent = event_until(&a[0], key(), 1, Effect::Allow, vec![], WALL + 120);
+        let child = event_until(
+            &a[1],
+            key(),
+            1,
+            Effect::Allow,
+            vec![parent.id().unwrap()],
+            WALL + 60,
+        );
+        let mut s = State::new(NET).unwrap();
+        s.accept(parent, &m, WALL, 0).unwrap();
+        s.accept(child.clone(), &m, WALL, 0).unwrap();
+        assert_eq!(s.frontier(key(), &m, WALL, 0), vec![child.id().unwrap()]);
+        assert_eq!(
+            s.decision(key(), &m, WALL, 0),
+            Decision::Allow(child.id().unwrap())
+        );
+        // The expired child remains the head even though its parent is still valid.
+        assert_eq!(
+            s.frontier(key(), &m, WALL + 60, 60_000),
+            vec![child.id().unwrap()]
+        );
+        assert_eq!(s.decision(key(), &m, WALL + 60, 60_000), Decision::Expired);
+    }
+    #[test]
+    fn issuer_invalid_allow_is_the_causal_head_not_a_fallback_or_conflict() {
+        let (root, a, mut m) = lab();
+        let parent = event(&a[0], 1, Effect::Allow, vec![]);
+        let child = event(&a[1], 1, Effect::Allow, vec![parent.id().unwrap()]);
+        let mut s = State::new(NET).unwrap();
+        s.accept(parent, &m, WALL, 0).unwrap();
+        s.accept(child.clone(), &m, WALL, 0).unwrap();
+        m.apply(ticket(&root, &a[1], 2, true), WALL, 1).unwrap();
+        assert_eq!(s.frontier(key(), &m, WALL, 1), vec![child.id().unwrap()]);
+        assert_eq!(s.decision(key(), &m, WALL, 1), Decision::IssuerInvalid);
+    }
+    #[test]
     fn revocation_renewal_and_historical_parent_are_not_membership() {
         let (root, a, mut m) = lab();
         let old = event(&a[0], 1, Effect::Allow, vec![]);
@@ -745,32 +862,87 @@ mod tests {
         );
     }
     #[test]
-    fn capacity_is_fail_closed_and_invalid_inputs_do_not_consume_it() {
+    fn capacity_is_scoped_and_preserves_the_negative_reserve() {
         let (_, a, m) = lab();
         let mut s = State::new(NET).unwrap();
-        let mut parents = vec![];
-        for i in 1..=MAX_KEY_EVENTS {
-            let r = event(&a[0], i as u64, Effect::Allow, parents);
-            parents = vec![r.id().unwrap()];
-            s.accept(r, &m, WALL, 0).unwrap();
-        }
+
+        // Invalid input is rejected before any budget is consumed.
         assert!(
-            s.accept(
-                event(&a[2], 999, Effect::Deny, parents.clone()),
-                &m,
-                WALL,
-                0
-            )
-            .is_err()
+            s.accept(event(&a[2], 1, Effect::Allow, vec![]), &m, WALL, 0)
+                .is_err()
         );
         assert!(!s.unavailable());
+
+        let mut parents = vec![];
+        let mut head = None;
+        for sequence in 1..=MAX_KEY_EVENTS as u64 {
+            let r = event(&a[0], sequence, Effect::Allow, parents.clone());
+            match s.accept(r.clone(), &m, WALL, 0).unwrap() {
+                Apply::Inserted => {
+                    parents = vec![r.id().unwrap()];
+                    head = Some(r);
+                }
+                Apply::CapacityDenied => {
+                    assert_eq!(sequence as usize, MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE + 1);
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let allow = head.unwrap();
+        assert_eq!(s.len(), MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE);
+        assert!(!s.unavailable());
         assert_eq!(
-            s.accept(event(&a[1], 1, Effect::Deny, parents), &m, WALL, 0)
-                .unwrap(),
-            Apply::CapacityDenied
+            s.decision(key(), &m, WALL, 0),
+            Decision::Allow(allow.id().unwrap())
         );
+
+        // Deny is negative and may consume the slots Allow could not take.
+        let deny = event(&a[1], 1, Effect::Deny, parents.clone());
+        assert_eq!(
+            s.accept(deny.clone(), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        parents = vec![deny.id().unwrap()];
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
+        for sequence in 2..=KEY_NEGATIVE_RESERVE as u64 {
+            let r = event(&a[1], sequence, Effect::Deny, parents.clone());
+            assert_eq!(s.accept(r.clone(), &m, WALL, 0).unwrap(), Apply::Inserted);
+            parents = vec![r.id().unwrap()];
+        }
         assert_eq!(s.len(), MAX_KEY_EVENTS);
-        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Unavailable);
+        let over = event(
+            &a[1],
+            KEY_NEGATIVE_RESERVE as u64 + 1,
+            Effect::Deny,
+            parents,
+        );
+        assert_eq!(s.accept(over, &m, WALL, 0).unwrap(), Apply::CapacityDenied);
+        assert_eq!(s.len(), MAX_KEY_EVENTS);
+        assert!(!s.unavailable());
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
+
+        // A saturated key does not close another key or the policy plane.
+        let other = Key {
+            resource: [2; 16],
+            ..key()
+        };
+        let next = event_key(
+            &a[0],
+            other,
+            MAX_KEY_EVENTS as u64 + 1,
+            Effect::Allow,
+            vec![],
+        );
+        assert_eq!(
+            s.accept(next.clone(), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        assert_eq!(
+            s.decision(other, &m, WALL, 0),
+            Decision::Allow(next.id().unwrap())
+        );
+        assert!(!s.unavailable());
     }
     #[test]
     fn body_codec_rejects_wrong_scope_counts_sorting_and_trailing() {
@@ -836,34 +1008,95 @@ mod tests {
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Expired);
     }
     #[test]
-    fn total_capacity_is_bounded_across_independent_keys() {
+    fn persistence_unavailable_and_restore_corruption_stay_fail_closed() {
         let (_, a, m) = lab();
         let mut s = State::new(NET).unwrap();
-        for bucket in 0..8u8 {
+        let r = event(&a[0], 1, Effect::Allow, vec![]);
+        s.accept(r, &m, WALL, 0).unwrap();
+
+        let mut restored = State::restore(NET, s.snapshot(), true, &m, WALL, 0).unwrap();
+        assert!(restored.unavailable());
+        assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Unavailable);
+        assert!(matches!(
+            restored.accept(event(&a[1], 1, Effect::Allow, vec![]), &m, WALL, 0),
+            Err(Error::Invalid("POLICY_UNAVAILABLE"))
+        ));
+
+        let row = s.snapshot().pop().unwrap();
+        let too_many = vec![row; MAX_EVENTS + 1];
+        assert!(matches!(
+            State::restore(NET, too_many, false, &m, WALL, 0),
+            Err(Error::Invalid("POLICY_RESTORE_CAPACITY"))
+        ));
+    }
+    #[test]
+    fn total_capacity_is_scoped_and_never_latches_the_plane() {
+        let (_, a, m) = lab();
+        let mut s = State::new(NET).unwrap();
+        let positive = MAX_EVENTS - NEGATIVE_RESERVE;
+        let per_key = MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE;
+        let mut sequence = 0u64;
+        for bucket in 0..=((MAX_EVENTS / MAX_KEY_EVENTS) as u8) {
+            let bucket_key = Key {
+                resource: [bucket + 1; 16],
+                ..key()
+            };
             let mut parents = vec![];
-            for number in 1..=MAX_KEY_EVENTS {
-                let mut r = event(
-                    &a[0],
-                    (bucket as u64) * 128 + number as u64,
-                    Effect::Allow,
-                    vec![],
-                );
-                let mut e = Event::decode_body(&r.body).unwrap();
-                e.key.resource[0] = bucket + 1;
-                e.parents = parents;
-                r = Record::signed(&a[0], r.claims, e.encode_body().unwrap()).unwrap();
-                parents = vec![r.id().unwrap()];
-                s.accept(r, &m, WALL, 0).unwrap();
+            for _ in 0..per_key {
+                sequence += 1;
+                let r = event_key(&a[0], bucket_key, sequence, Effect::Allow, parents.clone());
+                match s.accept(r.clone(), &m, WALL, 0).unwrap() {
+                    Apply::Inserted => parents = vec![r.id().unwrap()],
+                    Apply::CapacityDenied => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            if s.len() == positive {
+                break;
+            }
+        }
+        assert_eq!(s.len(), positive);
+        assert!(!s.unavailable());
+
+        // With the positive budget exhausted, a new Allow is scoped out.
+        let full = Key {
+            resource: [0x99; 16],
+            ..key()
+        };
+        let allowed = event_key(&a[0], full, sequence + 1, Effect::Allow, vec![]);
+        assert_eq!(
+            s.accept(allowed, &m, WALL, 0).unwrap(),
+            Apply::CapacityDenied
+        );
+        assert_eq!(s.len(), positive);
+        assert!(!s.unavailable());
+
+        // The global negative reserve still accepts Deny/Revoke by filling the
+        // per-key reserves left by those Allow events.
+        let mut negative = 0u64;
+        for bucket in 0..((MAX_EVENTS / MAX_KEY_EVENTS) as u8) {
+            let bucket_key = Key {
+                resource: [bucket + 1; 16],
+                ..key()
+            };
+            for _ in 0..KEY_NEGATIVE_RESERVE {
+                negative += 1;
+                let r = event_key(&a[1], bucket_key, negative, Effect::Deny, vec![]);
+                assert_eq!(s.accept(r, &m, WALL, 0).unwrap(), Apply::Inserted);
             }
         }
         assert_eq!(s.len(), MAX_EVENTS);
-        let mut r = event(&a[1], 1, Effect::Deny, vec![]);
-        let mut e = Event::decode_body(&r.body).unwrap();
-        e.key.resource[0] = 99;
-        r = Record::signed(&a[1], r.claims, e.encode_body().unwrap()).unwrap();
-        assert_eq!(s.accept(r, &m, WALL, 0).unwrap(), Apply::CapacityDenied);
+        assert!(!s.unavailable());
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
+
+        // A full global budget denies only the offered event, even a negative one.
+        let overflow = event_key(&a[1], full, negative + 1, Effect::Revoke, vec![]);
+        assert_eq!(
+            s.accept(overflow, &m, WALL, 0).unwrap(),
+            Apply::CapacityDenied
+        );
         assert_eq!(s.len(), MAX_EVENTS);
-        assert!(s.unavailable());
+        assert!(!s.unavailable());
     }
     #[test]
     fn group_lookup_is_deterministic_and_never_overrides_specific_deny() {

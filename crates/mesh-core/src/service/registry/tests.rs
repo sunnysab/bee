@@ -648,6 +648,9 @@ fn replay_and_wall_rollback_never_extend_or_revive_deadlines() {
     assert!(snapshot.instances.iter().all(|fact| fact.expired));
     let mut restored = Registry::restore(NET, &lab.members, snapshot, WALL, 0).unwrap();
     assert!(Registry::restore(NET, &lab.members, restored.snapshot(), WALL, 0).is_ok());
+    // The expired instance keeps its floor but never rebuilds an endpoint witness.
+    assert_eq!(restored.instance_count(), 1);
+    assert!(restored.endpoint_services(lab.a.id(), 8080).is_empty());
     assert!(
         restored
             .candidates(&service, &lab.members, WALL, 0)
@@ -942,6 +945,8 @@ fn capacity_never_evicts_existing_definitions_or_instances() {
         ),
         "DEFINITION_CAPACITY",
     );
+    // Excess positive items are rejected per item; the Registry never latches closed.
+    assert!(!registry.unavailable());
     assert_eq!(
         registry
             .accept(first.unwrap(), &lab.members, WALL, 0)
@@ -975,6 +980,7 @@ fn capacity_never_evicts_existing_definitions_or_instances() {
         ),
         "SERVICE_INSTANCE_CAPACITY",
     );
+    assert!(!registry.unavailable());
     assert_eq!(
         registry
             .accept(first.unwrap(), &lab.members, WALL, 0)
@@ -1141,14 +1147,16 @@ fn only_the_owner_can_revoke_a_definition() {
         "REVOKED",
     );
 }
+
 #[test]
-fn a_valid_revoke_at_capacity_disables_selection_and_survives_restore() {
+fn tombstone_capacity_denies_only_the_offered_revocation() {
     let lab = lab();
     let (service, definition) = service(&lab);
     let mut registry = Registry::new(NET).unwrap();
     registry
         .accept(definition.clone(), &lab.members, WALL, 0)
         .unwrap();
+    let mut latest = None;
     for n in 1..=MAX_TOMBSTONES {
         let r = instance(
             &lab.a,
@@ -1161,18 +1169,42 @@ fn a_valid_revoke_at_capacity_disables_selection_and_survives_restore() {
         );
         let id = r.id().unwrap();
         registry.accept(r, &lab.members, WALL, 0).unwrap();
+        assert_eq!(
+            registry
+                .accept(
+                    revocation(&lab.a, 5, id, (n as u64) * 2 + 1),
+                    &lab.members,
+                    WALL,
+                    0,
+                )
+                .unwrap(),
+            Apply::Revocation
+        );
+        latest = Some(id);
+    }
+    assert_eq!(registry.tombstone_count(), MAX_TOMBSTONES);
+    assert!(!registry.unavailable());
+    // A repeated tombstone is still an idempotent duplicate, never a capacity denial.
+    assert_eq!(
         registry
             .accept(
-                revocation(&lab.a, 5, id, (n as u64) * 2 + 1),
+                revocation(&lab.a, 5, latest.unwrap(), 5000),
                 &lab.members,
                 WALL,
                 0,
             )
-            .unwrap();
-    }
+            .unwrap(),
+        Apply::Duplicate
+    );
+
+    // A higher sequence revives the positive key, and revoking it is now denied for this
+    // object only: the floor, every retained fact and the tombstone table stay usable.
     let r = instance(&lab.a, service, [1; 16], &definition, 8080, 3000, WALL + 30);
     let id = r.id().unwrap();
-    registry.accept(r, &lab.members, WALL, 0).unwrap();
+    assert_eq!(
+        registry.accept(r, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
     assert_eq!(
         registry.candidates(&service, &lab.members, WALL, 0).len(),
         1
@@ -1183,23 +1215,28 @@ fn a_valid_revoke_at_capacity_disables_selection_and_survives_restore() {
             .unwrap(),
         Apply::CapacityDenied
     );
-    assert!(registry.unavailable());
-    assert!(
-        registry
-            .candidates(&service, &lab.members, WALL, 0)
-            .is_empty()
+    assert!(!registry.is_revoked(5, &id));
+    assert!(!registry.unavailable());
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
     );
-    let mut restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
-    assert!(restored.unavailable());
-    assert!(
-        restored
-            .candidates(&service, &lab.members, WALL, 0)
-            .is_empty()
+
+    // The scoped denial and all retained state survive restore unchanged.
+    let snapshot = registry.snapshot();
+    assert!(!snapshot.unavailable);
+    let mut restored = Registry::restore(NET, &lab.members, snapshot, WALL, 0).unwrap();
+    assert!(!restored.unavailable());
+    assert_eq!(restored.tombstone_count(), MAX_TOMBSTONES);
+    assert!(!restored.is_revoked(5, &id));
+    assert_eq!(
+        restored.candidates(&service, &lab.members, WALL, 0).len(),
+        1
     );
 }
 
 #[test]
-fn endpoint_restriction_index_retains_expired_and_revoked_bindings() {
+fn endpoint_restriction_index_retains_revoked_bindings_until_they_expire() {
     let lab = lab();
     let (service, definition) = service(&lab);
     let mut registry = Registry::new(NET).unwrap();
@@ -1225,17 +1262,15 @@ fn endpoint_restriction_index_retains_expired_and_revoked_bindings() {
     registry
         .accept(alias.clone(), &lab.members, WALL, 0)
         .unwrap();
+    let alias_instance = instance(&lab.a, alias_service, [2; 16], &alias, 8080, 1, WALL + 30);
     registry
-        .accept(
-            instance(&lab.a, alias_service, [2; 16], &alias, 8080, 1, WALL + 30),
-            &lab.members,
-            WALL,
-            0,
-        )
+        .accept(alias_instance.clone(), &lab.members, WALL, 0)
         .unwrap();
     let mut bindings = vec![service, alias_service];
     bindings.sort();
     assert_eq!(registry.endpoint_services(lab.a.id(), 8080), bindings);
+
+    // Revocation removes selection but the witness stays a restriction while live.
     registry
         .accept(
             revocation(&lab.owner, 5, record.id().unwrap(), 1),
@@ -1244,13 +1279,158 @@ fn endpoint_restriction_index_retains_expired_and_revoked_bindings() {
             0,
         )
         .unwrap();
-    registry.tick(WALL + 31, 31_000);
+    registry.tick(WALL + 29, 29_000);
     assert!(
         registry
-            .candidates(&service, &lab.members, WALL + 31, 31_000)
+            .candidates(&service, &lab.members, WALL + 29, 29_000)
             .is_empty()
     );
     assert_eq!(registry.endpoint_services(lab.a.id(), 8080), bindings);
+
+    // Crossing the signed expiry prunes both witnesses explicitly; the tombstone and
+    // every instance sequence floor stay.
+    registry.tick(WALL + 61, 61_000);
+    assert!(registry.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert!(registry.is_revoked(5, &record.id().unwrap()));
+    assert_eq!(registry.tombstone_count(), 1);
+    assert_eq!(registry.instance_count(), 2);
+    assert!(!registry.unavailable());
+
+    // Restore never resurrects the pruned witnesses.
+    let restored =
+        Registry::restore(NET, &lab.members, registry.snapshot(), WALL + 61, 61_000).unwrap();
+    assert!(restored.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert!(restored.is_revoked(5, &record.id().unwrap()));
+    assert_eq!(restored.instance_count(), 2);
+    assert_eq!(restored.tombstone_count(), 1);
+    // An idempotent replay cannot recreate a pruned witness either, even while the signed
+    // wall expiry has not passed yet.
+    assert_eq!(
+        registry
+            .accept(alias_instance, &lab.members, WALL + 29, 61_000)
+            .unwrap(),
+        Apply::Duplicate
+    );
+    assert!(registry.endpoint_services(lab.a.id(), 8080).is_empty());
+}
+
+#[test]
+fn monotonic_expiry_prunes_a_witness_that_replay_cannot_revive() {
+    let lab = lab();
+    let (service, definition) = service(&lab);
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    let record = instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30);
+    registry
+        .accept(record.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), vec![service]);
+
+    // The 30 s monotonic deadline passes before the signed wall expiry.
+    registry.tick(WALL + 10, 31_000);
+    assert!(registry.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert_eq!(registry.instance_count(), 1);
+
+    // Replaying the identical current fact is idempotent before any witness work: it
+    // cannot recreate the pruned witness even though `wall < expires` still holds.
+    assert_eq!(
+        registry
+            .accept(record.clone(), &lab.members, WALL + 10, 31_000)
+            .unwrap(),
+        Apply::Duplicate
+    );
+    assert!(registry.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert_eq!(registry.instance_count(), 1);
+
+    // Restore of the resulting snapshot does not rebuild it either, and the monotonic
+    // expiry stays observed.
+    let mut restored =
+        Registry::restore(NET, &lab.members, registry.snapshot(), WALL + 10, 31_000).unwrap();
+    assert!(restored.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert_eq!(restored.instance_count(), 1);
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL + 10, 31_000)
+            .is_empty()
+    );
+}
+
+#[test]
+fn endpoint_witness_tracks_the_longest_lived_fact_for_a_port() {
+    let lab = lab();
+    let definition = make_definition(
+        &lab.owner,
+        [0x7c; 16],
+        8443,
+        &[delegate(&lab.a, 8080)],
+        1,
+        WALL + 600,
+    );
+    let service = Definition::decode_body(&definition.body).unwrap().service;
+    let mut registry = Registry::new(NET).unwrap();
+    registry
+        .accept(definition.clone(), &lab.members, WALL, 0)
+        .unwrap();
+    // The original advertisement on this endpoint port expires early.
+    registry
+        .accept(
+            instance(&lab.a, service, [1; 16], &definition, 8080, 1, WALL + 30),
+            &lab.members,
+            WALL,
+            0,
+        )
+        .unwrap();
+    // A refresh of the same instance keeps the same endpoint port and lives longer.
+    let refreshed = Record::signed(
+        &lab.a,
+        Claims {
+            kind: Kind::ServiceInstance,
+            network: NET,
+            issuer_revision: 1,
+            sequence: 2,
+            issued: WALL + 1,
+            not_before: WALL + 1,
+            expires: WALL + 31,
+        },
+        Instance {
+            service,
+            id: [1; 16],
+            definition: definition.id().unwrap(),
+            target: lab.a.id(),
+            target_port: 8080,
+            weight: 1,
+        }
+        .encode_body()
+        .unwrap(),
+    )
+    .unwrap();
+    registry
+        .accept(refreshed, &lab.members, WALL + 1, 1_000)
+        .unwrap();
+    // The superseded object's expiry prunes its row without dropping the live port claim.
+    registry.tick(WALL + 30, 30_000);
+    assert_eq!(registry.endpoint_services(lab.a.id(), 8080), vec![service]);
+    assert_eq!(
+        registry
+            .candidates(&service, &lab.members, WALL + 30, 30_000)
+            .len(),
+        1
+    );
+    let mut restored =
+        Registry::restore(NET, &lab.members, registry.snapshot(), WALL + 30, 30_000).unwrap();
+    assert_eq!(restored.endpoint_services(lab.a.id(), 8080), vec![service]);
+
+    // Past the refreshed expiry the tuple disappears; the instance floor remains.
+    registry.tick(WALL + 31, 31_000);
+    assert!(registry.endpoint_services(lab.a.id(), 8080).is_empty());
+    assert_eq!(registry.instance_count(), 1);
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL + 31, 31_000)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1277,7 +1457,7 @@ fn updated_instance_keeps_old_port_restriction_after_restore() {
             0,
         )
         .unwrap();
-    registry.tick(WALL + 31, 31_000);
+    registry.tick(WALL + 15, 15_000);
     let updated = Record::signed(
         &lab.a,
         Claims {
@@ -1285,9 +1465,9 @@ fn updated_instance_keeps_old_port_restriction_after_restore() {
             network: NET,
             issuer_revision: 1,
             sequence: 2,
-            issued: WALL + 31,
-            not_before: WALL + 31,
-            expires: WALL + 61,
+            issued: WALL + 15,
+            not_before: WALL + 15,
+            expires: WALL + 45,
         },
         Instance {
             service,
@@ -1302,24 +1482,26 @@ fn updated_instance_keeps_old_port_restriction_after_restore() {
     )
     .unwrap();
     registry
-        .accept(updated, &lab.members, WALL + 31, 31_000)
+        .accept(updated, &lab.members, WALL + 15, 15_000)
         .unwrap();
     assert_eq!(registry.endpoint_services(lab.a.id(), 8080), vec![service]);
     assert_eq!(registry.endpoint_services(lab.a.id(), 8081), vec![service]);
     let snapshot = registry.snapshot();
     let mut restored =
-        Registry::restore(NET, &lab.members, snapshot.clone(), WALL + 31, 31_000).unwrap();
+        Registry::restore(NET, &lab.members, snapshot.clone(), WALL + 15, 15_000).unwrap();
     assert_eq!(restored.endpoint_services(lab.a.id(), 8080), vec![service]);
-    let candidates = restored.candidates(&service, &lab.members, WALL + 31, 31_000);
+    let candidates = restored.candidates(&service, &lab.members, WALL + 15, 15_000);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].port, 8081);
     assert_eq!(restored.snapshot(), snapshot);
 }
 
 #[test]
-fn endpoint_binding_capacity_fails_closed_and_survives_restore() {
+fn endpoint_binding_capacity_rejects_the_excess_instance_and_prunes_on_expiry() {
     let lab = lab();
     let mut registry = Registry::new(NET).unwrap();
+    let mut first = None;
+    let mut last = None;
     for i in 1..=64 {
         let delegates: Vec<_> = (0..8).map(|j| delegate(&lab.a, 10000 + j)).collect();
         let definition = make_definition(&lab.owner, [i; 16], 8443, &delegates, 1, WALL + 600);
@@ -1345,9 +1527,15 @@ fn endpoint_binding_capacity_fails_closed_and_survives_restore() {
                 )
                 .unwrap();
         }
+        first.get_or_insert((service, definition.clone()));
+        last = Some((service, definition));
     }
     assert_eq!(registry.bindings.len(), MAX_ENDPOINT_BINDINGS);
-    let definition = make_definition(
+    let (service, definition) = last.unwrap();
+    let (first_service, _) = first.unwrap();
+
+    // Refresh an existing definition to delegate one additional endpoint.
+    let overflow = make_definition(
         &lab.owner,
         [1; 16],
         8443,
@@ -1355,28 +1543,127 @@ fn endpoint_binding_capacity_fails_closed_and_survives_restore() {
         2,
         WALL + 600,
     );
-    let service = Definition::decode_body(&definition.body).unwrap().service;
-    registry
-        .accept(definition.clone(), &lab.members, WALL, 0)
-        .unwrap();
+    let overflow_service = first_service;
+    assert_eq!(
+        registry
+            .accept(overflow.clone(), &lab.members, WALL, 0)
+            .unwrap(),
+        Apply::Inserted
+    );
+    // An Instance that needs a new witness is denied per item, not by closing the plane.
     assert_eq!(
         registry
             .accept(
-                instance(&lab.a, service, [1; 16], &definition, 20000, 9, WALL + 30),
+                instance(
+                    &lab.a,
+                    overflow_service,
+                    [1; 16],
+                    &overflow,
+                    20000,
+                    9,
+                    WALL + 30
+                ),
                 &lab.members,
                 WALL,
-                0
+                0,
             )
             .unwrap(),
         Apply::CapacityDenied
     );
-    assert!(registry.unavailable());
-    assert!(
-        registry
-            .candidates(&service, &lab.members, WALL, 0)
-            .is_empty()
+    assert!(!registry.unavailable());
+    assert_eq!(registry.bindings.len(), MAX_ENDPOINT_BINDINGS);
+    // The rejected instance consumed nothing: no slot, no witness, and the old services
+    // still select normally.
+    assert_eq!(registry.instance_count(), 64);
+    assert!(registry.endpoint_services(lab.a.id(), 20000).is_empty());
+    assert_eq!(
+        registry.candidates(&service, &lab.members, WALL, 0).len(),
+        1
     );
-    let restored = Registry::restore(NET, &lab.members, registry.snapshot(), WALL, 0).unwrap();
-    assert!(restored.unavailable());
-    assert_eq!(restored.bindings.len(), MAX_ENDPOINT_BINDINGS);
+    // A higher sequence on an existing binding key needs no new witness.
+    assert_eq!(
+        registry
+            .accept(
+                instance(&lab.a, service, [1; 16], &definition, 10000, 9, WALL + 30),
+                &lab.members,
+                WALL,
+                0,
+            )
+            .unwrap(),
+        Apply::Inserted
+    );
+
+    // One tick past the shared WALL+30 expiry prunes all 512 witnesses explicitly while
+    // instance slots, sequence floors and tombstones stay.
+    let capped = registry.snapshot();
+    registry.tick(WALL + 31, 31_000);
+    assert!(registry.bindings.is_empty());
+    assert!(!registry.unavailable());
+    assert_eq!(registry.instance_count(), 64);
+    assert_eq!(registry.definition_count(), MAX_DEFINITIONS);
+
+    // Restoring the pre-prune snapshot at the later wall does not rebuild dead witnesses.
+    let restored = Registry::restore(NET, &lab.members, capped.clone(), WALL + 31, 31_000).unwrap();
+    assert!(restored.bindings.is_empty());
+    assert_eq!(restored.instance_count(), 64);
+    // The instance floor survives even when none of its endpoint witnesses do.
+    assert_eq!(
+        restored.instances[&(first_service, lab.a.id(), [1; 16])].floor,
+        8
+    );
+
+    // With the expired witnesses pruned, a new live endpoint fits again.
+    let sample = instance(
+        &lab.a,
+        overflow_service,
+        [1; 16],
+        &overflow,
+        20000,
+        9,
+        WALL + 30,
+    );
+    let fresh = Record::signed(
+        &lab.a,
+        Claims {
+            issued: WALL + 31,
+            not_before: WALL + 31,
+            expires: WALL + 61,
+            ..sample.claims
+        },
+        sample.body,
+    )
+    .unwrap();
+    let fresh_id = fresh.id().unwrap();
+    assert_eq!(
+        registry
+            .accept(fresh, &lab.members, WALL + 31, 31_000)
+            .unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(registry.bindings.len(), 1);
+    assert_eq!(
+        registry.endpoint_services(lab.a.id(), 20000),
+        vec![overflow_service]
+    );
+    let after = registry.snapshot();
+    let restored = Registry::restore(NET, &lab.members, after, WALL + 31, 31_000).unwrap();
+    assert_eq!(
+        restored.endpoint_services(lab.a.id(), 20000),
+        vec![overflow_service]
+    );
+
+    // A snapshot that persisted more live witnesses than one process could retain is
+    // corruption: reject it whole instead of dropping restrictions or latching selection.
+    let live = registry
+        .snapshot()
+        .instances
+        .into_iter()
+        .find(|fact| fact.record.id().unwrap() == fresh_id)
+        .unwrap();
+    let mut corrupt = capped;
+    corrupt.instances.push(live);
+    assert_invalid(
+        Registry::restore(NET, &lab.members, corrupt, WALL, 0),
+        "REGISTRY_RESTORE_CAPACITY",
+    );
 }
