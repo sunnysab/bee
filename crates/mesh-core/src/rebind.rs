@@ -904,14 +904,14 @@ mod tests {
             expires_at: wall + 900,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: Host::from_static("local"),
                     public_key: [2; 32],
-                    group: Group::Local,
+                    group: Group::from_static("local"),
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     public_key: [6; 32],
-                    group: Group::Work,
+                    group: Group::from_static("peer"),
                 },
             ],
             interfaces: vec![Interface {
@@ -922,7 +922,7 @@ mod tests {
             allowed_endpoints: [remote4, remote6]
                 .into_iter()
                 .map(|address| Endpoint {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     protocol: Protocol::Udp,
                     address,
                 })
@@ -954,7 +954,7 @@ mod tests {
         };
         let mut authority = spec.clone();
         authority.allowed_endpoints.push(Endpoint {
-            host: Host::Work,
+            host: Host::from_static("peer"),
             protocol: Protocol::Udp,
             address: "8.8.8.8:4000".parse().unwrap(),
         });

@@ -39,7 +39,7 @@ use std::{
 /// One role per reserved isolated loopback port; the middle role carries the injected fault.
 const PORTS: [u16; 3] = [47817, 47819, 47821];
 const ROLES: [&str; 3] = ["A", "R", "B"];
-const HOSTS: [Host; 3] = [Host::Local, Host::Work, Host::Archlinux30];
+const HOSTS: [&str; 3] = ["local", "work", "archlinux30"];
 const FAMILY_DEADLINE: Duration = Duration::from_secs(30);
 const FD_LIMIT: u64 = 64;
 const BUSINESS_LIMIT: usize = 1 << 20;
@@ -1177,9 +1177,9 @@ impl Context {
             expires_at: self.expires_at,
             hosts: (0..3)
                 .map(|other| HostBinding {
-                    host: HOSTS[other],
+                    host: Host::new(HOSTS[other]).unwrap(),
                     public_key: self.keys[other],
-                    group: Group::Local,
+                    group: Group::new("local").unwrap(),
                 })
                 .collect(),
             interfaces: vec![Interface {
@@ -1190,7 +1190,7 @@ impl Context {
             allowed_endpoints: (0..3)
                 .filter(|other| adjacent(role, *other))
                 .map(|other| Endpoint {
-                    host: HOSTS[other],
+                    host: Host::new(HOSTS[other]).unwrap(),
                     protocol: Protocol::Udp,
                     address: self.family.socket(PORTS[other]),
                 })

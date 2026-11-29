@@ -3096,9 +3096,9 @@ pub(crate) mod native_tests {
             created_at: wall,
             expires_at: wall + 900,
             hosts: vec![HostBinding {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 public_key: [2; 32],
-                group: Group::Local,
+                group: Group::new("local").unwrap(),
             }],
             interfaces: vec![Interface {
                 name: "eth0".into(),
@@ -3106,7 +3106,7 @@ pub(crate) mod native_tests {
                 addresses: vec!["192.0.2.1".parse().unwrap()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Local,
+                host: Host::new("local").unwrap(),
                 protocol: Protocol::Udp,
                 address: "192.0.2.1:4000".parse().unwrap(),
             }],

@@ -34,10 +34,7 @@ fn address(value: &Value) -> Result<SocketAddr> {
         .ok_or_else(invalid)?
         .parse()
         .map_err(|_| invalid())?;
-    if address.ip().is_unspecified()
-        || address.ip().is_multicast()
-        || matches!(address.port(), 0 | 47818)
-    {
+    if address.ip().is_unspecified() || address.ip().is_multicast() || address.port() == 0 {
         return Err(invalid());
     }
     Ok(address)
@@ -683,11 +680,10 @@ mod tests {
         assert!(Config::parse(Some(&valid), true).is_ok());
         assert!(Config::parse(Some(&valid), false).is_err());
         assert!(Config::parse(Some(&Value::Null), true).is_err());
-        for listen in [
-            json!(["0.0.0.0:49001"]),
-            json!(["192.0.2.1:0"]),
-            json!(["192.0.2.1:47818"]),
-        ] {
+        assert!(
+            Config::parse(Some(&json!({"listen":["192.0.2.1:47818"],"dial":[]})), true).is_ok()
+        );
+        for listen in [json!(["0.0.0.0:49001"]), json!(["192.0.2.1:0"])] {
             assert!(Config::parse(Some(&json!({"listen":listen,"dial":[]})), true).is_err());
         }
         let duplicate = json!({"listen":["192.0.2.1:49001","192.0.2.1:49001"],"dial":[]});

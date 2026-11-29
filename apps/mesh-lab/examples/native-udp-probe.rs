@@ -6,6 +6,7 @@ use mesh_core::{
     Error,
     identity::Identity,
     membership::{Ticket, TicketClaims},
+    native::{Group, Host},
 };
 use mesh_lab::{
     Limits, Node,
@@ -423,8 +424,17 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
     require(bytes.len() <= 65536, "PERMIT_SNAPSHOT_SIZE")?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| "PERMIT_SNAPSHOT_JSON")?;
     let ips: Vec<_> = addresses.iter().map(|a| a.ip().to_string()).collect();
+    let host = v["hosts"][0]["name"]
+        .as_str()
+        .and_then(|name| Host::new(name).ok())
+        .ok_or("PERMIT_FIXTURE_SCOPE")?;
+    let group = v["hosts"][0]["network_group"]
+        .as_str()
+        .and_then(|name| Group::new(name).ok())
+        .ok_or("PERMIT_FIXTURE_SCOPE")?;
     require(
-        v["hosts"] == json!([{"name":"local","public_key":hex(&public),"network_group":"local"}])
+        v["hosts"]
+            == json!([{"name":host.as_str(),"public_key":hex(&public),"network_group":group.as_str()}])
             && v["interfaces"] == json!([{"name":"eno1","index":2,"addresses":ips}])
             && v["max_connections"] == 2
             && v["max_bytes_per_second"] == 65536
@@ -433,7 +443,7 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
     )?;
     let endpoints: Vec<_> = addresses
         .iter()
-        .map(|a| json!({"host":"local","protocol":"udp","address":a.to_string()}))
+        .map(|a| json!({"host":host.as_str(),"protocol":"udp","address":a.to_string()}))
         .collect();
     let listeners: Vec<_> = addresses.iter().map(|a| json!({"protocol":"udp","address":a.to_string(),"sources":[{"network":a.ip().to_string(),"prefix":if a.is_ipv4(){32}else{128}}]})).collect();
     require(

@@ -118,7 +118,8 @@ impl Node {
         {
             return Err(Error::Invalid("GUEST_INITIAL_CONTEXT"));
         }
-        let (payload, admission) = mesh_wire::guest::decode_signal(parsed.payload)?;
+        let (payload, admission) =
+            mesh_wire::guest::decode_signal_with_limit(parsed.payload, guest_control::FRAME_MAX)?;
         let Payload::Signal {
             id,
             cookie,

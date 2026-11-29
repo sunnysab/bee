@@ -14,6 +14,7 @@ use mesh_core::{
         Claims, Kind, Record,
         channel::VerifiedGuestContext,
         grant::{Consent, guest_id},
+        guest_control,
         leaf::{Endpoint, Mapping},
         link::{Env, Link},
     },
@@ -531,8 +532,12 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     now,
                 )?;
                 let first = frames.first().ok_or_else(bad)?;
-                let parsed = mesh_wire::envelope::SignedFrame::decode(first, 1472)?;
-                let (signal, _) = mesh_wire::guest::decode_signal(parsed.payload)?;
+                let parsed =
+                    mesh_wire::envelope::SignedFrame::decode(first, guest_control::FRAME_MAX)?;
+                let (signal, _) = mesh_wire::guest::decode_signal_with_limit(
+                    parsed.payload,
+                    guest_control::FRAME_MAX,
+                )?;
                 let Payload::Signal { id: handshake, .. } = signal else {
                     return Err(bad());
                 };

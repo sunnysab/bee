@@ -2356,7 +2356,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
             .labels
             .bindings()
             .filter(|(_, b)| b.ingress == guest.id())
-            .all(|(_, b)| b.lease_until <= now / 1000)
+            .all(|(_, b)| b.lease_until_ms() <= now)
     );
     host.close(&mut lab.nodes[1], wall, now);
     link.close(&mut env, &ctx, wall, now).ok();

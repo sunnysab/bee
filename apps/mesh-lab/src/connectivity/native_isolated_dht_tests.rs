@@ -72,7 +72,7 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
     let host = |host, key: [u8; 32]| HostBinding {
         host,
         public_key: key,
-        group: Group::Local,
+        group: Group::new("local").unwrap(),
     };
     let endpoint = |host, address: SocketAddrV4| Endpoint {
         host,
@@ -86,9 +86,9 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
         created_at: build.created_at,
         expires_at: build.expires_at,
         hosts: vec![
-            host(Host::Local, ids[0].public()),
-            host(Host::Work, ids[1].public()),
-            host(Host::Archlinux30, ids[2].public()),
+            host(Host::new("local").unwrap(), ids[0].public()),
+            host(Host::new("work").unwrap(), ids[1].public()),
+            host(Host::new("archlinux30").unwrap(), ids[2].public()),
         ],
         interfaces: vec![Interface {
             name: "lo".into(),
@@ -100,10 +100,10 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             ],
         }],
         allowed_endpoints: vec![
-            endpoint(Host::Archlinux30, BOOTSTRAP),
-            endpoint(Host::Work, HOLDER),
-            endpoint(Host::Local, SOURCE),
-            endpoint(Host::Work, MESH),
+            endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
+            endpoint(Host::new("work").unwrap(), HOLDER),
+            endpoint(Host::new("local").unwrap(), SOURCE),
+            endpoint(Host::new("work").unwrap(), MESH),
         ],
         listeners: vec![
             // The node binds its Mesh socket, and the DHT source is bound on the same alias.
@@ -1575,7 +1575,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
     let host = |host, key: [u8; 32]| HostBinding {
         host,
         public_key: key,
-        group: Group::Local,
+        group: Group::new("local").unwrap(),
     };
     let endpoint = |host, address: SocketAddrV4| Endpoint {
         host,
@@ -1598,11 +1598,14 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
         created_at: build.created_at,
         expires_at: build.expires_at,
         hosts: vec![
-            host(Host::Local, ids[0].public()),
+            host(Host::new("local").unwrap(), ids[0].public()),
             // The other node takes the second host label: a discovered tuple is only attributable
             // to a peer the permit already knows.
-            host(Host::Work, peer.unwrap_or_else(|| ids[1].public())),
-            host(Host::Archlinux30, ids[2].public()),
+            host(
+                Host::new("work").unwrap(),
+                peer.unwrap_or_else(|| ids[1].public()),
+            ),
+            host(Host::new("archlinux30").unwrap(), ids[2].public()),
         ],
         interfaces: vec![Interface {
             name: "lo".into(),
@@ -1614,11 +1617,11 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
             ],
         }],
         allowed_endpoints: vec![
-            endpoint(Host::Local, mesh),
-            endpoint(Host::Local, source),
+            endpoint(Host::new("local").unwrap(), mesh),
+            endpoint(Host::new("local").unwrap(), source),
             // The storage node and the only bootstrap are the declared DHT targets.
-            endpoint(Host::Work, HOLDER),
-            endpoint(Host::Archlinux30, BOOTSTRAP),
+            endpoint(Host::new("work").unwrap(), HOLDER),
+            endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
         ]
         .into_iter()
         .chain(
@@ -2041,7 +2044,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // Only Full and the separately authorized revision-two DATA case reach the peer
             // stage; the original TicketRevision negative never asks for this role.
             discovery: matches!(mode, ChainMode::Full | ChainMode::TicketRevisionData),
-            extra: vec![(Host::Work, MESH_B)],
+            extra: vec![(Host::new("work").unwrap(), MESH_B)],
             peer: Some(ids_b[0].public()),
         },
     )?;
@@ -3653,7 +3656,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 source: SOURCE_B,
                 mapping: false,
                 discovery: true,
-                extra: vec![(Host::Work, CHAIN_EXTERNAL)],
+                extra: vec![(Host::new("work").unwrap(), CHAIN_EXTERNAL)],
                 peer: Some(publisher_public),
             },
         )?;

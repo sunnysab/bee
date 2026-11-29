@@ -214,7 +214,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                 spec.discovery_peers = discovery;
                 if declared {
                     spec.allowed_endpoints = vec![Endpoint {
-                        host: Host::Work,
+                        host: Host::new("work").unwrap(),
                         protocol: Protocol::Udp,
                         address: remote,
                     }];

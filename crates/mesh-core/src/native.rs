@@ -19,20 +19,123 @@ pub struct Pins {
     pub review: [u8; 32],
     pub authorization: [u8; 32],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Host {
-    Local,
-    Dockers,
-    Work,
-    Archlinux30,
-    Archlinux31,
+/// Longest accepted [`Host`] or [`Group`] label, in bytes.
+const LABEL_MAX: usize = 32;
+
+/// Bytes a declared label may contain. Labels are opaque configuration facts, so this is a
+/// narrow transport shape, not a list of known hosts or groups.
+const fn label_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Group {
-    Local,
-    Home,
-    Work,
-    ArchlinuxLan,
+
+/// Bounded, validated label storage shared by [`Host`] and [`Group`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Label {
+    bytes: [u8; LABEL_MAX],
+    len: u8,
+}
+impl Label {
+    fn parse(value: &str, code: &'static str) -> Result<Self> {
+        let bytes = value.as_bytes();
+        require(
+            !bytes.is_empty()
+                && bytes.len() <= LABEL_MAX
+                && bytes.iter().all(|byte| label_byte(*byte)),
+            code,
+        )?;
+        let mut label = [0; LABEL_MAX];
+        label[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            bytes: label,
+            len: bytes.len() as u8,
+        })
+    }
+    const fn compile_time(value: &'static str) -> Self {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() {
+            panic!("empty label");
+        }
+        if bytes.len() > LABEL_MAX {
+            panic!("label too long");
+        }
+        let mut label = [0; LABEL_MAX];
+        let mut index = 0;
+        while index < bytes.len() {
+            if !label_byte(bytes[index]) {
+                panic!("invalid label byte");
+            }
+            label[index] = bytes[index];
+            index += 1;
+        }
+        Self {
+            bytes: label,
+            len: bytes.len() as u8,
+        }
+    }
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated label bytes")
+    }
+}
+
+/// One declared host label.
+///
+/// The protected configuration decides which labels exist and which group each one belongs to;
+/// this type neither names hosts nor implies a group. It is opaque, bounded and `Copy`, so
+/// declaration metadata stays cheap without leaking a fixed personal host list into the core.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Host(Label);
+impl Host {
+    /// Parse one declared host label; empty, over-long or non-ASCII labels are refused.
+    pub fn new(value: &str) -> Result<Self> {
+        Label::parse(value, "NATIVE_HOST_LABEL").map(Self)
+    }
+    /// Compile-time constructor for statically known labels; invalid labels fail the build.
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Label::compile_time(value))
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl std::fmt::Debug for Host {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("Host").field(&self.as_str()).finish()
+    }
+}
+impl std::fmt::Display for Host {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One declared group label; the protected configuration owns its scope.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Group(Label);
+impl Group {
+    /// Parse one declared group label; empty, over-long or non-ASCII labels are refused.
+    pub fn new(value: &str) -> Result<Self> {
+        Label::parse(value, "NATIVE_GROUP_LABEL").map(Self)
+    }
+    /// Compile-time constructor for statically known labels; invalid labels fail the build.
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Label::compile_time(value))
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl std::fmt::Debug for Group {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("Group")
+            .field(&self.as_str())
+            .finish()
+    }
+}
+impl std::fmt::Display for Group {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HostBinding {
@@ -140,7 +243,6 @@ pub fn public_dht_target(address: SocketAddrV4) -> bool {
 fn usable_socket(address: SocketAddr) -> bool {
     usable_ip(address.ip())
         && address.port() != 0
-        && address.port() != 47818
         && match address {
             SocketAddr::V6(v) => v.scope_id() == 0 && v.flowinfo() == 0,
             _ => true,
@@ -396,32 +498,25 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     let mut names = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
-        let group = match host.host {
-            Host::Local => Group::Local,
-            Host::Dockers => Group::Home,
-            Host::Work => Group::Work,
-            Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
-        };
-        // One isolated host wears three role labels, so every entry is in the local group.
-        let group = if topology.is_isolated() {
-            Group::Local
-        } else {
-            group
-        };
         require(
-            host.group == group
-                && host.public_key != [0; 32]
-                && names.insert(host.host)
-                && keys.insert(host.public_key),
+            host.public_key != [0; 32] && names.insert(host.host) && keys.insert(host.public_key),
             "NATIVE_HOST_BINDING",
         )?;
     }
-    require(
-        spec.hosts
-            .iter()
-            .any(|h| node_id(&h.public_key) == spec.local_node_id),
-        "NATIVE_LOCAL_ID",
-    )?;
+    // An isolated fixture is one physical host wearing several role labels, so every role must
+    // stay in the group the protected configuration gave this node's own identity. The group
+    // spelling is configuration data; no fixed group name is assumed here.
+    let local = spec
+        .hosts
+        .iter()
+        .find(|host| node_id(&host.public_key) == spec.local_node_id)
+        .ok_or(Error::Invalid("NATIVE_LOCAL_ID"))?;
+    if topology.is_isolated() {
+        require(
+            spec.hosts.iter().all(|host| host.group == local.group),
+            "NATIVE_HOST_BINDING",
+        )?;
+    }
     let interface_count = if topology.is_isolated() { 1..=1 } else { 1..=4 };
     require(
         interface_count.contains(&spec.interfaces.len()),
@@ -504,6 +599,15 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
         "NATIVE_LIMITS",
     )
 }
+/// Every declared host binding must appear verbatim in the protected configuration: the same
+/// label, identity key and group. A label never implies a group on its own, so the protected
+/// configuration stays the only authority over which scopes exist.
+fn protected_hosts(spec: &Spec, authority: &Spec) -> Result<()> {
+    require(
+        spec.hosts.iter().all(|host| authority.hosts.contains(host)),
+        "NATIVE_HOST_BINDING",
+    )
+}
 fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
     require(
         spec.network_id == authority.network_id
@@ -515,18 +619,16 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
         "NATIVE_AUTHORITY_BINDING",
     )?;
     require(
-        spec.hosts.iter().all(|h| authority.hosts.contains(h))
-            && spec.interfaces.iter().all(|i| {
-                authority.interfaces.iter().any(|a| {
-                    i.name == a.name
-                        && i.index == a.index
-                        && i.addresses.iter().all(|v| a.addresses.contains(v))
-                })
+        spec.interfaces.iter().all(|i| {
+            authority.interfaces.iter().any(|a| {
+                i.name == a.name
+                    && i.index == a.index
+                    && i.addresses.iter().all(|v| a.addresses.contains(v))
             })
-            && spec
-                .allowed_endpoints
-                .iter()
-                .all(|e| authority.allowed_endpoints.contains(e))
+        }) && spec
+            .allowed_endpoints
+            .iter()
+            .all(|e| authority.allowed_endpoints.contains(e))
             && spec.listeners.iter().all(|l| {
                 authority.listeners.iter().any(|a| {
                     l.protocol == a.protocol
@@ -569,7 +671,6 @@ struct Inner {
 }
 struct State {
     closed: bool,
-    last_wall: Duration,
     last_tick: Instant,
     connections: u16,
     bytes: u128,
@@ -683,6 +784,7 @@ impl NativePermit {
         let authority_topology = topology;
         validate(authority, authority_topology)?;
         validate(&spec, topology)?;
+        protected_hosts(&spec, authority)?;
         subset(&spec, authority)?;
         // The isolated DHT role is a build-level capability with a strict three-level subset:
         // declared targets, authorization targets, and the build list.
@@ -708,6 +810,9 @@ impl NativePermit {
             )?;
             require(!declared.is_empty(), "NATIVE_ISOLATED_DHT_SUBSET")?;
         }
+        // Wall time is sampled exactly once, here, and converted into a monotonic deadline.
+        // Every later observation uses `Instant`, so a wall-clock step cannot retire a live
+        // permit (it can only be refused up front, before anything is minted).
         require(
             wall >= Duration::from_secs(spec.created_at)
                 && wall < Duration::from_secs(spec.expires_at),
@@ -718,7 +823,6 @@ impl NativePermit {
             .ok_or(Error::Invalid("NATIVE_CLOCK"))?;
         let state = State {
             closed: false,
-            last_wall: wall,
             last_tick: tick,
             connections: 0,
             bytes: u128::from(spec.limits.max_bytes_per_second) * UNIT,
@@ -741,42 +845,30 @@ impl NativePermit {
         })
     }
     fn state(&self) -> Result<MutexGuard<'_, State>> {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
-        // Sample under the shared lock so concurrent calls cannot arrive with stale clocks.
-        let wall = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(wall) => wall,
-            Err(_) => {
-                state.closed = true;
-                return Err(Error::Invalid("NATIVE_CLOCK"));
-            }
-        };
-        self.advance(state, wall, Instant::now())
-    }
-    #[cfg(test)]
-    fn state_at(&self, wall: Duration, tick: Instant) -> Result<MutexGuard<'_, State>> {
         let state = self
             .inner
             .state
             .lock()
             .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
-        self.advance(state, wall, tick)
+        // The wall clock was already sampled once at mint; the lease and its refills are now
+        // owned by the monotonic clock only.
+        self.advance(state, Instant::now())
+    }
+    #[cfg(test)]
+    fn state_at(&self, tick: Instant) -> Result<MutexGuard<'_, State>> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
+        self.advance(state, tick)
     }
     fn advance<'a>(
         &self,
         mut state: MutexGuard<'a, State>,
-        wall: Duration,
         tick: Instant,
     ) -> Result<MutexGuard<'a, State>> {
-        if state.closed
-            || wall < state.last_wall
-            || tick < state.last_tick
-            || wall >= Duration::from_secs(self.inner.spec.expires_at)
-            || tick >= self.inner.deadline
-        {
+        if state.closed || tick < state.last_tick || tick >= self.inner.deadline {
             state.closed = true;
             return Err(Error::Invalid("NATIVE_CLOSED"));
         }
@@ -790,7 +882,6 @@ impl NativePermit {
             .control
             .saturating_add(elapsed.saturating_mul(u128::from(limits.control_objects_per_second)))
             .min(u128::from(limits.control_objects_per_second) * UNIT);
-        state.last_wall = wall;
         state.last_tick = tick;
         Ok(state)
     }
@@ -868,8 +959,7 @@ impl NativePermit {
     }
     pub fn remaining(&self) -> Result<Duration> {
         let state = self.state()?;
-        Ok((self.inner.deadline - state.last_tick)
-            .min(Duration::from_secs(self.inner.spec.expires_at) - state.last_wall))
+        Ok(self.inner.deadline - state.last_tick)
     }
     pub fn interface_index(&self, address: IpAddr) -> Result<u32> {
         self.check()?;
@@ -1059,8 +1149,8 @@ impl NativePermit {
         self.reserve_connection(self.state()?)
     }
     #[cfg(test)]
-    fn acquire_connection_at(&self, wall: Duration, tick: Instant) -> Result<ConnectionLease> {
-        self.reserve_connection(self.state_at(wall, tick)?)
+    fn acquire_connection_at(&self, tick: Instant) -> Result<ConnectionLease> {
+        self.reserve_connection(self.state_at(tick)?)
     }
     fn reserve_connection(&self, mut state: MutexGuard<'_, State>) -> Result<ConnectionLease> {
         require(
@@ -1086,8 +1176,8 @@ impl NativePermit {
         Self::deduct_datagram(&mut state, amount)
     }
     #[cfg(test)]
-    fn charge_datagram_at(&self, amount: usize, wall: Duration, tick: Instant) -> Result<()> {
-        let mut state = self.state_at(wall, tick)?;
+    fn charge_datagram_at(&self, amount: usize, tick: Instant) -> Result<()> {
+        let mut state = self.state_at(tick)?;
         Self::deduct_datagram(&mut state, amount)
     }
     fn deduct_datagram(state: &mut State, amount: usize) -> Result<()> {
@@ -1101,8 +1191,8 @@ impl NativePermit {
         Ok(())
     }
     #[cfg(test)]
-    fn charge_at(&self, amount: usize, control: bool, wall: Duration, tick: Instant) -> Result<()> {
-        let mut state = self.state_at(wall, tick)?;
+    fn charge_at(&self, amount: usize, control: bool, tick: Instant) -> Result<()> {
+        let mut state = self.state_at(tick)?;
         Self::deduct(&mut state, amount, control)
     }
     fn deduct(state: &mut State, amount: usize, control: bool) -> Result<()> {
@@ -1135,11 +1225,10 @@ impl NativePermit {
     fn with_write_budget_at(
         &self,
         amount: usize,
-        wall: Duration,
         tick: Instant,
         write: impl FnOnce() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
-        self.reserve_write(self.state_at(wall, tick)?, amount, write)
+        self.reserve_write(self.state_at(tick)?, amount, write)
     }
     fn reserve_write(
         &self,
@@ -1172,6 +1261,16 @@ impl NativePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Labels are configuration data: tests use the same spellings their protected fixtures declare.
+    const LOCAL: Host = Host::from_static("local");
+    const GATEWAY: Host = Host::from_static("gateway");
+    const WORK: Host = Host::from_static("work");
+    const LAN_A: Host = Host::from_static("lan-a");
+    const LAN_B: Host = Host::from_static("lan-b");
+    const LOCAL_GROUP: Group = Group::from_static("local");
+    const HOME: Group = Group::from_static("home");
+    const WORK_GROUP: Group = Group::from_static("work");
+    const REMOTE_LAN: Group = Group::from_static("remote-lan");
     fn fixture() -> Spec {
         Spec {
             network_id: [1; 32],
@@ -1185,19 +1284,19 @@ mod tests {
             expires_at: 1100,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: LOCAL,
                     public_key: [2; 32],
-                    group: Group::Local,
+                    group: LOCAL_GROUP,
                 },
                 HostBinding {
-                    host: Host::Archlinux30,
+                    host: LAN_A,
                     public_key: [6; 32],
-                    group: Group::ArchlinuxLan,
+                    group: REMOTE_LAN,
                 },
                 HostBinding {
-                    host: Host::Archlinux31,
+                    host: LAN_B,
                     public_key: [7; 32],
-                    group: Group::ArchlinuxLan,
+                    group: REMOTE_LAN,
                 },
             ],
             interfaces: vec![Interface {
@@ -1206,7 +1305,7 @@ mod tests {
                 addresses: vec!["100.64.1.2".parse().unwrap()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Archlinux30,
+                host: LAN_A,
                 protocol: Protocol::Udp,
                 address: "100.64.1.3:4000".parse().unwrap(),
             }],
@@ -1233,32 +1332,69 @@ mod tests {
         NativePermit::authorize_at(s, a, Duration::from_secs(1000), Instant::now())
     }
     #[test]
-    fn dockers_requires_home_group_without_aliasing_local() {
-        let mut home = fixture();
-        home.hosts[0].host = Host::Dockers;
-        home.hosts[0].group = Group::Home;
-        assert!(mint(home.clone(), &home).is_ok());
-        for group in [Group::Local, Group::Work, Group::ArchlinuxLan] {
-            let mut wrong = home.clone();
-            wrong.hosts[0].group = group;
+    fn host_bindings_match_the_protected_config_exactly() {
+        let mut config = fixture();
+        config.hosts[0].host = GATEWAY;
+        config.hosts[0].group = HOME;
+        assert!(mint(config.clone(), &config).is_ok());
+        // A label no longer implies a group: only the protected configuration decides. The same
+        // label therefore mints under a different group when the config says so.
+        for group in [LOCAL_GROUP, WORK_GROUP, REMOTE_LAN] {
+            let mut reassigned = config.clone();
+            reassigned.hosts[0].group = group;
+            assert!(mint(reassigned.clone(), &reassigned).is_ok());
+            // ... but a subject may not invent a group the protected config never declared.
             assert!(matches!(
-                mint(wrong.clone(), &wrong),
-                Err(Error::Invalid("NATIVE_HOST_BINDING"))
-            ));
-            assert!(matches!(
-                mint(home.clone(), &wrong),
+                mint(reassigned, &config),
                 Err(Error::Invalid("NATIVE_HOST_BINDING"))
             ));
         }
-        let local = fixture();
-        assert!(mint(home.clone(), &local).is_err());
-        assert!(mint(local.clone(), &home).is_err());
-        let mut wrong = local;
-        wrong.hosts[0].group = Group::Home;
+        // The identity key and the label are matched exactly in both directions.
+        let mut key = config.clone();
+        key.hosts[1].public_key = [9; 32];
         assert!(matches!(
-            mint(wrong.clone(), &wrong),
+            mint(key, &config),
             Err(Error::Invalid("NATIVE_HOST_BINDING"))
         ));
+        let mut label = config.clone();
+        label.hosts[0].host = WORK;
+        assert!(matches!(
+            mint(label, &config),
+            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+        ));
+        // Endpoints may only name a host the protected configuration declared.
+        let mut endpoint = config.clone();
+        endpoint.allowed_endpoints[0].host = WORK;
+        assert!(matches!(
+            mint(endpoint.clone(), &endpoint),
+            Err(Error::Invalid("NATIVE_ENDPOINT"))
+        ));
+    }
+    #[test]
+    fn host_and_group_labels_are_bounded_and_validated() {
+        assert_eq!(LOCAL.as_str(), "local");
+        assert_eq!(LOCAL_GROUP.as_str(), "local");
+        assert_eq!(Host::new("lan-peer").unwrap().as_str(), "lan-peer");
+        assert_eq!(Group::new("remote_lan").unwrap().as_str(), "remote_lan");
+        for bad in [
+            "",
+            " ",
+            "host name",
+            "host/name",
+            "h\u{00e9}st",
+            "caf\u{00e9}",
+        ] {
+            assert!(Host::new(bad).is_err(), "{bad:?}");
+            assert!(Group::new(bad).is_err(), "{bad:?}");
+        }
+        let longest = "a".repeat(LABEL_MAX);
+        assert!(Host::new(&longest).is_ok());
+        let too_long = "a".repeat(LABEL_MAX + 1);
+        assert!(Host::new(&too_long).is_err());
+        // The label is data, so distinct spellings stay distinct and ordered.
+        assert_ne!(LOCAL, WORK);
+        assert_eq!(format!("{LOCAL:?}"), "Host(\"local\")");
+        assert_eq!(format!("{LOCAL_GROUP}"), "local");
     }
     #[test]
     fn malformed_structures_and_authorities_fail() {
@@ -1270,8 +1406,6 @@ mod tests {
             |s| s.pins.authorization = [0; 32],
             |s| s.cleanup_id = [0; 16],
             |s| s.hosts[0].public_key = [0; 32],
-            |s| s.hosts[0].group = Group::Work,
-            |s| s.hosts[2].group = Group::Work,
             |s| s.hosts[1].public_key = s.hosts[0].public_key,
             |s| s.hosts.push(s.hosts[0].clone()),
             |s| s.local_node_id = [9; 32],
@@ -1293,8 +1427,7 @@ mod tests {
             },
             |s| s.interfaces[0].addresses[0] = "127.0.0.1".parse().unwrap(),
             |s| s.allowed_endpoints.push(s.allowed_endpoints[0].clone()),
-            |s| s.allowed_endpoints[0].host = Host::Work,
-            |s| s.allowed_endpoints[0].address.set_port(47818),
+            |s| s.allowed_endpoints[0].host = WORK,
             |s| s.allowed_endpoints[0].address.set_port(0),
             |s| s.listeners.push(s.listeners[0].clone()),
             |s| {
@@ -1342,6 +1475,9 @@ mod tests {
             let a = std::net::SocketAddrV6::new("2001:db8::1".parse().unwrap(), 4000, flow, scope);
             assert!(!usable_socket(SocketAddr::V6(a)));
         }
+        // Port 0 stays refused; the historical personal port is no longer a generic ban.
+        assert!(!usable_socket("100.64.1.3:0".parse().unwrap()));
+        assert!(usable_socket("100.64.1.3:47818".parse().unwrap()));
     }
     #[test]
     fn shared_identity_is_not_equal_authorization() {
@@ -1378,7 +1514,7 @@ mod tests {
             },
             |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
             |s| s.allowed_endpoints[0].address.set_port(4001),
-            |s| s.allowed_endpoints[0].host = Host::Archlinux31,
+            |s| s.allowed_endpoints[0].host = LAN_B,
             |s| s.listeners[0].protocol = Protocol::Tcp,
             |s| s.listeners[0].address.set_port(4001),
             |s| {
@@ -1428,10 +1564,17 @@ mod tests {
         spec.public_dht = true;
         let tick = Instant::now();
         let permit = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
+        // Port 0 stays refused, while the historical personal port is now an ordinary service
+        // port and is accepted like any other.
+        assert!(
+            permit
+                .check_public_dht_endpoint("8.8.8.8:0".parse().unwrap())
+                .is_err()
+        );
         assert!(
             permit
                 .check_public_dht_endpoint("8.8.8.8:47818".parse().unwrap())
-                .is_err()
+                .is_ok()
         );
         assert!(
             permit
@@ -1440,10 +1583,10 @@ mod tests {
         );
         let tick = Instant::now();
         let budget = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
-        budget.charge_at(10, false, wall, tick).unwrap();
-        assert!(budget.charge_at(1, false, wall, tick).is_err());
+        budget.charge_at(10, false, tick).unwrap();
+        assert!(budget.charge_at(1, false, tick).is_err());
         budget
-            .charge_at(1, false, wall, tick + Duration::from_millis(100))
+            .charge_at(1, false, tick + Duration::from_millis(100))
             .unwrap();
     }
 
@@ -1462,7 +1605,7 @@ mod tests {
         let permit = |s: &Spec| NativePermit::authorize(s.clone(), s).unwrap();
         assert!(permit(&spec).dht_source_for_mesh(mesh).is_err());
         spec.allowed_endpoints.push(Endpoint {
-            host: Host::Local,
+            host: LOCAL,
             protocol: Protocol::Udp,
             address: SocketAddr::V4(source),
         });
@@ -1483,12 +1626,12 @@ mod tests {
                 .is_err()
         );
         let mut remote = spec.clone();
-        remote.allowed_endpoints.last_mut().unwrap().host = Host::Archlinux30;
+        remote.allowed_endpoints.last_mut().unwrap().host = LAN_A;
         assert!(permit(&remote).dht_source_for_mesh(mesh).is_err());
         let mut relabeled = spec.clone();
         relabeled.hosts[0].public_key = [6; 32];
         relabeled.hosts[1].public_key = [2; 32];
-        relabeled.allowed_endpoints.last_mut().unwrap().host = Host::Archlinux30;
+        relabeled.allowed_endpoints.last_mut().unwrap().host = LAN_A;
         assert_eq!(
             permit(&relabeled).dht_source_for_mesh(mesh).unwrap(),
             source
@@ -1562,7 +1705,7 @@ mod tests {
         let remote = spec.allowed_endpoints[0].address;
         spec.listeners.clear();
         spec.allowed_endpoints.push(Endpoint {
-            host: Host::Local,
+            host: LOCAL,
             protocol: Protocol::Tcp,
             address: local,
         });
@@ -1588,7 +1731,7 @@ mod tests {
             );
         }
         let changes: &[fn(&mut Spec)] = &[
-            |s| s.allowed_endpoints[1].host = Host::Archlinux30,
+            |s| s.allowed_endpoints[1].host = LAN_A,
             |s| s.allowed_endpoints[1].protocol = Protocol::Udp,
             |s| s.allowed_endpoints[1].address.set_port(4001),
             |s| {
@@ -1610,9 +1753,9 @@ mod tests {
                 "mutation {i}"
             );
         }
-        // The local host tag comes from the crypto identity, not the Host::Local spelling.
+        // The local host tag comes from the crypto identity, not the LOCAL spelling.
         spec.local_node_id = node_id(&[6; 32]);
-        spec.allowed_endpoints[1].host = Host::Archlinux30;
+        spec.allowed_endpoints[1].host = LAN_A;
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
         assert_eq!(
             permit.check_outbound_source(Protocol::Tcp, local).unwrap(),
@@ -1627,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn expiry_rollback_and_close_are_permanent() {
+    fn expiry_and_close_are_permanent() {
         let s = fixture();
         let t = Instant::now();
         let w = Duration::from_secs(1000);
@@ -1636,28 +1779,37 @@ mod tests {
                 NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(wall), t).is_err()
             );
         }
-        for (wall, elapsed) in [(1100, 1), (1001, 100), (999, 0)] {
+        // The mint wall becomes one monotonic deadline. Expiry is sticky and shared by every
+        // clone, and a backward `Instant` is misuse rather than a recoverable clock step.
+        for elapsed in [100, 101] {
             let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
             let c = p.clone();
-            assert!(
-                p.state_at(Duration::from_secs(wall), t + Duration::from_secs(elapsed))
-                    .is_err()
-            );
-            assert!(c.state_at(w, t).is_err());
+            assert!(p.state_at(t + Duration::from_secs(elapsed)).is_err());
+            assert!(c.state_at(t).is_err());
         }
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
-        drop(
-            p.state_at(w + Duration::from_secs(2), t + Duration::from_secs(1))
-                .unwrap(),
-        );
-        assert!(
-            p.state_at(w + Duration::from_secs(1), t + Duration::from_secs(2))
-                .is_err()
-        );
+        drop(p.state_at(t + Duration::from_secs(1)).unwrap());
+        assert!(p.state_at(t).is_err());
         let p = mint(s.clone(), &s).unwrap();
         let c = p.clone();
         p.close();
         assert!(c.check().is_err());
+    }
+    #[test]
+    fn mint_samples_wall_once_and_the_monotonic_clock_owns_the_lease() {
+        let s = fixture();
+        let t = Instant::now();
+        let w = Duration::from_secs(1000);
+        // The injected mint wall is far in the past relative to the real wall clock. A permit
+        // that re-read `SystemTime` on every check (and retired the lease on a backward step)
+        // would already treat this one as expired; the lifetime is owned by `Instant` alone.
+        let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
+        p.check().unwrap();
+        let remaining = p.remaining().unwrap();
+        assert!(remaining <= Duration::from_secs(100));
+        assert!(remaining > Duration::from_secs(90));
+        assert!(p.state_at(t + Duration::from_secs(100)).is_err());
+        assert!(p.state_at(t).is_err());
     }
     #[test]
     fn datagram_budget_is_atomic_shared_and_charged_per_attempt() {
@@ -1668,21 +1820,21 @@ mod tests {
 
         let permit = new();
         let clone = permit.clone();
-        assert!(permit.charge_datagram_at(11, wall, tick).is_err());
-        clone.charge_at(2, true, wall, tick).unwrap();
-        clone.charge_at(10, false, wall, tick).unwrap();
+        assert!(permit.charge_datagram_at(11, tick).is_err());
+        clone.charge_at(2, true, tick).unwrap();
+        clone.charge_at(10, false, tick).unwrap();
 
         let permit = new();
         let clone = permit.clone();
-        permit.charge_at(2, true, wall, tick).unwrap();
-        assert!(permit.charge_datagram_at(5, wall, tick).is_err());
-        clone.charge_at(10, false, wall, tick).unwrap();
+        permit.charge_at(2, true, tick).unwrap();
+        assert!(permit.charge_datagram_at(5, tick).is_err());
+        clone.charge_at(10, false, tick).unwrap();
 
         let permit = new();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let permit = permit.clone();
-                std::thread::spawn(move || permit.charge_datagram_at(3, wall, tick).is_ok())
+                std::thread::spawn(move || permit.charge_datagram_at(3, tick).is_ok())
             })
             .collect();
         let successes = threads
@@ -1691,17 +1843,17 @@ mod tests {
             .filter(|success| *success)
             .count();
         assert_eq!(successes, 2);
-        permit.charge_at(4, false, wall, tick).unwrap();
-        assert!(permit.charge_at(1, true, wall, tick).is_err());
+        permit.charge_at(4, false, tick).unwrap();
+        assert!(permit.charge_at(1, true, tick).is_err());
         permit.close();
-        assert!(permit.charge_datagram_at(0, wall, tick).is_err());
+        assert!(permit.charge_datagram_at(0, tick).is_err());
 
         let permit = new();
-        permit.charge_datagram_at(4, wall, tick).unwrap();
+        permit.charge_datagram_at(4, tick).unwrap();
         // A charged attempt has no refund callback, regardless of the later syscall result.
-        permit.charge_at(6, false, wall, tick).unwrap();
-        permit.charge_at(1, true, wall, tick).unwrap();
-        assert!(permit.charge_datagram_at(0, wall, tick).is_err());
+        permit.charge_at(6, false, tick).unwrap();
+        permit.charge_at(1, true, tick).unwrap();
+        assert!(permit.charge_datagram_at(0, tick).is_err());
     }
 
     #[test]
@@ -1711,22 +1863,22 @@ mod tests {
         let w = Duration::from_secs(1000);
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let c = p.clone();
-        p.charge_at(10, false, w, t).unwrap();
-        assert!(c.charge_at(1, false, w, t).is_err());
-        p.charge_at(2, true, w, t).unwrap();
-        assert!(c.charge_at(1, true, w, t).is_err());
+        p.charge_at(10, false, t).unwrap();
+        assert!(c.charge_at(1, false, t).is_err());
+        p.charge_at(2, true, t).unwrap();
+        assert!(c.charge_at(1, true, t).is_err());
         let later = t + Duration::from_millis(500);
-        assert!(p.charge_at(6, false, w, later).is_err());
-        c.charge_at(5, false, w, later).unwrap();
-        c.charge_at(1, true, w, later).unwrap();
-        assert!(p.charge_at(1, true, w, later).is_err());
-        let lease = p.acquire_connection_at(w, later).unwrap();
-        assert!(c.acquire_connection_at(w, later).is_err());
+        assert!(p.charge_at(6, false, later).is_err());
+        c.charge_at(5, false, later).unwrap();
+        c.charge_at(1, true, later).unwrap();
+        assert!(p.charge_at(1, true, later).is_err());
+        let lease = p.acquire_connection_at(later).unwrap();
+        assert!(c.acquire_connection_at(later).is_err());
         drop(lease);
-        let _lease = c.acquire_connection_at(w, later).unwrap();
+        let _lease = c.acquire_connection_at(later).unwrap();
         let later = t + Duration::from_secs(10);
-        assert!(p.charge_at(11, false, w, later).is_err());
-        p.charge_at(10, false, w, later).unwrap();
+        assert!(p.charge_at(11, false, later).is_err());
+        p.charge_at(10, false, later).unwrap();
     }
     #[test]
     fn write_budget_charges_only_bytes_the_syscall_sent() {
@@ -1735,43 +1887,40 @@ mod tests {
         let w = Duration::from_secs(1000);
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         // Only the partial tail that the syscall reported is charged.
-        assert_eq!(
-            p.with_write_budget_at(4, w, t, || Ok(1)).unwrap().unwrap(),
-            1
-        );
-        p.charge_at(9, false, w, t).unwrap();
-        assert!(p.charge_at(1, false, w, t).is_err());
+        assert_eq!(p.with_write_budget_at(4, t, || Ok(1)).unwrap().unwrap(), 1);
+        p.charge_at(9, false, t).unwrap();
+        assert!(p.charge_at(1, false, t).is_err());
 
         // Repeated backpressure never spends budget; the send result is preserved.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         for _ in 0..64 {
             let error = p
-                .with_write_budget_at(10, w, t, || {
+                .with_write_budget_at(10, t, || {
                     Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
                 })
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
             let error = p
-                .with_write_budget_at(10, w, t, || {
+                .with_write_budget_at(10, t, || {
                     Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
                 })
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
         }
-        p.charge_at(10, false, w, t).unwrap();
+        p.charge_at(10, false, t).unwrap();
 
         // Hard syscall errors refund too; they stay syscall errors, not budget errors.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let error = p
-            .with_write_budget_at(10, w, t, || {
+            .with_write_budget_at(10, t, || {
                 Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             })
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        p.charge_at(10, false, w, t).unwrap();
+        p.charge_at(10, false, t).unwrap();
     }
     #[test]
     fn write_budget_refund_is_capped_and_never_runs_denied_or_closed_sends() {
@@ -1780,30 +1929,27 @@ mod tests {
         let w = Duration::from_secs(1000);
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         // A refund restores exactly the unsent part and never more than the reservation.
-        p.charge_at(5, false, w, t).unwrap();
-        assert_eq!(
-            p.with_write_budget_at(5, w, t, || Ok(0)).unwrap().unwrap(),
-            0
-        );
+        p.charge_at(5, false, t).unwrap();
+        assert_eq!(p.with_write_budget_at(5, t, || Ok(0)).unwrap().unwrap(), 0);
         // All 5 bytes came back; the previous code kept the whole unsent attempt charged.
-        p.charge_at(5, false, w, t).unwrap();
-        assert!(p.charge_at(1, false, w, t).is_err());
+        p.charge_at(5, false, t).unwrap();
+        assert!(p.charge_at(1, false, t).is_err());
 
         // The refund is capped at capacity, so a full bucket can never be over-issued.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let later = t + Duration::from_secs(1);
-        p.with_write_budget_at(10, w, later, || Ok(0))
+        p.with_write_budget_at(10, later, || Ok(0))
             .unwrap()
             .unwrap();
-        p.charge_at(10, false, w, later).unwrap();
-        assert!(p.charge_at(1, false, w, later).is_err());
+        p.charge_at(10, false, later).unwrap();
+        assert!(p.charge_at(1, false, later).is_err());
 
         // No budget means no syscall at all.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
-        p.charge_at(10, false, w, t).unwrap();
+        p.charge_at(10, false, t).unwrap();
         let ran = std::cell::Cell::new(false);
         let error = p
-            .with_write_budget_at(1, w, t, || {
+            .with_write_budget_at(1, t, || {
                 ran.set(true);
                 Ok(1)
             })
@@ -1815,7 +1961,7 @@ mod tests {
         // Expiry and explicit close reject before the syscall.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         assert!(
-            p.with_write_budget_at(1, w + Duration::from_secs(100), t, || {
+            p.with_write_budget_at(1, t + Duration::from_secs(100), || {
                 ran.set(true);
                 Ok(1)
             })
@@ -1825,7 +1971,7 @@ mod tests {
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         p.close();
         assert!(
-            p.with_write_budget_at(1, w, t, || {
+            p.with_write_budget_at(1, t, || {
                 ran.set(true);
                 Ok(1)
             })
@@ -1836,23 +1982,20 @@ mod tests {
         // Shared users stay on one account: a refund does not hand a clone a fresh budget.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let c = p.clone();
-        p.charge_at(9, false, w, t).unwrap();
-        assert!(c.with_write_budget_at(2, w, t, || Ok(2)).is_err());
+        p.charge_at(9, false, t).unwrap();
+        assert!(c.with_write_budget_at(2, t, || Ok(2)).is_err());
         // A refund of another clone's unsent byte goes back to the same shared balance.
-        assert_eq!(
-            c.with_write_budget_at(1, w, t, || Ok(0)).unwrap().unwrap(),
-            0
-        );
-        p.charge_at(1, false, w, t).unwrap();
-        assert!(c.charge_at(1, false, w, t).is_err());
+        assert_eq!(c.with_write_budget_at(1, t, || Ok(0)).unwrap().unwrap(), 0);
+        p.charge_at(1, false, t).unwrap();
+        assert!(c.charge_at(1, false, t).is_err());
 
         // An over-reported send fails closed without crediting the phantom bytes back.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         assert!(matches!(
-            p.with_write_budget_at(2, w, t, || Ok(3)).err(),
+            p.with_write_budget_at(2, t, || Ok(3)).err(),
             Some(Error::Invalid("NATIVE_WRITE_OVERFLOW"))
         ));
-        assert!(p.charge_at(1, false, w, t).is_err());
+        assert!(p.charge_at(1, false, t).is_err());
         assert!(p.check().is_err());
     }
     #[test]
@@ -1861,7 +2004,7 @@ mod tests {
         let t = Instant::now();
         let w = Duration::from_secs(1000);
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
-        p.with_write_budget_at(10, w, t, || {
+        p.with_write_budget_at(10, t, || {
             assert!(matches!(
                 p.inner.state.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
@@ -1870,8 +2013,8 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        p.charge_at(10, false, w, t).unwrap();
-        assert!(p.charge_at(1, false, w, t).is_err());
+        p.charge_at(10, false, t).unwrap();
+        assert!(p.charge_at(1, false, t).is_err());
     }
     #[test]
     fn public_roles_are_independent_bounded_and_revocable() {
@@ -1885,7 +2028,7 @@ mod tests {
         let public: SocketAddr = "8.8.8.8:6881".parse().unwrap();
         let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
         base.allowed_endpoints.push(Endpoint {
-            host: Host::Archlinux30,
+            host: LAN_A,
             protocol: Protocol::Udp,
             address: assigned,
         });
@@ -1967,7 +2110,6 @@ mod tests {
                 "10.1.2.3:6881",
                 "127.0.0.1:6881",
                 "192.0.2.1:6881",
-                "8.8.8.8:47818",
                 "8.8.8.8:0",
                 "[2001:4860:4860::8888]:6881",
             ] {
@@ -1990,14 +2132,11 @@ mod tests {
             }
             // Metadata checks never spend or reset the shared credits.
             let clone = permit.clone();
-            let (wall, tick) = {
-                let state = permit.state().unwrap();
-                (state.last_wall, state.last_tick)
-            };
-            permit.charge_at(10, false, wall, tick).unwrap();
-            permit.charge_at(2, true, wall, tick).unwrap();
-            assert!(clone.charge_at(1, false, wall, tick).is_err());
-            assert!(clone.charge_at(1, true, wall, tick).is_err());
+            let tick = permit.state().unwrap().last_tick;
+            permit.charge_at(10, false, tick).unwrap();
+            permit.charge_at(2, true, tick).unwrap();
+            assert!(clone.charge_at(1, false, tick).is_err());
+            assert!(clone.charge_at(1, true, tick).is_err());
             permit.close();
             assert!(clone.check_peer(Protocol::Udp, peer, public).is_err());
             assert!(clone.check_endpoint(Protocol::Udp, public).is_err());
@@ -2024,14 +2163,7 @@ mod tests {
         let expired =
             NativePermit::authorize_at(both.clone(), &both, Duration::from_secs(now), tick)
                 .unwrap();
-        assert!(
-            expired
-                .state_at(
-                    Duration::from_secs(now + 100),
-                    tick + Duration::from_secs(100)
-                )
-                .is_err()
-        );
+        assert!(expired.state_at(tick + Duration::from_secs(100)).is_err());
         assert!(
             expired
                 .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
@@ -2063,7 +2195,7 @@ mod tests {
         let assigned: SocketAddr = "1.1.1.1:6881".parse().unwrap();
         let fresh: SocketAddr = "8.8.8.8:6881".parse().unwrap();
         authority.allowed_endpoints.push(Endpoint {
-            host: Host::Archlinux30,
+            host: LAN_A,
             protocol: Protocol::Udp,
             address: assigned,
         });
@@ -2134,7 +2266,7 @@ mod tests {
                 .addresses
                 .push("11.0.0.1".parse().unwrap());
             authority.allowed_endpoints.push(Endpoint {
-                host: Host::Work,
+                host: WORK,
                 protocol: Protocol::Udp,
                 address: reserved,
             });
@@ -2295,7 +2427,9 @@ mod tests {
         .unwrap();
         assert!(
             expired
-                .state_at(Duration::from_secs(expired_spec.expires_at), tick)
+                .state_at(
+                    tick + Duration::from_secs(expired_spec.expires_at - expired_spec.created_at)
+                )
                 .is_err()
         );
         assert!(expired.check_public_dht_endpoint(dht).is_err());
@@ -2318,7 +2452,7 @@ mod tests {
         let loopback = spec.allowed_endpoints[0].address;
         for address in [dht, mesh] {
             spec.allowed_endpoints.push(Endpoint {
-                host: Host::Work,
+                host: WORK,
                 protocol: Protocol::Udp,
                 address,
             });
@@ -2486,19 +2620,19 @@ mod tests {
             expires_at: 1080,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: LOCAL,
                     public_key: [2; 32],
-                    group: Group::Local,
+                    group: LOCAL_GROUP,
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: WORK,
                     public_key: [6; 32],
-                    group: Group::Local,
+                    group: LOCAL_GROUP,
                 },
                 HostBinding {
-                    host: Host::Archlinux30,
+                    host: LAN_A,
                     public_key: [7; 32],
-                    group: Group::Local,
+                    group: LOCAL_GROUP,
                 },
             ],
             interfaces: vec![Interface {
@@ -2508,12 +2642,12 @@ mod tests {
             }],
             allowed_endpoints: vec![
                 Endpoint {
-                    host: Host::Work,
+                    host: WORK,
                     protocol: Protocol::Udp,
                     address: "127.0.0.1:47817".parse().unwrap(),
                 },
                 Endpoint {
-                    host: Host::Archlinux30,
+                    host: LAN_A,
                     protocol: Protocol::Udp,
                     address: "[::1]:47819".parse().unwrap(),
                 },
@@ -2578,7 +2712,7 @@ mod tests {
                 .is_err()
         );
         // Declaring an isolated DHT endpoint without the build role fails closed.
-        let spec = dht_spec(&base, &[("11.0.0.2:6881", Host::Work)]);
+        let spec = dht_spec(&base, &[("11.0.0.2:6881", WORK)]);
         assert_eq!(
             mint_live_with(spec.clone(), Vec::new())
                 .err()
@@ -2624,7 +2758,7 @@ mod tests {
     #[test]
     fn isolated_dht_rejects_conflicting_and_widening_cases() {
         let base = live(&isolated());
-        let spec = dht_spec(&base, &[("11.0.0.2:6881", Host::Work)]);
+        let spec = dht_spec(&base, &[("11.0.0.2:6881", WORK)]);
         let build = vec!["11.0.0.2:6881".parse().unwrap()];
         // Public and isolated at once is a conflict, never a merge.
         let mut public = spec.clone();
@@ -2657,7 +2791,7 @@ mod tests {
         // Declaring an address under two host labels is ambiguous and rejected outright.
         let mut ambiguous = spec.clone();
         ambiguous.allowed_endpoints.push(Endpoint {
-            host: Host::Archlinux30,
+            host: LAN_A,
             protocol: Protocol::Udp,
             address: "11.0.0.2:6881".parse().unwrap(),
         });
@@ -2671,7 +2805,7 @@ mod tests {
     fn isolated_dht_local_source_is_never_a_remote_target() {
         let base = live(&isolated());
         // 11.0.0.1 is this node's own host, so it cannot become a DHT target even when declared.
-        let spec = dht_spec(&base, &[("11.0.0.1:6881", Host::Local)]);
+        let spec = dht_spec(&base, &[("11.0.0.1:6881", LOCAL)]);
         assert_eq!(
             mint_live_with(spec, vec!["11.0.0.1:6881".parse().unwrap()])
                 .err()
@@ -2722,15 +2856,9 @@ mod tests {
         // A live window keeps these rejections about topology, not about the clock.
         let s = live(&isolated());
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let mut normal = s.clone();
-        for host in &mut normal.hosts {
-            host.group = match host.host {
-                Host::Local => Group::Local,
-                Host::Dockers => Group::Home,
-                Host::Work => Group::Work,
-                Host::Archlinux30 | Host::Archlinux31 => Group::ArchlinuxLan,
-            };
-        }
+        // The same bindings are valid declarations; only the normal topology's address rules reject
+        // the loopback interface. No group spelling is re-derived from a host label.
+        let normal = s.clone();
         assert!(matches!(
             NativePermit::authorize(normal.clone(), &normal),
             Err(Error::Invalid("NATIVE_INTERFACE_ADDRESS"))
@@ -2851,7 +2979,7 @@ mod tests {
                 }
             },
             // Three real role keys on one local group, at most 90 seconds.
-            |s| s.hosts[1].group = Group::Work,
+            |s| s.hosts[1].group = WORK_GROUP,
             |s| {
                 s.hosts.pop();
             },
@@ -2872,6 +3000,28 @@ mod tests {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     #[test]
+    fn isolated_roles_share_the_protected_local_group_not_a_hardcoded_name() {
+        let site = Group::new("site-a").unwrap();
+        let mut spec = isolated();
+        for host in &mut spec.hosts {
+            host.group = site;
+        }
+        let spec = live(&spec);
+        assert!(mint_live(spec.clone()).is_ok());
+        // Internally consistent but differently scoped roles are still refused: the protected
+        // local group, not any hardcoded spelling, defines the isolated scope.
+        let mut other = spec.clone();
+        let site = Group::new("site-b").unwrap();
+        for host in &mut other.hosts {
+            host.group = site;
+        }
+        assert!(matches!(
+            NativePermit::authorize_isolated_fixture(other, &spec, fixture_facts()),
+            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+        ));
+    }
+    #[cfg(feature = "isolated-kernel-fixture")]
+    #[test]
     fn isolated_permits_keep_shared_budgets_and_sticky_expiry() {
         let a = isolated();
         let t = Instant::now();
@@ -2887,16 +3037,16 @@ mod tests {
         )
         .unwrap();
         let c = p.clone();
-        p.charge_at(1_048_576, false, wall, t).unwrap();
-        assert!(c.charge_at(1, false, wall, t).is_err());
-        p.charge_at(32, true, wall, t).unwrap();
-        assert!(c.charge_at(1, true, wall, t).is_err());
+        p.charge_at(1_048_576, false, t).unwrap();
+        assert!(c.charge_at(1, false, t).is_err());
+        p.charge_at(32, true, t).unwrap();
+        assert!(c.charge_at(1, true, t).is_err());
         let later = t + Duration::from_millis(1);
-        let lease = p.acquire_connection_at(wall, later).unwrap();
-        assert!(c.acquire_connection_at(wall, later).is_ok());
+        let lease = p.acquire_connection_at(later).unwrap();
+        assert!(c.acquire_connection_at(later).is_ok());
         drop(lease);
-        assert!(c.state_at(wall + Duration::from_secs(80), later).is_err());
+        assert!(c.state_at(t + Duration::from_secs(80)).is_err());
         // Expiry is sticky: the shared state stays closed for every holder and every clock.
-        assert!(p.state_at(wall, later).is_err());
+        assert!(p.state_at(later).is_err());
     }
 }

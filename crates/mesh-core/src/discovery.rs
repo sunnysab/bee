@@ -588,14 +588,14 @@ mod tests {
             expires_at: wall + 300,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: Host::from_static("local"),
                     public_key: root().public(),
-                    group: Group::Local,
+                    group: Group::from_static("local"),
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     public_key: subject,
-                    group: Group::Work,
+                    group: Group::from_static("peer"),
                 },
             ],
             interfaces: vec![Interface {
@@ -605,22 +605,22 @@ mod tests {
             }],
             allowed_endpoints: vec![
                 Endpoint {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     protocol: Protocol::Udp,
                     address: "100.64.1.3:9000".parse().unwrap(),
                 },
                 Endpoint {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     protocol: Protocol::Udp,
                     address: "203.0.113.3:9000".parse().unwrap(),
                 },
                 Endpoint {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     protocol: Protocol::Tcp,
                     address: "[2001:db8::3]:443".parse().unwrap(),
                 },
                 Endpoint {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     protocol: Protocol::Udp,
                     address: "[2001:db8::3]:9000".parse().unwrap(),
                 },
@@ -638,7 +638,7 @@ mod tests {
         };
         let mut authority = spec.clone();
         authority.allowed_endpoints.push(Endpoint {
-            host: Host::Work,
+            host: Host::from_static("peer"),
             protocol: Protocol::Udp,
             address: "8.8.8.8:9000".parse().unwrap(),
         });

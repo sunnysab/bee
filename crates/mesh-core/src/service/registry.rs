@@ -21,7 +21,7 @@ use super::{Kind, Record};
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
 use crate::{Error, NetworkId, NodeId, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const SERVICE_ID_DOMAIN: &[u8] = b"mesh-service-id-v1\0";
@@ -427,6 +427,36 @@ impl Registry {
             .filter(|(node, bound_port, _)| *node == target && *bound_port == port)
             .map(|(_, _, service)| *service)
             .collect()
+    }
+
+    /// Access-control view: a retained instance floor still marks its endpoint as a
+    /// service port after its discovery witness expires. The exact definition the
+    /// target signed against also keeps its delegated ports scoped to that service;
+    /// an unacknowledged definition alone cannot restrict another member's ports.
+    pub fn endpoint_restrictions(&self, target: NodeId, port: u16) -> Vec<[u8; 16]> {
+        let mut services: BTreeSet<_> = self.endpoint_services(target, port).into_iter().collect();
+        services.extend(
+            self.instances
+                .values()
+                .flat_map(|slot| &slot.facts)
+                .filter_map(|fact| {
+                    let instance = &fact.body;
+                    if instance.target != target {
+                        return None;
+                    }
+                    let delegated = self.definitions.get(&instance.service).is_some_and(|slot| {
+                        slot.facts.iter().any(|definition| {
+                            definition.id == instance.definition
+                                && definition
+                                    .body
+                                    .delegates
+                                    .contains(&Delegate { node: target, port })
+                        })
+                    });
+                    (instance.target_port == port || delegated).then_some(instance.service)
+                }),
+        );
+        services.into_iter().collect()
     }
 
     /// Highest-sequence retained objects, not historical endpoint restrictions or a health verdict.

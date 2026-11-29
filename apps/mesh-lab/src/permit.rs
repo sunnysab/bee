@@ -168,65 +168,10 @@ impl RawGatewayMapping {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawHost {
-    name: RawHostName,
+    name: String,
     public_key: String,
-    network_group: RawGroup,
+    network_group: String,
 }
-#[derive(Clone, Copy, Deserialize)]
-#[serde(try_from = "String")]
-enum RawHostName {
-    Local,
-    Dockers,
-    Work,
-    Archlinux30,
-    Archlinux31,
-}
-impl TryFrom<String> for RawHostName {
-    type Error = &'static str;
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        match value.as_str() {
-            "local" => Ok(Self::Local),
-            "dockers" => Ok(Self::Dockers),
-            "work" => Ok(Self::Work),
-            "archlinux30" => Ok(Self::Archlinux30),
-            "archlinux31" => Ok(Self::Archlinux31),
-            _ => Err("NATIVE_ENUM_STRING"),
-        }
-    }
-}
-
-impl From<RawHostName> for Host {
-    fn from(value: RawHostName) -> Self {
-        match value {
-            RawHostName::Local => Self::Local,
-            RawHostName::Dockers => Self::Dockers,
-            RawHostName::Work => Self::Work,
-            RawHostName::Archlinux30 => Self::Archlinux30,
-            RawHostName::Archlinux31 => Self::Archlinux31,
-        }
-    }
-}
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-enum RawGroup {
-    Local,
-    Home,
-    Work,
-    ArchlinuxLan,
-}
-impl TryFrom<String> for RawGroup {
-    type Error = &'static str;
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        match value.as_str() {
-            "local" => Ok(Self::Local),
-            "home" => Ok(Self::Home),
-            "work" => Ok(Self::Work),
-            "archlinux-lan" => Ok(Self::ArchlinuxLan),
-            _ => Err("NATIVE_ENUM_STRING"),
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawInterface {
@@ -262,7 +207,7 @@ impl From<RawProtocol> for Protocol {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEndpoint {
-    host: RawHostName,
+    host: String,
     protocol: RawProtocol,
     address: String,
 }
@@ -284,14 +229,9 @@ fn hosts(raw: Vec<RawHost>) -> Result<Vec<HostBinding>> {
     raw.into_iter()
         .map(|h| {
             Ok(HostBinding {
-                host: h.name.into(),
+                host: Host::new(&h.name)?,
                 public_key: hex(&h.public_key)?,
-                group: match h.network_group {
-                    RawGroup::Local => Group::Local,
-                    RawGroup::Home => Group::Home,
-                    RawGroup::Work => Group::Work,
-                    RawGroup::ArchlinuxLan => Group::ArchlinuxLan,
-                },
+                group: Group::new(&h.network_group)?,
             })
         })
         .collect()
@@ -328,7 +268,7 @@ impl RawSubject {
                 .into_iter()
                 .map(|e| {
                     Ok(Endpoint {
-                        host: e.host.into(),
+                        host: Host::new(&e.host)?,
                         protocol: e.protocol.into(),
                         address: socket(&e.address)?,
                     })
@@ -1303,10 +1243,16 @@ pub(crate) mod tests {
         spec.local_node_id = node.id();
         spec.interfaces[0].name = "unit-native".into();
         let names = [
-            Host::Local,
-            Host::Work,
-            Host::Archlinux30,
-            Host::Archlinux31,
+            (Host::new("local").unwrap(), Group::new("local").unwrap()),
+            (Host::new("work").unwrap(), Group::new("work").unwrap()),
+            (
+                Host::new("archlinux30").unwrap(),
+                Group::new("archlinux-lan").unwrap(),
+            ),
+            (
+                Host::new("archlinux31").unwrap(),
+                Group::new("archlinux-lan").unwrap(),
+            ),
         ];
         let publics: Vec<_> = std::iter::once(node.identity.public())
             .chain(peers.iter().copied())
@@ -1315,14 +1261,10 @@ pub(crate) mod tests {
         spec.hosts = publics
             .into_iter()
             .zip(names)
-            .map(|(public_key, host)| HostBinding {
+            .map(|(public_key, (host, group))| HostBinding {
                 host,
                 public_key,
-                group: match host {
-                    Host::Local => Group::Local,
-                    Host::Work => Group::Work,
-                    _ => Group::ArchlinuxLan,
-                },
+                group,
             })
             .collect();
         spec.allowed_endpoints = spec
@@ -1425,6 +1367,42 @@ pub(crate) mod tests {
         NativePermit::authorize(spec(value)?, authority)
     }
     #[test]
+    fn protected_documents_accept_opaque_labels_and_do_not_reserve_port_47818() {
+        let (mut permit, mut auth, local) = fixture();
+        permit["hosts"][0]["name"] = json!("edge-27.east");
+        permit["hosts"][0]["network_group"] = json!("a_private_zone");
+        permit["allowed_endpoints"][0]["host"] = json!("edge-27.east");
+        permit["allowed_endpoints"][0]["address"] = json!("192.0.2.2:47818");
+        permit["listeners"][0]["address"] = json!("192.0.2.1:47818");
+        auth["hosts"] = permit["hosts"].clone();
+        for field in ["allowed_endpoints", "listeners"] {
+            auth["subjects"][0][field] = permit[field].clone();
+        }
+        let document = auth.to_string();
+        permit["operator_authorization_sha256"] =
+            json!(encode(&Sha256::digest(document.as_bytes())));
+        let authority = expected(&document).authority([4; 32], local).unwrap();
+        assert_eq!(authority.hosts[0].host.as_str(), "edge-27.east");
+        assert_eq!(authority.hosts[0].group.as_str(), "a_private_zone");
+        let native = mint(&permit, &authority).unwrap();
+        assert!(
+            native
+                .check_bind(Protocol::Udp, "192.0.2.1:47818".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            native
+                .check_endpoint(Protocol::Udp, "192.0.2.2:47818".parse().unwrap())
+                .is_ok()
+        );
+        permit["hosts"][0]["network_group"] = json!("other_zone");
+        assert!(matches!(
+            mint(&permit, &authority),
+            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+        ));
+    }
+
+    #[test]
     fn dockers_home_documents_load_and_enforce_scope() {
         let (mut permit, mut auth, local) = fixture();
         permit["hosts"] = json!([
@@ -1457,9 +1435,12 @@ pub(crate) mod tests {
             json!(encode(&Sha256::digest(document.as_bytes())));
         let authority = expected(&document).authority([4; 32], local).unwrap();
         let child = spec(&permit).unwrap();
-        assert_eq!(child.hosts[0].host, Host::Dockers);
-        assert_eq!(child.hosts[0].group, Group::Home);
-        assert_eq!(child.allowed_endpoints[0].host, Host::Dockers);
+        assert_eq!(child.hosts[0].host, Host::new("dockers").unwrap());
+        assert_eq!(child.hosts[0].group, Group::new("home").unwrap());
+        assert_eq!(
+            child.allowed_endpoints[0].host,
+            Host::new("dockers").unwrap()
+        );
         let native = mint(&permit, &authority).unwrap();
         assert!(
             native
@@ -1484,38 +1465,24 @@ pub(crate) mod tests {
             mint(&wider, &authority),
             Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
         ));
-        for group in ["local", "work", "archlinux-lan"] {
-            let mut wrong = permit.clone();
-            wrong["hosts"][0]["network_group"] = json!(group);
-            assert!(matches!(
-                mint(&wrong, &authority),
-                Err(Error::Invalid("NATIVE_HOST_BINDING"))
-            ));
-            let mut wrong = auth.clone();
-            wrong["hosts"][0]["network_group"] = json!(group);
-            assert!(matches!(
-                expected(&wrong.to_string()).authority([4; 32], local),
-                Err(Error::Invalid("NATIVE_HOST_BINDING"))
-            ));
-        }
-        for (permit_pointer, auth_pointer, label) in [
-            ("/hosts/0/name", "/hosts/0/name", "docker"),
-            ("/hosts/0/network_group", "/hosts/0/network_group", "Home"),
+        for (permit_pointer, auth_pointer) in [
+            ("/hosts/0/name", "/hosts/0/name"),
+            ("/hosts/0/network_group", "/hosts/0/network_group"),
             (
                 "/allowed_endpoints/0/host",
                 "/subjects/0/allowed_endpoints/0/host",
-                "unknown",
             ),
         ] {
             let mut wrong = permit.clone();
-            *wrong.pointer_mut(permit_pointer).unwrap() = json!(label);
-            assert!(matches!(spec(&wrong), Err(Error::Invalid("NATIVE_JSON"))));
+            *wrong.pointer_mut(permit_pointer).unwrap() = json!("");
+            assert!(spec(&wrong).is_err());
             let mut wrong = auth.clone();
-            *wrong.pointer_mut(auth_pointer).unwrap() = json!(label);
-            assert!(matches!(
-                expected(&wrong.to_string()).authority([4; 32], local),
-                Err(Error::Invalid("NATIVE_JSON"))
-            ));
+            *wrong.pointer_mut(auth_pointer).unwrap() = json!("");
+            assert!(
+                expected(&wrong.to_string())
+                    .authority([4; 32], local)
+                    .is_err()
+            );
         }
     }
     #[test]

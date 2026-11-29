@@ -56,11 +56,15 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     }
     let hosts: Vec<_> = ids
         .iter()
-        .zip([Host::Local, Host::Work, Host::Archlinux30])
+        .zip([
+            Host::new("local").unwrap(),
+            Host::new("work").unwrap(),
+            Host::new("archlinux30").unwrap(),
+        ])
         .map(|(id, host)| HostBinding {
             host,
             public_key: id.public(),
-            group: Group::Local,
+            group: Group::new("local").unwrap(),
         })
         .collect();
     let sources: Vec<_> = ["11.0.0.1", "11.0.0.2", "11.0.0.3"]
@@ -84,7 +88,11 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
         } else {
             vec!["11.0.0.2:47819".parse().unwrap()]
         };
-        let host = if which == 0 { Host::Local } else { Host::Work };
+        let host = if which == 0 {
+            Host::new("local").unwrap()
+        } else {
+            Host::new("work").unwrap()
+        };
         let spec = Spec {
             network_id: network_id(&ids[0].public()),
             local_node_id: ids[which].id(),
@@ -100,7 +108,7 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             allowed_endpoints: addresses
                 .iter()
                 .map(|address| Endpoint {
-                    host,
+                    host: host.clone(),
                     protocol: Protocol::Udp,
                     address: *address,
                 })
@@ -592,20 +600,36 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     }
     let hosts: Vec<_> = ids
         .iter()
-        .zip([Host::Local, Host::Work, Host::Archlinux30])
+        .zip([
+            Host::new("local").unwrap(),
+            Host::new("work").unwrap(),
+            Host::new("archlinux30").unwrap(),
+        ])
         .map(|(id, host)| HostBinding {
             host,
             public_key: id.public(),
-            group: Group::Local,
+            group: Group::new("local").unwrap(),
         })
         .collect();
     let user = anchor("BEE_NATIVE_HOST_USERNS")?;
     let net = anchor("BEE_NATIVE_HOST_NETNS")?;
     let make = |which: usize| -> Result<HostPermit> {
         let (local, peer, local_port, peer_port, peer_host) = if which == 0 {
-            ("11.0.0.1", "11.0.0.2", 47817, 47819, Host::Work)
+            (
+                "11.0.0.1",
+                "11.0.0.2",
+                47817,
+                47819,
+                Host::new("work").unwrap(),
+            )
         } else {
-            ("11.0.0.2", "11.0.0.1", 47819, 47817, Host::Local)
+            (
+                "11.0.0.2",
+                "11.0.0.1",
+                47819,
+                47817,
+                Host::new("local").unwrap(),
+            )
         };
         let spec = Spec {
             network_id: network_id(&ids[0].public()),

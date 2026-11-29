@@ -174,7 +174,10 @@ fn control_budget(node: &mut Node, frame: &[u8], now: u64) -> Result<()> {
             node.admission.signature(now)?;
         }
         if parsed.payload.get(16) == Some(&1) {
-            let (payload, _) = mesh_wire::guest::decode_signal(parsed.payload)?;
+            let (payload, _) = mesh_wire::guest::decode_signal_with_limit(
+                parsed.payload,
+                guest_control::FRAME_MAX,
+            )?;
             if matches!(
                 payload,
                 Payload::Signal {

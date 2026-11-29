@@ -896,14 +896,14 @@ mod tests {
             expires_at: wall + 60,
             hosts: vec![
                 HostBinding {
-                    host: Host::Local,
+                    host: Host::from_static("local"),
                     public_key: [42; 32],
-                    group: Group::Local,
+                    group: Group::from_static("local"),
                 },
                 HostBinding {
-                    host: Host::Work,
+                    host: Host::from_static("peer"),
                     public_key: [43; 32],
-                    group: Group::Work,
+                    group: Group::from_static("peer"),
                 },
             ],
             interfaces: vec![Interface {
@@ -912,7 +912,7 @@ mod tests {
                 addresses: vec!["192.0.2.1".parse().unwrap()],
             }],
             allowed_endpoints: vec![Endpoint {
-                host: Host::Work,
+                host: Host::from_static("peer"),
                 protocol: Protocol::Udp,
                 address: "192.0.2.2:47817".parse().unwrap(),
             }],
