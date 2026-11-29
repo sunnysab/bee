@@ -146,7 +146,7 @@ fn raw_tcp_carries_noise_ciphertext_and_relay_cannot_decrypt_business_data() {
                 .tcp
                 .get_mut(&(0, sender_address))
                 .unwrap()
-                .1
+                .carrier
                 .poll(0)
                 .unwrap(),
         );
@@ -173,7 +173,14 @@ fn raw_tcp_carries_noise_ciphertext_and_relay_cannot_decrypt_business_data() {
     assert_eq!(nodes[1].session_count(), 0);
     for mut frame in captured {
         nodes[1]
-            .datagram(sender_address, &mut frame, WALL, 0, true)
+            .datagram_at_from(
+                0,
+                sender_address,
+                &mut frame,
+                WALL,
+                0,
+                (true, Some(mesh_core::transport::TransportKind::Tcp6)),
+            )
             .unwrap();
     }
     settle(&mut nodes, 0);

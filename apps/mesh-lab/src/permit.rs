@@ -1593,6 +1593,7 @@ pub(crate) mod tests {
                 [seed; 16],
                 crate::Pending {
                     packet: crate::Datagram {
+                        tcp: false,
                         next: peer,
                         address: remote,
                         socket: 0,

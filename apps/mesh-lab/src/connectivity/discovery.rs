@@ -4460,6 +4460,27 @@ mod wait_tests {
                 2 => (1, alternate6, crate::TransportKind::Udp6),
                 _ => (0, SocketAddr::V4(b_addr), crate::TransportKind::Tcp4),
             };
+            if case == 3 {
+                // Model an already authenticated alternate TCP seat. Merely labeling the
+                // dispatch as TCP must not borrow the proof of the same logical UDP tuple.
+                assert!(
+                    nodes[0]
+                        .datagram_at_from(
+                            socket,
+                            address,
+                            &mut ready,
+                            WALL,
+                            0,
+                            (true, Some(transport))
+                        )
+                        .is_err()
+                );
+                let (left, _right) = crate::stream::lab_pair(0)?;
+                let mut edge = crate::tcp::Edge::new(b_id, crate::tcp::Carrier::Lab(left));
+                edge.until = 60_000;
+                edge.ready = true;
+                nodes[0].tcp.insert((socket, address), edge);
+            }
             let duplicate = ready.clone();
             nodes[0].datagram_at_from(
                 socket,
@@ -4470,10 +4491,12 @@ mod wait_tests {
                 (true, Some(transport)),
             )?;
             assert!(nodes[0].is_active(path, 0));
-            assert_eq!(
-                nodes[0].path_transport(path, false, 0)?.remote_addr,
-                SocketAddr::V4(b_addr)
-            );
+            if case != 3 {
+                assert_eq!(
+                    nodes[0].path_transport(path, false, 0)?.remote_addr,
+                    SocketAddr::V4(b_addr)
+                );
+            }
             assert_eq!(
                 nodes[0].statistics_snapshot(WALL, 0).counters
                     [Counter::CandidateToPathSuccess as usize],

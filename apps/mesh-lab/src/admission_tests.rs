@@ -202,8 +202,16 @@ fn malformed_data_unknown_label_short_and_oversized_frames_are_silent() {
     empty(&node);
     // A validated member's unknown label is also silent, and never creates label state.
     node.add_peer(client.id(), vec![address]).unwrap();
-    node.validate_transport(client.id(), Endpoint { address, socket: 0 }, 60_000)
-        .unwrap();
+    node.validate_transport(
+        client.id(),
+        Endpoint {
+            tcp: false,
+            address,
+            socket: 0,
+        },
+        60_000,
+    )
+    .unwrap();
     let mut bytes = mesh_wire::DataHeader {
         ttl: 8,
         label: 7,
@@ -414,6 +422,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                     [9; 16],
                     Pending {
                         packet: Datagram {
+                            tcp: false,
                             socket: 0,
                             next: client.id(),
                             address,
@@ -444,6 +453,7 @@ fn queue_neighbor_and_handshake_exhaustion_rejects_before_noise_or_routes() {
                 node.handshakes.insert(
                     [9; 16],
                     HalfOpen {
+                        tcp: false,
                         mode: Mode::EndToEnd,
                         neighbor: None,
                         peer: client.id(),
@@ -480,8 +490,16 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
     });
     let address = socket.local_addr().unwrap();
     node.add_peer(client.id(), vec![address]).unwrap();
-    node.validate_transport(client.id(), Endpoint { address, socket: 0 }, 60_000)
-        .unwrap();
+    node.validate_transport(
+        client.id(),
+        Endpoint {
+            tcp: false,
+            address,
+            socket: 0,
+        },
+        60_000,
+    )
+    .unwrap();
     let label = node
         .paths
         .labels

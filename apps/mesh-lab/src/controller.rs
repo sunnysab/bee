@@ -344,14 +344,16 @@ impl Node {
             .controller
             .manager
             .select_packet(peer, flow, epoch, packet.len(), now)?;
-        let ipv6 = matches!(
-            selected.kind,
-            mesh_core::transport::TransportKind::Udp6 | mesh_core::transport::TransportKind::Tcp6
-        );
-        let endpoint = self
-            .endpoint(selected.next_hop, now, Some(ipv6))
-            .and_then(|address| self.udp_endpoint(selected.next_hop, address))
-            .ok();
+        let ipv6 = self.enrollment.as_ref().unwrap().controller.targets[&peer]
+            .paths
+            .iter()
+            .find(|managed| managed.id == selected.path)
+            .and_then(|managed| managed.family)
+            .unwrap_or_else(|| {
+                self.ready_endpoint(selected.next_hop, now, Some(false))
+                    .is_err()
+            });
+        let endpoint = self.ready_endpoint(selected.next_hop, now, Some(ipv6)).ok();
         let result = self.send_packet(selected.path, packet, ttl, Some(ipv6), now);
         if let Err(error) = result {
             self.check_native()?;
@@ -1816,7 +1818,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!((packet.socket, packet.address), (0, peer_address));
-        let carrier = &mut node.tcp.get_mut(&(0, peer_address)).unwrap().1;
+        let carrier = &mut node.tcp.get_mut(&(0, peer_address)).unwrap().carrier;
         // Preserve existing entries; one real no-ACK control fills the original bounded carrier.
         for _ in carrier.queued_frames()..crate::stream::MAX_QUEUE {
             carrier.enqueue(&packet.bytes).unwrap();

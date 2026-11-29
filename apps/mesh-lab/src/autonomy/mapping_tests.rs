@@ -595,7 +595,7 @@ fn drain_tcp_records(
             .tcp
             .get_mut(&(0, address))
             .unwrap()
-            .1
+            .carrier
             .poll_tracked_publication(now, publication, |_, _, _| {})
             .unwrap();
         for mut bytes in frames {
@@ -607,7 +607,14 @@ fn drain_tcp_records(
                 records.push(record);
             }
             lab.nodes[at]
-                .datagram_at(0, address, &mut bytes, WALL + now / 1000, now, true)
+                .datagram_at_from(
+                    0,
+                    address,
+                    &mut bytes,
+                    WALL + now / 1000,
+                    now,
+                    (true, Some(TransportKind::Tcp6)),
+                )
                 .unwrap();
         }
         if records.iter().any(|record| record == expected) {
@@ -695,13 +702,13 @@ fn enrolled_tcp_discards_unstarted_mapping_after_withdrawal_and_failed_replaceme
             1500,
         )
         .unwrap();
-    let queued = lab.nodes[0].tcp[&(0, addresses[1])].1.queued_frames();
+    let queued = lab.nodes[0].tcp[&(0, addresses[1])].carrier.queued_frames();
     assert!(
         queued >= 2,
         "own signed mapping and unrelated signed control both queued"
     );
     let closing = lab.nodes[0].disable_port_mapping();
-    let retained = lab.nodes[0].tcp[&(0, addresses[1])].1.queued_frames();
+    let retained = lab.nodes[0].tcp[&(0, addresses[1])].carrier.queued_frames();
     assert!(
         retained > 0 && retained < queued,
         "withdraw only unstarted own publications"

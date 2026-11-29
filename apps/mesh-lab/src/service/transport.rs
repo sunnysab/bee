@@ -6,7 +6,7 @@ use super::output::emit_best_effort;
 use super::runtime::{decode, keys, text};
 use crate::{Bucket, Node, permit::HostPermit, stream};
 use mesh_core::{Error, NodeId, Result, control::Payload, native::Protocol};
-use mesh_wire::DATA_FRAME_MAX;
+use mesh_wire::envelope::STREAM_MAX;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, net::SocketAddr};
 use tokio::task::{JoinError, JoinHandle};
@@ -126,7 +126,7 @@ fn protected(node: &Node, peer: NodeId, now: u64) -> bool {
             })
 }
 fn occupied(node: &Node, peer: NodeId) -> bool {
-    node.tcp.values().any(|(owner, _)| *owner == peer)
+    node.tcp.values().any(|edge| edge.peer == peer)
 }
 
 fn replaceable(node: &Node, peer: NodeId, now: u64) -> bool {
@@ -176,7 +176,7 @@ fn mapping(
     Err(invalid())
 }
 
-// Installation retires the previous UDP half-open; only the dialer starts a fresh SIGNAL1.
+// Only the TCP dialer starts this stream's fresh SIGNAL1. UDP continues independently.
 fn attach_candidate(
     node: &mut Node,
     peer: NodeId,
@@ -188,9 +188,17 @@ fn attach_candidate(
 ) -> Result<()> {
     install(node)?;
     if outbound
-        && let Err(error) = node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now)
+        && let Err(error) =
+            node.begin_tcp_neighbor(peer, mapping.socket, mapping.logical, wall, now)
     {
-        node.mark_down(peer, wall, now);
+        node.retire_tcp(
+            peer,
+            crate::Endpoint {
+                socket: mapping.socket,
+                address: mapping.logical,
+                tcp: true,
+            },
+        );
         return Err(error);
     }
     Ok(())
@@ -319,7 +327,20 @@ impl Transport {
                 continue;
             }
             // Absolute, local handshake timeout; arbitrary CONTROL traffic cannot renew it.
-            node.mark_down(peer, wall, now);
+            let failed: Vec<_> = node
+                .tcp
+                .iter()
+                .filter_map(|(&(socket, address), edge)| {
+                    (edge.peer == peer && !edge.ready).then_some(crate::Endpoint {
+                        socket,
+                        address,
+                        tcp: true,
+                    })
+                })
+                .collect();
+            for endpoint in failed {
+                node.retire_tcp(peer, endpoint);
+            }
             self.attempts.entry(peer).or_default().retry(now);
         }
         self.attempts
@@ -584,7 +605,19 @@ impl Transport {
             }
             // No Replay, Cookie, signature or watermark operation occurs before this original gate.
             for frame in &mut frames {
-                let _ = node.datagram_at(mapping.socket, mapping.logical, frame, wall, now, true);
+                let endpoint = crate::Endpoint {
+                    socket: mapping.socket,
+                    address: mapping.logical,
+                    tcp: true,
+                };
+                let _ = node.datagram_at_from(
+                    mapping.socket,
+                    mapping.logical,
+                    frame,
+                    wall,
+                    now,
+                    (true, Some(endpoint.kind())),
+                );
             }
         }
         Ok(())
@@ -648,7 +681,7 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
 }
 
 fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
-    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, DATA_FRAME_MAX)?;
+    let parsed = mesh_wire::envelope::SignedFrame::decode(frame, STREAM_MAX)?;
     if parsed.network != &node.trust.network
         || parsed.recipient != &node.id()
         || !matches!(
@@ -847,6 +880,9 @@ mod tests {
             .map(|node| node.stats.cookie_retries_sent)
             .sum();
         let old_udp = nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
+        for node in &mut nodes {
+            node.tcp_only = true;
+        }
         // Drop the real Loopback UDP probe as the lab fault adapter, before TCP installation.
         nodes[1].sockets[0].recv_from(&mut [0; 2048]).unwrap();
         let udp_before: Vec<_> = nodes
@@ -883,7 +919,7 @@ mod tests {
             "completed dial must send SIGNAL1 without an external begin_neighbor"
         );
         assert_eq!(hint(&nodes[1], &initial[0]).unwrap(), ids[0]);
-        let signed = mesh_wire::envelope::SignedFrame::decode(&initial[0], DATA_FRAME_MAX).unwrap();
+        let signed = mesh_wire::envelope::SignedFrame::decode(&initial[0], STREAM_MAX).unwrap();
         let Payload::Signal { id, step: 1, .. } =
             Payload::decode(signed.header.message_type, signed.payload).unwrap()
         else {
@@ -900,7 +936,14 @@ mod tests {
         );
         for mut frame in initial {
             nodes[1]
-                .datagram_at(b.socket, b.logical, &mut frame, WALL, WINDOW, true)
+                .datagram_at_from(
+                    b.socket,
+                    b.logical,
+                    &mut frame,
+                    WALL,
+                    WINDOW,
+                    (true, Some(mesh_core::transport::TransportKind::Tcp6)),
+                )
                 .unwrap();
         }
         for _ in 0..60 {

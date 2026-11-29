@@ -295,7 +295,8 @@ impl Node {
             s.own_node = None;
             s.queue.retain(|f| f.key != Key::Node(own));
             s.request_refresh();
-            for (_, carrier) in self.tcp.values_mut() {
+            for edge in self.tcp.values_mut() {
+                let carrier = &mut edge.carrier;
                 carrier.discard_local_publications(None);
             }
         }
@@ -1142,7 +1143,7 @@ impl Node {
                 let (message_id, stage, error) = match &result {
                     Ok(packet) => (
                         Some(packet.bytes[9..25].try_into().expect("signed header")),
-                        if self.tcp.contains_key(&(packet.socket, packet.address)) {
+                        if packet.tcp {
                             "tcp_enqueued"
                         } else {
                             "udp_sent"
@@ -1229,20 +1230,8 @@ impl Node {
             let Some(hop) = self.hop_keys.get(&(peer, epoch)) else {
                 continue;
             };
-            for ((socket, address), until) in &self.neighbors[&peer].validated {
-                if *until <= now || (self.tcp_only && !self.tcp.contains_key(&(*socket, *address)))
-                {
-                    continue;
-                }
-                let transport = match (
-                    self.tcp.contains_key(&(*socket, *address)),
-                    address.is_ipv6(),
-                ) {
-                    (false, false) => TransportKind::Udp4,
-                    (false, true) => TransportKind::Udp6,
-                    (true, false) => TransportKind::Tcp4,
-                    (true, true) => TransportKind::Tcp6,
-                };
+            for (endpoint, _) in self.ready_transports(peer, now) {
+                let transport = endpoint.kind();
                 if actual.len() < MAX_LOCAL_LINKS {
                     actual.insert((peer, transport), (view.boot, hop.hash));
                 }

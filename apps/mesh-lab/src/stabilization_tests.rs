@@ -2,7 +2,6 @@
 use crate::{
     Node,
     experiment::{WALL, pump, session, setup_hop},
-    stream,
 };
 use mesh_core::{Error, control::Envelope};
 use mesh_wire::{DataHeader, envelope::SignedFrame};
@@ -52,7 +51,7 @@ fn ipv4_profile_cannot_authorize_an_ipv6_oversized_egress() {
 }
 
 #[test]
-fn tcp_replacement_abort_uses_protocol_wall_clock() {
+fn neighbor_withdrawal_abort_uses_protocol_wall_clock() {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
     let hops = nodes.iter().map(Node::id).collect();
@@ -60,11 +59,7 @@ fn tcp_replacement_abort_uses_protocol_wall_clock() {
     pump(&mut nodes, 0).unwrap();
     assert!(nodes[0].is_active(path, 0));
     let a = nodes[0].id();
-    let address = nodes[0].addresses().unwrap()[0];
-    let (tcp, _other) = stream::lab_pair(1000).unwrap();
-    nodes[1]
-        .attach_tcp(a, 0, address, tcp, WALL + 1, 1000)
-        .unwrap();
+    nodes[1].mark_down(a, WALL + 1, 1000);
     let mut buffer = [0; 1472];
     let mut abort = None;
     for _ in 0..64 {
@@ -82,7 +77,7 @@ fn tcp_replacement_abort_uses_protocol_wall_clock() {
             break;
         }
     }
-    let frame = abort.expect("replacement must notify the surviving path leg");
+    let frame = abort.expect("withdrawal must notify the surviving path leg");
     let verified = Envelope::decode(&frame, &nodes[2].trust, WALL + 1);
     assert!(verified.is_ok(), "actual: {verified:?}");
 }

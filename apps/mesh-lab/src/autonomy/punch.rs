@@ -32,6 +32,7 @@ struct CandidatePairKey {
 impl CandidatePairKey {
     fn endpoint(self) -> Endpoint {
         Endpoint {
+            tcp: false,
             socket: self.local_socket,
             address: self.remote_address,
         }
@@ -1360,6 +1361,7 @@ impl Node {
         let bytes = Envelope::forward(raw)?;
         let target = self.udp_endpoint(expected, self.endpoint(expected, now, None)?)?;
         let packet = Datagram {
+            tcp: false,
             next: expected,
             address: target.address,
             socket: target.socket,
@@ -2720,6 +2722,7 @@ mod tests {
             deliver_record(sender, home);
         }
         let endpoint = Endpoint {
+            tcp: false,
             socket: 0,
             address: sender.sockets[0].local_addr().unwrap(),
         };
@@ -2743,6 +2746,7 @@ mod tests {
                 wall,
                 now,
                 Some(Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: receiver.sockets[0].local_addr().unwrap(),
                 }),
@@ -3123,6 +3127,7 @@ mod tests {
             assert!(matches!(
                 node.punch_datagram(
                     Endpoint {
+                        tcp: false,
                         socket: 0,
                         address: "127.0.0.2:9".parse().unwrap(),
                     },
@@ -3134,6 +3139,7 @@ mod tests {
             ));
             assert_eq!(node.direct_probe_events().count(), 0);
             let endpoint = Endpoint {
+                tcp: false,
                 socket: 0,
                 address: offered,
             };
@@ -3184,6 +3190,7 @@ mod tests {
         assert!(matches!(
             node.punch_direct(
                 Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: "127.0.0.2:9".parse().unwrap(),
                 },
@@ -3345,6 +3352,7 @@ mod tests {
             .each_ref()
             .map(|raw| Envelope::decode(raw, &node.trust, wall).unwrap());
         let arrival = Endpoint {
+            tcp: false,
             socket: 0,
             address: node.endpoint(home, now, None).unwrap(),
         };
@@ -3458,6 +3466,7 @@ mod tests {
         assert!(matches!(
             node.punch_direct(
                 Endpoint {
+                    tcp: false,
                     socket: 0,
                     address: excluded,
                 },
@@ -3522,6 +3531,7 @@ mod tests {
         let node = &sites.lab.nodes[victim];
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         let endpoint = Endpoint {
+            tcp: false,
             socket,
             address: round.sent.iter().next().unwrap().remote_address,
         };
@@ -4050,6 +4060,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         node.sockets.push(crate::runtime::Io::new(socket));
         let extra_endpoint = Endpoint {
+            tcp: false,
             socket: 1,
             address: pair.remote_address,
         };
@@ -4131,7 +4142,11 @@ mod tests {
                 state.punch.generation,
                 announcement,
                 entries,
-                Endpoint { socket: 0, address },
+                Endpoint {
+                    tcp: false,
+                    socket: 0,
+                    address,
+                },
             )
         };
         let payload = Payload::Punch {

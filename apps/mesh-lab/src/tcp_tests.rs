@@ -53,9 +53,10 @@ fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
     let address = nodes[1].addresses().unwrap()[0];
     let (failed, other) = stream::lab_pair(0).unwrap();
     // Inject only a closed carrier into the poll failure branch; no TCP auth claim is made.
-    nodes[0]
-        .tcp
-        .insert((0, address), (peer, crate::tcp::Carrier::Lab(failed)));
+    nodes[0].tcp.insert(
+        (0, address),
+        crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(failed)),
+    );
     drop(other);
     for _ in 0..20 {
         nodes[0].poll(WALL, 0).unwrap();
@@ -69,6 +70,10 @@ fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
     assert_eq!(nodes[0].neighbor_epoch(peer), Some(hop_epoch));
     assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
     assert!(nodes[0].path_transport(survivor, true, 0).is_ok());
+    assert_eq!(
+        nodes[0].path_transport(survivor, false, 0).unwrap().kind,
+        TransportKind::Udp4
+    );
     let packet = ipv4(b"a failed TCP tuple does not erase the other UDP family");
     let frame = nodes[0]
         .send_ip(survivor, &packet, 8, Some(true), 0)
@@ -155,6 +160,33 @@ fn replace(nodes: &mut [Node], a: usize, b: usize, now: u64) {
 /// A-R-B with one end-to-end session and both directed paths ACTIVE.
 fn connected() -> (Vec<Node>, PathId, PathId) {
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+    // Only A-R uses TCP. The other relay leg remains real UDP, including ABORT traffic.
+    replace(&mut nodes, 0, 1, 0);
+    let (a, r) = (nodes[0].id(), nodes[1].id());
+    let (a_addr, r_addr) = (
+        nodes[0].addresses().unwrap()[0],
+        nodes[1].addresses().unwrap()[0],
+    );
+    nodes[0].begin_neighbor(r, WALL, 0).unwrap();
+    settle(&mut nodes, 0);
+    nodes[0].withdraw_endpoint(
+        r,
+        crate::Endpoint {
+            socket: 0,
+            address: r_addr,
+            tcp: false,
+        },
+        0,
+    );
+    nodes[1].withdraw_endpoint(
+        a,
+        crate::Endpoint {
+            socket: 0,
+            address: a_addr,
+            tcp: false,
+        },
+        0,
+    );
     session(&mut nodes, 0, 2, 0).unwrap();
     let forward = path(&mut nodes, &[0, 1, 2], 0).unwrap();
     let backward = path(&mut nodes, &[2, 1, 0], 0).unwrap();
@@ -286,33 +318,47 @@ fn replacement_deadlines_follow_the_monotonic_clock_not_a_wall_jump() {
 }
 
 #[test]
-fn stale_udp_datagram_of_the_replaced_tuple_cannot_take_over_the_tcp_mapping() {
-    let (mut nodes, forward, _backward) = connected();
-    let ids = ids(&nodes);
-    let a = ids[0];
-    let packet = ipv4(b"stale udp datagram of the replaced tuple");
-    nodes[0].send_ip(forward, &packet, 8, None, 0).unwrap();
-    let stale = drain(&nodes[1]);
-    assert!(!stale.is_empty());
-    let forwarded = nodes[1].stats.forwarded;
-    let delivered = nodes[2].inbox.len();
-    replace(&mut nodes, 1, 0, 100);
-    let a_addr = nodes[0].addresses().unwrap()[0];
-    for frame in &stale {
-        // The old UDP tuple is no longer a validated transport, so the frame is dropped at
-        // admission instead of being delivered, forwarded or charged as a candidate.
-        assert!(
-            nodes[1]
-                .datagram(a_addr, &mut frame.clone(), WALL, 300, true)
-                .is_err()
-        );
-    }
-    assert_eq!(nodes[1].stats.forwarded, forwarded);
-    assert_eq!(nodes[2].inbox.len(), delivered);
-    assert_eq!(nodes[1].resources().rebind_candidates, 0);
-    assert_eq!(nodes[1].resources().rebind_tuples, 0);
-    assert!(!nodes[1].links(300).contains_key(&a));
-    assert!(nodes[1].neighbor_epoch(a).is_none());
+fn same_tuple_udp_remains_usable_until_and_after_tcp_authentication() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let path = path(&mut nodes, &[0, 1], 0).unwrap();
+    let (a, b) = (nodes[0].id(), nodes[1].id());
+    let old_epoch = nodes[0].neighbor_epoch(b).unwrap();
+    let wire = ipv4(b"one peer and logical tuple, two independent carriers");
+
+    // A UDP datagram already queued before attach is processed on its own validated seat.
+    nodes[0].send_ip(path, &wire, 8, None, 0).unwrap();
+    replace(&mut nodes, 0, 1, 40);
+    pump(&mut nodes, 40).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, wire);
+    assert_eq!(
+        nodes[0].path_transport(path, false, 40).unwrap().kind,
+        TransportKind::Udp4
+    );
+
+    nodes[0].begin_neighbor(b, WALL, 50).unwrap();
+    settle(&mut nodes, 50);
+    assert_eq!(nodes[0].neighbor_epoch(b), Some(old_epoch));
+    assert_eq!(nodes[1].neighbor_epoch(a), Some(old_epoch));
+    assert_eq!(
+        nodes[0].path_transport(path, false, 50).unwrap().kind,
+        TransportKind::Tcp6
+    );
+    nodes[0].send_ip(path, &wire, 8, None, 50).unwrap();
+    settle(&mut nodes, 50);
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, wire);
+
+    // A subsequent stream replacement withdraws just TCP; DATA falls back to the earlier UDP
+    // seat without throwing away the path, rotating its label, or retransmitting on new TCP.
+    replace(&mut nodes, 0, 1, 60);
+    assert_eq!(
+        nodes[0].path_transport(path, false, 60).unwrap().kind,
+        TransportKind::Udp4
+    );
+    nodes[0].send_ip(path, &wire, 8, None, 60).unwrap();
+    pump(&mut nodes, 60).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, wire);
+    assert_eq!(nodes[0].neighbor_epoch(b), Some(old_epoch));
 }
 
 #[test]
@@ -372,10 +418,7 @@ fn duplicate_or_late_abort_of_an_old_path_cannot_kill_a_ready_path() {
 
 #[test]
 fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
-    let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
-    session(&mut nodes, 0, 2, 0).unwrap();
-    let replaced = path(&mut nodes, &[0, 1, 2], 0).unwrap();
-    pump(&mut nodes, 0).unwrap();
+    let (mut nodes, replaced, _) = connected();
     let ids = ids(&nodes);
     let (_a, r, b) = (ids[0], ids[1], ids[2]);
     let epoch = nodes[0].session_epoch(b).unwrap();
@@ -414,12 +457,12 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
         assert!(!nodes[0].is_active(replaced, now));
     }
     // No cached answer of the replaced edge is republished on the new connection either.
-    assert!(
-        nodes[0]
-            .responses
-            .values()
-            .all(|cached| cached.output.iter().all(|packet| packet.next != r))
-    );
+    assert!(nodes[0].responses.values().all(|cached| {
+        cached
+            .output
+            .iter()
+            .all(|packet| packet.next != r || !packet.tcp)
+    }));
     // The unrelated R-B adjacency keeps its epoch and validated tuple.
     assert_eq!(nodes[1].neighbor_epoch(b), unrelated);
     assert!(nodes[1].links(300).contains_key(&b));
@@ -466,12 +509,12 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
     assert_eq!(nodes[0].resources().tcp_connections, 1);
     assert!(nodes[0].handshakes.values().all(|h| h.peer != r));
     assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
-    assert!(
-        nodes[0]
-            .responses
-            .values()
-            .all(|cached| cached.output.iter().all(|packet| packet.next != r))
-    );
+    assert!(nodes[0].responses.values().all(|cached| {
+        cached
+            .output
+            .iter()
+            .all(|packet| packet.next != r || !packet.tcp)
+    }));
 
     nodes[0].begin_neighbor(r, WALL, expired + 1_000).unwrap();
     settle(&mut nodes, expired + 1_000);

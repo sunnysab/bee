@@ -168,15 +168,15 @@ fn tcp_enqueue_and_actual_write_are_not_conflated() {
         statistics.counters[crate::telemetry::Counter::PacketsSent as usize],
         1
     );
-    assert_eq!(statistics.transports[2].tx_bytes, frame.len() as u64 + 2);
+    assert_eq!(statistics.transports[3].tx_bytes, frame.len() as u64 + 2);
     assert_eq!(
-        nodes[1].statistics_snapshot(WALL, 100).transports[2].rx_bytes,
+        nodes[1].statistics_snapshot(WALL, 100).transports[3].rx_bytes,
         frame.len() as u64 + 2
     );
-    assert_eq!(sent.transports[2].tx_bytes, frame.len() as u64 + 2);
+    assert_eq!(sent.transports[3].tx_bytes, frame.len() as u64 + 2);
     assert_eq!((sent.queued_frames, sent.queued_bytes), (0, 0));
     assert_eq!(
-        metrics(&nodes[1], id).transports[2].rx_bytes,
+        metrics(&nodes[1], id).transports[3].rx_bytes,
         frame.len() as u64
     );
     // TCP flush/deadline handling precedes the 1440-second Installer GC.

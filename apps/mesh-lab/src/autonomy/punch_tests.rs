@@ -523,7 +523,11 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             let checks = node.stats.signature_checks;
             assert!(
                 node.punch_datagram(
-                    crate::Endpoint { socket: 0, address },
+                    crate::Endpoint {
+                        tcp: false,
+                        socket: 0,
+                        address
+                    },
                     &bytes,
                     WALL + 7,
                     7500
