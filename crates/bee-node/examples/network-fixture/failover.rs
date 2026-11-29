@@ -15,19 +15,23 @@
 //! `serving`, `prelude_done`, `fault_request`, `recovered`, `cycle_done`, `summary_ready` and one
 //! final `result` line. Private, Noise, Hop, Session and business keys, ciphertext and raw payloads
 //! never leave the process; a sent frame is reduced to its literal `SHA256(DATA[4:-16])` digest.
+use super::helpers::{
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line,
+    resources_json, stats_json, unhex,
+};
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
     identity::{Identity, Trust, node_id},
     transport::TransportKind,
 };
 use bee_node::{Limits, NetScope, Node, ReadyTransport, Resources, Stats};
-use bee_path::manager::{COOLDOWN_MS, FlowKey, Manager, ReadyPath};
+use bee_path::manager::{COOLDOWN_MS, FlowKey, Manager, ReadyPath, Selected};
 use bee_wire::DataHeader;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, Write},
+    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
@@ -48,7 +52,6 @@ const DEADLINE_MS: u64 = 90_000;
 /// Bound on waiting for the controlled config, so the protocol keeps most of the deadline.
 const CONFIG_WAIT_MS: u64 = 5_000;
 const STEP_MS: u64 = 2;
-const MAX_INPUT: usize = 4096;
 /// Config, hints, neighbors, sessions, paths, serve and finish, plus two documents per switch.
 const MAX_DOCUMENTS: usize = 7 + CYCLE_STEPS;
 const PROBE_EVERY_MS: u64 = 20_000;
@@ -62,7 +65,6 @@ const TTL: u8 = 8;
 const LOSS_WAIT_MS: u64 = 150;
 /// How long an expected echo may take before the measurement itself failed.
 const ECHO_WAIT_MS: u64 = 2_000;
-const INNER_HEADER: usize = 20;
 const INNER_PROTOCOL: u8 = 253;
 const MARKER: &[u8] = b"mesh-failover-v1";
 /// The one direction marker A writes; an echo is the peer's request bytes verbatim.
@@ -462,19 +464,21 @@ fn flow(
     })?;
     state.observations = observations;
 
-    let hints = read_hints(node, role, lines, gate, started)?;
+    let value = document(lines, node, started, gate, Phase::Hints)?;
+    let endpoints = hints(&value)
+        .map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))?;
     emit(&json!({
         "event": "hints",
         "scenario_id": SCENARIO,
         "role": role.name(),
-        "endpoints": endpoints_json(&hints),
+        "endpoints": endpoints_json(&endpoints),
     }))
     .map_err(|()| Outcome::Failed("HINTS_WRITE", "the hints line could not be written".into()))?;
     // Only the preset endpoints are configured: A/B reach the relays and each relay reaches the
     // other one for the serial path. A relay never presets an endpoint; A and B are admitted by
     // its own Cookie+Noise gate, which is the only way into a relay.
     for other in role.configured() {
-        node.add_peer(state.peers[other], vec![hints[other]])
+        node.add_peer(state.peers[other], vec![endpoints[other]])
             .map_err(|error| {
                 Outcome::Failed("PEER_ADD", format!("add_peer {}: {error:?}", other.name()))
             })?;
@@ -828,204 +832,301 @@ fn a_serve(
     measured: &mut Measured,
     started: Instant,
 ) -> Result<(), Outcome> {
-    let other = peer(state, Role::B)?;
-    let epoch = measured.session_epoch.ok_or(Outcome::Failed(
-        "NO_SESSION_EPOCH",
-        "the end-to-end Session epoch is missing".into(),
-    ))?;
-    let serial = measured.view(Route::Serial).ok_or(Outcome::Failed(
-        "NO_PATH_VIEW",
-        "the serial path view is missing".into(),
-    ))?;
+    let mut serve = Serve::new(node, state, lines, gate, measured, started)?;
+    serve.prelude()?;
+    serve.samples()?;
+    let mut sticky = serve.seed_manager()?;
+    serve.cycles(&mut sticky)?;
+    serve.summary()?;
+    serve.finish()
+}
 
-    // Prelude: one real serial echo, then the two frames the relays must drop. Only the first
-    // step may come back; a TTL-2 and TTL-1 frame are the two expected losses.
-    let mut prelude = Vec::new();
-    for (index, (seq, ttl)) in PRELUDE.iter().copied().enumerate() {
-        let since = Instant::now();
-        let counter = send(node, measured, &serial, Route::Serial, seq, ttl, started)?;
-        // The frame `send` just recorded: its real wire length and protected digest are reused
-        // here instead of being re-encrypted or recomputed.
-        let (wire_len, sha256) = measured.frames.last().map_or((0, String::new()), |frame| {
-            (frame.wire_len, frame.digest.clone())
-        });
-        let window = self::window(
+/// The mutable context of A's serve phase: the Node, its documents, the measurement and the two
+/// fixed identities every focused step below needs.
+struct Serve<'a> {
+    node: &'a mut Node,
+    state: &'a State,
+    lines: &'a Lines,
+    gate: &'a mut Gate,
+    measured: &'a mut Measured,
+    started: Instant,
+    /// B's real NodeId; every echo A waits for must come from it.
+    other: NodeId,
+    /// The end-to-end Session epoch both endpoints share.
+    epoch: EpochId,
+}
+
+impl<'a> Serve<'a> {
+    fn new(
+        node: &'a mut Node,
+        state: &'a State,
+        lines: &'a Lines,
+        gate: &'a mut Gate,
+        measured: &'a mut Measured,
+        started: Instant,
+    ) -> Result<Self, Outcome> {
+        let other = peer(state, Role::B)?;
+        let epoch = measured.session_epoch.ok_or(Outcome::Failed(
+            "NO_SESSION_EPOCH",
+            "the end-to-end Session epoch is missing".into(),
+        ))?;
+        Ok(Self {
             node,
+            state,
+            lines,
+            gate,
+            measured,
             started,
-            since,
             other,
             epoch,
-            &inner(seq, Route::Serial),
-            if index == 0 {
-                ECHO_WAIT_MS
-            } else {
-                LOSS_WAIT_MS
-            },
-        )?;
-        measured.absorb(&window);
-        if let Some((rtt, _)) = window.matched {
-            if index != 0 {
-                return Err(Outcome::Failed(
-                    "PRELUDE_TTL_NOT_ENFORCED",
-                    format!("inner sequence {seq} with TTL {ttl} came back"),
-                ));
-            }
-            measured.received += 1;
-            measured.payload_verified += 1;
-            measured.seqs.push(seq);
-            measured.rtts.push((Route::Serial, rtt));
-            prelude.push(json!({
-                "seq": seq,
-                "ttl": ttl,
-                "counter": counter,
-                "wire_len": wire_len,
-                "sha256": sha256,
-                "echoed": true,
-                "rtt_us": rtt,
-                "waited_ms": 0,
-            }));
-        } else {
-            if index == 0 {
-                return Err(Outcome::Failed(
-                    "PRELUDE_ECHO_TIMEOUT",
-                    format!("the TTL-{ttl} serial echo for sequence {seq} never arrived"),
-                ));
-            }
-            prelude.push(json!({
-                "seq": seq,
-                "ttl": ttl,
-                "counter": counter,
-                "wire_len": wire_len,
-                "sha256": sha256,
-                "echoed": false,
-                "rtt_us": Value::Null,
-                "waited_ms": LOSS_WAIT_MS,
-            }));
-        }
+        })
     }
-    measured.prelude = Some(Value::Array(prelude.clone()));
-    emit(&json!({
-        "event": "prelude_done",
-        "scenario_id": SCENARIO,
-        "role": Role::A.name(),
-        "steps": prelude,
-        "echoed": 1,
-        "timed_out": PRELUDE.len() - 1,
-    }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "PRELUDE_WRITE",
-            "the prelude_done line could not be written".into(),
-        )
-    })?;
 
-    // Two real application echoes per non-serial path, each measured on the local clock.
-    for (seq, route) in SAMPLES {
-        let view = measured.view(route).ok_or(Outcome::Failed(
+    /// The serial prelude: one real serial echo, then the two frames the relays must drop.
+    fn prelude(&mut self) -> Result<(), Outcome> {
+        let serial = self.measured.view(Route::Serial).ok_or(Outcome::Failed(
             "NO_PATH_VIEW",
-            format!("the {} path view is missing", route.name()),
+            "the serial path view is missing".into(),
         ))?;
-        let (_, rtt, _) = expect_echo(node, measured, &view, route, seq, started)?;
-        measured.rtts.push((route, rtt));
-    }
-
-    let network = state.network.ok_or(Outcome::Failed(
-        "NO_NETWORK",
-        "the controlled NetworkId is missing".into(),
-    ))?;
-    let mut manager = Manager::new(network, NetScope::IsolatedLab)
-        .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
-    let p1 = measured.view(Route::P1).ok_or(Outcome::Failed(
-        "NO_PATH_VIEW",
-        "the P1 view is missing".into(),
-    ))?;
-    let p2 = measured.view(Route::P2).ok_or(Outcome::Failed(
-        "NO_PATH_VIEW",
-        "the P2 view is missing".into(),
-    ))?;
-    let flow = flow_key();
-    // Seed the sticky flow on the one view the Manager may see first, with a real sample.
-    manager
-        .ready(
-            ready_path(
-                &p1,
-                network,
-                measured.min_rtt(Route::P1)?,
-                measured.loss_ppm(Route::P1),
-                now_ms(started),
-            ),
-            now_ms(started),
-        )
-        .map_err(|error| Outcome::Failed("MANAGER_READY", format!("ready P1: {error:?}")))?;
-    let mut selected = manager
-        .select(other, flow, epoch, now_ms(started))
-        .map_err(|error| Outcome::Failed("MANAGER_SELECT", format!("select: {error:?}")))?;
-    if selected.path != p1.path {
-        return Err(Outcome::Failed(
-            "STICKY_SEED",
-            "the seeded flow did not start on P1".into(),
-        ));
-    }
-    manager
-        .ready(
-            ready_path(
-                &p2,
-                network,
-                measured.min_rtt(Route::P2)?,
-                measured.loss_ppm(Route::P2),
-                now_ms(started),
-            ),
-            now_ms(started),
-        )
-        .map_err(|error| Outcome::Failed("MANAGER_READY", format!("ready P2: {error:?}")))?;
-
-    for cycle in 0..CYCLES {
-        // From the second switch on, the real Manager decides which path this cycle faults: both
-        // views are re-read from the Node and reported with their measured RTT and real loss.
-        if cycle > 0 {
-            for route in [Route::P1, Route::P2] {
-                let known = measured.view(route).ok_or(Outcome::Failed(
-                    "NO_PATH_VIEW",
-                    format!("the {} view is missing", route.name()),
-                ))?;
-                let view = check_view(node, known.path, epoch, known.next_hop, other, started)?;
-                measured.views[route.slot()] = Some(view);
-                manager
-                    .ready(
-                        ready_path(
-                            &view,
-                            network,
-                            measured.min_rtt(route)?,
-                            measured.loss_ppm(route),
-                            now_ms(started),
-                        ),
-                        now_ms(started),
-                    )
-                    .map_err(|error| {
-                        Outcome::Failed(
-                            "MANAGER_READY",
-                            format!("ready {}: {error:?}", route.name()),
-                        )
-                    })?;
+        // Only the first step may come back; a TTL-2 and TTL-1 frame are the two expected losses.
+        let mut prelude = Vec::new();
+        for (index, (seq, ttl)) in PRELUDE.iter().copied().enumerate() {
+            let since = Instant::now();
+            let counter = send(
+                self.node,
+                self.measured,
+                &serial,
+                Route::Serial,
+                seq,
+                ttl,
+                self.started,
+            )?;
+            // The frame `send` just recorded: its real wire length and protected digest are reused
+            // here instead of being re-encrypted or recomputed.
+            let (wire_len, sha256) = self
+                .measured
+                .frames
+                .last()
+                .map_or((0, String::new()), |frame| {
+                    (frame.wire_len, frame.digest.clone())
+                });
+            let window = self::window(
+                self.node,
+                self.started,
+                since,
+                self.other,
+                self.epoch,
+                &inner(seq, Route::Serial),
+                if index == 0 {
+                    ECHO_WAIT_MS
+                } else {
+                    LOSS_WAIT_MS
+                },
+            )?;
+            self.measured.absorb(&window);
+            if let Some((rtt, _)) = window.matched {
+                if index != 0 {
+                    return Err(Outcome::Failed(
+                        "PRELUDE_TTL_NOT_ENFORCED",
+                        format!("inner sequence {seq} with TTL {ttl} came back"),
+                    ));
+                }
+                self.measured.received += 1;
+                self.measured.payload_verified += 1;
+                self.measured.seqs.push(seq);
+                self.measured.rtts.push((Route::Serial, rtt));
+                prelude.push(json!({
+                    "seq": seq,
+                    "ttl": ttl,
+                    "counter": counter,
+                    "wire_len": wire_len,
+                    "sha256": sha256,
+                    "echoed": true,
+                    "rtt_us": rtt,
+                    "waited_ms": 0,
+                }));
+            } else {
+                if index == 0 {
+                    return Err(Outcome::Failed(
+                        "PRELUDE_ECHO_TIMEOUT",
+                        format!("the TTL-{ttl} serial echo for sequence {seq} never arrived"),
+                    ));
+                }
+                prelude.push(json!({
+                    "seq": seq,
+                    "ttl": ttl,
+                    "counter": counter,
+                    "wire_len": wire_len,
+                    "sha256": sha256,
+                    "echoed": false,
+                    "rtt_us": Value::Null,
+                    "waited_ms": LOSS_WAIT_MS,
+                }));
             }
-            selected = manager
-                .select(other, flow, epoch, now_ms(started))
+        }
+        self.measured.prelude = Some(Value::Array(prelude.clone()));
+        emit(&json!({
+            "event": "prelude_done",
+            "scenario_id": SCENARIO,
+            "role": Role::A.name(),
+            "steps": prelude,
+            "echoed": 1,
+            "timed_out": PRELUDE.len() - 1,
+        }))
+        .map_err(|()| {
+            Outcome::Failed(
+                "PRELUDE_WRITE",
+                "the prelude_done line could not be written".into(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Two real application echoes per non-serial path, each measured on the local clock.
+    fn samples(&mut self) -> Result<(), Outcome> {
+        for (seq, route) in SAMPLES {
+            let view = self.measured.view(route).ok_or(Outcome::Failed(
+                "NO_PATH_VIEW",
+                format!("the {} path view is missing", route.name()),
+            ))?;
+            let (_, rtt, _) =
+                expect_echo(self.node, self.measured, &view, route, seq, self.started)?;
+            self.measured.rtts.push((route, rtt));
+        }
+        Ok(())
+    }
+
+    /// The seeded sticky Flow and the two direct views every switch is decided on.
+    fn seed_manager(&mut self) -> Result<Sticky, Outcome> {
+        let network = self.state.network.ok_or(Outcome::Failed(
+            "NO_NETWORK",
+            "the controlled NetworkId is missing".into(),
+        ))?;
+        let mut manager = Manager::new(network, NetScope::IsolatedLab)
+            .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
+        let p1 = self.measured.view(Route::P1).ok_or(Outcome::Failed(
+            "NO_PATH_VIEW",
+            "the P1 view is missing".into(),
+        ))?;
+        let p2 = self.measured.view(Route::P2).ok_or(Outcome::Failed(
+            "NO_PATH_VIEW",
+            "the P2 view is missing".into(),
+        ))?;
+        let flow = flow_key();
+        // Seed the sticky flow on the one view the Manager may see first, with a real sample.
+        manager
+            .ready(
+                ready_path(
+                    &p1,
+                    network,
+                    self.measured.min_rtt(Route::P1)?,
+                    self.measured.loss_ppm(Route::P1),
+                    now_ms(self.started),
+                ),
+                now_ms(self.started),
+            )
+            .map_err(|error| Outcome::Failed("MANAGER_READY", format!("ready P1: {error:?}")))?;
+        let selected = manager
+            .select(self.other, flow, self.epoch, now_ms(self.started))
+            .map_err(|error| Outcome::Failed("MANAGER_SELECT", format!("select: {error:?}")))?;
+        if selected.path != p1.path {
+            return Err(Outcome::Failed(
+                "STICKY_SEED",
+                "the seeded flow did not start on P1".into(),
+            ));
+        }
+        manager
+            .ready(
+                ready_path(
+                    &p2,
+                    network,
+                    self.measured.min_rtt(Route::P2)?,
+                    self.measured.loss_ppm(Route::P2),
+                    now_ms(self.started),
+                ),
+                now_ms(self.started),
+            )
+            .map_err(|error| Outcome::Failed("MANAGER_READY", format!("ready P2: {error:?}")))?;
+        Ok(Sticky {
+            manager,
+            network,
+            flow,
+            p1,
+            p2,
+            selected,
+        })
+    }
+
+    /// All fixed switches, one trusted NAT drop each.
+    fn cycles(&mut self, sticky: &mut Sticky) -> Result<(), Outcome> {
+        for cycle in 0..CYCLES {
+            if cycle > 0 {
+                self.reselect(sticky)?;
+            }
+            let fault = self.fault(cycle, sticky)?;
+            self.recover(cycle, sticky, fault)?;
+        }
+        Ok(())
+    }
+
+    /// From the second switch on, the real Manager decides which path the next cycle faults: both
+    /// views are re-read from the Node and reported with their measured RTT and real loss.
+    fn reselect(&mut self, sticky: &mut Sticky) -> Result<(), Outcome> {
+        for route in [Route::P1, Route::P2] {
+            let known = self.measured.view(route).ok_or(Outcome::Failed(
+                "NO_PATH_VIEW",
+                format!("the {} view is missing", route.name()),
+            ))?;
+            let view = check_view(
+                self.node,
+                known.path,
+                self.epoch,
+                known.next_hop,
+                self.other,
+                self.started,
+            )?;
+            self.measured.views[route.slot()] = Some(view);
+            sticky
+                .manager
+                .ready(
+                    ready_path(
+                        &view,
+                        sticky.network,
+                        self.measured.min_rtt(route)?,
+                        self.measured.loss_ppm(route),
+                        now_ms(self.started),
+                    ),
+                    now_ms(self.started),
+                )
                 .map_err(|error| {
-                    Outcome::Failed("MANAGER_SELECT", format!("reselect: {error:?}"))
+                    Outcome::Failed(
+                        "MANAGER_READY",
+                        format!("ready {}: {error:?}", route.name()),
+                    )
                 })?;
         }
-        let current = direct_route(selected.path, &p1, &p2)?;
+        sticky.selected = sticky
+            .manager
+            .select(self.other, sticky.flow, self.epoch, now_ms(self.started))
+            .map_err(|error| Outcome::Failed("MANAGER_SELECT", format!("reselect: {error:?}")))?;
+        Ok(())
+    }
+
+    /// The first half of one switch: request the drop, prove the frame is lost, then invalidate the
+    /// Manager view only after that observation.
+    fn fault(&mut self, cycle: u64, sticky: &mut Sticky) -> Result<Fault, Outcome> {
+        let current = direct_route(sticky.selected.path, &sticky.p1, &sticky.p2)?;
         let standby = if current == Route::P1 {
             Route::P2
         } else {
             Route::P1
         };
         let (fault_seq, backup_seq, restore_seq) = cycle_seqs(cycle)?;
-        let faulted_view = measured.view(current).ok_or(Outcome::Failed(
+        let faulted_view = self.measured.view(current).ok_or(Outcome::Failed(
             "NO_PATH_VIEW",
             format!("the {} view is missing", current.name()),
         ))?;
-        let standby_view = measured.view(standby).ok_or(Outcome::Failed(
+        let standby_view = self.measured.view(standby).ok_or(Outcome::Failed(
             "NO_PATH_VIEW",
             format!("the {} view is missing", standby.name()),
         ))?;
@@ -1035,7 +1136,7 @@ fn a_serve(
             "role": Role::A.name(),
             "cycle": cycle,
             "relay": relay_name(current),
-            "path_id": hex(&selected.path),
+            "path_id": hex(&sticky.selected.path),
         }))
         .map_err(|()| {
             Outcome::Failed(
@@ -1045,7 +1146,13 @@ fn a_serve(
         })?;
 
         // The trusted NAT controller has already confirmed its drop before this document arrives.
-        let faulted = document(lines, node, started, gate, Phase::Faulted)?;
+        let faulted = document(
+            self.lines,
+            self.node,
+            self.started,
+            self.gate,
+            Phase::Faulted,
+        )?;
         cycle_document(&faulted, cycle)?;
         let faulted_at = Instant::now();
 
@@ -1053,24 +1160,24 @@ fn a_serve(
         // that carries it must still be valid, so the loss is the controller's and not an expiry.
         let since = Instant::now();
         let missing_counter = send(
-            node,
-            measured,
+            self.node,
+            self.measured,
             &faulted_view,
             current,
             fault_seq,
             TTL,
-            started,
+            self.started,
         )?;
         let window = self::window(
-            node,
-            started,
+            self.node,
+            self.started,
             since,
-            other,
-            epoch,
+            self.other,
+            self.epoch,
             &inner(fault_seq, current),
             LOSS_WAIT_MS,
         )?;
-        measured.absorb(&window);
+        self.measured.absorb(&window);
         let detect_us = u32::try_from(since.elapsed().as_micros()).unwrap_or(u32::MAX);
         if window.matched.is_some() {
             return Err(Outcome::Failed(
@@ -1081,7 +1188,8 @@ fn a_serve(
                 ),
             ));
         }
-        node.path_transport(faulted_view.path, false, now_ms(started))
+        self.node
+            .path_transport(faulted_view.path, false, now_ms(self.started))
             .map_err(|error| {
                 Outcome::Failed(
                     "ADDRESS_PROOF_LOST",
@@ -1091,21 +1199,52 @@ fn a_serve(
                     ),
                 )
             })?;
-        let invalidated_at = now_ms(started);
-        manager.invalidate(faulted_view.path, invalidated_at);
+        let invalidated_at = now_ms(self.started);
+        sticky.manager.invalidate(faulted_view.path, invalidated_at);
+        Ok(Fault {
+            current,
+            standby,
+            faulted_view,
+            standby_view,
+            fault_seq,
+            backup_seq,
+            restore_seq,
+            missing_counter,
+            detect_us,
+            faulted_at,
+            invalidated_at,
+        })
+    }
 
+    /// The second half of one switch: move the same Flow, prove the backup echo, then let the old
+    /// path recover and wait out the real cooldown.
+    fn recover(&mut self, cycle: u64, sticky: &mut Sticky, fault: Fault) -> Result<(), Outcome> {
+        let Fault {
+            current,
+            standby,
+            faulted_view,
+            standby_view,
+            fault_seq,
+            backup_seq,
+            restore_seq,
+            missing_counter,
+            detect_us,
+            faulted_at,
+            invalidated_at,
+        } = fault;
         // Re-read the standby view from the Node, then let the Manager move the very same Flow.
         let backup = check_view(
-            node,
+            self.node,
             standby_view.path,
-            epoch,
+            self.epoch,
             standby_view.next_hop,
-            other,
-            started,
+            self.other,
+            self.started,
         )?;
-        measured.views[standby.slot()] = Some(backup);
-        let moved = manager
-            .select(other, flow, epoch, now_ms(started))
+        self.measured.views[standby.slot()] = Some(backup);
+        let moved = sticky
+            .manager
+            .select(self.other, sticky.flow, self.epoch, now_ms(self.started))
             .map_err(|error| Outcome::Failed("MANAGER_SELECT", format!("reselect: {error:?}")))?;
         if moved.path != backup.path {
             return Err(Outcome::Failed(
@@ -1116,13 +1255,19 @@ fn a_serve(
                 ),
             ));
         }
-        let (backup_counter, backup_rtt, echoed_at) =
-            expect_echo(node, measured, &backup, standby, backup_seq, started)?;
-        measured.rtts.push((standby, backup_rtt));
+        let (backup_counter, backup_rtt, echoed_at) = expect_echo(
+            self.node,
+            self.measured,
+            &backup,
+            standby,
+            backup_seq,
+            self.started,
+        )?;
+        self.measured.rtts.push((standby, backup_rtt));
         let failover_us =
             u32::try_from(echoed_at.saturating_duration_since(faulted_at).as_micros())
                 .unwrap_or(u32::MAX);
-        measured.failovers.push(failover_us);
+        self.measured.failovers.push(failover_us);
         emit(&json!({
             "event": "recovered",
             "scenario_id": SCENARIO,
@@ -1140,7 +1285,7 @@ fn a_serve(
             "backup_rtt_us": backup_rtt,
             "from_path": hex(&faulted_view.path),
             "to_path": hex(&backup.path),
-            "late": measured.strays.len(),
+            "late": self.measured.strays.len(),
         }))
         .map_err(|()| {
             Outcome::Failed(
@@ -1149,33 +1294,46 @@ fn a_serve(
             )
         })?;
 
-        let restored = document(lines, node, started, gate, Phase::Restored)?;
+        let restored = document(
+            self.lines,
+            self.node,
+            self.started,
+            self.gate,
+            Phase::Restored,
+        )?;
         cycle_document(&restored, cycle)?;
         // The old path is still a real, active transport: one echo proves the drop is really gone.
         let old = check_view(
-            node,
+            self.node,
             faulted_view.path,
-            epoch,
+            self.epoch,
             faulted_view.next_hop,
-            other,
-            started,
+            self.other,
+            self.started,
         )?;
-        let (restore_counter, restore_rtt, _) =
-            expect_echo(node, measured, &old, current, restore_seq, started)?;
-        measured.rtts.push((current, restore_rtt));
-        measured.views[current.slot()] = Some(old);
+        let (restore_counter, restore_rtt, _) = expect_echo(
+            self.node,
+            self.measured,
+            &old,
+            current,
+            restore_seq,
+            self.started,
+        )?;
+        self.measured.rtts.push((current, restore_rtt));
+        self.measured.views[current.slot()] = Some(old);
         // A fresh authoritative view with a real recovery sample and the loss measured so far;
         // the cooldown is intentionally kept, so the recovered path is not forced back at once.
-        manager
+        sticky
+            .manager
             .ready(
                 ready_path(
                     &old,
-                    network,
+                    sticky.network,
                     restore_rtt,
-                    measured.loss_ppm(current),
-                    now_ms(started),
+                    self.measured.loss_ppm(current),
+                    now_ms(self.started),
                 ),
-                now_ms(started),
+                now_ms(self.started),
             )
             .map_err(|error| {
                 Outcome::Failed(
@@ -1184,7 +1342,7 @@ fn a_serve(
                 )
             })?;
         let until = invalidated_at.saturating_add(COOLDOWN_MS);
-        let waited = wait(node, started, until, |_, now| now >= until)
+        let waited = wait(self.node, self.started, until, |_, now| now >= until)
             .map_err(|error| Outcome::Failed("COOLDOWN_POLL", error))?;
         if !waited {
             return Err(Outcome::Failed(
@@ -1192,10 +1350,10 @@ fn a_serve(
                 "the real cooldown did not elapse before the deadline".into(),
             ));
         }
-        let cooldown_ms = now_ms(started).saturating_sub(invalidated_at);
+        let cooldown_ms = now_ms(self.started).saturating_sub(invalidated_at);
         // Only the cycles that really completed are ever reported, never the planned count.
-        measured.cycles_completed = cycle + 1;
-        measured.cycles.push(json!({
+        self.measured.cycles_completed = cycle + 1;
+        self.measured.cycles.push(json!({
             "cycle": cycle,
             "from": relay_name(current),
             "to": relay_name(standby),
@@ -1227,9 +1385,9 @@ fn a_serve(
             "failover_us": failover_us,
             "restore_counter": restore_counter,
             "restore_rtt_us": restore_rtt,
-            "manager_paths": manager.path_count(),
-            "sent": measured.sent,
-            "received": measured.received,
+            "manager_paths": sticky.manager.path_count(),
+            "sent": self.measured.sent,
+            "received": self.measured.received,
         }))
         .map_err(|()| {
             Outcome::Failed(
@@ -1237,37 +1395,79 @@ fn a_serve(
                 "the cycle_done line could not be written".into(),
             )
         })?;
-    }
-    // The summary stays short: the full per-cycle records are in the final result line only.
-    emit(&json!({
-        "event": "summary_ready",
-        "scenario_id": SCENARIO,
-        "role": Role::A.name(),
-        "cycles_completed": measured.cycles_completed,
-        "sent": measured.sent,
-        "received": measured.received,
-        "lost": measured.lost(),
-        "failover_p50_us": measured.failover_percentile(50),
-        "failover_p95_us": measured.failover_percentile(95),
-        "failover_max_us": measured.failovers.iter().max().copied(),
-    }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "SUMMARY_WRITE",
-            "the summary_ready line could not be written".into(),
-        )
-    })?;
-    await_finish(node, started, lines, gate, |node, _| {
-        while let Some(received) = node.receive_ip() {
-            let sequence = parse_inner(&received.packet).map(|inner| inner.seq);
-            if sequence.is_some_and(|seq| measured.seqs.contains(&seq)) {
-                measured.duplicate += 1;
-            } else {
-                measured.strays.push(sequence.unwrap_or(u16::MAX));
-            }
-        }
         Ok(())
-    })
+    }
+
+    /// The short summary; the full per-cycle records are in the final result line only.
+    fn summary(&self) -> Result<(), Outcome> {
+        emit(&json!({
+            "event": "summary_ready",
+            "scenario_id": SCENARIO,
+            "role": Role::A.name(),
+            "cycles_completed": self.measured.cycles_completed,
+            "sent": self.measured.sent,
+            "received": self.measured.received,
+            "lost": self.measured.lost(),
+            "failover_p50_us": self.measured.failover_percentile(50),
+            "failover_p95_us": self.measured.failover_percentile(95),
+            "failover_max_us": self.measured.failovers.iter().max().copied(),
+        }))
+        .map_err(|()| {
+            Outcome::Failed(
+                "SUMMARY_WRITE",
+                "the summary_ready line could not be written".into(),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// The final serve loop: keep polling and draining until the parent's finish document.
+    fn finish(self) -> Result<(), Outcome> {
+        let Self {
+            node,
+            lines,
+            gate,
+            measured,
+            started,
+            ..
+        } = self;
+        await_finish(node, started, lines, gate, |node, _| {
+            while let Some(received) = node.receive_ip() {
+                let sequence = parse_inner(&received.packet).map(|inner| inner.seq);
+                if sequence.is_some_and(|seq| measured.seqs.contains(&seq)) {
+                    measured.duplicate += 1;
+                } else {
+                    measured.strays.push(sequence.unwrap_or(u16::MAX));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The seeded Manager, the sticky Flow and the two direct views every switch is decided on.
+struct Sticky {
+    manager: Manager,
+    network: NetworkId,
+    flow: FlowKey,
+    p1: View,
+    p2: View,
+    selected: Selected,
+}
+
+/// The measured first half of one switch: the trusted drop, the missing echo and the invalidation.
+struct Fault {
+    current: Route,
+    standby: Route,
+    faulted_view: View,
+    standby_view: View,
+    fault_seq: u16,
+    backup_seq: u16,
+    restore_seq: u16,
+    missing_counter: u64,
+    detect_us: u32,
+    faulted_at: Instant,
+    invalidated_at: u64,
 }
 
 /// The two direct endpoint paths the Manager may select; the serial path is never a route here.
@@ -1391,7 +1591,7 @@ fn send(
                 format!("path_transport {}: {error:?}", route.name()),
             )
         })?;
-    let live = view_of(&current);
+    let live = View::of(&current);
     if live.epoch != view.epoch
         || live.hop_epoch != view.hop_epoch
         || live.label != view.label
@@ -1843,31 +2043,6 @@ impl Lines {
     }
 }
 
-/// One newline-terminated document, bounded to `MAX_INPUT + 1` bytes before it grows past that.
-fn line(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let mut buffer = Vec::new();
-    loop {
-        let used = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                return Ok(buffer);
-            }
-            let room = MAX_INPUT + 1 - buffer.len();
-            let chunk = &available[..available.len().min(room)];
-            let used = chunk
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(chunk.len(), |end| end + 1);
-            buffer.extend_from_slice(&chunk[..used]);
-            used
-        };
-        reader.consume(used);
-        if buffer.last() == Some(&b'\n') || buffer.len() > MAX_INPUT {
-            return Ok(buffer);
-        }
-    }
-}
-
 struct Config {
     publics: BTreeMap<Role, [u8; 32]>,
     network: NetworkId,
@@ -1922,7 +2097,7 @@ fn config(line: &str, role: Role, own: [u8; 32]) -> Result<Config, &'static str>
 
 /// The `hints` document: the four mappings the roles observed of themselves. Each must be that
 /// role's fixed controlled public address on a non-zero port.
-fn hints(value: &Value, _role: Role) -> Result<BTreeMap<Role, SocketAddr>, &'static str> {
+fn hints(value: &Value) -> Result<BTreeMap<Role, SocketAddr>, &'static str> {
     let object = value.as_object().ok_or("HINTS_NOT_OBJECT")?;
     if object.len() != 2 {
         return Err("HINTS_KEYS");
@@ -1955,19 +2130,6 @@ fn hints(value: &Value, _role: Role) -> Result<BTreeMap<Role, SocketAddr>, &'sta
         return Err("HINTS_DUPLICATE");
     }
     Ok(named)
-}
-
-/// Waits for the hints document while still polling the Node.
-fn read_hints(
-    node: &mut Node,
-    role: Role,
-    lines: &Lines,
-    gate: &mut Gate,
-    started: Instant,
-) -> Result<BTreeMap<Role, SocketAddr>, Outcome> {
-    let value = document(lines, node, started, gate, Phase::Hints)?;
-    hints(&value, role)
-        .map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))
 }
 
 fn emit(value: &Value) -> Result<(), ()> {
@@ -2035,25 +2197,6 @@ fn now_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// The literal fixture digest `SHA256(DATA[4:-16])`: the hop-mutable prefix and the trailing
 /// HopAuth tag are excluded, so the digest identifies the protected DATA bytes and no key.
 fn digest(wire: &[u8]) -> String {
@@ -2118,20 +2261,6 @@ fn parse_inner(packet: &[u8]) -> Option<Inner> {
 }
 
 /// RFC 791 header checksum: the words of the finished header sum to 0xffff.
-fn checksum(header: &mut [u8; INNER_HEADER]) {
-    header[10..12].fill(0);
-    let mut sum: u32 = header
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-}
-
 /// The inner 5-tuple of the synthetic packets; this actor parses no other flow.
 fn flow_key() -> FlowKey {
     FlowKey {
@@ -2210,7 +2339,7 @@ fn check_view(
             format!("path_transport {path:?}: {error:?}"),
         )
     })?;
-    let view = view_of(&transport);
+    let view = View::of(&transport);
     if view.epoch != epoch {
         return Err(Outcome::Failed(
             "STALE_SESSION_EPOCH",
@@ -2242,10 +2371,6 @@ fn check_view(
         ));
     }
     Ok(view)
-}
-
-fn view_of(transport: &ReadyTransport) -> View {
-    View::of(transport)
 }
 
 /// One caller-verified READY view; the Manager sees only what this side really measured.
@@ -2438,8 +2563,14 @@ impl State {
             .map(SocketAddr::to_string)
             .collect::<Vec<_>>();
         let counters = measured.counters.clone();
-        let stats = measured.stats.as_ref().map(stats_json);
-        let resources = measured.resources.as_ref().map(resources_json);
+        let stats = measured
+            .stats
+            .as_ref()
+            .map(|stats| stats_json(stats, StatsFields::StunRejections));
+        let resources = measured
+            .resources
+            .as_ref()
+            .map(|resources| resources_json(resources, ResourceFields::Rebind));
         let prelude = measured.prelude.clone().unwrap_or(Value::Null);
         let cycles = Value::Array(measured.cycles.clone());
         let rtts = measured
@@ -2847,59 +2978,6 @@ fn require(ok: bool, code: &'static str, reason: &str) -> Result<(), (&'static s
     }
 }
 
-fn stats_json(stats: &Stats) -> Value {
-    json!({
-        "sent_data": stats.sent_data,
-        "wire_sent_data": stats.wire_sent_data,
-        "forwarded": stats.forwarded,
-        "delivered": stats.delivered,
-        "dropped": stats.dropped,
-        "retries": stats.retries,
-        "control_errors": stats.control_errors,
-        "unverified_input_bytes": stats.unverified_input_bytes,
-        "unverified_response_bytes": stats.unverified_response_bytes,
-        "cookie_retries_sent": stats.cookie_retries_sent,
-        "cookies_validated": stats.cookies_validated,
-        "signature_checks": stats.signature_checks,
-        "noise_started": stats.noise_started,
-        "stun_requests": stats.stun_requests,
-        "stun_replies": stats.stun_replies,
-        "stun_rejected": stats.stun_rejected,
-        "last_drop": stats.last_drop,
-        "drop_reasons": stats.drop_reasons,
-    })
-}
-
-fn resources_json(resources: &Resources) -> Value {
-    json!({
-        "neighbors": resources.neighbors,
-        "handshakes": resources.handshakes,
-        "sessions": resources.sessions,
-        "hop_epochs": resources.hop_epochs,
-        "paths": resources.paths,
-        "labels": resources.labels,
-        "routes": resources.routes,
-        "inbox": resources.inbox,
-        "pending": resources.pending,
-        "responses": resources.responses,
-        "candidates": resources.candidates,
-        "challenges": resources.challenges,
-        "rebind_candidates": resources.rebind_candidates,
-        "rebind_probes": resources.rebind_probes,
-        "rebind_seats": resources.rebind_seats,
-        "rebind_selected": resources.rebind_selected,
-        "rebind_tuples": resources.rebind_tuples,
-        "rebind_endpoints": resources.rebind_endpoints,
-        "stun_pending": resources.stun_pending,
-        "stun_observations": resources.stun_observations,
-        "label_limiters": resources.label_limiters,
-        "admission_source_ips": resources.source_ips,
-        "admission_prefixes": resources.prefixes,
-        "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3046,7 +3124,7 @@ mod tests {
             false,
         ))
         .expect("hints json");
-        let parsed = hints(&value, Role::A).expect("four fixed public mappings");
+        let parsed = hints(&value).expect("four fixed public mappings");
         assert_eq!(parsed[&Role::R1], published(Role::R1));
         assert_eq!(parsed.len(), 4);
         for bad in [
@@ -3098,7 +3176,7 @@ mod tests {
             ),
         ] {
             let value: Value = serde_json::from_str(&bad).expect("json");
-            assert!(hints(&value, Role::A).is_err(), "{bad}");
+            assert!(hints(&value).is_err(), "{bad}");
         }
     }
 

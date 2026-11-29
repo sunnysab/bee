@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 mod dual;
 mod failover;
+mod helpers;
 mod hidden;
 mod peer;
 mod probe;

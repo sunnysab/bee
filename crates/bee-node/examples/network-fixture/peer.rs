@@ -7,6 +7,10 @@
 //! Output is one `ready` line carrying only the local public bootstrap key, and one final
 //! `result` line. Private keys, Noise/Session/Hop keys, ciphertext and payload bytes never leave
 //! the process, and no STUN mapping is ever used as a peer endpoint.
+use super::helpers::{
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line,
+    resources_json, stats_json, unhex,
+};
 use bee_core::{
     EpochId, NetworkId, NodeId,
     identity::{Identity, Trust, node_id},
@@ -17,7 +21,7 @@ use bee_wire::DataHeader;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    io::{BufRead, Read, Write},
+    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
@@ -34,7 +38,6 @@ const PACKETS: usize = 8;
 const DEADLINE_MS: u64 = 12_000;
 /// Bound on waiting for the controlled config, so the protocol keeps most of the deadline.
 const CONFIG_WAIT_MS: u64 = 5_000;
-const MAX_INPUT: usize = 4096;
 const STEP_MS: u64 = 2;
 /// A's four same-socket observations, bounded so they cannot consume the protocol deadline.
 const STUN_END_MS: u64 = 2_000;
@@ -54,7 +57,6 @@ const SERVERS: [SocketAddr; 4] = [
 const WALL: u64 = 1_800_000_000;
 const LEASE: u16 = 60;
 const TTL: u8 = 8;
-const INNER_HEADER: usize = 20;
 const INNER_PROTOCOL: u8 = 253;
 const MARKER: &[u8] = b"mesh-pair-v1";
 
@@ -462,8 +464,8 @@ impl State {
                 "mesh_protocol_tested": measured.tested,
                 "latency_ms": Value::Null,
                 "throughput": Value::Null,
-                "stats": measured.stats.as_ref().map(stats_json),
-                "resources": measured.resources.as_ref().map(resources_json),
+                "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindSummary)),
+                "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Rebind)),
                 "controlled_public_relay_test_allowed": bee_node::CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED,
                 "public_deployment_allowed": bee_node::PUBLIC_DEPLOYMENT_ALLOWED,
         })
@@ -779,21 +781,6 @@ fn inner_packet(role: Role, seq: u8) -> Vec<u8> {
     packet
 }
 
-/// RFC 791 header checksum: the words of the finished header sum to 0xffff.
-fn checksum(header: &mut [u8; INNER_HEADER]) {
-    header[10..12].fill(0);
-    let mut sum: u32 = header
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-}
-
 struct Config {
     peer: [u8; 32],
     network: NetworkId,
@@ -828,12 +815,7 @@ fn config(line: &str, own: [u8; 32]) -> Result<Config, &'static str> {
 fn read_config_line(wait_ms: u64) -> Result<String, &'static str> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let read = std::io::stdin()
-            .lock()
-            .take(MAX_INPUT as u64 + 1)
-            .read_until(b'\n', &mut buffer);
-        let _ = sender.send(read.map(|_| buffer));
+        let _ = sender.send(line(&mut std::io::stdin().lock()));
     });
     match receiver.recv_timeout(Duration::from_millis(wait_ms)) {
         Ok(Ok(buffer)) if buffer.is_empty() => Err("CONFIG_EMPTY"),
@@ -844,80 +826,6 @@ fn read_config_line(wait_ms: u64) -> Result<String, &'static str> {
         Ok(Err(_)) => Err("CONFIG_READ"),
         Err(_) => Err("CONFIG_TIMEOUT"),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
-fn stats_json(stats: &Stats) -> Value {
-    json!({
-        "sent_data": stats.sent_data,
-        "wire_sent_data": stats.wire_sent_data,
-        "forwarded": stats.forwarded,
-        "delivered": stats.delivered,
-        "dropped": stats.dropped,
-        "retries": stats.retries,
-        "control_errors": stats.control_errors,
-        "unverified_input_bytes": stats.unverified_input_bytes,
-        "unverified_response_bytes": stats.unverified_response_bytes,
-        "cookie_retries_sent": stats.cookie_retries_sent,
-        "cookies_validated": stats.cookies_validated,
-        "signature_checks": stats.signature_checks,
-        "noise_started": stats.noise_started,
-        "rebind_candidates": stats.rebind_candidates,
-        "rebind_probes": stats.rebind_probes,
-        "rebind_commits": stats.rebind_commits,
-        "stun_requests": stats.stun_requests,
-        "stun_replies": stats.stun_replies,
-        "last_drop": stats.last_drop,
-        "drop_reasons": stats.drop_reasons,
-    })
-}
-
-fn resources_json(resources: &Resources) -> Value {
-    json!({
-        "neighbors": resources.neighbors,
-        "handshakes": resources.handshakes,
-        "sessions": resources.sessions,
-        "hop_epochs": resources.hop_epochs,
-        "paths": resources.paths,
-        "labels": resources.labels,
-        "routes": resources.routes,
-        "inbox": resources.inbox,
-        "pending": resources.pending,
-        "responses": resources.responses,
-        "candidates": resources.candidates,
-        "challenges": resources.challenges,
-        "rebind_candidates": resources.rebind_candidates,
-        "rebind_probes": resources.rebind_probes,
-        "rebind_seats": resources.rebind_seats,
-        "rebind_selected": resources.rebind_selected,
-        "rebind_tuples": resources.rebind_tuples,
-        "rebind_endpoints": resources.rebind_endpoints,
-        "stun_pending": resources.stun_pending,
-        "stun_observations": resources.stun_observations,
-        "label_limiters": resources.label_limiters,
-        "admission_source_ips": resources.source_ips,
-        "admission_prefixes": resources.prefixes,
-        "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
-    })
 }
 
 #[cfg(test)]

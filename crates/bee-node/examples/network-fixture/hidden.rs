@@ -17,6 +17,10 @@
 //! Output is one `ready` line, one `bound` line, one `observed` line, one line per phase and one
 //! final `result` line. Private keys, Hop/Session/business keys, raw payloads and ciphertext never
 //! leave the process; neither does an internal frame length.
+use super::helpers::{
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line,
+    resources_json, stats_json, unhex,
+};
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
     identity::{Identity, Trust, node_id},
@@ -27,7 +31,7 @@ use bee_wire::DataHeader;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, Write},
+    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
@@ -77,7 +81,6 @@ const STUN_SLICE_MS: u64 = 750;
 const DIRECT_WAIT_MS: u64 = 1_500;
 /// One fixed bounded reader serves every phase document; thirteen are read at most, counting the
 /// config, the seven setup phases and the six-phase remap branch.
-const MAX_INPUT: usize = 4096;
 const MAX_DOCUMENTS: usize = 13;
 const STEP_MS: u64 = 2;
 /// One fixed wall clock for all three processes: Cookie retries are bucketed by `wall / 10`, so
@@ -86,7 +89,6 @@ const STEP_MS: u64 = 2;
 const WALL: u64 = 1_800_000_000;
 const LEASE: u16 = 60;
 const TTL: u8 = 8;
-const INNER_HEADER: usize = 20;
 /// The inner payload floor: a later rebind probe must be paid for with real bytes, so every
 /// synthetic packet is already this large.
 const INNER_FLOOR: usize = 128;
@@ -595,7 +597,7 @@ fn direct_phase(
         "neighbor_epoch": measured.direct.epoch.map(|epoch| hex(&epoch)),
         "elapsed_ms": measured.direct.elapsed_ms,
         "failure": measured.direct.failure,
-        "stats": stats_json(&node.stats),
+        "stats": stats_json(&node.stats, StatsFields::RebindDetail),
     }))
     .map_err(|()| {
         Outcome::Failed(
@@ -2169,8 +2171,8 @@ impl State {
             },
             "forwarded": measured.forwarded,
             "observations": measured.observations.iter().map(Obs::json).collect::<Vec<_>>(),
-            "stats": measured.stats.as_ref().map(stats_json),
-            "resources": measured.resources.as_ref().map(resources_json),
+            "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindDetail)),
+            "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Rebind)),
             "elapsed_ms": elapsed_ms,
             "mesh_protocol_tested": measured.tested,
             "mode": "HOP_AUTH",
@@ -2587,32 +2589,6 @@ impl Lines {
     }
 }
 
-/// One newline-terminated document, bounded to `MAX_INPUT + 1` bytes before it is even allocated
-/// past that. A shorter read means EOF, and the caller reports it as an absent document.
-fn line(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let mut buffer = Vec::new();
-    loop {
-        let used = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                return Ok(buffer);
-            }
-            let room = MAX_INPUT + 1 - buffer.len();
-            let chunk = &available[..available.len().min(room)];
-            let used = chunk
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(chunk.len(), |end| end + 1);
-            buffer.extend_from_slice(&chunk[..used]);
-            used
-        };
-        reader.consume(used);
-        if buffer.last() == Some(&b'\n') || buffer.len() > MAX_INPUT {
-            return Ok(buffer);
-        }
-    }
-}
-
 fn emit(value: &Value) -> Result<(), ()> {
     let mut stdout = std::io::stdout();
     writeln!(stdout, "{value}")
@@ -2775,25 +2751,6 @@ fn transport_snapshot_json(transport: &TransportSnapshot) -> Value {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// One fixed, complete and checksummed IPv4 packet per (role, sequence), padded to the inner floor
 /// so a later rebind probe is paid for with real bytes. The receiver compares the bytes it gets
 /// against its own expected packet, so shape and payload are part of the check.
@@ -2820,80 +2777,6 @@ fn inner_packet(role: Role, seq: u8) -> Vec<u8> {
 }
 
 /// RFC 791 header checksum: the words of the finished header sum to 0xffff.
-fn checksum(header: &mut [u8; INNER_HEADER]) {
-    header[10..12].fill(0);
-    let mut sum: u32 = header
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-}
-
-fn stats_json(stats: &Stats) -> Value {
-    json!({
-        "sent_data": stats.sent_data,
-        "wire_sent_data": stats.wire_sent_data,
-        "forwarded": stats.forwarded,
-        "delivered": stats.delivered,
-        "dropped": stats.dropped,
-        "retries": stats.retries,
-        "control_errors": stats.control_errors,
-        "unverified_input_bytes": stats.unverified_input_bytes,
-        "unverified_response_bytes": stats.unverified_response_bytes,
-        "cookie_retries_sent": stats.cookie_retries_sent,
-        "cookies_validated": stats.cookies_validated,
-        "signature_checks": stats.signature_checks,
-        "noise_started": stats.noise_started,
-        "cookie_key_rotations": stats.cookie_key_rotations,
-        "rebind_candidates": stats.rebind_candidates,
-        "rebind_probes": stats.rebind_probes,
-        "rebind_probe_bytes": stats.rebind_probe_bytes,
-        "rebind_credited_bytes": stats.rebind_credited_bytes,
-        "rebind_rejected": stats.rebind_rejected,
-        "rebind_commits": stats.rebind_commits,
-        "stun_requests": stats.stun_requests,
-        "stun_replies": stats.stun_replies,
-        "stun_rejected": stats.stun_rejected,
-        "last_drop": stats.last_drop,
-        "drop_reasons": stats.drop_reasons,
-    })
-}
-
-fn resources_json(resources: &Resources) -> Value {
-    json!({
-        "neighbors": resources.neighbors,
-        "handshakes": resources.handshakes,
-        "sessions": resources.sessions,
-        "hop_epochs": resources.hop_epochs,
-        "paths": resources.paths,
-        "labels": resources.labels,
-        "routes": resources.routes,
-        "inbox": resources.inbox,
-        "pending": resources.pending,
-        "responses": resources.responses,
-        "candidates": resources.candidates,
-        "challenges": resources.challenges,
-        "rebind_candidates": resources.rebind_candidates,
-        "rebind_probes": resources.rebind_probes,
-        "rebind_seats": resources.rebind_seats,
-        "rebind_selected": resources.rebind_selected,
-        "rebind_tuples": resources.rebind_tuples,
-        "rebind_endpoints": resources.rebind_endpoints,
-        "stun_pending": resources.stun_pending,
-        "stun_observations": resources.stun_observations,
-        "label_limiters": resources.label_limiters,
-        "admission_source_ips": resources.source_ips,
-        "admission_prefixes": resources.prefixes,
-        "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,168 @@
+//! Shared codecs and report projections for the network fixture scenarios.
+use bee_node::{Resources, Stats};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Read};
+
+pub(super) const MAX_INPUT: usize = 4096;
+pub(super) const IPV4_HEADER: usize = 20;
+
+/// Read one document, including its newline if present. One extra byte lets callers distinguish
+/// oversized input from EOF at the limit, without buffering the rest of an oversized line.
+pub(super) fn line(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    reader
+        .take((MAX_INPUT + 1) as u64)
+        .read_until(b'\n', &mut buffer)?;
+    Ok(buffer)
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(super) fn unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Set the RFC 791 checksum on the fixtures' fixed-width IPv4 headers.
+pub(super) fn checksum(header: &mut [u8; IPV4_HEADER]) {
+    header[10..12].fill(0);
+    let mut sum: u32 = header
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
+/// The scenario reports intentionally expose different subsets of the node's counters.
+#[derive(Clone, Copy)]
+pub(super) enum StatsFields {
+    RebindSummary,
+    RebindDetail,
+    StunRejections,
+}
+
+pub(super) fn stats_json(stats: &Stats, fields: StatsFields) -> Value {
+    let mut report = json!({
+        "sent_data": stats.sent_data,
+        "wire_sent_data": stats.wire_sent_data,
+        "forwarded": stats.forwarded,
+        "delivered": stats.delivered,
+        "dropped": stats.dropped,
+        "retries": stats.retries,
+        "control_errors": stats.control_errors,
+        "unverified_input_bytes": stats.unverified_input_bytes,
+        "unverified_response_bytes": stats.unverified_response_bytes,
+        "cookie_retries_sent": stats.cookie_retries_sent,
+        "cookies_validated": stats.cookies_validated,
+        "signature_checks": stats.signature_checks,
+        "noise_started": stats.noise_started,
+    });
+    if matches!(fields, StatsFields::RebindDetail) {
+        report["cookie_key_rotations"] = json!(stats.cookie_key_rotations);
+    }
+    if matches!(
+        fields,
+        StatsFields::RebindSummary | StatsFields::RebindDetail
+    ) {
+        report["rebind_candidates"] = json!(stats.rebind_candidates);
+        report["rebind_probes"] = json!(stats.rebind_probes);
+        if matches!(fields, StatsFields::RebindDetail) {
+            report["rebind_probe_bytes"] = json!(stats.rebind_probe_bytes);
+            report["rebind_credited_bytes"] = json!(stats.rebind_credited_bytes);
+            report["rebind_rejected"] = json!(stats.rebind_rejected);
+        }
+        report["rebind_commits"] = json!(stats.rebind_commits);
+    }
+    report["stun_requests"] = json!(stats.stun_requests);
+    report["stun_replies"] = json!(stats.stun_replies);
+    if matches!(
+        fields,
+        StatsFields::RebindDetail | StatsFields::StunRejections
+    ) {
+        report["stun_rejected"] = json!(stats.stun_rejected);
+    }
+    report["last_drop"] = json!(stats.last_drop);
+    report["drop_reasons"] = json!(stats.drop_reasons);
+    report
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ResourceFields {
+    Base,
+    Rebind,
+}
+
+pub(super) fn resources_json(resources: &Resources, fields: ResourceFields) -> Value {
+    let mut report = json!({
+        "neighbors": resources.neighbors,
+        "handshakes": resources.handshakes,
+        "sessions": resources.sessions,
+        "hop_epochs": resources.hop_epochs,
+        "paths": resources.paths,
+        "labels": resources.labels,
+        "routes": resources.routes,
+        "inbox": resources.inbox,
+        "pending": resources.pending,
+        "responses": resources.responses,
+        "candidates": resources.candidates,
+        "challenges": resources.challenges,
+    });
+    if matches!(fields, ResourceFields::Rebind) {
+        report["rebind_candidates"] = json!(resources.rebind_candidates);
+        report["rebind_probes"] = json!(resources.rebind_probes);
+        report["rebind_seats"] = json!(resources.rebind_seats);
+        report["rebind_selected"] = json!(resources.rebind_selected);
+        report["rebind_tuples"] = json!(resources.rebind_tuples);
+        report["rebind_endpoints"] = json!(resources.rebind_endpoints);
+    }
+    report["stun_pending"] = json!(resources.stun_pending);
+    report["stun_observations"] = json!(resources.stun_observations);
+    report["label_limiters"] = json!(resources.label_limiters);
+    report["admission_source_ips"] = json!(resources.source_ips);
+    report["admission_prefixes"] = json!(resources.prefixes);
+    report["retained_packet_bytes"] = json!(resources.retained_packet_bytes);
+    report["memory_bound"] = json!(resources.memory_bound);
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_keeps_the_next_document_and_accepts_eof_without_a_newline() {
+        let mut input = &b"first\r\nsecond"[..];
+        assert_eq!(line(&mut input).unwrap(), b"first\r\n");
+        assert_eq!(line(&mut input).unwrap(), b"second");
+        assert!(line(&mut input).unwrap().is_empty());
+    }
+
+    #[test]
+    fn line_bounds_input_and_counts_newline_toward_the_limit() {
+        let mut at_limit = vec![b'x'; MAX_INPUT];
+        at_limit[MAX_INPUT - 1] = b'\n';
+        assert_eq!(line(&mut &at_limit[..]).unwrap(), at_limit);
+
+        let oversized = vec![b'x'; MAX_INPUT + 2];
+        let mut input = &oversized[..];
+        assert_eq!(line(&mut input).unwrap().len(), MAX_INPUT + 1);
+        assert_eq!(input, b"x");
+    }
+}

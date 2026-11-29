@@ -11,6 +11,10 @@
 //! the process; no internal frame length is reported. The only RTT-like number is a local `Instant`
 //! measurement of a real end-to-end application request and its echo, which includes both
 //! endpoints' scheduling and is not an underlay latency.
+use super::helpers::{
+    IPV4_HEADER, MAX_INPUT, ResourceFields, StatsFields, checksum, hex, line, resources_json,
+    stats_json, unhex,
+};
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
     identity::{Identity, Trust, node_id},
@@ -22,7 +26,7 @@ use bee_wire::DataHeader;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    io::{BufRead, Write},
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
@@ -35,7 +39,6 @@ const DEADLINE_MS: u64 = 20_000;
 /// Bound on waiting for the controlled config, so the protocol keeps most of the deadline.
 const CONFIG_WAIT_MS: u64 = 5_000;
 const STEP_MS: u64 = 2;
-const MAX_INPUT: usize = 4096;
 /// The bounded stdin reader serves at most this many documents (this role is sent six).
 const MAX_DOCUMENTS: usize = 8;
 /// One fixed wall clock for the cell: Cookie retries are bucketed by `wall / 10`, so independently
@@ -54,7 +57,6 @@ const REQUESTS: u8 = 2 * KNOWN_PER_FAMILY + SELECTED;
 /// The one public `/24` of the controlled upstream, holding both NAT addresses and the STUN
 /// servers. A peer hint must be private, inside it and carry a real port.
 const PUBLIC_PREFIX: [u8; 3] = [192, 168, 170];
-const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
 
 pub struct Probe {
@@ -1438,8 +1440,8 @@ impl State {
             "flow_sticky_count": measured.flow_sticky,
             "flow_move_count": measured.flow_moves,
             "inner_family_mismatch_count": measured.inner_mismatch,
-            "stats": measured.stats.as_ref().map(stats_json),
-            "resources": measured.resources.as_ref().map(resources_json),
+            "stats": measured.stats.as_ref().map(|stats| stats_json(stats, StatsFields::RebindSummary)),
+            "resources": measured.resources.as_ref().map(|resources| resources_json(resources, ResourceFields::Base)),
             "elapsed_ms": elapsed_ms,
             "mode": "HOP_AUTH",
             "mesh_protocol_tested": measured.tested,
@@ -1627,32 +1629,6 @@ impl Lines {
     }
 }
 
-/// One newline-terminated document, bounded to `MAX_INPUT + 1` bytes before it is allocated past
-/// that. A shorter read means EOF, which the caller reports as an absent document.
-fn line(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let mut buffer = Vec::new();
-    loop {
-        let used = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                return Ok(buffer);
-            }
-            let room = MAX_INPUT + 1 - buffer.len();
-            let chunk = &available[..available.len().min(room)];
-            let used = chunk
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(chunk.len(), |end| end + 1);
-            buffer.extend_from_slice(&chunk[..used]);
-            used
-        };
-        reader.consume(used);
-        if buffer.last() == Some(&b'\n') || buffer.len() > MAX_INPUT {
-            return Ok(buffer);
-        }
-    }
-}
-
 fn emit(value: &Value) -> Result<(), ()> {
     let mut stdout = std::io::stdout();
     writeln!(stdout, "{value}")
@@ -1686,25 +1662,6 @@ fn wait(
 
 fn now_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 fn transport_json(transport: &ReadyTransport) -> Value {
@@ -1795,20 +1752,6 @@ fn inner_packet(role: Role, seq: u8, ipv6: bool) -> Vec<u8> {
 }
 
 /// RFC 791 header checksum: the words of the finished header sum to 0xffff.
-fn checksum(header: &mut [u8; IPV4_HEADER]) {
-    header[10..12].fill(0);
-    let mut sum: u32 = header
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-}
-
 /// The inner version, the sender role and the inner sequence of a synthetic packet.
 fn parse_inner(packet: &[u8]) -> Option<(bool, Role, u8)> {
     let version = packet.first()? >> 4;
@@ -1854,55 +1797,6 @@ struct View {
     socket: usize,
     kind: TransportKind,
     expires_at: u64,
-}
-
-fn stats_json(stats: &Stats) -> Value {
-    json!({
-        "sent_data": stats.sent_data,
-        "wire_sent_data": stats.wire_sent_data,
-        "forwarded": stats.forwarded,
-        "delivered": stats.delivered,
-        "dropped": stats.dropped,
-        "retries": stats.retries,
-        "control_errors": stats.control_errors,
-        "unverified_input_bytes": stats.unverified_input_bytes,
-        "unverified_response_bytes": stats.unverified_response_bytes,
-        "cookie_retries_sent": stats.cookie_retries_sent,
-        "cookies_validated": stats.cookies_validated,
-        "signature_checks": stats.signature_checks,
-        "noise_started": stats.noise_started,
-        "rebind_candidates": stats.rebind_candidates,
-        "rebind_probes": stats.rebind_probes,
-        "rebind_commits": stats.rebind_commits,
-        "stun_requests": stats.stun_requests,
-        "stun_replies": stats.stun_replies,
-        "last_drop": stats.last_drop,
-        "drop_reasons": stats.drop_reasons,
-    })
-}
-
-fn resources_json(resources: &Resources) -> Value {
-    json!({
-        "neighbors": resources.neighbors,
-        "handshakes": resources.handshakes,
-        "sessions": resources.sessions,
-        "hop_epochs": resources.hop_epochs,
-        "paths": resources.paths,
-        "labels": resources.labels,
-        "routes": resources.routes,
-        "inbox": resources.inbox,
-        "pending": resources.pending,
-        "responses": resources.responses,
-        "candidates": resources.candidates,
-        "challenges": resources.challenges,
-        "stun_pending": resources.stun_pending,
-        "stun_observations": resources.stun_observations,
-        "label_limiters": resources.label_limiters,
-        "admission_source_ips": resources.source_ips,
-        "admission_prefixes": resources.prefixes,
-        "retained_packet_bytes": resources.retained_packet_bytes,
-        "memory_bound": resources.memory_bound,
-    })
 }
 
 #[cfg(test)]
