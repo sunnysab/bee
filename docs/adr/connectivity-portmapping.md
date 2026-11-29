@@ -48,7 +48,7 @@
 - `Node::poll` 每 tick 只重读本地权限、原始 tuple 与观测期限，不等待网络、不做映射 IO、不做内核查询与 join。
 - 只传小体积纯数据（地址、协议、租约、错误枚举、来源）；不持有 `&mut Node`、`Secret`、`Identity`。
 - worker 故障不向 `poll` 返回错误、不阻塞收发；宿主代次与预算检查在 Node 侧完成。
-- socket、FD、线程、通道长度、丢弃计数全为定值，不占业务 DATA 的 `Bucket`（`NODE_IO_BUDGET_BYTES`/`PEER_IO_BUDGET_BYTES` 不变）。
+- socket、FD、线程、通道长度、丢弃计数全为定值，不经过普通业务 DATA 的路径；现行成员 DATA 不使用通用 Node／Peer 字节桶。
 - 可观测但脱敏：复用 `apps/mesh-lab/src/telemetry.rs` 的固定标签枚举（协议 pcp/nat-pmp/upnp，结果 ok/unsupported/refused/timeout/renew_failed）；不导出完整公网 IP、网关凭据或任何 secret。
 
 ## 6 关闭与清理

@@ -52,7 +52,7 @@ Node 只读 `Arc<State>` 与可用性标记在磁盘 worker 成功后整体发�
 
 托管模式与访客授权可共存：首次启用须先托管模式后访客授权（见[成员历史管理模式](member-management-history.md)），每次视图发布重新绑定既有授权平面，旧写/接收逐资源检查管理权限，Guest context 同时检查共享 ready/version，旧授权只能进一步拒绝。Guest 实际地址映射按 [Guest 地址粒度](guest-addressing.md) 实现。
 
-IPAM 本地镜像是 Realm 绑定的：124B 上下文前缀及两个固定 1MiB 槽，父对两槽逐个解码验签并比较 generation/attempt/终态水位。Config 和 IPAM 共用容量 1 后台 worker；候选先落盘后发布，任一 I/O 失败关闭允许视图。同步 ACK 只说明 COMMITTED head 及 ACL 物化，不代表外部内核已完成；member 运行时显式 `require_address_routes`，只有 owned adapter 执行成功且版本相符才 `confirm_address_routes` 并报告 business_materialized。
+IPAM 本地镜像是 Realm 绑定的：124B 上下文前缀及两个固定 1MiB 槽，父对两槽逐个解码验签并比较 generation/attempt/终态水位。Config 和 IPAM 共用容量 1 后台 worker；候选先落盘后发布；治理存储能确认未写入时保留旧已提交视图供重试，部分写入、同步失败或跨文件提交结果不明时闭锁。同步 ACK 只说明 COMMITTED head 及 ACL 物化，不代表外部内核已完成；member 运行时显式 `require_address_routes`，只有 owned adapter 执行成功且版本相符才 `confirm_address_routes` 并报告 business_materialized。
 
 ### 宿主恢复错误边界
 

@@ -26,7 +26,7 @@
 
 | 文件 | 结构与已知上限 | 常见错误 |
 |---|---|---|
-| 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `MANAGEMENT_STATE_CORRUPT`、`MANAGEMENT_STATE_CONTEXT`、`MANAGEMENT_STATE_GENERATION_EXHAUSTED` |
+| 治理状态（配置中的 `management.state_file`） | 双槽，每槽 8 MiB；单槽镜像上限 8,388,564 字节；文件固定 16,777,324 字节 | `MANAGEMENT_STATE_RECOVERY_REQUIRED`、`MANAGEMENT_STATE_CORRUPT`、`MANAGEMENT_STATE_CONTEXT`、`MANAGEMENT_STATE_GENERATION_EXHAUSTED` |
 | 地址状态（`management.state_file` 后追加 `.ipam`） | 独立双槽，每槽 1 MiB；与治理状态及 realm 配套 | `IPAM_CORRUPT`、`IPAM_CONTEXT`、`IPAM_STATE_REQUIRED` |
 | 服务事实存储（`state_dir/service` 下的 `m6.state`） | 每槽 4096 行，单行记录 176–800 字节；授权公钥集合 1–4 个 | `SERVICE_STATE_REQUIRED`、`SERVICE_STATE_PAIR_MISMATCH`、`SERVICE_STATE_CORRUPT`、`SERVICE_STATE_FULL`、`SERVICE_STATE_FACT_DROPPED` |
 | 序号日志 `member.sequence` 及 `state_dir/service/m6.sequence` | 新成员为 MSQ2、固定 166 字节，保留不可降级的 managed 位；旧成员与 Guest／服务为 MSQ1、固定 164 字节；分别预留成员 CONTROL 和事实序号，单次预留 1–65,536 个；预留区间均不回退 | `SEQUENCE_JOURNAL_REQUIRED`（受管成员与 `initialize=false` 恢复入口）、`SEQUENCE_JOURNAL_CORRUPT`、`SEQUENCE_EXHAUSTED` |
@@ -34,6 +34,7 @@
 | 模式绑定 `member.sequence.m8-mode` | 记录治理公钥、epoch、realm 与 `state_file` 的绝对路径 | `MANAGEMENT_BINDING_REQUIRED`、`MANAGEMENT_BINDING_INVALID`、`MANAGEMENT_BINDING_CONFLICT` |
 
 - 表中治理状态、服务事实、序号日志和授权 floor 采用双槽，新槽的 generation 为旧槽加 1；打开时两槽都完整解码，任一槽损坏、长度不符、末尾多余字节或跨槽回滚都拒绝，不会退回旧槽。`member.sequence.m8-mode` 是单份不可变绑定，不是双槽存储。
+- 治理和 Guest 额度存储区分写入前失败、写入后结果不明以及 generation 耗尽。写入前失败可重试且不改变已提交状态；部分写入或同步失败要求关闭后独占重开，验证两槽和世代关系并同步后才恢复。只剩一个有效槽不能证明最近撤销或额度预留仍然有效，不得回退。Guest `M6B2` 账本与服务状态一起备份，不能靠新建账本补回已经保留或耗尽的额度。
 - 备份必须整套、在停止写入之后进行：先停进程，再复制 `state_dir`、`management.state_file` **及其追加 `.ipam` 的地址状态文件**，并记录每个文件的 SHA-256。不能假定治理状态文件一定位于 `state_dir` 内；管理状态和地址状态缺一不可。不要只取单个文件，也不要从不同时刻的备份里各取一半。混用可能触发 `*_CONTEXT` 或配对错误，但同一身份下跨时刻的文件组合**不保证被拒绝**：文件之间没有共同快照代号，成功加载不能证明一致或新鲜。
 - 上表不涵盖配置另外指向的身份、票据与治理凭据。恢复必须仍能提供与状态一致的原身份和经核对的授权；凭据备份需要另行明确授权与访问保护，不能因为复制了 `state_dir` 就假定身份也已备份，更不能为核验而输出秘密内容。
 - 不承诺在线、无停机备份：双槽存储在进程存活期间持有独占锁（`MANAGEMENT_STATE_LOCKED`、`SERVICE_STATE_LOCKED`、`AUTHORIZATION_STORE_LOCKED`、`SEQUENCE_JOURNAL_LOCKED`），运行中复制可能得到跨代字节。不可变的模式绑定没有这种常驻独占锁，也应作为整套状态保留。
@@ -51,10 +52,10 @@
 
 ### 4.1 首启失败后重建状态目录
 
-首次启动靠 `state/` 里的 `service/.first-start` 标记区分初始化与恢复，标记用 `create_new` 建立。如果 `/var/lib/bee/state` 整个目录被删除，父目录不存在，标记建不出来，服务入口返回 `HOST_SERVICE_RESTORE_REQUIRED`，也不会替操作方创建该目录。恢复方式是保留或重建 `state` 目录本身（`bee:bee 0700`）后再启动：
+首次启动靠 `state/` 里的 `service/.first-start` 标记区分初始化与恢复，标记用 `create_new` 建立。如果 `/var/lib/bee/state` 整个目录被删除，父目录不存在，标记建不出来，服务入口返回 `HOST_SERVICE_RESTORE_REQUIRED`，也不会替操作方创建该目录。恢复方式是保留或重建 `state` 目录本身（`bee` 及其主组，权限 0700）后再启动：
 
 ```bash
-sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
 
@@ -66,7 +67,7 @@ sudo systemctl start bee.service
 sudo systemctl stop bee.service bee-host.socket
 pgrep -a -f '/usr/local/libexec/bee/mesh-lab' || true
 sudo rm -rf /var/lib/bee/state
-sudo install -d -o bee -g bee -m 0700 /var/lib/bee/state
+sudo install -d -o bee -g "$(id -g bee)" -m 0700 /var/lib/bee/state
 sudo systemctl start bee.service
 ```
 
