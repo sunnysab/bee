@@ -7,6 +7,12 @@ edition = "2024"
 [package.metadata]
 cargo-fuzz = true
 
+# A standalone workspace: `fuzz` is not a member of the crates/ workspace, and `cargo` reads
+# this key before any target, so it stays at the top instead of between [[bin]] tables.
+[workspace]
+members = ["."]
+resolver = "3"
+
 [dependencies]
 libfuzzer-sys = "0.4.13"
 bee-wire = { path = "../crates/bee-wire" }
@@ -65,10 +71,6 @@ path = "fuzz_targets/hop.rs"
 test = false
 doc = false
 bench = false
-
-[workspace]
-members = ["."]
-resolver = "3"
 
 [[bin]]
 name = "fragment"
