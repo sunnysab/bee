@@ -1197,8 +1197,8 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
         Apply::Duplicate
     );
 
-    // A higher sequence revives the positive key, and revoking it is now denied for this
-    // object only: the floor, every retained fact and the tombstone table stay usable.
+    // A higher sequence revives the positive key, and revoking it hits tombstone capacity
+    // yet fails closed for this target without touching unrelated entries or the tombstone table.
     let r = instance(&lab.a, service, [1; 16], &definition, 8080, 3000, WALL + 30);
     let id = r.id().unwrap();
     assert_eq!(
@@ -1215,23 +1215,24 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
             .unwrap(),
         Apply::CapacityDenied
     );
-    assert!(!registry.is_revoked(5, &id));
+    assert!(registry.is_revoked(5, &id));
     assert!(!registry.unavailable());
-    assert_eq!(
-        registry.candidates(&service, &lab.members, WALL, 0).len(),
-        1
+    assert!(
+        registry
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
     );
 
-    // The scoped denial and all retained state survive restore unchanged.
+    // The fail-closed denial and all retained state survive restore without resurrecting `id`.
     let snapshot = registry.snapshot();
     assert!(!snapshot.unavailable);
     let mut restored = Registry::restore(NET, &lab.members, snapshot, WALL, 0).unwrap();
     assert!(!restored.unavailable());
     assert_eq!(restored.tombstone_count(), MAX_TOMBSTONES);
-    assert!(!restored.is_revoked(5, &id));
-    assert_eq!(
-        restored.candidates(&service, &lab.members, WALL, 0).len(),
-        1
+    assert!(
+        restored
+            .candidates(&service, &lab.members, WALL, 0)
+            .is_empty()
     );
 }
 
@@ -1665,5 +1666,108 @@ fn endpoint_binding_capacity_rejects_the_excess_instance_and_prunes_on_expiry() 
     assert_invalid(
         Registry::restore(NET, &lab.members, corrupt, WALL, 0),
         "REGISTRY_RESTORE_CAPACITY",
+    );
+}
+
+#[test]
+fn saturated_tombstones_still_fail_closed_for_revoked_live_target() {
+    let lab = lab();
+    let mut registry = Registry::new(NET).unwrap();
+    let ns_a = [1u8; 16];
+    let ns_b = [2u8; 16];
+    let ns_fill = [3u8; 16];
+    let def_a = make_definition(
+        &lab.owner,
+        ns_a,
+        9001,
+        &[delegate(&lab.a, 8001)],
+        1,
+        WALL + 60,
+    );
+    let def_b = make_definition(
+        &lab.owner,
+        ns_b,
+        9002,
+        &[delegate(&lab.b, 8002)],
+        2,
+        WALL + 60,
+    );
+    let def_fill = make_definition(
+        &lab.owner,
+        ns_fill,
+        9003,
+        &[delegate(&lab.c, 8003)],
+        3,
+        WALL + 60,
+    );
+    let service_a = service_id(NET, &lab.owner.public(), &ns_a);
+    let service_b = service_id(NET, &lab.owner.public(), &ns_b);
+    let fill_service = service_id(NET, &lab.owner.public(), &ns_fill);
+    for rec in [&def_a, &def_b, &def_fill] {
+        assert_eq!(
+            registry.accept(rec.clone(), &lab.members, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+    }
+
+    let inst_a = instance(&lab.a, service_a, [1; 16], &def_a, 8001, 1, WALL + 30);
+    let inst_a_id = inst_a.id().unwrap();
+    let inst_b = instance(&lab.b, service_b, [2; 16], &def_b, 8002, 1, WALL + 30);
+    assert_eq!(
+        registry.accept(inst_a, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        registry.accept(inst_b, &lab.members, WALL, 0).unwrap(),
+        Apply::Inserted
+    );
+    assert_eq!(
+        registry.candidates(&service_a, &lab.members, WALL, 0).len(),
+        1
+    );
+    assert_eq!(
+        registry.candidates(&service_b, &lab.members, WALL, 0).len(),
+        1
+    );
+
+    // Fill all MAX_TOMBSTONES slots across one instance key by advancing sequence cleanly.
+    for idx in 0..MAX_TOMBSTONES {
+        let rec = instance(
+            &lab.c,
+            fill_service,
+            [9; 16],
+            &def_fill,
+            8003,
+            1 + idx as u64,
+            WALL + 30,
+        );
+        let target_id = rec.id().unwrap();
+        assert_eq!(
+            registry.accept(rec, &lab.members, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        let rev = revocation(&lab.c, 5, target_id, 1 + idx as u64);
+        assert_eq!(
+            registry.accept(rev, &lab.members, WALL, 0).unwrap(),
+            Apply::Revocation
+        );
+    }
+
+    // Valid revocation for live instance A hits tombstone capacity yet fails closed for target A
+    // without disturbing unrelated service B.
+    let revoke_a = revocation(&lab.a, 5, inst_a_id, 9_999);
+    assert_eq!(
+        registry.accept(revoke_a, &lab.members, WALL, 0).unwrap(),
+        Apply::CapacityDenied
+    );
+    assert!(registry.is_revoked(5, &inst_a_id));
+    assert!(
+        registry
+            .candidates(&service_a, &lab.members, WALL, 0)
+            .is_empty()
+    );
+    assert_eq!(
+        registry.candidates(&service_b, &lab.members, WALL, 0).len(),
+        1
     );
 }

@@ -183,6 +183,8 @@ pub enum Decision {
 pub struct State {
     network: NetworkId,
     entries: BTreeMap<Id, Entry>,
+    /// Keys that received a valid negative event while at capacity stay fail-closed.
+    denied_keys: BTreeSet<Key>,
     clock: u64,
     wall: u64,
     unavailable: bool,
@@ -195,6 +197,7 @@ impl State {
         Ok(Self {
             network,
             entries: BTreeMap::new(),
+            denied_keys: BTreeSet::new(),
             clock: 0,
             wall: 0,
             unavailable: false,
@@ -219,7 +222,13 @@ impl State {
     }
 
     pub fn snapshot(&self) -> Vec<Snapshot> {
-        self.entries.values().map(|e| e.fact.clone()).collect()
+        self.entries
+            .values()
+            .filter(|e| {
+                !(e.event.effect == Effect::Allow && self.denied_keys.contains(&e.event.key))
+            })
+            .map(|e| e.fact.clone())
+            .collect()
     }
     fn parse(&self, r: &Record) -> Result<Event> {
         if r.claims.kind != Kind::Policy {
@@ -350,6 +359,15 @@ impl State {
         // Restore reproduces an already accepted snapshot, so it is bounded by the
         // total budgets but not by the slices reserved for new negative events.
         if !self.fits(event.key, event.effect, restoring) {
+            if !restoring
+                && event.effect != Effect::Allow
+                && self
+                    .entries
+                    .values()
+                    .any(|entry| entry.event.key == event.key)
+            {
+                self.denied_keys.insert(event.key);
+            }
             return Ok(Apply::CapacityDenied);
         }
         let conflict = self.entries.values().any(|e| {
@@ -484,7 +502,7 @@ impl State {
         if self.unavailable {
             return Decision::Unavailable;
         }
-        if key.validate().is_err() {
+        if key.validate().is_err() || self.denied_keys.contains(&key) {
             return Decision::Denied;
         }
 
@@ -1291,5 +1309,94 @@ mod tests {
             );
             assert_eq!(restored.decision(other, &m, WALL, 0), Decision::Conflict);
         }
+    }
+
+    #[test]
+    fn saturated_negative_event_still_fails_closed_for_existing_allow() {
+        let (_, a, m) = lab();
+        let mut s = State::new(NET).unwrap();
+        let mut head = event(&a[0], 1, Effect::Allow, vec![]);
+        assert_eq!(
+            s.accept(head.clone(), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        let mut unrelated_body = Event::decode_body(&head.body).unwrap();
+        unrelated_body.key.resource = [9; 16];
+        let unrelated_key = unrelated_body.key;
+        let unrelated = Record::signed(
+            &a[0],
+            super::super::Claims {
+                kind: Kind::Policy,
+                network: NET,
+                issuer_revision: 1,
+                sequence: 1,
+                issued: WALL,
+                not_before: WALL,
+                expires: WALL + 60,
+            },
+            unrelated_body.encode_body().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            s.accept(unrelated.clone(), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+
+        // Fill remaining per-key slots including KEY_NEGATIVE_RESERVE.
+        for seq in 2..=(MAX_KEY_EVENTS as u64 - 1) {
+            let effect = if seq <= (MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE) as u64 {
+                Effect::Allow
+            } else {
+                Effect::Deny
+            };
+            head = event(&a[0], seq, effect, vec![head.id().unwrap()]);
+            let _ = s.accept(head.clone(), &m, WALL, 0).unwrap();
+        }
+        // Reset an explicit Allow head on key() cleanly via another saturated key:
+        let mut saturated_allow = State::new(NET).unwrap();
+        let allow = event(&a[0], 1, Effect::Allow, vec![]);
+        assert_eq!(
+            saturated_allow.accept(allow.clone(), &m, WALL, 0).unwrap(),
+            Apply::Inserted
+        );
+        assert_eq!(
+            saturated_allow
+                .accept(unrelated.clone(), &m, WALL, 0)
+                .unwrap(),
+            Apply::Inserted
+        );
+        // Saturate key()'s per-key budget with denials against an independent sequence branch
+        // while keeping `allow` alive as a concurrent Allow, then saturate past MAX_KEY_EVENTS.
+        let mut seq = 1u64;
+        while saturated_allow
+            .accept(event(&a[1], seq, Effect::Allow, vec![]), &m, WALL, 0)
+            .unwrap()
+            != Apply::CapacityDenied
+        {
+            seq += 1;
+        }
+        // Still Allow on key() before negative slots saturate.
+        for n in 0..KEY_NEGATIVE_RESERVE {
+            let deny = event(&a[1], seq + 1 + n as u64, Effect::Deny, vec![]);
+            assert_ne!(
+                saturated_allow.accept(deny, &m, WALL, 0).unwrap(),
+                Apply::CapacityDenied
+            );
+        }
+        // Now even KEY_NEGATIVE_RESERVE is full: verify a valid Deny for an Allow key hits
+        // CapacityDenied yet fails closed for that key without disturbing unrelated keys.
+        let overflow_deny = event(&a[0], 9999, Effect::Deny, vec![allow.id().unwrap()]);
+        assert_eq!(
+            saturated_allow.accept(overflow_deny, &m, WALL, 0).unwrap(),
+            Apply::CapacityDenied
+        );
+        assert_eq!(
+            saturated_allow.decision(key(), &m, WALL, 0),
+            Decision::Denied
+        );
+        assert_eq!(
+            saturated_allow.decision(unrelated_key, &m, WALL, 0),
+            Decision::Allow(unrelated.id().unwrap())
+        );
     }
 }

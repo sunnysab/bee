@@ -393,6 +393,8 @@ pub struct Registry {
     definitions: BTreeMap<[u8; 16], Slot<Definition>>,
     instances: BTreeMap<InstanceKey, Slot<Instance>>,
     revoked: BTreeMap<TombstoneKey, Tombstone>,
+    /// Scoped fail-closed denials for known targets when `revoked` reaches `MAX_TOMBSTONES`.
+    denied_targets: BTreeSet<TombstoneKey>,
     bindings: BTreeMap<BindingKey, EndpointBinding>,
 }
 
@@ -408,6 +410,7 @@ impl Registry {
             definitions: BTreeMap::new(),
             instances: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            denied_targets: BTreeSet::new(),
             bindings: BTreeMap::new(),
         })
     }
@@ -479,7 +482,8 @@ impl Registry {
     }
 
     pub fn is_revoked(&self, target_kind: u8, target: &[u8; 32]) -> bool {
-        self.revoked.contains_key(&(target_kind, *target))
+        let key = (target_kind, *target);
+        self.revoked.contains_key(&key) || self.denied_targets.contains(&key)
     }
 
     /// Advances the monotonic floor, records observed expiry, and explicitly prunes
@@ -726,12 +730,13 @@ impl Registry {
         }
 
         let key = (revocation.target_kind, target);
-        if self.revoked.contains_key(&key) {
+        if self.is_revoked(revocation.target_kind, &target) {
             return Ok(Apply::Duplicate);
         }
         if self.revoked.len() >= MAX_TOMBSTONES {
-            // Scoped denial: this negative fact is not retained, so it cannot be claimed,
-            // but every existing fact, floor and tombstone stays usable.
+            // Scoped denial: the verified revocation cannot occupy a global tombstone slot,
+            // so fail closed for this existing target while leaving unrelated entries untouched.
+            self.denied_targets.insert(key);
             return Ok(Apply::CapacityDenied);
         }
         self.revoked.insert(key, Tombstone { record, ticket });
@@ -930,6 +935,9 @@ impl Registry {
         };
         for slot in self.definitions.values() {
             for fact in &slot.facts {
+                if self.denied_targets.contains(&(6, fact.id)) {
+                    continue;
+                }
                 snapshot.definitions.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -939,6 +947,9 @@ impl Registry {
         }
         for slot in self.instances.values() {
             for fact in &slot.facts {
+                if self.denied_targets.contains(&(5, fact.id)) {
+                    continue;
+                }
                 snapshot.instances.push(Fact {
                     record: fact.record.clone(),
                     ticket: fact.ticket.clone(),
@@ -953,7 +964,9 @@ impl Registry {
             .collect();
         for witness in self.bindings.values() {
             // Only live witnesses are retained, so a witness-only row is never expired.
-            if !current.contains(&witness.fact.id) {
+            if !current.contains(&witness.fact.id)
+                && !self.denied_targets.contains(&(5, witness.fact.id))
+            {
                 snapshot.instances.push(Fact {
                     record: witness.fact.record.clone(),
                     ticket: witness.fact.ticket.clone(),
