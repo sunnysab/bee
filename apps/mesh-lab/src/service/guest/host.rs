@@ -122,6 +122,7 @@ pub(crate) struct Host {
     address: SocketAddr,
     clients: Vec<Client>,
     budget: Ledger,
+    reclaimed_generation: Option<u64>,
     backpressure_drops: u64,
     rates: BTreeMap<Key, Rate>,
     received: VecDeque<(Key, Vec<u8>)>,
@@ -288,6 +289,7 @@ impl Host {
             address,
             clients: Vec::new(),
             budget,
+            reclaimed_generation: None,
             backpressure_drops: 0,
             rates: BTreeMap::new(),
             received: VecDeque::new(),
@@ -538,6 +540,20 @@ impl Host {
         active.drain(node, &mut client.io, wall, now)
     }
 
+    fn reclaim_retired(&mut self, node: &Node) -> Result<()> {
+        let Some(plane) = &node.service_plane else {
+            return Ok(());
+        };
+        let generation = plane.store.generation()?;
+        if self.reclaimed_generation != Some(generation) {
+            let retired = plane.guests.retired_grants();
+            self.budget.reclaim(&retired)?;
+            self.rates.retain(|(grant, _), _| !retired.contains(grant));
+            self.reclaimed_generation = Some(generation);
+        }
+        Ok(())
+    }
+
     fn check(&mut self, node: &Node) -> Result<()> {
         #[cfg(target_os = "linux")]
         match self.listener.as_mut() {
@@ -661,9 +677,9 @@ impl Host {
         if self.closed {
             return Err(Error::Invalid("GUEST_HOST_CLOSED"));
         }
-        if !self.budget.healthy() {
+        if let Err(error) = self.budget.ensure_healthy() {
             self.close(node, wall, now);
-            return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
+            return Err(error);
         }
         if let Err(error) = self.check(node) {
             self.close(node, wall, now);
@@ -672,6 +688,7 @@ impl Host {
         if self.pause_pending(node) {
             return Ok(());
         }
+        self.reclaim_retired(node)?;
         self.accept_clients(node, wall, now, Self::accept)?;
         self.poll_clients(node, wall, now, Self::poll_client)
     }
@@ -758,9 +775,9 @@ impl Host {
                     self.retire(&mut client, node, wall, now);
                 }
             }
-            if !self.budget.healthy() {
+            if let Err(error) = self.budget.ensure_healthy() {
                 self.close(node, wall, now);
-                return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
+                return Err(error);
             }
             // An earlier client can start a commit in this very batch.
             if self.pause_pending(node) {
@@ -777,7 +794,7 @@ impl Host {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        if self.closed || !self.budget.healthy() {
+        if self.closed || self.budget.ensure_healthy().is_err() {
             self.close(node, wall, now);
             return Err(Error::Invalid("GUEST_HOST_UNAVAILABLE"));
         }
@@ -838,9 +855,9 @@ impl Host {
                 Ok(())
             }
         };
-        if !self.budget.healthy() {
+        if let Err(error) = self.budget.ensure_healthy() {
             self.close(node, wall, now);
-            return Err(Error::Invalid("GUEST_BUDGET_POISONED"));
+            return Err(error);
         }
         result
     }

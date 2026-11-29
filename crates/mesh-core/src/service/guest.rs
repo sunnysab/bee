@@ -13,7 +13,7 @@ use crate::{
     membership::{Members, Ticket},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -95,6 +95,44 @@ impl State {
     pub fn snapshot(&self) -> Vec<Snapshot> {
         self.facts.values().map(|e| e.fact.clone()).collect()
     }
+    /// Grants whose persisted expiry or revoke rows are irreversible. Admission denials that
+    /// depend on current policy, membership or Consent are deliberately not retirement proofs.
+    pub fn retired_grants(&self) -> BTreeSet<Id> {
+        let mut revoked_grants = BTreeSet::new();
+        let mut revoked_guests = BTreeSet::new();
+        for e in self
+            .facts
+            .values()
+            .filter(|e| e.fact.record.claims.kind == Kind::Revocation)
+        {
+            if let Ok(revoke) = Revocation::decode_body(&e.fact.record.body) {
+                match revoke.target_kind {
+                    1 => {
+                        revoked_grants.insert(revoke.target);
+                    }
+                    2 => {
+                        revoked_guests.insert(revoke.target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (id, e) in self
+            .facts
+            .iter()
+            .filter(|(_, e)| e.fact.record.claims.kind == Kind::GuestGrant)
+        {
+            if e.fact.expired
+                || (!revoked_guests.is_empty()
+                    && Grant::decode_body(&e.fact.record.body, self.network)
+                        .is_ok_and(|g| revoked_guests.contains(&g.guest_id)))
+            {
+                revoked_grants.insert(*id);
+            }
+        }
+        revoked_grants
+    }
+
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }

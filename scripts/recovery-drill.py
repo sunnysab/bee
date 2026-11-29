@@ -41,7 +41,7 @@ DIRECTORIES = frozenset(('.', 'state', 'state/service'))
 INJECTIONS = {
     'missing_ipam': ('management.state.ipam', 'IPAM_STATE_REQUIRED',
                      'remove_case_copy_file', None),
-    'corrupt_management': ('management.state', 'MANAGEMENT_STATE_CORRUPT',
+    'corrupt_management': ('management.state', 'MANAGEMENT_STATE_RECOVERY_REQUIRED',
                    'flip_checksummed_image_byte', 120),
     'corrupt_sequence': ('state/member.sequence', 'SEQUENCE_JOURNAL_CORRUPT',
                          'flip_slot_checksum_byte', 84),

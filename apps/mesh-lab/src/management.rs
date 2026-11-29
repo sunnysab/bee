@@ -98,6 +98,19 @@ struct Published {
     addresses: Arc<ipam::State>,
 }
 
+struct CommitFailure {
+    error: Error,
+    retryable: bool,
+}
+impl CommitFailure {
+    fn stop(error: Error) -> Self {
+        Self {
+            error,
+            retryable: false,
+        }
+    }
+}
+
 pub(crate) struct Plane {
     state: Arc<State>,
     ready: Arc<AtomicBool>,
@@ -105,7 +118,7 @@ pub(crate) struct Plane {
     signer: Option<Identity>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
-    completed: Receiver<Result<Published>>,
+    completed: Receiver<std::result::Result<Published, CommitFailure>>,
     addresses: Arc<ipam::State>,
     owner: NodeId,
     clock: (u64, u64),
@@ -198,12 +211,27 @@ impl Plane {
                 while let Ok(candidate) = receiver.recv() {
                     let started = Instant::now();
                     let result = (|| {
-                        if let Some(configuration) = candidate.configuration {
-                            store.commit(configuration)?;
+                        let encoded = candidate
+                            .addresses
+                            .encode_store()
+                            .map_err(CommitFailure::stop)?;
+                        if let Some(configuration) = candidate.configuration
+                            && let Err(error) = store.commit(configuration)
+                        {
+                            // Store health proves a failed seek/first write did not change
+                            // either durable view. Everything else stays fail-closed.
+                            return Err(CommitFailure {
+                                retryable: store.is_healthy() && matches!(error, Error::Io(_)),
+                                error,
+                            });
                         }
-                        address_store.commit(&candidate.addresses.encode_store()?)?;
+                        address_store
+                            .commit(&encoded)
+                            .map_err(CommitFailure::stop)?;
                         Ok(Published {
-                            configuration: Arc::new(store.state()?.clone()),
+                            configuration: Arc::new(
+                                store.state().map_err(CommitFailure::stop)?.clone(),
+                            ),
                             addresses: Arc::new(candidate.addresses),
                         })
                     })();
@@ -656,10 +684,13 @@ impl Plane {
                 }
                 self.sync.committed();
             }
-            Ok(Err(error)) => {
-                self.disabled = true;
-                self.ready.store(false, Ordering::Release);
-                return Err(error);
+            Ok(Err(failure)) => {
+                self.busy = false;
+                if !failure.retryable {
+                    self.disabled = true;
+                    self.ready.store(false, Ordering::Release);
+                }
+                return Err(failure.error);
             }
             Err(TryRecvError::Disconnected) => {
                 self.disabled = true;
@@ -991,6 +1022,7 @@ impl Node {
                     .recv()
                     .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
                     .map(|_| ())
+                    .map_err(|failure| failure.error)
             } else if plane.disabled {
                 Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"))
             } else {

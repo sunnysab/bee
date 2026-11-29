@@ -2205,7 +2205,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         link.take_received(&mut env, &ctx, wall, now).unwrap(),
         Some(reply.clone())
     );
-    assert_eq!(std::fs::metadata(&budget).unwrap().len(), 100504);
+    assert!(std::fs::read(&budget).unwrap().starts_with(b"M6B2"));
     assert!(
         std::fs::read(&budget).unwrap()[68..]
             .iter()
