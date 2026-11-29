@@ -369,6 +369,19 @@ impl Labels {
         now: u64,
         policy: &RelayPolicy,
     ) -> Result<Action> {
+        self.receive_if_ms(ingress, frame, now, policy, || Ok(()))
+    }
+
+    /// Run local admission after ingress, MAC and replay eligibility checks but before committing
+    /// replay or changing the frame. TrustedLab only runs the binding checks.
+    pub fn receive_if_ms(
+        &mut self,
+        ingress: Ingress,
+        frame: &mut [u8],
+        now: u64,
+        policy: &RelayPolicy,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Action> {
         let (ttl, label) = hop_fields(frame)?;
         let slot = self
             .slots
@@ -381,7 +394,9 @@ impl Labels {
             slot.auth
                 .as_mut()
                 .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
-                .verify(frame)?;
+                .verify_if(frame, admit)?;
+        } else {
+            admit()?;
         }
         if let Action::Forward { label, .. } = b.action {
             frame[1] -= 1;

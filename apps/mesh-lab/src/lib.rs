@@ -2893,6 +2893,52 @@ impl Node {
             .retain(|link| graph.nodes.contains_key(&link.a) && graph.nodes.contains_key(&link.b));
     }
 
+    /// Authorize a DATA binding without committing replay or touching the frame.
+    fn check_data_access(
+        &self,
+        path: PathId,
+        ingress: NodeId,
+        action: Action,
+        now: u64,
+    ) -> Result<()> {
+        self.trust.member(&ingress)?;
+        self.trust.member(&self.id())?;
+        self.check_member_lease(ingress, now, false)?;
+        let hops = self.paths.hops(path);
+        if self.management_view.is_some() {
+            self.check_management_hops(
+                hops.ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
+                now,
+            )?;
+        }
+        match action {
+            Action::Forward { next, .. } => {
+                if !self.management_relay_allowed(now) {
+                    return Err(Error::Invalid("MANAGEMENT_RELAY_DENIED"));
+                }
+                self.trust.member(&next)?;
+                self.check_member_lease(next, now, false)?;
+                if let Some(hops) = hops {
+                    for endpoint in [hops.first(), hops.last()].into_iter().flatten() {
+                        if !self.trust.member(endpoint)?.data {
+                            return Err(Error::Invalid("DATA_DENIED"));
+                        }
+                        // The local node is a relay, so it need not have DATA permission.
+                        self.check_member_lease(*endpoint, now, false)?;
+                    }
+                }
+            }
+            Action::Deliver { peer: source, .. } => {
+                self.check_management_access(source, false, Some(now))?;
+                self.check_member_lease(source, now, true)?;
+                if !self.trust.member(&source)?.data || !self.trust.member(&self.id())?.data {
+                    return Err(Error::Invalid("DATA_DENIED"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_management_hops(&self, hops: &[NodeId], now: u64) -> Result<()> {
         let Some(view) = &self.management_view else {
             return Ok(());
@@ -3846,7 +3892,8 @@ impl Node {
         }
         // Dynamic peers are committed only after signed membership/Noise processing below.
         let peer = known.unwrap_or_default();
-        if let Some(neighbor) = self.neighbors.get_mut(&peer)
+        if classify(bytes) != FrameKind::Data
+            && let Some(neighbor) = self.neighbors.get_mut(&peer)
             && !neighbor.input.take(bytes.len(), now)
         {
             return Err(Error::Invalid("INPUT_RESOURCE_LIMITED"));
@@ -3865,20 +3912,29 @@ impl Node {
                 if binding.ingress != peer {
                     return Err(Error::Invalid("INGRESS_FORBIDDEN"));
                 }
-                if !self.label_rates.contains_key(&label)
-                    && self.label_rates.len() >= self.limits.labels
-                {
-                    return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
-                }
-                let rate = self.limits.label;
-                if !self
-                    .label_rates
-                    .entry(label)
-                    .or_insert_with(|| Bucket::new(rate.burst, rate.per_second))
-                    .take(1, now)
-                {
-                    return Err(Error::Invalid("LABEL_RATE_LIMITED"));
-                }
+                self.check_data_access(path, peer, binding.action, now)?;
+                let target = match binding.action {
+                    Action::Forward { next, mode, .. } => {
+                        if let IngressMode::HopAuth { epoch } = mode
+                            && !self.hop_keys.contains_key(&(next, epoch))
+                        {
+                            return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+                        }
+                        Some(self.endpoint(next, now, None)?)
+                    }
+                    Action::Deliver {
+                        peer: source,
+                        epoch,
+                    } => {
+                        if self.inbox.len() >= self.limits.inbox {
+                            return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+                        }
+                        if !self.sessions.contains_key(&(source, epoch)) {
+                            return Err(Error::Invalid("SESSION_NOT_FOUND"));
+                        }
+                        None
+                    }
+                };
                 let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
                     bytes
                         .len()
@@ -3892,10 +3948,24 @@ impl Node {
                     peer,
                     require_hop_auth,
                 };
-                let action = self
-                    .paths
-                    .labels
-                    .receive(ingress, bytes, now / 1000, &self.policy)?;
+                let rate = self.limits.label;
+                let rates = &mut self.label_rates;
+                let action =
+                    self.paths
+                        .labels
+                        .receive_if_ms(ingress, bytes, now, &self.policy, || {
+                            if !rates.contains_key(&label) && rates.len() >= self.limits.labels {
+                                return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
+                            }
+                            if !rates
+                                .entry(label)
+                                .or_insert_with(|| Bucket::new(rate.burst, rate.per_second))
+                                .take(1, now)
+                            {
+                                return Err(Error::Invalid("LABEL_RATE_LIMITED"));
+                            }
+                            Ok(())
+                        })?;
                 let via_relay = match &action {
                     Action::Forward { .. } => true,
                     Action::Deliver { peer: origin, .. } => *origin != peer,
@@ -3919,24 +3989,13 @@ impl Node {
                 self.telemetry
                     .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
                 metrics.last_rx_ms = Some(now);
-                if self.management_view.is_some() {
-                    self.check_management_hops(
-                        self.paths
-                            .hops(path)
-                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
-                        now,
-                    )?;
-                }
                 match action {
                     Action::Forward {
                         next,
                         mode: outbound,
                         ..
                     } => {
-                        if !self.management_relay_allowed(now) {
-                            return Err(Error::Invalid("MANAGEMENT_RELAY_DENIED"));
-                        }
-                        let target = self.endpoint(next, now, None)?;
+                        let target = target.expect("checked forward endpoint");
                         match outbound {
                             IngressMode::TrustedLab => {
                                 self.transmit_data(next, target, &bytes[..data_len], now, path)?
@@ -3964,14 +4023,6 @@ impl Node {
                         peer: source,
                         epoch,
                     } => {
-                        self.check_management_access(source, false, Some(now))?;
-                        if !self.trust.member(&source)?.data || !self.trust.member(&self.id())?.data
-                        {
-                            return Err(Error::Invalid("DATA_DENIED"));
-                        }
-                        if self.inbox.len() >= self.limits.inbox {
-                            return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
-                        }
                         let decoded = self
                             .sessions
                             .get_mut(&(source, epoch))

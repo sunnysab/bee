@@ -159,8 +159,17 @@ impl IngressAuth {
     /// that verify concurrently must hold a single lock across the whole call.
     /// Returns the DataFrame length, i.e. the wire length without its HopTag.
     pub fn verify(&mut self, wire: &[u8]) -> Result<usize> {
+        self.verify_if(wire, || Ok(()))
+    }
+
+    pub(crate) fn verify_if(
+        &mut self,
+        wire: &[u8],
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
         let len = self.preview(wire)?;
         let counter = mesh_wire::DataHeader::decode(&wire[..len])?.counter;
+        admit()?;
         self.replay.commit(counter);
         Ok(len)
     }
