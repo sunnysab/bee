@@ -1879,7 +1879,7 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     assert_eq!(lab.nodes[1].stats.noise_started, noise);
 }
 
-fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
+pub(super) fn guest_carrier_fixture() -> (Lab, Identity, [u8; 32], Key) {
     use mesh_core::service::{
         grant::{Capability, Grant, guest_id},
         registry::{Definition, Delegate, Instance, service_id},

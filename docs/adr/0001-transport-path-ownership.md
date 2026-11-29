@@ -24,7 +24,7 @@ Node默认LoopbackLab，监听/Peer/入站来源均限制loopback。隔离NAT fi
 
 ## 重绑定边界
 
-- 未知tuple的DATA先做有界速率、固定Label的HOP模式/ACL/租约/当前Neighbor Epoch及MAC检查。只能使用该Label已固定的key，不尝试多个key或TrustedLab。
+- 未知tuple的DATA先按固定Label检查HOP模式/ACL/租约/当前Neighbor Epoch及MAC与重放预检，再分配/扣减Label速率。只能使用该Label已固定的key，不尝试多个key或TrustedLab。
 - 候选认证是**只读预检**：不提交Hop replay、不修改Label/TTL、不缓存/转发触发DATA。已接受的旧Counter不得创建候选。正常已验证来源仍执行原认证后replay提交事务。
 - 仅经验证预检的上下文可以传入重绑定状态机。候选总数/每Peer数/生存期/发送次数与字节均受限。相同候选重复观察不重置nonce、期限或已用信用。
 - 既有签名PATH_PROBE字段id/path/challenge/candidate映射到PathChallenge本地记录；回复使用现有PATH_PROBE_ACK原样回显。完整上下文保存在pending记录，并在回复时重新检查当前Epoch/Label/租约/撤销和generation；不依赖未签名地址声明。

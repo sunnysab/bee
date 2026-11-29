@@ -380,6 +380,10 @@ impl Host {
         match initial {
             Initial::Retry(frame) => client.io.enqueue(&frame)?,
             Initial::Accepted(accepted) => {
+                #[cfg(target_os = "linux")]
+                if let Some(permit) = &node.native {
+                    permit.core().charge_control(1)?;
+                }
                 let context = accepted.context;
                 let admission = accepted.initial.admission().clone();
                 let mut link =
@@ -1130,5 +1134,123 @@ mod tests {
         v6[24..40].copy_from_slice(&[4; 16]);
         assert!(paired_addresses(&v6, &[1; 4], &[2; 4], &[3; 16], &[4; 16]));
         assert!(!paired_addresses(&v6, &[1; 4], &[2; 4], &[4; 16], &[3; 16]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_guest_initial_charges_native_control_budget() {
+        let (mut lab, guest, grant, _) = crate::service::tests::guest_carrier_fixture();
+        let net = lab.nodes[1].trust.network;
+        let member = lab.nodes[1].id();
+        let wall = 1004;
+        let now = 4000;
+        crate::runtime::handle()
+            .block_on(lab.nodes[1].flush_service())
+            .unwrap();
+        let grant_bytes = lab.nodes[1]
+            .service_plane
+            .as_ref()
+            .unwrap()
+            .guests
+            .snapshot()
+            .into_iter()
+            .find(|row| row.record.id().is_ok_and(|id| id == grant))
+            .unwrap()
+            .record
+            .encode()
+            .unwrap();
+        let ledger = lab.dir.join("native-initial-control");
+        let mut host =
+            Host::bind("127.0.0.1:0".parse().unwrap(), &ledger, net, member, true).unwrap();
+        let (_peer_stream, server) = crate::stream::lab_pair(now).unwrap();
+        let peer = server.peer_addr().unwrap();
+        let mut client = Client {
+            io: Carrier::Lab(server),
+            peer,
+            accepted: now,
+            active: None,
+            staged: None,
+            pending_initial: None,
+        };
+        let mut sender = mesh_core::control::ControlSender::default();
+        let mut build_initial = |cookie| {
+            let admission = mesh_wire::guest::Admission {
+                grant: grant_bytes.clone(),
+                grant_id: grant,
+                cap_index: 0,
+                consent: None,
+            };
+            sender
+                .encode_guest(
+                    &guest,
+                    net,
+                    member,
+                    &mesh_core::control::Payload::Signal {
+                        mode: mesh_core::control::SessionMode::NeighborAuth,
+                        id: [0xb1; 16],
+                        step: 1,
+                        cookie,
+                        noise: vec![9; 32],
+                        ticket: None,
+                    },
+                    Some(&admission),
+                    wall,
+                )
+                .unwrap()
+        };
+
+        let retry = match lab.nodes[1]
+            .guest_initial(peer, &build_initial([0; 16]), wall, now)
+            .unwrap()
+        {
+            crate::service::guest_admission::Initial::Retry(bytes) => {
+                mesh_wire::cookie::Retry::decode(&bytes).unwrap()
+            }
+            crate::service::guest_admission::Initial::Accepted(_) => {
+                panic!("cookie challenge required before verified admission")
+            }
+        };
+        let exhausted_frame = build_initial(retry.cookie);
+        let allowed_frame = build_initial(retry.cookie);
+
+        crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            // Drain to 0 control credits first -> verified initial must fail before staging.
+            while permit.core().charge_control(1).is_ok() {}
+            let err = host
+                .initial(&mut client, node, &exhausted_frame, wall, now)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Invalid("NATIVE_RATE_LIMIT")),
+                "expected NATIVE_RATE_LIMIT, got {err:?}"
+            );
+            assert!(client.staged.is_none());
+            assert!(client.active.is_none());
+        });
+
+        // A fresh permit with 1 remaining control unit accepts once and consumes that unit.
+        let mut total = 0usize;
+        lab.nodes[1].native = None;
+        crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            while permit.core().charge_control(1).is_ok() {
+                total += 1;
+            }
+            assert!(total > 0);
+        });
+        lab.nodes[1].native = None;
+        crate::permit::tests::with_synthetic_native(&mut lab.nodes[1], &[], |node| {
+            let permit = node.native.as_ref().unwrap().clone();
+            for _ in 0..total - 1 {
+                permit.core().charge_control(1).unwrap();
+            }
+            host.initial(&mut client, node, &allowed_frame, wall, now)
+                .unwrap();
+            assert!(client.staged.is_some());
+            assert!(matches!(
+                permit.core().charge_control(1),
+                Err(Error::Invalid("NATIVE_RATE_LIMIT"))
+            ));
+        });
     }
 }
