@@ -11,4 +11,6 @@ cargo run --manifest-path scripts/harness/connectivity-public-dht/Cargo.toml --o
 
 SDK strict profile 提供固定发送预算和 15s 查询截止，额外 2s 关闭确认；调用方仍应包 `timeout 25s`。退出0要求学到路由条目或观察到出口地址；DHT规模估计不单独作为响应证据。退出2表示没有得到足够证据（可能UDP被限），不伪称故障根因。随机 Key 没有 peer 是正常情况，不算 JOIN 失败。
 
-这不是完整公共 DHT 遍历、Mesh 加入、WAN 可达性见证或生产许可。全局 PUBLIC_DEPLOYMENT_ALLOWED / CONTROLLED_PUBLIC_RELAY_TEST_ALLOWED 保持 false。
+这不是完整公共 DHT 遍历、Mesh 加入或 WAN 可达性见证：输出里的 `reachability` 恒为 `unknown`，`announce_sent` 恒为 false，`mesh_join_tested` 恒为 false。探针只说明 bootstrap 有没有回复，不说明本机能否被对端拨通。
+
+生产成员的公网 DHT 公告与端口映射不经过这个探针：它们在 `bee member` 的 `connectivity.dht` / `connectivity.mapping` 配置里单独声明，并由 `TransportPolicy`（无策略文件时是 `DirectPolicy`）按单播形状与共享速率上限放行。

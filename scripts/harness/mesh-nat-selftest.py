@@ -231,8 +231,6 @@ def report_checks(failures):
     for key, value in (('status', 'OK'), ('mesh_protocol_tested', True),
                        ('latency_ms', 1.0), ('throughput_bytes_per_second', 1.0),
                        ('host_network_mutated', True),
-                       ('controlled_public_relay_test_allowed', True),
-                       ('public_deployment_allowed', True),
                        ('cleanup_complete', 'yes')):
         if not validate_report(dict(report, **{key: value})):
             failures.append(f'report with {key}={value!r} was accepted')
@@ -305,9 +303,18 @@ def node_report_checks(report, failures):
                                dict(record, observations=record['observations'][:3]), 0)),
         'a counted Node the driver did not corroborate': cell(
             'PASS', None, node('PASS', True, True, False, record, 0)),
+        # The two retired deployment flags survive only as negative assertions: a Node record
+        # that still claims one as true must fail the report schema, exactly like a record that
+        # claims a protocol attempt the Node stage never made.
         'a counted Node with a true public flag': cell(
             'PASS', None, node('PASS', True, True, True,
                                dict(record, public_deployment_allowed=True), 0)),
+        'a counted Node with a true relay test flag': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, controlled_public_relay_test_allowed=True), 0)),
+        'a counted Node that claims the protocol': cell(
+            'PASS', None, node('PASS', True, True, True,
+                               dict(record, mesh_protocol_tested=True), 0)),
         'a counted Node with delivered business packets': cell(
             'PASS', None, node('PASS', True, True, True,
                                dict(record, stats=dict(record['stats'], delivered=1)), 0)),
@@ -563,11 +570,24 @@ def node_checks(failures):
     for key, value, what in (
             ('socket', 1, 'another socket'),
             ('local_addr', '10.77.0.9:40000', 'a foreign local address'),
-            ('public_deployment_allowed', True, 'a true public flag'),
             ('mesh_protocol_tested', True, 'a claimed protocol test')):
         broken = dict(node_record('EIM'), **{key: value})
         if node_verdict(broken, 'EIM', CLIENT_IP)['ok']:
             failures.append(f'a Node record with {what} was accepted')
+    # A Node record that still claims a retired deployment flag as true is refused by the
+    # shared predicate, while an absent or literal-false field is fine. The report schema uses
+    # the same predicate once the record is counted into a cell (see `node_report_checks`), so
+    # the two never judge one document at different strengths.
+    for flag in FIXTURE.RETIRED_FLAGS:
+        claimed = dict(node_record('EIM'), **{flag: True})
+        if not no_wider_deployment(claimed):
+            failures.append(f'a Node record claiming {flag} was accepted')
+        for value in (False, None):
+            record = dict(node_record('EIM'))
+            if value is not None:
+                record[flag] = value
+            if no_wider_deployment(record):
+                failures.append(f'a Node record with {flag}={value!r} was rejected')
     for key, value in [('requests', 0), ('pending', 1), ('observation_count', 3),
                        ('elapsed_ms', NODE_DEADLINE_MS + 1)]:
         bad = dict(node_record('EIM'), **{key: value})
@@ -641,9 +661,7 @@ def node_record(mapping):
                        'same_local_addr': True, 'zero_authorization_state': True,
                        'zero_business_output': True},
             'state': state, 'stats': stats, 'isolation': None,
-            'controlled_public_relay_test_allowed': False,
-            'public_deployment_allowed': False, 'mesh_protocol_tested': False,
-            'reason': None}
+            'mesh_protocol_tested': False, 'reason': None}
 
 
 def interrupt_checks(failures):
@@ -698,9 +716,7 @@ def pair_record(role, mapping='EIM', **overrides):
                             sent_data=8, wire_sent_data=8, delivered=8),
               'isolation': {'uid_map_initial': False, 'child_netns_inode': 100,
                             'parent_netns_inode': 7, 'own_netns_inode': 100},
-              'controlled_public_relay_test_allowed': False,
-              'public_deployment_allowed': False, 'mesh_protocol_tested': True,
-              'reason': None}
+              'mesh_protocol_tested': True, 'reason': None}
     record.update(overrides)
     return record
 
@@ -799,6 +815,8 @@ def pair_result_checks(failures):
         'a nonzero error counter': {'stats': {'errors': 1}},
         'a non-hex epoch': {'session_epoch': 'not-hex'},
         'a non-hex node id': {'node_id': 'zz'},
+        'a claimed deployment permission': {'public_deployment_allowed': True},
+        'a claimed relay test permission': {'controlled_public_relay_test_allowed': True},
     }
     for what, change in forged.items():
         if pair_result_verdict(dict(a, **change), 'A', PAIR_BUSINESS_PACKETS)['ok']:

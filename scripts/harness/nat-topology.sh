@@ -16,6 +16,12 @@ NAT_MODE="${NAT_MODE:-masq}"   # masq = MASQUERADE (dynamic); static = 1:1 SNAT 
 BR=etbr0
 PREFIX=et
 
+# Whatever `net.ipv4.ip_forward` was before `up` is recorded here and restored by `cleanup`.
+# The host-wide sysctl has to be written for the bridge to route between the two NAT routers,
+# so this is the one knob the harness touches on the host; `down` puts it back byte-for-byte.
+STATE_DIR="${XDG_RUNTIME_DIR:-/run}/bee-nat-topology"
+FORWARD_STATE="$STATE_DIR/ip_forward"
+
 die() { echo "error: $*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "must run as root"
 
@@ -24,6 +30,19 @@ cleanup() {
     ip netns del "$ns" 2>/dev/null || true
   done
   ip link del "$BR" 2>/dev/null || true
+  # Restore the host forwarding flag this run changed, and only when a prior value was saved.
+  if [ -r "$FORWARD_STATE" ]; then
+    sysctl -qw "net.ipv4.ip_forward=$(cat "$FORWARD_STATE")"
+    rm -f "$FORWARD_STATE"
+    rmdir "$STATE_DIR" 2>/dev/null || true
+  fi
+}
+
+# Record the host's current forwarding flag before writing it. A second `up` overwrites the
+# saved value with itself, so a repeated `up` still leaves the *original* value restorable.
+save_forward_state() {
+  mkdir -p "$STATE_DIR"
+  sysctl -n net.ipv4.ip_forward > "$FORWARD_STATE"
 }
 
 case "${1:-}" in
@@ -32,6 +51,7 @@ up)
   ip link add "$BR" type bridge
   ip addr add 192.168.150.1/24 dev "$BR"
   ip link set "$BR" up
+  save_forward_state
   sysctl -qw net.ipv4.ip_forward=1
 
   # side: A -> nsA, B -> nsB ; NAT router namespaces: na, nb

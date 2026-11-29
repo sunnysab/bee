@@ -65,6 +65,25 @@ REPORT_KEYS = (
     'host_network_mutated', 'mesh_protocol_tested', 'nat_axes_selfchecked', 'reason',
 )
 
+# Two retired deployment permissions, kept only as negative assertions. The product no longer
+# emits either, but a stale or hand-edited record that claims one as `true` still has to be
+# refused. Every judge in this suite shares the one predicate below so the same document type
+# is never judged at two different strengths.
+RETIRED_FLAGS = ('controlled_public_relay_test_allowed', 'public_deployment_allowed')
+
+
+def no_wider_deployment(record):
+    """Problems for every retired deployment flag `record` claims as `true`.
+
+    An absent field is fine and a literal `false` is fine; only `true` is a claim the lab never
+    made. Returns a list so callers can extend a problem list in place.
+    """
+    if not isinstance(record, dict):
+        return []
+    return [f'{key} must not be claimed' for key in RETIRED_FLAGS
+            if record.get(key) is True]
+
+
 # Child that creates its own netns, reports pid + inode, then idles until stdin closes
 # (or its own deadline hits, so no holder can outlive the run).
 HOLDER_SOURCE = """

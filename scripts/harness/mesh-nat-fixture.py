@@ -100,6 +100,9 @@ def load_module(path, name):
 
 
 FIXTURE = load_module(FIXTURE_PATH, 'mesh_nat_fixture')
+# The one shared predicate for the retired deployment flags. It lives in `mesh-fixture.py`,
+# which every driver in this suite already loads, so all three judges agree on its strength.
+no_wider_deployment = FIXTURE.no_wider_deployment
 
 CLIENT_IP = '10.77.0.2'
 CLIENT_CIDR = CLIENT_IP + '/30'
@@ -209,7 +212,6 @@ EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'NOT_TESTED': 3}
 REPORT_KEYS = (
     'status', 'mode', 'scope', 'preflight', 'cells', 'source_sha256',
     'mesh_protocol_tested', 'latency_ms', 'throughput_bytes_per_second',
-    'controlled_public_relay_test_allowed', 'public_deployment_allowed',
     'cleanup_complete', 'host_network_mutated', 'node_stun_requested', 'node_stun',
     'mesh_pair_requested', 'mesh_pair', 'reason',
 )
@@ -609,10 +611,10 @@ def node_verdict(record, expected_mapping, expected_ip):
         problems.append(f'scenario_id is {record.get("scenario_id")!r}, not nat_stun')
     if record.get('status') != 'PASS':
         problems.append(f'node reported status {record.get("status")!r}')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed',
-                'mesh_protocol_tested'):
-        if record.get(key) is not False:
-            problems.append(f'{key} must stay false')
+    # `mesh_protocol_tested` is the only permission-shaped field left, and a Node record that
+    # reports it as anything but false would be claiming a protocol run it never described.
+    if record.get('mesh_protocol_tested') is not False:
+        problems.append('mesh_protocol_tested must stay false')
     checks = record.get('checks') if isinstance(record.get('checks'), dict) else {}
     for key in NODE_CHECKS:
         if checks.get(key) is not True:
@@ -1021,8 +1023,6 @@ def base_report(mode):
         'mesh_protocol_tested': False,
         'latency_ms': None,
         'throughput_bytes_per_second': None,
-        'controlled_public_relay_test_allowed': False,
-        'public_deployment_allowed': False,
         'cleanup_complete': False,
         'host_network_mutated': False,
         'node_stun_requested': False,
@@ -1061,10 +1061,8 @@ def validate_report(report):
             errors.append(f'missing key {key}')
     if report.get('status') not in EXIT:
         errors.append('status is not one of PASS/FAIL/BLOCKED/NOT_TESTED')
-    for key in ('host_network_mutated',
-                'controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if report.get(key) is not False:
-            errors.append(f'{key} must stay false')
+    if report.get('host_network_mutated') is not False:
+        errors.append('host_network_mutated must stay false')
     # `mesh_protocol_tested` is the one flag a mesh-pair run may raise, and only to
     # true: the default and `--node-stun` modes must report false.
     if report.get('mesh_protocol_tested') not in (True, False):
@@ -1217,10 +1215,12 @@ def validate_node_stun(cell):
             errors.append(f'cell {profile!r} counted a Node without four observations')
         if verdict.get('ok') is not True:
             errors.append(f'cell {profile!r} counted a Node the driver did not corroborate')
-        if record.get('controlled_public_relay_test_allowed') is not False \
-                or record.get('public_deployment_allowed') is not False \
-                or record.get('mesh_protocol_tested') is not False:
-            errors.append(f'cell {profile!r} accepted a Node record with a true public flag')
+        # The driver must reject a Node record that still claims a retired deployment flag as
+        # true, or one that claims a protocol attempt the Node stage never made.
+        for problem in no_wider_deployment(record):
+            errors.append(f'cell {profile!r} accepted a Node record: {problem}')
+        if record.get('mesh_protocol_tested') is not False:
+            errors.append(f'cell {profile!r} accepted a Node record with a protocol claim')
         for key in NODE_BUSINESS_COUNTERS:
             if (record.get('stats') or {}).get(key) != 0:
                 errors.append(f'cell {profile!r} accepted a Node with {key} nonzero')
@@ -1971,9 +1971,8 @@ def pair_result_verdict(record, role, counts_expected):
         problems.append(f'result error_code is {record.get("error_code")!r}')
     if record.get('mesh_protocol_tested') is not True:
         problems.append('Actor PASS contains no actual protocol attempt')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if record.get(key) is not False:
-            problems.append(f'Actor changed closed permission {key}')
+    # An actor record may not claim a wider deployment than the fixture it ran in.
+    problems.extend(no_wider_deployment(record))
     if record.get('mode') != PAIR_MODE:
         problems.append(f'result mode is {record.get("mode")!r}, not {PAIR_MODE!r}')
     for key in PAIR_COUNTS:
@@ -2862,9 +2861,7 @@ def run_matrix(selected, node_stun=False, mesh_pair=False):
             scope=PAIR_SCOPE,
             limits={'single_nat': True, 'dual_nat': False, 'relay': False,
                     'ipv6': False, 'latency': None, 'throughput': None,
-                    'full_nat_suite': 'NOT_TESTED',
-                    'public_deployment_allowed': False,
-                    'controlled_public_relay_test_allowed': False})
+                    'full_nat_suite': 'NOT_TESTED'})
     # `mesh_protocol_tested` answers "was the protocol really attempted in every
     # executed cell?", never "did it pass"; the Gate verdict stays in `status`.
     report['mesh_protocol_tested'] = bool(

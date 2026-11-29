@@ -312,11 +312,9 @@ def cgnat_failures(record, answer):
         reasons.append('NO_CGNAT_MAPPING')
     elif not distinct_external(answer, record['internal']):
         reasons.append('EXTERNAL_EQUALS_INTERNAL')
-    if answer is not None:
-        if answer.get('reachability') != 'unknown':
-            reasons.append('REACHABILITY_CLAIMED')
-        if answer.get('public_deployment_allowed') is not False:
-            reasons.append('PUBLIC_DEPLOYMENT_CLAIMED')
+    if answer is not None and answer.get('reachability') != 'unknown':
+        # A mapping answer is an observation, never a reachability proof.
+        reasons.append('REACHABILITY_CLAIMED')
     if record.get('external_udp_witness') != 'not_attempted_without_public_side':
         reasons.append('WITNESS_CLAIM_UNSUPPORTED')
     return reasons
@@ -1327,8 +1325,7 @@ def owned_stage(f, holder, router, witness, log, first_stop):
               'deadline': time.monotonic() + OWNED_CASE_BOUND_SECONDS,
               'wire_same_nonzero_suggestion_proven': False,
               'network_event_stage': 'NOT_IMPLEMENTED_NO_AUTOMATIC_EVENT_HOOK',
-              'mapped_verified': False, 'data_verified': False,
-              'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False}
+              'mapped_verified': False, 'data_verified': False}
     fixture = f.Fixture()
     started = time.monotonic()
     print(f'D1_OWNED_START stop={first_stop} bound={OWNED_CASE_BOUND_SECONDS}s',
@@ -1476,8 +1473,7 @@ def preferred_stage(f, holder, router, witness, log, holder_deadline):
     record = {'case': 'preferred-port-renewal-conflict', 'failures': [], 'events': [],
               'deadline': min(started + PREFERRED_CASE_BOUND_SECONDS, holder_deadline),
               'wire_nonzero_preferred_conflict_proven': False, 'data_verified': False,
-              'mapped_verified': False, 'public_deployment_allowed': False,
-              'controlled_public_relay_test_allowed': False,
+              'mapped_verified': False,
               'capture_gaps': ['no_pcap_or_raw_nonce_retained', 'fixed_ethernet_ipv4_no_options',
                                'packet_tap_checksums_not_revalidated_for_offload',
                                'wire_to_nft_snapshot_is_bounded_not_atomic',
@@ -1760,7 +1756,6 @@ def owned_witness_main():
     start_run()
     report = {'mode': 'd1-owned-two-node-wan', 'status': 'INCOMPLETE', 'complete_d1': False,
               'generations': [], 'failures': [], 'mapped_verified': False,
-              'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False,
               'missing_required_cases': ['two_node_same_nonzero_wire_suggestion',
                                          'gateway_interface_change_events'],
               'scope': 'private isolated NAT WAN ingress, not public deployment or D4 JOIN'}
@@ -1931,8 +1926,6 @@ def main():
         'mapped_verified': False,
         'mesh_protocol_tested': False,
         'data_verified': False,
-        'public_deployment_allowed': False,
-        'controlled_public_relay_test_allowed': False,
         'generations': [],
         'node_socket_mappings': [],
         'probe': None,

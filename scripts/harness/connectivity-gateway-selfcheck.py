@@ -834,8 +834,8 @@ def self_check():
         failures.append('the protocol matrix does not cover PCP, NAT-PMP and UPnP')
     internal = '10.77.0.1'
     mapping = {'mapping_obtained': True, 'actual_protocol': 'Pcp', 'external': '198.18.44.1:40000',
-               'lease_seconds': 120, 'reachability': 'unknown', 'mesh_protocol_tested': False,
-               'public_deployment_allowed': False}
+               'lease_seconds': 120, 'reachability': 'unknown',
+               'mesh_protocol_tested': False}
     accepted = {'pcp': mapping, 'nat-pmp': dict(mapping, actual_protocol='NatPmp'),
                 'upnp': dict(mapping, actual_protocol='Upnp', lease_seconds=None)}
     if case_failures('all', accepted, internal):

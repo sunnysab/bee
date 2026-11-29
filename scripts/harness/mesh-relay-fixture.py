@@ -166,8 +166,7 @@ WITNESS_RECORD_KEYS = frozenset(('direction', 'phase', 'counter', 'ttl', 'label'
                                  'wire_len', 'sha256'))
 WITNESS_RESULT_KEYS = frozenset(('event', 'scenario_id', 'status', 'scope', 'records',
                                  'matched_pairs', 'captured_data', 'errors',
-                                 'controlled_public_relay_test_allowed',
-                                 'public_deployment_allowed', 'raw_bytes_logged'))
+                                 'raw_bytes_logged'))
 WITNESS_READY_KEYS = frozenset(('event', 'scenario_id', 'status'))
 RELAY_READY_KEYS = frozenset(('event', 'scenario_id', 'role', 'public_key_hex'))
 RELAY_BOUND_KEYS = frozenset(('event', 'scenario_id', 'role', 'socket', 'local_addrs',
@@ -177,8 +176,7 @@ RELAY_NEIGHBOR_KEYS = frozenset(('event', 'scenario_id', 'role', 'node_id',
 RELAY_RESULT_COMMON = ('event', 'scenario_id', 'role', 'status', 'error_code', 'reason',
                        'node_id', 'peer_node_ids', 'neighbor_epochs', 'local_addrs',
                        'isolation', 'elapsed_ms', 'mode', 'mesh_protocol_tested', 'stats',
-                       'resources', 'controlled_public_relay_test_allowed',
-                       'public_deployment_allowed', 'session_epoch', 'session_count', 'socket')
+                       'resources', 'session_epoch', 'session_count', 'socket')
 RELAY_RESULT_ENDPOINT = ('session_epoch', 'session_count', 'path_active', 'sent',
                          'received', 'payload_verified', 'unique_sent_counters',
                          'unique_received_sequences', 'counter_contiguous',
@@ -202,7 +200,6 @@ REPORT_KEYS = ('status', 'mode', 'scenario_id', 'scope', 'preflight', 'source_sh
                'actors', 'cross', 'witness_verdict', 'witness_cross', 'budget',
                'nat_trace', 'nat_trace_business', 'cleanup', 'cleanup_complete',
                'host_network_mutated', 'mesh_protocol_tested',
-               'controlled_public_relay_test_allowed', 'public_deployment_allowed',
                'latency_ms', 'throughput_bytes_per_second', 'classification', 'reason')
 
 # One Actor: the role and the two owned inode facts are the only environment this
@@ -755,9 +752,8 @@ def actor_result_verdict(record, role, _child=None, _parent=None):
         problems.append(f'result mode is {record.get("mode")!r}')
     if record.get('mesh_protocol_tested') is not True:
         problems.append('Actor PASS contains no actual protocol attempt')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if record.get(key) is not False:
-            problems.append(f'Actor changed the closed permission {key}')
+    # An actor record may not claim a wider deployment than the fixture it ran in.
+    problems.extend(FIXTURE.no_wider_deployment(record))
     if not MATRIX.pair_hex(record.get('node_id'), 64):
         problems.append('result node_id is not a public hex identifier')
     peers = {'A': ('B', 'R'), 'B': ('A', 'R'), 'R': ('A', 'B')}[role]
@@ -892,9 +888,7 @@ def witness_ready_verdict(line):
                    and record.get('captured_data') == 0
                    and bool(record.get('errors'))
                    and not witness_error_problems(record.get('errors'))
-                   and all(record.get(key) is False for key in (
-                       'controlled_public_relay_test_allowed',
-                       'public_deployment_allowed', 'raw_bytes_logged')))
+                   and record.get('raw_bytes_logged') is False)
         return {'ok': False, 'blocked': blocked, 'record': record,
                 'problems': ['the witness returned a terminal result before ready']}
     if len(line) > RELAY_READY_MAX:
@@ -978,9 +972,6 @@ def witness_result_verdict(record):
         problems.append(f'witness status {status!r} is unknown')
     if record.get('scope') != WITNESS_SCOPE:
         problems.append(f'witness scope is {record.get("scope")!r}')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if record.get(key) is not False:
-            problems.append(f'witness changed the closed permission {key}')
     if record.get('raw_bytes_logged') is not False:
         problems.append('the witness claims to have logged raw bytes')
     problems.extend(witness_error_problems(record.get('errors')))
@@ -1277,8 +1268,7 @@ def actor_blocked(actor):
             and record.get('role') == actor.get('role')
             and record.get('status') == 'BLOCKED'
             and record.get('mesh_protocol_tested') is False
-            and record.get('controlled_public_relay_test_allowed') is False
-            and record.get('public_deployment_allowed') is False)
+            and not FIXTURE.no_wider_deployment(record))
 
 
 def actor_output(process):
@@ -1542,8 +1532,6 @@ def base_report(mode):
         'cleanup_complete': False,
         'host_network_mutated': False,
         'mesh_protocol_tested': False,
-        'controlled_public_relay_test_allowed': False,
-        'public_deployment_allowed': False,
         'latency_ms': None,
         'throughput_bytes_per_second': None,
         'classification': 'NOT_RUN',
@@ -1605,10 +1593,9 @@ def validate_report(report):
         errors.append('status is not one of PASS/FAIL/BLOCKED/NOT_TESTED')
     if report.get('scenario_id') != SCENARIO:
         errors.append('scenario_id is not nat_relay')
-    for key in ('host_network_mutated', 'controlled_public_relay_test_allowed',
-                'public_deployment_allowed'):
-        if report.get(key) is not False:
-            errors.append(f'{key} must stay false')
+    if report.get('host_network_mutated') is not False:
+        errors.append('host_network_mutated must stay false')
+    errors.extend(FIXTURE.no_wider_deployment(report))
     if report.get('latency_ms') is not None:
         errors.append('latency_ms must stay null (never measured here)')
     if report.get('throughput_bytes_per_second') is not None:
@@ -1699,7 +1686,7 @@ def self_check(checks):
             ('an unproven environment', {'env': {'ok': False, 'problems': ['x']}}),
             ('a cross mismatch', {'witness_cross': {'ok': False, 'problems': ['x']}}),
             ('an incomplete cleanup', {'cleanup': {'complete': False}}),
-            ('a public permission', {'public_deployment_allowed': True}),
+            ('a claimed deployment permission', {'public_deployment_allowed': True}),
             ('a protocol claim without an attempt',
              {'mesh_protocol_tested': True, 'actors': {}}),
             ('a scope that claims the matrix', {'scope': dict(
@@ -1953,7 +1940,7 @@ def actor_checks(checks):
         'an error code': {'error_code': 'PATH_INACTIVE'},
         'the wrong mode': {'mode': 'NOISE'},
         'an unmeasured protocol': {'mesh_protocol_tested': False},
-        'a true public permission': {'public_deployment_allowed': True},
+        'a claimed deployment permission': {'public_deployment_allowed': True},
         'an elapsed past the deadline': {'elapsed_ms': RELAY_DEADLINE_MS + 1},
         'a missing peer id': {'peer_node_ids': {'B': 'c' * 64}},
         'a self peer id': {'peer_node_ids': {'B': 'b' * 64, 'R': 'a' * 64}},
@@ -2029,9 +2016,7 @@ def relay_record(role):
               'isolation': {'uid_map_initial': False, 'child_netns_inode': 100,
                             'parent_netns_inode': 7, 'own_netns_inode': 100},
               'elapsed_ms': 900, 'mode': 'HOP_AUTH', 'mesh_protocol_tested': True,
-              'socket': None if role == 'R' else 0,
-              'controlled_public_relay_test_allowed': False,
-              'public_deployment_allowed': False}
+              'socket': None if role == 'R' else 0}
     if role == 'R':
         record.update({
             'session_epoch': None, 'session_count': 0,
@@ -2072,8 +2057,7 @@ def witness_document(**overrides):
     record = {'event': 'result', 'scenario_id': WITNESS_SCENARIO, 'status': 'PASS',
               'scope': WITNESS_SCOPE, 'records': witness_record_set(),
               'matched_pairs': WITNESS_PAIRS, 'captured_data': WITNESS_RECORDS,
-              'errors': [], 'controlled_public_relay_test_allowed': False,
-              'public_deployment_allowed': False, 'raw_bytes_logged': False}
+              'errors': [], 'raw_bytes_logged': False}
     record.update(overrides)
     return record
 
@@ -2113,7 +2097,8 @@ def witness_checks(checks):
             ('15 matched pairs', witness_document(matched_pairs=15)),
             ('31 captured frames', witness_document(captured_data=31)),
             ('a raw payload', witness_document(raw_bytes_logged=True)),
-            ('a true public permission', witness_document(public_deployment_allowed=True)),
+            # The witness schema has no such field, so a document that adds one is refused.
+            ('an undeclared witness field', witness_document(public_deployment_allowed=True)),
             ('another scope', witness_document(scope='nat_relay')),
             ('an unbounded error body', witness_document(errors=['x' * 400])),
             ('a non-ASCII error', witness_document(errors=['ÜNSUPPORTED'])),
@@ -2317,7 +2302,7 @@ def recovery_checks(checks):
     refused = witness_ready_verdict(line)
     if len(line) <= RELAY_READY_MAX or refused.get('blocked') is not True:
         checks.append('a long valid witness refusal was lost under the ready bound')
-    if witness_ready_verdict(json.dumps(dict(early, public_deployment_allowed=True))
+    if witness_ready_verdict(json.dumps(dict(early, raw_bytes_logged=True))
                              + '\n').get('blocked'):
         checks.append('a malformed refusal was classified as a capability block')
     actor = new_actor('A', {'inode': 100})
@@ -2325,8 +2310,7 @@ def recovery_checks(checks):
     process.wait.return_value = 2
     document = {'event': 'result', 'scenario_id': SCENARIO, 'role': 'A',
                 'status': 'BLOCKED', 'mesh_protocol_tested': False,
-                'controlled_public_relay_test_allowed': False,
-                'public_deployment_allowed': False, 'reason': 'x' * 700}
+                'reason': 'x' * 700}
     owner = Mock()
     owner.spawn.return_value = process
     with patch.object(MATRIX, 'read_marker', return_value=json.dumps(document) + '\n'):

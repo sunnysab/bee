@@ -576,8 +576,7 @@ def run_case(number, name, directory):
               'started_unix_ns': time.time_ns(), 'events': [], 'commands': [], 'holders': [],
               'nodes': {}, 'processes': {}, 'cleanup_order': [],
               'deadline': time.monotonic() + CASE_SECONDS, 'mapping_verified': False,
-              'wan_data_verified': False,
-              'public_deployment_allowed': False, 'backend_error_status': 'UNKNOWN',
+              'wan_data_verified': False, 'backend_error_status': 'UNKNOWN',
               'session_counter_observation': 'NOT_EXPOSED_REAL_DATA_USES_NODE_REPLAY_CHECKS'}
     resources, nodes = f.Fixture(), f.Fixture()
     router, daemon, gate_attempted = None, None, False
@@ -758,7 +757,7 @@ def owned_main(descriptors):
     report = {'mode': 'owned-protocol-availability', 'status': 'FAIL',
               'scope': 'availability_filtered', 'rounds_required': ROUNDS,
               'complete_d1': False, 'complete_d5': False, 'results': [],
-              'mapping_verified': False, 'public_deployment_allowed': False}
+              'mapping_verified': False}
     try:
         report['namespace_proof'] = namespace_proof(descriptors)
         report['stock'] = metadata(gw.BASE / 'build/miniupnpd')

@@ -80,8 +80,7 @@ def judge(records, count):
 def result(status, records, matched, errors):
     return {'event': 'result', 'scenario_id': SCENARIO, 'status': status, 'scope': SCOPE,
             'records': records, 'matched_pairs': matched, 'captured_data': len(records),
-            'errors': BASE.bound(errors), 'controlled_public_relay_test_allowed': False,
-            'public_deployment_allowed': False, 'raw_bytes_logged': False}
+            'errors': BASE.bound(errors), 'raw_bytes_logged': False}
 
 
 def capture(count):
@@ -160,7 +159,7 @@ def self_test():
     assert flow(R, A, 1, PORT) is None
     assert flow(A, R, 50000, PORT) == ('A_to_B', 'ingress')
     return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+            'raw_bytes_logged': False}
 
 
 def main(argv):

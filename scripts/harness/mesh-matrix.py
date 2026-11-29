@@ -45,7 +45,6 @@ REASON_MAX = 512  # one bounded reason line; a trace belongs in the engine, not 
 WIRE_MAX = 12  # at most this many scalar wire facts per leg
 STATUSES = ('PASS', 'FAIL', 'BLOCKED', 'NOT_TESTED')
 LEGS = ('direct', 'relayed')
-FLAGS = ('controlled_public_relay_test_allowed', 'public_deployment_allowed')
 INVALID_RECORD = 'INVALID_RECORD'
 CLEANUP_INCOMPLETE = 'CLEANUP_INCOMPLETE'
 NOT_RUN = 'NOT_RUN'
@@ -61,11 +60,10 @@ CLEANUP_KEYS = ('registered', 'peak_concurrent', 'still_running', 'complete')
 CELL_KEYS = ('profile', 'scenario_id', 'relay_profile', 'status', 'classification',
              'reason', 'connection_kind', 'env', 'direct', 'relayed',
              'mesh_protocol_tested', 'cleanup_complete', 'cleanup', 'source_sha256',
-             'binary', 'connection_established_ms', 'witness_verdict') + FLAGS
+             'binary', 'connection_established_ms', 'witness_verdict')
 REPORT_KEYS = ('status', 'mode', 'scenario_id', 'relay_profile', 'profiles_requested',
                'cells', 'counts', 'cleanup_complete', 'mesh_protocol_tested',
-               'source_sha256', 'controlled_public_relay_test_allowed',
-               'public_deployment_allowed', 'reason')
+               'source_sha256', 'reason')
 COUNT_KEYS = ('direct_pass', 'relayed_pass', 'fail', 'blocked', 'not_tested',
               'direct_attempted', 'relayed_attempted')
 
@@ -83,6 +81,11 @@ def load_module(path, name):
 NAT_FIXTURE = load_module(NAT_FIXTURE_PATH, 'mesh_matrix_nat_fixture')
 CELLS = tuple(NAT_FIXTURE.CELLS)
 PROFILES = frozenset(CELLS)
+
+# A cell or report may never claim a retired deployment permission as true. The names come from
+# the shared single predicate in `mesh-fixture.py`, so this runner, the NAT driver and the relay
+# driver all judge the same document type at exactly the same strength.
+FLAGS = NAT_FIXTURE.FIXTURE.RETIRED_FLAGS
 
 
 def is_int(value):
@@ -142,7 +145,6 @@ def skip_cell(profile, reason):
         'source_sha256': {}, 'binary': None, 'connection_established_ms': None,
         'witness_verdict': None,
     }
-    cell.update(dict.fromkeys(FLAGS, False))
     return cell
 
 
@@ -309,16 +311,17 @@ def hash_problems(hashes):
 
 
 def flag_problems(record):
-    problems = []
-    for flag in FLAGS:
-        # The cell itself must declare both closed flags and may only report false.
-        if record.get(flag) is not False:
-            problems.append(f'{flag} must be declared false')
+    """Retired deployment flags on the record itself and on its nested `env`, one rule.
+
+    An absent field is fine and a literal `false` is fine; only `true` is a claim the lab never
+    made. The nested `env` object is judged by the same predicate instead of a stale
+    `is not False` branch that could never fire on a product record.
+    """
+    problems = list(NAT_FIXTURE.FIXTURE.no_wider_deployment(record))
     env = record.get('env')
     if isinstance(env, dict):
-        for flag in FLAGS:
-            if flag in env and env[flag] is not False:
-                problems.append(f'env.{flag} must stay false')
+        problems.extend(f'env.{problem}'
+                        for problem in NAT_FIXTURE.FIXTURE.no_wider_deployment(env))
     return problems
 
 
@@ -522,8 +525,6 @@ def base_report(mode):
         'cleanup_complete': False,
         'mesh_protocol_tested': False,
         'source_sha256': local_hashes(),
-        'controlled_public_relay_test_allowed': False,
-        'public_deployment_allowed': False,
         'reason': 'not run',
     }
 
@@ -606,9 +607,7 @@ def report_problems(report):
         problems.append('the report has the wrong R profile')
     if report.get('mode') not in ('matrix', 'self-test'):
         problems.append('the report mode is unknown')
-    for flag in FLAGS:
-        if report.get(flag) is not False:
-            problems.append(f'{flag} must stay false')
+    problems.extend(NAT_FIXTURE.FIXTURE.no_wider_deployment(report))
     for key in ('cleanup_complete', 'mesh_protocol_tested'):
         if not isinstance(report.get(key), bool):
             problems.append(f'{key} is not a boolean')
@@ -636,9 +635,8 @@ def report_problems(report):
         classification = cell.get('classification')
         if classification is not None and not ascii_code(classification):
             problems.append(f'cell {profile!r} has a non-ASCII classification')
-        for flag in FLAGS:
-            if cell.get(flag) is not False:
-                problems.append(f'cell {profile!r} has {flag} {cell.get(flag)!r}')
+        problems.extend(f'cell {profile!r} claims {problem}'
+                        for problem in NAT_FIXTURE.FIXTURE.no_wider_deployment(cell))
         if status == 'PASS':
             if classification is not None:
                 problems.append(f'cell {profile!r} passed with a classification')
@@ -745,8 +743,6 @@ def direct_record(profile):
         'binary': {'path': 'target/debug/examples/network-fixture', 'sha256': 'b' * 64, 'size': 4096},
         'connection_established_ms': 42,
         'witness_verdict': None,
-        'controlled_public_relay_test_allowed': False,
-        'public_deployment_allowed': False,
     }
 
 

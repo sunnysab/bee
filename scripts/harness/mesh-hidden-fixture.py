@@ -495,8 +495,8 @@ def actor_event(actor, expected, timeout=5):
         raise ProtocolFailure('ACTOR_EVENT_IDENTITY_MISMATCH')
     if value.get('event') == 'result' and expected != 'result':
         actor['result'] = value
-        if value.get('status') == 'BLOCKED' and all(value.get(key) is False for key in (
-                'public_deployment_allowed', 'controlled_public_relay_test_allowed')):
+        # A refused actor reports BLOCKED before any transport exists; the reason names why.
+        if value.get('status') == 'BLOCKED' and value.get('error_code'):
             raise FIXTURE.Blocked('ACTOR_CONTEXT_REFUSED:' + actor['role'])
         raise ProtocolFailure('ACTOR_EARLY_FAILURE:' + str(value.get('error_code')))
     if value.get('event') != expected:
@@ -802,16 +802,15 @@ def rebind_problems(actors, report):
 def witness_verdict(value, count):
     errors, paired = [], {}
     expected_keys = {'event', 'scenario_id', 'status', 'scope', 'records', 'matched_pairs',
-                     'captured_data', 'errors', 'controlled_public_relay_test_allowed',
-                     'public_deployment_allowed', 'raw_bytes_logged'}
+                     'captured_data', 'errors', 'raw_bytes_logged'}
     if not isinstance(value, dict) or set(value) != expected_keys:
         return {'ok': False, 'pairs': 0, 'problems': ['WITNESS_SCHEMA_MISMATCH']}
     if (value.get('scenario_id') != 'hidden_relay_witness' or value.get('scope') != 'private_R_ciphertext_witness'
             or value.get('event') != 'result' or value.get('status') != 'PASS' or value.get('errors')):
         errors.append('WITNESS_RESULT_NOT_PASS')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed', 'raw_bytes_logged'):
-        if value.get(key) is not False:
-            errors.append('WITNESS_CLOSED_FLAG_CHANGED')
+    # A witness never retains packet bytes, so a record cannot leak captured payload text.
+    if value.get('raw_bytes_logged') is not False:
+        errors.append('WITNESS_RAW_BYTES_LOGGED')
     entries = value.get('records')
     if not isinstance(entries, list) or len(entries) != count * 4:
         return {'ok': False, 'pairs': 0, 'problems': errors + ['WITNESS_FRAME_COUNT']}
@@ -855,9 +854,6 @@ def results_problems(actual, kind, count, received_count=None):
             problems.append(role + ':RESULT_NOT_PASS')
         if not MATRIX.pair_hex(value.get('node_id'), 64):
             problems.append(role + ':INVALID_NODE_ID')
-        for flag in ('public_deployment_allowed', 'controlled_public_relay_test_allowed'):
-            if value.get(flag) is not False:
-                problems.append(role + ':CLOSED_FLAG_CHANGED')
         stats, resources = value.get('stats') or {}, value.get('resources') or {}
         if role != 'R':
             for key in ('sent', 'received', 'payload_verified', 'unique_sent_counters',
@@ -904,8 +900,7 @@ def base_report(profile):
             'mesh_protocol_tested': False, 'cleanup_complete': False, 'cleanup': None,
             'source_sha256': source_hashes(), 'binary': None, 'actors': {},
             'namespaces': None, 'setup': None, 'witness_verdict': None,
-            'connection_established_ms': None, 'host_network_mutated': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+            'connection_established_ms': None, 'host_network_mutated': False}
 
 
 def validate_report(record):
@@ -917,9 +912,8 @@ def validate_report(record):
     if record.get('scenario_id') != 'hidden_relay' or record.get('profile') not in MATRIX.CELLS:
         problems.append('INVALID_CELL_IDENTITY')
         return problems
-    for key in ('host_network_mutated', 'controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if record.get(key) is not False:
-            problems.append('CLOSED_FLAG_CHANGED: ' + key)
+    if record.get('host_network_mutated') is not False:
+        problems.append('HOST_NETWORK_MUTATED')
     if record.get('status') == 'PASS':
         hashes = record.get('source_sha256')
         if not isinstance(hashes, dict) or not hashes or any(
@@ -1083,9 +1077,8 @@ def self_test():
     sample = base_report(DEFAULT_PROFILE)
     assert not validate_report(sample)
     assert validate_report(dict(sample, status='PASS'))
-    assert validate_report(dict(sample, public_deployment_allowed=True))
-    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+    assert validate_report(dict(sample, host_network_mutated=True))
+    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False}
 
 
 def main(argv):

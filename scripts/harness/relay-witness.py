@@ -99,8 +99,7 @@ ENV_PARENT = 'BEE_LAB_PARENT_NETNS_INODE'
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}
 READY_KEYS = ('event', 'scenario_id', 'status')
 RESULT_KEYS = ('event', 'scenario_id', 'status', 'scope', 'records', 'matched_pairs',
-               'captured_data', 'errors', 'controlled_public_relay_test_allowed',
-               'public_deployment_allowed', 'raw_bytes_logged')
+               'captured_data', 'errors', 'raw_bytes_logged')
 RECORD_KEYS = ('direction', 'phase', 'counter', 'ttl', 'label', 'wire_len', 'sha256')
 
 
@@ -331,9 +330,7 @@ def bound(messages):
 def result_record(status, records, matched, errors):
     return {'event': 'result', 'scenario_id': SCENARIO_ID, 'status': status,
             'scope': SCOPE, 'records': records, 'matched_pairs': matched,
-            'captured_data': len(records), 'errors': errors,
-            'controlled_public_relay_test_allowed': False,
-            'public_deployment_allowed': False, 'raw_bytes_logged': False}
+            'captured_data': len(records), 'errors': errors, 'raw_bytes_logged': False}
 
 
 def open_listeners(names):
@@ -640,10 +637,7 @@ def self_test():
 
     sample = result_record('PASS', [], 0, [])
     check('result_schema_is_fixed', tuple(sample) == RESULT_KEYS)
-    check('result_blocks_public_use',
-          sample['controlled_public_relay_test_allowed'] is False
-          and sample['public_deployment_allowed'] is False
-          and sample['raw_bytes_logged'] is False)
+    check('result_carries_no_packet_bytes', sample['raw_bytes_logged'] is False)
     check('ready_schema_is_fixed', READY_KEYS == ('event', 'scenario_id', 'status'))
     check('result_never_carries_a_payload_key',
           not any('payload' in key or 'ciphertext' in key for key in sample))

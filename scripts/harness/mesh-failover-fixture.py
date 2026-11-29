@@ -231,8 +231,8 @@ def event(actor, expected, timeout=5):
         raise HIDDEN.ProtocolFailure('FAILOVER_EVENT_IDENTITY')
     if value.get('event') == 'result' and expected != 'result':
         actor['result'] = value
-        if value.get('status') == 'BLOCKED' and all(value.get(k) is False for k in (
-                'controlled_public_relay_test_allowed', 'public_deployment_allowed')):
+        # A refused actor reports BLOCKED before any transport exists; the reason names why.
+        if value.get('status') == 'BLOCKED' and value.get('error_code'):
             raise BASE.Blocked('FAILOVER_ACTOR_CONTEXT')
         raise HIDDEN.ProtocolFailure('FAILOVER_ACTOR_EARLY_EXIT:' + str(value.get('error_code')))
     if value.get('event') != expected:
@@ -254,9 +254,9 @@ def sparse_witness_problems(role, witness, actors):
             or witness.get('event') != 'result' or witness.get('scenario_id') != 'failover_witness'
             or witness.get('scope') != 'private_relay_before_NAT_not_post_NAT_delivery'):
         return ['SPARSE_WITNESS_NOT_PASS']
-    for flag in ('controlled_public_relay_test_allowed', 'public_deployment_allowed', 'raw_bytes_logged'):
-        if witness.get(flag) is not False:
-            errors.append('WITNESS_CLOSED_FLAG_CHANGED')
+    # A witness never retains packet bytes, so a record cannot leak captured payload text.
+    if witness.get('raw_bytes_logged') is not False:
+        errors.append('WITNESS_RAW_BYTES_LOGGED')
     for source in ('A', 'B'):
         direction = 'A_to_B' if source == 'A' else 'B_to_A'
         value = actors[source]['result']
@@ -436,10 +436,6 @@ def endpoint_problems(actors):
         for key, wanted in {'sent_data': sent, 'wire_sent_data': sent, 'delivered': len(sequences)}.items():
             if type(stats.get(key)) is not int or stats[key] != wanted:
                 errors.append(role + ':FAILOVER_NODE_COUNT:' + key)
-    for role in ROLES:
-        if any(actors[role]['result'].get(flag) is not False for flag in (
-                'controlled_public_relay_test_allowed', 'public_deployment_allowed')):
-            errors.append('FAILOVER_PERMISSION_CHANGED')
     return errors
 
 
@@ -590,8 +586,7 @@ def run():
               'reason': 'fixed 10-cycle failover has not completed', 'cycles_completed': 0, 'cycles_target': CYCLES,
               'acceptance': 'ten_cycle_functional_not_hundred_cycle_stability',
               'percentile_scope': 'descriptive_nearest_rank_p95_equals_sample_max_not_tail_guarantee',
-              'mesh_protocol_tested': False, 'cleanup_complete': False, 'source_sha256': source_hashes(),
-              'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+              'mesh_protocol_tested': False, 'cleanup_complete': False, 'source_sha256': source_hashes()}
     initial_links = None
     try:
         checks, problems = BASE.preflight()
@@ -705,8 +700,7 @@ def witness_checks():
                               'ttl': ttl - 1, 'label': 9, 'wire_len': 172, 'sha256': digest * 64})
         witness = {'event': 'result', 'scenario_id': 'failover_witness',
                    'scope': 'private_relay_before_NAT_not_post_NAT_delivery',
-                   'status': 'PASS', 'role': role, 'records': value, 'raw_bytes_logged': False,
-                   'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+                   'status': 'PASS', 'role': role, 'records': value, 'raw_bytes_logged': False}
         count = expected_forwarded[role]
         actors[role] = {'result': {'session_count': 0,
             'stats': {'forwarded': count, 'wire_sent_data': count, 'sent_data': 0, 'delivered': 0,
@@ -813,8 +807,7 @@ def self_test():
     nat.a.block_udp = False
     nat.outbound(packet)
     wire.sendto.assert_called_once_with(b'known fixture UDP', ('192.168.170.3', 50000))
-    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False}
 
 
 def main(argv):

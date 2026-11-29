@@ -49,6 +49,11 @@ p = {
 }
 same_addr = p['same_addr_same_port'] == p['same_addr_other_port']
 same_all = len(set(p.values())) == 1
+# All four external ports distinct is the EDM signature. Comparing only
+# `not same_addr` would read a 1-in-4000 collision between the two address
+# groups as ADM, so the check is the same set-cardinality one the fixture's
+# `mapping_verdict` uses.
+all_distinct = len(set(p.values())) == 4
 print(f'local={local} external_ports={p}', file=sys.stderr)
 
 if a.expect == 'EIM':
@@ -56,6 +61,6 @@ if a.expect == 'EIM':
 elif a.expect == 'ADM':
     ok = same_addr and not same_all
 else:
-    ok = not same_addr
+    ok = all_distinct
 print('AXIS OK' if ok else f'AXIS MISMATCH (expected {a.expect})')
 sys.exit(0 if ok else 1)

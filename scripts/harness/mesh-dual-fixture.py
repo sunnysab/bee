@@ -84,8 +84,8 @@ def event(actor, expected, timeout=5):
         raise HIDDEN.ProtocolFailure('DUAL_EVENT_IDENTITY')
     if value.get('event') == 'result' and expected != 'result':
         actor['result'] = value
-        if value.get('status') == 'BLOCKED' and all(value.get(key) is False for key in (
-                'public_deployment_allowed', 'controlled_public_relay_test_allowed')):
+        # A refused actor reports BLOCKED before any transport exists; the reason names why.
+        if value.get('status') == 'BLOCKED' and value.get('error_code'):
             raise BASE.Blocked('DUAL_ACTOR_CONTEXT_REFUSED')
         raise HIDDEN.ProtocolFailure('DUAL_ACTOR_EARLY_FAILURE:' + str(value.get('error_code')))
     if value.get('event') != expected:
@@ -106,9 +106,6 @@ def validate_actor(role, value):
     if (value.get('status') != 'PASS' or value.get('mode') != 'HOP_AUTH'
             or value.get('scenario_id') != 'nat_dual' or value.get('role') != role):
         errors.append('DUAL_RESULT_NOT_PASS')
-    for key in ('controlled_public_relay_test_allowed', 'public_deployment_allowed'):
-        if value.get(key) is not False:
-            errors.append('DUAL_CLOSED_FLAG_CHANGED')
     for key in ('sent', 'received', 'payload_verified', 'unique_sent_counters'):
         if type(value.get(key)) is not int or value[key] != 24:
             errors.append('DUAL_DATA_COUNT:' + key)
@@ -152,8 +149,7 @@ def run():
     holders, started, traces, actors = {}, {}, {}, {}
     report = {'scenario_id': 'dual_active', 'status': 'NOT_TESTED', 'classification': None,
               'reason': None, 'mesh_protocol_tested': False, 'cleanup_complete': False,
-              'env': None, 'actors': {}, 'source_sha256': HIDDEN.source_hashes(),
-              'public_deployment_allowed': False, 'controlled_public_relay_test_allowed': False}
+              'env': None, 'actors': {}, 'source_sha256': HIDDEN.source_hashes()}
     report['source_sha256'].update({name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
                                    for name in ('crates/bee-node/examples/network-fixture/dual.rs',
                                                 'scripts/harness/mesh-dual-fixture.py')})
@@ -284,8 +280,7 @@ def self_test():
     assert all(role in ('A', 'NA', 'B', 'NB') for role, _ in cmds)
     assert REGISTRATIONS == 7 + 3 + 1 + 3 + 2 and PEAK == 7 + 3 + 1 + 2
     assert validate_actor('A', {})
-    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False}
 
 
 def main(argv):

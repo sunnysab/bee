@@ -85,8 +85,7 @@ def result(role, status, records, matched, drops, errors):
     return {'event': 'result', 'scenario_id': SCENARIO, 'role': role,
             'scope': 'private_relay_before_NAT_not_post_NAT_delivery', 'status': status,
             'records': records, 'captured_data': len(records), 'matched_pairs': matched,
-            'ttl_drops': drops, 'errors': BASE.bound(errors), 'raw_bytes_logged': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+            'ttl_drops': drops, 'errors': BASE.bound(errors), 'raw_bytes_logged': False}
 
 
 def capture(role):
@@ -166,8 +165,7 @@ def self_test():
     assert pairs(bad)[2] and pairs([*records, records[0]])[2]
     assert direction('R1', '192.168.170.5', '10.79.0.2', 50000, PORT) == ('B_to_A', 'ingress')
     assert direction('R2', '10.80.0.2', '192.168.170.4', PORT, 50000) == ('B_to_A', 'egress')
-    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False,
-            'controlled_public_relay_test_allowed': False, 'public_deployment_allowed': False}
+    return {'status': 'PASS', 'mode': 'self-test', 'mesh_protocol_tested': False}
 
 
 def main(argv):

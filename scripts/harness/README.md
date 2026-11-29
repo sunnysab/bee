@@ -1,6 +1,6 @@
 # 集成测试工具
 
-本目录提供 NAT、直连、中继、故障切换、端口映射和 DHT 的测试网络、网关与观测工具。成员命令在仓库根的 `src/`，成员配置与日常使用见[文档索引](../../docs/README.md)。
+本目录提供 NAT、直连、中继、故障切换、端口映射和 DHT 的测试网络、网关与观测工具。成员命令在 `crates/bee-cli/src/`，成员配置与日常使用见[文档索引](../../docs/README.md)。
 
 ## 先确认工具本身可用
 
@@ -11,14 +11,14 @@ bash scripts/check.sh
 python3 -B scripts/harness/native-mapping.py --selfcheck
 ```
 
-前者运行默认功能检查，后者检查测试工具的输入、状态和收尾逻辑，不启动任何原生映射实验。只验证协议收发时用 `cargo run -p bee-cli --locked -- direct`，它只使用 loopback，不创建 TUN，也不改路由。
+前者运行默认功能检查，后者检查测试工具的输入、状态和收尾逻辑，不启动任何真实映射实验。只验证协议收发时用 `cargo run -p bee-cli --locked -- direct`，它只使用 loopback，不创建 TUN，也不改路由。
 
 ## 集成工具
 
 | 工具 | 用途 |
 |---|---|
 | `mesh-*-fixture.py` | 在自有网络命名空间中运行 NAT、直连、中继和故障切换场景 |
-| `native-mapping.py` | 端口映射、DHT 和进程生命周期；实际运行需要专用拓扑和有效的执行许可 |
+| `native-mapping.py` | 端口映射、DHT 和进程生命周期；实际运行需要专用拓扑和显式执行参数 |
 | `connectivity-gateway/` | 网关测试程序，不是部署组件 |
 | `connectivity-public-dht/` | DHT 测试程序，不是部署组件 |
 
@@ -41,4 +41,4 @@ target/debug/examples/network-fixture tun-forwarding "$a_pid" "$a_inode" "$b_pid
 
 `BEE_TEST_NAT_DIAGNOSTICS=1` 只在启用了 Rust `debug_assertions` 的测试构建中让 durable 测试子进程输出周期快照；release 构建即使设置该变量也不会输出。
 
-测试身份、许可、抓包和运行结果放在 `.artifacts/` 等本地忽略目录，不加入提交。
+测试身份、策略文件、抓包和运行结果放在 `.artifacts/` 等本地忽略目录，不加入提交。
