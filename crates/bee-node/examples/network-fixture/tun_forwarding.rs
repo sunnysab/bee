@@ -28,6 +28,15 @@ fn pump(nodes: &mut [Node], start: Instant) -> Result<()> {
     Ok(())
 }
 
+/// A result is only a pass when both directions moved traffic and delivered TUN packets,
+/// and no packet or write failed along the way.
+fn verified(invalid: u64, writes: [u64; 2], sent: [u64; 2], delivered: [u64; 2]) -> bool {
+    invalid == 0
+        && writes.into_iter().all(|count| count > 0)
+        && sent.into_iter().all(|count| count > 0)
+        && delivered.into_iter().all(|count| count > 0)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let [pid_a, inode_a, pid_b, inode_b, options @ ..] = args else {
         return Err(Error::Invalid("TUN_FORWARDING_ARGUMENTS"));
@@ -183,26 +192,50 @@ pub fn run(args: &[String]) -> Result<()> {
     {
         return Err(Error::Invalid("RELAY_BUSINESS_STATE"));
     }
+    let sent = [nodes[0].stats.sent_data, nodes[2].stats.sent_data];
+    let delivered = [nodes[0].stats.delivered, nodes[2].stats.delivered];
+    let passed = verified(invalid, writes, sent, delivered);
+    let status = if passed { "PASS" } else { "FAIL" };
     println!(
         "{}",
-        json!({"event":"result","status":"PASS","mtu":mtu,"budget":budget,
+        json!({"event":"result","status":status,"mtu":mtu,"budget":budget,
         "relay_sessions":nodes[1].session_count(),"relay_forwarded":nodes[1].stats.forwarded,
         "relay_reassembly":nodes[1].resources().reassembly_groups,"tun_writes":writes,"invalid_packets":invalid,
-        "sent_frames":[nodes[0].stats.sent_data,nodes[2].stats.sent_data],
+        "sent_frames":sent,
         "tcp_only":tcp_only,"udp_sent_frames":nodes.iter().map(|n|n.stats.udp_sent_frames).sum::<u64>(),
         "tcp_sent_frames":nodes.iter().map(|n|n.stats.tcp_sent_frames).sum::<u64>(),
         "tcp_received_frames":nodes.iter().map(|n|n.stats.tcp_received_frames).sum::<u64>(),
-        "delivered_packets":[nodes[0].stats.delivered,nodes[2].stats.delivered],
+        "delivered_packets":delivered,
         "reserved_before_drain":reserved_before_drain,"drain_ms":drain.elapsed().as_millis(),
         "reassembly_reserved":[nodes[0].resources().reassembly_reserved_bytes,nodes[2].resources().reassembly_reserved_bytes],
         "controlled_public_relay_test_allowed":false,"public_deployment_allowed":false})
     );
-    Ok(())
+    if passed {
+        Ok(())
+    } else {
+        Err(Error::Invalid("TUN_FORWARDING_UNVERIFIED"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_requires_verified_traffic_and_no_invalid_packets() {
+        assert!(verified(0, [1, 1], [1, 1], [1, 1]));
+        for (invalid, writes, sent, delivered) in [
+            (1, [1, 1], [1, 1], [1, 1]),
+            (0, [0, 1], [1, 1], [1, 1]),
+            (0, [1, 0], [1, 1], [1, 1]),
+            (0, [1, 1], [0, 1], [1, 1]),
+            (0, [1, 1], [1, 0], [1, 1]),
+            (0, [1, 1], [1, 1], [0, 1]),
+            (0, [1, 1], [1, 1], [1, 0]),
+        ] {
+            assert!(!verified(invalid, writes, sent, delivered));
+        }
+    }
 
     #[test]
     fn invalid_arguments_are_rejected_before_opening_tun() {

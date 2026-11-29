@@ -28,7 +28,7 @@ mod lab {
     use bee_node::connectivity::{DiscoverySecret, dht::DhtBackend};
     use serde_json::{Map, Value, json};
     use std::{
-        io::{self, BufRead, Write},
+        io::{self, BufRead, Read, Write},
         net::{Ipv4Addr, SocketAddrV4},
         path::{Path, PathBuf},
         process::ExitCode,
@@ -41,6 +41,8 @@ mod lab {
     const FOREIGN_KEY: [u8; 20] = *b"bee-dht-negative-ctl";
     /// 一条命令最多发布 4 个端口。
     const MAX_PORTS: usize = 4;
+    /// 一行命令（含换行）的上限；超长行在交给 JSON 解析前就被拒绝。
+    const MAX_COMMAND_BYTES: usize = 4096;
     /// mainline 客户端按秒补充请求预算，相邻两次查询之间留出 1 秒。
     const SETTLE: Duration = Duration::from_secs(1);
 
@@ -68,6 +70,20 @@ mod lab {
         }
     }
 
+    /// 有界读取一行命令的原始字节；超长时丢弃该行剩余部分，由调用方发出 BAD_COMMAND。
+    /// 不在这里解码 UTF-8，避免把恰好跨越上限的多字节字符误判为输入错误。
+    fn read_command(input: &mut impl BufRead) -> io::Result<Vec<u8>> {
+        let mut line = Vec::new();
+        input
+            .by_ref()
+            .take((MAX_COMMAND_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if line.len() > MAX_COMMAND_BYTES && line.last() != Some(&b'\n') {
+            input.skip_until(b'\n')?;
+        }
+        Ok(line)
+    }
+
     pub(super) fn run() -> ExitCode {
         let testnet = match mainline::Testnet::builder(3).build() {
             Ok(testnet) => testnet,
@@ -91,16 +107,23 @@ mod lab {
         }
         let stdin = io::stdin();
         let mut input = stdin.lock();
-        let mut line = String::new();
         let mut failures = 0u64;
         loop {
-            line.clear();
-            match input.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
+            let line = match read_command(&mut input) {
+                Ok(line) if line.is_empty() => break,
+                Ok(line) => line,
                 Err(_) => return fatal("DHT_PRIVATE_LAB_STDIN_FAILED"),
-            }
-            let (event, succeeded) = handle(&bootstrap, &line);
+            };
+            // Check the size first: oversized bytes need not be valid UTF-8. Within the bound,
+            // invalid UTF-8 keeps the existing fatal stdin handling.
+            let (event, succeeded) = if line.len() > MAX_COMMAND_BYTES {
+                (failed(false, "BAD_COMMAND"), false)
+            } else {
+                match std::str::from_utf8(&line) {
+                    Ok(line) => handle(&bootstrap, line),
+                    Err(_) => return fatal("DHT_PRIVATE_LAB_STDIN_FAILED"),
+                }
+            };
             if emit(&event).is_err() {
                 return fatal("DHT_PRIVATE_LAB_STDOUT_FAILED");
             }
@@ -237,8 +260,11 @@ mod lab {
         Ok(network)
     }
 
-    /// 去重后 1..=4 个端口，每个都在 1..=65535。
+    /// 命令最多给出 4 个端口；先去重，非零值保证结果仍为 1..=4 个端口。
     fn unique_ports(values: &[Value]) -> Result<Vec<u16>> {
+        if values.is_empty() || values.len() > MAX_PORTS {
+            return Err("BAD_COMMAND");
+        }
         let mut ports: Vec<u16> = Vec::with_capacity(values.len());
         for value in values {
             let port = value.as_u64().ok_or("BAD_COMMAND")?;
@@ -249,9 +275,6 @@ mod lab {
             if !ports.contains(&port) {
                 ports.push(port);
             }
-        }
-        if !(1..=MAX_PORTS).contains(&ports.len()) {
-            return Err("BAD_COMMAND");
         }
         Ok(ports)
     }
@@ -276,6 +299,51 @@ mod lab {
         // 启动失败没有可发出的发布事件，只留稳定码在 stderr。
         eprintln!("{code}");
         ExitCode::FAILURE
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Cursor;
+
+        #[test]
+        fn command_lines_are_bounded_before_json() {
+            let mut input = Cursor::new(b"one\ntwo\n".to_vec());
+            assert_eq!(read_command(&mut input).unwrap(), b"one\n");
+            assert_eq!(read_command(&mut input).unwrap(), b"two\n");
+            assert!(read_command(&mut input).unwrap().is_empty());
+
+            let mut oversized = vec![b'x'; MAX_COMMAND_BYTES + 2];
+            oversized.extend_from_slice(b"\nok\n");
+            let mut input = Cursor::new(oversized);
+            let line = read_command(&mut input).unwrap();
+            assert_eq!(line.len(), MAX_COMMAND_BYTES + 1);
+            assert_eq!(read_command(&mut input).unwrap(), b"ok\n");
+        }
+
+        #[test]
+        fn oversized_line_may_end_in_a_split_multibyte_sequence() {
+            let mut oversized = vec![b'x'; MAX_COMMAND_BYTES];
+            oversized.extend_from_slice("é".as_bytes());
+            oversized.push(b'\n');
+            oversized.extend_from_slice(b"ok\n");
+            let mut input = Cursor::new(oversized);
+            let line = read_command(&mut input).unwrap();
+            assert_eq!(line.len(), MAX_COMMAND_BYTES + 1);
+            assert_eq!(line.last(), Some(&0xc3));
+            assert!(std::str::from_utf8(&line).is_err());
+            assert_eq!(read_command(&mut input).unwrap(), b"ok\n");
+        }
+
+        #[test]
+        fn port_values_are_bounded_before_allocation() {
+            assert_eq!(unique_ports(&[]), Err("BAD_COMMAND"));
+            assert_eq!(unique_ports(&[json!(1), json!(1)]), Ok(vec![1]));
+            let too_many = vec![json!(1); MAX_PORTS + 1];
+            assert_eq!(unique_ports(&too_many), Err("BAD_COMMAND"));
+            assert_eq!(unique_ports(&[json!(0)]), Err("BAD_COMMAND"));
+            assert_eq!(unique_ports(&[json!(65536)]), Err("BAD_COMMAND"));
+        }
     }
 }
 

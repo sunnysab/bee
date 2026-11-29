@@ -417,6 +417,23 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<(), Outcome>
             ),
         ));
     }
+    // Completeness is the whole record: one socket, one local address and an unexpired mapping.
+    if ours
+        .iter()
+        .any(|o| o.socket != 0 || o.expires_at <= o.observed_at)
+    {
+        return Err(Outcome::Failed(
+            "STUN_INCOMPLETE",
+            "an observation was not a complete same-socket record".into(),
+        ));
+    }
+    let local = ours[0].local_addr;
+    if ours.iter().any(|o| o.local_addr != local) {
+        return Err(Outcome::Failed(
+            "STUN_SOCKET_MISMATCH",
+            "the observations did not share one local address".into(),
+        ));
+    }
     let our_external = ours[0].external_addr;
     emit(&json!({
         "event": "observed",

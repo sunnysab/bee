@@ -40,6 +40,10 @@ fn wall() -> Result<u64> {
         .map_err(|_| "CLOCK")?
         .as_secs())
 }
+fn has_tamper_margin(wall: u64, long_end: u64) -> bool {
+    wall.checked_add(2)
+        .is_some_and(|deadline| deadline < long_end)
+}
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -691,7 +695,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         "TAMPER_IDENTITY",
     )?;
     let (wall, mono) = clock.now()?;
-    require(wall + 2 < long_end, "TAMPER_EXPIRY_MARGIN")?;
+    require(has_tamper_margin(wall, long_end), "TAMPER_EXPIRY_MARGIN")?;
     // SAFETY: this is the uniquely claimed, still Node-owned IPv4 FD. A zero length
     // clears only its device option; ownership is never taken, duplicated or closed.
     let rc = unsafe {
@@ -874,6 +878,14 @@ mod tests {
         // SAFETY: this test exclusively owns the non-socket FD relinquished by into_raw_fd.
         assert_eq!(unsafe { libc::close(fd) }, 0);
         assert_eq!(inherited_key(fd, false).err(), Some("KEY_FD_NOT_OPEN"));
+    }
+
+    #[test]
+    fn tamper_margin_is_overflow_safe() {
+        assert!(has_tamper_margin(10, 13));
+        assert!(!has_tamper_margin(10, 12));
+        assert!(!has_tamper_margin(u64::MAX, u64::MAX));
+        assert!(!has_tamper_margin(u64::MAX - 1, u64::MAX));
     }
 
     #[test]

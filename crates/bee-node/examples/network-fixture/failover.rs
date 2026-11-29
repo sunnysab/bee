@@ -611,10 +611,20 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<Vec<Obs>, Ou
             ),
         ));
     }
-    if ours.iter().any(|o| o.expires_at <= o.observed_at) {
+    if ours
+        .iter()
+        .any(|o| o.socket != SOCKET as u32 || o.expires_at <= o.observed_at)
+    {
         return Err(Outcome::Failed(
             "STUN_INCOMPLETE",
             "an observation was not a complete same-socket record".into(),
+        ));
+    }
+    let local = ours[0].local_addr;
+    if ours.iter().any(|o| o.local_addr != local) {
+        return Err(Outcome::Failed(
+            "STUN_SOCKET_MISMATCH",
+            "the observations did not share one local address".into(),
         ));
     }
     let expected = role.servers();

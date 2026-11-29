@@ -652,8 +652,8 @@ fn phases(
     measured.unique_sent_counters = counters.iter().collect::<BTreeSet<_>>().len();
     let mut sorted = counters;
     sorted.sort_unstable();
-    measured.counter_contiguous = measured.unique_sent_counters == PACKETS
-        && sorted.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    // The fresh end-to-end Session starts its DATA counter at zero.
+    measured.counter_contiguous = sorted.into_iter().eq(0..PACKETS as u64);
     let expected: Vec<Vec<u8>> = (0..PACKETS as u8)
         .map(|seq| inner_packet(role.peer(), seq))
         .collect();
