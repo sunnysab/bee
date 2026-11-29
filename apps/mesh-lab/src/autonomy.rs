@@ -2243,8 +2243,10 @@ pub(crate) mod tests {
         }));
 
         // The fixture marks a live address with no matching socket family. No packet is sent.
-        node.neighbors.get_mut(&destination).unwrap().endpoints =
-            BTreeMap::from([("[::1]:1".parse().unwrap(), now + 1000)]);
+        let neighbor = node.neighbors.get_mut(&destination).unwrap();
+        let address = "[::1]:1".parse().unwrap();
+        neighbor.validated = BTreeMap::from([((0, address), now + 1000)]);
+        neighbor.endpoints = BTreeMap::from([(address, now + 1000)]);
         node.publish_record(body, wall, now).unwrap();
         let before = node.stats.udp_sent_frames;
         let fresh = node.current_local_publication(now).unwrap();
@@ -2256,7 +2258,7 @@ pub(crate) mod tests {
         let failed = events.next().unwrap();
         assert_eq!(failed.neighbor, destination);
         assert_eq!(failed.stage, "send_failed");
-        assert_eq!(failed.error, Some("NO_SOCKET_FAMILY"));
+        assert_eq!(failed.error, Some("SOCKET_FAMILY_MISMATCH"));
         assert_eq!(failed.message_id, None);
         assert_eq!(events.count(), 0);
     }

@@ -129,6 +129,12 @@ fn occupied(node: &Node, peer: NodeId) -> bool {
     node.tcp.values().any(|edge| edge.peer == peer)
 }
 
+fn tcp_ready(node: &Node, peer: NodeId, now: u64) -> bool {
+    node.tcp
+        .values()
+        .any(|edge| edge.peer == peer && edge.ready && edge.until > now)
+}
+
 fn replaceable(node: &Node, peer: NodeId, now: u64) -> bool {
     !protected(node, peer, now) && !occupied(node, peer)
 }
@@ -317,13 +323,13 @@ impl Transport {
             .authenticating
             .iter()
             .filter_map(|(peer, expires)| {
-                (protected(node, *peer, now) || now >= *expires || !occupied(node, *peer))
+                (tcp_ready(node, *peer, now) || now >= *expires || !occupied(node, *peer))
                     .then_some(*peer)
             })
             .collect();
         for peer in expired {
             self.authenticating.remove(&peer);
-            if protected(node, peer, now) {
+            if tcp_ready(node, peer, now) {
                 continue;
             }
             // Absolute, local handshake timeout; arbitrary CONTROL traffic cannot renew it.
@@ -1002,7 +1008,10 @@ mod tests {
             Err(Error::Invalid("SESSION_RESOURCE_LIMITED"))
         ));
         assert!(!occupied(&nodes[0], peer));
-        assert!(!protected(&nodes[0], peer, 0));
+        assert!(
+            protected(&nodes[0], peer, 0),
+            "the failed TCP start must not withdraw UDP"
+        );
     }
     #[test]
     fn healthy_links_and_ready_paths_are_not_replaceable_by_origin_hints() {
@@ -1025,6 +1034,7 @@ mod tests {
         }
         assert_eq!(nodes[0].paths.phase(ready), Some(mesh_path::Phase::Active));
         let neighbor = nodes[0].neighbors.get_mut(&peer).unwrap();
+        neighbor.validated.clear();
         neighbor.endpoints.values_mut().for_each(|until| *until = 0);
         assert!(nodes[0].links(0).is_empty());
         // A still-READY path is an independent veto until local path maintenance retires it.
@@ -1099,7 +1109,16 @@ mod tests {
             transport.detect(node, crate::experiment::WALL, WINDOW);
             assert!(!occupied(node, peer));
             assert!(transport.authenticating.is_empty());
-            assert!(!transport.attempts[&peer].ready(WINDOW));
+            assert!(
+                transport
+                    .attempts
+                    .get(&peer)
+                    .is_none_or(|a| !a.ready(WINDOW))
+            );
+            assert!(
+                protected(node, peer, WINDOW),
+                "only the unverified TCP candidate expires"
+            );
         });
     }
     #[test]
@@ -1112,7 +1131,8 @@ mod tests {
             .attach_tcp(peer, 0, logical, client, crate::experiment::WALL, 0)
             .unwrap();
         assert!(occupied(&nodes[0], peer));
-        assert!(!protected(&nodes[0], peer, 0));
+        assert!(protected(&nodes[0], peer, 0));
+        assert!(!tcp_ready(&nodes[0], peer, 0));
         nodes[0].mark_down(peer, crate::experiment::WALL, WINDOW);
         assert!(!occupied(&nodes[0], peer));
     }
