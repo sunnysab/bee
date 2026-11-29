@@ -7,7 +7,8 @@
 | [crates/bee-wire](../crates/bee-wire) | 报文分流、编解码和格式校验 |
 | [crates/bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发和管理状态 |
 | [crates/bee-path](../crates/bee-path) | 路径安装、租约和路径选择，不直接操作 socket |
-| [crates/bee](../crates/bee) | 成员和访客命令、Tokio 运行时、网络传输和 Linux TUN |
+| [crates/bee-node](../crates/bee-node) | 成员运行时、Tokio executor、网络传输和 Linux TUN |
+| [crates/bee-cli](../crates/bee-cli) | 命令行解析、子命令分发和 `--version` 输出 |
 
 改线上格式前先读[协议与兼容性](protocol.md)和[协议编码与认证域](protocol-encoding.md)。改运行时或运维行为时，同时核对[运行、持久状态与恢复](operations.md)中的状态、权限和关闭语义。既有 wire 字节、签名域、文件格式和旧状态兼容不能顺手改动：这些改动会让已部署节点无法互通或无法加载既有状态。
 
@@ -36,7 +37,7 @@ bash scripts/check.sh
 最窄的本地入口：
 
 ```bash
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 target/debug/bee --help     # 全部子命令与全局选项
 target/debug/bee direct -h  # 单个子命令的帮助
 target/debug/bee --version  # 版本、构建期提交和 tracked 改动状态

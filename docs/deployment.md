@@ -19,7 +19,7 @@
 ### 2.1 构建
 
 ```bash
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 ```
 
 需要私有发现材料时改用 `--features connectivity-dht`，装到主机上的二进制必须与 `discovery`／`join` 使用同一个 feature 集合。
@@ -354,7 +354,7 @@ sudo -u bee bee stats --json
 只有在成员配置需要 `connectivity.dht` 时才做这一步。先构建带发现后端的二进制；`discovery` 和 `join` 都由实际执行的那个二进制提供，所以装到主机上的 `/usr/local/libexec/bee/bee` 也必须用同一组 feature 构建：
 
 ```bash
-cargo build -p bee --locked --features connectivity-dht
+cargo build -p bee-cli --locked --features connectivity-dht
 ```
 
 再用同一份管理员网络配置建立材料：

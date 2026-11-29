@@ -6,7 +6,8 @@ Bee 是一个用 Rust 实现的实验性 Mesh 网络。成员在本机 TUN 上�
 
 | 路径 | 内容 |
 | --- | --- |
-| `crates/bee/` | 成员运行时、命令行入口、TUN 接入、Guest 服务与本地控制 |
+| `crates/bee-node/` | 节点运行时：成员状态机、TUN 接入、Guest 服务与本地控制 |
+| `crates/bee-cli/` | 命令行入口，构建出 `bee` 可执行文件 |
 | `crates/bee-wire/` | DATA 与 CONTROL 报文编解码 |
 | `crates/bee-core/` | 身份、Cookie 准入、握手、会话、逐跳认证和标签转发 |
 | `crates/bee-path/` | 路径安装、租约与路径选择 |
@@ -28,7 +29,7 @@ Bee 是一个用 Rust 实现的实验性 Mesh 网络。成员在本机 TUN 上�
 需要 Linux 和 Rust 1.99 或更新版本。从仓库根目录执行：
 
 ```bash
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 target/debug/bee --help
 target/debug/bee direct
 ```

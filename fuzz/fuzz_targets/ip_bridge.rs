@@ -1,6 +1,6 @@
 #![no_main]
 //! The production member parser only: no TUN, network I/O, identity or authorization fixture.
-#[path = "../../crates/bee/src/service/bridge/flow.rs"]
+#[path = "../../crates/bee-node/src/service/bridge/flow.rs"]
 mod flow;
 
 use libfuzzer_sys::fuzz_target;

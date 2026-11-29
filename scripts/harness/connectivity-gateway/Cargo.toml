@@ -6,7 +6,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-bee = { path = "../../../crates/bee", features = ["connectivity-mapping"] }
+bee-node = { path = "../../../crates/bee-node", features = ["connectivity-mapping"] }
 bee-core = { path = "../../../crates/bee-core" }
 portmapper = { path = "../../../vendor/portmapper" }
 tokio = { version = "=1.54.1", features = ["rt", "macros", "time"] }

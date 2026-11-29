@@ -104,7 +104,7 @@ id[16] || generation:u64 || announcement:u64 || expires:u64
 
 ```bash
 set -euo pipefail
-cargo build -p bee --locked --features connectivity-dht,connectivity-mapping
+cargo build -p bee-cli --locked --features connectivity-dht,connectivity-mapping
 ```
 
 未知字段、类型错误、越界配置或缺少编译 feature 会明确拒绝，不会静默忽略，也不回退到普通公网 IO。启用管理面时，Mapping／DHT 启动先等待必要的地址／路由物化和管理端确认，使用统一 5 秒准备期限；`ready` 不代表远端已发现、映射成功或跨网业务通过。
@@ -207,12 +207,12 @@ target/debug/bee control /absolute/device/control/member.sock '{"op":"status"}' 
 set -euo pipefail
 mkdir -p .tmp
 export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
-cargo test -p bee --lib --locked --no-run
+cargo test -p bee-node --lib --locked --no-run
 timeout 90s unshare --user --map-root-user --net -- bash -c '
   set -euo pipefail
   ip link set lo up
-  cargo test -p bee --lib --locked autonomy::reflection_tests
-  cargo test -p bee --lib --locked autonomy::punch_tests
+  cargo test -p bee-node --lib --locked autonomy::reflection_tests
+  cargo test -p bee-node --lib --locked autonomy::punch_tests
 '
 ```
 

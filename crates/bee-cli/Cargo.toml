@@ -1,0 +1,30 @@
+[package]
+name = "bee-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bee"
+path = "src/main.rs"
+
+[features]
+default = []
+connectivity = ["bee-node/connectivity"]
+connectivity-dht = ["bee-node/connectivity-dht"]
+connectivity-mapping = ["bee-node/connectivity-mapping"]
+native-acceptance = ["bee-node/native-acceptance"]
+isolated-kernel-fixture = ["bee-node/isolated-kernel-fixture"]
+otel = ["bee-node/otel"]
+
+[dependencies]
+bee-node = { path = "../bee-node" }
+bee-core = { path = "../bee-core" }
+mimalloc = "0.1.52"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+mainline = { path = "../../vendor/mainline", default-features = false, features = ["async", "node"] }

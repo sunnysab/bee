@@ -19,9 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Only files that can change compiled output; docs and evidence are not build inputs.
-INPUTS = ('Cargo.toml', 'Cargo.lock', 'Cargo.toml',
-          'crates/bee/build.rs')
-INPUT_DIRS = ('src', 'examples', 'crates')
+INPUTS = ('Cargo.toml', 'Cargo.lock',
+          'crates/bee-cli/Cargo.toml', 'crates/bee-cli/build.rs')
+INPUT_DIRS = ('crates',)
 
 
 def fail(code):
@@ -71,7 +71,7 @@ def build(target, features, pins):
         'RUSTFLAGS': '', 'CARGO_ENCODED_RUSTFLAGS': '',
     })
     (target / 'tmp').mkdir(parents=True, exist_ok=True)
-    argv = ['cargo', 'build', '--release', '-p', 'bee', '--offline',
+    argv = ['cargo', 'build', '--release', '-p', 'bee-cli', '--offline',
             '--locked']
     if features:
         argv += ['--features', features]
@@ -105,7 +105,7 @@ def record(args):
     first = build(target, args.features, pins)
     first_sha = sha(first)
     # Drop only our own crate; every dependency artifact and its paths stay identical.
-    subprocess.run(['cargo', 'clean', '-p', 'bee'], cwd=ROOT,
+    subprocess.run(['cargo', 'clean', '-p', 'bee-cli'], cwd=ROOT,
                    capture_output=True, check=True,
                    env={**os.environ, 'CARGO_TARGET_DIR': str(target)})
     second = build(target, args.features, pins)
@@ -125,7 +125,7 @@ def record(args):
             ['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT,
             capture_output=True, text=True, check=True).stdout.strip(),
         'features': args.features,
-        'cargo_argv': ['cargo', 'build', '--release', '-p', 'bee',
+        'cargo_argv': ['cargo', 'build', '--release', '-p', 'bee-cli',
                        '--offline', '--locked'] +
                       (['--features', args.features] if args.features else []),
         'toolchain': versions,

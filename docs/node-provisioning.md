@@ -8,7 +8,7 @@
 
 ```bash
 set -euo pipefail
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 target/debug/bee --help
 ```
 

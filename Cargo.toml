@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/bee", "crates/bee-wire", "crates/bee-core", "crates/bee-path"]
-default-members = ["crates/bee"]
+members = ["crates/bee-cli", "crates/bee-node", "crates/bee-wire", "crates/bee-core", "crates/bee-path"]
+default-members = ["crates/bee-cli"]
 exclude = [
     "vendor/xml-rs-budget",
     "vendor/mainline",

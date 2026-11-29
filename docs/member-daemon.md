@@ -12,7 +12,7 @@ Linux 成员可以常驻前台运行，由终端或服务管理器监督。进�
 
 ```bash
 set -euo pipefail
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 target/debug/bee member-daemon /absolute/device/member.json
 ```
 
@@ -85,7 +85,7 @@ RTT 是往返时间。每轮最多发送 1 MiB，分批连续发送，批次之�
 
 ```bash
 set -euo pipefail
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 # 无原生网络许可：成员配置 scope 为 isolated 或 loopback
 sudo target/debug/bee member-host /absolute/device/host.json
 # 有原生网络许可：成员配置 scope 必须为 native
@@ -147,7 +147,7 @@ MTU 保持 1280。IPv4 仅接受无选项、未分片的基础头；IPv6 仅接�
 
 ```bash
 set -euo pipefail
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 

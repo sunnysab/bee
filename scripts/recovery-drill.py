@@ -24,11 +24,11 @@ HOLD = ROOT / 'scripts/netns-tcp-lab.py'
 SOURCES = (
     'scripts/recovery-drill.py', 'scripts/netns-tcp-lab.py',
     'docs/operations.md',
-    'crates/bee/src/service/persistence.rs', 'crates/bee/src/service/store.rs',
-    'crates/bee/src/service/runtime.rs', 'crates/bee/src/tun.rs',
-    'crates/bee/src/management/mode.rs', 'crates/bee/src/management/store.rs',
-    'crates/bee/src/journal.rs',
-    'crates/bee/tests/recovery.rs',
+    'crates/bee-node/src/service/persistence.rs', 'crates/bee-node/src/service/store.rs',
+    'crates/bee-node/src/service/runtime.rs', 'crates/bee-node/src/tun.rs',
+    'crates/bee-node/src/management/mode.rs', 'crates/bee-node/src/management/store.rs',
+    'crates/bee-node/src/journal.rs',
+    'crates/bee-node/tests/recovery.rs',
 )
 REQUIRED_FILES = frozenset((
     'state/member.sequence', 'state/member.sequence.auth',

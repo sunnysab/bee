@@ -14,7 +14,7 @@
 set -euo pipefail
 mkdir -p .tmp
 export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
-cargo build -p bee --locked
+cargo build -p bee-cli --locked
 python3 -B scripts/member-daemon-check.py --run --binary target/debug/bee
 ```
 

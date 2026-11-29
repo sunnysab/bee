@@ -3,7 +3,7 @@
 //! 100-byte `MDS1` discovery record must never panic, hang or allocate without bound on bytes a
 //! peer or a DHT node chooses.
 use libfuzzer_sys::fuzz_target;
-use bee::connectivity::fuzzing::{decode_discovery_record, derive_discovery_key};
+use bee_node::connectivity::fuzzing::{decode_discovery_record, derive_discovery_key};
 
 const NETWORK: [u8; 32] = [7; 32];
 
