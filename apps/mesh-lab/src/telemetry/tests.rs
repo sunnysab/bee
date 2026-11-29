@@ -198,8 +198,8 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
         DropReason::Expired
     );
     for code in [
-        "SOURCE_OR_PREFIX_RATE_LIMITED",
-        "INPUT_RESOURCE_LIMITED",
+        "RETRY_RATE_LIMITED",
+        "RESPONSE_RESOURCE_LIMITED",
         "OUTPUT_RESOURCE_LIMITED",
         "HOP_KEY_RESOURCE_LIMITED",
         "HOP_HANDSHAKE_BUSY",
