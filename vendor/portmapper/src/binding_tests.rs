@@ -573,6 +573,82 @@ async fn a_stop_is_not_overridden_by_later_control() {
 }
 
 #[tokio::test]
+async fn full_work_queue_preserves_deactivation_until_a_port_update_is_delivered() {
+    // Drive the service by hand so the work queue cannot drain before the failed update.
+    let binding = bound_lo(Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2));
+    let (service_tx, service_rx) = mpsc::channel(BOUND_CHANNEL_CAPACITY);
+    let (control, control_rx) = watch::channel(Control::Run);
+    let (mut service, port_mapping, mapping_info) = Service::new(
+        Config::default(),
+        Some(Arc::new(binding)),
+        service_rx,
+        Some(control_rx),
+        None,
+        Default::default(),
+    );
+    service.network_managed = true;
+    let client = Client {
+        port_mapping,
+        mapping_info,
+        binding_state: service.binding_tx.subscribe(),
+        mapping_snapshot: service.snapshot_tx.subscribe(),
+        service_tx,
+        metrics: service.metrics.clone(),
+        service: Arc::new(ServiceHandle {
+            _abort_on_drop: None,
+            join: Mutex::new(None),
+            tasks: service.tasks.clone(),
+            shutdown_failed: Default::default(),
+            release_failed: service.release_failed.clone(),
+            stop: None,
+            control: Some(control),
+            active: service.active.clone(),
+        }),
+    };
+
+    let old_port = NonZeroU16::new(45_010).unwrap();
+    client.update_local_port(old_port);
+    let msg = service.rx.try_recv().unwrap();
+    service.handle_msg(msg).await;
+    assert_eq!(service.local_port, Some(old_port));
+
+    for _ in 0..BOUND_CHANNEL_CAPACITY {
+        client.update_local_port(old_port);
+    }
+    assert_eq!(service.rx.len(), BOUND_CHANNEL_CAPACITY);
+    client.deactivate();
+    let new_port = NonZeroU16::new(45_011).unwrap();
+    client.update_local_port(new_port);
+    assert_eq!(
+        wait_control(&mut service.control).await,
+        Some(Control::Deactivate),
+        "a rejected update must not overwrite the pending deactivation"
+    );
+    service.update_local_port(None).await;
+
+    for _ in 0..BOUND_CHANNEL_CAPACITY {
+        let msg = service.rx.try_recv().unwrap();
+        service.handle_msg(msg).await;
+    }
+    assert_eq!(service.local_port, None, "old queued work stays fenced");
+    assert_eq!(service.active.load(Ordering::Acquire), INACTIVE);
+    assert!(service.listener.is_none());
+
+    client.update_local_port(new_port);
+    let msg = service.rx.try_recv().unwrap();
+    assert_eq!(
+        *service.control.as_mut().unwrap().borrow_and_update(),
+        Control::Run
+    );
+    assert_eq!(service.active.load(Ordering::Acquire), INACTIVE);
+    service.handle_msg(msg).await;
+    assert_eq!(service.local_port, Some(new_port));
+    assert_eq!(service.active.load(Ordering::Acquire), ACTIVE);
+    assert!(service.listener.is_some());
+    service.shutdown().await;
+}
+
+#[tokio::test]
 async fn shutdown_survives_a_full_work_queue_and_is_shared() {
     let bound = bound_lo(Ipv4Addr::new(127, 0, 0, 9), Ipv4Addr::new(127, 0, 0, 10));
     let client = Client::new_bound(Config::default(), bound).expect("the binding is usable");

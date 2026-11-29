@@ -558,10 +558,12 @@ mod linux {
         let revoke = RevokeOnDrop(state.clone());
         let future = async move {
             let _revoke = revoke;
+            let binding = binding.as_ref();
             let mut buffer = vec![0; BUFFER_SIZE];
             let mut check_at = Some(Instant::now());
             let mut dump: Option<Dump> = None;
-            let mut checking = None;
+            // Keep polling the same validation across unrelated netlink wakeups.
+            let mut checking = std::pin::pin!(None);
             let mut sequence = 0u32;
             loop {
                 if active.load(Ordering::Acquire) != ACTIVE {
@@ -588,7 +590,7 @@ mod linux {
                         let changed = !matches!(&event, Ok(0));
                         if !record_event(&state, event) { break; }
                         if changed {
-                            checking = None;
+                            checking.set(None);
                             check_at = Some(Instant::now() + CHECK_DELAY);
                         }
                         if dump.as_ref().is_some_and(|dump| dump.done) {
@@ -604,14 +606,15 @@ mod linux {
                                     let request = if next_link {
                                         request_link(&fd, sequence, finished)
                                     } else {
-                                        request_local(&fd, sequence, finished, &binding, next_local.expect("local query"))
+                                        request_local(&fd, sequence, finished, binding, next_local.expect("local query"))
                                     };
                                     match request {
                                         Ok(request) => dump = Some(request),
                                         Err(error) => { record_event(&state, Err(error)); break; }
                                     }
                                 } else {
-                                    checking = Some((finished.revision, finished.local_ok));
+                                    let Dump { revision, local_ok, .. } = finished;
+                                    checking.set(Some(async move { (revision, validate(binding).await && local_ok) }));
                                 }
                                 check_at = None;
                             } else {
@@ -637,9 +640,9 @@ mod linux {
                         }
                         check_at = None;
                     }
-                    valid = validate(&binding), if checking.is_some() => {
-                        let (revision, local_ok) = checking.take().expect("validated revision");
-                        complete_validation(&state, &active, revision, valid && local_ok);
+                    (revision, valid) = (crate::util::MaybeFuture { inner: checking.as_mut().as_pin_mut() }) => {
+                        checking.set(None);
+                        complete_validation(&state, &active, revision, valid);
                     }
                 }
             }

@@ -553,20 +553,24 @@ impl Client {
 
     /// Update the local port.
     ///
-    /// If the port changes, this will trigger a port mapping attempt.
+    /// If the port changes, this will trigger a port mapping attempt. If the service queue is
+    /// full or closed, the update is ignored and a deactivated client stays deactivated.
     pub fn update_local_port(&self, local_port: NonZeroU16) {
+        // Reserve space before changing control, but publish Run before delivering the message
+        // so the service cannot discard the new port as work queued before deactivation.
+        let permit = match self.service_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(e) => {
+                trace!("Failed to update local port {e}");
+                return;
+            }
+        };
         if let Some(control) = self.service.control.as_ref() {
-            // a deactivated bound client has to leave its control state again
             control.send_replace(Control::Run);
         }
-        let local_port = Some(local_port);
-        // requester can't really do anything with this error if returned, so we log it
-        if let Err(e) = self
-            .service_tx
-            .try_send(Message::UpdateLocalPort { local_port })
-        {
-            trace!("Failed to update local port {e}")
-        }
+        permit.send(Message::UpdateLocalPort {
+            local_port: Some(local_port),
+        });
     }
 
     /// Deactivate port mapping.
